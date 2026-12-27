@@ -143,6 +143,7 @@ class DisplayInbox:
         self._order = 0
         self._live_sent: dict[int, tuple[int, float, int]] = {}
         self._updated = asyncio.Event()
+        self._clear_epoch = 0
         self.live_request = DisplayRequest()
 
     def route(self, text: str) -> DisplayRequest:
@@ -203,6 +204,7 @@ class DisplayInbox:
         )
 
     def clear(self, *, new_session=False):
+        self._clear_epoch += 1
         self.pending.clear()
         self.references.clear()
         self._served.clear()
@@ -227,8 +229,8 @@ class DisplayInbox:
     def age(frame, now):
         return now - frame.t + frame.meta["client_ts"] - frame.meta.get("captured", frame.meta["client_ts"])
 
-    def receive(self, payload: bytes, seq: int, stamp: float, now: float, generation: int) -> Frame | None:
-        """Reassemble contiguous fragments per source. Media/controls can interleave."""
+    def assemble(self, payload: bytes, seq: int, stamp: float, now: float) -> tuple[int, _Partial] | None:
+        """Reassemble contiguous fragments per source without running SHA-256 or Pillow decode."""
         self._expire(now)
         if len(payload) < SEGMENT.size:
             raise ValueError("missing display header")
@@ -277,9 +279,17 @@ class DisplayInbox:
         if len(p.body) < length:
             self.pending[source] = p
             return None
+        return source, p
+
+    def _verify_and_decode(self, p: _Partial, source: int, generation: int) -> Frame:
+        """Pure CPU verification (SHA-256 + metadata + Pillow JPEG decode), safe for worker threads."""
         if hashlib.sha256(p.body).digest() != p.digest:
             raise ValueError("damaged display payload")
-        frame = self._decode(p, source, generation)
+        return self._decode(p, source, generation)
+
+    def commit_frame(self, frame: Frame, source: int, source_seq: int, seq: int, now: float) -> Frame | None:
+        """Commit a verified display frame on the event loop, enforcing TTL and bounded reference buffers."""
+        self._expire(now)
         if not 0 <= self.age(frame, now) <= TTL:
             return None
         if source == self.foreground:
@@ -288,13 +298,22 @@ class DisplayInbox:
         prior = self.references.pop(source, None)
         # ABA matters: a source changing away and back during a confirmation
         # is different from receiving identical heartbeat frames throughout.
-        continuous = prior is not None and prior.meta["source_seq"] + 1 == p.source_seq
+        continuous = prior is not None and prior.meta["source_seq"] + 1 == source_seq
         frame.meta["revision"] = prior.meta["revision"] if prior and continuous and prior.jpeg == frame.jpeg else seq
         while sum(len(f.jpeg) for f in self.references.values()) + len(frame.jpeg) > MAX_BUFFER:
             del self.references[next(iter(self.references))]
         self.references[source] = frame
         self._updated.set()
         return None
+
+    def receive(self, payload: bytes, seq: int, stamp: float, now: float, generation: int) -> Frame | None:
+        """Reassemble contiguous fragments per source. Media/controls can interleave."""
+        assembled = self.assemble(payload, seq, stamp, now)
+        if assembled is None:
+            return None
+        source, p = assembled
+        frame = self._verify_and_decode(p, source, generation)
+        return self.commit_frame(frame, source, p.source_seq, seq, now)
 
     def _decode(self, p: _Partial, source: int, generation: int) -> Frame:
         n = int.from_bytes(p.body[:2], "big")

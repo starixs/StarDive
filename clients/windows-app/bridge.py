@@ -2,7 +2,10 @@
 
 import base64
 import asyncio
+from collections import deque
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -87,6 +90,50 @@ _ROUTED_COMPANIES = {
 }
 MODES = {"drive": "前台控制", "background": "后台操作"}
 send_lock = threading.Lock()
+_EMIT_MAX_PENDING = 2048
+_EMIT_COND = threading.Condition()
+_EMIT_PENDING: deque[tuple[str, str, object]] = deque()
+_EMIT_IN_FLIGHT = False
+_EMIT_THREAD: threading.Thread | None = None
+
+
+def _emit_worker():
+    global _EMIT_IN_FLIGHT
+    while True:
+        with _EMIT_COND:
+            while not _EMIT_PENDING:
+                _EMIT_COND.wait()
+            _event, line, stream = _EMIT_PENDING.popleft()
+            _EMIT_IN_FLIGHT = True
+        try:
+            with send_lock:
+                print(line, file=stream, flush=True)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with _EMIT_COND:
+                _EMIT_IN_FLIGHT = False
+                if not _EMIT_PENDING:
+                    _EMIT_COND.notify_all()
+
+
+def _ensure_emit_worker_locked():
+    global _EMIT_THREAD
+    if _EMIT_THREAD is None or not _EMIT_THREAD.is_alive():
+        _EMIT_THREAD = threading.Thread(target=_emit_worker, name="stardive-bridge-stdout", daemon=True)
+        _EMIT_THREAD.start()
+
+
+def flush_emit(timeout=5.0):
+    """Wait until all queued stdout JSON lines have been flushed before os._exit()."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _EMIT_COND:
+        while _EMIT_PENDING or _EMIT_IN_FLIGHT:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _EMIT_COND.wait(remaining)
+    return True
 
 
 class Failure(Exception):
@@ -184,8 +231,22 @@ def _open_client_log(max_bytes=CLIENT_LOG_MAX_BYTES, backups=CLIENT_LOG_BACKUPS)
 
 
 def emit(event, **fields):
-    with send_lock:
-        print(json.dumps(dict(event=event, **fields), ensure_ascii=True), flush=True)
+    line = json.dumps(dict(event=event, **fields), ensure_ascii=True)
+    stream = sys.stdout
+    with _EMIT_COND:
+        if len(_EMIT_PENDING) >= _EMIT_MAX_PENDING:
+            # Drop oldest non-terminal entry so control/result/failure lines never stall the reader.
+            dropped = False
+            for idx, (ev, _, _) in enumerate(_EMIT_PENDING):
+                if ev not in ("result", "failure", "draw"):
+                    del _EMIT_PENDING[idx]
+                    dropped = True
+                    break
+            if not dropped:
+                _EMIT_PENDING.popleft()
+        _EMIT_PENDING.append((event, line, stream))
+        _ensure_emit_worker_locked()
+        _EMIT_COND.notify()
 
 
 def private_row(row):
@@ -208,11 +269,18 @@ def confirm(title, text, seconds=60):
     return u.MessageBoxTimeoutW(None, text, title, 0x40000 | 0x100 | 0x30 | 4, 0, int(seconds * 1000)) == 6
 
 
+def confirmation_limit(req):
+    if req.get("op") == "live":
+        return 30
+    seconds = req.get("confirmTimeout")
+    return min(10, max(1, seconds)) if type(seconds) is int else 3
+
+
 def operation_prompt(scope_note, summary, seconds):
     """Distinguish an explicit No, expiry and a failed native dialog."""
     if seconds <= 0:
         return "approval_timeout"
-    note = f"{scope_note}\n\n本步操作\n{summary}\n\n仅允许这一步？约 {int(seconds)} 秒内有效，默认否。"
+    note = f"{scope_note}\n\n本步操作\n{summary}\n\n仅允许这一步？约 {math.ceil(seconds)} 秒内有效，默认否。"
     result = u.MessageBoxTimeoutW(
         None, note, "确认本次敏感操作", 0x40000 | 0x100 | 0x30 | 4, 0, max(1, int(seconds * 1000))
     )
@@ -271,6 +339,7 @@ def watch_voice(timeout, extra):
                 return
             pending.extend(chunk)
         emit("failure", text="语音转写超时，请重试。")
+        flush_emit(timeout=1.5)
     finally:
         os._exit(2)
 
@@ -298,6 +367,20 @@ def _browser_login(extra):
     return _profile(profile)
 
 
+def _parse_amount(val) -> float:
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val) if math.isfinite(val) else 0.0
+    if isinstance(val, str):
+        try:
+            parsed = float(val.strip())
+            return parsed if math.isfinite(parsed) else 0.0
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
 def _profile(data):
     models = data.get("realtime_models")
     qwen = (
@@ -308,74 +391,63 @@ def _profile(data):
     unlock = data.get("onboarding_unlock")
     return dict(
         signed=True,
+        funnelKey=_funnel_key(data.get("email"), data.get("user_id")),
         name=data.get("display_name") or data.get("email") or "锐识",
         email=data.get("email") or "",
         realtime=qwen or data.get("realtime_available") is True,
         qwenRealtime=qwen,
-        credits=int(data.get("credits") or 0),
-        debt=int(data.get("credit_debt") or 0),
-        timedCredits=int(data.get("timed_credits") or 0),
+        credits=_parse_amount(data.get("credits")),
+        debt=_parse_amount(data.get("credit_debt")),
+        timedCredits=_parse_amount(data.get("timed_credits")),
         timedCreditsExpiresAt=str(data.get("timed_credits_expires_at") or ""),
         onboardingUnlock=unlock if isinstance(unlock, dict) else None,
     )
 
 
-_FUNNEL_LOCK = threading.Lock()
-_FUNNEL_REPORTED: set[str] = set()
-_FUNNEL_IN_FLIGHT: set[str] = set()
+def _funnel_key(email, user_id):
+    # Bind async work to the account that generated the event. Never persist a raw identifier.
+    identity = str(user_id or "").strip() or str(email or "").strip().lower()
+    return hashlib.sha256(identity.encode()).hexdigest() if identity else ""
 
 
-def _funnel_state_path():
-    return Path.home() / ".stardive" / "funnel-state.json"
-
-
-def _load_funnel_reported() -> set[str]:
-    path = _funnel_state_path()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            return {s for s in raw if isinstance(s, str)}
-    except (OSError, ValueError):
-        pass
-    return set()
-
-
-def _save_funnel_reported(stages: set[str]) -> None:
-    path = _funnel_state_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(sorted(stages), ensure_ascii=True), encoding="utf-8")
-    except OSError:
-        pass
-
-
-def _report_activation_funnel(stage: str, mode: str | None = None) -> None:
-    """Fire-and-forget, locally deduplicated privacy-safe activation funnel report."""
+def _report_activation_funnel(req):
+    """Run in the native host's dedicated one-shot process, never in the task/stop slot."""
     from freefall import raixis_auth
 
-    if stage not in raixis_auth.ACTIVATION_FUNNEL_STAGES:
-        return
-    clean_mode = mode if mode in raixis_auth.ACTIVATION_FUNNEL_MODES else None
-    with _FUNNEL_LOCK:
-        if not _FUNNEL_REPORTED:
-            _FUNNEL_REPORTED.update(_load_funnel_reported())
-        if stage in _FUNNEL_REPORTED or stage in _FUNNEL_IN_FLIGHT:
-            return
-        _FUNNEL_IN_FLIGHT.add(stage)
-
-    def _worker():
-        try:
-            raixis_auth.report_activation_funnel(stage, mode=clean_mode, timeout=5.0)
-        except Exception:
-            with _FUNNEL_LOCK:
-                _FUNNEL_IN_FLIGHT.discard(stage)
-            return
-        with _FUNNEL_LOCK:
-            _FUNNEL_IN_FLIGHT.discard(stage)
-            _FUNNEL_REPORTED.add(stage)
-            _save_funnel_reported(_FUNNEL_REPORTED)
-
-    threading.Thread(target=_worker, name=f"stardive-funnel-{stage}", daemon=True).start()
+    stage, mode = req.get("stage"), req.get("mode")
+    if not isinstance(stage, str) or stage not in raixis_auth.ACTIVATION_FUNNEL_STAGES:
+        raise Failure("无效的激活漏斗阶段。")
+    if mode is not None and (not isinstance(mode, str) or mode not in raixis_auth.ACTIVATION_FUNNEL_MODES):
+        raise Failure("无效的操作模式。")
+    try:
+        store = raixis_auth.default_store()
+        session = store.load()
+        if not session:
+            return dict(ok=False)
+        key = _funnel_key(session.email, session.user_id)
+        if not key or key != req.get("accountKey"):
+            return dict(ok=False)
+        # One marker per step avoids lost updates from concurrent short-lived processes.
+        marker = Path.home() / ".stardive" / "funnel" / key / stage
+        if not marker.is_file():
+            token = raixis_auth.get_access_token(store=store, use_env_token=False, timeout=5.0)
+            current = store.load()
+            if (
+                not token
+                or not current
+                or token != current.access_token
+                or key != _funnel_key(current.email, current.user_id)
+            ):
+                return dict(ok=False)
+            result = raixis_auth.report_activation_funnel(stage, mode=mode, access_token=token, timeout=5.0)
+            if not result["ok"] or result["stage"] != stage:
+                return dict(ok=False)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        return dict(ok=True, stage=stage, reported=True)
+    except Exception:
+        # A later occurrence may retry. Do not expose service or credential errors to the UI.
+        return dict(ok=False)
 
 
 def account(action, extra=b""):
@@ -1093,11 +1165,13 @@ class Task:
         self.trace = []
         self.problem_code = None
         self.approval_error = None
+        self.confirm_limit = confirmation_limit({})
         self.prompt_lock = threading.Lock()
         self.pending_prompt = None
         self.needs_input = False
         self.question_options = []
         self.trace_lock = threading.Lock()
+        self._trace_write_seq = 0
         self.timeline = None
         self.first_pcm = True
         self.partial_received = False
@@ -1120,23 +1194,39 @@ class Task:
             if self.timeline is not None:
                 self.timeline.add(phase, legacy=self.trace[-120:])
                 return
-            try:
-                dest = Path.home() / ".stardive" / "desktop-last.json"
-                dest.parent.mkdir(exist_ok=True)
-                tmp = dest.with_suffix(".tmp")
-                tmp.write_text(json.dumps(self.trace[-120:]), encoding="ascii")
-                # A Windows log viewer can briefly deny rename. Keep the
-                # last receipt visible even if it was reading planner_done.
-                for delay in (0, 0.015, 0.04, 0.08, 0.16):
-                    if delay:
-                        time.sleep(delay)
-                    try:
-                        tmp.replace(dest)
-                        break
-                    except PermissionError:
-                        continue
-            except OSError:
-                pass
+            self._trace_write_seq += 1
+            write_seq = self._trace_write_seq
+            snapshot = list(self.trace[-120:])
+        # Perform temp-file write and retry sleeps outside `self.trace_lock` so
+        # concurrent stdin/event threads never block behind Windows file-rename retries.
+        tmp = None
+        replaced = False
+        try:
+            dest = Path.home() / ".stardive" / "desktop-last.json"
+            dest.parent.mkdir(exist_ok=True)
+            tmp = dest.with_name(f"{dest.name}.{threading.get_ident()}.{write_seq}.tmp")
+            tmp.write_text(json.dumps(snapshot), encoding="ascii")
+            # A Windows log viewer can briefly deny rename. Keep the
+            # last receipt visible even if it was reading planner_done.
+            for delay in (0, 0.015, 0.04, 0.08, 0.16):
+                if delay:
+                    time.sleep(delay)
+                if self._trace_write_seq != write_seq:
+                    return
+                try:
+                    tmp.replace(dest)
+                    replaced = True
+                    break
+                except PermissionError:
+                    continue
+        except OSError:
+            pass
+        finally:
+            if tmp is not None and not replaced:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def finish(self, output, code, expired=False):
         for line in output.splitlines():
@@ -1323,7 +1413,11 @@ class Task:
     def begin_prompt(self, ident, msg):
         # Never run a modal message loop on the voice/event reader. The
         # server still owns the deadline, request ID and post-approval check.
-        deadline = time.monotonic() + min(60, float(msg["seconds"]))
+        seconds = float(msg["seconds"])
+        if not math.isfinite(seconds) or seconds <= 0:
+            self.reply(ident, False)
+            return
+        deadline = time.monotonic() + min(self.confirm_limit, seconds)
         cancel = threading.Event()
         with self.prompt_lock:
             pending = self.pending_prompt
@@ -1344,7 +1438,8 @@ class Task:
 
     def wait_for_prompt(self, ident, cancel, deadline, summary):
         # Preserve the preview delay, counting it against the original timeout.
-        if cancel.wait(max(0, min(0.9, deadline - time.monotonic()))) or self.cancelled.is_set():
+        remaining = max(0, deadline - time.monotonic())
+        if cancel.wait(min(0.9, remaining / 2)) or self.cancelled.is_set():
             return
         try:
             with dismissible_dialog(cancel):
@@ -1535,7 +1630,9 @@ class Task:
                         self.refusal = None
                         self.failure = ""
                         self.problem_code = None
-                        emit("live", stream=self.live_id, kind="user_turn")
+                        emit(
+                            "live", stream=self.live_id, kind="user_turn", manual_input=msg.get("manual_input") is True
+                        )
             elif event == "status" and self.live_id:
                 label = msg.get("label")
                 if label in ("Listening", "Working"):
@@ -1750,6 +1847,7 @@ class Task:
                 emit("answer", text=text, **extra)
 
     def run(self, req):
+        self.confirm_limit = confirmation_limit(req)
         self.pointer = req.get("pointer") is True
         self.timeline = Timeline("live" if req.get("op") == "live" else "task")
         if os.environ.get("STARDIVE_JOURNAL") == "1":
@@ -1834,6 +1932,7 @@ class Task:
                 raise
             self.record("account_ready")
             if self.live_id:
+                emit("live_account", signed=True, funnelKey=profile.get("funnelKey", ""))
                 text = live_route(req["speech"], profile)
                 hosted = text in ("Raixis-Qwen", "Raixis-Realtime")
                 emit("live", stream=self.live_id, kind="route", hosted=hosted)
@@ -2226,9 +2325,17 @@ def run(req, extra=b""):
         if provider not in ("raixis", "ark"):
             raise Failure("当前模型服务没有本机记忆。")
         try:
-            return Memory(provider).update(req)
-        except (OSError, ValueError):
-            raise Failure("未能更新本机记忆，请检查内容是否为空或包含敏感信息，以及本机存储权限。") from None
+            store = Memory(provider, recover=req.get("action") == "read")
+        except PermissionError:
+            raise Failure("没有权限访问本机记忆，请检查存储权限。") from None
+        except (OSError, ValueError, RecursionError):
+            raise Failure("本机记忆读取或解密失败，已保留原文件。") from None
+        try:
+            return store.snapshot() if req.get("action") == "read" else store.update(req)
+        except (OSError, RecursionError):
+            raise Failure("本机记忆保存失败，请检查存储权限后重试。") from None
+        except ValueError:
+            raise Failure("记忆内容无效、包含敏感信息或已有变动，请刷新后重试。") from None
     if op == "version_info":
         from freefall import __version__, hotfix
 
@@ -2296,13 +2403,7 @@ def run(req, extra=b""):
     if op == "diagnostic_report":
         return build_diagnostic_report(req)
     if op == "funnel":
-        from freefall import raixis_auth
-
-        stage = req.get("stage")
-        if not isinstance(stage, str) or stage not in raixis_auth.ACTIVATION_FUNNEL_STAGES:
-            raise Failure("无效的激活漏斗阶段。")
-        _report_activation_funnel(stage, mode=req.get("mode"))
-        return dict(ok=True, stage=stage)
+        return _report_activation_funnel(req)
     if op == "feedback_qr":
         return fetch_feedback_qr(req)
     if op == "screens":
@@ -2310,8 +2411,6 @@ def run(req, extra=b""):
     if op == "apps":
         return apps()
     if op == "task":
-        if req.get("provider", "raixis") == "raixis":
-            _report_activation_funnel("first_command_sent", mode=req.get("mode"))
         started = time.time()
         try:
             res = Task(extra).run(req)
@@ -2333,12 +2432,42 @@ def run(req, extra=b""):
     if op == "live":
         return Task(extra).run(req)
     if op == "voice":
+        from freefall.providers.base import ProviderError
+        from freefall.raixis_auth import RaixisAuthError
+
         timeline = Timeline("voice")
         if os.environ.get("STARDIVE_JOURNAL") == "1":
             timeline.observer = private_row
         try:
             timeline.add("recording_received")
             return transcribe_voice(req, timeline)
+        except RaixisAuthError as exc:
+            timeline.add("failed")
+            if exc.status_code == 402:
+                raise Failure("锐识积分不足，请充值后重试。") from None
+            if exc.status_code in (401, 403):
+                raise Failure("锐识登录已过期，请重新登录。") from None
+            raise Failure("锐识语音服务暂不可用，请检查网络和登录状态后重试。") from None
+        except ProviderError as exc:
+            timeline.add("failed")
+            is_raixis = req.get("speech") == "raixis" or getattr(exc, "vendor", None) == "raixis"
+            if exc.status == 402:
+                raise Failure(
+                    "锐识积分不足，请充值后重试。" if is_raixis else "语音服务余额不足（402），请检查账号余额。"
+                ) from None
+            if exc.status == 401:
+                raise Failure(
+                    "锐识登录已过期，请重新登录。" if is_raixis else "语音服务鉴权失败（401），请检查 API 密钥。"
+                ) from None
+            if exc.status == 403:
+                raise Failure(
+                    "锐识账号暂无语音权限，请检查账号状态。"
+                    if is_raixis
+                    else "语音服务拒绝访问（403），请检查账号权限。"
+                ) from None
+            if exc.status == 429:
+                raise Failure("语音请求过于频繁，请稍后重试。") from None
+            raise Failure("语音转写请求未完成，请检查网络和服务状态后重试。") from None
         except Exception:
             timeline.add("failed")
             raise
@@ -2349,143 +2478,149 @@ def run(req, extra=b""):
 
 WINDOWS_INSTALLER_NAME = "StarDive-windows-x64.exe"
 WINDOWS_PUBLISHER = "Beijing Starixs Technology Co., Ltd"
-HISTORY_LIMIT = 60
+HISTORY_LIMIT = 200
 
 
 def _history_path():
     return Path.home() / ".stardive" / "task-history.json"
 
 
-def _acquire_history_lock(fh):
-    deadline = time.monotonic() + 2.0
-    if sys.platform == "win32":
-        import msvcrt
-
-        while True:
-            try:
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                return
-            except OSError:
-                if time.monotonic() >= deadline:
-                    return
-                time.sleep(0.02)
-    else:
-        import fcntl
-
-        while True:
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return
-            except OSError:
-                if time.monotonic() >= deadline:
-                    return
-                time.sleep(0.02)
+def _history_entry(item):
+    if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not isinstance(item.get("title"), str):
+        raise ValueError("invalid history entry")
+    timestamp = item.get("startedAt", 0)
+    if type(timestamp) is not int or not 0 <= timestamp < 2**64:
+        raise ValueError("invalid history timestamp")
+    return item
 
 
-def _release_history_lock(fh):
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        pass
-
-
-class _HistoryLock:
-    def __init__(self):
-        self.fh = None
-
-    def __enter__(self):
-        lock_path = _history_path().with_suffix(".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            self.fh = lock_path.open("a+b")
-            _acquire_history_lock(self.fh)
-        except OSError:
-            self.fh = None
-        return self
-
-    def __exit__(self, *_):
-        if self.fh is not None:
-            _release_history_lock(self.fh)
-            try:
-                self.fh.close()
-            except OSError:
-                pass
-            self.fh = None
-
-
-def _load_history():
-    path = _history_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (OSError, ValueError):
+def _load_history(raw):
+    if raw is None:
         return []
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("invalid history")
+    return [_history_entry(item) for item in data]
 
 
-def _save_history(entries):
+def _save_history(entries, expected=None):
+    from freefall.server import windows_storage as storage
+
+    storage.replace(
+        _history_path(), json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2).encode(), expected
+    )
+
+
+def _pending_history(directory):
+    # Old random names have no ordering information. Replay those first.
+    legacy, ordered = [], []
+    for file in directory.iterdir():
+        if file.name.startswith(".task-pending-") and file.suffix == ".json":
+            (ordered if file.name.startswith(".task-pending-v2-") else legacy).append(file)
+    return sorted(legacy, key=lambda p: p.name) + sorted(ordered, key=lambda p: p.name)
+
+
+def _stage_history(entry):
+    from freefall.server import windows_storage as storage
+
+    directory = _history_path().parent
+    storage.prepare(directory)
+    files = _pending_history(directory)
+    seq = 1
+    if files and files[-1].name.startswith(".task-pending-v2-"):
+        seq += int(files[-1].name.split("-")[3])
+    pending = directory / f".task-pending-v2-{seq:020}-{entry['id']}.json"
+    storage.replace(pending, json.dumps(entry, ensure_ascii=False).encode())
+
+
+def _history_transaction(action, new=None):
+    from freefall.server import windows_storage as storage
+
     path = _history_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, prefix=".task-history-", suffix=".tmp", delete=False
-        ) as fh:
-            tmp = Path(fh.name)
-            fh.write(json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2))
-        os.replace(tmp, path)
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+    with storage.locked(path) as snapshot:
+        items = _load_history(snapshot)
+        files = _pending_history(path.parent)
+        if action == "clear":
+            if files:
+                raise Failure("有待恢复的任务记录，请先刷新，核对后再清空。")
+            _save_history([], snapshot)
+            return []
+        by_id = {item["id"]: item for item in items}
+        additions = []
+        pending = []
+        for file in files:
+            raw = storage.read_existing(file)
+            if raw is None:
+                raise OSError("missing pending history")
+            item = _history_entry(json.loads(raw.decode("utf-8")))
+            # Use a stable alternate id if the payload differs. A crash after
+            # commit but before cleanup must not insert the same delta twice.
+            alternate = f"{item['id']}~{file.stem}"
+            if alternate in by_id or (item["id"] in by_id and by_id[item["id"]] != item):
+                item["id"] = alternate
+            if item["id"] not in by_id:
+                additions.append(item)
+                by_id[item["id"]] = item
+            elif by_id[item["id"]] != item:
+                raise ValueError("conflicting recovered history")
+            pending.append((file, raw))
+        if new is not None:
+            additions.append(new)
+        if additions:
+            # The file itself is newest-first. Wall time is for display only.
+            items = (additions[::-1] + items)[:HISTORY_LIMIT]
+            _save_history(items, snapshot)
+        for file, raw in pending:
+            if storage.read_existing(file) == raw:
+                file.unlink()
+        return items
 
 
 def record_history_entry(req, *, status, result, started):
-    try:
-        from freefall.redact import redact
+    import uuid
 
-        title = redact(str(req.get("text") or "").strip())[:200]
-        if not title:
-            return
-        entry = dict(
-            id=f"{int(started * 1000)}-{os.getpid()}",
-            title=title,
-            status=status,
-            mode=str(req.get("mode") or "drive"),
-            provider=str(req.get("provider") or "raixis"),
-            scope=str(req.get("label") or req.get("scope") or ""),
-            result=redact(str(result or "").strip())[:600],
-            startedAt=int(started * 1000),
-            durationMs=max(0, int((time.time() - started) * 1000)),
-        )
-        with _HistoryLock():
-            items = _load_history()
-            items.insert(0, entry)
-            _save_history(items)
-    except Exception:
-        pass
+    from freefall.redact import redact
+
+    title = redact(str(req.get("text") or "").strip())[:200]
+    if not title:
+        return
+    entry = dict(
+        id=uuid.uuid4().hex,
+        title=title,
+        status=status,
+        mode=str(req.get("mode") or "drive"),
+        provider=str(req.get("provider") or "raixis"),
+        scope=str(req.get("label") or req.get("scope") or ""),
+        result=redact(str(result or "").strip())[:600],
+        startedAt=int(started * 1000),
+        durationMs=max(0, int((time.time() - started) * 1000)),
+    )
+    try:
+        _history_transaction("append", entry)
+    except (OSError, ValueError, RecursionError):
+        # This bridge exits after each task. Preserve only the delta for retry.
+        try:
+            _stage_history(entry)
+        except (OSError, ValueError):
+            emit("status", text="任务记录未保存，请检查存储权限。")
+        else:
+            emit("status", text="任务记录已暂存，恢复访问后请刷新任务记录。")
 
 
 def handle_history(req):
     action = req.get("action") or "list"
-    if action == "clear":
-        try:
-            with _HistoryLock():
-                _save_history([])
-        except OSError:
-            raise Failure("无法清空任务记录，请检查本机存储权限。") from None
-        return dict(items=[])
-    if action == "list":
-        with _HistoryLock():
-            return dict(items=_load_history())
-    raise Failure("不支持的任务记录操作。")
+    if action not in ("list", "clear"):
+        raise Failure("不支持的任务记录操作。")
+    try:
+        return dict(items=_history_transaction(action))
+    except PermissionError:
+        raise Failure("没有权限访问任务记录，请检查本机存储权限后刷新。") from None
+    except TimeoutError:
+        raise Failure("任务记录正在使用中，请稍后刷新。") from None
+    except (ValueError, RecursionError):
+        raise Failure("任务记录格式异常，已保留原文件。") from None
+    except OSError:
+        raise Failure("任务记录读写失败，请稍后刷新。") from None
 
 
 def _verify_windows_installer(file_path, expected_version):
@@ -3021,7 +3156,38 @@ def transcribe_voice(req, timeline):
             text = clean_transcript(asyncio.run(recognizer(model).transcribe(pcm, 24000)))
         else:
             text = clean_transcript(asyncio.run(transcribe(model, pcm)))
-    except Exception:
+    except Exception as exc:
+        from freefall.providers.base import ProviderError
+        from freefall.raixis_auth import RaixisAuthError
+
+        if isinstance(exc, RaixisAuthError):
+            if exc.status_code == 402:
+                raise Failure("锐识积分不足，请充值后重试。") from None
+            if exc.status_code in (401, 403):
+                raise Failure("锐识登录已过期，请重新登录。") from None
+            raise Failure("锐识语音服务暂不可用，请检查网络和登录状态后重试。") from None
+        if isinstance(exc, ProviderError):
+            if exc.status == 402:
+                raise Failure(
+                    "锐识积分不足，请充值后重试。"
+                    if model == RAIXIS_SEED
+                    else "语音服务余额不足（402），请检查账号余额。"
+                ) from None
+            if exc.status == 401:
+                raise Failure(
+                    "锐识登录已过期，请重新登录。"
+                    if model == RAIXIS_SEED
+                    else "语音服务鉴权失败（401），请检查 API 密钥。"
+                ) from None
+            if exc.status == 403:
+                raise Failure(
+                    "锐识账号暂无语音权限，请检查账号状态。"
+                    if model == RAIXIS_SEED
+                    else "语音服务拒绝访问（403），请检查账号权限。"
+                ) from None
+            if exc.status == 429:
+                raise Failure("语音请求过于频繁，请稍后重试。") from None
+            raise Failure("语音转写请求未完成，请检查网络和服务状态后重试。") from None
         if model == "whisper-local":
             raise Failure("本机 Whisper 转写失败，请检查 127.0.0.1:8178 上的语音服务。") from None
         raise
@@ -3070,5 +3236,7 @@ if __name__ == "__main__":
             emit("failure", text=f"语音服务异常（{detail}），请重试。")
         else:
             emit("failure", text="本机操作失败，请检查运行环境和权限。")
+    # Drain queued stdout lines (especially the terminal result/failure) before os._exit(0).
+    flush_emit()
     # A daemon may be blocked in stdin.readline at interpreter shutdown.
     os._exit(0)

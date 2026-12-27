@@ -116,3 +116,52 @@ def test_cli_funnel_subcommand_json(monkeypatch, capsys):
     assert captured == [("permissions_granted", "background")]
     parsed = json.loads(capsys.readouterr().out)
     assert parsed == {"ok": True, "stage": "permissions_granted", "recorded": True}
+
+
+def test_windows_bridge_funnel_waits_for_completion_and_deduplicates(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    bridge_path = root / "clients" / "windows-app" / "bridge.py"
+    # Provide a minimal stub for Windows-only `native` so bridge.py can be imported on macOS/Linux.
+    fake_native = types.ModuleType("native")
+    for name in ("apps", "dismissible_dialog", "focus_bound_app", "prepare_bound_app", "screens", "u"):
+        setattr(fake_native, name, object())
+    monkeypatch.setitem(sys.modules, "native", fake_native)
+    spec = importlib.util.spec_from_file_location("win_bridge_funnel_test", bridge_path)
+    assert spec is not None and spec.loader is not None
+    bridge = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bridge)
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    session = types.SimpleNamespace(user_id="123", email=None, access_token="fixture")
+    monkeypatch.setattr(raixis_auth, "default_store", lambda: types.SimpleNamespace(load=lambda: session))
+    monkeypatch.setattr(raixis_auth, "get_access_token", lambda **kw: session.access_token)
+    key = bridge._profile({"user_id": session.user_id})["funnelKey"]
+    req = {"op": "funnel", "stage": "share_selected", "mode": "drive", "accountKey": key}
+
+    calls: list[tuple[str, str | None]] = []
+
+    def slow_report(stage: str, *, mode: str | None = None, timeout: float = 5.0, **kwargs):
+        time.sleep(0.05)
+        calls.append((stage, mode))
+        return {"ok": True, "stage": stage, "recorded": True}
+
+    monkeypatch.setattr(raixis_auth, "report_activation_funnel", slow_report)
+
+    res1 = bridge.run(req)
+    assert res1 == {"ok": True, "stage": "share_selected", "reported": True}
+    assert calls == [("share_selected", "drive")]
+    assert (tmp_path / ".stardive" / "funnel" / key / "share_selected").read_bytes() == b""
+
+    # Second call for the same stage is deduplicated without hitting network again.
+    res2 = bridge.run(req)
+    assert res2 == {"ok": True, "stage": "share_selected", "reported": True}
+    assert calls == [("share_selected", "drive")]
+
+    # Verify Tauri main.rs allows `funnel` without claiming the exclusive global task slot.
+    main_rs = (root / "clients/windows-app/src-tauri/src/main.rs").read_text(encoding="utf-8")
+    assert main_rs.count('| "funnel"') >= 2

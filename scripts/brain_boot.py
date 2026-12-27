@@ -109,18 +109,35 @@ def _load_active(patch_root: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _save_active(patch_root: Path, data: dict) -> None:
-    active_path = patch_root / "active.json"
+def _save_json_atomic(patch_root: Path, filename: str, data: dict) -> None:
+    target = patch_root / filename
     try:
         patch_root.mkdir(parents=True, exist_ok=True)
         raw = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        with tempfile.NamedTemporaryFile(dir=patch_root, prefix=".active-", suffix=".tmp", delete=False) as fh:
+        with tempfile.NamedTemporaryFile(dir=patch_root, prefix=f".{filename}-", suffix=".tmp", delete=False) as fh:
             fh.write(raw)
             tmp_name = fh.name
         try:
-            os.replace(tmp_name, active_path)
+            if os.name != "nt":
+                os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, target)
         finally:
             Path(tmp_name).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _save_active(patch_root: Path, data: dict) -> None:
+    _save_json_atomic(patch_root, "active.json", data)
+
+
+def _save_runtime(patch_root: Path, data: dict) -> None:
+    _save_json_atomic(patch_root, "runtime.json", data)
+
+
+def _clear_active(patch_root: Path) -> None:
+    try:
+        (patch_root / "active.json").unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -148,11 +165,18 @@ def select_overlay(patch_root: Path, bundled_version: str, deps_sha256: str) -> 
     return overlay, active
 
 
-def _record_patch_failure(patch_root: Path, active: dict) -> None:
+def _record_patch_failure(patch_root: Path, active: dict) -> int:
+    raw = active.get("failures", 0)
+    prev = raw if isinstance(raw, int) and not isinstance(raw, bool) else MAX_FAILURES
+    failures = prev + 1
+    if failures >= MAX_FAILURES:
+        _clear_active(patch_root)
+        return failures
     updated = dict(active)
-    updated["failures"] = int(active.get("failures", 0)) + 1
+    updated["failures"] = failures
     updated["healthy"] = False
     _save_active(patch_root, updated)
+    return failures
 
 
 def _clear_freefall_modules() -> None:
@@ -244,25 +268,68 @@ def main(argv: list[str] | None = None) -> int:
             if marker.is_file() and marker.read_text(encoding="ascii").strip() != "opensource":
                 os.environ["STARDIVE_EDITION"] = "official"
         overlay_str = str(overlay)
+        patch_version = str(active["patch_version"])
         sys.path.insert(0, overlay_str)
-        os.environ["STARDIVE_PATCH_VERSION"] = str(active["patch_version"])
+        os.environ["STARDIVE_PATCH_VERSION"] = patch_version
+        os.environ.pop("STARDIVE_PATCH_FALLBACK", None)
+        _save_runtime(
+            root,
+            {
+                "schema": 1,
+                "pid": os.getpid(),
+                "patch_version": patch_version,
+                "fallback": False,
+                "fallback_from": None,
+                "rolled_back": False,
+                "to_version": None,
+            },
+        )
         try:
             return _dispatch(mode, target, rest)
         except (ImportError, SyntaxError) as exc:
             # Immediate safe fallback if a newly applied hotfix cannot even import.
-            _record_patch_failure(root, active)
+            failures = _record_patch_failure(root, active)
+            rolled_back = failures >= MAX_FAILURES
             if overlay_str in sys.path:
                 sys.path.remove(overlay_str)
             os.environ.pop("STARDIVE_PATCH_VERSION", None)
+            os.environ["STARDIVE_PATCH_FALLBACK"] = patch_version
+            _save_runtime(
+                root,
+                {
+                    "schema": 1,
+                    "pid": os.getpid(),
+                    "patch_version": None,
+                    "fallback": True,
+                    "fallback_from": patch_version,
+                    "rolled_back": rolled_back,
+                    "to_version": active.get("base_version") if rolled_back else None,
+                },
+            )
             _clear_freefall_modules()
+            rollback_note = " (rolled back active hotfix)" if rolled_back else ""
             sys.stderr.write(
-                f"note: StarDive brain hotfix {active['patch_version']} failed to load ({type(exc).__name__}); "
-                "falling back to bundled brain\n"
+                f"note: StarDive brain hotfix {patch_version} failed to load ({type(exc).__name__}); "
+                f"falling back to bundled brain{rollback_note}\n"
             )
             sys.stderr.flush()
             return _dispatch(mode, target, rest)
 
     os.environ.pop("STARDIVE_PATCH_VERSION", None)
+    os.environ.pop("STARDIVE_PATCH_FALLBACK", None)
+    if not no_patch and (root / "active.json").is_file():
+        _save_runtime(
+            root,
+            {
+                "schema": 1,
+                "pid": os.getpid(),
+                "patch_version": None,
+                "fallback": True,
+                "fallback_from": None,
+                "rolled_back": False,
+                "to_version": None,
+            },
+        )
     return _dispatch(mode, target, rest)
 
 

@@ -15,8 +15,10 @@ use windows::core::{GUID, PWSTR, w};
 
 use crate::frame::{Bgra, to_bgr24};
 
-/// Same quality as the macOS client's frames.
+/// Same quality as the macOS client's cruise frames.
 pub const QUALITY: f32 = 0.7;
+/// Same quality as the macOS client's on-demand `frame.inspect` snapshots.
+pub const INSPECT_QUALITY: f32 = 0.9;
 
 pub struct Jpeg {
     factory: IWICImagingFactory,
@@ -35,6 +37,11 @@ impl Jpeg {
     }
 
     pub fn encode(&self, img: &Bgra) -> Result<Vec<u8>, String> {
+        self.encode_with_quality(img, QUALITY)
+    }
+
+    pub fn encode_with_quality(&self, img: &Bgra, quality: f32) -> Result<Vec<u8>, String> {
+        let quality = quality.clamp(0.1, 1.0);
         let (stride, rows) = to_bgr24(img);
         // SAFETY: every pointer below is valid for its call; COM objects are
         // released when they drop.
@@ -61,7 +68,7 @@ impl Jpeg {
                     Anonymous: VARIANT_0 {
                         Anonymous: ManuallyDrop::new(VARIANT_0_0 {
                             vt: VT_R4,
-                            Anonymous: VARIANT_0_0_0 { fltVal: QUALITY },
+                            Anonymous: VARIANT_0_0_0 { fltVal: quality },
                             ..Default::default()
                         }),
                     },

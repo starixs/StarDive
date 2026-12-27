@@ -686,9 +686,12 @@ def candidate_text(c: dict) -> str:
     return " ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id", "value"))
 
 
+def _visible_name(c: dict) -> str:
+    return next((c[k] for k in ("title", "label", "placeholder", "id") if c.get(k)), "")
+
+
 def describe(c: dict) -> str:
-    name = next((c[k] for k in ("title", "label", "placeholder", "id") if c.get(k)), "")
-    return f"{c.get('role', '')} '{name}'".strip()
+    return f"{c.get('role', '')} '{_visible_name(c)}'".strip()
 
 
 def score_candidate(target_words: list[str], roles: set[str] | None, c: dict, *, labels_only: bool = False) -> float:
@@ -1306,8 +1309,12 @@ class Resolver:
             return None
         # Reading order, numbered, so "second" and "below X" are answerable.
         usable.sort(key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0)))
+        # Escape the visible name with repr so a name holding a quote
+        # ("Client's copy") or an empty name (a value-only field) still parses
+        # back unambiguously; the full option stays the answer key.
         options = [
-            f"{i + 1}. {describe(c)}" + (f" = {c['value'][:40]!r}" if c.get("value") else "")
+            f"{i + 1}. {c.get('role', '')} {_visible_name(c)!r}".strip()
+            + (f" = {c['value'][:40]!r}" if c.get("value") else "")
             for i, c in enumerate(usable)
         ]
         options.append("none of these")

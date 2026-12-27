@@ -323,3 +323,38 @@ def test_hosted_proxy_policy(gateway, monkeypatch, base, expected):
             await adapter.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "exc,expected_stop,hint",
+    [
+        (ConnectionClosedError(Close(4401, "tok"), None, None), True, "登录"),
+        (ConnectionClosedError(Close(4402, "tok"), None, None), True, "积分"),
+        (ConnectionClosedError(Close(4403, "tok"), None, None), True, "开通"),
+        (ConnectionClosedError(Close(4422, "tok"), None, None), True, "安全审核"),
+        (InvalidStatus(SimpleNamespace(status_code=402)), True, "积分"),
+        (wire.HostedError("请先登录锐识账号。", status_code=401), True, "登录"),
+        (ConnectionClosedError(Close(4503, "tok"), None, None), False, ""),
+    ],
+)
+def test_connected_duplex_stops_mic_unconditionally_on_fatal_hosted_errors(gateway, exc, expected_stop, hint):
+    g = gateway
+
+    async def run():
+        await g.s.live_start(SPEC)
+        agent = g.s.live
+        assert agent is not None and agent.duplex is not None
+        agent.duplex.connected = True
+        agent.duplex.report_dial_failure(exc)
+        if expected_stop:
+            assert agent.duplex.disconnect is not None
+            await asyncio.wait_for(agent.duplex.disconnect, 2)
+            assert g.s.live is None
+            assert g.client.states[-1]["on"] is False
+            assert hint in (g.client.states[-1].get("error") or "")
+        else:
+            assert agent.duplex.disconnect is None
+            assert g.s.live is agent
+            await g.s.live_stop()
+
+    asyncio.run(run())

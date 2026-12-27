@@ -4084,10 +4084,18 @@ public final class ClientSession {
             if sem.wait(timeout: .now() + .milliseconds(150)) == .success {
                 laterReleased = releaseBox.get()
             } else {
-                // `work` is blocked on a slow external IPC: release held state immediately
-                // without freezing the main UI thread. `Executor.releaseAll()` clears held
-                // atomically so the queued release later becomes a safe no-op.
-                laterReleased = exec.releaseAll()
+                // `work` is blocked on a slow external IPC or holding `Executor.postLock`.
+                // Never call `exec.releaseAll()` synchronously on the main thread: take
+                // held state under `stateLock` only and post releases asynchronously on
+                // `emergencyReleaseQueue` with a short bounded wait.
+                let releasePlan = exec.takeHeldForRelease()
+                let fallbackHandle = EmergencyReleaseHandle(initialNames: releasePlan.names)
+                emergencyReleaseQueue.async {
+                    exec.postRelease(releasePlan)
+                    let extra = exec.releaseAll()
+                    fallbackHandle.complete(extra: extra)
+                }
+                laterReleased = fallbackHandle.waitBounded(timeoutMs: 50)
             }
             released = preReleased + laterReleased
         }

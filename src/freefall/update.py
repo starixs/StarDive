@@ -730,6 +730,31 @@ def _find(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[b
     return Found(m, asset, feed.download_base + f"/{feed.repo}/releases/tag/{tag}")
 
 
+def _find_direct_channel(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[bytes], timeout: float):
+    """Fallback to `<direct_base>/channels/<platform>/stardive-update.json` when the root
+    manifest is a single-platform release (e.g. macOS-only) that omitted `platform`."""
+    if not feed.direct_base or platform not in PLATFORMS:
+        return None
+    chan_base = f"{feed.direct_base}/channels/{platform}"
+    try:
+        manifest_raw = fetch(feed, f"{chan_base}/{MANIFEST_NAME}", MAX_MANIFEST_BYTES, timeout=timeout)
+        sig = fetch(feed, f"{chan_base}/{SIGNATURE_NAME}", MAX_SIGNATURE_BYTES, timeout=timeout)
+    except UpdateError as exc:
+        if exc.status in (403, 404):
+            return None
+        raise
+    verify_signature(manifest_raw, sig, keys)
+    m = parse_manifest(manifest_raw)
+    if parse_version(m.version) <= current:
+        return {"status": "up_to_date", "message": "StarDive is up to date."}
+    asset = m.assets.get(platform)
+    if asset is None:
+        return None
+    if feed.scheme == "https" and m.notes_url and urlsplit(m.notes_url).scheme != "https":
+        raise UpdateError("The update's manifest is not valid, so the update was refused (notes_url).")
+    return Found(m, asset, m.notes_url or feed.releases_page)
+
+
 def _find_direct(feed: Feed, current: tuple[int, int, int], platform: str, keys: list[bytes], timeout: float):
     """Fetch and verify stardive-update.json + .sig from a direct static mirror."""
     manifest_raw = fetch(feed, feed.asset_url("", MANIFEST_NAME), MAX_MANIFEST_BYTES, timeout=timeout)
@@ -740,6 +765,9 @@ def _find_direct(feed: Feed, current: tuple[int, int, int], platform: str, keys:
         return {"status": "up_to_date", "message": "StarDive is up to date."}
     asset = m.assets.get(platform)
     if asset is None:
+        channel_found = _find_direct_channel(feed, current, platform, keys, timeout)
+        if channel_found is not None:
+            return channel_found
         return {
             "status": "no_build",
             "version": m.version,
@@ -1169,7 +1197,11 @@ def cmd_update(args) -> int:
             if getattr(args, "clear", False):
                 out = hotfix.clear_patch(patch_root=patch_root)
             else:
-                out = hotfix.record_health(patch_root=patch_root, ok=bool(getattr(args, "ok", False)))
+                out = hotfix.record_health(
+                    patch_root=patch_root,
+                    ok=bool(getattr(args, "ok", False)),
+                    patch_version=getattr(args, "patch_version", None),
+                )
         else:
             raise UpdateError(f"Unknown update subcommand: {args.update_cmd}")
     except UpdateError as exc:
@@ -1243,4 +1275,5 @@ def add_parser(sub) -> None:
             grp.add_argument("--ok", action="store_true", help="mark active hotfix as healthy")
             grp.add_argument("--failed", action="store_true", help="record a startup failure (rolls back after 2)")
             grp.add_argument("--clear", action="store_true", help="deactivate active hotfix immediately")
+            sp.add_argument("--patch-version", default=None, help="expected hotfix patch version running in the brain")
         sp.set_defaults(func=cmd_update)

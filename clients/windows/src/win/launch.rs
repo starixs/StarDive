@@ -85,6 +85,7 @@ fn is_default_browser_path(path: &str) -> bool {
 }
 
 fn check(epoch: LaunchEpoch) -> Result<(), String> {
+    super::interrupt::check()?;
     let Some((input, motion)) = monitor::motion_epoch() else {
         return Err("input: stopped".into());
     };
@@ -118,8 +119,8 @@ fn desktop_image(registered: &str, running: &str) -> bool {
         .all(|p| p.symlink_metadata().is_ok_and(|m| m.file_attributes() & 0x400 == 0))
 }
 
-fn foreground_matches(h: HWND, app: &App, activated: Option<u32>) -> bool {
-    if h.0.is_null() || !input::in_scope(h) {
+fn foreground_matches(h: HWND, app: &App, activated: Option<u32>, display_spec: Option<&str>) -> bool {
+    if h.0.is_null() || !input::in_scope_for(h, display_spec) {
         return false;
     }
     let pid = probe::owner_of(h).0;
@@ -149,7 +150,7 @@ fn activation_window(matches: &[(isize, u32)], pid: u32, before: &[isize]) -> Op
 }
 
 // Read-only snapshot after the deadline. Never promote or retry a window here.
-fn desktop_timeout(path: &str) {
+fn desktop_timeout(path: &str, display_spec: Option<&str>) {
     let mut state = "open_no_matching_window";
     for w in probe::raw_windows() {
         if w.tool || !probe::image_path(w.pid).is_some_and(|v| desktop_image(path, &v)) {
@@ -162,7 +163,7 @@ fn desktop_timeout(path: &str) {
             continue;
         }
         let h = probe::hwnd(w.hwnd);
-        if !input::in_scope(h) {
+        if !input::in_scope_for(h, display_spec) {
             state = "open_scope_mismatch";
             continue;
         }
@@ -210,7 +211,7 @@ fn desktop_windows(path: &str) -> Vec<crate::winlist::RawWindow> {
 
 // Only a unique, visible shell button on the selected monitor may wake an
 // installed app. Never scan the desktop or retry an uncertain Invoke.
-fn shell_button(name: &str, epoch: LaunchEpoch) -> Result<bool, String> {
+fn shell_button(name: &str, epoch: LaunchEpoch, display_spec: Option<&str>) -> Result<bool, String> {
     use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
@@ -243,7 +244,7 @@ fn shell_button(name: &str, epoch: LaunchEpoch) -> Result<bool, String> {
                 )
         }) {
             let h = probe::hwnd(w.hwnd);
-            if !trusted(w.pid) || !input::in_scope(h) {
+            if !trusted(w.pid) || !input::in_scope_for(h, display_spec) {
                 continue;
             }
             let Ok(items) = uia
@@ -271,7 +272,7 @@ fn shell_button(name: &str, epoch: LaunchEpoch) -> Result<bool, String> {
         let Ok(pattern) = e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) else {
             return Ok(false);
         };
-        if !input::in_scope(h)
+        if !input::in_scope_for(h, display_spec)
             || probe::pid_of(h) != pid
             || !trusted(pid)
             || !e.CurrentName().is_ok_and(|n| n == name)
@@ -281,13 +282,14 @@ fn shell_button(name: &str, epoch: LaunchEpoch) -> Result<bool, String> {
         }
         check(epoch)?;
         mark("open_shell_invoke");
+        super::interrupt::check()?;
         pattern.Invoke().map_err(|_| "focus_unverified".to_string())?;
         Ok(true)
     }
 }
 
-fn wake_from_shell(name: &str, epoch: LaunchEpoch) -> Result<bool, String> {
-    let invoked = shell_button(name, epoch)?;
+fn wake_from_shell(name: &str, epoch: LaunchEpoch, display_spec: Option<&str>) -> Result<bool, String> {
+    let invoked = shell_button(name, epoch, display_spec)?;
     check(epoch)?;
     if !invoked && std::env::var("STARDIVE_GATEWAY_MIC").as_deref() == Ok("1") {
         mark("open_needs_location");
@@ -301,11 +303,17 @@ fn request_focus(h: HWND) {
     // SAFETY: callers verified the matching HWND and checked the motion epoch.
     unsafe {
         if IsIconic(h).as_bool() {
+            if super::interrupt::check().is_err() {
+                return;
+            }
             mark(if ShowWindowAsync(h, SW_RESTORE).as_bool() {
                 "open_restore_queued"
             } else {
                 "open_restore_failed"
             });
+        }
+        if super::interrupt::check().is_err() {
+            return;
         }
         mark(if SetForegroundWindow(h).as_bool() {
             "open_focus_accepted"
@@ -321,6 +329,7 @@ pub(super) struct Activation {
     start: u64,
     app: App,
     activated: Option<u32>,
+    display_spec: Option<String>,
 }
 
 impl Activation {
@@ -335,7 +344,7 @@ impl Activation {
                 "minimized"
             } else if !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool() {
                 "hidden"
-            } else if !foreground_matches(h, &self.app, self.activated) {
+            } else if !foreground_matches(h, &self.app, self.activated, self.display_spec.as_deref()) {
                 "unknown"
             } else if GetForegroundWindow() == h {
                 "foreground"
@@ -346,8 +355,8 @@ impl Activation {
     }
 }
 
-pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, String> {
-    if !desktop || std::env::var_os("STARDIVE_DISPLAY").is_none() {
+pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) -> Result<Option<Activation>, String> {
+    if !desktop || display_spec.is_none() {
         return Err("off_target_window".into());
     }
     let (input, motion) = monitor::motion_epoch().ok_or("input: stopped")?;
@@ -375,7 +384,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                     mark("open_ambiguous");
                     return Err("ambiguous_app".into());
                 }
-                if !foreground_matches(h, &app, None) {
+                if !foreground_matches(h, &app, None, display_spec) {
                     mark("open_candidate_rejected");
                     return Err("off_target_window".into());
                 }
@@ -392,7 +401,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                     return Err("ambiguous_app".into());
                 }
                 let start = probe::start_time(w.pid).ok_or("off_target_window")?;
-                if !input::on_selected_display(h, None)
+                if !input::on_selected_display_for(h, None, display_spec)
                     || probe::pid_of(h) != w.pid
                     || !probe::image_path(w.pid).is_some_and(|v| desktop_image(path, &v))
                     || !named_main(w, name, path)
@@ -403,6 +412,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                 check(epoch)?;
                 mark("open_hidden_main");
                 // SAFETY: unique catalog-matched main window on the selected monitor.
+                super::interrupt::check()?;
                 if !unsafe { ShowWindowAsync(h, if w.iconic { SW_RESTORE } else { SW_SHOW }) }.as_bool() {
                     mark("open_restore_failed");
                     return Err("focus_unverified".into());
@@ -413,8 +423,8 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                 && !is_default_browser_path(path)
                 && windows
                     .iter()
-                    .any(|w| !w.visible && input::on_selected_display(probe::hwnd(w.hwnd), None))
-                && wake_from_shell(name, epoch)?
+                    .any(|w| !w.visible && input::on_selected_display_for(probe::hwnd(w.hwnd), None, display_spec))
+                && wake_from_shell(name, epoch, display_spec)?
             {
                 mark("open_shell_checked");
             } else {
@@ -450,6 +460,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
+                super::interrupt::check()?;
                 let _child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
                 mark("open_spawned");
             }
@@ -463,6 +474,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                     CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
                         .map_err(|_| "unsupported_app")?;
                 check(epoch)?;
+                super::interrupt::check()?;
                 activated = Some(
                     manager
                         .ActivateApplication(&HSTRING::from(id.as_str()), PCWSTR::null(), AO_NONE)
@@ -478,7 +490,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
         check(epoch)?;
         // SAFETY: read-only query. No launch retry on timeout or focus refusal.
         let front = unsafe { GetForegroundWindow() };
-        if foreground_matches(front, &app, activated)
+        if foreground_matches(front, &app, activated, display_spec)
             && restored.is_none_or(|(pid, start)| probe::pid_of(front) == pid && probe::start_time(pid) == Some(start))
             && unsafe { !IsIconic(front).as_bool() && GetForegroundWindow() == front }
         {
@@ -491,6 +503,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                 start,
                 app,
                 activated,
+                display_spec: display_spec.map(str::to_owned),
             }));
         }
         // A tray restore or launcher can produce a new HWND without taking focus.
@@ -506,7 +519,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                 ambiguous = visible.next().is_some();
                 let h = probe::hwnd(w.hwnd);
                 if !ambiguous
-                    && foreground_matches(h, &app, None)
+                    && foreground_matches(h, &app, None, display_spec)
                     && restored.is_none_or(|(pid, start)| w.pid == pid && probe::start_time(pid) == Some(start))
                 {
                     check(epoch)?;
@@ -523,7 +536,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
             let candidates: Vec<_> = probe::raw_windows()
                 .into_iter()
                 .filter(|w| w.visible && !w.tool && !w.cloaked)
-                .filter(|w| foreground_matches(probe::hwnd(w.hwnd), &app, activated))
+                .filter(|w| foreground_matches(probe::hwnd(w.hwnd), &app, activated, display_spec))
                 .map(|w| (w.hwnd, probe::owner_of(probe::hwnd(w.hwnd)).0))
                 .collect();
             ambiguous = candidates.len() > 1;
@@ -531,7 +544,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                 ambiguous = false;
                 let h = probe::hwnd(raw);
                 check(epoch)?;
-                if !foreground_matches(h, &app, activated) {
+                if !foreground_matches(h, &app, activated, display_spec) {
                     return Err("focus_unverified".into());
                 }
                 requested = true;
@@ -543,7 +556,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
             if let App::Desktop(path) = &app
                 && std::env::var("STARDIVE_TIMELINE").as_deref() == Ok("1")
             {
-                desktop_timeout(path);
+                desktop_timeout(path, display_spec);
             }
             if ambiguous {
                 mark("open_ambiguous");
@@ -575,7 +588,8 @@ mod tests {
         let binding = probe::start_time(pid).unwrap();
         eprintln!("original visible={} minimized={}", main.visible, main.iconic);
         let start = Instant::now();
-        let status = activate(&name, true).map(|_| ());
+        let env_display = std::env::var("STARDIVE_DISPLAY").ok();
+        let status = activate(&name, true, env_display.as_deref()).map(|_| ());
         std::thread::sleep(Duration::from_millis(160));
         // SAFETY: read-only verification of the actual foreground process.
         let front = unsafe { GetForegroundWindow() };

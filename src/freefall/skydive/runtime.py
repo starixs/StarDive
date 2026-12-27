@@ -118,6 +118,7 @@ class SkydiveRuntime:
         self._dispatch_allowed.set()
         self._pending: asyncio.Future[str | None] | None = None
         self._bg_writes: list[asyncio.Task[Any]] = []
+        self._write_lock = asyncio.Lock()
 
     @property
     def waiting_for_screen(self) -> bool:
@@ -190,223 +191,226 @@ class SkydiveRuntime:
         observe_steps = 0
         step_idx = 0
 
-        while True:
-            if action_steps >= self.max_steps or step_idx >= self.max_steps + self.max_observe_steps:
-                result.final_status = "max_steps"
-                break
-            if self._cancel_event.is_set():
-                result.final_status = "cancelled"
-                break
-
-            frame = await self.env.capture_frame(tier=next_tier)
-            if self._cancel_event.is_set():
-                result.final_status = "cancelled"
-                break
-            if step_idx == 0:
-                progress.seed_initial_state(frame.jpeg)
-            review_hint = progress.next_hint(frame.jpeg) if self.stall_limit > 0 else ""
-            if self.stall_limit > 0 and progress.consume_inspect_flag():
-                next_tier = "inspect"
-            else:
-                next_tier = "cruise"
-            cursor = self.env.current_cursor_norm()
-            wav = pcm16_to_wav(pending_pcm) if pending_pcm else None
-
-            turn_rec = self.context.start_turn(
-                user_text=pending_text,
-                frame=frame,
-                audio_wav=wav,
-                cursor_norm=cursor,
-                sei_note=review_hint,
-                receipt=last_receipt_str,
-                recalled_frame=recalled_frame,
-            )
-            recalled_frame = None
-            # Consume initial utterance on step 1; subsequent self-driven steps carry receipts + new frames.
-            step_user_text = pending_text
-            step_audio_pcm = pending_pcm
-            pending_text = ""
-            pending_pcm = None
-
-            parser = DSLStreamParser()
-            stream_events: list[StreamActionEvent] = []
-            commands: list[ActionCommand] = []
-            receipts: list[ExecReceipt] = []
-            raw_chunks: list[str] = []
-            t_step0 = time.monotonic()
-            first_action_ms: float | None = None
-            terminal_status: str | None = None
-            terminal_text = ""
-            observe = False
-
-            async def consume(
-                events,
-                *,
-                frame=frame,
-                t_step0=t_step0,
-                stream_events=stream_events,
-                commands=commands,
-                receipts=receipts,
-            ):
-                nonlocal first_action_ms, next_tier, recalled_frame, terminal_status, terminal_text, observe
-                for ev in events:
-                    stream_events.append(ev)
-                    self.env.on_stream_event(ev)
-                    if on_event is not None:
-                        on_event(ev, len(result.steps))
-                    if self._cancel_event.is_set():
-                        break
-                    if ev.kind != "ready" or ev.command is None:
-                        continue
-                    if first_action_ms is None:
-                        first_action_ms = (time.monotonic() - t_step0) * 1000.0
-                    cmd = ev.command
-                    commands.append(cmd)
-                    receipt, control = await self._execute_command(cmd, frame)
-                    if control == "recall":
-                        sid = int(cmd.args["step_id"])
-                        recalled_frame = self.context.recall_frame(sid)
-                        if recalled_frame is None:
-                            receipt = ExecReceipt(ok=False, status="history_unavailable", detail=str(sid))
-                    receipts.append(receipt)
-                    if control == "inspect":
-                        next_tier = "inspect"
-                    if control in ("done", "asked", "cancelled"):
-                        terminal_status = control
-                        terminal_text = cmd.args.get("text", "")
-                        break
-                    # An unavailable history item or a skipped click can be
-                    # reconsidered using a new view. Never act on the old tail.
-                    if control in ("inspect", "recall") or receipt.status == "skipped_roi_mutated":
-                        observe = True
-                        break
-                    if not receipt.ok:
-                        terminal_status = "error"
-                        terminal_text = receipt.status
-                        break
-                    if cmd.verb == "wait":
-                        observe = True
-                        break
-
-            stream = self.adapter.stream_turn(
-                context=self.context,
-                frame=frame,
-                user_text=step_user_text,
-                audio_pcm=step_audio_pcm,
-                audio_wav=wav,
-                cancel_event=self._cancel_event,
-            )
-            try:
-                while not self._cancel_event.is_set():
-                    delta = await self._interruptible(anext(stream, None))
-                    if delta is None or self._cancel_event.is_set():
-                        break
-                    # Finish the response and usage record before reusing the same socket.
-                    if terminal_status is None and not observe:
-                        raw_chunks.append(delta)
-                        await consume(parser.feed(delta))
-            finally:
-                # A cancelled receipt can leave the generator suspended at yield.
-                if isinstance(stream, AsyncGenerator):
-                    await stream.aclose()
-
-            if self._cancel_event.is_set() or self.adapter.last_telemetry.error:
-                reason = self._interrupt_reason if self._cancel_event.is_set() else "model_error"
-                for cev in parser.cancel(reason):
-                    stream_events.append(cev)
-                    self.env.on_stream_event(cev)
-                terminal_status = "cancelled"
-            elif terminal_status is None and not observe:
-                await consume(parser.finish())
-
-            raw_text = "".join(raw_chunks)
-            tel = self.adapter.last_telemetry
-            if tel.input_tokens > 0:
-                self.context.observe_usage(tel.input_tokens)
-            if self.adapter.arch == "realtime_ws" and (self._cancel_event.is_set() or tel.error):
-                if (
-                    tel.error
-                    and not tel.cancelled
-                    and not self._cancel_event.is_set()
-                    and hasattr(self.adapter, "retire_socket")
-                ):
-                    await self.adapter.retire_socket(preserve_goal=True)
-                else:
-                    await self.adapter.close()
-            last_receipt_str = "; ".join(
-                f"{c.verb}->{r.status}" + (f"({r.detail})" if r.detail else "") for c, r in zip(commands, receipts)
-            ) or (f"error:{tel.error}" if tel.error else "no_command")
-
-            # Async cold archiving (writes queue isolated from actions queue).
-            async def _archive(rec=turn_rec, txt=raw_text, rstr=last_receipt_str) -> None:
-                self.context.finish_turn(rec, txt, rstr)
-
-            self._bg_writes.append(asyncio.create_task(_archive()))
-
-            trace = StepTrace(
-                step_id=turn_rec.step_id,
-                frame_seq=frame.seq,
-                frame_ts=frame.frame_ts,
-                tier=frame.tier,
-                telemetry=tel,
-                stream_events=stream_events,
-                commands=commands,
-                receipts=receipts,
-                first_action_ms=first_action_ms,
-            )
-            result.steps.append(trace)
-            result.total_cached_tokens += tel.cached_tokens
-            result.total_input_tokens += tel.input_tokens
-            result.total_output_tokens += tel.output_tokens
-            if self.on_step:
-                self.on_step(trace)
-
-            if tel.error:
-                result.final_status = "cancelled" if tel.cancelled else "error"
-                result.final_text = tel.error
-                break
-            if terminal_status is not None:
-                result.final_status = terminal_status
-                result.final_text = terminal_text
-                break
-            if not commands:
-                # Model returned prose/empty without valid DSL; stop cleanly instead of spinning.
-                result.final_status = "done"
-                result.final_text = raw_text.strip()
-                break
-            if self.settle_delay_s > 0:
-                await self._interruptible(asyncio.sleep(self.settle_delay_s))
-
-            last_cmd = commands[-1]
-            progress.observe(last_cmd, frame.jpeg)
-            novel_note = False
-            for c in commands:
-                if c.verb == "note" and progress.record_note_output(str(c.args.get("text", ""))):
-                    novel_note = True
-            is_obs_only = all(c.verb in ("inspect", "load_history") for c in commands)
-            if self.stall_limit > 0:
-                after_frame = await self.env.capture_frame(tier="cruise")
-                verdict = progress.evaluate_step(
-                    verbs=[c.verb for c in commands],
-                    receipts=[r.status for r in receipts],
-                    before_jpeg=frame.jpeg,
-                    after_jpeg=after_frame.jpeg,
-                    novel_note_written=novel_note,
-                    is_pure_observe=is_obs_only,
-                )
-                if verdict.should_halt:
-                    result.final_status = "stuck"
-                    result.final_text = progress.limit_message(
-                        f"stall:{verdict.halt_reason}", action_steps=action_steps
-                    )
+        try:
+            while True:
+                if action_steps >= self.max_steps or step_idx >= self.max_steps + self.max_observe_steps:
+                    result.final_status = "max_steps"
                     break
-            if is_obs_only and observe_steps < self.max_observe_steps:
-                observe_steps += 1
-            else:
-                action_steps += 1
-            step_idx += 1
+                if self._cancel_event.is_set():
+                    result.final_status = "cancelled"
+                    break
 
-        await self.flush_writes()
+                frame = await self.env.capture_frame(tier=next_tier)
+                if self._cancel_event.is_set():
+                    result.final_status = "cancelled"
+                    break
+                if step_idx == 0:
+                    progress.seed_initial_state(frame.jpeg)
+                review_hint = progress.next_hint(frame.jpeg) if self.stall_limit > 0 else ""
+                if self.stall_limit > 0 and progress.consume_inspect_flag():
+                    next_tier = "inspect"
+                else:
+                    next_tier = "cruise"
+                cursor = self.env.current_cursor_norm()
+                wav = pcm16_to_wav(pending_pcm) if pending_pcm else None
+
+                turn_rec = self.context.start_turn(
+                    user_text=pending_text,
+                    frame=frame,
+                    audio_wav=wav,
+                    cursor_norm=cursor,
+                    sei_note=review_hint,
+                    receipt=last_receipt_str,
+                    recalled_frame=recalled_frame,
+                )
+                recalled_frame = None
+                # Consume initial utterance on step 1; subsequent self-driven steps carry receipts + new frames.
+                step_user_text = pending_text
+                step_audio_pcm = pending_pcm
+                pending_text = ""
+                pending_pcm = None
+
+                parser = DSLStreamParser()
+                stream_events: list[StreamActionEvent] = []
+                commands: list[ActionCommand] = []
+                receipts: list[ExecReceipt] = []
+                raw_chunks: list[str] = []
+                t_step0 = time.monotonic()
+                first_action_ms: float | None = None
+                terminal_status: str | None = None
+                terminal_text = ""
+                observe = False
+
+                async def consume(
+                    events,
+                    *,
+                    frame=frame,
+                    t_step0=t_step0,
+                    stream_events=stream_events,
+                    commands=commands,
+                    receipts=receipts,
+                ):
+                    nonlocal first_action_ms, next_tier, recalled_frame, terminal_status, terminal_text, observe
+                    for ev in events:
+                        stream_events.append(ev)
+                        self.env.on_stream_event(ev)
+                        if on_event is not None:
+                            on_event(ev, len(result.steps))
+                        if self._cancel_event.is_set():
+                            break
+                        if ev.kind != "ready" or ev.command is None:
+                            continue
+                        if first_action_ms is None:
+                            first_action_ms = (time.monotonic() - t_step0) * 1000.0
+                        cmd = ev.command
+                        commands.append(cmd)
+                        receipt, control = await self._execute_command(cmd, frame)
+                        if control == "recall":
+                            sid = int(cmd.args["step_id"])
+                            recalled_frame = self.context.recall_frame(sid)
+                            if recalled_frame is None:
+                                receipt = ExecReceipt(ok=False, status="history_unavailable", detail=str(sid))
+                        receipts.append(receipt)
+                        if control == "inspect":
+                            next_tier = "inspect"
+                        if control in ("done", "asked", "cancelled"):
+                            terminal_status = control
+                            terminal_text = cmd.args.get("text", "")
+                            break
+                        # An unavailable history item or a skipped click can be
+                        # reconsidered using a new view. Never act on the old tail.
+                        if control in ("inspect", "recall") or receipt.status == "skipped_roi_mutated":
+                            observe = True
+                            break
+                        if not receipt.ok:
+                            terminal_status = "error"
+                            terminal_text = receipt.status
+                            break
+                        if cmd.verb == "wait":
+                            observe = True
+                            break
+
+                stream = self.adapter.stream_turn(
+                    context=self.context,
+                    frame=frame,
+                    user_text=step_user_text,
+                    audio_pcm=step_audio_pcm,
+                    audio_wav=wav,
+                    cancel_event=self._cancel_event,
+                )
+                try:
+                    while not self._cancel_event.is_set():
+                        delta = await self._interruptible(anext(stream, None))
+                        if delta is None or self._cancel_event.is_set():
+                            break
+                        # Finish the response and usage record before reusing the same socket.
+                        if terminal_status is None and not observe:
+                            raw_chunks.append(delta)
+                            await consume(parser.feed(delta))
+                finally:
+                    # A cancelled receipt can leave the generator suspended at yield.
+                    if isinstance(stream, AsyncGenerator):
+                        await stream.aclose()
+
+                if self._cancel_event.is_set() or self.adapter.last_telemetry.error:
+                    reason = self._interrupt_reason if self._cancel_event.is_set() else "model_error"
+                    for cev in parser.cancel(reason):
+                        stream_events.append(cev)
+                        self.env.on_stream_event(cev)
+                    terminal_status = "cancelled"
+                elif terminal_status is None and not observe:
+                    await consume(parser.finish())
+
+                raw_text = "".join(raw_chunks)
+                tel = self.adapter.last_telemetry
+                if tel.input_tokens > 0:
+                    self.context.observe_usage(tel.input_tokens)
+                if self.adapter.arch == "realtime_ws" and (self._cancel_event.is_set() or tel.error):
+                    if (
+                        tel.error
+                        and not tel.cancelled
+                        and not self._cancel_event.is_set()
+                        and hasattr(self.adapter, "retire_socket")
+                    ):
+                        await self.adapter.retire_socket(preserve_goal=True)
+                    else:
+                        await self.adapter.close()
+                last_receipt_str = "; ".join(
+                    f"{c.verb}->{r.status}" + (f"({r.detail})" if r.detail else "") for c, r in zip(commands, receipts)
+                ) or (f"error:{tel.error}" if tel.error else "no_command")
+
+                # Async cold archiving serialized off the event loop.
+                async def _archive(rec=turn_rec, txt=raw_text, rstr=last_receipt_str) -> None:
+                    async with self._write_lock:
+                        await asyncio.to_thread(self.context.finish_turn, rec, txt, rstr)
+
+                self._bg_writes.append(asyncio.create_task(_archive()))
+
+                trace = StepTrace(
+                    step_id=turn_rec.step_id,
+                    frame_seq=frame.seq,
+                    frame_ts=frame.frame_ts,
+                    tier=frame.tier,
+                    telemetry=tel,
+                    stream_events=stream_events,
+                    commands=commands,
+                    receipts=receipts,
+                    first_action_ms=first_action_ms,
+                )
+                result.steps.append(trace)
+                result.total_cached_tokens += tel.cached_tokens
+                result.total_input_tokens += tel.input_tokens
+                result.total_output_tokens += tel.output_tokens
+                if self.on_step:
+                    self.on_step(trace)
+
+                if tel.error:
+                    result.final_status = "cancelled" if tel.cancelled else "error"
+                    result.final_text = tel.error
+                    break
+                if terminal_status is not None:
+                    result.final_status = terminal_status
+                    result.final_text = terminal_text
+                    break
+                if not commands:
+                    # Model returned prose/empty without valid DSL; stop cleanly instead of spinning.
+                    result.final_status = "done"
+                    result.final_text = raw_text.strip()
+                    break
+                if self.settle_delay_s > 0:
+                    await self._interruptible(asyncio.sleep(self.settle_delay_s))
+
+                last_cmd = commands[-1]
+                progress.observe(last_cmd, frame.jpeg)
+                novel_note = False
+                for c in commands:
+                    if c.verb == "note" and progress.record_note_output(str(c.args.get("text", ""))):
+                        novel_note = True
+                is_obs_only = all(c.verb in ("inspect", "load_history") for c in commands)
+                if self.stall_limit > 0:
+                    after_frame = await self.env.capture_frame(tier="cruise")
+                    verdict = progress.evaluate_step(
+                        verbs=[c.verb for c in commands],
+                        receipts=[r.status for r in receipts],
+                        before_jpeg=frame.jpeg,
+                        after_jpeg=after_frame.jpeg,
+                        novel_note_written=novel_note,
+                        is_pure_observe=is_obs_only,
+                    )
+                    if verdict.should_halt:
+                        result.final_status = "stuck"
+                        result.final_text = progress.limit_message(
+                            f"stall:{verdict.halt_reason}", action_steps=action_steps
+                        )
+                        break
+                if is_obs_only and observe_steps < self.max_observe_steps:
+                    observe_steps += 1
+                else:
+                    action_steps += 1
+                step_idx += 1
+        finally:
+            await self.flush_writes()
+
         self.context.set_task(task_id, task_title or user_text or "voice-task", result.final_status)
         result.total_ms = (time.monotonic() - t_ep0) * 1000.0
         return result

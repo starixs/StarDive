@@ -1362,3 +1362,43 @@ def test_voice_proposal_needs_current_card_and_client_reply(session, monkeypatch
             await s.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        (402, "积分不足"),
+        (401, "登录已过期"),
+        (403, "语音权限"),
+    ],
+)
+@pytest.mark.parametrize("with_mic_filter", [False, True])
+def test_ark_live_stops_listening_with_chinese_reason_on_401_402_403(
+    session, monkeypatch, status, expected, with_mic_filter
+):
+    from freefall.providers.base import ProviderError
+
+    async def run():
+        s = session
+
+        async def fail_recognize(*_args, **_kwargs):
+            raise ProviderError(f"Raixis HTTP {status}", status=status, vendor="raixis")
+
+        monkeypatch.setattr(ark, "recognize", fail_recognize)
+        await s.live_start(ARK_SEED)
+        agent = s.live
+        assert agent is not None
+        if with_mic_filter:
+            agent.microphone = SimpleNamespace(process=lambda pcm: pcm)
+        microphone(s)
+        async with asyncio.timeout(2):
+            while s.live is not None:
+                await asyncio.sleep(0.01)
+        errs = events(s, "error")
+        states = events(s, "live.state")
+        assert errs and expected in errs[-1]["message"]
+        assert states and states[-1]["on"] is False
+        assert expected in (states[-1].get("error") or "")
+        await s.close()
+
+    asyncio.run(run())

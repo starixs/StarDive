@@ -68,6 +68,21 @@ pub fn resolve_max_edge(width: u32, height: u32, dpi: u32, env_override: Option<
     adaptive_max_edge(width, height, dpi)
 }
 
+/// Resolve the long-edge cap for an on-demand `frame.inspect` capture:
+/// never shrinks below the cruise cap, clamps `requested_max_edge` to the
+/// protocol range `1280..=4096`, and [`fit`] ensures physical pixels are
+/// never upscaled.
+pub fn resolve_inspect_max_edge(
+    width: u32,
+    height: u32,
+    dpi: u32,
+    env_override: Option<&str>,
+    requested_max_edge: u32,
+) -> u32 {
+    let cruise = resolve_max_edge(width, height, dpi, env_override);
+    cruise.max(requested_max_edge.clamp(1280, 4096))
+}
+
 /// Scale down until neither edge is over `max_edge` (box filter, aspect kept).
 pub fn fit(src: Bgra, max_edge: u32) -> Bgra {
     let edge = max_edge.max(1);
@@ -1063,6 +1078,17 @@ mod tests {
 
         // Small private window on 4K@200% stays untouched native size.
         assert_eq!(adaptive_max_edge(418, 675, 192), 675);
+
+        // On-demand `frame.inspect` cap lifts 4K@200% cruise (1920) to 2048+,
+        // never shrinks below cruise (2560 stays 2560 on 2048 request), and
+        // clamps protocol bounds 1280..=4096.
+        assert_eq!(resolve_inspect_max_edge(3840, 2160, 192, None, 2048), 2048);
+        assert_eq!(resolve_inspect_max_edge(3840, 2160, 144, None, 2048), 2560);
+        assert_eq!(resolve_inspect_max_edge(3840, 2160, 144, None, 3072), 3072);
+        assert_eq!(resolve_inspect_max_edge(1920, 1080, 96, None, 2048), 2048);
+        assert_eq!(resolve_inspect_max_edge(3840, 2160, 192, Some("1280"), 2048), 2048);
+        assert_eq!(resolve_inspect_max_edge(3840, 2160, 192, Some("1280"), 640), 1280);
+        assert_eq!(resolve_inspect_max_edge(3840, 2160, 192, Some("1280"), 9999), 4096);
 
         // Env override takes precedence when valid, ignored when out of range.
         assert_eq!(resolve_max_edge(3840, 2160, 192, Some("1280")), 1280);

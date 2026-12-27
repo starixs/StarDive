@@ -66,7 +66,7 @@ _log = logging.getLogger(__name__)
 
 DEFAULT_WEB_BASE = "https://test.raixis.com" if RAIXIS_TEST else "https://www.raixis.com"
 DEFAULT_API_BASE = RAIXIS_API
-RECHARGE_URL = "https://www.raixis.com/recharge?tab=credits&from=stardive"
+RECHARGE_URL = f"{DEFAULT_WEB_BASE}/recharge?tab=credits&from=stardive"
 
 RAIXIS_ONLY_ERROR = "StarDive 官方发行版仅支持锐识账号接入（raixis:*）。请运行 `stardive login` 注册或登录锐识账号。"
 LOGIN_REQUIRED_ERROR = "尚未登录锐识账号。请先运行 `stardive login` 注册或登录锐识账号后再使用 StarDive。"
@@ -149,6 +149,7 @@ _MAX_SESSION_BYTES = 64 * 1024
 _MAX_SECURITY_LINE_BYTES = 4000
 _SAFE_KEYCHAIN_TOKEN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:@/-]{0,254}\Z")
 _SHARING_RETRY_S = (0.001, 0.004, 0.016, 0.032, 0.064)
+_WIN32_LOCK_TIMEOUT_S = 25.0
 _REFRESH_LOCK = threading.Lock()
 
 _HTML_OK = (
@@ -189,6 +190,10 @@ class RaixisAuthError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.retry_after_s = retry_after_s
+
+
+class _RefreshLockTimeoutError(RaixisAuthError):
+    """Raised when the cross-process credential lock times out."""
 
 
 # ------------------------------------------------------------------ URL checks
@@ -462,7 +467,13 @@ def _windows_session_bytes(data: bytes, *, protect: bool) -> bytes:
 class FileCredentialStore:
     """Owner-only JSON credential store with atomic `0600` temp-file replacement."""
 
-    def __init__(self, path: str | Path | None = None, *, protected: bool = False) -> None:
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        protected: bool = False,
+        legacy_plaintext_path: str | Path | None = None,
+    ) -> None:
         self.protected = protected
         if path is None:
             raw_dir = os.environ.get("FREEFALL_DATA_DIR", "").strip()
@@ -470,6 +481,7 @@ class FileCredentialStore:
             self.path = data_dir / "raixis_session.json"
         else:
             self.path = Path(path).expanduser()
+        self.legacy_plaintext_path = Path(legacy_plaintext_path).expanduser() if legacy_plaintext_path else None
 
     def _ensure_private_parent(self) -> None:
         parent = self.path.parent
@@ -488,13 +500,13 @@ class FileCredentialStore:
         if info.st_uid != os.getuid() or (info.st_mode & 0o077):
             raise PermissionError(f"{parent} must be private (0700)")
 
-    def load(self) -> RaixisSession | None:
-        if self.path.is_symlink():
+    def _load_file(self, target: Path, *, protected: bool) -> RaixisSession | None:
+        if target.is_symlink():
             _log.warning("raixis_cred_file_refused reason=symlink")
             return None
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         try:
-            fd = os.open(self.path, flags)
+            fd = os.open(target, flags)
         except OSError as exc:
             if exc.errno != errno.ENOENT:
                 _log.warning(
@@ -531,17 +543,32 @@ class FileCredentialStore:
             _log.warning("raixis_cred_file_refused reason=oversized")
             return None
         try:
-            if self.protected:
+            if protected:
                 raw = _windows_session_bytes(raw, protect=False)
             text = raw.decode("utf-8")
         except (UnicodeDecodeError, OSError) as exc:
             _log.warning(
                 "raixis_cred_file_decrypt_failed protected=%s exc_type=%s",
-                self.protected,
+                protected,
                 type(exc).__name__,
             )
             return None
         return _decode_session_payload(text)
+
+    def load(self) -> RaixisSession | None:
+        session = self._load_file(self.path, protected=self.protected)
+        if session is not None:
+            return session
+        if self.legacy_plaintext_path is not None and not self.path.exists() and not self.path.is_symlink():
+            legacy = self._load_file(self.legacy_plaintext_path, protected=False)
+            if legacy is not None:
+                if self.protected:
+                    with contextlib.suppress(OSError, PermissionError):
+                        self.save(legacy)
+                        if not self.legacy_plaintext_path.is_symlink():
+                            _while_shared(self.legacy_plaintext_path.unlink)
+                return legacy
+        return None
 
     def save(self, session: RaixisSession) -> None:
         self._ensure_private_parent()
@@ -592,6 +619,11 @@ class FileCredentialStore:
             _while_shared(self.path.unlink)
         except FileNotFoundError:
             pass
+        if self.legacy_plaintext_path is not None and not self.legacy_plaintext_path.is_symlink():
+            try:
+                _while_shared(self.legacy_plaintext_path.unlink)
+            except FileNotFoundError:
+                pass
 
 
 class MacOSKeychainStore:
@@ -688,10 +720,14 @@ def default_store() -> CredentialStore:
         return FileCredentialStore(custom)
     if sys.platform == "darwin":
         return MacOSKeychainStore()
-    if sys.platform == "win32" and (
-        os.environ.get("STARDIVE_DESKTOP_UI") == "1" or os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
-    ):
-        return FileCredentialStore(Path.home() / ".stardive" / "raixis_session.bin", protected=True)
+    if sys.platform == "win32":
+        raw_dir = os.environ.get("FREEFALL_DATA_DIR", "").strip()
+        data_dir = Path(raw_dir or (Path.home() / ".stardive")).expanduser()
+        return FileCredentialStore(
+            data_dir / "raixis_session.bin",
+            protected=True,
+            legacy_plaintext_path=data_dir / "raixis_session.json",
+        )
     return FileCredentialStore()
 
 
@@ -825,7 +861,9 @@ def exchange_code(
     except ValueError:
         raise RaixisAuthError("token exchange failed: reply was not valid JSON") from None
     session = RaixisSession.from_token_response(payload)
-    (store or default_store()).save(session)
+    cred_store = store or default_store()
+    with _cross_process_refresh_lock(cred_store):
+        cred_store.save(session)
     return session
 
 
@@ -836,15 +874,15 @@ def _refresh_lock_path(cred_store: CredentialStore) -> Path | None:
     if isinstance(cred_store, FileCredentialStore):
         return cred_store.path.parent / f".{cred_store.path.name}.lock"
     if isinstance(cred_store, MacOSKeychainStore):
-        raw_dir = os.environ.get("FREEFALL_DATA_DIR", "").strip()
-        data_dir = Path(raw_dir or (Path.home() / ".stardive")).expanduser()
-        return data_dir / "raixis_refresh.lock"
+        key = f"{cred_store.service}\0{cred_store.account}".encode("utf-8")
+        digest = hashlib.sha256(key).hexdigest()[:16]
+        return Path.home() / ".stardive" / f"raixis_refresh.{digest}.lock"
     return None
 
 
 @contextlib.contextmanager
 def _cross_process_refresh_lock(cred_store: CredentialStore) -> Iterator[None]:
-    """Serialize token refreshes across threads and local StarDive processes."""
+    """Serialize token refreshes and credential writes across threads and local StarDive processes."""
     with _REFRESH_LOCK:
         lock_path = _refresh_lock_path(cred_store)
         if lock_path is None:
@@ -870,7 +908,7 @@ def _cross_process_refresh_lock(cred_store: CredentialStore) -> Iterator[None]:
                 elif sys.platform == "win32":
                     import msvcrt
 
-                    deadline = time.monotonic() + 15.0
+                    deadline = time.monotonic() + _WIN32_LOCK_TIMEOUT_S
                     while True:
                         try:
                             os.lseek(fd, 0, os.SEEK_SET)
@@ -879,7 +917,12 @@ def _cross_process_refresh_lock(cred_store: CredentialStore) -> Iterator[None]:
                             break
                         except OSError:
                             if time.monotonic() >= deadline:
-                                break
+                                with contextlib.suppress(OSError):
+                                    os.close(fd)
+                                fd = None
+                                raise _RefreshLockTimeoutError(
+                                    "Raixis credential lock timed out; another process may be refreshing the session"
+                                ) from None
                             time.sleep(0.05)
                 else:
                     import fcntl
@@ -889,6 +932,8 @@ def _cross_process_refresh_lock(cred_store: CredentialStore) -> Iterator[None]:
                             os.fchmod(fd, 0o600)
                     fcntl.flock(fd, fcntl.LOCK_EX)
                     locked = True
+        except _RefreshLockTimeoutError:
+            raise
         except OSError:
             if fd is not None:
                 with contextlib.suppress(OSError):
@@ -972,6 +1017,11 @@ def _refresh_locked(
         fallback_refresh_token=session.refresh_token,
         previous=session,
     )
+    current_on_disk = cred_store.load()
+    if current_on_disk is None:
+        raise RaixisAuthError("not signed in to Raixis; run `stardive login`", status_code=401)
+    if current_on_disk.refresh_token != session.refresh_token:
+        return current_on_disk
     cred_store.save(updated)
     return updated
 
@@ -987,16 +1037,32 @@ def refresh_saved_session(
     skew_s: float = REFRESH_SKEW_S,
 ) -> RaixisSession:
     cred_store = store or default_store()
-    with _cross_process_refresh_lock(cred_store):
-        return _refresh_locked(
-            cred_store=cred_store,
-            api_base_url=api_base_url,
-            transport=transport,
-            timeout=timeout,
-            failed_access_token=failed_access_token,
-            now=now,
-            skew_s=skew_s,
-        )
+    before = cred_store.load()
+    try:
+        with _cross_process_refresh_lock(cred_store):
+            return _refresh_locked(
+                cred_store=cred_store,
+                api_base_url=api_base_url,
+                transport=transport,
+                timeout=timeout,
+                failed_access_token=failed_access_token,
+                now=now,
+                skew_s=skew_s,
+            )
+    except _RefreshLockTimeoutError:
+        reloaded = cred_store.load()
+        if (
+            reloaded is not None
+            and (
+                before is None
+                or reloaded.access_token != before.access_token
+                or reloaded.refresh_token != before.refresh_token
+            )
+            and (failed_access_token is None or reloaded.access_token != failed_access_token)
+            and not reloaded.is_expired(now=now, skew_s=skew_s)
+        ):
+            return reloaded
+        raise
 
 
 def retry_after_seconds(value: str | None) -> int | None:
@@ -1032,22 +1098,28 @@ def get_access_token(
         return None
     if not session.is_expired(now=now, skew_s=skew_s):
         return session.access_token
-    with _cross_process_refresh_lock(cred_store):
-        current = cred_store.load()
-        if current is None:
-            return None
-        if not current.is_expired(now=now, skew_s=skew_s):
-            return current.access_token
-        refreshed = _refresh_locked(
-            cred_store=cred_store,
-            current=current,
-            api_base_url=api_base_url,
-            transport=transport,
-            timeout=timeout,
-            now=now,
-            skew_s=skew_s,
-        )
-        return refreshed.access_token
+    try:
+        with _cross_process_refresh_lock(cred_store):
+            current = cred_store.load()
+            if current is None:
+                return None
+            if not current.is_expired(now=now, skew_s=skew_s):
+                return current.access_token
+            refreshed = _refresh_locked(
+                cred_store=cred_store,
+                current=current,
+                api_base_url=api_base_url,
+                transport=transport,
+                timeout=timeout,
+                now=now,
+                skew_s=skew_s,
+            )
+            return refreshed.access_token
+    except _RefreshLockTimeoutError:
+        reloaded = cred_store.load()
+        if reloaded is not None and not reloaded.is_expired(now=now, skew_s=skew_s):
+            return reloaded.access_token
+        raise
 
 
 @dataclass(frozen=True)
@@ -1195,26 +1267,25 @@ def logout(
     timeout: float = HTTP_TIMEOUT_S,
 ) -> dict[str, bool]:
     cred_store = store or default_store()
-    session = cred_store.load()
-    had_session = session is not None
-    remote_revoked = False
-    try:
-        if session is not None and session.refresh_token:
-            try:
-                base = api_base(api_base_url)
-                with _http_client(base, transport=transport, timeout=timeout) as client:
-                    resp = client.post(
-                        f"{base}/api/auth/logout",
-                        json={"refresh_token": session.refresh_token},
-                    )
-                remote_revoked = 200 <= resp.status_code < 300
-            except (httpx.HTTPError, RaixisAuthError, OSError):
-                remote_revoked = False
-    finally:
+    with _cross_process_refresh_lock(cred_store):
+        session = cred_store.load()
+        had_session = session is not None
         try:
             cred_store.clear()
         finally:
             _close_idle_account_client()
+    remote_revoked = False
+    if session is not None and session.refresh_token:
+        try:
+            base = api_base(api_base_url)
+            with _http_client(base, transport=transport, timeout=timeout) as client:
+                resp = client.post(
+                    f"{base}/api/auth/logout",
+                    json={"refresh_token": session.refresh_token},
+                )
+            remote_revoked = 200 <= resp.status_code < 300
+        except (httpx.HTTPError, RaixisAuthError, OSError):
+            remote_revoked = False
     return {
         "logged_out": True,
         "had_session": had_session,
@@ -1348,7 +1419,7 @@ def submit_feedback(
 
     if not clean_email:
         account = fetch_account(
-            access_token=token,
+            access_token=None if can_retry else token,
             store=cred_store,
             api_base_url=base,
             transport=transport,
@@ -1356,6 +1427,16 @@ def submit_feedback(
             use_env_token=False,
         )
         clean_email = str(account.get("email") or "").strip()
+        if can_retry:
+            latest_token = get_access_token(
+                store=cred_store,
+                api_base_url=base,
+                transport=transport,
+                timeout=timeout,
+                use_env_token=False,
+            )
+            if latest_token:
+                token = latest_token
 
     if not clean_email or len(clean_email) > 254 or not _FEEDBACK_EMAIL_RE.match(clean_email):
         raise RaixisFeedbackValidationError("请填写有效的联系邮箱")
@@ -1669,20 +1750,25 @@ def login_via_browser(
 
     session = exchange_code(code, verifier, store=cred_store, api_base_url=a_base, transport=transport)
     account = fetch_account(store=cred_store, api_base_url=a_base, transport=transport, use_env_token=False)
-    latest = cred_store.load() or session
-    if isinstance(latest, RaixisSession):
-        enriched = RaixisSession(
-            access_token=latest.access_token,
-            refresh_token=latest.refresh_token,
-            expires_at=latest.expires_at,
-            token_type=latest.token_type,
-            email=_non_empty_str(account.get("email")) or latest.email,
-            display_name=_non_empty_str(account.get("display_name")) or latest.display_name,
-            user_id=_normalize_user_id(account.get("user_id")) or latest.user_id,
-            tier=_non_empty_str(account.get("tier")) or latest.tier,
-        )
-        if enriched != latest:
-            cred_store.save(enriched)
+    with _cross_process_refresh_lock(cred_store):
+        latest = cred_store.load()
+        if isinstance(latest, RaixisSession) and (
+            latest.refresh_token == session.refresh_token
+            or latest.access_token == session.access_token
+            or latest.user_id in (None, _normalize_user_id(account.get("user_id")))
+        ):
+            enriched = RaixisSession(
+                access_token=latest.access_token,
+                refresh_token=latest.refresh_token,
+                expires_at=latest.expires_at,
+                token_type=latest.token_type,
+                email=_non_empty_str(account.get("email")) or latest.email,
+                display_name=_non_empty_str(account.get("display_name")) or latest.display_name,
+                user_id=_normalize_user_id(account.get("user_id")) or latest.user_id,
+                tier=_non_empty_str(account.get("tier")) or latest.tier,
+            )
+            if enriched != latest:
+                cred_store.save(enriched)
     return account
 
 

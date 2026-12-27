@@ -88,8 +88,10 @@ Function CheckFolder
  MessageBox MB_ICONEXCLAMATION "更新时请保留原安装目录 $Previous。如需更换目录，请先卸载已有版本。" /SD IDOK
  Abort
  reuse:
- IfFileExists "$INSTDIR\.stardive-rollback" 0 done
- MessageBox MB_ICONSTOP "此目录中有上次中断的安装备份。请先检查并恢复备份，避免覆盖文件。" /SD IDOK
+ ; Safely remove an empty leftover rollback directory so it never blocks future upgrades.
+ RMDir "$INSTDIR\.stardive-rollback"
+ IfFileExists "$INSTDIR\.stardive-rollback\*.*" 0 done
+ MessageBox MB_ICONSTOP "此目录中有上次中断的安装备份（$INSTDIR\.stardive-rollback）。请先退出 StarDive，对照备份目录中的 manifest.txt 核对并恢复文件，或将备份目录移走后再重试。" /SD IDOK
  Abort
  fresh:
  StrLen $0 $INSTDIR
@@ -151,6 +153,9 @@ Section
  ClearErrors
  CreateDirectory "$INSTDIR\.stardive-rollback"
  IfErrors report
+ SetOverwrite on
+ File "/oname=$INSTDIR\.stardive-rollback\manifest.txt" "${MANIFESTS}\rollback-manifest.txt"
+ IfErrors report
  !include "${MANIFESTS}\save.nsh"
  extract:
  SetOverwrite off
@@ -172,13 +177,21 @@ Section
  IfErrors failed
  StrCmp $Previous "" done
  !include "${MANIFESTS}\discard.nsh"
+ Delete "$INSTDIR\.stardive-rollback\manifest.txt"
  RMDir "$INSTDIR\.stardive-rollback"
  Goto done
  failed:
  StrCmp $Previous "" report
  restore:
+ ClearErrors
  !include "${MANIFESTS}\restore.nsh"
+ IfErrors restore_failed
+ Delete "$INSTDIR\.stardive-rollback\manifest.txt"
  RMDir "$INSTDIR\.stardive-rollback"
+ Goto report
+ restore_failed:
+ MessageBox MB_ICONSTOP "安装中断且自动回滚未能完全恢复。请先退出 StarDive，参考 $INSTDIR\.stardive-rollback\manifest.txt 恢复备份文件，或卸载后重新安装。" /SD IDOK
+ Abort
  report:
  MessageBox MB_ICONSTOP "未能完成安装。请先退出 StarDive，再检查目录权限和磁盘空间后重试。" /SD IDOK
  Abort
@@ -201,6 +214,9 @@ Section "Uninstall"
  Delete "$DESKTOP\${APP}.lnk"
  Delete "$SMPROGRAMS\${APP}.lnk"
  DeleteRegKey HKCU "${REG}"
+ ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDiveIslandTest007"
+ StrCmp $1 '"$INSTDIR\StarDiveDesktop.exe"' 0 +2
+ DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDiveIslandTest007"
  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_DIR}"
  StrCmp $1 '"$INSTDIR\StarDiveDesktop.exe"' 0 +2
  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_DIR}"

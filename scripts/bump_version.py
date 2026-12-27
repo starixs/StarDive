@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import plistlib
 import re
 import sys
@@ -17,6 +18,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SEMVER_RE = re.compile(r"^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$")
+
+
+def bundle_build_number(version: str) -> str:
+    """Monotonic numeric CFBundleVersion encoding (major * 10000 + minor * 100 + patch)."""
+    m = SEMVER_RE.fullmatch(version)
+    if not m:
+        raise SystemExit(f"bump_version: expected X.Y.Z, got {version!r}")
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if minor >= 100 or patch >= 100:
+        raise SystemExit(
+            f"bump_version: minor and patch must be < 100 for monotonic CFBundleVersion encoding, got {version!r}"
+        )
+    return str(major * 10000 + minor * 100 + patch)
 
 
 def _replace_once(path: Path, pattern: str, replacement: str, *, flags: int = 0) -> None:
@@ -61,7 +75,7 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
     if not SEMVER_RE.fullmatch(version):
         raise SystemExit(f"bump_version: expected X.Y.Z, got {version!r}")
     major_minor = ".".join(version.split(".")[:2])
-    build_num = str(int(version.split(".")[2]))
+    build_num = bundle_build_number(version)
     touched: list[str] = []
 
     def track(rel: str) -> Path:
@@ -146,11 +160,107 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
         text = doc_path.read_text(encoding="utf-8")
         updated = re.sub(r"(StarDive )\d+\.\d+\.\d+", rf"\g<1>{version}", text)
         updated = re.sub(r"(\| 数据 \| )\d+\.\d+\.\d+( 的位置 \|)", rf"\g<1>{version}\g<2>", updated)
+        updated = re.sub(r"(Release[- ]v)\d+\.\d+\.\d+", rf"\g<1>{version}", updated)
         if updated != text:
             doc_path.write_text(updated, encoding="utf-8")
         touched.append(doc_rel)
 
     return touched
+
+
+def check_versions(root: Path = ROOT) -> list[str]:
+    """Verify every file updated by ``bump()`` matches ``pyproject.toml``."""
+    ver = current_version(root)
+    if not SEMVER_RE.fullmatch(ver):
+        return ["pyproject.toml"]
+    major_minor = ".".join(ver.split(".")[:2])
+    expected_build = bundle_build_number(ver)
+    problems: list[str] = []
+
+    init_path = root / "src/freefall/__init__.py"
+    if init_path.is_file():
+        m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_path.read_text(encoding="utf-8"), re.M)
+        if not m or m.group(1) != ver:
+            problems.append("src/freefall/__init__.py")
+
+    clients_cargo = root / "clients/Cargo.toml"
+    if clients_cargo.is_file():
+        cargo_data = tomllib.loads(clients_cargo.read_text(encoding="utf-8"))
+        if cargo_data.get("workspace", {}).get("package", {}).get("version") != ver:
+            problems.append("clients/Cargo.toml")
+
+    clients_lock = root / "clients/Cargo.lock"
+    if clients_lock.is_file():
+        lock_data = tomllib.loads(clients_lock.read_text(encoding="utf-8"))
+        local_pkgs = [
+            p for p in lock_data.get("package", []) if p.get("name", "").startswith("freefall-") and "source" not in p
+        ]
+        if not local_pkgs or any(p.get("version") != ver for p in local_pkgs):
+            problems.append("clients/Cargo.lock")
+
+    plist_path = root / "app/Resources/StarDive-Info.plist"
+    if plist_path.is_file():
+        plist_data = plistlib.loads(plist_path.read_bytes())
+        if (
+            plist_data.get("CFBundleShortVersionString") != ver
+            or str(plist_data.get("CFBundleVersion")) != expected_build
+        ):
+            problems.append("app/Resources/StarDive-Info.plist")
+
+    proto_path = root / "app/Sources/FreefallCore/Protocol.swift"
+    if proto_path.is_file():
+        proto_text = proto_path.read_text(encoding="utf-8")
+        if re.findall(r'public static let version = "([^"]+)"', proto_text) != [ver] or re.findall(
+            r'public static let clientName = "StarDive\.app/([^"]+)"', proto_text
+        ) != [major_minor]:
+            problems.append("app/Sources/FreefallCore/Protocol.swift")
+
+    msi_build = root / "clients/windows/packaging/build-msi.ps1"
+    if msi_build.is_file():
+        m = re.search(r'\[string\] \$Version = "([^"]+)"', msi_build.read_text(encoding="utf-8"))
+        if not m or m.group(1) != ver:
+            problems.append("clients/windows/packaging/build-msi.ps1")
+
+    msi_check = root / "clients/windows/packaging/check-msi.ps1"
+    if msi_check.is_file():
+        if re.findall(r"out/StarDive-(\d+\.\d+\.\d+)-x64\.msi", msi_check.read_text(encoding="utf-8")) != [ver]:
+            problems.append("clients/windows/packaging/check-msi.ps1")
+
+    tauri_conf = root / "clients/windows-app/src-tauri/tauri.conf.json"
+    if tauri_conf.is_file():
+        if json.loads(tauri_conf.read_text(encoding="utf-8")).get("version") != ver:
+            problems.append("clients/windows-app/src-tauri/tauri.conf.json")
+
+    tauri_cargo = root / "clients/windows-app/src-tauri/Cargo.toml"
+    if tauri_cargo.is_file():
+        if tomllib.loads(tauri_cargo.read_text(encoding="utf-8")).get("package", {}).get("version") != ver:
+            problems.append("clients/windows-app/src-tauri/Cargo.toml")
+
+    tauri_lock = root / "clients/windows-app/src-tauri/Cargo.lock"
+    if tauri_lock.is_file():
+        lock_data = tomllib.loads(tauri_lock.read_text(encoding="utf-8"))
+        desktop_pkgs = [p for p in lock_data.get("package", []) if p.get("name") == "stardive-desktop"]
+        if not desktop_pkgs or any(p.get("version") != ver for p in desktop_pkgs):
+            problems.append("clients/windows-app/src-tauri/Cargo.lock")
+
+    nsi = root / "windows-ui/Setup.nsi"
+    if nsi.is_file() and f'!define CAPTION_VERSION "{ver}.0"' not in nsi.read_text(encoding="utf-8"):
+        problems.append("windows-ui/Setup.nsi")
+
+    for doc_rel in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
+        doc_path = root / doc_rel
+        if not doc_path.is_file():
+            continue
+        doc_text = doc_path.read_text(encoding="utf-8")
+        if ver not in doc_text:
+            problems.append(doc_rel)
+            continue
+        if doc_rel in ("README.md", "README.en.md"):
+            badges = re.findall(r"Release[- ]v(\d+\.\d+\.\d+)", doc_text)
+            if badges and any(b != ver for b in badges):
+                problems.append(doc_rel)
+
+    return problems
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -161,21 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         ver = current_version()
         print(f"pyproject.toml version: {ver}")
-        # Check the Windows Tauri files too (test_version.py covers the core files).
-        tauri_conf = (ROOT / "clients/windows-app/src-tauri/tauri.conf.json").read_text(encoding="utf-8")
-        tauri_cargo = tomllib.loads((ROOT / "clients/windows-app/src-tauri/Cargo.toml").read_text(encoding="utf-8"))
-        nsi = (ROOT / "windows-ui/Setup.nsi").read_text(encoding="utf-8")
-        problems = []
-        if f'"version":"{ver}"' not in tauri_conf and f'"version": "{ver}"' not in tauri_conf:
-            problems.append("clients/windows-app/src-tauri/tauri.conf.json")
-        if tauri_cargo["package"]["version"] != ver:
-            problems.append("clients/windows-app/src-tauri/Cargo.toml")
-        if f'!define CAPTION_VERSION "{ver}.0"' not in nsi:
-            problems.append("windows-ui/Setup.nsi")
-        for doc_rel in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
-            doc_path = ROOT / doc_rel
-            if doc_path.is_file() and ver not in doc_path.read_text(encoding="utf-8"):
-                problems.append(doc_rel)
+        problems = check_versions(ROOT)
         if problems:
             print("version mismatch:", ", ".join(problems), file=sys.stderr)
             return 1

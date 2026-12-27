@@ -12,6 +12,15 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
+    // A diagnostic for manual desktop transitions. No window, injection,
+    // screen capture, user-event log or network traffic.
+    if std::env::args().nth(1).as_deref() == Some("--desktop-status") {
+        match freefall_windows::win::desktop_guard::require() {
+            Ok(()) => println!("ordinary"),
+            Err(reason) => println!("{reason}"),
+        }
+        return;
+    }
     if let Err(e) = app::run() {
         eprintln!("fixture: {e}");
         std::process::exit(1);
@@ -131,7 +140,11 @@ mod app {
             let hwnd = CreateWindowExW(
                 if full { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) },
                 class,
-                w!("StarDive Fixture"),
+                match std::env::args().nth(1).as_deref() {
+                    Some("--guard-a") => w!("StarDive Fixture A"),
+                    Some("--guard-b") => w!("StarDive Fixture B"),
+                    _ => w!("StarDive Fixture"),
+                },
                 WS_POPUP | WS_BORDER | WS_VISIBLE,
                 x,
                 y,

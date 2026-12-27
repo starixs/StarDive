@@ -475,7 +475,7 @@ def test_windows_bridge_history_concurrent_writes_never_collide(tmp_path, monkey
     bridge = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
     spec.loader.exec_module(bridge)
-    monkeypatch.setattr(bridge, "_history_path", lambda: tmp_path / "task-history.json")
+    monkeypatch.setattr(bridge, "_history_path", lambda: tmp_path / ".stardive" / "task-history.json")
 
     errors: list[Exception] = []
 
@@ -499,7 +499,7 @@ def test_windows_bridge_history_concurrent_writes_never_collide(tmp_path, monkey
     assert errors == []
     items = bridge.handle_history({"action": "list"})["items"]
     assert len(items) == 40
-    assert list(tmp_path.glob(".task-history-*.tmp")) == []
+    assert list((tmp_path / ".stardive").glob("*.tmp")) == []
 
 
 def test_qwen_paused_queued_turn_skips_intermediate_listening_and_emits_explicit_retirement():
