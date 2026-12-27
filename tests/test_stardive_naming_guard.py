@@ -2,19 +2,30 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import re
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 from freefall.brain.prompt import SYSTEM_PROMPT as BRAIN_SYSTEM_PROMPT
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.skydive.adapters.doubao_realtime import _ACT_TOOL
-from freefall.skydive.context import DEFAULT_SYSTEM_PROMPT
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _BANNED_LEGACY_NAME = "sky" + "dive"
 _BANNED_RE = re.compile(r"sky[\s_-]*dive", re.IGNORECASE)
+
+
+def _import_fastbrain_module(submodule: str) -> ModuleType:
+    """Resolve `freefall.stardive.<submodule>` after package migration, or legacy path before PR #645 lands."""
+    try:
+        return importlib.import_module(f"freefall.stardive.{submodule}")
+    except ModuleNotFoundError:
+        return importlib.import_module(f"freefall.{_BANNED_LEGACY_NAME}.{submodule}")
+
+
+DEFAULT_SYSTEM_PROMPT: str = _import_fastbrain_module("context").DEFAULT_SYSTEM_PROMPT
+_ACT_TOOL: dict = _import_fastbrain_module("adapters.doubao_realtime")._ACT_TOOL
 
 
 def test_default_system_prompt_uses_stardive_identity() -> None:
