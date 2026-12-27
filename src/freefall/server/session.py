@@ -2262,20 +2262,30 @@ class Session:
         if not data_dir:
             return
         from pathlib import Path
+        from freefall.stardive.memory_policy import (
+            MANAGED_DB_FILENAME,
+            _PRE_STARDIVE_DB_FILENAME,
+            _unlink_corrupt_sqlite_files,
+        )
 
-        db_path = Path(data_dir).expanduser() / "fastbrain-memory.sqlite"
-        if not db_path.exists() or db_path.is_symlink():
+        base_dir = Path(data_dir).expanduser()
+        db_path = base_dir / MANAGED_DB_FILENAME
+        stale_db_path = base_dir / _PRE_STARDIVE_DB_FILENAME
+        has_db = db_path.exists() and not db_path.is_symlink()
+        has_stale = stale_db_path.exists() and not stale_db_path.is_symlink()
+        if not has_db and not has_stale:
             self._pending_fastbrain_purge = False
             return
         import sqlite3
         from freefall.stardive.context import ColdMemoryStore
-        from freefall.stardive.memory_policy import _unlink_corrupt_sqlite_files
 
         self._fastbrain_purge_gen += 1
         gen = self._fastbrain_purge_gen
 
         def _purge_and_vacuum_sync() -> None:
             with self._fastbrain_purge_thread_lock:
+                if stale_db_path.exists() and not stale_db_path.is_symlink():
+                    _unlink_corrupt_sqlite_files(stale_db_path)
                 if not db_path.exists() or db_path.is_symlink():
                     return
                 try:

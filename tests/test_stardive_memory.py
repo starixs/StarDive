@@ -359,7 +359,7 @@ def test_cross_module_live_context_task_writeback_and_memory_revocation(tmp_path
         await agent.start()
         s.media(HEADER.pack(1, 0.1, 1) + _frame(1).jpeg)
         try:
-            assert agent.context.store.path == str(tmp_path / "fastbrain-memory.sqlite")
+            assert agent.context.store.path == str(tmp_path / "stardive-memory.sqlite")
             # Preferences and AppNotes belong to the current user turn.
             assert not peer1.sent
             await agent._run_utterance(None, "检查当前画面", text_input=True)
@@ -480,7 +480,7 @@ def test_shared_scope_isolation_owner_boundary_overlapping_blobs_and_keychain_mi
         g = QwenDirectLiveAgent(s_guest, adapter=_StubAdapter([]), idle_disconnect_s=None)
         assert g.context.store.path == ":memory:"
         g.context.store.close()
-        managed_path = tmp_path / "fastbrain-memory.sqlite"
+        managed_path = tmp_path / "stardive-memory.sqlite"
         with closing(ColdMemoryStore(managed_path, encrypt=True, encryption_key=b"A" * 32)) as st:
             st.upsert_task("ws/x/voice_goal", "owner-secret-task", "active")
         s_guest.set_memory("")  # guest clear must NOT wipe owner's managed DB!
@@ -589,7 +589,7 @@ def test_revocation_races_detached_writer_queued_turn_failed_purge_and_mid_sessi
         finally:
             release.set()
         await a1._write_worker
-        with closing(ColdMemoryStore(d1 / "fastbrain-memory.sqlite", encrypt=True, encryption_key=b"Q" * 32)) as chk:
+        with closing(ColdMemoryStore(d1 / "stardive-memory.sqlite", encrypt=True, encryption_key=b"Q" * 32)) as chk:
             assert chk.table_counts() == {"tasks": 0, "files": 0, "history_items": 0, "history_blobs": 0}
 
         # 2. Mid-session enable upgrades `:memory:` to encrypted managed WAL DB.
@@ -607,11 +607,11 @@ def test_revocation_races_detached_writer_queued_turn_failed_purge_and_mid_sessi
         await a2.start()
         assert a2.context.store.path == ":memory:"
         s2.set_memory("开启记忆")
-        assert a2.context.store.path == str(d2 / "fastbrain-memory.sqlite")
+        assert a2.context.store.path == str(d2 / "stardive-memory.sqlite")
         s2.media(HEADER.pack(1, 1.0, 1) + _frame(1).jpeg)
         await a2._run_utterance(None, "落盘任务", text_input=True)
         await a2.close()
-        assert (d2 / "fastbrain-memory.sqlite").exists()
+        assert (d2 / "stardive-memory.sqlite").exists()
 
         # 3. Queued turn submitted BEFORE set_memory("") is discarded and never runs after re-enable.
         d3 = tmp_path / "queued"

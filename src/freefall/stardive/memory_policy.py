@@ -18,7 +18,8 @@ from typing import Any
 from freefall.raixis_auth import _while_shared
 from freefall.stardive.context import ColdMemoryStore
 
-MANAGED_DB_FILENAME = "fastbrain-memory.sqlite"
+MANAGED_DB_FILENAME = "stardive-memory.sqlite"
+_PRE_STARDIVE_DB_FILENAME = "fastbrain-memory.sqlite"
 
 
 def _unlink_corrupt_sqlite_files(disk_path: Path) -> None:

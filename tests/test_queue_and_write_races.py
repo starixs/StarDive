@@ -249,7 +249,7 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
 
             # Upgrade from :memory: to disk while old_store writes are still queued/in-flight.
             s.set_memory("开启持久化记忆")
-            assert agent.context.store.path == str(tmp_path / "fastbrain-memory.sqlite")
+            assert agent.context.store.path == str(tmp_path / "stardive-memory.sqlite")
             release.set()
             await agent._write_queue.join()
 
@@ -267,7 +267,7 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
             await agent._write_queue.join()
             assert agent.stats["write_failures"] == 0
             with closing(
-                ColdMemoryStore(tmp_path / "fastbrain-memory.sqlite", encrypt=True, encryption_key=b"U" * 32)
+                ColdMemoryStore(tmp_path / "stardive-memory.sqlite", encrypt=True, encryption_key=b"U" * 32)
             ) as chk:
                 assert chk.table_counts()["history_items"] >= 1
         finally:

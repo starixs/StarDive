@@ -300,7 +300,7 @@ def test_mid_session_upgrade_rebases_logical_steps_and_clears_stale_disk_notes(t
 
 def test_revoke_vacuum_error_propagates_and_same_session_reenable_restores_recovery(tmp_path, monkeypatch):
     monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-p0-revoke-key-32bytes!!!!")
-    db_path = tmp_path / "fastbrain-memory.sqlite"
+    db_path = tmp_path / "stardive-memory.sqlite"
     store = ColdMemoryStore(db_path, encrypt=True)
     try:
         store.upsert_task("s/voice_goal", "敏感数据", "active")

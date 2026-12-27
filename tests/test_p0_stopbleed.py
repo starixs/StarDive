@@ -1149,7 +1149,7 @@ def test_keychain_non_44_raises_and_qwen_direct_degrades_cleanly_to_memory_only(
             agent = QwenDirectLiveAgent(s, adapter=wire.QwenRealtimeAdapter("test"))
         assert agent._managed_disk_db is False
         assert agent.context.store.path == ":memory:"
-        assert not (data_dir / "fastbrain-memory.sqlite").exists()
+        assert not (data_dir / "stardive-memory.sqlite").exists()
         assert any("fastbrain_memory_degraded_to_ram" in r.getMessage() for r in caplog.records)
 
         # Mid-session upgrade attempt while Keychain stays locked also degrades cleanly without crashing.

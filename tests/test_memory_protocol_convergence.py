@@ -52,7 +52,7 @@ def test_memory_set_enabled_empty_preserves_disk_and_clear_wipes(tmp_path):
 
 
 def test_corrupt_managed_fastbrain_db_recovers_on_start_and_purge(tmp_path):
-    """Corrupt fastbrain-memory.sqlite must self-heal on startup, upgrade, and clear."""
+    """Corrupt stardive-memory.sqlite must self-heal on startup, upgrade, and clear."""
     ws = _FakeWS()
     s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws)
     s.owner = True
@@ -136,3 +136,36 @@ def test_session_close_awaits_qwen_text_agent_write_worker(tmp_path):
         assert worker.done()
 
     asyncio.run(run())
+
+
+def test_stardive_managed_db_filename_avoids_stale_key_mac_lockout(tmp_path, monkeypatch):
+    """Upgrading to the StarDive key must open stardive-memory.sqlite cleanly even if an older key-sealed DB exists."""
+    from contextlib import closing
+    from freefall.stardive.context import ColdMemoryStore, ContextManager, workspace_scope_key
+
+    # Pre-existing DB sealed under a previous release's key.
+    stale_db = tmp_path / "fastbrain-memory.sqlite"
+    with closing(ColdMemoryStore(stale_db, encrypt=True, encryption_key=b"OLD-KEY-32BYTES-1234567890123456")) as old_st:
+        old_ctx = ContextManager(store=old_st, scope_key=workspace_scope_key(str(tmp_path)))
+        old_ctx.record_user_intent("历史旧任务")
+
+    # Upgraded runtime uses the new StarDive key and managed DB filename.
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "new-stardive-key-32bytes-abcdefg")
+    ws = _FakeWS()
+    s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws)
+    s.owner = True
+    s.set_memory("偏好：简洁回复", enabled=True)
+
+    adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+    agent = QwenDirectLiveAgent(s, adapter=adapter)
+    try:
+        assert MANAGED_DB_FILENAME == "stardive-memory.sqlite"
+        assert agent.context.store.path == str(tmp_path / "stardive-memory.sqlite")
+        assert agent.context._hydration_error == ""
+        assert agent.context._persistence_enabled is True
+    finally:
+        agent.context.store.close()
+
+    # Clear memory must purge stardive-memory.sqlite AND remove any leftover pre-rename DB file.
+    s._purge_managed_fastbrain_db()
+    assert not stale_db.exists()

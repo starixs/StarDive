@@ -238,7 +238,7 @@ def test_managed_memory_policy_is_symmetric_for_hosted_and_oss(tmp_path):
     assert isinstance(hosted_pol, ManagedMemoryPolicy)
     assert hosted_pol.use_disk is True
     assert hosted_pol.encrypt is True
-    assert hosted_pol.db_path == tmp_path / "fastbrain-memory.sqlite"
+    assert hosted_pol.db_path == tmp_path / "stardive-memory.sqlite"
 
     s.memory = ""
     off_pol = resolve_managed_memory_policy(s, explicit_db=None)
@@ -284,7 +284,7 @@ def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes
         try:
             # Turn memory ON mid-session (via Session.set_memory, just like `memory.set` wire event).
             s1.set_memory("我偏好中文界面")
-            disk_path = tmp_path / "fastbrain-memory.sqlite"
+            disk_path = tmp_path / "stardive-memory.sqlite"
             assert agent1._managed_disk_db is True
             assert Path(agent1.context.store.path) == disk_path
             assert agent1.context.store._enc_key is not None
@@ -299,14 +299,14 @@ def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes
         finally:
             await agent1.close()
 
-        counts = _table_counts(tmp_path / "fastbrain-memory.sqlite")
+        counts = _table_counts(tmp_path / "stardive-memory.sqlite")
         assert counts["tasks"] >= 1
         assert counts["files"] >= 1
         assert counts["history_items"] >= 1
         assert counts["history_blobs"] >= 1
 
         # Verify ciphertext on disk (zero plaintext leak in raw SQLite bytes).
-        raw_db = (tmp_path / "fastbrain-memory.sqlite").read_bytes()
+        raw_db = (tmp_path / "stardive-memory.sqlite").read_bytes()
         assert b"SDENC1" in raw_db
         assert "整理季度财报给财务部".encode() not in raw_db
         assert "已定位到财务共享文件夹".encode() not in raw_db
@@ -382,7 +382,7 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
 ):
     """Revocation must wipe disk 4 tables symmetrically (even from `:memory:` session), and re-enabling resumes cleanly."""
     monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-revoke-key-32byte!")
-    disk_path = tmp_path / "fastbrain-memory.sqlite"
+    disk_path = tmp_path / "stardive-memory.sqlite"
 
     async def run():
         # Session 1: persist encrypted data to all 4 tables.
@@ -455,7 +455,7 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
 def test_hosted_start_on_revoke_vacuums_and_same_session_reenable_persists(tmp_path, monkeypatch):
     """Starting with memory ON, revoking mid-session must VACUUM disk & same-session re-enable must resume writing."""
     monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-vac-key-32bytes!!")
-    disk_path = tmp_path / "fastbrain-memory.sqlite"
+    disk_path = tmp_path / "stardive-memory.sqlite"
 
     async def run():
         ws = _RecordingWS()
@@ -561,7 +561,7 @@ def test_retiring_disk_writer_keeps_the_loop_available_until_close_finishes(tmp_
         assert writer.done() and not s._live_writes
         assert writer.cancelled() is cancel
         assert len(calls) == 1
-        assert _table_counts(tmp_path / "fastbrain-memory.sqlite")["tasks"] == 1
+        assert _table_counts(tmp_path / "stardive-memory.sqlite")["tasks"] == 1
 
     asyncio.run(run())
 
@@ -661,7 +661,7 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
         assert callbacks == len(frames) + 2 * writes
         assert agent.stats["write_failures"] == 0
         assert writes >= len(frames)
-        counts = _table_counts(tmp_path / "fastbrain-memory.sqlite")
+        counts = _table_counts(tmp_path / "stardive-memory.sqlite")
         assert counts["history_items"] >= 25
         assert counts["history_blobs"] >= 25
         assert enqueue_max_ms < 2.0, f"synchronous enqueue step blocked event loop: {enqueue_max_ms:.3f} ms"

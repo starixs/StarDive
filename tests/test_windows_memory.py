@@ -205,7 +205,7 @@ def test_resident_ws_session_keeps_multiturn_context_and_cascades_memory_clear(t
             assert any("reply-108" in hint for hint in b.private_hints)
             assert s.voice_context.turns
 
-            db_path = tmp_path / "fastbrain-memory.sqlite"
+            db_path = tmp_path / "stardive-memory.sqlite"
             assert db_path.exists()
             with sqlite3.connect(db_path) as conn:
                 before_total = sum(
