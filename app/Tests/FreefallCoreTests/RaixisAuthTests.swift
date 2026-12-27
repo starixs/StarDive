@@ -371,6 +371,19 @@ import Testing
         #expect(RaixisAccount.defaultRechargeURL(testGateway: true).host == "test.raixis.com")
         #expect(RaixisAccount.validatedRechargeURL(nil, testGateway: true).host == "test.raixis.com")
         #expect(RaixisAccount.validatedRechargeURL("https://evil.example/recharge", testGateway: true).host == "test.raixis.com")
+
+        // parseRechargeURL preserves one-time #handoff fragment and falls back to custom URL on errors or untrusted hosts.
+        let customFallback = URL(string: "https://staging.raixis.com/recharge?tab=credits&from=stardive")!
+        let handoffJSON = #"{"ok": true, "url": "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=SwiftTicket_0123456789"}"#
+        let parsedHandoff = RaixisAccount.parseRechargeURL(Data(handoffJSON.utf8), fallback: customFallback)
+        #expect(parsedHandoff.absoluteString == "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=SwiftTicket_0123456789")
+        #expect(parsedHandoff.fragment == "handoff=SwiftTicket_0123456789")
+
+        let badHostJSON = #"{"ok": true, "url": "https://evil.example/recharge#handoff=abc"}"#
+        #expect(RaixisAccount.parseRechargeURL(Data(badHostJSON.utf8), fallback: customFallback) == customFallback)
+        let errorJSON = #"{"ok": false, "url": "https://www.raixis.com/recharge#handoff=abc"}"#
+        #expect(RaixisAccount.parseRechargeURL(Data(errorJSON.utf8), fallback: customFallback) == customFallback)
+        #expect(RaixisAccount.parseRechargeURL(Data(), fallback: customFallback) == customFallback)
     }
 }
 

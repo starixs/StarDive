@@ -322,6 +322,7 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
     public var final: Bool?
     public var confirm_id: String?
     public var audio_seq: UInt32?
+    public var recording_seq: UInt32?
     public var kind: String?
     public var options: [String]?
     public var after_reply: Bool?
@@ -1001,7 +1002,7 @@ public struct UISurfaceClose: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.26"
+    public static let version = "0.0.27"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

@@ -279,8 +279,12 @@ public enum RaixisAccount {
 
     /// Only allow `https://` URLs on `raixis.com` or `*.raixis.com` without embedded credentials,
     /// percent-encoded host characters, invalid DNS labels, or non-443 ports.
-    public static func validatedRechargeURL(_ raw: String?, testGateway: Bool = testGateway) -> URL {
-        let fallback = defaultRechargeURL(testGateway: testGateway)
+    public static func validatedRechargeURL(
+        _ raw: String?,
+        fallback customFallback: URL? = nil,
+        testGateway: Bool = testGateway
+    ) -> URL {
+        let fallback = customFallback ?? defaultRechargeURL(testGateway: testGateway)
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
               let components = URLComponents(string: trimmed),
               components.scheme?.lowercased() == "https",
@@ -308,6 +312,24 @@ public enum RaixisAccount {
               let url = components.url
         else { return fallback }
         return url
+    }
+
+    private struct RawRechargeURL: Decodable {
+        let ok: Bool?
+        let url: String?
+    }
+
+    /// Parses `stardive recharge-url --json` and validates its host against the Raixis allowlist.
+    public static func parseRechargeURL(
+        _ data: Data,
+        fallback: URL = rechargeURL,
+        testGateway: Bool = testGateway
+    ) -> URL {
+        guard !data.isEmpty,
+              let raw = try? JSONDecoder().decode(RawRechargeURL.self, from: data),
+              raw.ok != false
+        else { return fallback }
+        return validatedRechargeURL(raw.url, fallback: fallback, testGateway: testGateway)
     }
 
     private struct RawLogout: Decodable {

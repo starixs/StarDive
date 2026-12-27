@@ -307,6 +307,30 @@ impl PrioritizedSender {
         }
     }
 
+    /// Completed push-to-talk clips cannot use the lossy realtime queue. Queue bounded
+    /// chunks in the same FIFO as input.audio.end so the end cannot pass the audio.
+    pub fn send_recording(&self, ts: f64, pcm: &[u8]) -> Result<u32, String> {
+        if !(9600..=1_440_000).contains(&pcm.len()) || pcm.len() & 1 != 0 {
+            return Err("invalid recording length".into());
+        }
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| "transport state poisoned".to_string())?;
+        guard.check_writable()?;
+        let mut seq = 0;
+        for chunk in pcm.chunks(48_000) {
+            seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            guard
+                .control
+                .push_back(ControlFrame::Binary(media::encode(MediaKind::AudioIn, ts, seq, chunk)));
+        }
+        self.shared.wake.notify_all();
+        Ok(seq)
+    }
+
     /// Encode and enqueue one 20 ms 24 kHz mono PCM16LE audio frame (`MediaKind::AudioIn`, kind 2).
     pub fn send_audio_pcm16(&self, ts: f64, seq: u32, pcm: &[u8]) -> Result<(), String> {
         let frame = media::encode(MediaKind::AudioIn, ts, seq, pcm);

@@ -113,7 +113,8 @@ T1=$(date +%s)
 out=$(upd install --confirm download,restart) || die "install failed: $out"
 echo "$out" | sed 's/^/     /'
 [ "$(version "$APP")" = 0.3.0 ] || die "installed app is $(version "$APP")"
-[ "$(version "$PROFILE/StarDive-previous.app")" = 0.2.0 ] || die "previous app not kept"
+[ "$(version "$PROFILE/StarDive-previous.backup")" = 0.2.0 ] || die "previous app backup not kept"
+[ ! -e "$PROFILE/StarDive-previous.app" ] || die "legacy .app backup should not be created"
 [ "$(ls -A "$APPS")" = StarDive.app ] || die "left over next to the app: $(ls -A "$APPS")"
 /usr/bin/codesign --verify --strict "$APP" || die "installed app signature broken"
 [ "$("$APP/Contents/MacOS/StarDive")" = "stub 0.3.0" ] || die "installed app does not run"
@@ -126,6 +127,7 @@ ok "brain failed twice: offers to go back to 0.2.0"
 out=$(upd rollback --confirm yes) || die "rollback failed: $out"
 unchanged "rollback"
 [ ! -e "$PROFILE/update-state.json" ] || die "state not cleared"
+[ ! -e "$PROFILE/StarDive-previous.backup" ] || die "backup not cleared after rollback"
 ok "rolled back to 0.2.0"
 
 [ -z "$(our_images)" ] || die "disk images left attached: $(our_images)"

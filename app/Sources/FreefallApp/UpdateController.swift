@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import FreefallClient
 import FreefallCore
 
@@ -39,6 +40,32 @@ final class UpdateController: NSObject {
     weak var activeAlertWindow: NSWindow?
     /// Injectable modal runner for tests; production builds run a floating NSAlert on the main RunLoop.
     var alertRunner: ((String, String, [String], Int?) -> NSApplication.ModalResponse)?
+    /// True only when running inside a real `.app` host outside XCTest / Swift Testing,
+    /// so unit tests never leak throwaway bundle paths into the Mac's LaunchServices DB.
+    static func shouldRegisterBundle(
+        url: URL,
+        hostBundleURL: URL = Bundle.main.bundleURL,
+        processName: String = ProcessInfo.processInfo.processName,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard url.pathExtension.lowercased() == "app",
+              hostBundleURL.pathExtension.lowercased() == "app",
+              environment["XCTestConfigurationFilePath"] == nil,
+              environment["XCTestBundlePath"] == nil,
+              environment[AppInstallGuard.skipEnvKey] != "1",
+              processName != "swiftpm-testing-helper",
+              !processName.lowercased().contains("xctest")
+        else { return false }
+        return true
+    }
+
+    /// Injectable LaunchServices registration hook for tests; production builds
+    /// refresh LaunchServices right after replacing the bundle so macOS binds
+    /// updated metadata and TCC records to the installed app path.
+    var bundleRegistrar: (URL) -> Void = { url in
+        guard UpdateController.shouldRegisterBundle(url: url) else { return }
+        LSRegisterURL(url as CFURL, true)
+    }
     /// Injectable relaunch hook for tests; production builds spawn open + terminate.
     var relauncher: (() -> Void)?
     private var timer: Timer?
@@ -62,6 +89,10 @@ final class UpdateController: NSObject {
         self.current = current
         self.installer = installer ?? UpdateInstaller(profile: Self.profile)
         super.init()
+        if self.installer.backupPruner == nil {
+            let workQueue = self.work
+            self.installer.backupPruner = { action in workQueue.async(execute: action) }
+        }
         syncState()
     }
 
@@ -417,14 +448,25 @@ final class UpdateController: NSObject {
         }
     }
 
-    /// Open the app again once this process has exited, so the new build
-    /// never meets this one's brain or shortcuts, then quit.
+    static func relaunchArguments(pid: Int32, appPath: String) -> [String] {
+        [
+            "-c",
+            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n \"$2\"",
+            "sh",
+            String(pid),
+            appPath,
+        ]
+    }
+
+    /// Refresh LaunchServices and cold-open the replaced app once this process
+    /// has exited, so the new build never meets this one's brain or shortcuts,
+    /// then quit.
     func relaunch() {
+        bundleRegistrar(appURL)
         if let relauncher { relauncher(); return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$2\"", "sh",
-                       String(ProcessInfo.processInfo.processIdentifier), appURL.path]
+        p.arguments = Self.relaunchArguments(pid: ProcessInfo.processInfo.processIdentifier, appPath: appURL.path)
         try? p.run()
         NSApp.terminate(nil)
     }

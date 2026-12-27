@@ -99,6 +99,18 @@ checks all passed. The brain may inspect the new frame and decide again.
 A missing receipt, timeout, takeover or any other refusal does not establish
 that condition. Never replay a previous key on the strength of this code.
 
+## Transcription before submission
+
+The Windows owner can send a bounded recording in ordered kind 2 frames followed
+by an input.audio.end event with only the optional transcribe_only model field.
+The resident service must report stt off, which disables early transcription.
+The local models and loopback Whisper never fall back to a hosted recognizer.
+Only an explicit raixis choice permits hosted transcription. On success the
+service returns a final user live.transcript with acting false and recording_seq
+matching the last frame. The client rechecks the selected scope and provider
+before submitting the text separately. Failure and cancellation do not submit
+a task or retry a recording. Other clients retain the regular end behavior.
+
 ## Matching push-to-talk fallback requests
 
 A client that keeps a recording for on-device transcription can advertise
