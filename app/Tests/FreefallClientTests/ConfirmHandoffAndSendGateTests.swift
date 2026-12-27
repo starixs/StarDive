@@ -25,10 +25,8 @@ struct ConfirmHandoffAndSendGateTests {
                                                                     height: display.heightPt), scale: 1)
         s.inventory = { DisplayTopology([endpoint], main: endpoint.id) }
         s.executor.stubReviewRecipient()
-        let mapping = Mapping(shotW: 1280, shotH: 800, display: display)
-        s.frames[1] = mapping
-        s.latest = mapping
-        s.history.record(seq: 1, ts: s.clock.now(), changedRect: nil, display: display)
+        s.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: s.clock.now(), width: 1280, height: 800,
+                                   display: display, changedRect: nil))
         return s
     }
 

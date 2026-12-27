@@ -227,6 +227,10 @@ public final class ClientSession {
         set { generationLock.withLock { _history = newValue } }
     }
     var frames: [UInt32: Mapping] = [:]
+    // Local only. A shortcut cannot acquire a different recipient while the
+    // model is looking at a frame, or while approval is outstanding.
+    private var frameRecipients: [UInt32: ProcessIdentity] = [:]
+    private var lastActivation: Double?
     var latest: Mapping?
     /// Changes on every stop. A command checks it on the executor queue right
     /// before it runs, and `halt` changes it before it waits on that queue,
@@ -761,6 +765,7 @@ public final class ClientSession {
         lastFocus = nil
         latest = nil
         frames.removeAll()
+        frameRecipients.removeAll()
         history = FrameHistory(staleMs: config.staleMs)
         retireElementTables()
     }
@@ -1020,6 +1025,11 @@ public final class ClientSession {
         guard screenObservers.isEmpty else { return }
         screenObserverCenter = center
         screenObservers = [
+            center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.lastActivation = self.clock.now()
+                self.frameRecipients.removeAll()
+            },
             center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.displayDidSleep()
             },
@@ -1225,6 +1235,7 @@ public final class ClientSession {
         events.willMoveCapture()
         userStop()
         frames.removeAll()
+        frameRecipients.removeAll()
         latest = nil
         retireElementTables()
         overlay?.model.showError("窗口已跨屏，请在新画面就绪后重试")
@@ -1776,7 +1787,15 @@ public final class ClientSession {
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect, grid: f.lumaGrid,
                        captured: f.captured, display: f.display)
         frames[f.seq] = f.mapping
-        if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
+        // A frame captured before activation can finish encoding afterwards.
+        if executor.mode == .drive, !executor.keysStayInApp,
+           lastActivation.map({ (f.captured ?? f.ts) > $0 }) ?? true {
+            frameRecipients[f.seq] = executor.frontmostPID().flatMap(executor.processIdentity)
+        }
+        if frames.count > 64, let oldest = frames.keys.min() {
+            frames[oldest] = nil
+            frameRecipients[oldest] = nil
+        }
         latest = f.mapping
         events.frame(f)
         refreshElements(seq: f.seq, mapping: f.mapping)
@@ -2914,6 +2933,7 @@ public final class ClientSession {
         }
         let ticket = generation
         let original = cmd.frame_seq.flatMap { frames[$0] }
+        let frameRecipient = cmd.frame_seq.flatMap { frameRecipients[$0] }
         let explicitFrameEvicted = cmd.frame_seq != nil && original == nil
         let mapping = cmd.frame_seq != nil ? original : (seedActions ? nil : latest)
         let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
@@ -3220,7 +3240,13 @@ public final class ClientSession {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
-        } else if reviewFocusKey || keyChordRisk != nil || sendChordRisk != nil || (reviewClick && isHoldMouse) {
+        } else if backend.isAppShortcut(command) || reviewFocusKey || keyChordRisk != nil
+                    || sendChordRisk != nil || (reviewClick && isHoldMouse) {
+            if backend.mode == .drive, !backend.keysStayInApp, backend.isAppShortcut(command),
+               cmd.frame_seq != nil, frameRecipient == nil {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
             if let seq = cmd.frame_seq {
                 guard let original, original.display == latest?.display, framesHeld == nil,
                       invalidThrough.map({ seq > $0 }) ?? true else {
@@ -3513,6 +3539,7 @@ public final class ClientSession {
                     out = backend.execute(command, mapping: mapping, directPixels: directPixels,
                                       commandID: liveID, afterClick: cmd.after_click,
                                       folder: folder, reviewedProcess: owner, singleWindow: windowCheck,
+                                      frameRecipient: frameRecipient,
                                       preDispatchCheck: preDispatchCheck)
                 }
             }
@@ -3651,8 +3678,10 @@ public final class ClientSession {
     func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
         inFlight = nil
-        // A queued keystroke may depend on focus from this click.
-        if needsDirectReview(cmd), !out.ok, !queue.isEmpty {
+        // A failed close invalidates every queued action that assumes the
+        // next window is now active, including a second close.
+        if !out.ok, !queue.isEmpty, needsDirectReview(cmd) || out.error == "effect_unknown"
+            || CommandParser.parse(cmd.line)?.command.flatMap({ executor.closeChord($0) }) != nil {
             let skipped = queue
             queue.removeAll()
             let stale = ExecOutcome(ok: false, error: "stale_target", via: "none")

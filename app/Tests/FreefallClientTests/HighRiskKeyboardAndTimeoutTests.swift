@@ -270,10 +270,8 @@ struct HighRiskKeyboardAndTimeoutTests {
             session.startLive(provider: LiveProviders.raixisSkydive)
             session.handle(Envelope(type: EventType.liveState, ts: 0,
                                     data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
-            let map = Mapping(shotW: 1000, shotH: 1000, display: PointerDispatchTests.display)
-            session.latest = map
-            session.frames[1] = map
-            session.history.record(seq: 1, ts: 0.1, changedRect: nil, captured: 0.1)
+            session.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: 0.1, width: 1000, height: 1000,
+                                       display: PointerDispatchTests.display, changedRect: nil, captured: 0.1))
             session.readFocusedOutcome = { tc.focused.map(AXReadOutcome.resolved) ?? .empty }
 
             var shown = 0

@@ -591,6 +591,7 @@ class Session:
         self._fastbrain_purge_lock = asyncio.Lock()
         self._fastbrain_purge_thread_lock = threading.Lock()
         self._fastbrain_purge_gen = 0
+        self._fastbrain_purge_active = False
         # Set from session.create: the app the client aims input at, if any.
         self.target_app = None
         # What the client's frames show: "screen" (the whole display, the
@@ -2266,6 +2267,7 @@ class Session:
             MANAGED_DB_FILENAME,
             _PRE_STARDIVE_DB_FILENAME,
             _unlink_corrupt_sqlite_files,
+            is_corrupt_sqlite_error,
         )
 
         base_dir = Path(data_dir).expanduser()
@@ -2296,6 +2298,9 @@ class Session:
                     finally:
                         store.close()
                 except sqlite3.DatabaseError as exc:
+                    # Busy, permission and I/O errors are not evidence of corruption.
+                    if not is_corrupt_sqlite_error(exc):
+                        raise
                     _unlink_corrupt_sqlite_files(db_path)
                     log(f"memory.clear unlinked corrupt fastbrain store: {type(exc).__name__}: {exc}")
 
@@ -2311,6 +2316,7 @@ class Session:
             return
 
         self._pending_fastbrain_purge = True
+        self._fastbrain_purge_active = True
 
         async def _bg_purge() -> None:
             async with self._fastbrain_purge_lock:
@@ -2321,8 +2327,15 @@ class Session:
                         self._pending_fastbrain_purge = True
                     log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
                     return
+                finally:
+                    if self._fastbrain_purge_gen == gen:
+                        self._fastbrain_purge_active = False
                 if self._fastbrain_purge_gen == gen:
                     self._pending_fastbrain_purge = False
+                    # Only the last clear can reattach the current agents. A new
+                    # goal collected during the purge is migrated from RAM.
+                    if not self._closed and self.memory_on:
+                        self._refresh_memory_agents()
 
         task = loop.create_task(_bg_purge(), name="fastbrain-db-purge")
         self._live_writes.add(task)
@@ -2377,10 +2390,13 @@ class Session:
         self.memory = updated if memory_enabled else ""
         self._client_memory_enabled = memory_enabled
         if memory_enabled and not clear and (changed or enabled_changed):
-            if self.live is not None and hasattr(self.live, "refresh_user_context"):
-                self.live.refresh_user_context()
-            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "refresh_user_context"):
-                self._qwen_text_agent.refresh_user_context()
+            self._refresh_memory_agents()
+
+    def _refresh_memory_agents(self) -> None:
+        if self.live is not None and hasattr(self.live, "refresh_user_context"):
+            self.live.refresh_user_context()
+        if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "refresh_user_context"):
+            self._qwen_text_agent.refresh_user_context()
 
     async def record_fastbrain_task(self, title: str, *, outcome: str = "done") -> None:
         """Write back a completed user-initiated fast-brain task to client Memory without mutating TaskStore."""

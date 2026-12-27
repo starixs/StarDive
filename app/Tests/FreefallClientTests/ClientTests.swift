@@ -2,6 +2,7 @@ import ApplicationServices
 import AVFoundation
 import CoreGraphics
 import Foundation
+import os
 import Security
 import Testing
 @testable import FreefallClient
@@ -182,9 +183,9 @@ import Testing
         return c
     }
 
-    func executor(_ mode: InputMode) -> (Executor, RecordingPoster) {
+    func executor(_ mode: InputMode, clock: SessionClock = SessionClock()) -> (Executor, RecordingPoster) {
         let poster = RecordingPoster()
-        let e = Executor(mode: mode, targetApp: "FixtureApp", poster: poster)
+        let e = Executor(mode: mode, targetApp: "FixtureApp", poster: poster, clock: clock)
         e.frontmostPID = { 42 }
         e.frontmostWait = 0
         e.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
@@ -280,7 +281,7 @@ import Testing
 
     @Test func ordinaryChordsStillRun() {
         let (e, _) = privateDrive(front: { 42 })
-        for keys in [["cmd", "q"], ["cmd", "w"], ["control", "q"], ["cmd", "shift", "t"], ["escape"], ["cmd", "v"],
+        for keys in [["cmd", "w"], ["control", "q"], ["cmd", "shift", "t"], ["escape"], ["cmd", "v"],
                      ["cmd", "shift", "6"], ["control", "space"], ["f5"]] {
             #expect(e.execute(.press(keys: keys), mapping: nil).ok, "\(keys)")
         }
@@ -1300,5 +1301,219 @@ import Testing
         )
         let out = ex.axType("hello", field: okField, planned: [])
         #expect(out?.ok == true && out?.via == "ax-value")
+    }
+}
+
+extension ClientTests {
+    @Test func wholeScreenCloseNeedsObservedRecipient() {
+        for chord in ["press cmd+q", "press rightcmd+w", "press cmd+shift+w"] {
+            for pid in [getpid(), 42] {
+                let poster = RecordingPoster()
+                let e = Executor(mode: .drive, targetApp: nil, poster: poster)
+                e.frontmostPID = { pid }
+                let out = e.execute(line(chord), mapping: nil)
+                #expect(!out.ok)
+                #expect(poster.log.isEmpty)
+            }
+        }
+    }
+
+    static func quitWindow(_ pid: pid_t) -> Executor.QuitWindow {
+        .standard(.init(pid: pid, element: AXUIElementCreateApplication(pid)))
+    }
+
+    // The first exit check follows the inter-tap wait. Model that instant
+    // independently of how long the test runner was descheduled.
+    private struct QuitTestClock {
+        private let nanos = OSAllocatedUnfairLock(initialState: UInt64(0))
+        var clock: SessionClock { SessionClock(uptimeNanos: { nanos.withLock { $0 } }) }
+        func afterFirstTap(milliseconds: UInt64 = 120) {
+            nanos.withLock { $0 = milliseconds * 1_000_000 }
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func quitDoubleTapStaysOnTheSameProcess(_ shared: Bool) {
+        let time = QuitTestClock()
+        let (e, poster) = executor(.drive, clock: time.clock)
+        e.quitWindow = Self.quitWindow
+        e.restrictClicksToTarget = shared
+        let target = e.boundTarget()
+        if !shared { e.targetApp = nil }
+        e.hasExited = { process in
+            time.afterFirstTap()
+            return process == target && poster.log.count == 6
+        }
+        e.quitSettleTimeout = 0
+        let out = e.execute(line(shared ? "press cmd+q" : "press rightcmd+q"), mapping: nil,
+                            frameRecipient: target)
+        #expect(out.ok && out.observed["quit"] == "exited")
+        let modifier = shared ? "cmd" : "rightcmd"
+        #expect(poster.log.compactMap { $0.0.key } == [modifier, "q", "q", "q", "q", modifier])
+        #expect(poster.log.map { $0.0.kind } == [.keyDown, .keyDown, .keyUp, .keyDown, .keyUp, .keyUp])
+        #expect(poster.log.filter { $0.0.key == "q" }.allSatisfy { $0.0.flags == Keys.flags(for: ["cmd"]) })
+        #expect(poster.log.filter { $0.0.kind == .keyDown && $0.0.key == "q" }.count == 2)
+        #expect(poster.log.allSatisfy { $0.1 == .process(42) } && e.held.isEmpty)
+    }
+
+    @Test(arguments: [120, 599])
+    func quitOnStableWindowWithoutExitProofStopsAfterTwoTaps(_ elapsedMs: UInt64) {
+        let time = QuitTestClock()
+        let (e, poster) = executor(.drive, clock: time.clock)
+        e.quitWindow = Self.quitWindow
+        e.quitSettleTimeout = 0
+        e.hasExited = { _ in
+            time.afterFirstTap(milliseconds: elapsedMs)
+            return false
+        }
+        let out = e.execute(line("press cmd+q"), mapping: nil)
+        #expect(out.error == "effect_unknown" && out.observed["posted"] == "6")
+        #expect(poster.log.filter { $0.0.key == "q" && $0.0.kind == .keyDown }.count == 2)
+        #expect(e.held.isEmpty)
+    }
+
+    @Test(arguments: ["exit", "dialog", "timeout", "expired", "window", "cancel", "reused", "focus", "veto", "betweenKeys"])
+    func quitStopsBeforeSecondQ(_ reason: String) {
+        let time = QuitTestClock()
+        let (e, poster) = executor(.drive, clock: time.clock)
+        e.quitSettleTimeout = 0
+        e.hasExited = { _ in
+            time.afterFirstTap(milliseconds: reason == "expired" ? 600 : 120)
+            return reason == "exit" && poster.log.count >= 3
+        }
+        e.targetAlive = { _ in reason != "reused" || poster.log.count < 3 }
+        var front: pid_t = 42
+        e.frontmostPID = { reason == "focus" && poster.log.count >= 3 ? 43 : front }
+        e.quitWindow = { [unowned e] pid in
+            if poster.log.count >= 3 {
+                #expect(e.held.keys == ["cmd"])
+                if reason == "timeout" { return .unavailable }
+                if reason == "window" {
+                    return .standard(.init(pid: pid, element: AXUIElementCreateSystemWide()))
+                }
+                if reason == "cancel" { e.cancel() }
+                if reason == "dialog" { return .blocked }
+                if reason == "betweenKeys" { front = 43 }
+            }
+            return Self.quitWindow(pid)
+        }
+        let out = e.execute(line("press cmd+q"), mapping: nil, preDispatchCheck: {
+            reason == "veto" && poster.log.count >= 3 ? "stale_target" : nil
+        })
+        #expect(out.ok == (reason == "exit"))
+        #expect(poster.log.compactMap { $0.0.key } == ["cmd", "q", "q", "cmd"])
+        #expect(poster.log.last?.0.kind == .keyUp)
+        #expect(e.held.isEmpty && poster.log.allSatisfy { $0.1 == .process(42) })
+    }
+
+    @Test func quitSecondPressFailureReleasesOnlyTheOriginalModifier() {
+        final class Intercepted: EventPoster {
+            var sent = [OSEvent]()
+            var attempts = 0
+            func post(_ e: OSEvent, to target: PostTarget) throws {
+                #expect(target == .process(42))
+                if e.key == "q", e.kind == .keyDown {
+                    attempts += 1
+                    if attempts == 2 { throw PostError.noPostAccess }
+                }
+                sent.append(e)
+            }
+        }
+        let poster = Intercepted()
+        let time = QuitTestClock()
+        let e = Executor(mode: .drive, poster: poster, clock: time.clock)
+        let target = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        e.frontmostPID = { 42 }
+        e.targetAlive = { $0 == target }
+        e.hasExited = { _ in
+            time.afterFirstTap()
+            return false
+        }
+        e.quitSettleTimeout = 0
+        e.quitWindow = Self.quitWindow
+        let out = e.execute(line("press cmd+q"), mapping: nil, frameRecipient: target)
+        #expect(!out.ok && out.error == "effect_unknown" && out.via == "pid-events")
+        #expect(poster.attempts == 2 && e.held.isEmpty)
+        #expect(poster.sent.compactMap { $0.key } == ["cmd", "q", "q", "cmd"])
+        #expect(poster.sent.last?.kind == .keyUp && poster.sent.last?.flags == 0)
+    }
+
+    @Test func quitNeverDoublesOtherShortcutsOrBackgroundInput() {
+        for (mode, chord) in [(InputMode.background, "press cmd+q"), (.drive, "press cmd+w"),
+                              (.drive, "press cmd+option+q")] {
+            let (e, poster) = executor(mode)
+            if mode == .background { e.targetApp = nil }
+            e.lastPID = 42
+            e.quitWindow = { _ in Issue.record("Unexpected quit gesture"); return .unavailable }
+            e.quitSettleTimeout = 0
+            e.hasExited = { _ in false }
+            _ = e.execute(line(chord), mapping: nil, frameRecipient: e.boundTarget())
+            #expect(poster.log.filter { $0.0.kind == .keyDown && $0.0.key == "cmd" }.count == 1)
+        }
+    }
+
+    @Test func quitWithoutExitProofIsUnknown() {
+        let (e, poster) = privateDrive(front: { 42 })
+        e.quitWindow = { _ in .unavailable }
+        e.hasExited = { _ in false }
+        e.quitSettleTimeout = 0
+        let out = e.execute(line("press cmd+q"), mapping: nil)
+        #expect(!out.ok && out.error == "effect_unknown")
+        #expect(poster.log.filter { $0.0.kind == .keyDown && $0.0.key == "q" }.count == 1)
+    }
+
+    @Test func closeRejectsSelfDriftAndReusedPID() {
+        let (e, poster) = executor(.drive)
+        e.restrictClicksToTarget = false
+        let own = ProcessIdentity(pid: getpid(), startSec: 1, startUsec: 0)
+        let target = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        for (frame, front, alive) in [(own, own.pid, true), (target, 43, true), (target, 42, false)] {
+            e.frontmostPID = { front }
+            e.targetAlive = { _ in alive }
+            let out = e.execute(line("press cmd+q"), mapping: nil, frameRecipient: frame)
+            #expect(!out.ok && out.via == "none")
+        }
+        #expect(poster.log.isEmpty)
+    }
+
+    @Test func closeStopsBetweenModifierAndMainKey() {
+        let (e, poster) = executor(.drive)
+        e.restrictClicksToTarget = false
+        e.frontmostPID = { poster.log.isEmpty ? 42 : 43 }
+        let out = e.execute(line("press cmd+w"), mapping: nil, frameRecipient: e.boundTarget())
+        #expect(!out.ok && e.held.isEmpty)
+        #expect(poster.log.map { $0.0.kind } == [.keyDown, .keyUp])
+        #expect(poster.log.allSatisfy { $0.0.key == "cmd" && $0.1 == .process(42) })
+    }
+
+    @Test func quitChecksExactInstanceWithoutReplaying() {
+        for mode in [InputMode.drive, .background] {
+            let (e, poster) = executor(mode)
+            e.quitWindow = { _ in .unavailable }
+            e.restrictClicksToTarget = false
+            let target = e.boundTarget()
+            e.targetApp = nil
+            e.lastPID = 42
+            var reads = 0
+            e.hasExited = { instance in
+                #expect(instance == target)
+                reads += 1
+                return reads == 2
+            }
+            let out = e.execute(line("press rightcmd+q"), mapping: nil, frameRecipient: target)
+            #expect(out.ok && out.observed["quit"] == "exited")
+            #expect(poster.log.count == 4 && poster.log.allSatisfy { $0.1 == .process(42) })
+        }
+    }
+}
+
+extension ClientTests {
+    @Test func appShortcutCannotLandOnAssistant() {
+        let (e, poster) = executor(.drive)
+        e.restrictClicksToTarget = false
+        e.frontmostPID = { getpid() }
+        let out = e.execute(line("press cmd+v"), mapping: nil, frameRecipient: e.boundTarget())
+        #expect(!out.ok)
+        #expect(poster.log.isEmpty)
     }
 }

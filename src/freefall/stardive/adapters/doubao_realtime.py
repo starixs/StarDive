@@ -37,7 +37,7 @@ _ACT_TOOL = {
     "type": "function",
     "name": "act",
     "description": (
-        "Execute one or more plain-text Skydive DSL lines on the 0-1000 normalized screen grid "
+        "Execute one or more plain-text StarDive DSL lines on the 0-1000 normalized screen grid "
         "(0,0 top-left; 1000,1000 bottom-right). Allowed verbs: click X Y, double_click X Y, "
         "right_click X Y, move X Y, drag X1 Y1 X2 Y2, scroll X Y DX DY, type TEXT, key COMBO, "
         "wait MS, inspect, ask QUESTION, note TEXT, load_history STEP_ID, "
@@ -48,7 +48,7 @@ _ACT_TOOL = {
         "properties": {
             "dsl": {
                 "type": "string",
-                "description": "Newline-separated Skydive DSL commands, e.g. 'click 500 500'",
+                "description": "Newline-separated StarDive DSL commands, e.g. 'click 500 500'",
             }
         },
         "required": ["dsl"],

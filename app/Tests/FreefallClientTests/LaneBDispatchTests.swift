@@ -30,10 +30,8 @@ import Testing
         s.executor.stubReviewRecipient()
         s.readClickOutcome = { _ in .empty }
         s.readFocusedOutcome = { .resolved(AXTargetSnapshot(role: "AXButton", title: "取消", defaultButton: "永久删除")) }
-        let mapping = Mapping(shotW: 1280, shotH: 800, display: display)
-        s.frames[1] = mapping
-        s.latest = mapping
-        s.history.record(seq: 1, ts: s.clock.now(), changedRect: nil, grid: grid(), display: display)
+        s.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: s.clock.now(), width: 1280, height: 800,
+                                   display: display, changedRect: nil, lumaGrid: grid()))
         return s
     }
 

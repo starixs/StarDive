@@ -215,10 +215,9 @@ struct LaneBEvaluationTests {
                     finderSession.startLive(provider: LiveProviders.raixisSkydive)
                     finderSession.handle(Envelope(type: EventType.liveState, ts: 0,
                                                   data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
-                    finderSession.latest = map
-                    finderSession.frames[1] = map
-                    finderSession.history.record(seq: 1, ts: baseTs, changedRect: nil, captured: baseTs,
-                                                 display: PointerDispatchTests.display)
+                    finderSession.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: baseTs,
+                                                            width: map.shotW, height: map.shotH,
+                                                            display: map.display, changedRect: nil, captured: baseTs))
                     finderSession.events.confirmationShown = { _ in
                         DispatchQueue.main.async {
                             fakeNow = 1.0

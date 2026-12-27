@@ -22,6 +22,11 @@ MANAGED_DB_FILENAME = "stardive-memory.sqlite"
 _PRE_STARDIVE_DB_FILENAME = "fastbrain-memory.sqlite"
 
 
+def is_corrupt_sqlite_error(exc: sqlite3.DatabaseError) -> bool:
+    # Extended SQLite result codes retain the primary code in the low byte.
+    return (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
 def _unlink_corrupt_sqlite_files(disk_path: Path) -> None:
     """Remove a corrupt managed SQLite database and its WAL/SHM sidecars safely."""
     for suffix in ("", "-wal", "-shm"):
@@ -40,7 +45,9 @@ def open_managed_cold_store(
     """Open the managed encrypted disk SQLite store, quarantining corrupt files cleanly."""
     try:
         return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
-    except sqlite3.DatabaseError:
+    except sqlite3.DatabaseError as exc:
+        if not is_corrupt_sqlite_error(exc):
+            raise
         _unlink_corrupt_sqlite_files(disk_path)
         return ColdMemoryStore(disk_path, encrypt=encrypt, reuse_frames=reuse_frames)
 
@@ -79,7 +86,9 @@ def resolve_managed_memory_policy(
     authorized = (
         bool(getattr(session, "owner", False)) and bool(getattr(session, "memory_on", False)) and bool(data_dir)
     )
-    if authorized:
+    # A queued purge would erase writes from a newly enabled disk store.
+    # Keep both new agents and mid-session upgrades in RAM until it finishes.
+    if authorized and not getattr(session, "_fastbrain_purge_active", False):
         disk_path = Path(data_dir).expanduser() / MANAGED_DB_FILENAME
         return ManagedMemoryPolicy(
             use_disk=True,

@@ -603,7 +603,7 @@ mod tests {
             probe::pid_of(front) == pid
         );
         status.unwrap();
-        assert!(visible && foreground_matches(front, &app, None));
+        assert!(visible && foreground_matches(front, &app, None, env_display.as_deref()));
         assert_eq!(probe::pid_of(front), pid);
         assert_eq!(probe::start_time(pid), Some(binding));
     }
