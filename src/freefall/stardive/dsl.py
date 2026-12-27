@@ -517,7 +517,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
             path_val = parsed.get("path")
             if not isinstance(path_val, str) or not path_val.strip():
                 return None
-            args_out: dict[str, Any] = {"path": path_val.strip()}
+            args_out: dict[str, Any] = {"path": path_val}
             for key in ("start_line", "max_lines"):
                 if key in parsed and parsed[key] is not None:
                     val = parsed[key]
@@ -560,7 +560,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
             if "path" in parsed and parsed["path"] is not None:
                 if not isinstance(parsed["path"], str) or not parsed["path"].strip():
                     return None
-                args_out["path"] = parsed["path"].strip()
+                args_out["path"] = parsed["path"]
             if "max_matches" in parsed and parsed["max_matches"] is not None:
                 val = parsed["max_matches"]
                 if type(val) is not int or val < 1:
@@ -592,7 +592,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
             or not isinstance(new_val, str)
         ):
             return None
-        args_out = {"path": path_val.strip(), "old": old_val, "new": new_val}
+        args_out = {"path": path_val, "old": old_val, "new": new_val}
         if "expected_revision" in parsed and parsed["expected_revision"] is not None:
             rev = parsed["expected_revision"]
             if type(rev) is not int or rev < 0:

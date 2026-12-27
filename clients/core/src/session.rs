@@ -54,8 +54,6 @@ pub struct ClientConfig {
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
     pub owner_token: Option<String>,
-    /// Optional last observed brain state revision sent in `session.create` on reconnect.
-    pub last_state_revision: Option<u64>,
 }
 
 impl ClientConfig {
@@ -73,7 +71,6 @@ impl ClientConfig {
             pointer_visual: false,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
-            last_state_revision: None,
         }
     }
 }
@@ -287,8 +284,6 @@ pub struct Client<T: Transport> {
     started: Instant,
     ids: u64,
     pub session: Option<String>,
-    pub brain_state_revision: Option<u64>,
-    pub state_revision_drift: bool,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     frame_times: VecDeque<(u32, f64)>,
@@ -363,8 +358,6 @@ impl<T: Transport> Client<T> {
             started,
             ids: 0,
             session: None,
-            brain_state_revision: None,
-            state_revision_drift: false,
             seq: 0,
             frames: VecDeque::new(),
             review: None,
@@ -739,7 +732,6 @@ impl<T: Transport> Client<T> {
             platform: self.cfg.platform.clone(),
             owner_nonce: None,
             owner_proof: None,
-            state_revision: self.cfg.last_state_revision,
         };
         let mut expected = None;
         if let Some(token) = &self.cfg.owner_token {
@@ -1543,14 +1535,7 @@ impl<T: Transport> Client<T> {
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
-            BrainEvent::SessionCreated(c) => {
-                self.session = Some(c.session.clone());
-                self.brain_state_revision = c.state_revision;
-                self.state_revision_drift = match self.cfg.last_state_revision {
-                    Some(expected) => c.state_revision != Some(expected),
-                    None => false,
-                };
-            }
+            BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
             BrainEvent::Label(l) => {
                 if l.label == "Working" && self.review.as_ref().is_some_and(|r| r.shown && !r.approved) {
                     self.review = None;

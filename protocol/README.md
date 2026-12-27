@@ -135,13 +135,6 @@ Only its matching acknowledgement in the same session may preserve the copy
 from a later press. Every pause still cancels recognition in progress and
 releases held input. An unrelated stop must discard any new recording too.
 
-## Reconnect state revision
-
-Both `session.create` and `session.created` carry an optional non-negative integer `state_revision` (`0..9007199254740991`).
-A reconnecting client may echo the last `state_revision` it received so the brain can detect state drift (for example after a restart, memory purge, or out-of-band VFS update) and reset incremental caches such as AX diff baselines before issuing deltas.
-Clients that observe a different or missing `state_revision` in `session.created` treat their cached session view as drifted.
-Older peers that omit the field remain compatible with v1.
-
 ## Who checks it
 
 | Implementation | Test |

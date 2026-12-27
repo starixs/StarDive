@@ -210,10 +210,8 @@ fn speech_fallback_correlation_is_optional() {
     check::<freefall_protocol::LabelUpdated>(&spec(), "LabelUpdated");
     let created = r#"{"type":"session.created","data":{"session":"s","brain":"fixture","speech_fallback_id":true}}"#;
     assert!(
-        matches!(BrainEvent::parse(created), Ok(BrainEvent::SessionCreated(v)) if v.speech_fallback_id == Some(true) && v.state_revision.is_none())
+        matches!(BrainEvent::parse(created), Ok(BrainEvent::SessionCreated(v)) if v.speech_fallback_id == Some(true))
     );
-    let created_rev = r#"{"type":"session.created","data":{"session":"s","brain":"fixture","state_revision":9}}"#;
-    assert!(matches!(BrainEvent::parse(created_rev), Ok(BrainEvent::SessionCreated(v)) if v.state_revision == Some(9)));
     let old = r#"{"type":"error","data":{"code":"audio","message":"fixture","speech_fallback":true}}"#;
     assert!(matches!(BrainEvent::parse(old), Ok(BrainEvent::Error(e)) if e.audio_end_id.is_none()));
 }

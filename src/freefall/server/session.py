@@ -521,10 +521,6 @@ def _windows_lock(session_id, loaded):
     )
 
 
-# Maximum safe integer for JSON/Swift/Rust protocol state_revision counters (2^53 - 1).
-_MAX_STATE_REVISION = (1 << 53) - 1
-
-
 class Session:
     private_click_negotiated = False
     private_table_span = None
@@ -611,10 +607,6 @@ class Session:
         self._openrouter_reasoning = ReasoningHint()
         self.display = 0
         self.display_inbox: DisplayInbox | None = None
-        self.state_revision: int = 0
-        self.client_state_revision: int | None = None
-        self.state_revision_mismatch: bool = False
-        self._state_revision_drift_acked: bool = False
         self.live = None
         self._detached_voice_job = None
         self._qwen_text_agent = None
@@ -823,44 +815,6 @@ class Session:
         if future and not future.done():
             future.set_result(value)
 
-    def sync_state_revision(self, revision: int) -> int:
-        """Advance the monotonic session state revision to at least `revision`."""
-        if type(revision) is not int or revision < 0:
-            raise ValueError("invalid state_revision")
-        clamped = min(revision, _MAX_STATE_REVISION)
-        if clamped > self.state_revision:
-            self.state_revision = clamped
-        if (
-            not self._state_revision_drift_acked
-            and self.client_state_revision is not None
-            and self.client_state_revision != self.state_revision
-        ):
-            self.state_revision_mismatch = True
-        return self.state_revision
-
-    def bump_state_revision(self, floor: int | None = None) -> int:
-        """Monotonically increment the session state revision by at least 1."""
-        if floor is not None and (type(floor) is not int or floor < 0):
-            raise ValueError("invalid state_revision")
-        target = self.state_revision + 1
-        if floor is not None and floor > target:
-            target = floor
-        self.state_revision = min(target, _MAX_STATE_REVISION)
-        if (
-            not self._state_revision_drift_acked
-            and self.client_state_revision is not None
-            and self.client_state_revision != self.state_revision
-        ):
-            self.state_revision_mismatch = True
-        return self.state_revision
-
-    def acknowledge_state_revision_drift(self) -> bool:
-        """Consume a reconnect state-revision mismatch once incremental caches are reset."""
-        was_mismatch = self.state_revision_mismatch
-        self.state_revision_mismatch = False
-        self._state_revision_drift_acked = True
-        return was_mismatch
-
     def validate_mode(self, mode):
         parsed = parse_mode(mode)
         if parsed not in self.modes:
@@ -943,16 +897,6 @@ class Session:
             self.app_notes = False
         if data.get("instructions") is False:
             self.instructions = False
-        raw_state_rev = data.get("state_revision")
-        self._state_revision_drift_acked = False
-        if raw_state_rev is not None:
-            if type(raw_state_rev) is not int or not (0 <= raw_state_rev <= _MAX_STATE_REVISION):
-                raise ValueError("invalid state_revision")
-            self.client_state_revision = raw_state_rev
-            self.state_revision_mismatch = raw_state_rev != self.state_revision
-        else:
-            self.client_state_revision = None
-            self.state_revision_mismatch = False
         await self.emit(
             "session.created",
             session=self.id,
@@ -966,7 +910,6 @@ class Session:
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
             discard_audio=True,
-            state_revision=self.state_revision,
             **({"speech_fallback_id": True} if "audio.fallback_id" in self.capabilities else {}),
             **({"display_segments": True} if self.display_inbox else {}),
             **({"routines": True} if "routines" in self.capabilities else {}),

@@ -86,8 +86,6 @@ public struct SessionConfig {
     /// off by default to prevent annotations from contaminating model frames).
     /// Full-screen capture only: Private mode frames never hold the drawing layer.
     public var drawingsVisible = false
-    /// Optional last observed brain state revision sent in `session.create` on reconnect.
-    public var lastStateRevision: Int? = nil
     public init() {}
 }
 
@@ -335,10 +333,6 @@ public final class ClientSession {
         get { generationLock.withLock { _brainVerified } }
         set { generationLock.withLock { _brainVerified = newValue } }
     }
-    /// Brain state revision reported by `session.created`, if supported.
-    public private(set) var brainStateRevision: Int?
-    /// True when `config.lastStateRevision` did not match the brain's reported `state_revision`.
-    public private(set) var stateRevisionDriftDetected = false
     /// The owner proof the brain must send back (nil: no owner token, any brain).
     var expectedBrainProof: String?
     /// Events, frames, audio and state may go to the brain, and its events
@@ -666,8 +660,7 @@ public final class ClientSession {
         }
         let displays = (linkedSelection?.geometries ?? Displays.all()).map(Displays.info)
         let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
-                                   capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities,
-                                   stateRevision: config.lastStateRevision)
+                                   capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities)
         var data = (try? JSONValue.from(create)) ?? [:]
         if case .object(var o) = data {
             if let token = config.ownerToken {
@@ -718,12 +711,6 @@ public final class ClientSession {
         brainVerified = true
         canDiscardAudio = c.discard_audio == true
         requiresAudioEndID = c.speech_fallback_id == true
-        brainStateRevision = c.state_revision
-        if let expectedRev = config.lastStateRevision {
-            stateRevisionDriftDetected = (c.state_revision == nil || c.state_revision != expectedRev)
-        } else {
-            stateRevisionDriftDetected = false
-        }
         if let selected = linkedSelection {
             startLinkedCapture(selected)
             guard linkedCapture != nil else { return false }

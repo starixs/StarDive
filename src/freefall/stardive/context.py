@@ -25,9 +25,10 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from collections import OrderedDict, deque
-from collections.abc import Sequence
-from contextlib import closing, suppress
+from collections.abc import Iterator, Sequence
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -52,8 +53,10 @@ VFS_MAX_SEARCH_QUERY_CHARS = 200
 VFS_MAX_SEARCH_MATCHES = 20
 VFS_MAX_SNIPPET_CHARS = 160
 CHECKPOINT_VFS_PATH = "vfs/.checkpoint.json"
+_GLOBAL_REV_SCOPE = "__global__"
 _VFS_RESERVED_WRITE_PATHS = frozenset({"vfs/compacted.md"})
 _VFS_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_VFS_FENCE_RUN_RE = re.compile(r"<{3,}|>{3,}")
 _ENC_MAGIC = b"SDENC1"
 _GC_INTERVAL_WRITES = 16
 _ARCHIVE_ID_LIMIT = 128
@@ -191,13 +194,21 @@ def contains_sensitive_secret(text: str, *, scrub: Callable[[str], str] = _redac
     return any(_looks_secret_word(w) for w in text.split())
 
 
-def redact_memory_text(text: str, *, limit: int | None = None, scrub: Callable[[str], str] = _redact_secrets) -> str:
+def redact_memory_text(
+    text: str,
+    *,
+    limit: int | None = None,
+    scrub: Callable[[str], str] = _redact_secrets,
+    preserve_newlines: bool = False,
+) -> str:
     """Scrub credentials and sensitive payloads before writing to RAM or SQLite."""
     if not isinstance(text, str) or not text:
         return ""
-    cleaned = sanitize_memory_text(text, scrub=scrub)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n") if preserve_newlines else text
+    cleaned = sanitize_memory_text(normalized, scrub=scrub)
+    lines = cleaned.split("\n") if preserve_newlines else cleaned.splitlines()
     scrubbed_lines: list[str] = []
-    for line in cleaned.splitlines():
+    for line in lines:
         if _contains_sensitive_intent(line) and REDACT_MARK not in line:
             scrubbed_lines.append("[redacted_sensitive]")
             continue
@@ -205,6 +216,24 @@ def redact_memory_text(text: str, *, limit: int | None = None, scrub: Callable[[
         scrubbed_lines.append(" ".join(words))
     out = "\n".join(scrubbed_lines)
     return out[:limit] if limit is not None else out
+
+
+def sanitize_vfs_untrusted_text(text: str, *, limit: int | None = None) -> str:
+    """Strip control/format chars FIRST, then neutralize fence runs so fences cannot be reconstructed."""
+    if not isinstance(text, str) or not text:
+        return ""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    filtered = "".join(
+        ch for ch in normalized if ch in "\n\t" or (ch.isprintable() and unicodedata.category(ch) not in ("Cc", "Cf"))
+    )
+    cleaned = _VFS_FENCE_RUN_RE.sub("", filtered)
+    return cleaned[:limit] if limit is not None else cleaned
+
+
+def wrap_vfs_untrusted_block(body: str, *, limit: int | None = None) -> str:
+    """Wrap untrusted VFS content in a normalized, non-escapable data fence."""
+    safe = sanitize_vfs_untrusted_text(body, limit=limit)
+    return f"<<<VFS_DATA>>>\n{safe}\n<<<END_VFS_DATA>>>"
 
 
 def sanitize_action_for_memory(raw_line: str, *, scrub: Callable[[str], str] = _redact_secrets) -> str:
@@ -223,21 +252,28 @@ def workspace_scope_key(workspace_id: str) -> str:
     return f"workspace/{digest}/"
 
 
+def _path_has_explicit_secret(canonical: str, parts: Sequence[str]) -> bool:
+    if _redact_secrets(canonical) != canonical:
+        return True
+    if _SECRET_PREFIXES.search(canonical) or _BEARER_PATTERN.search(canonical) or _SENSITIVE_KV_RE.search(canonical):
+        return True
+    return any(_SECRET_PREFIXES.match(seg) for seg in parts)
+
+
 def normalize_vfs_path(path: str) -> str:
     """Validate and canonicalize a session VFS path under `vfs/`.
 
     Rejects path traversal (`..`), absolute paths, backslashes, non-printable
-    characters, hidden dotfiles (including `vfs/.checkpoint.json`), nested
-    `vfs/vfs/...` prefixes, and overly deep or long paths.
+    or format characters, hidden dotfiles (including `vfs/.checkpoint.json`),
+    nested `vfs/vfs/...` prefixes, paths carrying explicit credentials, and
+    canonical paths exceeding `VFS_MAX_PATH_CHARS` or `VFS_MAX_PATH_DEPTH`.
     """
     if not isinstance(path, str):
         raise ValueError("invalid_path")
-    if any(not ch.isprintable() for ch in path):
+    if any((not ch.isprintable()) or unicodedata.category(ch) in ("Cc", "Cf") for ch in path):
         raise ValueError("invalid_path")
     raw = path.strip()
-    if not raw or len(raw) > VFS_MAX_PATH_CHARS:
-        raise ValueError("invalid_path")
-    if "\\" in raw or raw.startswith("/") or raw.endswith("/"):
+    if not raw or "\\" in raw or raw.startswith("/") or raw.endswith("/"):
         raise ValueError("invalid_path")
     rel = raw[4:] if raw.startswith("vfs/") else raw
     if not rel or rel.startswith("/") or "//" in rel:
@@ -248,7 +284,23 @@ def normalize_vfs_path(path: str) -> str:
     for seg in parts:
         if seg in (".", "..") or seg.startswith(".") or not _VFS_SEGMENT_RE.fullmatch(seg):
             raise ValueError("invalid_path")
-    return "vfs/" + "/".join(parts)
+    canonical = "vfs/" + "/".join(parts)
+    if len(canonical) > VFS_MAX_PATH_CHARS or _path_has_explicit_secret(canonical, parts):
+        raise ValueError("invalid_path")
+    return canonical
+
+
+def _folded_offset_to_orig(line: str, folded_pos: int) -> int:
+    """Map a character index in `line.casefold()` back to its original index in `line`."""
+    if folded_pos <= 0:
+        return 0
+    acc = 0
+    for idx, ch in enumerate(line):
+        nxt = acc + len(ch.casefold())
+        if folded_pos < nxt:
+            return idx
+        acc = nxt
+    return max(0, len(line) - 1)
 
 
 def _infer_scope_prefix(key: str) -> str:
@@ -719,7 +771,7 @@ def load_or_create_local_key(
 
 DEFAULT_SYSTEM_PROMPT = """\
 You are StarDive, a real-time desktop control agent.
-Reply ONLY with raw plain-text single-line DSL commands. Never output XML tags (like <seed:tool_call> or <click>), never output markdown, JSON, or explanations.
+Reply ONLY with raw plain-text single-line DSL commands. Never output XML tags (like <seed:tool_call> or <click>), never output markdown, bare JSON, or explanations.
 
 Available commands (coordinates X Y are integers on 0-1000 normalized screen grid, origin top-left):
 - click X Y
@@ -1119,13 +1171,29 @@ class ColdMemoryStore:
             if "idx_history_audio_ref" in needed_idx:
                 self.db.execute("CREATE INDEX IF NOT EXISTS idx_history_audio_ref ON history_items(audio_blob_id)")
 
+    @contextmanager
+    def _write_txn(self) -> Iterator[None]:
+        """Acquire a cross-connection SQLite IMMEDIATE write transaction under `self._lock`."""
+        with self._lock:
+            if self.db.in_transaction:
+                yield
+                return
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                if self.db.in_transaction:
+                    self.db.commit()
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.rollback()
+                raise
+
     def _bump_revision_locked(self, scope: str = "") -> int:
         row = self.db.execute("SELECT revision FROM state_revisions WHERE scope = ?", (scope,)).fetchone()
         cur = int(row[0] or 0) if row else 0
-        if scope:
-            grow = self.db.execute("SELECT revision FROM state_revisions WHERE scope = ''").fetchone()
-            if grow:
-                cur = max(cur, int(grow[0] or 0))
+        grow = self.db.execute("SELECT revision FROM state_revisions WHERE scope = ?", (_GLOBAL_REV_SCOPE,)).fetchone()
+        if grow:
+            cur = max(cur, int(grow[0] or 0))
         nxt = cur + 1
         self.db.execute(
             """
@@ -1141,10 +1209,11 @@ class ColdMemoryStore:
         with self._lock:
             row = self.db.execute("SELECT revision FROM state_revisions WHERE scope = ?", (prefix,)).fetchone()
             cur = int(row[0] or 0) if row else 0
-            if prefix:
-                grow = self.db.execute("SELECT revision FROM state_revisions WHERE scope = ''").fetchone()
-                if grow:
-                    cur = max(cur, int(grow[0] or 0))
+            grow = self.db.execute(
+                "SELECT revision FROM state_revisions WHERE scope = ?", (_GLOBAL_REV_SCOPE,)
+            ).fetchone()
+            if grow:
+                cur = max(cur, int(grow[0] or 0))
             return cur
 
     def _is_expired(self, updated_at: float | None, now: float) -> bool:
@@ -1167,7 +1236,7 @@ class ColdMemoryStore:
     ) -> dict[str, int]:
         """Delete all rows across the 4 tables for `prefix` (or the entire DB when `prefix == ''`)."""
         removed: dict[str, int] = {}
-        with self._lock, self.db:
+        with self._write_txn():
             if not prefix:
                 for table in ("history_items", "history_blobs", "files", "tasks"):
                     cur = self.db.execute(f"DELETE FROM {table}")
@@ -1175,7 +1244,10 @@ class ColdMemoryStore:
                 max_row = self.db.execute("SELECT COALESCE(MAX(revision), 0) FROM state_revisions").fetchone()
                 next_rev = int(max_row[0] or 0) + 1
                 self.db.execute("DELETE FROM state_revisions")
-                self.db.execute("INSERT INTO state_revisions (scope, revision) VALUES ('', ?)", (next_rev,))
+                self.db.execute(
+                    "INSERT INTO state_revisions (scope, revision) VALUES (?, ?)",
+                    (_GLOBAL_REV_SCOPE, next_rev),
+                )
             else:
                 plen = len(prefix)
                 c1 = self.db.execute(
@@ -1336,14 +1408,34 @@ class ColdMemoryStore:
         if not self._wal_hardened:
             self._harden_db_files()
 
-    def append_note(self, path: str, line: str, *, scope: str | None = None) -> None:
+    def append_note(self, path: str, line: str, *, scope: str | None = None, now: float | None = None) -> None:
         safe_line = redact_memory_text(line).strip()
-        with self._lock:
-            existing = self.read_file(path) or ""
+        ts_now = time.time() if now is None else now
+        rev_scope = _infer_scope_prefix(path) if scope is None else scope
+        with self._lock, self.db:
+            row = self.db.execute("SELECT content, updated_at FROM files WHERE path = ?", (path,)).fetchone()
+            existing = ""
+            if row is not None and not self._is_expired(row[1], ts_now):
+                existing = self._open_text(row[0])
             updated = (existing + "\n" + safe_line).strip() if existing else safe_line
             if len(updated) > MAX_VFS_NOTE_CHARS:
                 updated = updated[-MAX_VFS_NOTE_CHARS:]
-            self.write_file(path, updated, redact=False, scope=scope)
+            stored = self._seal_text(updated)
+            self.db.execute(
+                """
+                INSERT INTO files (path, content, revision, updated_at)
+                VALUES (?, ?, 1, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    content=excluded.content,
+                    revision=files.revision + 1,
+                    updated_at=excluded.updated_at
+                """,
+                (path, stored, ts_now),
+            )
+            if not path.endswith(CHECKPOINT_VFS_PATH):
+                self._bump_revision_locked(rev_scope)
+        if not self._wal_hardened:
+            self._harden_db_files()
 
     def read_file(self, path: str) -> str | None:
         with self._lock:
@@ -1379,13 +1471,16 @@ class ColdMemoryStore:
                 continue
             if ttl is not None and ttl > 0 and updated_at and (ts_now - float(updated_at)) > ttl:
                 continue
-            text = self._open_text(raw_content)
+            try:
+                text = self._open_text(raw_content)
+            except ValueError:
+                continue
             out.append(
                 {
                     "path": rel,
                     "revision": int(rev or 1),
                     "chars": len(text),
-                    "lines": text.count("\n") + (1 if text else 0),
+                    "lines": len(text.splitlines()),
                 }
             )
             if len(out) >= cap:
@@ -1419,7 +1514,11 @@ class ColdMemoryStore:
             ).fetchone()
         if not row or self._is_expired(row[2], ts_now):
             return {"ok": False, "error": "file_not_found", "path": rel}
-        text = redact_memory_text(self._open_text(row[0]))
+        try:
+            opened = self._open_text(row[0])
+        except ValueError:
+            return {"ok": False, "error": "store_error", "path": rel}
+        text = redact_memory_text(opened)
         all_lines = text.splitlines()
         total_lines = len(all_lines)
         start_idx = start_line - 1
@@ -1434,18 +1533,29 @@ class ColdMemoryStore:
                 "truncated": False,
                 "content": "",
             }
-        end_idx = min(total_lines, start_idx + clamped_lines)
-        window = "\n".join(all_lines[start_idx:end_idx])
-        truncated = end_idx < total_lines
-        if len(window) > clamped_chars:
-            window = window[:clamped_chars]
-            truncated = True
+        max_end_idx = min(total_lines, start_idx + clamped_lines)
+        chosen: list[str] = []
+        used_chars = 0
+        chars_clipped = False
+        for line in all_lines[start_idx:max_end_idx]:
+            sep = 1 if chosen else 0
+            if used_chars + sep + len(line) <= clamped_chars:
+                chosen.append(line)
+                used_chars += sep + len(line)
+            else:
+                chars_clipped = True
+                if not chosen:
+                    chosen.append(line[:clamped_chars])
+                break
+        actual_end_line = start_idx + len(chosen)
+        window = "\n".join(chosen)
+        truncated = actual_end_line < total_lines or chars_clipped
         return {
             "ok": True,
             "path": rel,
             "revision": int(row[1] or 1),
             "start_line": start_line,
-            "end_line": end_idx,
+            "end_line": actual_end_line,
             "total_lines": total_lines,
             "truncated": truncated,
             "content": window,
@@ -1478,6 +1588,7 @@ class ColdMemoryStore:
         cap = max(1, min(max_matches, VFS_MAX_SEARCH_MATCHES))
         snip_cap = max(32, min(max_snippet_chars, VFS_MAX_SNIPPET_CHARS))
         needle = needle_raw.casefold()
+        safe_query = redact_memory_text(needle_raw, limit=VFS_MAX_SEARCH_QUERY_CHARS)
         ts_now = time.time() if now is None else now
         with self._lock:
             if target_rel is not None:
@@ -1497,15 +1608,22 @@ class ColdMemoryStore:
             rel = full_path.removeprefix(prefix)
             if not rel.startswith("vfs/") or _is_hidden_vfs_rel(rel) or self._is_expired(updated_at, ts_now):
                 continue
-            text = redact_memory_text(self._open_text(raw_content))
+            try:
+                opened = self._open_text(raw_content)
+            except ValueError:
+                continue
+            text = redact_memory_text(opened)
             for line_no, line in enumerate(text.splitlines(), start=1):
-                pos = line.casefold().find(needle)
+                folded = line.casefold()
+                pos = folded.find(needle)
                 if pos < 0:
                     continue
                 if len(matches) >= cap:
                     truncated = True
                     break
-                anchor = min(pos, max(0, len(line) - 1))
+                anchor = (
+                    min(pos, max(0, len(line) - 1)) if len(folded) == len(line) else _folded_offset_to_orig(line, pos)
+                )
                 half = max(16, (snip_cap - len(needle_raw)) // 2)
                 win_start = max(0, anchor - half)
                 win_end = min(len(line), win_start + snip_cap)
@@ -1524,7 +1642,7 @@ class ColdMemoryStore:
                 break
         return {
             "ok": True,
-            "query": needle_raw,
+            "query": safe_query,
             "matches": matches,
             "truncated": truncated,
         }
@@ -1557,13 +1675,13 @@ class ColdMemoryStore:
 
         ts_now = time.time() if now is None else now
         full_path = prefix + rel
-        with self._lock, self.db:
+        with self._write_txn():
             row = self.db.execute(
                 "SELECT content, revision, updated_at FROM files WHERE path = ?",
                 (full_path,),
             ).fetchone()
-            if row is not None and self._is_expired(row[2], ts_now):
-                self.db.execute("DELETE FROM files WHERE path = ?", (full_path,))
+            expired_row = row is not None and self._is_expired(row[2], ts_now)
+            if expired_row:
                 row = None
 
             if row is None:
@@ -1586,13 +1704,18 @@ class ColdMemoryStore:
                 )
                 if live_count >= VFS_MAX_FILES_PER_SCOPE:
                     return {"ok": False, "error": "vfs_quota_exceeded", "path": rel}
-                updated = redact_memory_text(new) if redact else new
+                updated = redact_memory_text(new, preserve_newlines=True) if redact else new
                 if len(updated) > MAX_VFS_NOTE_CHARS:
                     return {"ok": False, "error": "file_too_large", "path": rel}
-                self.db.execute(
-                    "INSERT INTO files (path, content, revision, updated_at) VALUES (?, ?, 1, ?)",
-                    (full_path, self._seal_text(updated), ts_now),
-                )
+                if expired_row:
+                    self.db.execute("DELETE FROM files WHERE path = ?", (full_path,))
+                try:
+                    self.db.execute(
+                        "INSERT INTO files (path, content, revision, updated_at) VALUES (?, ?, 1, ?)",
+                        (full_path, self._seal_text(updated), ts_now),
+                    )
+                except sqlite3.IntegrityError:
+                    return {"ok": False, "error": "revision_mismatch", "path": rel}
                 state_rev = self._bump_revision_locked(prefix)
                 result: dict[str, Any] = {
                     "ok": True,
@@ -1611,24 +1734,36 @@ class ColdMemoryStore:
                         "path": rel,
                         "actual_revision": actual_rev,
                     }
+                try:
+                    current = self._open_text(row[0])
+                except ValueError:
+                    return {"ok": False, "error": "store_error", "path": rel}
                 if old == "":
-                    return {"ok": False, "error": "ambiguous_target", "path": rel, "revision": actual_rev}
-                current = self._open_text(row[0])
-                hits = current.count(old)
-                if hits == 0:
-                    return {"ok": False, "error": "target_not_found", "path": rel, "revision": actual_rev}
-                if hits > 1:
-                    return {
-                        "ok": False,
-                        "error": "ambiguous_target",
-                        "path": rel,
-                        "revision": actual_rev,
-                        "matches": hits,
-                    }
-                safe_new = redact_memory_text(new) if redact else new
-                candidate = current.replace(old, safe_new, 1)
-                # Re-redact full document so split secrets cannot be assembled across patches.
-                updated = redact_memory_text(candidate) if redact else candidate
+                    if current != "":
+                        return {"ok": False, "error": "ambiguous_target", "path": rel, "revision": actual_rev}
+                    candidate = new
+                else:
+                    first = current.find(old)
+                    if first == -1:
+                        return {"ok": False, "error": "target_not_found", "path": rel, "revision": actual_rev}
+                    if current.find(old, first + 1) != -1:
+                        hits = 1
+                        pos = first + 1
+                        while (pos := current.find(old, pos)) != -1:
+                            hits += 1
+                            pos += 1
+                            if hits >= 100:
+                                break
+                        return {
+                            "ok": False,
+                            "error": "ambiguous_target",
+                            "path": rel,
+                            "revision": actual_rev,
+                            "matches": hits,
+                        }
+                    candidate = current[:first] + new + current[first + len(old) :]
+                # Redact full document while preserving newlines so split secrets cannot be assembled.
+                updated = redact_memory_text(candidate, preserve_newlines=True) if redact else candidate
                 if len(updated) > MAX_VFS_NOTE_CHARS:
                     return {"ok": False, "error": "file_too_large", "path": rel}
                 if updated == current:
@@ -1642,10 +1777,12 @@ class ColdMemoryStore:
                         "chars": len(current),
                     }
                 new_rev = actual_rev + 1
-                self.db.execute(
-                    "UPDATE files SET content = ?, revision = ?, updated_at = ? WHERE path = ?",
-                    (self._seal_text(updated), new_rev, ts_now, full_path),
+                cur = self.db.execute(
+                    "UPDATE files SET content = ?, revision = ?, updated_at = ? WHERE path = ? AND revision = ?",
+                    (self._seal_text(updated), new_rev, ts_now, full_path, actual_rev),
                 )
+                if (cur.rowcount or 0) != 1:
+                    return {"ok": False, "error": "revision_mismatch", "path": rel}
                 state_rev = self._bump_revision_locked(prefix)
                 result = {
                     "ok": True,
@@ -2074,15 +2211,29 @@ class ColdMemoryStore:
         expired_items = 0
         quota_items = 0
         orphan_blobs = 0
-        with self._lock, self.db:
+        bumped_scopes: set[str] = set()
+        with self._write_txn():
             if self.ttl_seconds > 0:
                 cutoff = ts_now - self.ttl_seconds
                 cur = self.db.execute("DELETE FROM history_items WHERE archived_at > 0 AND archived_at < ?", (cutoff,))
                 expired_items += max(0, cur.rowcount or 0)
-                cur_tasks = self.db.execute("DELETE FROM tasks WHERE updated_at > 0 AND updated_at < ?", (cutoff,))
-                expired_items += max(0, cur_tasks.rowcount or 0)
-                cur_files = self.db.execute("DELETE FROM files WHERE updated_at > 0 AND updated_at < ?", (cutoff,))
-                expired_items += max(0, cur_files.rowcount or 0)
+                exp_tasks = self.db.execute(
+                    "SELECT task_id FROM tasks WHERE updated_at > 0 AND updated_at < ?", (cutoff,)
+                ).fetchall()
+                if exp_tasks:
+                    cur_tasks = self.db.execute("DELETE FROM tasks WHERE updated_at > 0 AND updated_at < ?", (cutoff,))
+                    expired_items += max(0, cur_tasks.rowcount or 0)
+                    for (tid,) in exp_tasks:
+                        bumped_scopes.add(_infer_scope_prefix(tid))
+                exp_files = self.db.execute(
+                    "SELECT path FROM files WHERE updated_at > 0 AND updated_at < ?", (cutoff,)
+                ).fetchall()
+                if exp_files:
+                    cur_files = self.db.execute("DELETE FROM files WHERE updated_at > 0 AND updated_at < ?", (cutoff,))
+                    expired_items += max(0, cur_files.rowcount or 0)
+                    for (fpath,) in exp_files:
+                        if not fpath.endswith(CHECKPOINT_VFS_PATH):
+                            bumped_scopes.add(_infer_scope_prefix(fpath))
                 cur_blobs = self.db.execute(
                     """
                     DELETE FROM history_blobs
@@ -2113,13 +2264,20 @@ class ColdMemoryStore:
                     if old_files:
                         self.db.executemany("DELETE FROM files WHERE path = ?", [(r[0],) for r in old_files])
                         quota_items += len(old_files)
+                        for (fpath,) in old_files:
+                            if not fpath.endswith(CHECKPOINT_VFS_PATH):
+                                bumped_scopes.add(_infer_scope_prefix(fpath))
                         continue
                     old_tasks = self.db.execute("SELECT task_id FROM tasks ORDER BY updated_at ASC LIMIT 8").fetchall()
                     if old_tasks:
                         self.db.executemany("DELETE FROM tasks WHERE task_id = ?", [(r[0],) for r in old_tasks])
                         quota_items += len(old_tasks)
+                        for (tid,) in old_tasks:
+                            bumped_scopes.add(_infer_scope_prefix(tid))
                         continue
                     break
+            for sc in sorted(bumped_scopes):
+                self._bump_revision_locked(sc)
             if expired_items or quota_items or orphan_blobs:
                 self._prune_frame_refs()
         vacuumed = False
@@ -2663,7 +2821,7 @@ class ContextManager:
         if frame_steps:
             parts.append("History frames (load_history STEP_ID): " + ", ".join(str(s) for s in frame_steps))
         if self._live_notes:
-            parts.append("VFS vfs/notes.md:" + self._live_notes)
+            parts.append("VFS vfs/notes.md:\n" + wrap_vfs_untrusted_block(self._live_notes.lstrip("\n"), limit=1200))
         return "\n".join(parts)
 
     def build_recovery_packet(self) -> str:
@@ -2933,7 +3091,8 @@ class ContextManager:
             header_parts.append("Tasks: " + "; ".join(tasks)[-1200:])
         for path, content in files:
             if content:
-                header_parts.append(f"VFS {path}:\n{compact_lines_budget(content, max_chars=1200)}")
+                budgeted = compact_lines_budget(content, max_chars=1200)
+                header_parts.append(f"VFS {path}:\n{wrap_vfs_untrusted_block(budgeted, limit=1200)}")
         return "\n".join(header_parts)
 
     def _compact_header(self, summary: str) -> str:

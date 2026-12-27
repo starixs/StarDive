@@ -147,13 +147,10 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     /// Optional features this client implements: "ax.query", "live", "voice.out",
     /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
     public var capabilities: [String]?
-    /// Last brain state revision observed before reconnecting (optional drift check).
-    public var state_revision: Int?
 
     public init(client: String = StarDive.clientName, displays: [DisplayInfo], mode: InputMode = .defaultMode, inputBackend: String, targetApp: String? = nil,
                 capture: CaptureMode = .defaultMode, confirmations: Bool = true,
-                capabilities: [String]? = StarDive.capabilities,
-                stateRevision: Int? = nil) {
+                capabilities: [String]? = StarDive.capabilities) {
         self.client = client
         self.displays = displays
         self.modes = [mode.rawValue]
@@ -163,7 +160,6 @@ public struct SessionCreate: Codable, Equatable, Sendable {
         self.capture = capture.rawValue
         self.confirmations = confirmations ? nil : false
         self.capabilities = capabilities
-        self.state_revision = stateRevision
     }
 }
 
@@ -646,8 +642,6 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     /// The brain's half of the owner proof (BrainLaunch.ownerProof), only
     /// to the app that started it. Absent from any other brain.
     public var owner_proof: String? = nil
-    /// Current monotonic brain state revision for reconnect drift detection.
-    public var state_revision: Int?
 }
 
 public enum AgentLabel: String, Codable, CaseIterable, Sendable {
