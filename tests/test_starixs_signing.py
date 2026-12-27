@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -192,5 +193,4 @@ def test_release_and_signed_dmg_staple_app_bundle():
     # release.yml invokes scripts/build_dmg.sh directly and must not disable app stapling.
     wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "run: scripts/build_dmg.sh" in wf
-    assert "FREEFALL_DOUBLE_NOTARIZE: 0" not in wf
-    assert 'FREEFALL_DOUBLE_NOTARIZE: "0"' not in wf
+    assert re.search(r"FREEFALL_DOUBLE_NOTARIZE\s*[:=]\s*['\"]?0\b", wf) is None

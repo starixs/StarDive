@@ -40,12 +40,30 @@ final class UpdateController: NSObject {
     weak var activeAlertWindow: NSWindow?
     /// Injectable modal runner for tests; production builds run a floating NSAlert on the main RunLoop.
     var alertRunner: ((String, String, [String], Int?) -> NSApplication.ModalResponse)?
+    /// True only when running inside a real `.app` host outside XCTest / Swift Testing,
+    /// so unit tests never leak throwaway bundle paths into the Mac's LaunchServices DB.
+    static func shouldRegisterBundle(
+        url: URL,
+        hostBundleURL: URL = Bundle.main.bundleURL,
+        processName: String = ProcessInfo.processInfo.processName,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard url.pathExtension.lowercased() == "app",
+              hostBundleURL.pathExtension.lowercased() == "app",
+              environment["XCTestConfigurationFilePath"] == nil,
+              environment["XCTestBundlePath"] == nil,
+              environment[AppInstallGuard.skipEnvKey] != "1",
+              processName != "swiftpm-testing-helper",
+              !processName.lowercased().contains("xctest")
+        else { return false }
+        return true
+    }
+
     /// Injectable LaunchServices registration hook for tests; production builds
     /// refresh LaunchServices right after replacing the bundle so macOS binds
     /// updated metadata and TCC records to the installed app path.
     var bundleRegistrar: (URL) -> Void = { url in
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-              url.pathExtension.lowercased() == "app" else { return }
+        guard UpdateController.shouldRegisterBundle(url: url) else { return }
         LSRegisterURL(url as CFURL, true)
     }
     /// Injectable relaunch hook for tests; production builds spawn open + terminate.
@@ -71,6 +89,10 @@ final class UpdateController: NSObject {
         self.current = current
         self.installer = installer ?? UpdateInstaller(profile: Self.profile)
         super.init()
+        if self.installer.backupPruner == nil {
+            let workQueue = self.work
+            self.installer.backupPruner = { action in workQueue.async(execute: action) }
+        }
         syncState()
     }
 

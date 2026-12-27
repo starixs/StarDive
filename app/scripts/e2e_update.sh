@@ -127,6 +127,7 @@ ok "brain failed twice: offers to go back to 0.2.0"
 out=$(upd rollback --confirm yes) || die "rollback failed: $out"
 unchanged "rollback"
 [ ! -e "$PROFILE/update-state.json" ] || die "state not cleared"
+[ ! -e "$PROFILE/StarDive-previous.backup" ] || die "backup not cleared after rollback"
 ok "rolled back to 0.2.0"
 
 [ -z "$(our_images)" ] || die "disk images left attached: $(our_images)"

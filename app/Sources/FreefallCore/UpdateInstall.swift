@@ -239,6 +239,9 @@ public final class UpdateInstaller {
     /// Optional hook for non-fatal post-commit warnings after `replaceItemAt` has
     /// irreversibly swapped the app bundle on disk.
     public var onWarning: ((String) -> Void)?
+    /// Optional executor for deleting confirmed rollback backups off the calling
+    /// thread (e.g. a serial background queue in the GUI app). Nil runs inline.
+    public var backupPruner: ((@escaping () -> Void) -> Void)?
     let fm = FileManager.default
     private static let logger = Logger(subsystem: "com.starixs.StarDive", category: "UpdateInstall")
 
@@ -310,7 +313,6 @@ public final class UpdateInstaller {
             try? fm.removeItem(at: staged)
             throw UpdateInstall.Failure(tr("无法复制新版本到应用目录。", "Could not copy the new version next to StarDive: \(error.localizedDescription)"))
         }
-        Self.clearQuarantine(at: staged)
         let note: String?
         do {
             note = try check(staged: staged, runningApp: runningApp, expectedVersion: expectedVersion,
@@ -319,6 +321,9 @@ public final class UpdateInstaller {
             try? fm.removeItem(at: staged)
             throw error
         }
+        // Only strip quarantine after bundle identity and signature checks pass
+        // so an untrusted image can never influence xattr operations.
+        Self.clearQuarantine(at: staged)
         return Staged(app: staged, version: expectedVersion, note: note, manifestTeamID: manifestTeamID)
     }
 
@@ -399,8 +404,10 @@ public final class UpdateInstaller {
             }
         }
         do {
+            // `.usingNewMetadataOnly` prevents macOS from copying extended attributes
+            // such as `com.apple.quarantine` from the superseded bundle onto the new one.
             _ = try fm.replaceItemAt(runningApp, withItemAt: staged.app, backupItemName: backupName,
-                                     options: [.withoutDeletingBackupItem])
+                                     options: [.withoutDeletingBackupItem, .usingNewMetadataOnly])
         } catch {
             throw UpdateInstall.Failure(tr("无法替换现有 StarDive，未作任何更改。", "Could not replace StarDive (\(error.localizedDescription)). Nothing was changed."))
         }
@@ -457,17 +464,25 @@ public final class UpdateInstaller {
     static func clearQuarantine(at url: URL) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        p.arguments = ["-dr", "com.apple.quarantine", url.path]
+        // `-s` acts on symlinks themselves rather than following external targets.
+        p.arguments = ["-drs", "--", "com.apple.quarantine", url.path]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
+        do {
+            try p.run()
+            p.waitUntilExit()
+        } catch {}
+    }
+
+    private func hasPendingConfirmedCleanup(for state: UpdateInstall.State) -> Bool {
+        if !state.previousPath.isEmpty { return true }
+        return [previousApp, legacyPreviousApp].contains { (try? fm.attributesOfItem(atPath: $0.path)) != nil }
     }
 
     /// Delete controlled rollback backup directories inside `profile` once the
-    /// update is confirmed healthy so no duplicate bundle lingers on disk.
-    @discardableResult
-    private func pruneConfirmedBackups(for state: inout UpdateInstall.State) -> Bool {
+    /// persisted update state confirms `healthy == true`.
+    public func pruneConfirmedBackups() {
+        guard var state = load(), state.healthy else { return }
         var changed = false
         for candidate in [previousApp, legacyPreviousApp] {
             if (try? fm.attributesOfItem(atPath: candidate.path)) != nil {
@@ -481,7 +496,17 @@ public final class UpdateInstaller {
             state.previousPath = ""
             changed = true
         }
-        return changed
+        if changed {
+            try? save(state)
+        }
+    }
+
+    private func scheduleConfirmedBackupPruning() {
+        if let backupPruner {
+            backupPruner { [weak self] in self?.pruneConfirmedBackups() }
+        } else {
+            pruneConfirmedBackups()
+        }
     }
 
     /// The launch marker: the new build counts its launches, and prunes any
@@ -489,8 +514,8 @@ public final class UpdateInstaller {
     public func recordLaunch(version: String) {
         guard var s = load() else { return }
         if s.healthy {
-            if pruneConfirmedBackups(for: &s) {
-                try? save(s)
+            if hasPendingConfirmedCleanup(for: s) {
+                scheduleConfirmedBackupPruning()
             }
             return
         }
@@ -505,16 +530,19 @@ public final class UpdateInstaller {
     public func recordBrain(ok: Bool, version: String) -> UpdateInstall.Health {
         guard var s = load(), s.toVersion == version else { return .nothingPending }
         if s.healthy {
-            if pruneConfirmedBackups(for: &s) {
-                try? save(s)
+            if hasPendingConfirmedCleanup(for: s) {
+                scheduleConfirmedBackupPruning()
             }
             return .confirmed
         }
         if ok {
+            // Persist `healthy = true` durably before removing the backup directory.
             s.healthy = true
             s.brainFailures = 0
-            _ = pruneConfirmedBackups(for: &s)
             try? save(s)
+            if hasPendingConfirmedCleanup(for: s) {
+                scheduleConfirmedBackupPruning()
+            }
             return .confirmed
         }
         s.brainFailures += 1
@@ -593,7 +621,7 @@ public final class UpdateInstaller {
         }
         guard let previous = validatedPreviousURL(for: s) else {
             let isKnownPath = s.previousPath == previousApp.path || s.previousPath == legacyPreviousApp.path
-            if isKnownPath && (try? fm.attributesOfItem(atPath: s.previousPath)) == nil {
+            if s.previousPath.isEmpty || (isKnownPath && (try? fm.attributesOfItem(atPath: s.previousPath)) == nil) {
                 throw UpdateInstall.Failure(tr("本机已不存在上一版本备份。", "The previous version is no longer on this Mac."))
             }
             throw UpdateInstall.Failure(tr("上一版本备份路径无效或不受信任，未执行回退。",
@@ -624,8 +652,10 @@ public final class UpdateInstaller {
             try? fm.removeItem(at: staged)
             throw error
         }
+        Self.clearQuarantine(at: staged)
         do {
-            _ = try fm.replaceItemAt(runningApp, withItemAt: staged)
+            _ = try fm.replaceItemAt(runningApp, withItemAt: staged, backupItemName: nil,
+                                     options: [.usingNewMetadataOnly])
         } catch {
             try? fm.removeItem(at: staged)
             throw UpdateInstall.Failure(tr("无法退回上一版本，未作任何更改。", "Could not go back (\(error.localizedDescription)). Nothing was changed."))

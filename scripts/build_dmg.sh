@@ -177,7 +177,12 @@ SIZE=$(du -h "$DMG" | cut -f1 | tr -d ' ')
 step "Built $DMG ($SIZE) in $((END - START)) s"
 cat "$DIST/SHA256SUMS"
 case "$MODE" in
-  notarize) echo "    Developer ID signed, notarized and stapled (app and DMG)." ;;
+  notarize)
+    if [ "$DOUBLE_NOTARIZE" = 1 ]; then
+      echo "    Developer ID signed, notarized and stapled (app and DMG)."
+    else
+      echo "    Developer ID signed, notarized and stapled (DMG; app stapling skipped via FREEFALL_DOUBLE_NOTARIZE=0)."
+    fi ;;
   signed)
     echo "    Developer ID signed. NOTARIZATION SKIPPED: $WHY."
     echo "    Gatekeeper will block it on other Macs until it is notarized." ;;

@@ -187,11 +187,20 @@ enum AppInstallLifecycle {
         let stagingURL = targetDir.appendingPathComponent(".StarDive-install-\(UUID().uuidString.prefix(8)).app")
         do {
             try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
-            if fm.fileExists(atPath: stagingURL.path) { try fm.removeItem(at: stagingURL) }
+            if (try? fm.attributesOfItem(atPath: stagingURL.path)) != nil {
+                try fm.removeItem(at: stagingURL)
+            }
             try fm.copyItem(at: sourceURL, to: stagingURL)
 
-            if fm.fileExists(atPath: targetURL.path) {
-                _ = try fm.replaceItemAt(targetURL, withItemAt: stagingURL, backupItemName: nil, options: [])
+            // Inspect with `lstat` so a dangling symlink at `targetURL` is unlinked
+            // rather than causing `moveItem` to fail with `fileExists`.
+            let existingType = (try? fm.attributesOfItem(atPath: targetURL.path))?[.type] as? FileAttributeType
+            if existingType == .typeSymbolicLink {
+                try fm.removeItem(at: targetURL)
+                try fm.moveItem(at: stagingURL, to: targetURL)
+            } else if existingType != nil {
+                _ = try fm.replaceItemAt(targetURL, withItemAt: stagingURL, backupItemName: nil,
+                                         options: [.usingNewMetadataOnly])
             } else {
                 try fm.moveItem(at: stagingURL, to: targetURL)
             }
@@ -321,11 +330,13 @@ enum AppInstallLifecycle {
     nonisolated private static func clearQuarantine(at url: URL) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        p.arguments = ["-dr", "com.apple.quarantine", url.path]
+        p.arguments = ["-drs", "--", "com.apple.quarantine", url.path]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
+        do {
+            try p.run()
+            p.waitUntilExit()
+        } catch {}
     }
 
     /// Wait for this process to exit so the duplicate-install guard does not
