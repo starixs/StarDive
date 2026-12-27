@@ -3,7 +3,7 @@
 import pytest
 
 from freefall.audio.utterance import is_stop
-from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure, is_abort_phrase
+from freefall.stardive.eou import EOUController, EOUState, evaluate_semantic_closure, is_abort_phrase
 
 STOP_PHRASES = [
     # Polite, urgent or soft lead-ins joined to an existing stop word.

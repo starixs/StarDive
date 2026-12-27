@@ -6,7 +6,7 @@ import argparse
 import json
 
 from freefall.audio.utterance import is_stop
-from freefall.skydive.eou import evaluate_semantic_closure, is_abort_phrase
+from freefall.stardive.eou import evaluate_semantic_closure, is_abort_phrase
 
 # Whole-utterance stop requests: they must stop the running task, not start a new one.
 STOPS = (

@@ -2,7 +2,7 @@
 
 Measure how many spoken Chinese stop requests are recognized by the voice stack
 as a whole-utterance stop, through `is_stop` and `is_abort_phrase` in
-`freefall/audio/utterance.py` and `freefall/skydive/eou.py`, and how many full
+`freefall/audio/utterance.py` and `freefall/stardive/eou.py`, and how many full
 tasks that merely contain a stop word are left to the planner. Run from a
 checkout with the Freefall environment active:
 
