@@ -25,6 +25,7 @@ import os
 import re
 import ssl
 import sys
+import tempfile
 import time
 from email.utils import formatdate
 from pathlib import Path
@@ -435,6 +436,40 @@ def publish_hotfix_dir(
     return result
 
 
+def fetch_live_manifest(
+    *,
+    host: str,
+    prefix: str,
+    keys_file: Path | None = None,
+    scheme: str = "https",
+    port: int | None = None,
+    timeout: float = VERIFY_TIMEOUT_S,
+) -> tuple[bytes, bytes, dict] | None:
+    """Fetch and cryptographically verify the currently live root manifest + .sig.
+
+    Returns ``None`` when no verified public manifest exists yet (e.g. HTTP 404/403).
+    """
+    clean_prefix = prefix.strip("/")
+    m_key = f"{clean_prefix}/stardive-update.json"
+    s_key = f"{clean_prefix}/stardive-update.json.sig"
+    try:
+        m_status, _, m_raw = _http_get(host=host, path=m_key, scheme=scheme, port=port, timeout=timeout)
+        if m_status != 200:
+            return None
+        s_status, _, s_raw = _http_get(host=host, path=s_key, scheme=scheme, port=port, timeout=timeout)
+        if s_status != 200:
+            return None
+        signer = _load_signer()
+        signer.update.verify_signature(m_raw, s_raw, signer.update.load_keys(keys_file))
+        signer.update.parse_manifest(m_raw)
+        data = json.loads(m_raw.decode("utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("assets"), dict):
+            return None
+        return m_raw, s_raw, data
+    except Exception:
+        return None
+
+
 def publish_dir(
     dist_dir: Path,
     *,
@@ -451,11 +486,14 @@ def publish_dir(
     public_windows: bool = False,
     public_read: bool = False,
     verify_public: bool = False,
+    preserve_channels: bool = True,
+    allow_platform_drop: bool = False,
 ) -> dict:
     signer = _load_signer()
     verified = signer.verify_dir(dist_dir, keys_file=keys_file)
     tag, plan = upload_plan(dist_dir, prefix=prefix)
     host = host_override or f"{bucket}.{endpoint}"
+    clean_prefix = prefix.strip("/")
     if public_windows:
         if (bucket, endpoint, prefix) != (DEFAULT_BUCKET, DEFAULT_ENDPOINT, "stardive/windows"):
             raise SystemExit("public Windows downloads require the official Windows prefix")
@@ -467,6 +505,72 @@ def publish_dir(
 
     grant_public_read = public_windows or public_read
     uploaded: list[str] = []
+    preserved_channels: dict[str, str] = {}
+
+    # Guard against a single-platform (e.g. macos-only) upload silently dropping other platforms
+    # from the root stardive-update.json: snapshot the live signed manifest into
+    # <prefix>/channels/<platform>/stardive-update.json(.sig) before overwriting the root manifest.
+    if not public_windows and not clean_prefix.endswith("/windows"):
+        local_manifest = json.loads((dist_dir / "stardive-update.json").read_text(encoding="utf-8"))
+        local_platforms = set((local_manifest.get("assets") or {}).keys())
+        live = fetch_live_manifest(
+            host=host,
+            prefix=clean_prefix,
+            keys_file=keys_file,
+            scheme=scheme,
+            port=port,
+        )
+        if live is not None:
+            live_raw, live_sig, live_doc = live
+            live_platforms = set((live_doc.get("assets") or {}).keys())
+            dropped = sorted(live_platforms - local_platforms)
+            if dropped:
+                if not preserve_channels:
+                    if not allow_platform_drop:
+                        raise SystemExit(
+                            f"error: refusing to overwrite {clean_prefix}/stardive-update.json and drop "
+                            f"platform(s) {', '.join(dropped)}; pass --preserve-channels or --allow-platform-drop"
+                        )
+                else:
+                    sig_ct = content_type_for("stardive-update.json.sig")
+                    man_ct = content_type_for("stardive-update.json")
+                    no_stale = "no-cache, must-revalidate"
+                    with tempfile.TemporaryDirectory(prefix="stardive-channel-") as tmp_dir:
+                        tmp_root = Path(tmp_dir)
+                        sig_file = tmp_root / "stardive-update.json.sig"
+                        man_file = tmp_root / "stardive-update.json"
+                        sig_file.write_bytes(live_sig)
+                        man_file.write_bytes(live_raw)
+                        for plat in dropped:
+                            chan_prefix = f"{clean_prefix}/channels/{plat}"
+                            for fpath, fname, ct in (
+                                (sig_file, "stardive-update.json.sig", sig_ct),
+                                (man_file, "stardive-update.json", man_ct),
+                            ):
+                                key = f"{chan_prefix}/{fname}"
+                                if dry_run:
+                                    acl_note = ", public-read" if grant_public_read else ""
+                                    print(
+                                        f"[dry-run] PUT {scheme}://{host}/{key} ({fpath.stat().st_size} B, {ct}, {no_stale}{acl_note})"
+                                    )
+                                else:
+                                    print(f"==> Preserving {plat} channel at {key} ({live_doc.get('tag')})")
+                                    put_object(
+                                        host=host,
+                                        bucket=bucket,
+                                        key=key,
+                                        path=fpath,
+                                        content_type=ct,
+                                        cache_control=no_stale,
+                                        access_key_id=access_key_id,
+                                        access_key_secret=access_key_secret,
+                                        scheme=scheme,
+                                        port=port,
+                                        public_read=grant_public_read,
+                                    )
+                                uploaded.append(key)
+                            preserved_channels[plat] = str(live_doc.get("tag") or "")
+
     for local_path, key, ct, cc in plan:
         if dry_run:
             acl_note = ", public-read" if grant_public_read else ""
@@ -489,6 +593,8 @@ def publish_dir(
         uploaded.append(key)
 
     result: dict = {"ok": True, "version": verified["version"], "tag": tag, "uploaded": uploaded}
+    if preserved_channels:
+        result["preserved_channels"] = preserved_channels
     if verify_public and not dry_run:
         print(f"==> Verifying public download mirror ({scheme}://{host}/{prefix.strip('/')}/)")
         checked = verify_public_mirror(
@@ -539,6 +645,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Publish or verify a signed brain hotfix manifest + archive instead of full installers",
     )
+    ap.add_argument(
+        "--preserve-channels",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Snapshot omitted platforms' live signed manifests into <prefix>/channels/<platform>/ before updating root",
+    )
+    ap.add_argument(
+        "--allow-platform-drop",
+        action="store_true",
+        help="Allow dropping platforms present in the live root manifest when --no-preserve-channels is set",
+    )
     args = ap.parse_args(argv)
 
     if args.verify_only:
@@ -584,6 +701,8 @@ def main(argv: list[str] | None = None) -> int:
             public_windows=args.public_windows,
             public_read=args.public_read,
             verify_public=args.verify_public,
+            preserve_channels=args.preserve_channels,
+            allow_platform_drop=args.allow_platform_drop,
         )
     print(json.dumps(res, ensure_ascii=False))
     return 0

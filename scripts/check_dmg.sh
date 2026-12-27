@@ -40,12 +40,21 @@ while [ $# -gt 0 ]; do
 done
 DMG="${DMG:-$ROOT/dist/StarDive.dmg}"
 OUTPUT_ROOT="${FREEFALL_CHECK_OUT:-$ROOT/build/dmg/check}"
-MNT="$ROOT/build/dmg/mnt"
+MNT_BASE="$ROOT/build/dmg"
 CLEAN_PATH=/bin:/sbin
 
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 [ -f "$DMG" ] || fail "no DMG at $DMG (run scripts/build_dmg.sh)"
-mkdir -p "$OUTPUT_ROOT" "$MNT"
+mkdir -p "$OUTPUT_ROOT" "$MNT_BASE"
+MNT="$(mktemp -d "$MNT_BASE/mnt.XXXXXX")"
+cleanup_mnt() {
+  trap - EXIT INT TERM
+  hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -quiet -force "$MNT" 2>/dev/null || true
+  rmdir "$MNT" 2>/dev/null || true
+}
+trap 'cleanup_mnt' EXIT
+trap 'cleanup_mnt; exit 130' INT
+trap 'cleanup_mnt; exit 143' TERM
 OUT="$(mktemp -d "$OUTPUT_ROOT/run.XXXXXX")"
 CHECK_HOME="$(cd "$OUT" && pwd -P)/home"
 mkdir -m 700 "$CHECK_HOME"
@@ -53,7 +62,6 @@ echo "== self-test output: $OUT"
 
 echo "== mount $DMG (read-only)"
 hdiutil attach -quiet -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$DMG"
-trap 'hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -quiet -force "$MNT" 2>/dev/null || true' EXIT INT TERM
 APP="$MNT/StarDive.app"
 PY="$APP/Contents/Resources/brain/python/bin/python3"
 [ -x "$PY" ] || fail "no bundled brain at $PY"

@@ -482,7 +482,7 @@ impl BrainManager {
         }
         let paths = self.runtime_paths()?;
         let detected_hotfix = read_active_hotfix_version(&paths.root_dir.join("brain"), &paths.patch_root);
-        let (target_fp, ip) = fingerprint.normalized(self.official, detected_hotfix, keys)?;
+        let (mut target_fp, ip) = fingerprint.normalized(self.official, detected_hotfix, keys)?;
 
         if let Some(running) = inner.running.as_mut() {
             let alive = matches!(running.child.try_wait(), Ok(None));
@@ -506,11 +506,22 @@ impl BrainManager {
 
         std::fs::create_dir_all(&paths.service_home).map_err(|_| "无法创建 StarDive 服务运行目录".to_string())?;
 
-        let mut cmd = if let Some(hook) = &self.command_hook {
-            hook(&paths, selected.addr, &target_fp, &token, keys, self.official)?
+        let (mut cmd, used_boot) = if let Some(hook) = &self.command_hook {
+            (
+                hook(&paths, selected.addr, &target_fp, &token, keys, self.official)?,
+                true,
+            )
         } else {
             let plan = build_launch_plan(&paths, selected.addr, &target_fp)?;
-            build_command(&plan, &paths, &target_fp, &token, keys, self.official)
+            (
+                build_command(&plan, &paths, &target_fp, &token, keys, self.official),
+                plan.used_boot,
+            )
+        };
+        let attempted_hotfix = if used_boot {
+            target_fp.hotfix_version.clone()
+        } else {
+            None
         };
 
         let mut child = cmd
@@ -580,17 +591,55 @@ impl BrainManager {
             if let Ok(Some(status)) = running.child.try_wait() {
                 let tail = format_tail(&running.output_tail);
                 stop_running(running, self.graceful_stop_timeout);
+                let rollback_note = match attempted_hotfix
+                    .as_deref()
+                    .map(|ver| record_hotfix_health(&paths.patch_root, ver, false))
+                {
+                    Some(HotfixHealthOutcome::RolledBack { from_version, .. }) => {
+                        crate::log_bridge_note("WARNING", "hotfix_rolled_back", None, None, Some(MAX_HOTFIX_FAILURES));
+                        format!(" 热更新 {from_version} 连续启动失败，已自动回滚至内置版本。")
+                    }
+                    Some(HotfixHealthOutcome::Watching { failures, .. }) => {
+                        crate::log_bridge_note("WARNING", "hotfix_startup_failed", None, None, Some(failures));
+                        String::new()
+                    }
+                    _ => String::new(),
+                };
                 return Err(format!(
-                    "StarDive 本机服务在监听 {} 前提前退出（{}）。{}",
+                    "StarDive 本机服务在监听 {} 前提前退出（{}）。{}{}",
                     selected.addr,
                     describe_status(status),
+                    rollback_note,
                     tail
                 ));
             }
-            if tcp_listening(selected.addr) {
+            if tcp_listening(selected.addr) && (self.probe)(selected.addr, self.probe_timeout) == PortListener::StarDive
+            {
                 if self.shutting_down.load(Ordering::Acquire) {
                     stop_running(running, Duration::from_millis(500));
                     return Err("StarDive 正在退出，已停止本机服务。".into());
+                }
+                if let Some(ver) = attempted_hotfix.as_deref() {
+                    match record_hotfix_health(&paths.patch_root, ver, true) {
+                        HotfixHealthOutcome::Confirmed(_) => {
+                            crate::log_bridge_note("INFO", "hotfix_confirmed", None, None, None);
+                        }
+                        HotfixHealthOutcome::Fallback(_) => {
+                            crate::log_bridge_note("WARNING", "hotfix_fallback_unconfirmed", None, None, None);
+                        }
+                        HotfixHealthOutcome::RolledBack { .. } => {
+                            crate::log_bridge_note(
+                                "WARNING",
+                                "hotfix_rolled_back",
+                                None,
+                                None,
+                                Some(MAX_HOTFIX_FAILURES),
+                            );
+                            running.fingerprint.hotfix_version = None;
+                            target_fp.hotfix_version = None;
+                        }
+                        _ => {}
+                    }
                 }
                 inner.running = Some(running);
                 inner.last_launch = Some((target_fp, keys.clone()));
@@ -600,10 +649,25 @@ impl BrainManager {
             if Instant::now() >= deadline {
                 let tail = format_tail(&running.output_tail);
                 stop_running(running, self.graceful_stop_timeout);
+                let rollback_note = match attempted_hotfix
+                    .as_deref()
+                    .map(|ver| record_hotfix_health(&paths.patch_root, ver, false))
+                {
+                    Some(HotfixHealthOutcome::RolledBack { from_version, .. }) => {
+                        crate::log_bridge_note("WARNING", "hotfix_rolled_back", None, None, Some(MAX_HOTFIX_FAILURES));
+                        format!(" 热更新 {from_version} 连续启动超时，已自动回滚至内置版本。")
+                    }
+                    Some(HotfixHealthOutcome::Watching { failures, .. }) => {
+                        crate::log_bridge_note("WARNING", "hotfix_startup_timeout", None, None, Some(failures));
+                        String::new()
+                    }
+                    _ => String::new(),
+                };
                 return Err(format!(
-                    "StarDive 本机服务在 {} 秒内未就绪（{}），已停止。{}",
+                    "StarDive 本机服务在 {} 秒内未就绪（{}），已停止。{}{}",
                     self.start_timeout.as_secs(),
                     selected.addr,
+                    rollback_note,
                     tail
                 ));
             }
@@ -1219,6 +1283,199 @@ pub fn read_active_hotfix_version(brain_dir: &Path, patch_root: &Path) -> Option
         return None;
     }
     Some(patch_version.to_string())
+}
+
+/// Result of recording startup health for a PR #241 pure-Python brain hotfix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotfixHealthOutcome {
+    None,
+    Confirmed(String),
+    Fallback(String),
+    Watching {
+        version: String,
+        failures: i64,
+    },
+    RolledBack {
+        from_version: String,
+        to_version: Option<String>,
+    },
+}
+
+fn read_patch_json(path: &Path) -> Option<serde_json::Value> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !meta.is_file()
+        || meta.len() > MAX_ACTIVE_JSON_BYTES
+    {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn atomic_write_patch_json(patch_root: &Path, target_name: &str, value: &serde_json::Value) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    use windows::core::PCWSTR;
+
+    if is_symlink_or_reparse(patch_root) || std::fs::create_dir_all(patch_root).is_err() {
+        return false;
+    }
+    let target = patch_root.join(target_name);
+    if is_symlink_or_reparse(&target) {
+        return false;
+    }
+    let Ok(mut raw) = serde_json::to_vec_pretty(value) else {
+        return false;
+    };
+    raw.push(b'\n');
+    let nonce = generate_owner_token().unwrap_or_else(|_| format!("{}", std::process::id()));
+    let tmp = patch_root.join(format!(
+        ".{target_name}-{}-{}.tmp",
+        std::process::id(),
+        &nonce[..nonce.len().min(8)]
+    ));
+    let write_ok = File::create(&tmp)
+        .and_then(|mut fh| {
+            fh.write_all(&raw)?;
+            fh.sync_all()
+        })
+        .is_ok();
+    if !write_ok {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: both wide buffers are NUL-terminated and live across the Win32 call.
+    let replaced = unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+        .is_ok()
+    };
+    if !replaced {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    replaced
+}
+
+fn clear_active_hotfix_files(patch_root: &Path) {
+    for name in ["active.json", "runtime.json"] {
+        let path = patch_root.join(name);
+        if !is_symlink_or_reparse(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Record startup health for `expected_version` in `<patch_root>/active.json`:
+/// - When `ok == true`: confirms `healthy = true, failures = 0` ONLY if `<patch_root>/runtime.json`
+///   proves `expected_version` actually loaded (not a fallback to bundled brain) and `failures < 2`.
+/// - When `ok == false`: increments `failures` atomically; removes `active.json` once
+///   `failures >= MAX_HOTFIX_FAILURES` to roll back to the bundled Brain.
+pub fn record_hotfix_health(patch_root: &Path, expected_version: &str, ok: bool) -> HotfixHealthOutcome {
+    let active_path = patch_root.join("active.json");
+    let runtime_path = patch_root.join("runtime.json");
+    let runtime = read_patch_json(&runtime_path);
+    let Some(mut active) = read_patch_json(&active_path) else {
+        if let Some(rt) = runtime
+            && rt.get("schema").and_then(serde_json::Value::as_i64) == Some(1)
+            && rt.get("rolled_back").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            let from = rt
+                .get("fallback_from")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(expected_version)
+                .to_string();
+            let to = rt
+                .get("to_version")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            if !is_symlink_or_reparse(&runtime_path) {
+                let _ = std::fs::remove_file(&runtime_path);
+            }
+            return HotfixHealthOutcome::RolledBack {
+                from_version: from,
+                to_version: to,
+            };
+        }
+        return HotfixHealthOutcome::None;
+    };
+    if active.get("schema").and_then(serde_json::Value::as_i64) != Some(1) {
+        return HotfixHealthOutcome::None;
+    }
+    let Some(active_ver) = active
+        .get("patch_version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return HotfixHealthOutcome::None;
+    };
+    if active_ver != expected_version {
+        return HotfixHealthOutcome::None;
+    }
+    let base_ver = active
+        .get("base_version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let failures = active
+        .get("failures")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(MAX_HOTFIX_FAILURES);
+    let already_healthy = active.get("healthy").and_then(serde_json::Value::as_bool) == Some(true);
+
+    if ok {
+        if failures >= MAX_HOTFIX_FAILURES {
+            clear_active_hotfix_files(patch_root);
+            return HotfixHealthOutcome::RolledBack {
+                from_version: active_ver,
+                to_version: base_ver,
+            };
+        }
+        let runtime_confirmed = runtime.as_ref().is_some_and(|rt| {
+            rt.get("schema").and_then(serde_json::Value::as_i64) == Some(1)
+                && rt.get("fallback").and_then(serde_json::Value::as_bool) != Some(true)
+                && rt.get("patch_version").and_then(serde_json::Value::as_str) == Some(active_ver.as_str())
+        });
+        if !runtime_confirmed {
+            return HotfixHealthOutcome::Fallback(active_ver);
+        }
+        if !already_healthy || failures != 0 {
+            if let Some(obj) = active.as_object_mut() {
+                obj.insert("healthy".into(), serde_json::Value::Bool(true));
+                obj.insert("failures".into(), serde_json::Value::from(0));
+            }
+            let _ = atomic_write_patch_json(patch_root, "active.json", &active);
+        }
+        return HotfixHealthOutcome::Confirmed(active_ver);
+    }
+
+    if already_healthy {
+        return HotfixHealthOutcome::Confirmed(active_ver);
+    }
+    let next_failures = failures.saturating_add(1);
+    if next_failures >= MAX_HOTFIX_FAILURES {
+        clear_active_hotfix_files(patch_root);
+        return HotfixHealthOutcome::RolledBack {
+            from_version: active_ver,
+            to_version: base_ver,
+        };
+    }
+    if let Some(obj) = active.as_object_mut() {
+        obj.insert("healthy".into(), serde_json::Value::Bool(false));
+        obj.insert("failures".into(), serde_json::Value::from(next_failures));
+    }
+    let _ = atomic_write_patch_json(patch_root, "active.json", &active);
+    HotfixHealthOutcome::Watching {
+        version: active_ver,
+        failures: next_failures,
+    }
 }
 
 fn is_symlink_or_reparse(path: &Path) -> bool {
@@ -2634,5 +2891,179 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("正在退出"), "unexpected error: {err}");
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    fn write_test_hotfix_fixture(paths: &BrainRuntimePaths, patch_ver: &str, base_ver: &str, failures: i64) {
+        let brain_dir = paths.root_dir.join("brain");
+        std::fs::create_dir_all(&brain_dir).unwrap();
+        let deps_sha = "b".repeat(64);
+        std::fs::write(
+            brain_dir.join("manifest.json"),
+            format!(r#"{{"freefall":{{"version":"{base_ver}"}},"deps_sha256":"{deps_sha}"}}"#),
+        )
+        .unwrap();
+        let overlay_pkg = paths.patch_root.join("versions").join(patch_ver).join("freefall");
+        std::fs::create_dir_all(&overlay_pkg).unwrap();
+        std::fs::write(
+            overlay_pkg.join("__init__.py"),
+            format!("__version__ = '{patch_ver}'\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&paths.patch_root).unwrap();
+        std::fs::write(
+            paths.patch_root.join("active.json"),
+            format!(
+                r#"{{"schema":1,"patch_version":"{patch_ver}","base_version":"{base_ver}","deps_sha256":"{deps_sha}","path":"versions/{patch_ver}","failures":{failures},"healthy":false}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn hotfix_health_confirms_matching_runtime_and_refuses_fallback_or_mismatch() {
+        let (tmp, paths) = temp_runtime("hotfix-health-unit");
+        write_test_hotfix_fixture(&paths, "0.0.26.1", "0.0.26", 1);
+
+        // 1. Missing runtime.json -> refuses to clear failures or confirm healthy.
+        assert_eq!(
+            record_hotfix_health(&paths.patch_root, "0.0.26.1", true),
+            HotfixHealthOutcome::Fallback("0.0.26.1".into())
+        );
+        let active = read_patch_json(&paths.patch_root.join("active.json")).unwrap();
+        assert_eq!(active["healthy"], false);
+        assert_eq!(active["failures"], 1);
+
+        // 2. Fallback runtime.json -> refuses to confirm healthy.
+        std::fs::write(
+            paths.patch_root.join("runtime.json"),
+            r#"{"schema":1,"pid":123,"patch_version":null,"fallback":true,"fallback_from":"0.0.26.1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            record_hotfix_health(&paths.patch_root, "0.0.26.1", true),
+            HotfixHealthOutcome::Fallback("0.0.26.1".into())
+        );
+        let active = read_patch_json(&paths.patch_root.join("active.json")).unwrap();
+        assert_eq!(active["healthy"], false);
+        assert_eq!(active["failures"], 1);
+
+        // 3. Mismatched patch_version in runtime.json -> refuses to confirm.
+        std::fs::write(
+            paths.patch_root.join("runtime.json"),
+            r#"{"schema":1,"pid":123,"patch_version":"0.0.26.2","fallback":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            record_hotfix_health(&paths.patch_root, "0.0.26.1", true),
+            HotfixHealthOutcome::Fallback("0.0.26.1".into())
+        );
+
+        // 4. Matching non-fallback runtime.json -> confirms healthy=true, failures=0.
+        std::fs::write(
+            paths.patch_root.join("runtime.json"),
+            r#"{"schema":1,"pid":123,"patch_version":"0.0.26.1","fallback":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            record_hotfix_health(&paths.patch_root, "0.0.26.1", true),
+            HotfixHealthOutcome::Confirmed("0.0.26.1".into())
+        );
+        let active = read_patch_json(&paths.patch_root.join("active.json")).unwrap();
+        assert_eq!(active["healthy"], true);
+        assert_eq!(active["failures"], 0);
+
+        // 5. Already-at-threshold failures cannot be resurrected by ok=true -> rolls back.
+        write_test_hotfix_fixture(&paths, "0.0.26.1", "0.0.26", MAX_HOTFIX_FAILURES);
+        std::fs::write(
+            paths.patch_root.join("runtime.json"),
+            r#"{"schema":1,"pid":123,"patch_version":"0.0.26.1","fallback":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            record_hotfix_health(&paths.patch_root, "0.0.26.1", true),
+            HotfixHealthOutcome::RolledBack {
+                from_version: "0.0.26.1".into(),
+                to_version: Some("0.0.26".into()),
+            }
+        );
+        assert!(!paths.patch_root.join("active.json").exists());
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn ensure_running_confirms_hotfix_on_ready_and_rolls_back_after_two_crashes() {
+        // Part A: successful startup with matching runtime.json marks active.json healthy=true.
+        let (tmp_ok, paths_ok) = temp_runtime("hotfix-ensure-ok");
+        write_test_hotfix_fixture(&paths_ok, "0.0.26.1", "0.0.26", 0);
+        let exe = std::env::current_exe().expect("test executable");
+        let hook_ok: CommandHook = Arc::new(move |rt_paths, addr, fp, token, keys, official| {
+            std::fs::write(
+                rt_paths.patch_root.join("runtime.json"),
+                r#"{"schema":1,"pid":1,"patch_version":"0.0.26.1","fallback":false}"#,
+            )
+            .unwrap();
+            let base: Vec<(String, String)> = std::env::vars_os()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+                .collect();
+            let child_env = build_child_env(&base, rt_paths, fp, token, keys, official);
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", "brain_manager::tests::fake_brain_helper", "--nocapture"])
+                .env_clear()
+                .envs(child_env)
+                .env("TEST_FAKE_BRAIN_HOST", addr.ip().to_string())
+                .env("TEST_FAKE_BRAIN_PORT", addr.port().to_string())
+                .creation_flags(CREATE_NO_WINDOW);
+            Ok(cmd)
+        });
+        let mgr_ok = BrainManager::for_test(
+            false,
+            paths_ok.clone(),
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            Arc::new(probe_listener),
+            hook_ok,
+        );
+        let mut fp = BrainFingerprint::new("ollama:qwen3-vl:4b-instruct", false);
+        fp.port = allocate_free_port_range(2);
+        let _ep = mgr_ok.ensure_running(fp.clone()).expect("hotfix startup succeeds");
+        let active_ok = read_patch_json(&paths_ok.patch_root.join("active.json")).unwrap();
+        assert_eq!(active_ok["healthy"], true);
+        assert_eq!(active_ok["failures"], 0);
+        mgr_ok.shutdown();
+        let _ = std::fs::remove_dir_all(tmp_ok);
+
+        // Part B: two consecutive early-exit crashes increment failures and auto-remove active.json.
+        let (tmp_bad, paths_bad) = temp_runtime("hotfix-ensure-fail");
+        write_test_hotfix_fixture(&paths_bad, "0.0.26.1", "0.0.26", 0);
+        let hook_crash: CommandHook = Arc::new(|_, _, _, _, _, _| {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "exit 1"]).creation_flags(CREATE_NO_WINDOW);
+            Ok(cmd)
+        });
+        let mgr_bad = BrainManager::for_test(
+            false,
+            paths_bad.clone(),
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+            Arc::new(|_, _| PortListener::Nothing),
+            hook_crash,
+        );
+        let err1 = mgr_bad.ensure_running(fp.clone()).unwrap_err();
+        assert!(!err1.contains("自动回滚"), "{err1}");
+        let active_after_1 = read_patch_json(&paths_bad.patch_root.join("active.json")).unwrap();
+        assert_eq!(active_after_1["failures"], 1);
+        assert_eq!(active_after_1["healthy"], false);
+
+        let err2 = mgr_bad.ensure_running(fp).unwrap_err();
+        assert!(err2.contains("自动回滚"), "{err2}");
+        assert!(
+            !paths_bad.patch_root.join("active.json").exists(),
+            "active.json must be removed on 2nd failure"
+        );
+        assert_eq!(
+            read_active_hotfix_version(&paths_bad.root_dir.join("brain"), &paths_bad.patch_root),
+            None
+        );
+        let _ = std::fs::remove_dir_all(tmp_bad);
     }
 }

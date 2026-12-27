@@ -1,15 +1,55 @@
 import Foundation
 import FreefallCore
 
+/// Weak proxy so `URLSession` does not retain `BrainConnection` in a strong cycle
+/// when callers drop a connection without calling `close()`.
+private final class WeakDelegateProxy: NSObject, URLSessionWebSocketDelegate {
+    weak var owner: BrainConnection?
+    init(owner: BrainConnection) { self.owner = owner }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        owner?.urlSession(session, webSocketTask: webSocketTask, didOpenWithProtocol: `protocol`)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        owner?.urlSession(session, webSocketTask: webSocketTask, didCloseWith: closeCode, reason: reason)
+    }
+}
+
 /// One WebSocket to the brain (`/v1/session`). Text frames are JSON
 /// envelopes, binary frames are media. Callbacks arrive on the main queue.
 public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public let url: URL
-    public var onEvent: ((Envelope) -> Void)?
-    public var onMedia: ((MediaFrame) -> Void)?
-    public var onOpen: (() -> Void)?
-    public var onClose: ((String) -> Void)?
     private let lock = NSLock()
+    private var _onEvent: ((Envelope) -> Void)?
+    private var _onMedia: ((MediaFrame) -> Void)?
+    private var _onOpen: (() -> Void)?
+    private var _onClose: ((String) -> Void)?
+    public var onEvent: ((Envelope) -> Void)? {
+        get { lock.withLock { _onEvent } }
+        set { lock.withLock { _onEvent = newValue } }
+    }
+    public var onMedia: ((MediaFrame) -> Void)? {
+        get { lock.withLock { _onMedia } }
+        set { lock.withLock { _onMedia = newValue } }
+    }
+    public var onOpen: (() -> Void)? {
+        get { lock.withLock { _onOpen } }
+        set { lock.withLock { _onOpen = newValue } }
+    }
+    public var onClose: ((String) -> Void)? {
+        get { lock.withLock { _onClose } }
+        set { lock.withLock { _onClose = newValue } }
+    }
     var task: URLSessionWebSocketTask?
     var session: URLSession?
     private var _isOpen = false
@@ -22,11 +62,23 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public var droppedFrames: Int { lock.withLock { _droppedFrames } }
     private var _inFlightVideo = 0
     private var _inFlightAudio = 0
+    private var _maxInFlightVideo = 16
+    private var _maxInFlightAudio = 64
     /// Backpressure caps so a stalled socket cannot accumulate unbounded media buffers.
-    public var maxInFlightVideo = 16
-    public var maxInFlightAudio = 64
+    public var maxInFlightVideo: Int {
+        get { lock.withLock { _maxInFlightVideo } }
+        set { lock.withLock { _maxInFlightVideo = newValue } }
+    }
+    public var maxInFlightAudio: Int {
+        get { lock.withLock { _maxInFlightAudio } }
+        set { lock.withLock { _maxInFlightAudio = newValue } }
+    }
 
     public init(url: URL) { self.url = url }
+
+    deinit {
+        close()
+    }
 
     /// Ephemeral session configuration. Loopback brain sockets bypass system
     /// proxies (matching `BrainProcess.probe` and Python `ws_proxy`); remote
@@ -49,13 +101,14 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
             }
             return
         }
+        let proxy = WeakDelegateProxy(owner: self)
         let (oldTask, oldSession, newTask) = lock.withLock { () -> (URLSessionWebSocketTask?, URLSession?, URLSessionWebSocketTask) in
             let oldTask = task
             let oldSession = session
             _isOpen = false
             _inFlightVideo = 0
             _inFlightAudio = 0
-            let s = URLSession(configuration: Self.sessionConfiguration(for: url), delegate: self, delegateQueue: nil)
+            let s = URLSession(configuration: Self.sessionConfiguration(for: url), delegate: proxy, delegateQueue: nil)
             let t = s.webSocketTask(with: url)
             t.maximumMessageSize = 16 << 20
             session = s
@@ -81,12 +134,25 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
         s?.invalidateAndCancel()
     }
 
+    private var _sentTap: ((Envelope) -> Void)?
+    private var _mediaTap: ((MediaFrame) -> Void)?
+    private var _mediaSender: ((MediaFrame, @escaping (Error?) -> Void) -> Void)?
+
     /// Tests read outgoing events here (no socket needed).
-    var sentTap: ((Envelope) -> Void)?
+    var sentTap: ((Envelope) -> Void)? {
+        get { lock.withLock { _sentTap } }
+        set { lock.withLock { _sentTap = newValue } }
+    }
     /// Tests read outgoing media frames here when no live WebSocket task is attached.
-    var mediaTap: ((MediaFrame) -> Void)?
+    var mediaTap: ((MediaFrame) -> Void)? {
+        get { lock.withLock { _mediaTap } }
+        set { lock.withLock { _mediaTap = newValue } }
+    }
     /// Tests can simulate an async in-flight transport (including backpressure) without a real socket.
-    var mediaSender: ((MediaFrame, @escaping (Error?) -> Void) -> Void)?
+    var mediaSender: ((MediaFrame, @escaping (Error?) -> Void) -> Void)? {
+        get { lock.withLock { _mediaSender } }
+        set { lock.withLock { _mediaSender = newValue } }
+    }
 
     public func send(_ env: Envelope) {
         guard let text = try? env.encoded() else { return }
@@ -99,11 +165,11 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func sendTextFrame(_ text: String, event: Envelope? = nil) {
-        let t: URLSessionWebSocketTask? = lock.withLock {
+        let (t, tap): (URLSessionWebSocketTask?, ((Envelope) -> Void)?) = lock.withLock {
             _sentEvents += 1
-            return task
+            return (task, _sentTap)
         }
-        if let sentTap, let captured = event ?? (try? Envelope.decode(text)) { sentTap(captured) }
+        if let tap, let captured = event ?? (try? Envelope.decode(text)) { tap(captured) }
         guard let t else { return }
         t.send(.string(text)) { [weak self] err in
             if let err { self?.closed("send failed: \(err.localizedDescription)", for: t) }
@@ -126,46 +192,46 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
         let plan: DispatchPlan = lock.withLock {
             if let activeTask = task {
                 if isVideo {
-                    guard _inFlightVideo < maxInFlightVideo else {
+                    guard _inFlightVideo < _maxInFlightVideo else {
                         _droppedFrames += 1
                         return .rejected
                     }
                     _inFlightVideo += 1
                 } else {
-                    guard _inFlightAudio < maxInFlightAudio else {
+                    guard _inFlightAudio < _maxInFlightAudio else {
                         _droppedFrames += 1
                         return .rejected
                     }
                     _inFlightAudio += 1
                 }
                 _sentFrames += 1
-                return .live(activeTask, mediaTap)
+                return .live(activeTask, _mediaTap)
             }
-            if let sender = mediaSender {
+            if let sender = _mediaSender {
                 if isVideo {
-                    guard _inFlightVideo < maxInFlightVideo else {
+                    guard _inFlightVideo < _maxInFlightVideo else {
                         _droppedFrames += 1
                         return .rejected
                     }
                     _inFlightVideo += 1
                 } else {
-                    guard _inFlightAudio < maxInFlightAudio else {
+                    guard _inFlightAudio < _maxInFlightAudio else {
                         _droppedFrames += 1
                         return .rejected
                     }
                     _inFlightAudio += 1
                 }
                 _sentFrames += 1
-                return .customSender(sender, mediaTap)
+                return .customSender(sender, _mediaTap)
             }
-            if let tap = mediaTap {
+            if let tap = _mediaTap {
                 if isVideo {
-                    guard _inFlightVideo < maxInFlightVideo else {
+                    guard _inFlightVideo < _maxInFlightVideo else {
                         _droppedFrames += 1
                         return .rejected
                     }
                 } else {
-                    guard _inFlightAudio < maxInFlightAudio else {
+                    guard _inFlightAudio < _maxInFlightAudio else {
                         _droppedFrames += 1
                         return .rejected
                     }
@@ -220,14 +286,22 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
                 self.closed(e.localizedDescription, for: t)
             case .success(let msg):
                 if case .string(let s) = msg, let env = try? Envelope.decode(s) {
-                    DispatchQueue.main.async {
-                        guard self.lock.withLock({ self.task === t }) else { return }
-                        self.onEvent?(env)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        let handler = self.lock.withLock { () -> ((Envelope) -> Void)? in
+                            guard self.task === t else { return nil }
+                            return self._onEvent
+                        }
+                        handler?(env)
                     }
                 } else if case .data(let d) = msg, let m = try? MediaFrame.decode(d) {
-                    DispatchQueue.main.async {
-                        guard self.lock.withLock({ self.task === t }) else { return }
-                        self.onMedia?(m)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        let handler = self.lock.withLock { () -> ((MediaFrame) -> Void)? in
+                            guard self.task === t else { return nil }
+                            return self._onMedia
+                        }
+                        handler?(m)
                     }
                 }
                 if self.lock.withLock({ self.task === t }) { self.receive(on: t) }
@@ -247,9 +321,13 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
         }
         guard fire else { return }
         s?.invalidateAndCancel()
-        DispatchQueue.main.async {
-            guard self.lock.withLock({ self.task == nil }) else { return }
-            self.onClose?(why)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let handler = self.lock.withLock { () -> ((String) -> Void)? in
+                guard self.task == nil else { return nil }
+                return self._onClose
+            }
+            handler?(why)
         }
     }
 
@@ -260,9 +338,13 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
             return true
         }
         guard opened else { return }
-        DispatchQueue.main.async {
-            guard self.lock.withLock({ self.task === webSocketTask }) else { return }
-            self.onOpen?()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let handler = self.lock.withLock { () -> (() -> Void)? in
+                guard self.task === webSocketTask else { return nil }
+                return self._onOpen
+            }
+            handler?()
         }
     }
 

@@ -89,7 +89,13 @@ elif [ "$SIGNING" = stable ]; then
     *)
       # Read before local-identity.sh: creating its keychain adds it to the list.
       OLD_KCS="$(keychains)"
-      trap 'printf "%s\n" "$OLD_KCS" | set_keychains' EXIT
+      restore_keychains() {
+        trap - EXIT INT TERM
+        printf '%s\n' "$OLD_KCS" | set_keychains
+      }
+      trap 'restore_keychains' EXIT
+      trap 'restore_keychains; exit 130' INT
+      trap 'restore_keychains; exit 143' TERM
       SIGN_ID="$(scripts/local-identity.sh)"
       SIGN_KC="$LOCAL_KC"
       SIGNED_WITH="the local identity \"StarDive Local Signing\" (its own keychain, $LOCAL_KC)"

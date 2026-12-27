@@ -129,6 +129,20 @@ def test_failure_reasons_are_short_and_never_the_response_text(exc, reason):
     assert issubclass(TranscriptionFailed, RuntimeError)
 
 
+def test_stt_failure_reason_reads_provider_error_status_and_session_localizes_401_402():
+    from freefall.providers.base import ProviderError
+    from freefall.server.session import _transcription_error
+
+    err_402 = ProviderError("opaque payment error", status=402, vendor="raixis")
+    err_401 = ProviderError("opaque auth error", status=401, vendor="raixis")
+    assert stt_failure_reason(err_402) == "HTTP 402"
+    assert stt_failure_reason(err_401) == "HTTP 401"
+    assert "积分不足" in _transcription_error("raixis:doubao-seed-2-2-turbo", err_402)
+    assert "登录已过期" in _transcription_error("raixis:doubao-seed-2-2-turbo", err_401)
+    assert "402" in _transcription_error("openai:whisper-1", err_402)
+    assert "401" in _transcription_error("openai:whisper-1", err_401)
+
+
 # ------------------------------------------------ more cases from public #251
 SPEECH = silence(0.3) + tone(1.0) + silence(0.8)
 TWO_UTTERANCES = silence(0.3) + tone(1.0) + silence(1.2) + tone(1.0) + silence(0.8)

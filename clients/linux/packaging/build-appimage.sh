@@ -90,8 +90,15 @@ echo "3/6 standalone CPython"
 tar -xzf "$(fetch "$PYTHON")" -C "$APPDIR"   # extracts python/
 
 echo "4/6 brain and its pinned dependencies (wheels only)"
+# Isolate pip from host config and PIP_* overrides (index URL, extra index, trusted hosts, find-links).
+for pip_var in $(compgen -e PIP_ || true); do
+  unset "$pip_var"
+done
+export PIP_CONFIG_FILE=/dev/null
+export PIP_NO_INPUT=1
 "$APPDIR/python/bin/python3" -I -m pip install --disable-pip-version-check --no-cache-dir --no-compile \
   --only-binary ':all:' --no-binary stardive "$ROOT"
+"$APPDIR/python/bin/python3" -I -m pip check
 # Drop bytecode created during installation before compiling with portable paths.
 find "$APPDIR/python" -name '__pycache__' -type d -prune -exec rm -rf {} +
 # pip records where a local project came from (direct_url.json holds the
@@ -103,6 +110,16 @@ for f in "$APPDIR"/python/lib/python3*/site-packages/*.dist-info/direct_url.json
   sed -i "\#^$(basename "$dist")/direct_url.json,#d" "$dist/RECORD"
 done
 SITE=$(echo "$APPDIR"/python/lib/python3*/site-packages)
+# CVE-2026-137940: strip PIL.ImageMath / _imagingmath from bundled Pillow (matching dmg_brain.py / build-msi.ps1).
+"$APPDIR/python/bin/python3" -I -B - "$ROOT/scripts/dmg_brain.py" "$SITE" <<'PY'
+import pathlib
+import runpy
+import sys
+
+shared = runpy.run_path(sys.argv[1])
+shared["_prune_imagemath"](pathlib.Path(sys.argv[2]))
+PY
+rm -f "$SITE"/PIL/ImageMath.py "$SITE"/PIL/_imagingmath.pyi "$SITE"/PIL/_imagingmath.so "$SITE"/PIL/_imagingmath.*.so
 "$APPDIR/python/bin/python3" -I -B "$ROOT/scripts/stage_edition.py" "$SITE/freefall"
 # Byte-compile once here, as the DMG and the MSI do: the image is read-only,
 # so without this every start would compile the brain again and keep nothing.

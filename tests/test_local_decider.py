@@ -277,3 +277,80 @@ def test_one_answer_per_question_in_order():
     answers = decide(*qs, text="hello")
     assert [a.name for a in answers] == ["risk", "target", "step_done"]
     assert all(a.latency_ms >= 0 for a in answers)
+
+
+@pytest.mark.parametrize(
+    "text, options, expected",
+    [
+        (
+            "点击最终版",
+            ["1. AXTextField '名称' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+            "none of these",
+        ),
+        (
+            "点击草稿",
+            ["1. AXTextField '名称' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+            "none of these",
+        ),
+        (
+            "点击发送",
+            ["1. AXButton '保存' = '发送'", "2. AXButton '取消'", "none of these"],
+            "none of these",
+        ),
+        (
+            "点击名称",
+            ["1. AXTextField '名称' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+            "1. AXTextField '名称' = '草稿'",
+        ),
+        (
+            "点击备注",
+            ["1. AXTextField '名称' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+            "2. AXTextField '备注' = '最终版'",
+        ),
+        (
+            "点击保存",
+            ["1. AXButton '保存并发送' = '发送'", "2. AXButton '保存'", "none of these"],
+            "2. AXButton '保存'",
+        ),
+        (
+            "点击文档2",
+            ["1. AXButton '文档1'", "2. AXButton '文档2'", "none of these"],
+            "2. AXButton '文档2'",
+        ),
+    ],
+)
+def test_choice_scores_only_visible_names_not_values_role_or_list_number(text, options, expected):
+    q = Question("target", "choice", "Which?", options=options)
+    (a,) = decide(q, text=text)
+    assert a.choice == expected
+
+
+@pytest.mark.parametrize(
+    "option, name",
+    [
+        ("1. AXButton '保存'", "保存"),
+        ("1. AXTextField '' = 'Draft'", ""),
+        ("1. AXTextField \"Client's copy\" = 'Draft'", "Client's copy"),
+        ("1. AXButton 'She said \"go\"'", 'She said "go"'),
+        ("none of these", "none of these"),
+    ],
+)
+def test_choice_name_keeps_the_visible_name_only(option, name):
+    from freefall.decide.local import _choice_name
+
+    assert _choice_name(option) == name
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["1. AXTextField '' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+        ["1. AXTextField \"Client's copy\" = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+    ],
+)
+def test_choice_never_scores_a_value_when_the_name_is_empty_or_quoted(options):
+    q = Question("target", "choice", "Which?", options=options)
+    (a,) = decide(q, text="点击草稿")
+    assert a.choice == "none of these"
+    (b,) = decide(q, text="点击备注")
+    assert b.choice == options[1]

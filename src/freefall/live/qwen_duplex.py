@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass, field
@@ -15,7 +17,13 @@ from typing import TYPE_CHECKING, Literal
 from freefall.audio import local_speech
 from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.redact import error_text, redact_provider_text
-from freefall.skydive.adapters.qwen_realtime import HostedError, QwenRealtimeAdapter, direct_error, hosted_error
+from freefall.skydive.adapters.qwen_realtime import (
+    HostedError,
+    QwenRealtimeAdapter,
+    direct_error,
+    hosted_error,
+    is_fatal_hosted_error,
+)
 from freefall.skydive.arbiter import BargeInArbiter
 from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 from freefall.skydive.context import is_checkpoint_resume_phrase
@@ -113,6 +121,12 @@ ARBITER_PROBE_WAIT_S = 0.6
 _ONSET_HOLD_S = 1.9
 
 
+def _consume_task_result(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        with suppress(Exception):
+            task.exception()
+
+
 async def _await_probe_bounded(task, timeout_s: float):
     """Wait at most `timeout_s` for local SenseVoice probe so it never stalls Realtime API."""
     try:
@@ -123,6 +137,9 @@ async def _await_probe_bounded(task, timeout_s: float):
     finally:
         if not task.done():
             task.cancel()
+            task.add_done_callback(_consume_task_result)
+        else:
+            _consume_task_result(task)
 
 
 class QwenDuplex:
@@ -177,24 +194,37 @@ class QwenDuplex:
         self.cleanup = set()
         self.holds: dict[int, asyncio.Task] = {}
         self._last_gate_error_at = -_GATE_ERROR_EMIT_COOLDOWN_S
+        self._gate_lock = threading.Lock()
+        self._gate_epoch = 0
+        self._gate_executor: ThreadPoolExecutor | None = None
+        self._gate_in_flight = 0
+        self._gate_max_in_flight = 16
+        self._closed = False
 
-    def report_dial_failure(self, exc):
+    def report_dial_failure(self, exc, *, message: str | None = None):
         a = self.agent
-        if a._hosted and not self.connected and isinstance(exc, HostedError) and self.disconnect is None:
-            _log.warning(
-                "duplex_dial_failure exc_type=%s err=%s",
-                type(exc).__name__,
-                redact_provider_text(error_text(exc, limit=256))[:200],
-            )
+        if not a._hosted or self.disconnect is not None:
+            return
+        fatal = is_fatal_hosted_error(exc)
+        initial_hosted = not self.connected and isinstance(exc, HostedError)
+        if not (fatal or initial_hosted):
+            return
+        _log.warning(
+            "duplex_dial_failure connected=%s fatal=%s exc_type=%s err=%s",
+            self.connected,
+            fatal,
+            type(exc).__name__,
+            redact_provider_text(error_text(exc, limit=256))[:200],
+        )
 
-            # The initial handshake moved out of live_start. Preserve its terminal
-            # off/error notification without stopping a replacement session.
-            async def stop():
-                if a.s.live is a:
-                    a.backend.terminal_error = hosted_error(exc)
-                    await a.s.live_stop(disconnected=True)
+        # Preserve terminal off/error notification both on initial handshake
+        # failures and on unrecoverable mid-session auth/billing/safety refusals.
+        async def stop():
+            if a.s.live is a:
+                a.backend.terminal_error = message or hosted_error(exc)
+                await a.s.live_stop(disconnected=True)
 
-            self.disconnect = asyncio.create_task(stop())
+        self.disconnect = asyncio.create_task(stop())
 
     def allowed(self, epoch, uid):
         if self.agent.adapter._ws is not None:
@@ -224,54 +254,78 @@ class QwenDuplex:
             self.agent._trace("local_transcription_unavailable")
             return False
 
-    def feed(self, packet, seq, ts):
-        if self.calibrate and ts is not None:
-            # Swift uptime and the gateway can have different clock origins.
-            self.gate.clock_offset_s = self.gate.clock() - ts
-            self.calibrate = False
-        a = self.agent
-        target = self.current.eou.closure.target_silence_ms if self.current else 600
-        try:
+    def reset_gate(self) -> None:
+        """Reset AudioGate under its thread lock and advance epoch to drop stale worker results."""
+        with self._gate_lock:
+            self._gate_epoch += 1
+            self.gate.reset()
+            self.calibrate = True
+
+    def _run_gate_packet(self, packet, ts, target: int, pending_bytes: int, epoch: int):
+        with self._gate_lock:
+            if epoch != self._gate_epoch or self._closed:
+                return None, {}
+            if self.calibrate and ts is not None:
+                # Swift uptime and the gateway can have different clock origins.
+                self.gate.clock_offset_s = self.gate.clock() - ts
+                self.calibrate = False
             events = self.gate.feed_packet(
                 packet,
                 ts,
                 target_silence_ms=target,
-                pending_bytes=self.events.qsize() * len(packet) if ts is not None else 0,
+                pending_bytes=pending_bytes,
             )
-        except Exception as exc:
-            _log.warning(
-                "duplex_audio_gate_error seq=%s exc_type=%s err=%s",
-                seq,
-                type(exc).__name__,
-                redact_provider_text(error_text(exc, limit=256))[:200],
-            )
-            a.stats["last_error"] = type(exc).__name__
+            metrics: dict[str, dict] = {}
+            if self.audio_eval:
+                for ev in events:
+                    if ev.kind in ("open", "close"):
+                        metrics[ev.kind] = self.gate.last_utterance_metrics()
+            return events, metrics
+
+    def _handle_gate_error(self, exc: Exception, seq) -> None:
+        a = self.agent
+        _log.warning(
+            "duplex_audio_gate_error seq=%s exc_type=%s err=%s",
+            seq,
+            type(exc).__name__,
+            redact_provider_text(error_text(exc, limit=256))[:200],
+        )
+        a.stats["last_error"] = type(exc).__name__
+        with self._gate_lock:
+            self._gate_epoch += 1
             with suppress(Exception):
                 self.gate.reset()
             self.calibrate = True
-            self.reset_candidate("audio_gate_error", include_finishing=False)
-            a._trace("audio_gate_error", error=type(exc).__name__)
-            now = time.monotonic()
-            if not a._closed and now - self._last_gate_error_at >= _GATE_ERROR_EMIT_COOLDOWN_S:
-                self._last_gate_error_at = now
-                with suppress(RuntimeError):
-                    asyncio.get_running_loop()
-                    task = asyncio.create_task(
-                        a.s.emit(
-                            "error",
-                            code="audio_gate_error",
-                            message="语音检测暂时异常，已自动重置，请重试。",
-                        )
+        self.reset_candidate("audio_gate_error", include_finishing=False)
+        a._trace("audio_gate_error", error=type(exc).__name__)
+        now = time.monotonic()
+        if not a._closed and now - self._last_gate_error_at >= _GATE_ERROR_EMIT_COOLDOWN_S:
+            self._last_gate_error_at = now
+            with suppress(RuntimeError):
+                asyncio.get_running_loop()
+                task = asyncio.create_task(
+                    a.s.emit(
+                        "error",
+                        code="audio_gate_error",
+                        message="语音检测暂时异常，已自动重置，请重试。",
                     )
-                    self.cleanup.add(task)
-                    task.add_done_callback(self.cleanup.discard)
-            return
+                )
+                self.cleanup.add(task)
+                task.add_done_callback(self._discard_cleanup)
+
+    def _discard_cleanup(self, task: asyncio.Task) -> None:
+        self.cleanup.discard(task)
+        _consume_task_result(task)
+
+    def _handle_gate_events(self, events, seq, ts, *, metrics: dict[str, dict] | None = None) -> None:
+        a = self.agent
         for event in events:
             if event.kind in ("reset", "drop_stale", "overflow"):
                 if event.reason == "clock":
-                    self.calibrate = ts is None
-                    if ts is not None:
-                        self.gate.clock_offset_s = self.gate.clock() - ts
+                    with self._gate_lock:
+                        self.calibrate = ts is None
+                        if ts is not None:
+                            self.gate.clock_offset_s = self.gate.clock() - ts
                 self.reset_candidate(event.kind, include_finishing=False)
                 continue
             if event.kind == "open":
@@ -311,11 +365,22 @@ class QwenDuplex:
                         speech.early_interrupt = "barge_in"
                         a._interrupt_for_voice()
                 if self.audio_eval:
-                    speech.metrics = self.gate.last_utterance_metrics()
+                    if metrics and "open" in metrics:
+                        speech.metrics = metrics["open"]
+                    else:
+                        with self._gate_lock:
+                            speech.metrics = self.gate.last_utterance_metrics()
                 self.put("begin", speech)
             if event.kind == "close":
-                metrics = self.gate.last_utterance_metrics() if self.audio_eval else {}
-                self.put("close", (event.reason, metrics))
+                if self.audio_eval:
+                    if metrics and "close" in metrics:
+                        close_metrics = metrics["close"]
+                    else:
+                        with self._gate_lock:
+                            close_metrics = self.gate.last_utterance_metrics()
+                else:
+                    close_metrics = {}
+                self.put("close", (event.reason, close_metrics))
                 if (
                     event.reason != "steady"
                     and self.finishing is not None
@@ -330,6 +395,51 @@ class QwenDuplex:
             self._packets += 1
             if self._packets >= 3000:
                 self._window(via_events=True)
+
+    def feed(self, packet, seq, ts):
+        epoch = self._gate_epoch
+        target = self.current.eou.closure.target_silence_ms if self.current else 600
+        pending_bytes = self.events.qsize() * len(packet) if ts is not None else 0
+        try:
+            events, metrics = self._run_gate_packet(packet, ts, target, pending_bytes, epoch)
+        except Exception as exc:
+            self._handle_gate_error(exc, seq)
+            return
+        if events is None:
+            return
+        self._handle_gate_events(events, seq, ts, metrics=metrics)
+
+    async def feed_async(self, packet, seq, ts) -> None:
+        """Run 50 Hz AudioGate/VAD inference off the event loop on a single FIFO worker thread."""
+        if self._closed or self._gate_in_flight >= self._gate_max_in_flight:
+            return
+        epoch = self._gate_epoch
+        target = self.current.eou.closure.target_silence_ms if self.current else 600
+        pending_bytes = self.events.qsize() * len(packet) if ts is not None else 0
+        if self._gate_executor is None:
+            self._gate_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen-audio-gate")
+        executor = self._gate_executor
+        loop = asyncio.get_running_loop()
+        self._gate_in_flight += 1
+        try:
+            events, metrics = await loop.run_in_executor(
+                executor,
+                self._run_gate_packet,
+                packet,
+                ts,
+                target,
+                pending_bytes,
+                epoch,
+            )
+        except Exception as exc:
+            if epoch == self._gate_epoch and not self._closed:
+                self._handle_gate_error(exc, seq)
+            return
+        finally:
+            self._gate_in_flight = max(0, self._gate_in_flight - 1)
+        if events is None or epoch != self._gate_epoch or self._closed:
+            return
+        self._handle_gate_events(events, seq, ts, metrics=metrics)
 
     def _window(self, *, via_events: bool = False):
         self._packets = 0
@@ -590,8 +700,8 @@ class QwenDuplex:
         self.release(None)
 
     def reset(self, *, takeover=False, preserve_goal: bool = True):
-        self.gate.reset()
-        self.calibrate = True
+        self.keep_live_connection = False
+        self.reset_gate()
         previous = self.wire_epoch
         self.reset_candidate("reset", preserve_goal=preserve_goal, include_finishing=True)
         self.epoch += 1
@@ -602,14 +712,29 @@ class QwenDuplex:
             self.retire("cancelled", preserve_goal=preserve_goal)
 
     async def close(self):
-        if self.audio_eval:
-            self.gate.close_intervals()
+        self._closed = True
+        with self._gate_lock:
+            self._gate_epoch += 1
+            if self.audio_eval:
+                self.gate.close_intervals()
         self._window(via_events=False)
         self.reset()
+        disc, self.disconnect = self.disconnect, None
+        if disc is not None and disc is not asyncio.current_task():
+            if not disc.done():
+                disc.cancel()
+            await asyncio.gather(disc, return_exceptions=True)
         await asyncio.gather(*self.cleanup, return_exceptions=True)
         await self.transport.close()
-        if self.draining:
-            await asyncio.gather(self.draining, return_exceptions=True)
+        draining, self.draining = self.draining, None
+        if draining is not None:
+            if not draining.done():
+                draining.cancel()
+            await asyncio.gather(draining, return_exceptions=True)
+        executor, self._gate_executor = self._gate_executor, None
+        if executor is not None:
+            with suppress(Exception):
+                await asyncio.to_thread(executor.shutdown, wait=True, cancel_futures=True)
         if self.audio_eval and hasattr(self.audio_eval, "aclose"):
             await self.audio_eval.aclose()
 
@@ -1258,7 +1383,13 @@ class QwenDuplex:
                     task.exception()
             elif self.keep_live_connection and a._cancel_event.is_set():
                 # Discard the old tail before submitting a correction on this socket.
+                prev_draining = self.draining
+                if prev_draining is not None and prev_draining is not task and not prev_draining.done():
+                    prev_draining.cancel()
+                    self.cleanup.add(prev_draining)
+                    prev_draining.add_done_callback(self._discard_cleanup)
                 self.draining = task
+                task.add_done_callback(_consume_task_result)
             else:
                 cleanup = self.retire("interrupted")
                 await asyncio.shield(asyncio.gather(cleanup, task, return_exceptions=True))

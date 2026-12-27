@@ -300,26 +300,22 @@ struct SettingsView: View {
     @ViewBuilder private var overview: some View {
         let model = state.model.trimmingCharacters(in: .whitespacesAndNewlines)
         let raixisOnly = RaixisAccount.isRaixisOnly(edition: state.edition)
-        let lowCreditProfile: RaixisAccount.Profile? = {
-            guard state.usesRaixis, case .signedIn(let p) = state.raixisStatus,
-                  p.credits <= 0 || p.creditDebt > 0 else { return nil }
-            return p
-        }()
+        let lowCreditProfile = state.usesRaixis ? state.lowCreditProfile : nil
         let showsDirectBanner = raixisOnly && (state.needsRaixisSignIn || lowCreditProfile != nil)
         let firstTitle = raixisOnly ? tr("锐识账号", "Raixis account") : tr("当前模型", "Current model")
         let firstDetail: String = {
             if state.usesRaixis {
                 switch state.raixisStatus {
                 case .signedIn(let p):
-                    let low = p.credits <= 0 || p.creditDebt > 0
+                    let low = lowCreditProfile != nil
                     if low {
                         return raixisOnly
                             ? tr("\(p.label) · 积分不足", "\(p.label) · Out of credits")
                             : tr("锐识账号 · \(p.label) · 积分不足", "Raixis · \(p.label) · Out of credits")
                     }
                     return raixisOnly
-                        ? tr("\(p.label) · \(p.credits) 积分", "\(p.label) · \(p.credits) credits")
-                        : tr("锐识账号 · \(p.label) · \(p.credits) 积分", "Raixis · \(p.label) · \(p.credits) credits")
+                        ? tr("\(p.label) · \(p.formattedCredits) 积分", "\(p.label) · \(p.formattedCredits) credits")
+                        : tr("锐识账号 · \(p.label) · \(p.formattedCredits) 积分", "Raixis · \(p.label) · \(p.formattedCredits) credits")
                 case .signingIn: return raixisOnly ? tr("正在登录…", "Signing in…") : tr("锐识账号 · 正在登录…", "Raixis · Signing in…")
                 default: return raixisOnly ? tr("未登录", "Not signed in") : tr("锐识账号 · 未登录", "Raixis · Not signed in")
                 }
@@ -340,21 +336,10 @@ struct SettingsView: View {
                 }
             }
         } else if raixisOnly, let profile = lowCreditProfile {
-            SeedCard(padding: 12, fill: P.warning, border: P.hold.opacity(0.32)) {
-                HStack(spacing: 12) {
-                    Label(profile.creditDebt > 0
-                          ? tr("\(profile.label) · 欠费 \(profile.creditDebt) 积分", "\(profile.label) · Owes \(profile.creditDebt) credits")
-                          : tr("\(profile.label) · 积分余额不足", "\(profile.label) · Out of credits"),
-                          systemImage: "exclamationmark.triangle.fill")
-                        .font(T.headline)
-                        .foregroundStyle(P.hold)
-                    Spacer(minLength: 8)
-                    Button(tr("立即充值", "Top up now")) {
-                        NSWorkspace.shared.open(profile.rechargeURL)
-                    }
-                    .buttonStyle(SeedPrimaryButton())
-                }
-            }
+            let warning = profile.hasCreditDebt
+                ? tr("\(profile.label) · 欠费 \(profile.formattedCreditDebt) 积分", "\(profile.label) · Owes \(profile.formattedCreditDebt) credits")
+                : tr("\(profile.label) · 积分余额不足", "\(profile.label) · Out of credits")
+            RaixisCreditWarning(state: state, warning: warning, rechargeURL: profile.rechargeURL)
         }
         SeedCard(padding: 0) {
             VStack(spacing: 0) {

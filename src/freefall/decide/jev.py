@@ -163,14 +163,14 @@ class RaixisJevDecider(JevDecider):
     _TOKEN_CACHE_S = 15.0
 
     def __init__(self):
-        from .. import raixis_auth
+        from freefall import raixis_auth
 
         super().__init__(base_url=raixis_auth.api_base() + "/api/seeddive/v1")
         self.name = "raixis:jev-latest"
         self._cached_token: tuple[str, float] | None = None
 
     async def _access_token(self, *, force_refresh: bool = False) -> tuple[str, bool]:
-        from .. import raixis_auth
+        from freefall import raixis_auth
 
         now = monotonic()
         if not force_refresh and self._cached_token is not None and now < self._cached_token[1]:
@@ -182,14 +182,26 @@ class RaixisJevDecider(JevDecider):
         self._cached_token = (token, monotonic() + self._TOKEN_CACHE_S)
         return token, False
 
+    async def _refresh_access_token(self, failed_token: str) -> str:
+        from freefall import raixis_auth
+
+        self._cached_token = None
+        session = await asyncio.to_thread(
+            raixis_auth.refresh_saved_session,
+            failed_access_token=failed_token,
+        )
+        token = session.access_token
+        self._cached_token = (token, monotonic() + self._TOKEN_CACHE_S)
+        return token
+
     async def aclose(self) -> None:
         self._cached_token = None
         await super().aclose()
 
     async def _send(self, path, body, images):
-        from .. import raixis_auth
+        from freefall import raixis_auth
 
-        token, from_cache = await self._access_token()
+        token, _from_cache = await self._access_token()
         url = f"{self.base_url}/{path}"
         base_headers = raixis_auth.client_headers()
         client, ephemeral = self._borrow_client(timeout=6, follow_redirects=False)
@@ -198,15 +210,15 @@ class RaixisJevDecider(JevDecider):
                 response = await client.post(
                     url, json=body, headers={**base_headers, "Authorization": f"Bearer {token}"}
                 )
-                if response.status_code == 401 and from_cache:
-                    token, _ = await self._access_token(force_refresh=True)
+                if response.status_code == 401:
+                    token = await self._refresh_access_token(token)
                     response = await client.post(
                         url, json=body, headers={**base_headers, "Authorization": f"Bearer {token}"}
                     )
         else:
             response = await client.post(url, json=body, headers={**base_headers, "Authorization": f"Bearer {token}"})
-            if response.status_code == 401 and from_cache:
-                token, _ = await self._access_token(force_refresh=True)
+            if response.status_code == 401:
+                token = await self._refresh_access_token(token)
                 response = await client.post(
                     url, json=body, headers={**base_headers, "Authorization": f"Bearer {token}"}
                 )

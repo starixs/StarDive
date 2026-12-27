@@ -283,7 +283,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             clients/target
-          key: cargo-rust-${{ matrix.name }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('clients/Cargo.lock') }}
+            clients/windows-app/src-tauri/target
+          key: cargo-rust-${{ matrix.name }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('clients/Cargo.lock', 'clients/windows-app/src-tauri/Cargo.lock') }}
           restore-keys: |
             cargo-rust-${{ matrix.name }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
       - name: Rust toolchain (pinned)
@@ -305,6 +306,11 @@ jobs:
           echo "FREEFALL_PYTHON=$FREEFALL_PYTHON" >> "$GITHUB_ENV"
           rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings
           rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml
+      - name: Clippy and unit tests for Windows Tauri desktop app
+        if: runner.os == 'Windows'
+        run: |
+          rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path clients/windows-app/src-tauri/Cargo.toml --all-targets
+          rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/windows-app/src-tauri/Cargo.toml
       - name: Windows end to end on the runner's desktop (fixture app, UI Automation, capture, hooks)
         if: runner.os == 'Windows'
         env:

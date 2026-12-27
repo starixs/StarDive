@@ -443,12 +443,17 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
 
     if verb == "type":
         if rest[:1].translate(_SMART) in "\"'":
-            parsed_q = _parse_single_quoted(rest)
-            if parsed_q is not None:
-                text = parsed_q
-            elif verb_word[:1].isupper():
-                text = ""
-            else:
+            text = _parse_single_quoted(rest)
+            if text is None:
+                # Lowercase type also accepts literal mixed text such as '"hello" world'.
+                # An open quote must reach the stream parser's continuation guard.
+                if verb_word[:1].isupper() or _scan_quote_state(rest) is not None:
+                    return None
+                # A quoted value followed by a destination describes an action,
+                # not text to insert. Keep apostrophes in literal text intact.
+                parts = _draw_tokens(rest.translate(_SMART))
+                if not isinstance(parts, Bad) and len(parts) > 2 and parts[1].casefold() in {"in", "into", "on", "to"}:
+                    return None
                 text = rest
         else:
             text = "" if verb_word[:1].isupper() else rest

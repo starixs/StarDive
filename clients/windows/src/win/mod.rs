@@ -9,8 +9,10 @@ pub mod capture;
 pub mod catalog;
 mod clipboard;
 pub mod d3d_tile_diff;
+pub mod desktop_guard;
 mod explorer;
 pub mod input;
+pub mod interrupt;
 pub mod jpeg;
 mod landing;
 mod launch;
@@ -114,6 +116,9 @@ fn restore_window_non_blocking(hwnd: isize, binding: TargetBinding, background: 
     let cmd = if background { SW_SHOWNOACTIVATE } else { SW_RESTORE };
     // SAFETY: verified target HWND; SW_SHOWNOACTIVATE restores without stealing focus.
     unsafe {
+        if interrupt::check().is_err() {
+            return false;
+        }
         let _ = ShowWindowAsync(h, cmd);
     }
     let deadline = Instant::now() + Duration::from_millis(1200);
@@ -142,6 +147,9 @@ fn ensure_foreground_bounded(hwnd: isize, binding: TargetBinding) {
     let h = probe::hwnd(hwnd);
     // SAFETY: verified target HWND; requested only for explicit Drive mode.
     unsafe {
+        if interrupt::check().is_err() {
+            return;
+        }
         let _ = SetForegroundWindow(h);
     }
     let deadline = Instant::now() + Duration::from_millis(300);
@@ -187,6 +195,9 @@ fn wake_single_instance_catalog(target: &app_catalog::ResolvedTarget) -> bool {
                 ) else {
                     return false;
                 };
+                if interrupt::check().is_err() {
+                    return false;
+                }
                 manager
                     .ActivateApplication(&HSTRING::from(aumid.as_str()), PCWSTR::null(), AO_NONE)
                     .is_ok()
@@ -224,6 +235,9 @@ fn wake_single_instance_catalog(target: &app_catalog::ResolvedTarget) -> bool {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
+            if interrupt::check().is_err() {
+                return false;
+            }
             spawn_breakaway(&mut cmd, 0).is_ok()
         }
     }
@@ -394,6 +408,7 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
             let cmd = if background { SW_SHOWNOACTIVATE } else { SW_SHOW };
             // SAFETY: unique verified hidden main window of the target instance.
             unsafe {
+                interrupt::check()?;
                 let _ = ShowWindowAsync(h, cmd);
             }
             let deadline = Instant::now() + Duration::from_millis(1200);
@@ -458,22 +473,29 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
 
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
+/// Reads `STARDIVE_DISPLAY` only as a CLI fallback.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
-    backends_with_overlay(target, background, None, None)
+    let capture = capture::WinCapture::new(target)?;
+    let exclude_capture = std::env::var("STARDIVE_OVERLAY_VISIBLE").as_deref() != Ok("1");
+    Ok(Backends {
+        capture: Box::new(capture),
+        ax: Box::new(ax::WinAx::new(background)?),
+        input: Box::new(input::WinInput::default()),
+        probe: Box::new(probe::WinProbe),
+        overlay: Some(Box::new(overlay::WinOverlay::new(exclude_capture))),
+    })
 }
 
 /// Like [`backends`], optionally sharing an existing process-wide
-/// [`overlay::NativeOverlayService`] (e.g. Tauri's single DirectComposition overlay).
+/// [`overlay::NativeOverlayService`] (e.g. Tauri's single DirectComposition overlay)
+/// and configuring an explicit display specification without touching `STARDIVE_DISPLAY`.
 pub fn backends_with_overlay(
     target: Option<TargetBinding>,
     background: bool,
     shared_overlay: Option<overlay::NativeOverlayService>,
     display_key: Option<&str>,
 ) -> Result<Backends, String> {
-    let mut capture = capture::WinCapture::new(target)?;
-    if let Some(key) = display_key {
-        capture.bind_display(key)?;
-    }
+    let capture = capture::WinCapture::new_with_display(target, display_key)?;
     let exclude_capture = std::env::var("STARDIVE_OVERLAY_VISIBLE").as_deref() != Ok("1");
     let win_overlay = match shared_overlay {
         Some(service) => overlay::WinOverlay::from_service(service),
@@ -482,7 +504,7 @@ pub fn backends_with_overlay(
     Ok(Backends {
         capture: Box::new(capture),
         ax: Box::new(ax::WinAx::new(background)?),
-        input: Box::new(input::WinInput::default()),
+        input: Box::new(input::WinInput::with_display(display_key.map(str::to_owned))),
         probe: Box::new(probe::WinProbe),
         overlay: Some(Box::new(win_overlay)),
     })

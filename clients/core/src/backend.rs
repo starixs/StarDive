@@ -37,6 +37,15 @@ pub enum SampleResult {
     },
 }
 
+/// Options for a single [`Capture::grab_with_options`] call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GrabOptions {
+    /// Request a conservative single-window capture timestamp.
+    pub timed: bool,
+    /// Optional on-demand high-resolution long-edge cap (`frame.request.max_edge`).
+    pub inspect_max_edge: Option<u32>,
+}
+
 /// One encoded frame.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -85,6 +94,27 @@ pub trait Capture {
     fn grab_with_time(&mut self, display: u32, plan: &CapturePlan) -> Result<(Frame, FrameCaptureTime), String> {
         self.grab(display, plan)
             .map(|frame| (frame, FrameCaptureTime::Unsupported))
+    }
+    /// True when this backend supports on-demand high-resolution inspect capture
+    /// (`frame.inspect` capability / `frame.request` events).
+    fn supports_frame_inspect(&self) -> bool {
+        false
+    }
+    /// Capture one frame using explicit [`GrabOptions`] (timing and/or on-demand
+    /// inspect resolution override). Backends that do not override this fall back
+    /// to [`Capture::grab_with_time`] or [`Capture::grab`].
+    fn grab_with_options(
+        &mut self,
+        display: u32,
+        plan: &CapturePlan,
+        opts: GrabOptions,
+    ) -> Result<(Frame, FrameCaptureTime), String> {
+        if opts.timed {
+            self.grab_with_time(display, plan)
+        } else {
+            self.grab(display, plan)
+                .map(|frame| (frame, FrameCaptureTime::Unsupported))
+        }
     }
     /// True when this backend implements zero-encode local change sampling
     /// (`sample_change`). Defaults to `false`.
@@ -360,7 +390,14 @@ pub trait Overlay {
     }
     /// Attach the session's live [`FinalReviewGate`] and monotonic clock epoch
     /// so the overlay and native input hooks share Gate 1 synchronously.
-    fn attach_final_gate(&mut self, _gate: std::sync::Arc<crate::final_gate::FinalReviewGate>, _started: Instant) {}
+    /// `interrupts_on_input` is true only in foreground Drive mode (never Background).
+    fn attach_final_gate(
+        &mut self,
+        _gate: std::sync::Arc<crate::final_gate::FinalReviewGate>,
+        _started: Instant,
+        _interrupts_on_input: bool,
+    ) {
+    }
     /// Render one validated annotation (`region` is `[x, y, w, h]` in display pixels,
     /// `frame` is `[w, h]` of the source screenshot if known).
     fn draw(&mut self, ink: &InkDraw, region: [f64; 4], frame: Option<[u32; 2]>);

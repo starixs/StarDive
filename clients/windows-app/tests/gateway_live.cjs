@@ -11,7 +11,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    page.on("pageerror",e=>errors.push(e.message));
    await page.route("**/*",route=>{
     const u=new URL(route.request().url());
-    if(u.hostname!=="island.invalid"||!["/island.html","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
     return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
    });
    await page.addInitScript(({provider,speech})=>{
@@ -41,6 +41,8 @@ const path=require("node:path"),assert=require("node:assert/strict");
      if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
      if(name==="island_shape"){window.bounds=args.bounds;window.radius=args.radius;}
      if(name==="panel")panels.push(args.action);
+     if(name==="native_mic_start"&&window.enableNativeMic)return {ok:true};
+     if(name==="native_mic_stop"||name==="native_mic_gate")return null;
      if(name==="request"&&args.req.op==="live"){
       window.liveRequests++;window.req=args.req;
       return new Promise(resolve=>window.finishLive=resolve);
@@ -222,7 +224,23 @@ const path=require("node:path"),assert=require("node:assert/strict");
    assert.equal(await page.locator("#caption small").isVisible(),false);
    assert.equal(await page.locator("#stop").isVisible(),false);
    assert.deepEqual(await signal(),["none","block"]);
-   await page.evaluate(()=>handlers.cancel());
+   // Stop with an outstanding approval. Neither a delayed confirmation
+   // nor a progress callback may replace the stopped state.
+   await page.evaluate(()=>{
+     window.oldJournal=req.journalId;
+     window.oldCard={journalId:oldJournal,confirmId:"42",summary:"模拟确认",scope:"测试窗口",
+       remainingMs:30000,expiresAtMs:Date.now()+30000};
+     handlers.confirm_request({payload:oldCard});
+   });
+   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden),false);
+   await page.evaluate(()=>{
+     handlers.cancel();
+     handlers.confirm_request({payload:oldCard});
+     handlers.progress({payload:{event:"answer",text:"过期回调"}});
+     handlers.live({payload:{stream:req.stream,kind:"state",on:true}});
+   });
+   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden&&el.childElementCount===0),true);
+   assert.match(await page.innerText("#caption"),/已停止/);
    assert.equal(await page.evaluate(()=>track.readyState),"ended");
    assert.deepEqual(await signal(),["none","none"]);
    assert.equal(await page.isDisabled("#mic"),true,"A submitted call still owns the native session");
@@ -245,6 +263,11 @@ const path=require("node:path"),assert=require("node:assert/strict");
    });
    await page.waitForFunction(()=>window.req,null,{timeout:4000});
    await page.evaluate(()=>{
+     if(!oldJournal||req.journalId===oldJournal||Date.now()>=oldCard.expiresAtMs)throw Error("invalid stale-card fixture");
+     handlers.confirm_request({payload:oldCard});
+   });
+   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden),true);
+   await page.evaluate(()=>{
      const oldValue=localStorage.prefs;
      localStorage.prefs=JSON.stringify({...JSON.parse(oldValue),overlayVisible:true,voiceShortcut:"Ctrl+Alt+V"});
      dispatchEvent(new StorageEvent("storage",{key:"prefs",oldValue,newValue:localStorage.prefs}));
@@ -255,8 +278,73 @@ const path=require("node:path"),assert=require("node:assert/strict");
    assert.equal(await page.evaluate(()=>panels.includes("stop")),true,"second voice-toggle must stop active live call");
    await page.evaluate(()=>{handlers.cancel();finishLive();});
    await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
+  // A double Escape consumes both presses. A cancellation also clears
+  // a lone first press so a fresh call cannot be stopped by one Escape.
+  const sequence=await page.evaluate(()=>{
+    const start=panels.length;
+    const press=()=>dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+    press();press();press();
+    handlers.cancel();
+    press();press();
+    return panels.slice(start).filter(x=>x==="stop"||x==="dismiss-ink");
+  });
+  assert.deepEqual(sequence,["dismiss-ink","stop","dismiss-ink","dismiss-ink","stop"]);
    assert.deepEqual(errors,[]);
    console.log("PASS",provider,speech,"->",speech==="local-live"?speech:"raixis-live");
+   await page.close();
+  }
+  // [C-7] Dedicated native-mic regression: ambient rms=0.02 noise must NOT infinitely extend
+  // the idle pause deadline, whereas sustained loud speech (rms>=0.08) and backend events DO.
+  {
+   const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
+   const errors=[];
+   page.on("pageerror",e=>errors.push(e.message));
+   await page.route("**/*",route=>{
+    const u=new URL(route.request().url());
+    if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
+   });
+   await page.addInitScript(()=>{
+    localStorage.prefs=JSON.stringify({provider:"raixis",speech:"raixis-live",mode:"drive",speechLanguage:"zh"});
+    window.handlers={};
+    window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
+     if(name==="official_build"||name==="confirmation_default")return true;
+     if(name==="native_mic_start")return {ok:true};
+     if(name==="native_mic_stop"||name==="native_mic_gate"||name==="island_activity"||name==="island_shape"||name==="set_overlay_visible"||name==="set_voice_shortcut")return null;
+     if(name==="request"&&args.req.op==="live"){window.req=args.req;return new Promise(resolve=>window.finishLive=resolve);}
+    }}};
+   });
+   await page.goto("https://island.invalid/island.html");
+   await page.locator(".pill").hover();
+   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
+   await page.click("#mic",{timeout:4000});
+   await page.waitForFunction(()=>window.req&&typeof handlers["native-mic"]==="function",null,{timeout:4000});
+   await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));
+   const timers=await page.evaluate(()=>{
+    const realSetTimeout=window.setTimeout.bind(window);
+    const scheduled=[];
+    window.setTimeout=(fn,ms,...rest)=>{
+     if(ms>=50000)scheduled.push(ms);
+     return realSetTimeout(fn,ms,...rest);
+    };
+    try{
+     for(let i=0;i<20;i++)handlers["native-mic"]({payload:{stream:req.stream,kind:"level",rms:0.02}});
+     const afterNoise=scheduled.length;
+     for(let i=0;i<5;i++)handlers["native-mic"]({payload:{stream:req.stream,kind:"level",rms:0.12}});
+     const afterLoud=scheduled.length;
+     handlers.live({payload:{stream:req.stream,kind:"transcript",role:"user",final:false,text:"你好"}});
+     const afterBackend=scheduled.length;
+     return {afterNoise,afterLoud,afterBackend};
+    }finally{
+     window.setTimeout=realSetTimeout;
+    }
+   });
+   assert.equal(timers.afterNoise,0,"ambient rms=0.02 noise must not infinitely extend idle pause timeout");
+   assert.ok(timers.afterLoud>=1,"sustained high-RMS speech should reset idle pause timer");
+   assert.ok(timers.afterBackend>timers.afterLoud,"backend transcript activity should reset idle pause timer");
+   await page.evaluate(()=>{handlers.cancel();finishLive();});
+   assert.deepEqual(errors,[]);
+   console.log("PASS idle pause resists ambient noise and resets on sustained speech or backend events");
    await page.close();
   }
  }finally{await browser.close();}

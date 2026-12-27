@@ -10,7 +10,11 @@
 <div id="voiceWarning" role="status" hidden><span>当前声纹不可用，请重新录制。</span><button id="repairVoice">重新录制</button></div>
 <article>
 <section>
-<div id="accountBanner" class="bannerCard" hidden><span id="accountBannerText"></span><button id="accountBannerAction" type="button"></button></div>
+<div id="accountBanner" class="bannerCard" hidden>
+<div role="status"><span id="accountBannerText"></span><small id="balanceError" hidden></small></div>
+<button id="balanceRefresh" type="button" hidden>刷新余额</button>
+<button id="accountBannerAction" type="button"></button>
+</div>
 <div class="generalGroup">
 <button class="row" data-jump="2">当前模型<span id="modelSummary"></span></button>
 <button class="row" data-jump="3">语音输入<span id="speechSummary"></span></button>
@@ -24,9 +28,11 @@
 <label>执行速度<span>稳妥　<input type="range" min="0" max="2" id="pace">　快速</span></label>
 <p>稳妥模式会在每一步后等待画面稳定。</p>
 </div>
+<div id="uiLanguageSection" hidden>
 <h3>界面语言</h3><div class="prefCard">
 <div class="segments" id="uiLanguage" aria-label="界面语言"><button data-lang="system">跟随系统</button><button data-lang="zh-Hans">简体中文</button><button data-lang="en">English</button></div>
 <p id="uiLanguageNote" hidden>下次打开 StarDive 时生效。</p>
+</div>
 </div>
 <h3>桌面指示器</h3><div class="prefCard"><label>操作时显示落点光标<input id="pointer" type="checkbox"></label>
 </div>
@@ -45,7 +51,7 @@
 </div><h3>结束本轮</h3><div class="prefCard">
 <label>停止任务并关麦<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
 <label>提交指令 / 取消<span><kbd>Enter</kbd>　<kbd>Esc</kbd></span></label>
-</div><p>管理员窗口可能拦截 Esc。也可以从小岛或任务栏菜单停止。</p>
+</div><p>普通桌面也可点小岛或托盘的「停止」。管理员窗口、UAC 或锁屏时，双 Esc 可能无效。检测到受限状态会停止前台和后台操作，返回普通桌面后请重新提交。</p>
 </section>
 <section hidden>
 <h3>模型与服务</h3>
@@ -171,7 +177,7 @@
 <form id="memoryForm"><input id="memoryText" type="text" autocomplete="off" maxlength="200" placeholder="添加一条偏好，例如默认用中文回复" aria-label="添加一条偏好" disabled>
 <button class="regular" id="memoryAdd" disabled>添加</button></form>
 <div class="actions"><button id="memoryClear" disabled>清空记忆</button><button id="memoryCancel" hidden>取消</button></div>
-<p id="memoryNote" role="status"></p></div>
+<button class="regular" id="memoryRetry" hidden>重新读取记忆</button><p id="memoryNote" role="status"></p></div>
 </div>
 <h3>应用备注</h3><div class="prefCard">
 <p>备注单独保存在本机，独立于记忆开关。匹配当前前台或指定应用时，会随请求发给当前模型，切换服务后仍然适用。请勿填写敏感信息。</p>
@@ -193,7 +199,7 @@
 <p>默认前台控制，回车或点击发送直接执行。移动鼠标可接管，已执行的操作不会自动撤销。</p>
 <label>鼠标接管灵敏度<select id="tolerance"><option value="sensitive">灵敏</option><option value="standard">标准</option><option value="assistive">宽松</option></select></label>
 <label>紧急停止<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
-<p>连按两次 Esc，或在任务栏菜单中选择「停止」。</p>
+<p>在普通桌面连按两次 Esc，或在任务栏菜单中选择「停止」。安全桌面无法操作小岛和托盘。</p>
 </div>
 </section>
 <section hidden>
@@ -207,6 +213,7 @@
 <button id="applyUpdate" hidden>立即热更新</button>
 <button id="downloadUpdate" hidden>下载安装包</button>
 <button id="installUpdate" hidden>退出并安装</button>
+<button class="linkBtn" id="updateNotesLink" type="button" hidden>查看更新说明</button>
 </div>
 <div id="updateProgressWrap" class="progressRow" hidden><progress id="updateProgress" max="100" value="0"></progress><span id="updateProgressText">0%</span></div>
 <p id="updateNote" role="status"></p>

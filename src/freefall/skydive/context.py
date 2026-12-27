@@ -481,7 +481,9 @@ def _save_keychain_key(
 
 
 def _write_key_file_atomic(kp: Path, key: bytes) -> None:
-    kp.parent.mkdir(parents=True, exist_ok=True)
+    if kp.is_symlink() or kp.parent.is_symlink():
+        raise PermissionError(f"refusing symlink key path: {kp}")
+    kp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = kp.parent / f".{kp.name}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -583,19 +585,75 @@ def load_or_create_local_key(
 
     if sys.platform == "win32":
         dpapi_path = Path.home() / ".stardive" / ".skydive_mem.dpapi"
-        try:
-            from ..raixis_auth import _windows_session_bytes
+        from freefall.raixis_auth import _windows_session_bytes
 
-            if dpapi_path.exists() and not dpapi_path.is_symlink():
+        if dpapi_path.is_symlink():
+            _log.warning("skydive_dpapi_symlink path=%s", dpapi_path)
+            raise KeychainUnavailableError(
+                "Windows DPAPI key file must not be a symlink; refusing plaintext key fallback",
+                returncode=None,
+            )
+        if dpapi_path.exists():
+            try:
                 raw = _windows_session_bytes(dpapi_path.read_bytes(), protect=False)
-                if len(raw) >= 32:
-                    return raw[:32]
-            if not legacy_path.exists():
-                key = os.urandom(32)
-                _write_key_file_atomic(dpapi_path, _windows_session_bytes(key, protect=True))
-                return key
-        except Exception:
-            pass
+            except Exception as exc:
+                _log.warning("skydive_dpapi_unprotect_failed exc=%s", type(exc).__name__)
+                raise KeychainUnavailableError(
+                    f"Windows DPAPI unavailable ({type(exc).__name__}); refusing plaintext key fallback",
+                    returncode=getattr(exc, "winerror", None),
+                ) from exc
+            if len(raw) < 32:
+                _log.warning("skydive_dpapi_key_truncated size=%d", len(raw))
+                raise KeychainUnavailableError(
+                    "Windows DPAPI key is corrupted or truncated; refusing plaintext key fallback",
+                    returncode=None,
+                )
+            if legacy_path.exists() and not legacy_path.is_symlink():
+                _secure_unlink(legacy_path)
+            return raw[:32]
+
+        if legacy_path.exists():
+            if legacy_path.is_symlink():
+                _log.warning("skydive_legacy_key_symlink path=%s", legacy_path)
+                raise KeychainUnavailableError(
+                    "Legacy memory key file must not be a symlink; refusing plaintext key fallback",
+                    returncode=None,
+                )
+            try:
+                raw = legacy_path.read_bytes()
+            except OSError as exc:
+                _log.warning("skydive_legacy_key_read_failed exc=%s", type(exc).__name__)
+                raise KeychainUnavailableError(
+                    f"Legacy memory key unreadable ({type(exc).__name__}); refusing plaintext key fallback",
+                    returncode=None,
+                ) from exc
+            if len(raw) >= 32:
+                migrated = raw[:32]
+                try:
+                    protected = _windows_session_bytes(migrated, protect=True)
+                    _write_key_file_atomic(dpapi_path, protected)
+                except Exception as exc:
+                    _log.warning("skydive_dpapi_migrate_failed exc=%s", type(exc).__name__)
+                    raise KeychainUnavailableError(
+                        f"Windows DPAPI migration failed ({type(exc).__name__}); refusing plaintext key fallback",
+                        returncode=getattr(exc, "winerror", None),
+                    ) from exc
+                _secure_unlink(legacy_path)
+                return migrated
+
+        key = os.urandom(32)
+        try:
+            protected = _windows_session_bytes(key, protect=True)
+            _write_key_file_atomic(dpapi_path, protected)
+        except Exception as exc:
+            _log.warning("skydive_dpapi_protect_failed exc=%s", type(exc).__name__)
+            raise KeychainUnavailableError(
+                f"Windows DPAPI save failed ({type(exc).__name__}); refusing plaintext key fallback",
+                returncode=getattr(exc, "winerror", None),
+            ) from exc
+        if legacy_path.exists() and not legacy_path.is_symlink():
+            _secure_unlink(legacy_path)
+        return key
 
     if legacy_path.exists():
         raw = legacy_path.read_bytes()

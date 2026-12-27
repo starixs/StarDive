@@ -221,6 +221,10 @@ public struct CompanionNotice: Equatable, Sendable {
             short = tr("未能识别语音", "I could not hear that")
         case "capture_start":
             short = tr("屏幕采集已停止", "Screen capture stopped")
+        case "insufficient_credits":
+            short = tr("锐识积分不足", "Insufficient Raixis credits")
+        case "auth_expired":
+            short = tr("锐识登录已过期", "Raixis session expired")
         default:
             short = model?.short ?? tr("执行未成功", "That did not work")
         }
@@ -252,6 +256,7 @@ public struct CompanionNotice: Equatable, Sendable {
     /// The next step for each model failure, in the words the brain uses
     /// (providers/base.py `next_step`).
     static let keyStep = tr("请在「设置 → 模型与语音」重新检查密钥。", "Re-enter the key in Settings > Models.")
+    static let creditsStep = tr("请前往锐识充值后重试。", "Top up your Raixis credits and try again.")
     static let quotaStep = tr("请稍等片刻或切换其他模型。", "Wait a minute or pick another model.")
     static let slowStep = tr("请重试，或切换更快的模型。", "Try again, or pick a faster model.")
     static let networkStep = tr("请检查网络或代理设置后重试。", "Check your connection or proxy, then try again.")
@@ -269,7 +274,9 @@ public struct CompanionNotice: Equatable, Sendable {
                 return (text, text)
             }
         }
-        if lower.contains("401") || lower.contains("403") || lower.contains("api key") || lower.contains("unauthorized") {
+        if lower.contains("402") || lower.contains("积分") || lower.contains("insufficient_credits") || lower.contains("欠费") {
+            return (tr("锐识积分不足", "Insufficient Raixis credits"), creditsStep)
+        } else if lower.contains("401") || lower.contains("403") || lower.contains("api key") || lower.contains("unauthorized") {
             return (tr("模型拒绝了当前密钥", "The model refused the key"), keyStep)
         } else if lower.contains("429") || lower.contains("quota") || lower.contains("rate limit") {
             return (tr("模型繁忙或额度不足", "The model is busy or out of quota"), quotaStep)
@@ -287,8 +294,8 @@ public struct CompanionNotice: Equatable, Sendable {
         let named = ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "agent_acting", "acting_lock",
                      "audio", "audio_busy", "audio_empty", "capture_start"]
         guard !named.contains(code), let step = modelProblem(full.lowercased())?.step else { return full }
-        let known = [step, keyStep, quotaStep, slowStep, networkStep, "Re-enter the key", "Wait a minute",
-                     "Try again in a minute", "Check your connection", "重新检查密钥", "切换其他模型", "检查网络"]
+        let known = [step, keyStep, creditsStep, quotaStep, slowStep, networkStep, "Re-enter the key", "Wait a minute",
+                     "Try again in a minute", "Check your connection", "Top up", "重新检查密钥", "切换其他模型", "检查网络", "充值"]
         if known.contains(where: { full.contains($0) }) { return full }
         let sep = SeedLanguage.chinese ? (full.hasSuffix("。") ? "" : "。") : (full.hasSuffix(".") ? " " : ". ")
         return full + sep + step

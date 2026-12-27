@@ -597,6 +597,267 @@ pub fn roi_patch_mutated(
     ratio >= 0.08 || mean_delta >= 12.0
 }
 
+/// Exact area-weighted mean BGR over a continuous rectangle `[x0, x1) x [y0, y1)`
+/// in a packed top-down BGRA image (`width x height`). Fractional edge coverage
+/// eliminates 1-pixel rounding phase jitter across non-integer scales (`1920 <-> 2048`).
+#[inline]
+fn area_mean_bgr(bgra: &[u8], w: usize, h: usize, x0: f64, y0: f64, x1: f64, y1: f64) -> [u8; 3] {
+    let x0 = x0.clamp(0.0, w as f64);
+    let x1 = x1.clamp(x0, w as f64);
+    let y0 = y0.clamp(0.0, h as f64);
+    let y1 = y1.clamp(y0, h as f64);
+    let px0 = (x0.floor() as usize).min(w.saturating_sub(1));
+    let px1 = (x1.ceil() as usize).min(w).max(px0 + 1);
+    let py0 = (y0.floor() as usize).min(h.saturating_sub(1));
+    let py1 = (y1.ceil() as usize).min(h).max(py0 + 1);
+    let stride = w * 4;
+    let mut sb = 0.0f64;
+    let mut sg = 0.0f64;
+    let mut sr = 0.0f64;
+    let mut weight = 0.0f64;
+    for py in py0..py1 {
+        let wy = ((py + 1) as f64).min(y1) - (py as f64).max(y0);
+        if wy <= 0.0 {
+            continue;
+        }
+        let row = py * stride;
+        for px in px0..px1 {
+            let wx = ((px + 1) as f64).min(x1) - (px as f64).max(x0);
+            if wx <= 0.0 {
+                continue;
+            }
+            let a = wx * wy;
+            let o = row + px * 4;
+            sb += f64::from(bgra[o]) * a;
+            sg += f64::from(bgra[o + 1]) * a;
+            sr += f64::from(bgra[o + 2]) * a;
+            weight += a;
+        }
+    }
+    if weight <= 0.0 {
+        return [0, 0, 0];
+    }
+    [
+        (sb / weight).round().clamp(0.0, 255.0) as u8,
+        (sg / weight).round().clamp(0.0, 255.0) as u8,
+        (sr / weight).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Gate 3 (`<0.5 ms`): compare a `64x64` (`radius = 32`) BGRA patch centered at
+/// `(cx, cy)` in `source` frame pixels against `latest`, supporting both equal
+/// resolutions and cross-resolution cruise <-> inspect frames of the same shared
+/// surface (ADR 0001 / macOS `Safety.swift`).
+///
+/// - Invalid dimensions or truncated buffers **fail closed** (`true`).
+/// - Equal dimensions delegate to per-pixel [`roi_patch_mutated`].
+/// - Cross-resolution frames require proportional aspect agreement (1 px rounding
+///   tolerance, failing closed otherwise) and compare all 3 BGR channels across
+///   exact area-weighted `8x8`-pixel cells (~macOS `256x160` grid scale).
+/// - Blinking text-caret immunity matches macOS `Safety.swift`: strictly one
+///   column, vertically contiguous, `2..=4` cells, and never on small edge-clipped
+///   ROIs (`total < 16`). Any other cell change (status light, checkbox, icon,
+///   isoluminant red/green flip, or popup) immediately vetoes (`true`).
+#[allow(clippy::too_many_arguments)]
+pub fn roi_patch_mutated_scaled(
+    source_bgra: &[u8],
+    source_w: u32,
+    source_h: u32,
+    latest_bgra: &[u8],
+    latest_w: u32,
+    latest_h: u32,
+    cx: i32,
+    cy: i32,
+    radius: u32,
+) -> bool {
+    let (sw, sh) = (source_w as usize, source_h as usize);
+    let (lw, lh) = (latest_w as usize, latest_h as usize);
+    let Some(src_bytes) = sw.checked_mul(sh).and_then(|n| n.checked_mul(4)) else {
+        return true;
+    };
+    let Some(lat_bytes) = lw.checked_mul(lh).and_then(|n| n.checked_mul(4)) else {
+        return true;
+    };
+    if sw == 0 || sh == 0 || lw == 0 || lh == 0 || source_bgra.len() < src_bytes || latest_bgra.len() < lat_bytes {
+        return true;
+    }
+    if source_w == latest_w && source_h == latest_h {
+        let clamped_r = radius.clamp(1, source_w.max(source_h));
+        let cx_safe = cx.clamp(0, (source_w as i32).saturating_sub(1));
+        let cy_safe = cy.clamp(0, (source_h as i32).saturating_sub(1));
+        return roi_patch_mutated(
+            source_bgra,
+            latest_bgra,
+            source_w,
+            source_h,
+            cx_safe,
+            cy_safe,
+            clamped_r,
+        );
+    }
+    // Same-surface aspect check (1-pixel rounding tolerance, matching Python
+    // `vision.py::same_scaled_surface`). A surface geometry change fails closed.
+    let cross_diff = (u64::from(source_w) * u64::from(latest_h)).abs_diff(u64::from(latest_w) * u64::from(source_h));
+    let max_dim = u64::from(source_w.max(latest_w).max(source_h).max(latest_h));
+    if cross_diff > max_dim {
+        return true;
+    }
+
+    let r = i64::from(radius.max(1));
+    let cx64 = i64::from(cx);
+    let cy64 = i64::from(cy);
+    let sw64 = i64::from(source_w);
+    let sh64 = i64::from(source_h);
+    let x0 = cx64.saturating_sub(r).clamp(0, sw64 - 1) as usize;
+    let y0 = cy64.saturating_sub(r).clamp(0, sh64 - 1) as usize;
+    let x1 = cx64.saturating_add(r).clamp(1, sw64) as usize;
+    let y1 = cy64.saturating_add(r).clamp(1, sh64) as usize;
+    let roi_w = x1.saturating_sub(x0);
+    let roi_h = y1.saturating_sub(y0);
+    if roi_w == 0 || roi_h == 0 {
+        return true;
+    }
+
+    // Partition the ROI into ~8x8-pixel cells (at most 8x8 = 64 cells for a 64x64 patch).
+    let cols = roi_w.div_ceil(8).clamp(1, 8);
+    let rows = roi_h.div_ceil(8).clamp(1, 8);
+    let total = cols * rows;
+
+    let sx_scale = lw as f64 / sw as f64;
+    let sy_scale = lh as f64 / sh as f64;
+
+    let mut changed = 0usize;
+    let mut caret_col: Option<usize> = None;
+    let mut prev_row: Option<usize> = None;
+
+    for gy in 0..rows {
+        let sy0 = y0 + (gy * roi_h) / rows;
+        let sy1 = (y0 + ((gy + 1) * roi_h) / rows).max(sy0 + 1).min(y1);
+        let ly0 = sy0 as f64 * sy_scale;
+        let ly1 = sy1 as f64 * sy_scale;
+
+        for gx in 0..cols {
+            let sx0 = x0 + (gx * roi_w) / cols;
+            let sx1 = (x0 + ((gx + 1) * roi_w) / cols).max(sx0 + 1).min(x1);
+            let lx0 = sx0 as f64 * sx_scale;
+            let lx1 = sx1 as f64 * sx_scale;
+
+            let c1 = area_mean_bgr(source_bgra, sw, sh, sx0 as f64, sy0 as f64, sx1 as f64, sy1 as f64);
+            let c2 = area_mean_bgr(latest_bgra, lw, lh, lx0, ly0, lx1, ly1);
+            let d = c1[0]
+                .abs_diff(c2[0])
+                .max(c1[1].abs_diff(c2[1]))
+                .max(c1[2].abs_diff(c2[2]));
+            if d > 16 {
+                // Match macOS `Safety.swift::targetChanged`: only a single-column,
+                // vertically contiguous 2..=4-cell caret stroke on a full-size ROI
+                // may be exempted. Any other change vetoes immediately.
+                let contiguous_caret = total >= 16
+                    && changed < 4
+                    && match (caret_col, prev_row) {
+                        (None, _) => true,
+                        (Some(col), Some(pr)) => col == gx && gy == pr + 1,
+                        _ => false,
+                    };
+                if !contiguous_caret {
+                    return true;
+                }
+                changed += 1;
+                caret_col = Some(gx);
+                prev_row = Some(gy);
+            }
+        }
+    }
+
+    // A single changed cell may be a status light or small icon; never exempt.
+    changed == 1
+}
+
+/// Gate 3 fallback on `256x160` 3-plane color grids (aligned 1:1 with macOS
+/// `Safety.swift::FrameLumaGrid.targetChanged`), enabling long-window ROI
+/// checks across `KEEP_FRAMES = 128` after full-resolution BGRA frames rotate
+/// out of the short-term ring. Invalid inputs and surface aspect mismatches
+/// fail closed (`true`).
+#[allow(clippy::too_many_arguments)]
+pub fn roi_grid_mutated(
+    source_grid: &[u8],
+    source_w: u32,
+    source_h: u32,
+    latest_grid: &[u8],
+    latest_w: u32,
+    latest_h: u32,
+    cols: usize,
+    rows: usize,
+    cx: i32,
+    cy: i32,
+    radius: u32,
+) -> bool {
+    let cells = cols.saturating_mul(rows);
+    let expected = cells.saturating_mul(3);
+    if cols == 0
+        || rows == 0
+        || expected == 0
+        || source_w == 0
+        || source_h == 0
+        || latest_w == 0
+        || latest_h == 0
+        || source_grid.len() != expected
+        || latest_grid.len() != expected
+    {
+        return true;
+    }
+    if source_w != latest_w || source_h != latest_h {
+        let cross_diff =
+            (u64::from(source_w) * u64::from(latest_h)).abs_diff(u64::from(latest_w) * u64::from(source_h));
+        let max_dim = u64::from(source_w.max(latest_w).max(source_h).max(latest_h));
+        if cross_diff > max_dim {
+            return true;
+        }
+    }
+    let r = i64::from(radius.max(1));
+    let sw = i64::from(source_w);
+    let sh = i64::from(source_h);
+    let x0 = i64::from(cx).saturating_sub(r).clamp(0, sw - 1) as usize;
+    let x1 = i64::from(cx).saturating_add(r).clamp(0, sw - 1) as usize;
+    let y0 = i64::from(cy).saturating_sub(r).clamp(0, sh - 1) as usize;
+    let y1 = i64::from(cy).saturating_add(r).clamp(0, sh - 1) as usize;
+    let c0 = (x0 * cols / source_w as usize).min(cols - 1);
+    let c1 = (x1 * cols / source_w as usize).min(cols - 1);
+    let r0 = (y0 * rows / source_h as usize).min(rows - 1);
+    let r1 = (y1 * rows / source_h as usize).min(rows - 1);
+    let total = (c1 - c0 + 1) * (r1 - r0 + 1);
+
+    let mut changed = 0usize;
+    let mut caret_col: Option<usize> = None;
+    let mut prev_row: Option<usize> = None;
+    for row in r0..=r1 {
+        let row_offset = row * cols;
+        for col in c0..=c1 {
+            let idx = row_offset + col;
+            let d = source_grid[idx]
+                .abs_diff(latest_grid[idx])
+                .max(source_grid[cells + idx].abs_diff(latest_grid[cells + idx]))
+                .max(source_grid[2 * cells + idx].abs_diff(latest_grid[2 * cells + idx]));
+            if d > 16 {
+                let contiguous_caret = total >= 16
+                    && changed < 4
+                    && match (caret_col, prev_row) {
+                        (None, _) => true,
+                        (Some(cc), Some(pr)) => cc == col && row == pr + 1,
+                        _ => false,
+                    };
+                if !contiguous_caret {
+                    return true;
+                }
+                changed += 1;
+                caret_col = Some(col);
+                prev_row = Some(row);
+            }
+        }
+    }
+    changed == 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,5 +980,301 @@ mod tests {
             }
         }
         assert!(roi_patch_mutated(&base, &popup, w, h, 100, 100, 32));
+    }
+
+    #[test]
+    fn roi_patch_mutated_scaled_handles_cruise_and_inspect_transitions() {
+        let (sw, sh) = (320u32, 180u32);
+        let (lw, lh) = (640u32, 360u32);
+        let src = solid_bgra(sw, sh, 240, 240, 240);
+        let latest_same = solid_bgra(lw, lh, 240, 240, 240);
+        // Identical content at 2x inspect resolution must NOT false-veto.
+        assert!(!roi_patch_mutated_scaled(
+            &src,
+            sw,
+            sh,
+            &latest_same,
+            lw,
+            lh,
+            160,
+            90,
+            32
+        ));
+
+        // Blinking narrow vertical caret strictly inside one 8px cell column
+        // (src ROI x=[128..192) -> col 4 is [160..168); in 2x latest [320..336))
+        // spanning 3 contiguous rows keeps caret immunity.
+        let mut latest_caret = latest_same.clone();
+        for py in 164..204 {
+            for px in 324..328 {
+                let o = (py * lw as usize + px) * 4;
+                latest_caret[o] = 10;
+                latest_caret[o + 1] = 10;
+                latest_caret[o + 2] = 10;
+            }
+        }
+        assert!(!roi_patch_mutated_scaled(
+            &src,
+            sw,
+            sh,
+            &latest_caret,
+            lw,
+            lh,
+            160,
+            90,
+            32
+        ));
+
+        // Single 8x8 status light / small icon flip (1 cell) MUST veto.
+        let mut latest_dot = latest_same.clone();
+        for py in 180..196 {
+            for px in 320..336 {
+                let o = (py * lw as usize + px) * 4;
+                latest_dot[o] = 10;
+                latest_dot[o + 1] = 10;
+                latest_dot[o + 2] = 10;
+            }
+        }
+        assert!(
+            roi_patch_mutated_scaled(&src, sw, sh, &latest_dot, lw, lh, 160, 90, 32),
+            "single status light / small icon must veto"
+        );
+
+        // 16x24 small checkbox / button flip (2x3 cells) MUST veto.
+        let mut latest_btn = latest_same.clone();
+        for py in 164..212 {
+            for px in 320..352 {
+                let o = (py * lw as usize + px) * 4;
+                latest_btn[o] = 20;
+                latest_btn[o + 1] = 20;
+                latest_btn[o + 2] = 20;
+            }
+        }
+        assert!(
+            roi_patch_mutated_scaled(&src, sw, sh, &latest_btn, lw, lh, 160, 90, 32),
+            "16x24 small button/checkbox flip must veto"
+        );
+
+        // Isoluminant red <-> green indicator flip (same BT.601 luma ~76, opposite BGR) MUST veto.
+        let src_red = solid_bgra(sw, sh, 255, 0, 0);
+        let mut lat_green = solid_bgra(lw, lh, 255, 0, 0);
+        for py in 164..196 {
+            for px in 320..352 {
+                let o = (py * lw as usize + px) * 4;
+                lat_green[o] = 0;
+                lat_green[o + 1] = 129;
+                lat_green[o + 2] = 0;
+            }
+        }
+        assert!(
+            roi_patch_mutated_scaled(&src_red, sw, sh, &lat_green, lw, lh, 160, 90, 32),
+            "isoluminant red->green flip must veto via 3-channel BGR check"
+        );
+
+        // Edge-clipped tiny ROI (2x3 cells) 100% black/white flip MUST veto (never exempt as caret).
+        let tiny_src = solid_bgra(16, 24, 240, 240, 240);
+        let tiny_lat = solid_bgra(32, 48, 10, 10, 10);
+        assert!(
+            roi_patch_mutated_scaled(&tiny_src, 16, 24, &tiny_lat, 32, 48, 8, 12, 32),
+            "small edge-clipped ROI 100% flip must veto"
+        );
+
+        // Popup appearing over target area in the scaled latest frame MUST veto.
+        let mut latest_popup = latest_same.clone();
+        for py in 140..220 {
+            for px in 280..360 {
+                let o = (py * lw as usize + px) * 4;
+                latest_popup[o] = 20;
+                latest_popup[o + 1] = 20;
+                latest_popup[o + 2] = 20;
+            }
+        }
+        assert!(roi_patch_mutated_scaled(
+            &src,
+            sw,
+            sh,
+            &latest_popup,
+            lw,
+            lh,
+            160,
+            90,
+            32
+        ));
+
+        // Invalid dimensions, truncated buffers, and aspect mismatch MUST fail closed (`true`).
+        assert!(roi_patch_mutated_scaled(&[], 0, 0, &latest_same, lw, lh, 0, 0, 32));
+        assert!(roi_patch_mutated_scaled(
+            &src[..16],
+            sw,
+            sh,
+            &latest_same,
+            lw,
+            lh,
+            160,
+            90,
+            32
+        ));
+        assert!(roi_patch_mutated_scaled(
+            &src,
+            sw,
+            sh,
+            &latest_same[..16],
+            lw,
+            lh,
+            160,
+            90,
+            32
+        ));
+        assert!(roi_patch_mutated_scaled(&src[..16], sw, sh, &src, sw, sh, 160, 90, 32));
+        let portrait = solid_bgra(180, 320, 240, 240, 240);
+        assert!(roi_patch_mutated_scaled(&src, sw, sh, &portrait, 180, 320, 160, 90, 32));
+
+        // Extreme coordinates and radii must never overflow or panic.
+        assert!(!roi_patch_mutated_scaled(
+            &src,
+            sw,
+            sh,
+            &latest_same,
+            lw,
+            lh,
+            i32::MIN,
+            i32::MAX,
+            u32::MAX
+        ));
+        assert!(!roi_patch_mutated_scaled(
+            &src,
+            sw,
+            sh,
+            &src,
+            sw,
+            sh,
+            i32::MAX,
+            i32::MIN,
+            u32::MAX
+        ));
+
+        // High-frequency dense small-text pattern downscaled by a non-integer ratio
+        // (1920x1080 cruise <-> 2048x1152 inspect, 1.067x) must NOT false-veto due
+        // to 1-pixel stroke phase jitter.
+        let (nw, nh) = (384u32, 216u32);
+        let mut native = solid_bgra(nw, nh, 250, 250, 250);
+        for py in 72..144 {
+            if py % 4 < 2 {
+                for px in 128..256 {
+                    if px % 3 != 0 {
+                        let o = (py * nw as usize + px) * 4;
+                        native[o] = 20;
+                        native[o + 1] = 20;
+                        native[o + 2] = 20;
+                    }
+                }
+            }
+        }
+        let resample = |tw: u32, th: u32| -> Vec<u8> {
+            let mut out = vec![0u8; (tw * th * 4) as usize];
+            for y in 0..th {
+                let sy0 = (y * nh) / th;
+                let sy1 = ((y + 1) * nh).div_ceil(th).min(nh).max(sy0 + 1);
+                for x in 0..tw {
+                    let sx0 = (x * nw) / tw;
+                    let sx1 = ((x + 1) * nw).div_ceil(tw).min(nw).max(sx0 + 1);
+                    let mut acc = [0u64; 4];
+                    let mut n = 0u64;
+                    for sy in sy0..sy1 {
+                        for sx in sx0..sx1 {
+                            let o = ((sy * nw + sx) * 4) as usize;
+                            for c in 0..4 {
+                                acc[c] += native[o + c] as u64;
+                            }
+                            n += 1;
+                        }
+                    }
+                    let d = ((y * tw + x) * 4) as usize;
+                    for c in 0..4 {
+                        out[d + c] = (acc[c] / n) as u8;
+                    }
+                }
+            }
+            out
+        };
+        let cruise = resample(192, 108);
+        let inspect = resample(205, 115);
+        assert!(
+            !roi_patch_mutated_scaled(&cruise, 192, 108, &inspect, 205, 115, 96, 54, 32),
+            "dense small text at 1.067x scale must not false-veto"
+        );
+    }
+
+    #[test]
+    fn roi_grid_mutated_handles_caret_blink_cross_scale_and_fails_closed() {
+        let (cols, rows) = (256usize, 160usize);
+        let cells = cols * rows;
+        let base = vec![100u8; cells * 3];
+
+        // Identical grid passes (same and scaled proportional resolutions).
+        assert!(!roi_grid_mutated(
+            &base, 1280, 720, &base, 1280, 720, cols, rows, 640, 360, 32
+        ));
+        assert!(!roi_grid_mutated(
+            &base, 1280, 720, &base, 2048, 1152, cols, rows, 640, 360, 32
+        ));
+
+        // Aspect ratio mismatch or malformed buffer fails closed.
+        assert!(roi_grid_mutated(
+            &base, 1280, 720, &base, 1024, 1024, cols, rows, 640, 360, 32
+        ));
+        assert!(roi_grid_mutated(
+            &base[..10],
+            1280,
+            720,
+            &base,
+            1280,
+            720,
+            cols,
+            rows,
+            640,
+            360,
+            32
+        ));
+
+        // 3-cell single-column vertical caret inside ROI is exempted.
+        let mut caret = base.clone();
+        for r in 79..=81 {
+            let idx = r * cols + 128;
+            caret[idx] = 240;
+            caret[cells + idx] = 240;
+            caret[2 * cells + idx] = 240;
+        }
+        assert!(!roi_grid_mutated(
+            &base, 1280, 720, &caret, 1280, 720, cols, rows, 640, 360, 32
+        ));
+
+        // Single-cell status light flip fails closed.
+        let mut dot = base.clone();
+        let idx = 80 * cols + 128;
+        dot[2 * cells + idx] = 240;
+        assert!(roi_grid_mutated(
+            &base, 1280, 720, &dot, 1280, 720, cols, rows, 640, 360, 32
+        ));
+
+        // Wider UI change (2 columns) fails closed.
+        let mut wide = caret;
+        for r in 79..=81 {
+            let idx = r * cols + 129;
+            wide[idx] = 240;
+        }
+        assert!(roi_grid_mutated(
+            &base, 1280, 720, &wide, 1280, 720, cols, rows, 640, 360, 32
+        ));
+
+        // Edge-clipped tiny ROI (`total < 16`) must never exempt a vertical stroke as a caret.
+        let mut edge = base.clone();
+        for r in 0..=2 {
+            let idx = r * cols;
+            edge[idx] = 240;
+        }
+        assert!(roi_grid_mutated(
+            &base, 1280, 720, &edge, 1280, 720, cols, rows, -31, 0, 32
+        ));
     }
 }
