@@ -154,6 +154,27 @@ def test_local_chooser_scores_visible_names_not_element_values():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("title", [None, "Client's copy"])
+@pytest.mark.parametrize("unnamed_y", [30, 80])
+def test_local_chooser_never_scores_an_unnamed_or_quoted_field_by_its_value(title, unnamed_y):
+    async def run():
+        from freefall.decide.local import LocalDecider
+        from freefall.live.resolve import Resolver
+
+        notes_y = 80 if unnamed_y == 30 else 30
+        notes = dict(role="AXTextField", title="Notes", x=40, y=notes_y, w=80, h=24)
+        other = dict(role="AXTextField", value="Draft", x=40, y=unnamed_y, w=80, h=24)
+        if title is not None:
+            other["title"] = title
+        for controls in ([notes, other], [other, notes]):
+            resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None, chooser=LocalDecider())
+            # A value-only field and a name with an apostrophe are still just
+            # options without a visible name match; neither may win by value.
+            assert await resolver.lookup("blue draft file", wait_s=0) is None
+
+    asyncio.run(run())
+
+
 def test_an_ordinary_miss_can_still_retry_then_use_choice_or_vision(monkeypatch):
     monkeypatch.setattr("freefall.live.resolve.AX_POLL_S", 0)
 

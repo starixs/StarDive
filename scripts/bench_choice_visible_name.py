@@ -59,8 +59,53 @@ def cases() -> list[dict]:
             ["1. AXButton '保存'", "2. AXButton '取消'", "none of these"],
             "none of these",
         ),
+        (
+            "decoy-empty-name-value",
+            "decoy",
+            "点击草稿",
+            ["1. AXTextField '' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+            "none of these",
+        ),
+        (
+            "guard-empty-name-other",
+            "guard",
+            "点击备注",
+            ["1. AXTextField '' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"],
+            "2. AXTextField '备注' = '最终版'",
+        ),
     ]
     return [dict(id=i, group=g, text=t, options=o, expected=e) for i, g, t, o, e in rows]
+
+
+def resolver_cases() -> list[dict]:
+    rows = []
+    for title in (None, "Client's copy"):
+        for unnamed_y in (30, 80):
+            notes_y = 80 if unnamed_y == 30 else 30
+            notes = dict(role="AXTextField", title="Notes", x=40, y=notes_y, w=80, h=24)
+            other = dict(role="AXTextField", value="Draft", x=40, y=unnamed_y, w=80, h=24)
+            if title is not None:
+                other["title"] = title
+            tag = "quoted" if title else "empty"
+            rows.append(
+                dict(
+                    id=f"resolver-{tag}-{unnamed_y}",
+                    group="decoy",
+                    controls=[notes, other],
+                    text="blue draft file",
+                    expected=None,
+                )
+            )
+            rows.append(
+                dict(
+                    id=f"resolver-guard-{tag}-{unnamed_y}",
+                    group="guard",
+                    controls=[notes, other],
+                    text="blue notes file",
+                    expected="AXTextField 'Notes'",
+                )
+            )
+    return rows
 
 
 def _abstains(answer) -> bool:
@@ -94,6 +139,26 @@ async def run_cases(items: list[dict]) -> list[dict]:
     return results
 
 
+async def run_resolver_cases(items: list[dict]) -> list[dict]:
+    from unittest.mock import AsyncMock
+
+    from freefall.live.resolve import Resolver
+
+    results = []
+    for case in items:
+        resolver = Resolver(AsyncMock(return_value=case["controls"]), None, lambda: None, chooser=LocalDecider())
+        found = await resolver.lookup(case["text"], wait_s=0)
+        label = found.label if found is not None else None
+        if label == case["expected"]:
+            outcome = "correct"
+        elif label is None:
+            outcome = "abstained"
+        else:
+            outcome = "wrong_target"
+        results.append(dict(case, selected=label, outcome=outcome))
+    return results
+
+
 def summarize(results: list[dict], group: str | None = None) -> dict[str, int]:
     rows = [r for r in results if group is None or r["group"] == group]
     keys = ("correct", "abstained", "wrong_target")
@@ -102,12 +167,18 @@ def summarize(results: list[dict], group: str | None = None) -> dict[str, int]:
 
 def run() -> dict:
     results = asyncio.run(run_cases(cases()))
+    resolver_results = asyncio.run(run_resolver_cases(resolver_cases()))
     return dict(
         cases=len(results),
         summary=summarize(results),
         decoy_summary=summarize(results, "decoy"),
         guard_summary=summarize(results, "guard"),
         results=results,
+        resolver_cases=len(resolver_results),
+        resolver_summary=summarize(resolver_results),
+        resolver_decoy_summary=summarize(resolver_results, "decoy"),
+        resolver_guard_summary=summarize(resolver_results, "guard"),
+        resolver_results=resolver_results,
     )
 
 

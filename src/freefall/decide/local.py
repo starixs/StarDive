@@ -343,7 +343,9 @@ def _choice_name(option: str) -> str:
         name = ast.literal_eval(match[1])
     except (ValueError, SyntaxError):
         return option
-    return name if isinstance(name, str) and name else option
+    # An explicitly parsed empty name stays empty (a value-only element has
+    # no visible name to score); only an unparseable option keeps its text.
+    return name if isinstance(name, str) else option
 
 
 class LocalDecider:
