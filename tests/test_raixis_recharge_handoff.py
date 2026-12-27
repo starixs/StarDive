@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -144,10 +145,13 @@ def test_cli_recharge_url_json_outputs_handoff_url(monkeypatch, capsys):
 
 def test_windows_bridge_recharge_opens_handoff_url_and_rejects_untrusted_host(monkeypatch):
     bridge_path = Path(__file__).resolve().parents[1] / "clients" / "windows-app" / "bridge.py"
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    if sys.platform != "win32":
+        monkeypatch.setitem(sys.modules, "native", Mock())
     spec = importlib.util.spec_from_file_location("stardive_win_bridge_test", bridge_path)
     assert spec and spec.loader
     bridge = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = bridge
+    monkeypatch.setitem(sys.modules, spec.name, bridge)
     spec.loader.exec_module(bridge)
 
     opened: list[str] = []

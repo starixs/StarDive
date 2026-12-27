@@ -1301,11 +1301,7 @@ def request_recharge_url(
         else RECHARGE_URL
     )
     try:
-        env_token = (
-            os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip()
-            if use_env_token and access_token is None
-            else ""
-        )
+        env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip() if use_env_token and access_token is None else ""
         if access_token is not None or env_token:
             token = access_token if access_token is not None else env_token
             can_retry = False

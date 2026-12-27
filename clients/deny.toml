@@ -19,6 +19,10 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant: folded into zbus 6; we pin zbus =5.13.2 until the move" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names: folded into zbus 6; we pin zbus =5.13.2 until the move" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: folded into zbus 6; we pin zbus =5.13.2 until the move" },
+  # RUSTSEC-2026-0724 is patched only in zbus >= 6.9.0 (which removes zbus::blocking).
+  # freefall-linux connects only to the user's own session / AT-SPI D-Bus, never as a
+  # system-bus service; delete this together with RUSTSEC-2026-0370..0372 on zbus 6.
+  { id = "RUSTSEC-2026-0724", reason = "zbus =5.13.2 session-bus client only (not a system-bus service); patched in zbus >= 6.9.0, delete when moving to zbus 6" },
 ]
 
 [licenses]
