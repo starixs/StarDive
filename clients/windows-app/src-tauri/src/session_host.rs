@@ -789,7 +789,9 @@ fn run_session_worker(
                     ),
                 };
                 if let Ok(paths) = BrainRuntimePaths::discover_desktop() {
-                    if let Err(message) = record_task_history(&paths.service_home, &req, status_str, &result_str, started) {
+                    if let Err(message) =
+                        record_task_history(&paths.service_home, &req, status_str, &result_str, started)
+                    {
                         let _ = app.emit_to("main", "storage-warning", message);
                     }
                 }
@@ -1128,6 +1130,9 @@ fn execute_task(
     if let Err(err) = session.client.send_text_with_live_provider(&text, live_provider) {
         *slot = None;
         return Err(format!("本机执行连接中断：{err}"));
+    }
+    if service.provider == "raixis" {
+        trigger_first_command_funnel(req["mode"].as_str());
     }
 
     let started = Instant::now();
@@ -2625,9 +2630,7 @@ fn decode_memory(bytes: &[u8], tag: &str) -> Result<Value, String> {
     let parsed = raw
         .strip_prefix(tag.as_bytes())
         .ok_or_else(|| "记忆校验标记不符".to_string())
-        .and_then(|body| {
-            serde_json::from_slice::<Value>(body).map_err(|_| "记忆格式异常".to_string())
-        });
+        .and_then(|body| serde_json::from_slice::<Value>(body).map_err(|_| "记忆格式异常".to_string()));
     zeroize_bytes(&mut raw);
     parsed
 }
@@ -2666,11 +2669,7 @@ fn record_memory(home: &Path, provider: &str, text: &str) -> Result<Option<Local
 
 // Use the same provider-scoped encrypted delta, privacy epoch and committed
 // retry id as windows_memory.py. Never replay an old snapshot over settings.
-fn memory_transaction(
-    home: &Path,
-    provider: &str,
-    text: Option<&str>,
-) -> Result<(LocalMemory, bool), String> {
+fn memory_transaction(home: &Path, provider: &str, text: Option<&str>) -> Result<(LocalMemory, bool), String> {
     let path = memory_path(home, provider);
     let (_guard, raw) = storage::lock(&path).map_err(|_| "无法锁定本机记忆")?;
     let tag = format!("stardive-memory-{provider}-v1\0");
@@ -2917,15 +2916,9 @@ fn record_task_history(
     if title.is_empty() {
         return Ok(());
     }
-    let started_ms = started
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let started_ms = started.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     let duration_ms = started.elapsed().unwrap_or_default().as_millis() as u64;
-    let id = format!(
-        "{:?}",
-        windows::core::GUID::new().map_err(|_| "无法生成任务记录编号")?
-    );
+    let id = format!("{:?}", windows::core::GUID::new().map_err(|_| "无法生成任务记录编号")?);
     let entry = json!({
         "id": id,
         "title": title.chars().take(200).collect::<String>(),
@@ -3020,11 +3013,7 @@ fn append_history(dir: &Path, entry: &Value) -> std::io::Result<()> {
     // Newest first in commit order. System time can move backwards.
     items.insert(0, entry.clone());
     items.truncate(HISTORY_LIMIT);
-    storage::replace(
-        &path,
-        &serde_json::to_vec_pretty(&items)?,
-        snapshot.as_deref(),
-    )?;
+    storage::replace(&path, &serde_json::to_vec_pretty(&items)?, snapshot.as_deref())?;
     for (file, raw) in pending {
         if storage::read(&file).is_ok_and(|current| current.as_ref() == Some(&raw)) {
             let _ = fs::remove_file(file);
@@ -3093,7 +3082,7 @@ mod tests {
         (
             Arc::new(Run {
                 desktop: Default::default(),
-            input: InputRun::default(),
+                input: InputRun::default(),
                 monitor: Mutex::new(None),
                 sender: Mutex::new(None),
                 wake,
@@ -3455,8 +3444,7 @@ mod tests {
     #[test]
     #[ignore = "run with STARDIVE_TEST_PYTHON and PYTHONPATH=src for Windows bridge interop"]
     fn windows_storage_python_interop() {
-        let home =
-            std::env::temp_dir().join(format!("interop-{:?}", windows::core::GUID::new().unwrap()));
+        let home = std::env::temp_dir().join(format!("interop-{:?}", windows::core::GUID::new().unwrap()));
         fs::create_dir(&home).unwrap();
         let python = std::env::var_os("STARDIVE_TEST_PYTHON").expect("project Python");
         let run = |script: &str| {
@@ -3503,10 +3491,9 @@ store.update(dict(action="add", text="python"))
         let mut data = decode_memory(&old, tag).unwrap();
         data["future"] = json!({"keep": [1, "ok"]});
         storage::replace(&path, &encode_memory(&data, tag).unwrap(), Some(&old)).unwrap();
-        let held =
-            std::os::windows::fs::OpenOptionsExt::share_mode(fs::File::options().read(true), 1)
-                .open(&path)
-                .unwrap();
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(fs::File::options().read(true), 1)
+            .open(&path)
+            .unwrap();
         assert!(record_memory(&home, "ark", "rust retry").is_err());
         drop(held);
         run(r#"
@@ -3526,10 +3513,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         raise AssertionError("expected write failure")
 "#);
         let saved = load_dpapi_memory(&home, "ark").unwrap();
-        assert_eq!(
-            saved.tasks,
-            ["python retry", "rust retry", "next", "native"]
-        );
+        assert_eq!(saved.tasks, ["python retry", "rust retry", "next", "native"]);
         let data = decode_memory(&fs::read(&path).unwrap(), tag).unwrap();
         assert_eq!(data["future"], json!({"keep": [1, "ok"]}));
         assert!(!path.with_extension("pending.bin").exists());
@@ -3538,8 +3522,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
 
     #[test]
     fn history_keeps_rewound_and_colliding_entries_and_rejects_stale_writes() {
-        let home =
-            std::env::temp_dir().join(format!("history-{:?}", windows::core::GUID::new().unwrap()));
+        let home = std::env::temp_dir().join(format!("history-{:?}", windows::core::GUID::new().unwrap()));
         fs::create_dir(&home).unwrap();
         let dir = home.join(".stardive");
         let history = dir.join("task-history.json");
@@ -3566,13 +3549,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         storage::replace(&pending, delta, None).unwrap();
         append_history(&dir, &json!({"id":"next","title":"next"})).unwrap();
         let items: Vec<Value> = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
-        assert_eq!(
-            items
-                .iter()
-                .filter(|item| item["title"] == "different")
-                .count(),
-            1
-        );
+        assert_eq!(items.iter().filter(|item| item["title"] == "different").count(), 1);
         assert!(!pending.exists());
         fs::remove_dir_all(home).unwrap();
     }
@@ -3580,25 +3557,17 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
     #[test]
     fn private_storage_round_trip_and_failed_replacement() {
         use std::os::windows::fs::OpenOptionsExt;
-        let home =
-            std::env::temp_dir().join(format!("storage-{:?}", windows::core::GUID::new().unwrap()));
+        let home = std::env::temp_dir().join(format!("storage-{:?}", windows::core::GUID::new().unwrap()));
         fs::create_dir(&home).unwrap();
         let dir = home.join(".stardive");
         record_memory(&home, "ark", "first").unwrap();
         let path = memory_path(&home, "ark");
         let old = fs::read(&path).unwrap();
-        let hold = fs::File::options()
-            .read(true)
-            .share_mode(1)
-            .open(&path)
-            .unwrap();
+        let hold = fs::File::options().read(true).share_mode(1).open(&path).unwrap();
         assert!(record_memory(&home, "ark", "second").is_err());
         assert_eq!(fs::read(&path).unwrap(), old);
         drop(hold);
-        assert_eq!(
-            load_dpapi_memory(&home, "ark").unwrap().tasks,
-            ["second", "first"]
-        );
+        assert_eq!(load_dpapi_memory(&home, "ark").unwrap().tasks, ["second", "first"]);
         let corrupt = dpapi_protect(b"stardive-memory-ark-v1\0{}").unwrap();
         fs::write(&path, &corrupt).unwrap();
         assert!(record_memory(&home, "ark", "third").is_err());
@@ -3609,20 +3578,8 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             .collect();
         let bytes = serde_json::to_vec(&old).unwrap();
         fs::write(&history, &bytes).unwrap();
-        let hold = fs::File::options()
-            .read(true)
-            .share_mode(0)
-            .open(&history)
-            .unwrap();
-        let record = || {
-            record_task_history(
-                &home,
-                &json!({"text":"new"}),
-                "done",
-                "ok",
-                SystemTime::now(),
-            )
-        };
+        let hold = fs::File::options().read(true).share_mode(0).open(&history).unwrap();
+        let record = || record_task_history(&home, &json!({"text":"new"}), "done", "ok", SystemTime::now());
         assert!(record().is_err());
         drop(hold);
         assert_eq!(fs::read(&history).unwrap(), bytes);
@@ -3677,6 +3634,92 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         // Without an ack, drain returns false so caller drops the stale session.
         assert!(!drain_live_stop_ack(&mut client, Duration::from_millis(40)));
     }
+}
+
+static FIRST_COMMAND_FUNNEL_SENT: AtomicBool = AtomicBool::new(false);
+
+fn should_report_funnel_stage(service_home: &Path, stage: &str) -> bool {
+    let path = service_home.join(".stardive").join("funnel-state.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&text) else {
+        return true;
+    };
+    !items.iter().any(|v| v.as_str() == Some(stage))
+}
+
+/// Non-blocking, locally deduplicated `first_command_sent` activation funnel report
+/// for tasks dispatched natively through `SessionHost`.
+fn trigger_first_command_funnel(mode: Option<&str>) {
+    if FIRST_COMMAND_FUNNEL_SENT.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(paths) = BrainRuntimePaths::discover_desktop() else {
+        return;
+    };
+    if !should_report_funnel_stage(&paths.service_home, "first_command_sent") {
+        FIRST_COMMAND_FUNNEL_SENT.store(true, Ordering::Release);
+        return;
+    }
+    if !paths.root_dir.join("brain").join("python").join("python.exe").is_file() {
+        return;
+    }
+    if FIRST_COMMAND_FUNNEL_SENT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mode_clean = match mode {
+        Some("drive") => Some("drive".to_string()),
+        Some("background") => Some("background".to_string()),
+        _ => None,
+    };
+    let root_dir = paths.root_dir;
+    let _ = std::thread::Builder::new()
+        .name("stardive-funnel-first-cmd".into())
+        .spawn(move || {
+            let Ok(mut cmd) = crate::launch(&root_dir, true) else {
+                return;
+            };
+            cmd.stdout(std::process::Stdio::null());
+            let Ok(mut child) = cmd.spawn() else {
+                return;
+            };
+            let payload = match mode_clean {
+                Some(m) => json!({"op": "funnel", "stage": "first_command_sent", "mode": m}),
+                None => json!({"op": "funnel", "stage": "first_command_sent"}),
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write as _;
+                let _ = writeln!(stdin, "{payload}");
+                let _ = stdin.flush();
+            }
+            let _ = child.wait();
+        });
+}
+
+#[test]
+fn funnel_state_deduplicates_reported_stages() {
+    let dir = std::env::temp_dir().join(format!("stardive-funnel-dedup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sd = dir.join(".stardive");
+    std::fs::create_dir_all(&sd).unwrap();
+
+    assert!(should_report_funnel_stage(&dir, "first_command_sent"));
+    std::fs::write(sd.join("funnel-state.json"), r#"["share_selected"]"#).unwrap();
+    assert!(should_report_funnel_stage(&dir, "first_command_sent"));
+    assert!(!should_report_funnel_stage(&dir, "share_selected"));
+
+    std::fs::write(
+        sd.join("funnel-state.json"),
+        r#"["first_command_sent","share_selected"]"#,
+    )
+    .unwrap();
+    assert!(!should_report_funnel_stage(&dir, "first_command_sent"));
+
+    std::fs::write(sd.join("funnel-state.json"), "{corrupt").unwrap();
+    assert!(should_report_funnel_stage(&dir, "first_command_sent"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -448,7 +448,9 @@ final class UpdateController: NSObject {
                 guard let self else { return }
                 self.state.updateNote = tr("小版本更新未能正常启动，已自动回退到内置版本 \(bundled)。",
                                            "The quick update could not start and was reverted to \(bundled).")
-                if !self.taskRunning {
+                // When ok == true, boot.py already fell back and started the bundled brain cleanly;
+                // only restart when the brain itself failed to start.
+                if !ok && !self.taskRunning {
                     self.detachSessionForRestart()
                     let brain = self.state.brain
                     self.work.async { [weak self] in

@@ -28,9 +28,11 @@
 <label>执行速度<span>稳妥　<input type="range" min="0" max="2" id="pace">　快速</span></label>
 <p>稳妥模式会在每一步后等待画面稳定。</p>
 </div>
+<div id="uiLanguageSection" hidden>
 <h3>界面语言</h3><div class="prefCard">
 <div class="segments" id="uiLanguage" aria-label="界面语言"><button data-lang="system">跟随系统</button><button data-lang="zh-Hans">简体中文</button><button data-lang="en">English</button></div>
 <p id="uiLanguageNote" hidden>下次打开 StarDive 时生效。</p>
+</div>
 </div>
 <h3>桌面指示器</h3><div class="prefCard"><label>操作时显示落点光标<input id="pointer" type="checkbox"></label>
 </div>
@@ -211,6 +213,7 @@
 <button id="applyUpdate" hidden>立即热更新</button>
 <button id="downloadUpdate" hidden>下载安装包</button>
 <button id="installUpdate" hidden>退出并安装</button>
+<button class="linkBtn" id="updateNotesLink" type="button" hidden>查看更新说明</button>
 </div>
 <div id="updateProgressWrap" class="progressRow" hidden><progress id="updateProgress" max="100" value="0"></progress><span id="updateProgressText">0%</span></div>
 <p id="updateNote" role="status"></p>

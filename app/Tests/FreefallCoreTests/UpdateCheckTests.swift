@@ -200,6 +200,8 @@ import Testing
                 "--include-hotfix", "--shell-version", "0.2.0", "--patch-root", "/p"])
         #expect(UpdateCheck.applyHotfixArguments(current: "0.2.0", shellVersion: "0.2.0", patchRoot: "/p").contains("apply-hotfix"))
         #expect(UpdateCheck.hotfixHealthArguments(ok: false, patchRoot: "/p").contains("--failed"))
+        #expect(UpdateCheck.hotfixHealthArguments(ok: true, patchRoot: "/p", patchVersion: "0.2.0.1")
+            == ["-m", "freefall.cli", "update", "hotfix-health", "--json", "--ok", "--patch-root", "/p", "--patch-version", "0.2.0.1"])
     }
 
     @Test func validatedURLAllowsOfficialHostsAndLoopbackAndRejectsUntrusted() {

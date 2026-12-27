@@ -34,6 +34,10 @@ on:
         description: "4-part hotfix version (e.g. 0.0.12.1) when manually triggering hotfix mode"
         type: string
         default: ""
+      allow_non_tag_oss:
+        description: "Allow publishing to production OSS from a non-tag workflow_dispatch run (default false)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -133,7 +137,7 @@ jobs:
   hotfix:
     name: hotfix
     needs: version
-    if: needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'hotfix'
+    if: (needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'hotfix') && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.allow_non_tag_oss == true))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
@@ -563,7 +567,7 @@ jobs:
   publish-oss:
     name: publish-oss
     needs: [version, dmg, msi]
-    if: ${{ !cancelled() && !failure() && (needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'macos') }}
+    if: ${{ !cancelled() && !failure() && (needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'macos') && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.allow_non_tag_oss == true)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release

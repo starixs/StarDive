@@ -941,7 +941,11 @@ function settings(){
   });
   $("countdownMinus").onclick=()=>{if(p.confirmTimeout>1)saveConfirmation({confirmTimeout:p.confirmTimeout-1});};
   $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10)saveConfirmation({confirmTimeout:p.confirmTimeout+1});};
-  $("dailyUpdates").onchange=()=>{p.dailyUpdates=$("dailyUpdates").checked;save(p);};
+  $("dailyUpdates").onchange=()=>{
+    p.dailyUpdates=$("dailyUpdates").checked;
+    save(p);
+    if(p.dailyUpdates)maybeRunDailyUpdateCheck();
+  };
   if($("overlayVisible")){
     $("overlayVisible").checked=!!p.overlayVisible;
     Promise.resolve(invoke("set_overlay_visible",{visible:!!p.overlayVisible})).catch(()=>{});
@@ -1523,7 +1527,25 @@ function settings(){
     };
     for(const b of $("providers").children)b.onclick=()=>chooseProvider(b.dataset.provider);
   }
-  let updateBusy=false, pendingInstaller=null, downloadedInstaller=null;
+  const DAILY_UPDATE_INTERVAL_MS=24*60*60*1000;
+  const UPDATE_LAST_CHECK_KEY="updateLastCheck";
+  const RELEASE_TAG_RE=/^https:\/\/github\.com\/starixs\/StarDive\/releases\/tag\/v(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})(?:\.(0|[1-9]\d{0,5}))?$/;
+  const RELEASE_VER_RE=/^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})(?:\.(0|[1-9]\d{0,5}))?$/;
+  const ALLOWED_UPDATE_URLS=new Set([
+    "https://github.com/starixs/StarDive/releases",
+    "https://www.starixs.com/news/stardive",
+    "https://www.starixs.com/downloads/stardive",
+  ]);
+  function resolveUpdateNotesUrl(r){
+    for(const raw of [r?.notes_url,r?.releases_url]){
+      if(typeof raw==="string"&&(ALLOWED_UPDATE_URLS.has(raw)||RELEASE_TAG_RE.test(raw)))return raw;
+    }
+    if(typeof r?.version==="string"&&RELEASE_VER_RE.test(r.version)){
+      return "https://github.com/starixs/StarDive/releases/tag/v"+r.version;
+    }
+    return "https://github.com/starixs/StarDive/releases";
+  }
+  let updateBusy=false, pendingInstaller=null, downloadedInstaller=null, updateNotesUrl=null;
   async function loadVersion(){
     try{
       const info=await request("version_info");
@@ -1542,40 +1564,70 @@ function settings(){
     $("updateProgressText").textContent=pct+"% ("+gotMb+" / "+totalMb+" MB)";
     $("updateNote").textContent="正在下载并校验安装包 "+pendingInstaller?.version+"（支持断点续传）…";
   });
-  $("checkUpdate").onclick=async()=>{
+  async function runUpdateCheck({silent=false}={}){
     if(updateBusy)return;
     updateBusy=true;
-    pendingInstaller=null;
-    downloadedInstaller=null;
-    $("checkUpdate").disabled=true;
-    $("applyUpdate").hidden=$("downloadUpdate").hidden=$("installUpdate").hidden=$("updateProgressWrap").hidden=true;
-    $("updateNote").textContent="正在检查更新…";
+    if(!silent){
+      pendingInstaller=null;
+      downloadedInstaller=null;
+      updateNotesUrl=null;
+      $("checkUpdate").disabled=true;
+      $("applyUpdate").hidden=$("downloadUpdate").hidden=$("installUpdate").hidden=$("updateProgressWrap").hidden=true;
+      if($("updateNotesLink"))$("updateNotesLink").hidden=true;
+      $("updateNote").textContent="正在检查更新…";
+    }
     try{
       const r=await request("update_check");
+      try{localStorage.setItem(UPDATE_LAST_CHECK_KEY,String(Date.now()));}catch{}
       if(r.status==="available"&&r.kind==="brain_patch"){
+        pendingInstaller=null;
+        downloadedInstaller=null;
         const mb=r.size?(r.size/1048576).toFixed(1):"1.0";
         $("applyUpdate").textContent="立即热更新到 "+r.version;
         $("applyUpdate").hidden=false;
+        $("downloadUpdate").hidden=$("installUpdate").hidden=true;
+        updateNotesUrl=resolveUpdateNotesUrl(r);
+        if($("updateNotesLink"))$("updateNotesLink").hidden=!updateNotesUrl;
         $("updateNote").textContent="发现小版本更新 "+r.version+"（约 "+mb+" MB），无需重装，下次任务立即生效。";
       }else if(r.status==="available"){
         const mb=r.size?(r.size/1048576).toFixed(1):"";
         pendingInstaller={version:r.version,size:r.size};
+        downloadedInstaller=null;
         $("downloadUpdate").textContent="下载安装包 "+r.version+(mb?"（约 "+mb+" MB）":"");
         $("downloadUpdate").hidden=false;
+        $("applyUpdate").hidden=$("installUpdate").hidden=true;
+        updateNotesUrl=resolveUpdateNotesUrl(r);
+        if($("updateNotesLink"))$("updateNotesLink").hidden=!updateNotesUrl;
         $("updateNote").textContent="发现新版本 "+r.version+"（包含底层组件升级）。"+
           (official?"支持在客户端内断点续传下载，安装前验证数字签名。":"官方安装包需要登录锐识账号；如需继续使用自备密钥或本机模型，请更新源码后重新构建。");
-      }else if(r.status==="up_to_date"){
+      }else if(!silent&&r.status==="up_to_date"){
         $("updateNote").textContent="已是最新版本（"+(r.current||$("appVersion").textContent)+"）。";
-      }else{
+      }else if(!silent){
         $("updateNote").textContent=r.message||"暂时没有可用更新。";
       }
     }catch(e){
-      $("updateNote").textContent=String(e);
+      if(!silent)$("updateNote").textContent=String(e);
     }finally{
       updateBusy=false;
-      $("checkUpdate").disabled=false;
+      if(!silent)$("checkUpdate").disabled=false;
     }
-  };
+  }
+  function shouldRunDailyUpdateCheck(now=Date.now()){
+    if(!p.dailyUpdates||updateBusy||pendingInstaller||downloadedInstaller)return false;
+    let last=0;
+    try{last=Number(localStorage.getItem(UPDATE_LAST_CHECK_KEY)||0);}catch{return false;}
+    if(!last||!Number.isFinite(last))return true;
+    return now-last>=DAILY_UPDATE_INTERVAL_MS||now<last;
+  }
+  function maybeRunDailyUpdateCheck(){
+    if(shouldRunDailyUpdateCheck())runUpdateCheck({silent:true});
+  }
+  $("checkUpdate").onclick=()=>runUpdateCheck({silent:false});
+  if($("updateNotesLink")){
+    $("updateNotesLink").onclick=()=>{
+      if(updateNotesUrl)invoke("open_external",{url:updateNotesUrl}).catch(()=>{});
+    };
+  }
   $("applyUpdate").onclick=async()=>{
     if(updateBusy)return;
     if(localStorage.getItem("state")==="处理中"){
@@ -1927,6 +1979,8 @@ function settings(){
   voiceCtrl.refresh(true);
   if(p.provider==="raixis")accountAction("whoami");
   if(firstRun)openSetup(false);
+  if(p.dailyUpdates)setTimeout(maybeRunDailyUpdateCheck,3000);
+  setInterval(maybeRunDailyUpdateCheck,60*60*1000);
 }
 
 // Paint only the surface at monitor resolution. Text, icons and input stay
@@ -2729,9 +2783,13 @@ function island(){
     clearChoices();
     stopSpeech();
     const cur=prefs();
+    if(!continuous(cur)&&(cur.provider!=="raixis"||cur.speech==="whisper-local")){
+      await startSingleVoice();
+      return;
+    }
     const livePrefs=continuous(cur)
       ?cur
-      :(cur.provider==="raixis"?{...cur,speech:cur.speech==="local"?"local-live":"raixis-live"}:cur);
+      :{...cur,speech:cur.speech==="local"?"local-live":"raixis-live"};
     await liveCall(livePrefs);
   });
   listen("confirm_request",({payload:m})=>{if(currentEvent(m))showConfirm(m);});
@@ -2773,21 +2831,7 @@ function island(){
   $("keyboard").onclick=e=>input.hidden?openInput():send(e);
   input.onkeydown=e=>{if(e.isComposing)return;if(e.key==="Enter")send(e);if(e.key==="Escape")edit(false);};
   $("mic").innerHTML=svg("M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");
-  $("mic").onclick=async event=>{
-    if(!event.isTrusted)return;
-    if(live?.connected){
-      await live.toggleMute();
-      return;
-    }
-    if(recording){
-      if(!recording.recorder){generation++;recording.cancel();ready();}
-      else if(recording.recorder.state==="recording")recording.recorder.stop();
-      return;
-    }
-    if(busy)return;
-    clearChoices();
-    stopSpeech();
-    if(continuous(prefs()))return liveCall(prefs());
+  async function startSingleVoice(){
     edit(false);const gen=++generation, recordingPrefs=prefs();let stream,signal,timer;
     // getUserMedia cannot be aborted. Release the controls now and discard
     // late permission results without touching a newer recording.
@@ -2851,6 +2895,23 @@ function island(){
       release();
       say("无法录音",e.name==="OverconstrainedError"?"所选麦克风不可用，请重新选择设备":"请检查麦克风权限");
     }
+  }
+  $("mic").onclick=async event=>{
+    if(!event.isTrusted)return;
+    if(live?.connected){
+      await live.toggleMute();
+      return;
+    }
+    if(recording){
+      if(!recording.recorder){generation++;recording.cancel();ready();}
+      else if(recording.recorder.state==="recording")recording.recorder.stop();
+      return;
+    }
+    if(busy)return;
+    clearChoices();
+    stopSpeech();
+    if(continuous(prefs()))return liveCall(prefs());
+    await startSingleVoice();
   };
   Promise.resolve(invoke("set_overlay_visible",{visible:!!prefs().overlayVisible})).catch(()=>{});
   Promise.resolve(invoke("set_voice_shortcut",{spec:prefs().voiceShortcut})).catch(()=>{});

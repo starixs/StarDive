@@ -45,6 +45,8 @@ AUDIT_FILES = {
     "clients/Cargo.toml",
     "clients/Cargo.lock",
     "clients/deny.toml",
+    "clients/windows-app/src-tauri/Cargo.toml",
+    "clients/windows-app/src-tauri/Cargo.lock",
     "Makefile",
     ".github/workflows/ci.yml",
 }

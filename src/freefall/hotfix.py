@@ -131,6 +131,19 @@ def _load_active(patch_root: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _load_runtime(patch_root: Path) -> dict | None:
+    runtime_path = patch_root / "runtime.json"
+    if not runtime_path.is_file() or runtime_path.is_symlink():
+        return None
+    try:
+        if runtime_path.stat().st_size > MAX_ACTIVE_BYTES:
+            return None
+        data = json.loads(runtime_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _save_active(patch_root: Path, data: dict) -> None:
     patch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     active_path = patch_root / "active.json"
@@ -613,6 +626,7 @@ def download_and_apply(
                 "healthy": False,
             }
             _save_active(root, active_payload)
+            (root / "runtime.json").unlink(missing_ok=True)
             _prune_old_versions(versions_dir, keep=manifest.version)
             return {
                 **FoundHotfix(manifest, rel_url).as_json(current_version, plat, candidate),
@@ -641,29 +655,60 @@ def _prune_old_versions(versions_dir: Path, *, keep: str) -> None:
             shutil.rmtree(entry, ignore_errors=True)
 
 
-def record_health(patch_root: Path | None = None, *, ok: bool) -> dict:
+def record_health(patch_root: Path | None = None, *, ok: bool, patch_version: str | None = None) -> dict:
     """Record brain startup health for the active hotfix; auto-roll back after repeated failures."""
     root = patch_root or default_patch_root()
     active = _load_active(root)
+    runtime = _load_runtime(root)
     if active is None or active.get("schema") != 1:
+        if runtime is not None and runtime.get("schema") == 1 and runtime.get("rolled_back") is True:
+            (root / "runtime.json").unlink(missing_ok=True)
+            return {
+                "status": "rolled_back",
+                "from_version": runtime.get("fallback_from"),
+                "to_version": runtime.get("to_version"),
+            }
         return {"status": "none"}
+
+    active_ver = active.get("patch_version")
+    raw_failures = active.get("failures", 0)
+    failures = (
+        raw_failures if isinstance(raw_failures, int) and not isinstance(raw_failures, bool) else MAX_PATCH_FAILURES
+    )
+
     if ok:
-        if not active.get("healthy") or active.get("failures", 0) != 0:
+        if failures >= MAX_PATCH_FAILURES:
+            clear_patch(root)
+            return {
+                "status": "rolled_back",
+                "from_version": active_ver,
+                "to_version": active.get("base_version"),
+            }
+        if patch_version is not None:
+            reported = patch_version.strip()
+            if not reported or reported != active_ver:
+                return {"status": "mismatch", "version": active_ver, "reported_version": patch_version}
+        if runtime is not None and runtime.get("schema") == 1:
+            if runtime.get("fallback") is True:
+                return {"status": "fallback", "version": active_ver, "failures": failures}
+            if runtime.get("patch_version") != active_ver:
+                return {"status": "mismatch", "version": active_ver, "runtime_version": runtime.get("patch_version")}
+        if not active.get("healthy") or failures != 0:
             active["healthy"] = True
             active["failures"] = 0
             _save_active(root, active)
-        return {"status": "confirmed", "version": active.get("patch_version")}
+        return {"status": "confirmed", "version": active_ver}
+
     if active.get("healthy"):
-        return {"status": "confirmed", "version": active.get("patch_version")}
-    failures = int(active.get("failures", 0)) + 1
+        return {"status": "confirmed", "version": active_ver}
+    failures += 1
     active["failures"] = failures
     active["healthy"] = False
     if failures >= MAX_PATCH_FAILURES:
-        rolled_from = active.get("patch_version")
-        _save_active(root, active)
-        return {"status": "rolled_back", "from_version": rolled_from, "to_version": active.get("base_version")}
+        clear_patch(root)
+        return {"status": "rolled_back", "from_version": active_ver, "to_version": active.get("base_version")}
     _save_active(root, active)
-    return {"status": "watching", "failures": failures, "version": active.get("patch_version")}
+    return {"status": "watching", "failures": failures, "version": active_ver}
 
 
 def clear_patch(patch_root: Path | None = None) -> dict:
@@ -672,4 +717,5 @@ def clear_patch(patch_root: Path | None = None) -> dict:
     active_path = root / "active.json"
     existed = active_path.exists()
     active_path.unlink(missing_ok=True)
+    (root / "runtime.json").unlink(missing_ok=True)
     return {"status": "cleared" if existed else "none"}

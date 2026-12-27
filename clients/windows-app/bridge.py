@@ -357,23 +357,36 @@ def _save_funnel_reported(stages: set[str]) -> None:
         pass
 
 
-def _report_activation_funnel(stage: str, mode: str | None = None) -> None:
-    """Fire-and-forget, locally deduplicated privacy-safe activation funnel report."""
+def _report_activation_funnel(
+    stage: str,
+    mode: str | None = None,
+    *,
+    wait: bool = False,
+    timeout: float = 4.0,
+) -> bool:
+    """Locally deduplicated privacy-safe activation funnel report.
+
+    When ``wait=True`` (used by the short-lived ``op == "funnel"`` request),
+    waits up to ``timeout`` seconds for the HTTP report to finish before
+    ``bridge.py`` terminates via ``os._exit(0)``.
+    """
     from freefall import raixis_auth
 
     if stage not in raixis_auth.ACTIVATION_FUNNEL_STAGES:
-        return
+        return False
     clean_mode = mode if mode in raixis_auth.ACTIVATION_FUNNEL_MODES else None
     with _FUNNEL_LOCK:
         if not _FUNNEL_REPORTED:
             _FUNNEL_REPORTED.update(_load_funnel_reported())
         if stage in _FUNNEL_REPORTED or stage in _FUNNEL_IN_FLIGHT:
-            return
+            return stage in _FUNNEL_REPORTED
         _FUNNEL_IN_FLIGHT.add(stage)
+
+    reported = [False]
 
     def _worker():
         try:
-            raixis_auth.report_activation_funnel(stage, mode=clean_mode, timeout=5.0)
+            raixis_auth.report_activation_funnel(stage, mode=clean_mode, timeout=min(max(float(timeout), 0.5), 5.0))
         except Exception:
             with _FUNNEL_LOCK:
                 _FUNNEL_IN_FLIGHT.discard(stage)
@@ -382,8 +395,13 @@ def _report_activation_funnel(stage: str, mode: str | None = None) -> None:
             _FUNNEL_IN_FLIGHT.discard(stage)
             _FUNNEL_REPORTED.add(stage)
             _save_funnel_reported(_FUNNEL_REPORTED)
+        reported[0] = True
 
-    threading.Thread(target=_worker, name=f"stardive-funnel-{stage}", daemon=True).start()
+    thread = threading.Thread(target=_worker, name=f"stardive-funnel-{stage}", daemon=True)
+    thread.start()
+    if wait:
+        thread.join(timeout=max(0.1, float(timeout)))
+    return reported[0]
 
 
 def account(action, extra=b""):
@@ -2324,8 +2342,8 @@ def run(req, extra=b""):
         stage = req.get("stage")
         if not isinstance(stage, str) or stage not in raixis_auth.ACTIVATION_FUNNEL_STAGES:
             raise Failure("无效的激活漏斗阶段。")
-        _report_activation_funnel(stage, mode=req.get("mode"))
-        return dict(ok=True, stage=stage)
+        reported = _report_activation_funnel(stage, mode=req.get("mode"), wait=True, timeout=4.0)
+        return dict(ok=True, stage=stage, reported=reported)
     if op == "feedback_qr":
         return fetch_feedback_qr(req)
     if op == "screens":

@@ -390,7 +390,10 @@ def test_end_to_end_hotfix_check_apply_fallback_and_health_rollback(tmp_path):
 
 
 def test_brain_boot_loads_verified_overlay_and_falls_back_on_broken_patch(tmp_path):
-    from freefall import __version__ as bundled_ver
+    bundled_ver = subprocess.check_output(
+        [sys.executable, "-I", "-B", "-c", "import freefall; print(freefall.__version__)"],
+        text=True,
+    ).strip()
 
     patch_ver = f"{bundled_ver}.1"
     brain_dir = tmp_path / "brain"
@@ -622,3 +625,263 @@ def test_packaging_parity_and_windows_desktop_hardening():
     assert rel_files.is_allowed("stardive-hotfix.json")
     assert rel_files.is_allowed("stardive-hotfix.json.sig")
     assert not rel_files.is_allowed("stardive-brain-../evil.tar.gz")
+
+
+def test_hotfix_fallback_never_resurrects_broken_patch_and_rolls_back_on_second_failure(tmp_path):
+    # Query the isolated (-I) interpreter's bundled version so this test passes even in a shared-venv git worktree.
+    bundled_ver = subprocess.check_output(
+        [sys.executable, "-I", "-B", "-c", "import freefall; print(freefall.__version__)"],
+        text=True,
+    ).strip()
+
+    patch_ver = f"{bundled_ver}.1"
+    brain_dir = tmp_path / "brain"
+    brain_dir.mkdir()
+    boot = brain_dir / "boot.py"
+    boot.write_text((ROOT / "scripts" / "brain_boot.py").read_text(encoding="utf-8"), encoding="utf-8")
+    deps_sha = "3" * 64
+    (brain_dir / "manifest.json").write_text(
+        json.dumps({"freefall": {"version": bundled_ver}, "deps_sha256": deps_sha}),
+        encoding="utf-8",
+    )
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import json, os\nimport freefall\n"
+        "print(json.dumps({'ver': freefall.__version__, 'patch': os.environ.get('STARDIVE_PATCH_VERSION'), "
+        "'fallback': os.environ.get('STARDIVE_PATCH_FALLBACK')}))\n",
+        encoding="utf-8",
+    )
+
+    patch_root = tmp_path / "patches"
+    overlay = patch_root / "versions" / patch_ver / "freefall"
+    overlay.mkdir(parents=True)
+    (overlay / "__init__.py").write_text("import nonexistent_broken_module_abc123\n", encoding="utf-8")
+    (patch_root / "active.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "patch_version": patch_ver,
+                "base_version": bundled_ver,
+                "deps_sha256": deps_sha,
+                "path": f"versions/{patch_ver}",
+                "failures": 0,
+                "healthy": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def run_boot() -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(boot), "--patch-root", str(patch_root), str(probe)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout.strip())
+
+    # 1st launch: broken overlay falls back to bundled brain, sets STARDIVE_PATCH_FALLBACK,
+    # clears STARDIVE_PATCH_VERSION, writes runtime.json(fallback=True), increments failures=1.
+    out1 = run_boot()
+    assert out1 == {"ver": bundled_ver, "patch": None, "fallback": patch_ver}
+    rt1 = json.loads((patch_root / "runtime.json").read_text(encoding="utf-8"))
+    assert rt1["fallback"] is True and rt1["patch_version"] is None and rt1["fallback_from"] == patch_ver
+
+    # Reporting ok=True while running fallback MUST NOT mark broken patch healthy or clear failures.
+    res_fb = hotfix.record_health(patch_root=patch_root, ok=True)
+    assert res_fb["status"] == "fallback" and res_fb["failures"] == 1
+    active1 = json.loads((patch_root / "active.json").read_text(encoding="utf-8"))
+    assert active1["healthy"] is False and active1["failures"] == 1
+
+    # Explicit mismatched or empty --patch-version also refuses confirmation.
+    assert hotfix.record_health(patch_root=patch_root, ok=True, patch_version="")["status"] == "mismatch"
+    assert hotfix.record_health(patch_root=patch_root, ok=True, patch_version="9.9.9.9")["status"] == "mismatch"
+
+    # 2nd launch: hits MAX_FAILURES (2) -> boot.py removes active.json immediately and records rolled_back.
+    out2 = run_boot()
+    assert out2 == {"ver": bundled_ver, "patch": None, "fallback": patch_ver}
+    assert not (patch_root / "active.json").exists()
+    rt2 = json.loads((patch_root / "runtime.json").read_text(encoding="utf-8"))
+    assert rt2["rolled_back"] is True and rt2["to_version"] == bundled_ver
+
+    # Next ok=True health check surfaces the rollback notice once and clears runtime.json.
+    rb = hotfix.record_health(patch_root=patch_root, ok=True)
+    assert rb == {"status": "rolled_back", "from_version": patch_ver, "to_version": bundled_ver}
+    assert not (patch_root / "runtime.json").exists()
+    assert hotfix.record_health(patch_root=patch_root, ok=True) == {"status": "none"}
+
+
+def test_record_health_refuses_to_resurrect_patch_already_at_failure_limit_and_cli_patch_version(tmp_path, capsys):
+    from freefall.cli import main as cli_main
+
+    patch_root = tmp_path / "patches"
+    patch_root.mkdir()
+    active_file = patch_root / "active.json"
+    active_file.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "patch_version": "0.0.26.1",
+                "base_version": "0.0.26",
+                "deps_sha256": "a" * 64,
+                "path": "versions/0.0.26.1",
+                "failures": hotfix.MAX_PATCH_FAILURES,
+                "healthy": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rb = hotfix.record_health(patch_root=patch_root, ok=True, patch_version="0.0.26.1")
+    assert rb == {"status": "rolled_back", "from_version": "0.0.26.1", "to_version": "0.0.26"}
+    assert not active_file.exists()
+
+    # CLI hotfix-health accepts optional --patch-version.
+    active_file.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "patch_version": "0.0.26.2",
+                "base_version": "0.0.26",
+                "deps_sha256": "a" * 64,
+                "path": "versions/0.0.26.2",
+                "failures": 0,
+                "healthy": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli_main(
+            [
+                "update",
+                "hotfix-health",
+                "--json",
+                "--ok",
+                "--patch-root",
+                str(patch_root),
+                "--patch-version",
+                "0.0.26.1",
+            ]
+        )
+        == 0
+    )
+    mismatch = json.loads(capsys.readouterr().out)
+    assert mismatch["status"] == "mismatch"
+
+    assert (
+        cli_main(
+            [
+                "update",
+                "hotfix-health",
+                "--json",
+                "--ok",
+                "--patch-root",
+                str(patch_root),
+                "--patch-version",
+                "0.0.26.2",
+            ]
+        )
+        == 0
+    )
+    confirmed = json.loads(capsys.readouterr().out)
+    assert confirmed == {"status": "confirmed", "version": "0.0.26.2"}
+
+
+def test_bump_version_monotonic_bundle_build_number_and_full_check(tmp_path):
+    bump = _load_module("bump_version_monotonic", "scripts/bump_version.py")
+    assert bump.bundle_build_number("0.0.26") == "26"
+    assert bump.bundle_build_number("0.1.0") == "100"
+    assert bump.bundle_build_number("1.2.3") == "10203"
+    assert int(bump.bundle_build_number("0.1.0")) > int(bump.bundle_build_number("0.0.99"))
+
+    # Copy all version-tracked files into a temporary repo, bump to 0.1.0, and verify check_versions catches drift.
+    tracked = [
+        "pyproject.toml",
+        "src/freefall/__init__.py",
+        "clients/Cargo.toml",
+        "clients/Cargo.lock",
+        "app/Resources/StarDive-Info.plist",
+        "app/Sources/FreefallCore/Protocol.swift",
+        "clients/windows/packaging/build-msi.ps1",
+        "clients/windows/packaging/check-msi.ps1",
+        "clients/windows-app/src-tauri/tauri.conf.json",
+        "clients/windows-app/src-tauri/Cargo.toml",
+        "clients/windows-app/src-tauri/Cargo.lock",
+        "windows-ui/Setup.nsi",
+        "README.md",
+        "README.en.md",
+        "DOUBAO.zh-CN.md",
+        "docs/llms.txt",
+    ]
+    for rel in tracked:
+        dst = tmp_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes((ROOT / rel).read_bytes())
+
+    assert bump.check_versions(tmp_path) == []
+    bump.bump("0.1.0", root=tmp_path)
+    assert bump.check_versions(tmp_path) == []
+
+    import plistlib
+
+    plist = plistlib.loads((tmp_path / "app/Resources/StarDive-Info.plist").read_bytes())
+    assert plist["CFBundleShortVersionString"] == "0.1.0"
+    assert plist["CFBundleVersion"] == "100"
+    assert "Release-v0.1.0" in (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert "Release-v0.1.0" in (tmp_path / "README.en.md").read_text(encoding="utf-8")
+
+    # Drift in any tracked file (e.g. __init__.py or README badge) must be caught by check_versions.
+    init_file = tmp_path / "src/freefall/__init__.py"
+    init_file.write_text('__version__ = "0.0.1"\n', encoding="utf-8")
+    assert "src/freefall/__init__.py" in bump.check_versions(tmp_path)
+
+    readme = tmp_path / "README.md"
+    readme.write_text(readme.read_text(encoding="utf-8").replace("Release-v0.1.0", "Release-v0.0.22"), encoding="utf-8")
+    assert "README.md" in bump.check_versions(tmp_path)
+
+
+def test_packaging_ci_nsis_and_script_hardening_guards():
+    # [X-3] + [X-6]: NSIS cleans both Run values, removes empty rollback dir, writes manifest.txt, replaces brain/ cleanly.
+    nsi = (ROOT / "windows-ui/Setup.nsi").read_text(encoding="utf-8")
+    assert 'ReadRegStr $1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "StarDiveIslandTest007"' in nsi
+    assert 'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "StarDiveIslandTest007"' in nsi
+    assert 'ReadRegStr $1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${APP_DIR}"' in nsi
+    assert 'File "/oname=$INSTDIR\\.stardive-rollback\\manifest.txt" "${MANIFESTS}\\rollback-manifest.txt"' in nsi
+    assert 'RMDir "$INSTDIR\\.stardive-rollback"' in nsi
+    assert "manifest.txt" in nsi
+
+    pkg = (ROOT / "windows-ui/package.ps1").read_text(encoding="utf-8")
+    assert "rollback-manifest.txt" in pkg
+    assert "brain-prev" in pkg
+
+    # [X-4]: Linux AppImage isolates pip, strips Pillow ImageMath, and runs pip check.
+    appimage = (ROOT / "clients/linux/packaging/build-appimage.sh").read_text(encoding="utf-8")
+    assert "PIP_CONFIG_FILE=/dev/null" in appimage
+    assert "compgen -e PIP_" in appimage
+    assert "_prune_imagemath" in appimage
+    assert "PIL/ImageMath.py" in appimage
+    assert "-I -m pip check" in appimage
+
+    # [X-4]: Makefile and CI cover brain-lock-windows.txt and windows-app Rust crate.
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "scripts/brain-lock-windows.txt" in makefile
+    assert "cargo-deny --config clients/deny.toml --manifest-path clients/windows-app/src-tauri/Cargo.toml" in makefile
+    assert "fmt --manifest-path clients/windows-app/src-tauri/Cargo.toml --all --check" in makefile
+
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "cargo clippy --locked --manifest-path clients/windows-app/src-tauri/Cargo.toml" in ci
+    assert "cargo test --locked --manifest-path clients/windows-app/src-tauri/Cargo.toml" in ci
+
+    # [X-8]: bundle.sh restores keychains on INT/TERM, check_dmg.sh uses mktemp -d, build.ps1 uses sys.argv[1].
+    bundle = (ROOT / "app/scripts/bundle.sh").read_text(encoding="utf-8")
+    assert "trap 'restore_keychains' EXIT" in bundle
+    assert "INT" in bundle and "TERM" in bundle
+
+    check_dmg = (ROOT / "scripts/check_dmg.sh").read_text(encoding="utf-8")
+    assert 'mktemp -d "$MNT_BASE/mnt.XXXXXX"' in check_dmg
+    assert 'rmdir "$MNT"' in check_dmg
+
+    win_build = (ROOT / "clients/windows-app/build.ps1").read_text(encoding="utf-8")
+    assert "pathlib.Path(sys.argv[1])" in win_build
+    assert "r'$repo/pyproject.toml'" not in win_build

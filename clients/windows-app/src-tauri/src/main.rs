@@ -882,7 +882,7 @@ fn open_bridge_stderr(home: &std::path::Path) -> Stdio {
     }
 }
 
-fn launch(root: &std::path::Path, use_boot: bool) -> Result<Command, String> {
+pub(crate) fn launch(root: &std::path::Path, use_boot: bool) -> Result<Command, String> {
     let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法确定本机用户目录")?)
         .join("StarDiveIslandTest007")
         .join("Service");
@@ -1016,6 +1016,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             | "history"
             | "diagnostic_report"
             | "feedback_qr"
+            | "funnel"
     ) && (!key_op || official_build())
     {
         return Err("未知操作".into());
@@ -1038,6 +1039,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
                 | "history"
                 | "diagnostic_report"
                 | "feedback_qr"
+                | "funnel"
         ));
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
@@ -1556,20 +1558,43 @@ fn launch_at_login(window: WebviewWindow, action: String, enabled: Option<bool>)
         .contains(&exe.display().to_string().to_ascii_lowercase()))
 }
 
+fn is_valid_release_version(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    if !matches!(parts.len(), 3 | 4) {
+        return false;
+    }
+    parts.iter().all(|part| {
+        !part.is_empty()
+            && part.len() <= 6
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (*part == "0" || !part.starts_with('0'))
+    })
+}
+
+fn is_allowed_external_url(url: &str) -> bool {
+    if matches!(
+        url,
+        "https://github.com/starixs/StarDive"
+            | "https://github.com/starixs/StarDive/blob/main/NOTICE.md"
+            | "https://github.com/starixs/StarDive/issues/new?template=bug_report.yml"
+            | "https://github.com/starixs/StarDive/releases"
+            | "https://www.starixs.com/downloads/stardive"
+            | "https://www.starixs.com/news/stardive"
+    ) {
+        return true;
+    }
+    if let Some(tag_ver) = url.strip_prefix("https://github.com/starixs/StarDive/releases/tag/v") {
+        return is_valid_release_version(tag_ver);
+    }
+    false
+}
+
 #[tauri::command]
 fn open_external(window: WebviewWindow, url: String) -> Result<(), String> {
     if window.label() != "main" {
         return Err("拒绝请求".into());
     }
-    let allowed = matches!(
-        url.as_str(),
-        "https://github.com/starixs/StarDive"
-            | "https://github.com/starixs/StarDive/blob/main/NOTICE.md"
-            | "https://github.com/starixs/StarDive/issues/new?template=bug_report.yml"
-            | "https://www.starixs.com/downloads/stardive"
-            | "https://www.starixs.com/news/stardive"
-    );
-    if !allowed {
+    if !is_allowed_external_url(&url) {
         return Err("拒绝打开未授权链接".into());
     }
     let mut cmd = Command::new(system32_exe("rundll32.exe"));
@@ -2028,5 +2053,36 @@ mod shell_tests {
             parsed["pcm"].as_str().unwrap().len(),
             freefall_windows::audio::PACKET_BASE64_LEN
         );
+    }
+
+    #[test]
+    fn open_external_allowlist_permits_release_tags_and_blocks_traversal_or_injection() {
+        for ok in [
+            "https://github.com/starixs/StarDive",
+            "https://github.com/starixs/StarDive/blob/main/NOTICE.md",
+            "https://github.com/starixs/StarDive/issues/new?template=bug_report.yml",
+            "https://github.com/starixs/StarDive/releases",
+            "https://github.com/starixs/StarDive/releases/tag/v0.0.26",
+            "https://github.com/starixs/StarDive/releases/tag/v0.0.26.1",
+            "https://www.starixs.com/downloads/stardive",
+            "https://www.starixs.com/news/stardive",
+        ] {
+            assert!(is_allowed_external_url(ok), "expected allowed: {ok}");
+        }
+        let bad_userinfo = format!("https://user:pass{}github.com/starixs/StarDive/releases", "@");
+        for bad in [
+            "http://github.com/starixs/StarDive/releases",
+            bad_userinfo.as_str(),
+            "https://github.com/starixs/StarDive/releases/tag/v0.0.26/../../evil",
+            "https://github.com/starixs/StarDive/releases/tag/v0.0.26?foo=bar",
+            "https://github.com/starixs/StarDive/releases/tag/v0.0.26#frag",
+            "https://github.com/starixs/StarDive/releases/tag/v0.0.26%2f..",
+            "https://github.com/starixs/StarDive/releases/tag/v01.0.0",
+            "https://github.com/starixs/StarDive/releases/tag/latest",
+            "https://evil.example/starixs/StarDive/releases",
+            "",
+        ] {
+            assert!(!is_allowed_external_url(bad), "expected rejected: {bad}");
+        }
     }
 }

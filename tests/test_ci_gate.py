@@ -804,3 +804,44 @@ def test_cancel_closed_pr_ci_sweeps_workflow_dispatch_without_touching_main(monk
     cancelled = [c[-1] for c in calls if "--method" in c and c[c.index("--method") + 1] == "POST"]
     assert cancelled == ["repos/acme/repo/actions/runs/301/cancel"]
     assert "cancelled run #10 (301, branch=feat/closed)" in out
+
+
+def test_detect_changes_windows_tauri_cargo_triggers_audit_and_rust_windows():
+    detect = load_script("detect_changes")
+    for rel in ("clients/windows-app/src-tauri/Cargo.toml", "clients/windows-app/src-tauri/Cargo.lock"):
+        res = detect.classify([rel])
+        assert res["audit"] is True, rel
+        assert res["has_rust"] is True, rel
+        assert any(entry["name"] == "windows" for entry in res["rust_matrix"]), rel
+
+
+def test_packaging_and_installer_hardening_invariants():
+    appimage = (ROOT / "clients/linux/packaging/build-appimage.sh").read_text(encoding="utf-8")
+    assert "PIP_CONFIG_FILE=/dev/null" in appimage
+    assert "ImageMath.py" in appimage
+    assert "-I -m pip check" in appimage
+
+    bundle = (ROOT / "app/scripts/bundle.sh").read_text(encoding="utf-8")
+    assert "trap 'restore_keychains' EXIT" in bundle
+    assert "trap 'restore_keychains; exit 130' INT" in bundle
+    assert "trap 'restore_keychains; exit 143' TERM" in bundle
+
+    check_dmg = (ROOT / "scripts/check_dmg.sh").read_text(encoding="utf-8")
+    assert 'mktemp -d "$MNT_BASE/mnt.XXXXXX"' in check_dmg
+    assert "trap 'cleanup_mnt' EXIT" in check_dmg
+    assert "trap 'cleanup_mnt; exit 130' INT" in check_dmg
+    assert "trap 'cleanup_mnt; exit 143' TERM" in check_dmg
+
+    build_ps1 = (ROOT / "clients/windows-app/build.ps1").read_text(encoding="utf-8")
+    assert "sys.argv[1]" in build_ps1
+    assert "r'$repo/pyproject.toml'" not in build_ps1
+
+    nsi = (ROOT / "windows-ui/Setup.nsi").read_text(encoding="utf-8")
+    assert '"StarDiveIslandTest007"' in nsi
+    assert '"${APP_DIR}"' in nsi
+    assert "manifest.txt" in nsi
+    assert 'RMDir "$INSTDIR\\.stardive-rollback"' in nsi
+
+    pkg_ps1 = (ROOT / "windows-ui/package.ps1").read_text(encoding="utf-8")
+    assert "rollback-manifest.txt" in pkg_ps1
+    assert "brain-prev" in pkg_ps1
