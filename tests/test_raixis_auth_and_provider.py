@@ -270,11 +270,11 @@ def test_windows_persistent_brain_reuses_encrypted_desktop_session(tmp_path, mon
     monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
     monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
 
-    # Plain CLI retains default plaintext store path.
+    # Plain CLI, Desktop UI, and Persistent Brain all unify on DPAPI-protected raixis_session.bin.
     cli_store = raixis_auth.default_store()
     assert isinstance(cli_store, FileCredentialStore)
-    assert cli_store.path.name == "raixis_session.json"
-    assert cli_store.protected is False
+    assert cli_store.path == tmp_path / ".stardive" / "raixis_session.bin"
+    assert cli_store.protected is True
 
     # Desktop UI (bridge.py) writes the DPAPI-protected raixis_session.bin.
     monkeypatch.setenv("STARDIVE_DESKTOP_UI", "1")
@@ -3225,3 +3225,183 @@ def test_raixis_auth_and_jev_requests_send_client_platform_headers(monkeypatch):
     assert seen_jev[0].headers["x-stardive-version"] == raixis_auth.__version__
     if expected_plat is not None:
         assert seen_jev[0].headers["x-stardive-platform"] == expected_plat
+
+
+def test_recharge_url_uses_default_web_base():
+    assert raixis_auth.RECHARGE_URL == f"{raixis_auth.DEFAULT_WEB_BASE}/recharge?tab=credits&from=stardive"
+
+
+def test_macos_keychain_lock_path_is_stable_across_data_dir_and_scoped_by_service_account(monkeypatch, tmp_path):
+    monkeypatch.setattr(raixis_auth.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "drifting-dir-1"))
+    p1 = raixis_auth._refresh_lock_path(MacOSKeychainStore(service="com.starixs.StarDive", account="RAIXIS_SESSION"))
+    monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "drifting-dir-2"))
+    p2 = raixis_auth._refresh_lock_path(MacOSKeychainStore(service="com.starixs.StarDive", account="RAIXIS_SESSION"))
+    p_test = raixis_auth._refresh_lock_path(
+        MacOSKeychainStore(service="com.starixs.StarDive", account="RAIXIS_TEST_SESSION")
+    )
+    assert p1 is not None and p1 == p2
+    assert p1.parent == tmp_path / ".stardive"
+    assert "drifting-dir" not in str(p1)
+    assert p_test is not None and p_test != p1
+
+
+def test_win32_default_store_unifies_dpapi_and_migrates_legacy_plaintext(tmp_path, monkeypatch):
+    monkeypatch.setattr(raixis_auth.sys, "platform", "win32")
+    monkeypatch.delenv("STARDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", raising=False)
+    monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
+    monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path))
+
+    def fake_dpapi(data: bytes, *, protect: bool) -> bytes:
+        prefix = b"DPAPI:"
+        if protect:
+            return prefix + data[::-1]
+        if not data.startswith(prefix):
+            raise OSError("not dpapi")
+        return data[len(prefix) :][::-1]
+
+    monkeypatch.setattr(raixis_auth, "_windows_session_bytes", fake_dpapi)
+
+    store = raixis_auth.default_store()
+    assert isinstance(store, FileCredentialStore)
+    assert store.path == tmp_path / "raixis_session.bin"
+    assert store.protected is True
+    assert store.legacy_plaintext_path == tmp_path / "raixis_session.json"
+
+    # Legacy plaintext session is smoothly read and migrated to encrypted .bin.
+    session = _sample_session(access_token="legacy-tok-1", refresh_token="legacy-ref-1")
+    FileCredentialStore(tmp_path / "raixis_session.json", protected=False).save(session)
+    assert (tmp_path / "raixis_session.json").is_file()
+    loaded = store.load()
+    assert loaded == session
+    assert (tmp_path / "raixis_session.bin").is_file()
+    assert b"legacy-tok-1" not in (tmp_path / "raixis_session.bin").read_bytes()
+    assert not (tmp_path / "raixis_session.json").exists()
+
+    # Clear removes both encrypted and any legacy plaintext file.
+    FileCredentialStore(tmp_path / "raixis_session.json", protected=False).save(session)
+    store.clear()
+    assert not (tmp_path / "raixis_session.bin").exists()
+    assert not (tmp_path / "raixis_session.json").exists()
+
+
+def test_win32_lock_timeout_never_runs_unlocked_refresh_and_reloads_peer_update(tmp_path, monkeypatch):
+    assert raixis_auth._WIN32_LOCK_TIMEOUT_S > raixis_auth.HTTP_TIMEOUT_S
+    store = FileCredentialStore(tmp_path / "raixis_session.json")
+    now = 1_700_000_000.0
+    store.save(_sample_session(access_token="old-tok", refresh_token="old-ref", expires_at=now - 10))
+
+    class AlwaysBusyMsvcrt:
+        LK_NBLCK = 2
+        LK_UNLCK = 0
+
+        @staticmethod
+        def locking(fd, mode, nbytes):
+            if mode == AlwaysBusyMsvcrt.LK_NBLCK:
+                raise OSError("locked by peer")
+
+    monkeypatch.setattr(raixis_auth.sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "msvcrt", AlwaysBusyMsvcrt)
+    monkeypatch.setattr(raixis_auth, "_WIN32_LOCK_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(raixis_auth.time, "sleep", lambda _s: None)
+
+    http_calls = []
+
+    def forbid_http(request: httpx.Request) -> httpx.Response:
+        http_calls.append(request)
+        return httpx.Response(200, json={"access_token": "x", "refresh_token": "y", "expires_in": 3600})
+
+    # Still expired after timeout -> raises explicit RaixisAuthError without making concurrent refresh HTTP call.
+    with pytest.raises(RaixisAuthError, match="lock timed out"):
+        refresh_saved_session(store=store, now=now, transport=httpx.MockTransport(forbid_http))
+    assert http_calls == []
+
+    # Peer finished refreshing while we waited -> timeout path reloads and returns peer's fresh token.
+    def sleep_and_peer_update(_s):
+        store.save(
+            _sample_session(access_token="peer-fresh-tok", refresh_token="peer-fresh-ref", expires_at=now + 3600)
+        )
+
+    monkeypatch.setattr(raixis_auth, "_WIN32_LOCK_TIMEOUT_S", 0.01)
+    ticks = iter([0.0, 0.001, 1.0])
+    monkeypatch.setattr(raixis_auth.time, "monotonic", lambda: next(ticks, 1.0))
+    monkeypatch.setattr(raixis_auth.time, "sleep", sleep_and_peer_update)
+
+    reloaded = refresh_saved_session(
+        store=store, now=now, failed_access_token="old-tok", transport=httpx.MockTransport(forbid_http)
+    )
+    assert reloaded.access_token == "peer-fresh-tok"
+    assert http_calls == []
+
+
+def test_refresh_writeback_rejects_logout_resurrection_and_account_switch_overwrite(tmp_path):
+    store = FileCredentialStore(tmp_path / "raixis_session.json")
+    now = 1_700_000_000.0
+
+    # 1. Store cleared (logout) while refresh HTTP was in flight -> never resurrect session.
+    store.save(_sample_session(access_token="tok-a1", refresh_token="ref-a1", expires_at=now - 10))
+
+    def logout_mid_refresh(request: httpx.Request) -> httpx.Response:
+        store.clear()
+        return httpx.Response(
+            200,
+            json={"access_token": "tok-a2", "refresh_token": "ref-a2", "expires_in": 3600},
+        )
+
+    with pytest.raises(RaixisAuthError, match="not signed in"):
+        refresh_saved_session(store=store, now=now, transport=httpx.MockTransport(logout_mid_refresh))
+    assert store.load() is None
+
+    # 2. Store switched to another account while refresh HTTP was in flight -> never overwrite Account B.
+    store.save(_sample_session(access_token="tok-a1", refresh_token="ref-a1", user_id="user-a", expires_at=now - 10))
+    account_b = _sample_session(access_token="tok-b1", refresh_token="ref-b1", user_id="user-b", expires_at=now + 3600)
+
+    def switch_account_mid_refresh(request: httpx.Request) -> httpx.Response:
+        store.save(account_b)
+        return httpx.Response(
+            200,
+            json={"access_token": "tok-a2", "refresh_token": "ref-a2", "expires_in": 3600},
+        )
+
+    res = refresh_saved_session(store=store, now=now, transport=httpx.MockTransport(switch_account_mid_refresh))
+    assert res == account_b
+    assert store.load() == account_b
+
+
+def test_logout_and_exchange_code_serialize_through_cross_process_lock(tmp_path, monkeypatch):
+    import contextlib
+
+    store = FileCredentialStore(tmp_path / "raixis_session.json")
+    lock_events: list[str] = []
+
+    @contextlib.contextmanager
+    def spy_lock(cred_store):
+        lock_events.append("enter")
+        try:
+            yield
+        finally:
+            lock_events.append("exit")
+
+    monkeypatch.setattr(raixis_auth, "_cross_process_refresh_lock", spy_lock)
+    exchange_code(
+        "code-1",
+        "verifier-1",
+        store=store,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"access_token": "t1", "refresh_token": "r1", "expires_in": 3600},
+            )
+        ),
+    )
+    assert lock_events == ["enter", "exit"]
+
+    lock_events.clear()
+    logout(
+        store=store,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"ok": True})),
+    )
+    assert lock_events == ["enter", "exit"]
+    assert store.load() is None

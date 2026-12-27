@@ -242,6 +242,21 @@ fn every_brain_example_parses() {
         }
     }
     assert!(parsed >= 15);
+    // Explicitly verify `frame.request` decodes into `BrainEvent::FrameRequest`
+    // (not `BrainEvent::Other`), forward-compatibly ignores unknown optional
+    // fields without dropping the session, and rejects missing `max_edge`.
+    let req_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 2048}});
+    assert_eq!(
+        BrainEvent::parse(&req_env.to_string()).unwrap(),
+        BrainEvent::FrameRequest(FrameRequest { max_edge: 2048 })
+    );
+    let fwd_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 2048, "reason": "small_text"}});
+    assert_eq!(
+        BrainEvent::parse(&fwd_env.to_string()).unwrap(),
+        BrainEvent::FrameRequest(FrameRequest { max_edge: 2048 })
+    );
+    let bad_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {}});
+    assert!(BrainEvent::parse(&bad_env.to_string()).is_err());
 }
 
 /// A window with a "Delete report?" dialog, as the Windows and Linux

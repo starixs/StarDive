@@ -751,8 +751,17 @@ def test_hosted_reconnect_rejects_replayed_replies():
     assert [e.kind for e in b._events({"type": "response.created", "response_id": "old"})] == ["unprompted"]
 
 
-@pytest.mark.parametrize("code,terminal", [(4401, False), (4402, True), (4503, False), (4403, True)])
-def test_hosted_expired_token_refreshes_on_next_start_but_quota_stops(peer, code, terminal):
+@pytest.mark.parametrize(
+    "code,terminal,hint",
+    [
+        (4401, False, ""),
+        (4402, True, "积分不足"),
+        (4503, False, ""),
+        (4403, True, "未开通"),
+        (4422, True, "安全审核"),
+    ],
+)
+def test_hosted_expired_token_refreshes_on_next_start_but_quota_stops(peer, code, terminal, hint):
     from websockets.frames import Close
 
     async def run():
@@ -762,8 +771,85 @@ def test_hosted_expired_token_refreshes_on_next_start_but_quota_stops(peer, code
         with pytest.raises(seed.ConnectionClosed):
             await b._receive(peer)
         assert bool(b.terminal_error) is terminal
+        if hint:
+            assert hint in (b.terminal_error or "")
 
     asyncio.run(run())
+
+
+def test_hosted_connect_refreshes_on_401_and_sets_terminal_errors(peer, monkeypatch):
+    from freefall import raixis_auth
+    from websockets.exceptions import InvalidStatus
+
+    monkeypatch.delenv("RAIXIS_ACCESS_TOKEN", raising=False)
+    monkeypatch.setattr(raixis_auth, "api_base", lambda: "https://gateway.example")
+
+    async def run_401_retry():
+        seen_headers: list[dict] = []
+
+        async def connect_once(_url, **kw):
+            seen_headers.append(kw["additional_headers"])
+            if len(seen_headers) == 1:
+                raise InvalidStatus(SimpleNamespace(status_code=401))
+            return peer
+
+        monkeypatch.setattr(seed, "_Connect", connect_once)
+        monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "stale-tok")
+        refreshed = SimpleNamespace(access_token="fresh-tok")
+        refresh_calls: list[str | None] = []
+        monkeypatch.setattr(
+            raixis_auth,
+            "refresh_saved_session",
+            lambda **kw: (refresh_calls.append(kw.get("failed_access_token")), refreshed)[1],
+        )
+
+        b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_retry")
+        peer.push("session.created")
+        await b.connect("system", [])
+        assert refresh_calls == ["stale-tok"]
+        assert seen_headers[0]["Authorization"] == "Bearer stale-tok"
+        assert seen_headers[1]["Authorization"] == "Bearer fresh-tok"
+        assert b.terminal_error is None
+        peer.push("session.closed")
+        await b.close()
+
+    asyncio.run(run_401_retry())
+
+    # Unrecoverable HTTP codes & missing token must populate terminal_error explicitly.
+    for status, hint in (
+        (401, "登录已过期"),
+        (402, "积分不足"),
+        (403, "未开通"),
+        (422, "安全审核"),
+        (429, "请求过多"),
+    ):
+
+        async def run_status(code=status, expected=hint):
+            async def fail_connect(_url, **_kw):
+                raise InvalidStatus(SimpleNamespace(status_code=code))
+
+            monkeypatch.setattr(seed, "_Connect", fail_connect)
+            monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "tok-1")
+            monkeypatch.setattr(
+                raixis_auth,
+                "refresh_saved_session",
+                lambda **_kw: SimpleNamespace(access_token="tok-2"),
+            )
+            b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_err")
+            with pytest.raises(seed.ProviderError, match=expected):
+                await b.connect("system", [])
+            assert b.terminal_error and expected in b.terminal_error
+
+        asyncio.run(run_status())
+
+    async def run_no_token():
+        monkeypatch.setattr(raixis_auth, "get_access_token", lambda: None)
+        b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_notok")
+        with pytest.raises(seed.ProviderError, match="请先登录"):
+            await b.connect("system", [])
+        assert b.terminal_error == "请先登录锐识账号"
+
+    asyncio.run(run_no_token())
 
 
 @pytest.mark.parametrize("mode", ["drive", "background"])

@@ -315,7 +315,112 @@ def test_public_read_upload_and_post_publish_verification(tmp_path):
 def test_release_workflow_has_guarded_publish_oss_job():
     wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "workflow_dispatch:" in wf
+    assert "allow_non_tag_oss:" in wf
     assert "publish-oss:" in wf
     assert "needs: [version, dmg, msi]" in wf
     assert "scripts/upload_oss.py --dir dist --public-read --verify-public" in wf
     assert "refusing to publish an unnotarized macOS DMG" in wf
+    # Both hotfix and publish-oss require a v* tag or explicit allow_non_tag_oss opt-in.
+    assert wf.count("startsWith(github.ref, 'refs/tags/v')") >= 2
+    assert wf.count("inputs.allow_non_tag_oss == true") >= 2
+
+
+def test_macos_only_publish_preserves_other_platform_channels_and_client_fallback(tmp_path):
+    from freefall import update
+
+    signer = _load_module("sign_for_channel_preserve", "scripts/sign_update_manifest.py")
+    upload_oss = _load_module("upload_oss_channel_preserve", "scripts/upload_oss.py")
+    priv_path, keys_file = _make_keypair(tmp_path)
+
+    # 1. Full multi-platform release v0.0.14 (macOS + Windows MSI).
+    dist14 = tmp_path / "dist14"
+    dist14.mkdir()
+    dmg14 = dist14 / "StarDive-macOS.dmg"
+    msi14 = dist14 / "StarDive-windows-x64.msi"
+    dmg14.write_bytes(b"dmg-0.0.14-payload" * 32)
+    msi14.write_bytes(b"msi-0.0.14-payload" * 32)
+    (dist14 / "SHA256SUMS").write_text(
+        f"{hashlib.sha256(dmg14.read_bytes()).hexdigest()}  StarDive-macOS.dmg\n"
+        f"{hashlib.sha256(msi14.read_bytes()).hexdigest()}  StarDive-windows-x64.msi\n",
+        encoding="utf-8",
+    )
+    m14 = signer.build_manifest(version="0.0.14", macos_dmg=dmg14, windows_msi=msi14, team_id="2AR7MGAGB6")
+    signer.sign_manifest(m14, priv_path, dist14, keys_file=keys_file)
+
+    # 2. Subsequent macOS-only release v0.0.26.
+    dist26 = tmp_path / "dist26"
+    dist26.mkdir()
+    dmg26 = dist26 / "StarDive-macOS.dmg"
+    dmg26.write_bytes(b"dmg-0.0.26-payload" * 32)
+    (dist26 / "SHA256SUMS").write_text(
+        f"{hashlib.sha256(dmg26.read_bytes()).hexdigest()}  StarDive-macOS.dmg\n",
+        encoding="utf-8",
+    )
+    m26 = signer.build_manifest(version="0.0.26", macos_dmg=dmg26, team_id="2AR7MGAGB6")
+    signer.sign_manifest(m26, priv_path, dist26, keys_file=keys_file)
+
+    with _MockOSS() as srv:
+        upload_oss.publish_dir(
+            dist14,
+            bucket="starixs-downloads",
+            prefix="stardive",
+            access_key_id="AK_TEST",
+            access_key_secret="SK_TEST",
+            keys_file=keys_file,
+            host_override="127.0.0.1",
+            scheme="http",
+            port=srv.port,
+            public_read=True,
+            verify_public=True,
+        )
+
+        # Without preserve_channels and without allow_platform_drop, dropping windows-x64 is refused.
+        with pytest.raises(SystemExit, match="drop platform\\(s\\) windows-x64"):
+            upload_oss.publish_dir(
+                dist26,
+                bucket="starixs-downloads",
+                prefix="stardive",
+                access_key_id="AK_TEST",
+                access_key_secret="SK_TEST",
+                keys_file=keys_file,
+                host_override="127.0.0.1",
+                scheme="http",
+                port=srv.port,
+                public_read=True,
+                preserve_channels=False,
+                allow_platform_drop=False,
+            )
+
+        # Default preserve_channels=True snapshots v0.0.14 into stardive/channels/windows-x64/ before updating root.
+        res26 = upload_oss.publish_dir(
+            dist26,
+            bucket="starixs-downloads",
+            prefix="stardive",
+            access_key_id="AK_TEST",
+            access_key_secret="SK_TEST",
+            keys_file=keys_file,
+            host_override="127.0.0.1",
+            scheme="http",
+            port=srv.port,
+            public_read=True,
+            verify_public=True,
+        )
+        assert res26["preserved_channels"] == {"windows-x64": "v0.0.14"}
+        assert "/stardive/channels/windows-x64/stardive-update.json" in srv.objects
+        assert "/stardive/channels/windows-x64/stardive-update.json.sig" in srv.objects
+
+        feed = update.Feed.loopback_direct(f"http://127.0.0.1:{srv.port}/stardive", keys_file=keys_file)
+        # macOS gets 0.0.26 directly from root.
+        mac_chk = update.check("0.0.14", "macos-arm64", feed=feed)
+        assert mac_chk["status"] == "available" and mac_chk["version"] == "0.0.26"
+
+        # Windows MSI on 0.0.13 discovers 0.0.14 via preserved channel and downloads the immutable v0.0.14 MSI.
+        win_chk = update.check("0.0.13", "windows-x64", feed=feed)
+        assert win_chk["status"] == "available" and win_chk["version"] == "0.0.14"
+        win_dl = update.download("0.0.13", tmp_path / "dl-win", "windows-x64", feed=feed)
+        assert win_dl["status"] == "downloaded"
+        assert Path(win_dl["path"]).read_bytes() == msi14.read_bytes()
+
+        # Windows MSI already on 0.0.14 gets up_to_date (never loops downloading 0.0.14).
+        win_up = update.check("0.0.14", "windows-x64", feed=feed)
+        assert win_up["status"] == "up_to_date"

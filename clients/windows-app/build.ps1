@@ -19,7 +19,7 @@ $repo = (Resolve-Path "$PSScriptRoot/../..").Path
 if (Test-Path -LiteralPath $Output) { throw "Choose a fresh output directory: $Output" }
 
 if (-not $Version) {
-    $Version = (& $HostPython -I -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path(r'$repo/pyproject.toml').read_text(encoding='utf-8'))['project']['version'])").Trim()
+    $Version = (& $HostPython -I -c 'import pathlib, sys, tomllib; print(tomllib.loads((pathlib.Path(sys.argv[1]) / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])' $repo).Trim()
     if ($LASTEXITCODE -ne 0 -or -not $Version) { throw "Could not read version from pyproject.toml" }
 }
 

@@ -17,7 +17,13 @@ from typing import TYPE_CHECKING, Literal
 from freefall.audio import local_speech
 from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.redact import error_text, redact_provider_text
-from freefall.skydive.adapters.qwen_realtime import HostedError, QwenRealtimeAdapter, direct_error, hosted_error
+from freefall.skydive.adapters.qwen_realtime import (
+    HostedError,
+    QwenRealtimeAdapter,
+    direct_error,
+    hosted_error,
+    is_fatal_hosted_error,
+)
 from freefall.skydive.arbiter import BargeInArbiter
 from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 from freefall.skydive.context import is_checkpoint_resume_phrase
@@ -195,23 +201,30 @@ class QwenDuplex:
         self._gate_max_in_flight = 16
         self._closed = False
 
-    def report_dial_failure(self, exc):
+    def report_dial_failure(self, exc, *, message: str | None = None):
         a = self.agent
-        if a._hosted and not self.connected and isinstance(exc, HostedError) and self.disconnect is None:
-            _log.warning(
-                "duplex_dial_failure exc_type=%s err=%s",
-                type(exc).__name__,
-                redact_provider_text(error_text(exc, limit=256))[:200],
-            )
+        if not a._hosted or self.disconnect is not None:
+            return
+        fatal = is_fatal_hosted_error(exc)
+        initial_hosted = not self.connected and isinstance(exc, HostedError)
+        if not (fatal or initial_hosted):
+            return
+        _log.warning(
+            "duplex_dial_failure connected=%s fatal=%s exc_type=%s err=%s",
+            self.connected,
+            fatal,
+            type(exc).__name__,
+            redact_provider_text(error_text(exc, limit=256))[:200],
+        )
 
-            # The initial handshake moved out of live_start. Preserve its terminal
-            # off/error notification without stopping a replacement session.
-            async def stop():
-                if a.s.live is a:
-                    a.backend.terminal_error = hosted_error(exc)
-                    await a.s.live_stop(disconnected=True)
+        # Preserve terminal off/error notification both on initial handshake
+        # failures and on unrecoverable mid-session auth/billing/safety refusals.
+        async def stop():
+            if a.s.live is a:
+                a.backend.terminal_error = message or hosted_error(exc)
+                await a.s.live_stop(disconnected=True)
 
-            self.disconnect = asyncio.create_task(stop())
+        self.disconnect = asyncio.create_task(stop())
 
     def allowed(self, epoch, uid):
         if self.agent.adapter._ws is not None:

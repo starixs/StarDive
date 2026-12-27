@@ -99,6 +99,81 @@ def _snapshot_memory_key(snapshot: str) -> str:
 class HostedError(ProviderError):
     """Only fixed, user-facing reasons may cross the gateway boundary."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message, status=status_code)
+        self.status_code = status_code
+
+
+_FATAL_HOSTED_HTTP_CODES = frozenset({401, 402, 403, 422})
+_FATAL_HOSTED_WS_CODES = frozenset({4401, 4402, 4403, 4422})
+
+
+def fatal_hosted_status(exc: BaseException) -> int | None:
+    """Return the normalized HTTP-like status (401/402/403/422) for unrecoverable hosted errors."""
+    if isinstance(exc, InvalidStatus):
+        code = exc.response.status_code
+        return code if code in _FATAL_HOSTED_HTTP_CODES else None
+    if isinstance(exc, ConnectionClosed) and exc.rcvd:
+        code = exc.rcvd.code
+        return code - 4000 if code in _FATAL_HOSTED_WS_CODES else None
+    if isinstance(exc, raixis_auth.RaixisAuthError):
+        if exc.status_code in _FATAL_HOSTED_HTTP_CODES:
+            return exc.status_code
+        low = str(exc).lower()
+        if "not signed in" in low or "session expired" in low:
+            return 401
+        return None
+    status = getattr(exc, "status_code", None)
+    if not isinstance(status, int) or isinstance(status, bool):
+        status = getattr(exc, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        if status in _FATAL_HOSTED_HTTP_CODES:
+            return status
+        if status in _FATAL_HOSTED_WS_CODES:
+            return status - 4000
+    if isinstance(exc, HostedError):
+        msg = str(exc)
+        if any(k in msg for k in ("积分不足", "欠费")):
+            return 402
+        if any(k in msg for k in ("登录", "未登录")):
+            return 401
+        if "未开通" in msg or "开通" in msg:
+            return 403
+        if "安全审核" in msg:
+            return 422
+    return None
+
+
+def fatal_telemetry_status(error: object) -> int | None:
+    """Return 401/402/403/422 if a realtime telemetry error code is unrecoverable in hosted mode."""
+    code = _extract_error_code(error).lower()
+    if any(k in code for k in ("4402",)):
+        return 402
+    if any(k in code for k in ("4401",)):
+        return 401
+    if any(k in code for k in ("4403",)):
+        return 403
+    if any(
+        k in code for k in ("4422", "data_inspection", "datainspection", "content_filter", "safety", "inappropriate")
+    ):
+        return 422
+    status = _refusal_status(code)
+    if status in (401, 402, 403):
+        return status
+    return None
+
+
+def is_fatal_hosted_error(exc: BaseException) -> bool:
+    return fatal_hosted_status(exc) is not None
+
+
+def hosted_error_event_code(status: int | None) -> str:
+    if status == 402:
+        return "insufficient_credits"
+    if status == 401:
+        return "auth_expired"
+    return "live_error"
+
 
 def hosted_error(exc: Exception) -> str:
     if isinstance(exc, HostedError):
@@ -117,6 +192,7 @@ def hosted_error(exc: Exception) -> str:
         401: "锐识登录已过期，请重新登录。",
         402: "锐识积分不足，请充值后恢复监听。",
         403: "请确认锐识账号已开通千问实时语音。",
+        422: "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。",
         429: "锐识实时请求过于频繁，请稍后重试。",
         500: "锐识实时服务暂不可用，请稍后重试。",
         502: "锐识实时服务暂不可用，请稍后重试。",
@@ -181,7 +257,7 @@ def _extract_error_code(error: object) -> str:
     if isinstance(error, dict):
         for key in ("code", "type"):
             val = error.get(key)
-            if isinstance(val, int) and val in (402, 429, 4402, 4429):
+            if isinstance(val, int) and val in (401, 402, 403, 422, 429, 4401, 4402, 4403, 4422, 4429):
                 return str(val)
             if isinstance(val, str) and val.strip():
                 return val.strip()[:64]
@@ -192,10 +268,15 @@ def _extract_error_code(error: object) -> str:
 
 
 def _refusal_status(code: str) -> int | None:
-    if any(k in code for k in ("throttling", "ratelimit", "rate_limit", "too_many", "429")):
+    low = code.lower()
+    if any(k in low for k in ("throttling", "ratelimit", "rate_limit", "too_many", "429")):
         return 429
-    if any(k in code for k in ("arrearage", "insufficient", "quota", "balance", "payment", "402")):
+    if any(k in low for k in ("arrearage", "insufficient", "quota", "balance", "payment", "credit", "debt", "402")):
         return 402
+    if any(k in low for k in ("invalidapikey", "authentication", "unauthorized", "invalid_api_key", "401")):
+        return 401
+    if any(k in low for k in ("accessdenied", "forbidden", "permission", "403")):
+        return 403
     return None
 
 
@@ -236,9 +317,8 @@ def realtime_error_message(error: object, *, hosted: bool = False) -> str:
 
 class GatewayRefusal(HostedError):
     def __init__(self, message: str, stage: str, status_code: int, retry_after_s: int | None = None):
-        super().__init__(message)
+        super().__init__(message, status_code=status_code)
         self.stage = stage
-        self.status_code = status_code
         self.sent = stage in ("append", "turn")
         self.recoverable_goal = True
         self.retry_after_s = retry_after_s
@@ -276,7 +356,7 @@ def _authorize(base: str, model: str, token: str) -> None:
     account = raixis_auth.fetch_account(api_base_url=base, access_token=token)
     models = account.get("realtime_models")
     if not isinstance(models, list) or not all(isinstance(m, str) for m in models) or model not in models:
-        raise HostedError("当前锐识账号未开通千问实时语音。")
+        raise HostedError("当前锐识账号未开通千问实时语音。", status_code=403)
 
 
 def _session_update(prompt: str) -> str:
@@ -469,7 +549,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if isinstance(exc, (InvalidStatus, ConnectionClosed, TimeoutError)):
                     raise ProviderError(direct_error(exc)) from None
                 raise
-            raise HostedError(hosted_error(exc)) from None
+            raise HostedError(hosted_error(exc), status_code=status if isinstance(status, int) else None) from None
 
     async def _ws_send(self, ws: ClientConnection | _ObservedSocket, raw: str | bytes) -> None:
         await ws_send_bounded(ws, raw, timeout_s=self._send_timeout_s)
@@ -543,7 +623,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             raise
         if not token:
             self._authorization = None
-            raise HostedError("请先登录锐识账号。")
+            raise HostedError("请先登录锐识账号。", status_code=401)
         can_refresh = not env_token
         while True:
             stage = "account"

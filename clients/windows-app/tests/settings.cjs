@@ -41,6 +41,7 @@ const assets=path.resolve(__dirname,"../ui");
       if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
       if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
       if(name==="set_voice_shortcut_suspended"){(window.shortcutSuspended??=[]).push(Boolean(args.suspended));return null;}
+      if(name==="open_external"){(window.externalUrls??=[]).push(String(args.url??""));return null;}
       if(!req)return;
       calls.push(req.op);
       if(/^(ark|deepseek|bailian|openai|anthropic|gemini|openrouter|openai-compatible)_(status|save|verify|remove)$/.test(req.op)){
@@ -410,6 +411,17 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#whoami");
   await page.click("#tabs button:last-child");
   assert.match(await page.innerText("#liveDisclosure"),/锐识.*阿里云千问.*音频.*所选画面.*停止.*Esc/);
+  // Transient whoami failure must reset qwenRealtime together with hostedVoice (no split UI state).
+  await page.click("#tabs button:first-child");
+  await page.evaluate(()=>{window.offline=true;});
+  await page.click("#whoami");
+  await page.click("#tabs button:last-child");
+  assert.doesNotMatch(await page.innerText("#liveDisclosure"),/阿里云千问/);
+  await page.click("#tabs button:first-child");
+  await page.evaluate(()=>{window.offline=false;});
+  await page.click("#whoami");
+  await page.click("#tabs button:last-child");
+  assert.match(await page.innerText("#liveDisclosure"),/锐识.*阿里云千问.*音频.*所选画面.*停止.*Esc/);
   assert.doesNotMatch(await page.innerText("#liveDisclosure"),/最长 5 分钟/);
   assert.equal(await page.inputValue("#idlePause"),"5");
   assert.deepEqual(await page.locator("#idlePause option").allTextContents(),["关闭","1 分钟","3 分钟","5 分钟","10 分钟"]);
@@ -677,8 +689,26 @@ const assets=path.resolve(__dirname,"../ui");
   await page.setViewportSize({width:750,height:550});
   await page.click("#checkUpdate");
   assert.equal(await page.isVisible("#applyUpdate"),true);
+  assert.equal(await page.isVisible("#updateNotesLink"),true);
+  await page.click("#updateNotesLink");
+  assert.equal(await page.evaluate(()=>window.externalUrls.at(-1)),"https://github.com/starixs/StarDive/releases/tag/v0.0.25.1");
   await page.click("#applyUpdate");
   assert.equal(await page.textContent("#appVersion"),"0.0.25.1（热更新）");
+  // Unimplemented UI language switcher stays hidden; dailyUpdates triggers silent check after >=24h without auto-applying.
+  await page.click('[data-page="0"]');
+  assert.equal(await page.isVisible("#uiLanguage"),false);
+  const checksBeforeDaily=await page.evaluate(()=>{
+    localStorage.setItem("updateLastCheck",String(Date.now()-25*3600*1000));
+    return calls.filter(x=>x==="update_check").length;
+  });
+  await page.check("#dailyUpdates");
+  await page.waitForFunction(n=>calls.filter(x=>x==="update_check").length===n+1,checksBeforeDaily);
+  assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_apply").length),1,"daily check must never auto-apply");
+  await page.uncheck("#dailyUpdates");
+  await page.check("#dailyUpdates");
+  await page.waitForTimeout(100);
+  assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_check").length),checksBeforeDaily+1,"fresh updateLastCheck must skip repeat daily check");
+  await page.uncheck("#dailyUpdates");
   assert.deepEqual(errors,[]);
   console.log("PASS memory default on, opt-out, display, deletion, clear, notes, privacy and draft reset");
   console.log("PASS Raixis-only account startup, login/logout, refresh, expiry, offline, legacy migration, voice modes, minimum layout");

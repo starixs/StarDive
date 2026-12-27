@@ -426,9 +426,13 @@ pub fn run_with_output(
                     break;
                 }
                 let now = Instant::now();
-                let mut timeout = LOCAL_SAMPLE_INTERVAL
-                    .saturating_sub(now.saturating_duration_since(last_sample))
-                    .min(Duration::from_millis(33));
+                let mut timeout = if c.has_pending_inspect() {
+                    Duration::ZERO
+                } else {
+                    LOCAL_SAMPLE_INTERVAL
+                        .saturating_sub(now.saturating_duration_since(last_sample))
+                        .min(Duration::from_millis(33))
+                };
                 if let Some(due) = pacer.next_due_in(now) {
                     timeout = timeout.min(due);
                 }
@@ -454,6 +458,27 @@ pub fn run_with_output(
                 }
                 if is_user_turn_boundary(ev.as_ref()) && pacer.note_boundary(None, false) {
                     flush_now = true;
+                }
+
+                if let Some(max_edge) = c.take_pending_inspect() {
+                    pacer.note_attempt(now);
+                    let sent = c.capture_inspect(max_edge)?;
+                    if c.stopped() {
+                        break;
+                    }
+                    if c.capture_blocked() {
+                        return Err("desktop capture refused".into());
+                    }
+                    if sent {
+                        let done = Instant::now();
+                        pacer.note_sent(done, c.last_frame_captured_at());
+                        if !pacer.has_action_boundary() {
+                            action_armed_at = None;
+                        }
+                        last = done;
+                        last_sample = done;
+                        continue;
+                    }
                 }
 
                 if flush_now {
@@ -838,7 +863,9 @@ fn wait_for_task_with_live<T: Transport>(
         }
         let before = c.results_total();
         let wall_now = Instant::now();
-        let mut timeout = if pacing_supported == Some(true) {
+        let mut timeout = if c.has_pending_inspect() {
+            Duration::ZERO
+        } else if pacing_supported == Some(true) {
             let mut t = remaining.min(LOCAL_SAMPLE_INTERVAL);
             if let Some(due) = pacer.next_due_in(wall_now) {
                 t = t.min(due);
@@ -847,7 +874,8 @@ fn wait_for_task_with_live<T: Transport>(
         } else {
             remaining.min(Duration::from_millis(100))
         };
-        if pacing_supported != Some(true)
+        if !c.has_pending_inspect()
+            && pacing_supported != Some(true)
             && let Some(next) = paint.next
         {
             // Even when due, pump once so a queued reply or stop takes priority.
@@ -898,6 +926,29 @@ fn wait_for_task_with_live<T: Transport>(
         }
         if pacing_supported == Some(true) && is_user_turn_boundary(event.as_ref()) && pacer.note_boundary(None, false) {
             flush_now = true;
+        }
+
+        if let Some(max_edge) = c.take_pending_inspect() {
+            pacer.note_attempt(wall_now);
+            let sent = c
+                .capture_inspect(max_edge)
+                .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
+            if c.stopped() {
+                return Ok(());
+            }
+            if c.capture_blocked() {
+                return Err("desktop capture refused".into());
+            }
+            if sent {
+                let done = Instant::now();
+                pacer.note_sent(done, c.last_frame_captured_at());
+                if !pacer.has_action_boundary() {
+                    action_armed_at = None;
+                }
+                last_frame = elapsed();
+                last_sample = done;
+                continue;
+            }
         }
 
         if pacing_supported != Some(false)
@@ -1024,13 +1075,30 @@ fn stay_connected<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        c.pump(remaining.min(Duration::from_millis(100)))?;
+        let wait = if c.has_pending_inspect() {
+            Duration::ZERO
+        } else {
+            remaining.min(Duration::from_millis(100))
+        };
+        c.pump(wait)?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
         let now = elapsed();
         if now >= budget {
             return Ok(());
+        }
+        if let Some(max_edge) = c.take_pending_inspect() {
+            let sent = c
+                .capture_inspect(max_edge)
+                .map_err(|e| format!("{e} (--stay refresh)"))?;
+            if c.stopped() {
+                return Ok(());
+            }
+            if sent {
+                last_frame = elapsed();
+                continue;
+            }
         }
         if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
             c.capture_once().map_err(|e| format!("{e} (--stay refresh)"))?;

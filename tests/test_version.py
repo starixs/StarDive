@@ -97,3 +97,46 @@ def test_macos_release_scope_is_limited_to_the_selected_installer_tag(tmp_path, 
         assert (
             f"  {job}:\n    name: {job}\n    needs: version\n    if: needs.version.outputs.mode == 'full'\n" in workflow
         )
+
+
+def test_bump_version_bundle_build_number_is_monotonic_and_check_passes(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bump_version", ROOT / "scripts" / "bump_version.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod.bundle_build_number("0.0.26") == "26"
+    assert mod.bundle_build_number("0.1.0") == "100"
+    assert int(mod.bundle_build_number("0.1.0")) > int(mod.bundle_build_number("0.0.99"))
+    assert int(mod.bundle_build_number("1.0.0")) > int(mod.bundle_build_number("0.99.99"))
+    assert mod.check_versions(ROOT) == []
+
+    # Synthetic repo with drifted files is caught by check_versions().
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "src/freefall").mkdir(parents=True)
+    (tmp_path / "src/freefall/__init__.py").write_text('__version__ = "0.0.26"\n', encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "StarDive 0.1.0 ![Release](https://img.shields.io/badge/Release-v0.0.22-blue)\n", encoding="utf-8"
+    )
+    (tmp_path / "app/Resources").mkdir(parents=True)
+    (tmp_path / "app/Resources/StarDive-Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleShortVersionString": "0.1.0", "CFBundleVersion": "0"})
+    )
+    problems = mod.check_versions(tmp_path)
+    assert "src/freefall/__init__.py" in problems
+    assert "README.md" in problems
+    assert "app/Resources/StarDive-Info.plist" in problems
+
+
+def test_release_workflow_guards_oss_publish_against_non_tag_dispatch():
+    workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    assert "allow_non_tag_oss:" in workflow
+    assert "default: false" in workflow
+    for job in ("hotfix", "publish-oss"):
+        m = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow)
+        assert m, f"missing {job} job"
+        block = m.group(1)
+        assert "startsWith(github.ref, 'refs/tags/v')" in block
+        assert "inputs.allow_non_tag_oss == true" in block

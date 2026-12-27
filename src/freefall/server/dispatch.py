@@ -1137,11 +1137,12 @@ class LiveStep:
         # A caret blink elsewhere need not invalidate a click. The native
         # client checks the target region and process just before posting.
         latest = session.ring.newest()
+        windows_direct_drive = bool(getattr(session, "windows_direct_ws_drive_client", False))
         mismatch = _approval_mismatch(
             self.source,
             latest,
             session.clock.now(),
-            allow_scaled_surface=session.direct_live_client,
+            allow_scaled_surface=session.direct_live_client or windows_direct_drive,
         )
         if self.after_click is not None and session.platform == "windows":
             return (
@@ -1164,6 +1165,7 @@ class LiveStep:
             mismatch == "pixels"
             and (
                 session.direct_live_client
+                or windows_direct_drive
                 or (windows_click and _windows_desktop(session) and session.click_history is not None)
                 or (windows_open and windows_desktop_open(session))
                 or (
@@ -1383,12 +1385,13 @@ class WireSink(Executor):
         else:
             # A Windows prompt can outlive the original mapping. The full-frame
             # check below validates the approved view against the latest image.
-            # A direct live client (macOS Skydive) performs native sub-millisecond
-            # pre-dispatch ROI & surface review in FinalReviewGate for click/double/drag/scroll/move;
-            # skip redundant server-side Pillow JPEG decoding only for those natively guarded verbs.
+            # A direct live client (macOS Skydive) or owner-proof Windows direct-WS
+            # Drive client performs native sub-millisecond pre-dispatch ROI & surface
+            # review in FinalReviewGate for click/double/drag/scroll/move; skip redundant
+            # server-side Pillow JPEG decoding only for those natively guarded verbs.
             skip_server_pixel_stale = bool(
                 self.live_step is not None
-                and s.direct_live_client
+                and (s.direct_live_client or getattr(s, "windows_direct_ws_drive_client", False))
                 and cmd.verb in ("click", "double", "drag", "scroll", "move")
             )
             outdated = not check_approval and not skip_server_pixel_stale and await self._stale_target(cmd, frame)

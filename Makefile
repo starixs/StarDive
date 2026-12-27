@@ -272,6 +272,7 @@ fmt: tools-python
 	$(TPY)/ruff check --fix .
 	$(TPY)/ruff format .
 	$(CARGO) fmt --manifest-path $(CLIENTS) --all
+	$(CARGO) fmt --manifest-path clients/windows-app/src-tauri/Cargo.toml --all
 
 # Lint: ruff (rules in pyproject.toml), ruff format, cargo fmt; mypy reports only.
 ci-lint: ci-style ci-types
@@ -280,6 +281,7 @@ ci-style: tools-python venv
 	$(TPY)/ruff check .
 	$(TPY)/ruff format --check .
 	$(CARGO) fmt --manifest-path $(CLIENTS) --all --check
+	$(CARGO) fmt --manifest-path clients/windows-app/src-tauri/Cargo.toml --all --check
 
 ci-types: tools-python venv
 	@n=$$($(TPY)/mypy --python-executable $(PY) 2>&1 | grep -c ': error:' || true); \
@@ -345,8 +347,11 @@ ci-deps: tools-python tools-cargo-deny
 	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip $(PIP_AUDIT_IGNORES) -r .scratch/ci/pins.txt
 	@if [ -f scripts/brain-lock.txt ]; then \
 		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORES) -r scripts/brain-lock.txt; fi
+	@if [ -f scripts/brain-lock-windows.txt ]; then \
+		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORES) -r scripts/brain-lock-windows.txt; fi
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt
 	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --manifest-path $(CLIENTS) --locked check
+	PATH="$(TOOLCHAIN_BIN):$$PATH" $(TOOLS_BIN)/cargo-deny --config clients/deny.toml --manifest-path clients/windows-app/src-tauri/Cargo.toml --locked -t $(WINDOWS_TARGET) check advisories bans sources
 
 # Workflows: actionlint, zizmor, and our policy (no pull_request_target,
 # actions pinned by commit, read-only token by default, a timeout on every

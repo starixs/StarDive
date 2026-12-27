@@ -18,13 +18,15 @@
     "Stopwatch", "Checklist", "KeyValue", "ChoiceList", "Button",
   ]);
   const LOCAL_OPS = new Set(["toggle_pause", "reset", "dismiss"]);
+  const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 
   function resolvePointer(path, data){
     if (typeof path !== "string" || !path.startsWith("/") || !data || typeof data !== "object") return undefined;
     const parts = path.slice(1).split("/").map(s => s.replace(/~1/g, "/").replace(/~0/g, "~"));
     let cur = data;
     for (const part of parts){
-      if (!cur || typeof cur !== "object" || !(part in cur)) return undefined;
+      if (!part || FORBIDDEN_KEYS.has(part)) return undefined;
+      if (!cur || typeof cur !== "object" || !Object.prototype.hasOwnProperty.call(cur, part)) return undefined;
       cur = cur[part];
     }
     return cur;
@@ -32,10 +34,18 @@
 
   function mergeData(base, patch){
     if (!patch || typeof patch !== "object" || Array.isArray(patch)) return base;
-    const out = (base && typeof base === "object" && !Array.isArray(base)) ? { ...base } : {};
+    const out = Object.create(null);
+    if (base && typeof base === "object" && !Array.isArray(base)){
+      for (const [k, v] of Object.entries(base)){
+        if (FORBIDDEN_KEYS.has(k)) continue;
+        out[k] = v;
+      }
+    }
     for (const [k, v] of Object.entries(patch)){
-      if (v && typeof v === "object" && !Array.isArray(v) && out[k] && typeof out[k] === "object" && !Array.isArray(out[k])){
-        out[k] = mergeData(out[k], v);
+      if (FORBIDDEN_KEYS.has(k)) continue;
+      if (v && typeof v === "object" && !Array.isArray(v)){
+        const prev = Object.prototype.hasOwnProperty.call(out, k) ? out[k] : null;
+        out[k] = mergeData(prev && typeof prev === "object" && !Array.isArray(prev) ? prev : Object.create(null), v);
       } else {
         out[k] = v;
       }
@@ -56,6 +66,7 @@
     if (!ctx || typeof ctx !== "object" || Array.isArray(ctx)) return undefined;
     const out = {};
     for (const [k, v] of Object.entries(ctx)){
+      if (FORBIDDEN_KEYS.has(k)) continue;
       if (v && typeof v === "object" && Object.keys(v).length === 1 && typeof v["@path"] === "string"){
         const r = resolvePointer(v["@path"], data);
         if (r !== undefined) out[k] = r;
@@ -130,7 +141,9 @@
       fallbackText: String(wire.fallback_text || ""),
       rootId,
       nodes,
-      data: wire.data && typeof wire.data === "object" ? { ...wire.data } : {},
+      data: wire.data && typeof wire.data === "object" && !Array.isArray(wire.data)
+        ? mergeData(Object.create(null), wire.data)
+        : Object.create(null),
     };
   }
 

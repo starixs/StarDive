@@ -54,6 +54,10 @@ HOTFIX_TOP_KEYS = {
 }
 HOTFIX_ASSET_KEYS = {"name", "sha256", "size"}
 MAX_HOTFIX_BYTES = 32 * 1024 * 1024  # pure-Python brain bundle is ~1-2 MB
+MAX_ARCHIVE_FILES = 2000
+MAX_ARCHIVE_MEMBER_BYTES = 16 * 1024 * 1024  # 16 MiB per extracted file
+MAX_ARCHIVE_TOTAL_BYTES = 128 * 1024 * 1024  # 128 MiB total decompressed bytes
+_EXTRACT_CHUNK_BYTES = 64 * 1024
 MAX_ACTIVE_BYTES = 64 * 1024
 MAX_PATCH_FAILURES = 2
 FORBIDDEN_SUFFIXES = frozenset({".so", ".dylib", ".pyd", ".dll", ".exe", ".com", ".bat", ".cmd", ".ps1"})
@@ -126,6 +130,19 @@ def _load_active(patch_root: Path) -> dict | None:
         if active_path.stat().st_size > MAX_ACTIVE_BYTES:
             return None
         data = json.loads(active_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _load_runtime(patch_root: Path) -> dict | None:
+    runtime_path = patch_root / "runtime.json"
+    if not runtime_path.is_file() or runtime_path.is_symlink():
+        return None
+    try:
+        if runtime_path.stat().st_size > MAX_ACTIVE_BYTES:
+            return None
+        data = json.loads(runtime_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -229,6 +246,7 @@ def parse_hotfix_manifest(raw: bytes) -> HotfixManifest:
     for k in ("published", "notes_url"):
         if not isinstance(data[k], str):
             raise UpdateError(f"{bad} ({k}).")
+    update._validate_notes_url(data["notes_url"], bad)
     deps = data["deps_sha256"]
     if not isinstance(deps, dict) or not deps:
         raise UpdateError(f"{bad} (deps_sha256).")
@@ -361,14 +379,24 @@ def extract_brain_archive(archive_path: Path, dest_dir: Path) -> int:
     dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     resolved_dest = dest_dir.resolve()
     count = 0
+    entries = 0
+    total_bytes = 0
     with tarfile.open(archive_path, "r:gz") as tf:
-        for member in tf.getmembers():
+        for member in tf:
+            entries += 1
+            if entries > MAX_ARCHIVE_FILES * 2:
+                raise UpdateError(f"Hotfix archive exceeds max entry count ({MAX_ARCHIVE_FILES * 2}).")
             if member.issym() or member.islnk() or member.isdev() or member.isfifo():
                 raise UpdateError(f"Hotfix archive contains forbidden link/special file: {member.name}")
             if member.isdir():
                 continue
             if not member.isfile():
                 raise UpdateError(f"Hotfix archive contains unsupported entry: {member.name}")
+            count += 1
+            if count > MAX_ARCHIVE_FILES:
+                raise UpdateError(f"Hotfix archive exceeds max file count ({MAX_ARCHIVE_FILES}).")
+            if member.size < 0 or member.size > MAX_ARCHIVE_MEMBER_BYTES:
+                raise UpdateError(f"Hotfix archive file exceeds size limit: {member.name}")
             rel = Path(member.name)
             if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != "freefall":
                 raise UpdateError(f"Hotfix archive contains unexpected path: {member.name}")
@@ -381,10 +409,23 @@ def extract_brain_archive(archive_path: Path, dest_dir: Path) -> int:
             src_fh = tf.extractfile(member)
             if src_fh is None:
                 raise UpdateError(f"Hotfix archive entry could not be read: {member.name}")
-            with src_fh:
-                data = src_fh.read()
-            target.write_bytes(data)
-            count += 1
+            member_bytes = 0
+            try:
+                with src_fh, target.open("wb") as out_fh:
+                    while True:
+                        chunk = src_fh.read(_EXTRACT_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        member_bytes += len(chunk)
+                        if member_bytes > MAX_ARCHIVE_MEMBER_BYTES:
+                            raise UpdateError(f"Hotfix archive file exceeds size limit: {member.name}")
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_ARCHIVE_TOTAL_BYTES:
+                            raise UpdateError("Hotfix archive exceeds total decompressed size limit.")
+                        out_fh.write(chunk)
+            except BaseException:
+                target.unlink(missing_ok=True)
+                raise
     if not (resolved_dest / "freefall" / "__init__.py").is_file():
         raise UpdateError("Hotfix archive is missing freefall/__init__.py.")
     return count
@@ -613,6 +654,7 @@ def download_and_apply(
                 "healthy": False,
             }
             _save_active(root, active_payload)
+            (root / "runtime.json").unlink(missing_ok=True)
             _prune_old_versions(versions_dir, keep=manifest.version)
             return {
                 **FoundHotfix(manifest, rel_url).as_json(current_version, plat, candidate),
@@ -641,29 +683,60 @@ def _prune_old_versions(versions_dir: Path, *, keep: str) -> None:
             shutil.rmtree(entry, ignore_errors=True)
 
 
-def record_health(patch_root: Path | None = None, *, ok: bool) -> dict:
+def record_health(patch_root: Path | None = None, *, ok: bool, patch_version: str | None = None) -> dict:
     """Record brain startup health for the active hotfix; auto-roll back after repeated failures."""
     root = patch_root or default_patch_root()
     active = _load_active(root)
+    runtime = _load_runtime(root)
     if active is None or active.get("schema") != 1:
+        if runtime is not None and runtime.get("schema") == 1 and runtime.get("rolled_back") is True:
+            (root / "runtime.json").unlink(missing_ok=True)
+            return {
+                "status": "rolled_back",
+                "from_version": runtime.get("fallback_from"),
+                "to_version": runtime.get("to_version"),
+            }
         return {"status": "none"}
+
+    active_ver = active.get("patch_version")
+    raw_failures = active.get("failures", 0)
+    failures = (
+        raw_failures if isinstance(raw_failures, int) and not isinstance(raw_failures, bool) else MAX_PATCH_FAILURES
+    )
+
     if ok:
-        if not active.get("healthy") or active.get("failures", 0) != 0:
+        if failures >= MAX_PATCH_FAILURES:
+            clear_patch(root)
+            return {
+                "status": "rolled_back",
+                "from_version": active_ver,
+                "to_version": active.get("base_version"),
+            }
+        if patch_version is not None:
+            reported = patch_version.strip()
+            if not reported or reported != active_ver:
+                return {"status": "mismatch", "version": active_ver, "reported_version": patch_version}
+        if runtime is not None and runtime.get("schema") == 1:
+            if runtime.get("fallback") is True:
+                return {"status": "fallback", "version": active_ver, "failures": failures}
+            if runtime.get("patch_version") != active_ver:
+                return {"status": "mismatch", "version": active_ver, "runtime_version": runtime.get("patch_version")}
+        if not active.get("healthy") or failures != 0:
             active["healthy"] = True
             active["failures"] = 0
             _save_active(root, active)
-        return {"status": "confirmed", "version": active.get("patch_version")}
+        return {"status": "confirmed", "version": active_ver}
+
     if active.get("healthy"):
-        return {"status": "confirmed", "version": active.get("patch_version")}
-    failures = int(active.get("failures", 0)) + 1
+        return {"status": "confirmed", "version": active_ver}
+    failures += 1
     active["failures"] = failures
     active["healthy"] = False
     if failures >= MAX_PATCH_FAILURES:
-        rolled_from = active.get("patch_version")
-        _save_active(root, active)
-        return {"status": "rolled_back", "from_version": rolled_from, "to_version": active.get("base_version")}
+        clear_patch(root)
+        return {"status": "rolled_back", "from_version": active_ver, "to_version": active.get("base_version")}
     _save_active(root, active)
-    return {"status": "watching", "failures": failures, "version": active.get("patch_version")}
+    return {"status": "watching", "failures": failures, "version": active_ver}
 
 
 def clear_patch(patch_root: Path | None = None) -> dict:
@@ -672,4 +745,5 @@ def clear_patch(patch_root: Path | None = None) -> dict:
     active_path = root / "active.json"
     existed = active_path.exists()
     active_path.unlink(missing_ok=True)
+    (root / "runtime.json").unlink(missing_ok=True)
     return {"status": "cleared" if existed else "none"}
