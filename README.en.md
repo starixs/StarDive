@@ -10,7 +10,7 @@
 
 <p align="center"><a href="https://github.com/starixs/StarDive/releases"><img src="https://img.shields.io/badge/Release-v0.0.27-1D4ED8?style=flat-square&logo=github&logoColor=white&labelColor=18181B" alt="Release v0.0.27" /></a> <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D4ED8?style=flat-square&logo=apple&logoColor=white&labelColor=18181B" alt="macOS 14+ Apple Silicon" /> <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1D4ED8?style=flat-square&logo=windows11&logoColor=white&labelColor=18181B" alt="Windows 10/11 x64" /> <a href="NOTICE.md"><img src="https://img.shields.io/badge/License-PolyForm%20NC%20%2B%20MIT-0F766E?style=flat-square&logo=opensourceinitiative&logoColor=white&labelColor=18181B" alt="License" /></a></p>
 
-<p align="center"><a href="https://www.starixs.com/downloads/stardive/en"><img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Windows-1D4ED8?style=for-the-badge&logo=apple&logoColor=white&labelColor=111827" height="34" alt="Download Desktop App" /></a> <a href="DOUBAO.zh-CN.md"><img src="https://img.shields.io/badge/Quick%20Start-Setup%20Guide-18181B?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=334155" height="34" alt="Quick Start" /></a> <a href="#community"><img src="https://img.shields.io/badge/QQ-Community-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white&labelColor=18181B" height="34" alt="QQ Community" /></a> <a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=for-the-badge&logo=github&logoColor=white&label=GitHub%20Stars&color=1D4ED8&labelColor=18181B" height="34" alt="Star on GitHub" /></a></p>
+<p align="center"><a href="https://www.starixs.com/downloads/stardive/en"><img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Windows-1D4ED8?style=for-the-badge&logo=apple&logoColor=white&labelColor=111827" height="34" alt="Download Desktop App" /></a> <a href="#quick-start"><img src="https://img.shields.io/badge/Quick%20Start-Setup%20Guide-18181B?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=334155" height="34" alt="Quick Start" /></a> <a href="#community"><img src="https://img.shields.io/badge/QQ-Community-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white&labelColor=18181B" height="34" alt="QQ Community" /></a> <a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=for-the-badge&logo=github&logoColor=white&label=GitHub%20Stars&color=1D4ED8&labelColor=18181B" height="34" alt="Star on GitHub" /></a></p>
 
 <p align="center"><sub>macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac support starting Jan 2027</sub></p>
 
@@ -69,7 +69,7 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 | **Local &amp; custom** | Native **Ollama / LM Studio / llama-server / vLLM**, any OpenAI-compatible `/v1` endpoint, and **ChatGPT via Codex CLI** | Fixed Raixis planner without local server setup |
 | **Billing** | Billed directly by your chosen provider (local models are free) | Billed in Raixis credits |
 | **Voice options** | BYOK clip mode, on-device **Qwen3-ASR / SenseVoice / local Whisper**, text, or optional Raixis live voice | **Doubao Live A/V** and **Qwen Live Voice**, with optional on-device **Qwen3-ASR / SenseVoice** |
-| **How to get** | `git clone` then `make app-adhoc` (Mac) or [Windows desktop build](clients/windows-app/README.md) | [macOS DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · [Windows EXE](https://www.starixs.com/downloads/stardive/en) |
+| **How to get** | `git clone` then `make app` (Mac, stable local signing) or [Windows desktop build](clients/windows-app/README.md) | [macOS DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) / Homebrew / One-line script · [Windows EXE](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.26) |
 | **Best for** | Developers, BYOK / Ollama users, custom endpoints &amp; contributors | Everyday users who want Mandarin voice desktop control out of the box |
 
 ---
@@ -112,33 +112,48 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 ---
 
+<a id="quick-start"></a>
 <a id="install"></a>
 
-## Download, Install &amp; Deep-Dive Guides
+## Quick Start, Install &amp; Deep-Dive Guides
 
 ### Cross-Platform Support
 
 | Platform | Entry / Artifacts | Scope &amp; Notes |
 |---|---|---|
-| **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · `StarDive.app` | Menu bar, Agent Island, live voice, linked displays &amp; native Background / Drive modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
-| **Windows 10 / 11 x64** | [Windows Desktop EXE](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, 3-step onboarding with 10s voiceprint, Background &amp; Drive modes (check main build; older 0.0.6 lacks Raixis) |
+| **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · Homebrew · One-line script · `StarDive.app` | Menu bar, Agent Island, live voice, linked displays &amp; native Background / Drive modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
+| **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.26) · [Download Page](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, 3-step onboarding with 10s voiceprint, Background &amp; Drive modes (check main build; older 0.0.6 lacks Raixis) |
 | **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); scoped Background execution from the terminal |
 
 <details open>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple-dark.svg" /><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS (Apple Silicon · macOS 14+) Setup, Source Build &amp; Migration</strong></summary>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple-dark.svg" /><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS (Apple Silicon · macOS 14+) Homebrew, One-Line Install &amp; Source Build</strong></summary>
 
 <blockquote>
 
-- **Official DMG**: drag **StarDive** to Applications, grant Screen Recording, Accessibility, and Microphone access as prompted.
-- **Source build** (Xcode CLT + Python 3.12 or 3.13, builds `app/build/StarDive.app` from `main`):
+- **Homebrew** (official release):
+
+```sh
+brew install --cask starixs/tap/stardive
+```
+
+- **One-line install** (downloads `StarDive-macOS.dmg`, verifies `SHA256SUMS`, installs to `/Applications`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/starixs/StarDive/main/docs/install.sh | sh
+# China CDN mirror:
+# curl -fsSL https://cdn.jsdelivr.net/gh/starixs/StarDive@main/docs/install.sh | sh
+```
+
+- **Manual DMG**: drag **StarDive** to Applications, grant Screen Recording, Accessibility, and Microphone access as prompted.
+- **Source build** (Xcode CLT + Python 3.12 or 3.13, builds `app/build/StarDive.app` from `main` with a stable local signing identity so macOS permissions persist across rebuilds):
 
 ```sh
 git clone https://github.com/starixs/StarDive.git && cd StarDive
-make app-adhoc && make open
+make app && make open
 ```
 
 - **Safe sandbox &amp; shortcuts**: run `open -g app/build/FixtureApp.app` to test in an isolated fixture window; press `⇧⌘Space` to invoke Agent Island (`^Space` for push-to-talk).
-- **Migration &amp; Intel Mac plan**: upgrading from `SeedDive` / `0.5.x` / `base` moves app ID and storage to `com.starixs.StarDive`; quit older services and re-authorize. **Intel Mac (macOS 14+)** adaptation begins January 2027—join via [Issues](https://github.com/starixs/StarDive/issues) or [PRs](https://github.com/starixs/StarDive/compare). Full guide: [DOUBAO.zh-CN.md](DOUBAO.zh-CN.md).
+- **Migration &amp; Intel Mac plan**: upgrading from `SeedDive` / `0.5.x` / `base` moves app ID and storage to `com.starixs.StarDive`; quit older services and re-authorize. **Intel Mac (macOS 14+)** adaptation begins January 2027—join via [Issues](https://github.com/starixs/StarDive/issues) or [PRs](https://github.com/starixs/StarDive/compare). Detailed Chinese setup &amp; diagnostics guide: [DOUBAO.zh-CN.md](DOUBAO.zh-CN.md).
 
 </blockquote>
 
