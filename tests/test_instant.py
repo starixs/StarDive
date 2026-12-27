@@ -59,6 +59,12 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("press\tcmd+t", "press", dict(keys=("cmd", "t"))),
         ("press\u00a0cmd+t", "press", dict(keys=("cmd", "t"))),
         ("press command shift t", "press", dict(keys=("cmd", "shift", "t"))),
+        # "++" ends with a literal "+" key, the same combo keys.parse_combo reads.
+        ("press cmd++", "press", dict(keys=("cmd", "+"))),
+        ("press cmd + +", "press", dict(keys=("cmd", "+"))),
+        ("press shift++", "press", dict(keys=("shift", "+"))),
+        ("press ctrl\t+\t+", "press", dict(keys=("control", "+"))),
+        ("press cmd+plus", "press", dict(keys=("cmd", "+"))),
         ("press return", "press", dict(keys=("return",))),
         ("click", "click", dict(count=1, button="left")),
         ("double click", "click", dict(count=2)),
@@ -113,6 +119,14 @@ def test_grammar_matches(text, kind, extra):
         assert getattr(m, k) == v
 
 
+@pytest.mark.parametrize("combo", ["cmd++", "cmd + +", "shift++", "cmd+plus", "ctrl+t"])
+def test_press_chords_match_the_command_parser(combo):
+    m = instant.match(f"press {combo}")
+    direct = parse_line(f"press {combo}")
+    assert isinstance(direct, Command)
+    assert m == instant.Intent("press", keys=tuple(direct.args["keys"]))
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -141,6 +155,7 @@ def test_grammar_matches(text, kind, extra):
         "type a reply to Anna",
         "type thanks, see you then",
         "press the blue button",
+        "press cmd+",  # trailing separator, not a "+" key; same as parse_combo
         "scroll down and click buy",
         "scroll down 500",
         "click the Send button",

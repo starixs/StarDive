@@ -567,11 +567,12 @@ def match(
     if verb == "press" and rest:
         chord = re.sub(r"^(the\s+)", "", rest, flags=re.I)
         chord = re.sub(r"\s(key|keys)$", "", chord, flags=re.I).strip()
-        words = chord.replace("+", " ").split()
-        if not words or len(words) > 5:
-            return None
-        keys = parse_combo("+".join(words))
-        if keys is None:
+        chord = " ".join(chord.split())
+        # "+" separates keys, and "++" ends with a literal "+" key (cmd++ is
+        # cmd and "+", as in keys.parse_combo). Splitting on "+" first lost
+        # that last key, so hand the combo to parse_combo intact.
+        keys = parse_combo(chord.replace(" ", "") if "+" in chord else "+".join(chord.split()))
+        if not keys or len(keys) > 5:
             return None
         return Intent("press", keys=tuple(keys))
 
