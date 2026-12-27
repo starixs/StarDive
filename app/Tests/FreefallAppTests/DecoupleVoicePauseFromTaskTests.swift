@@ -492,13 +492,16 @@ struct DecoupleVoicePauseFromTaskTests {
         }
         #expect(sent.contains { $0.type == EventType.inputNack })
 
-        // B) Background mode: Left Shift flagsChanged must not block pump()!
+        // B) Background mode: exempt shortcut trigger must never hold pump()!
         let bgSuite = "DecoupleVoicePauseFromTaskTests.bgNoBlock.\(UUID().uuidString)"
         let (_, _, bgClient, _, bgStore) = makeOfficialIsland(suite: bgSuite, mode: .background)
         defer { bgStore.removePersistentDomain(forName: bgSuite); bgClient.close() }
         var bgCompleted: [String] = []
         bgClient.events.commandDone = { cmd, _ in bgCompleted.append(cmd.cmd_id) }
         bgClient.exemptShortcuts = [.defaultVoiceToggle, .defaultTaskToggle]
+        bgClient.exemptReleaseCap = 5.0
+        bgClient.noteExemptShortcutTriggered(modifiersStillHeld: true)
+        #expect(!bgClient.isExemptModifierHoldActive)
         bgClient.handle(Envelope(type: EventType.commands, ts: 1, data: [
             "cmds": [["cmd_id": "bg-1", "line": "answer \"BgOK\"", "mode": "background"]]]))
         for _ in 0..<80 where bgCompleted.isEmpty {

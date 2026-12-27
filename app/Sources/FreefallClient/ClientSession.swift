@@ -3787,10 +3787,11 @@ public final class ClientSession {
     /// running foreground task, and `pump()` stays held until the modifier key
     /// releases (preventing Shift+Click) with a bounded safety cap.
     public func noteExemptShortcutTriggered(modifiersStillHeld: Bool = true) {
+        guard !closed else { return }
         pendingMuteModifierWork?.cancel()
         pendingMuteModifierWork = nil
         muteModifierSuppressedUntil = clock.now() + 2.0
-        if modifiersStillHeld {
+        if modifiersStillHeld && config.interruptsOnInput {
             exemptShortcutAwaitingModifierRelease = true
             muteModifierHoldActive = true
             exemptReleaseCapWork?.cancel()
