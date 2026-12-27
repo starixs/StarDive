@@ -2113,6 +2113,9 @@ final class AppState: ObservableObject {
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
+        if !firstLook && demo != .running {
+            reportActivationFunnel("share_selected", mode: mode.rawValue)
+        }
         if liveWanted {
             setLive(true)  // connects too when needed
         } else if wanted || !pendingText.isEmpty || demo == .running {
@@ -2553,6 +2556,9 @@ final class AppState: ObservableObject {
             let speechVendor = created.stt?.prefix { $0 != ":" }.trimmingCharacters(in: .whitespacesAndNewlines)
             self.brainReportsTranscriptionOff = !self.firstLook && speechVendor?.lowercased() == "off"
             self.rememberedTaskIDs.removeAll()
+            if !self.firstLook && self.demo != .running {
+                self.reportActivationFunnel("share_selected", mode: self.mode.rawValue)
+            }
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
             if !self.usesSeedModel || self.quietSessions || self.firstLook {
                 let queued = self.pendingText
@@ -2801,10 +2807,16 @@ final class AppState: ObservableObject {
         // playback is disabled or the mic was paused while a task finishes,
         // without starting a second system voice.
         var partialReply: String?
+        var pendingLiveVoiceTurn = false
         s.events.liveTranscript = { [weak self, weak s] line in
             guard let self, let s, self.session === s else { return }
             let listeningReady = self.live && self.liveReady
             if listeningReady { self.noteIdleVoiceActivity(force: true) }
+            if line.role == "user", listeningReady, line.final == true, line.after_reply != true,
+               !self.firstLook, self.demo != .running {
+                self.reportActivationFunnel("first_command_sent", mode: self.mode.rawValue)
+                if self.usesSkydive { pendingLiveVoiceTurn = true }
+            }
             guard (self.usesSeedRealtime || self.usesSkydive), !self.answerIsProblem else { return }
             if line.role == "user" {
                 guard listeningReady else { return }
@@ -2822,11 +2834,20 @@ final class AppState: ObservableObject {
             let isQuestion = line.kind == "question"
             self.showAnswer(line.text, question: isQuestion, options: line.options ?? [])
             partialReply = line.final == true ? nil : self.answer
+            if line.final == true, !isQuestion, self.usesSkydive, pendingLiveVoiceTurn,
+               !self.firstLook, self.demo != .running {
+                pendingLiveVoiceTurn = false
+                self.recordCompletedUserInteraction()
+            }
         }
         s.events.liveActivity = { [weak self, weak s] activity in
             guard let self, let s, self.session === s, self.live else { return }
             if self.liveReady { self.noteIdleVoiceActivity(force: true) }
             if activity.who == "user" {
+                if !activity.active, activity.manual_input != true, !self.firstLook, self.demo != .running {
+                    self.reportActivationFunnel("first_command_sent", mode: self.mode.rawValue)
+                    if self.usesSkydive { pendingLiveVoiceTurn = true }
+                }
                 if activity.active || self.usesSkydive {
                     if self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
                     if !self.questionOptions.isEmpty { self.questionOptions = [] }
@@ -4174,14 +4195,18 @@ final class AppState: ObservableObject {
             if t.state == "active" {
                 reportActivationFunnel("first_command_sent", mode: mode.rawValue)
             } else if t.state == "done" && t.needs_input != true && countedCompletedTaskKeys.insert(key).inserted {
-                completedUserTaskCount += 1
-                if usesRaixis && raixisStatus.isSignedIn && testRun == nil && completedUserTaskCount <= 3 {
-                    refreshRaixisAccount(showError: false)
-                }
+                recordCompletedUserInteraction()
             }
         }
         HistoryStore.shared.save(tasks, session: brainSession)
         demoProgress(t)
+    }
+
+    private func recordCompletedUserInteraction() {
+        completedUserTaskCount += 1
+        if usesRaixis && raixisStatus.isSignedIn && testRun == nil && completedUserTaskCount <= 3 {
+            refreshRaixisAccount(showError: false)
+        }
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
