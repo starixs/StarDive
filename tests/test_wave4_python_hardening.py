@@ -21,19 +21,19 @@ from PIL import Image
 from freefall.audio import speaker_embedding as emb
 from freefall.audio import speaker_profile as sp
 from freefall.audio.silero import SileroDetector
-from freefall.config import Config, RAIXIS_SEED, RAIXIS_SKYDIVE
+from freefall.config import Config, RAIXIS_SEED, RAIXIS_STARDIVE
 from freefall.live import qwen_direct, qwen_duplex
 from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.server import session as session_mod
 from freefall.server.session import LiveStartError, Session
-from freefall.skydive import audio_gate, eou, memory_policy
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.context import ColdMemoryStore, ContextManager
-from freefall.skydive.lazy_transport import LazyTransport
-from freefall.skydive.vision import PixelDiffTracker
+from freefall.stardive import audio_gate, eou, memory_policy
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.context import ColdMemoryStore, ContextManager
+from freefall.stardive.lazy_transport import LazyTransport
+from freefall.stardive.vision import PixelDiffTracker
 from freefall.types import Frame
 from test_lazy_transport import Peer, run_virtual
-from test_skydive_ws_window import _Peer, _Turn, _frame
+from test_stardive_ws_window import _Peer, _Turn, _frame
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -642,7 +642,7 @@ def test_p2_duplex_supersede_cancels_verification_consumes_discarded_exc_and_no_
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("live_spec, expected_path", [(RAIXIS_SKYDIVE, "skydive"), (RAIXIS_SEED, "ark")])
+@pytest.mark.parametrize("live_spec, expected_path", [(RAIXIS_STARDIVE, "stardive"), (RAIXIS_SEED, "ark")])
 def test_p2_windows_speaker_init_failure_logs_redacted_warning(monkeypatch, tmp_path, caplog, live_spec, expected_path):
     from brain_host import as_brain_host
     from freefall import raixis_auth

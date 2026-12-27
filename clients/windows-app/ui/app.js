@@ -165,15 +165,21 @@ function prefs(raw) {
     p.provider="raixis";
     p.providerModels={};
     p.providerBaseUrls={};
+    p.speech="raixis-live";
+    p.speechLanguage="";
+    p.read=false;
+    p.overlayVisible=false;
   }else if(typeof p.provider!=="string"||!Object.hasOwn(providers,p.provider))p.provider="";
-  if(p.provider!=="raixis"){
-    if(p.speech!=="whisper-local")p.speech="local";
-  }else if(!["local","local-live","whisper-local","raixis","raixis-live"].includes(p.speech)){
-    p.speech=official?"raixis-live":"local";
+  if(!official){
+    if(p.provider!=="raixis"){
+      if(p.speech!=="whisper-local")p.speech="local";
+    }else if(!["local","local-live","whisper-local","raixis","raixis-live"].includes(p.speech)){
+      p.speech="local";
+    }
   }
   if(!["qwen3-asr:0.6b","qwen3-asr:1.7b"].includes(p.asrModel))p.asrModel="sensevoice:small";
   p.micDevice=typeof p.micDevice==="string"?p.micDevice:"";
-  if(!["zh","yue","en","ja","ko"].includes(p.speechLanguage))p.speechLanguage="";
+  if(official||!["zh","yue","en","ja","ko"].includes(p.speechLanguage))p.speechLanguage="";
   delete p.gatewaySpeak;
   return p;
 }
@@ -728,9 +734,12 @@ function settings(){
   listen("cancel-recording",stopPreview);
   listen("cancel",stopPreview);
   const legacyPrefs=storedPrefs();
-  if((legacyPrefs.provider && legacyPrefs.provider!==p.provider) || (legacyPrefs.speech && legacyPrefs.speech!==p.speech) || "gatewaySpeak" in legacyPrefs){
+  if((legacyPrefs.provider && legacyPrefs.provider!==p.provider)
+     || (legacyPrefs.speech && legacyPrefs.speech!==p.speech)
+     || (official && (legacyPrefs.read || legacyPrefs.overlayVisible || legacyPrefs.speechLanguage))
+     || "gatewaySpeak" in legacyPrefs){
     delete legacyPrefs.gatewaySpeak;
-    save({...legacyPrefs,provider:p.provider,speech:p.speech});
+    save({...legacyPrefs,provider:p.provider,speech:p.speech,read:p.read,overlayVisible:p.overlayVisible,speechLanguage:p.speechLanguage});
   }
   const labels=nav.map(b=>b.textContent);
   const icons=["M3 7h10m4 0h4M3 17h4m4 0h10M13 4h4v6h-4zM7 14h4v6H7z",
@@ -763,7 +772,7 @@ function settings(){
     resetMemory();
     resetNotes();
     if(i===2&&!official&&isDirect(p.provider))keyAction("status");
-    if(i===4){refresh();memoryAction("read");notesAction("read");}
+    if(i===4){refresh();memoryAction("read");if(!official)notesAction("read");}
     if(i===6){loadVersion();syncFeedbackQr(false);}
     if(i===7){loadHistory();}
   }
@@ -775,7 +784,7 @@ function settings(){
     if(downloading)return;
     const current=++requestId, asrModel=p.asrModel;
     install.hidden=true;
-    if(!onDevice(p))return;
+    if(official||!onDevice(p))return;
     if(asrModel==="sensevoice:small"){modelNote.textContent="已内置，可离线转写。";return;}
     modelNote.textContent="正在检查本机模型…";
     try{
@@ -851,15 +860,24 @@ function settings(){
         $("providerKey").oninput();
       }
     }
+    if($("speechService"))$("speechService").hidden=official;
+    if($("speechModeRow"))$("speechModeRow").hidden=official;
+    if($("voiceOutputSection"))$("voiceOutputSection").hidden=official;
+    if($("overlayVisibleSection"))$("overlayVisibleSection").hidden=official;
+    if($("appNotesSection"))$("appNotesSection").hidden=official;
+    if($("runtimeStackInfo"))$("runtimeStackInfo").hidden=official;
+    if($("updateSectionHeading"))$("updateSectionHeading").textContent=official?"软件更新":"运行信息与更新";
+    if($("officialLicenseSection"))$("officialLicenseSection").hidden=!official;
+    if($("ossLicenseSection"))$("ossLicenseSection").hidden=official;
     voice.disabled=rate.disabled=preview.disabled=!p.read;
-    const live=continuous(p), local=onDevice(p);
+    const live=continuous(p), local=!official&&onDevice(p);
     $("speech").value=p.speech.replace(/-live$/,"");
     $("speechMode").value=live?"live":"single";
-    $("speechMode").disabled=p.provider!=="raixis"||p.speech==="whisper-local";
+    $("speechMode").disabled=official||p.provider!=="raixis"||p.speech==="whisper-local";
     $("asrModel").value=p.asrModel;
-    $("localAsr").hidden=!local;
-    $("speechSummary").textContent=(live?"连续语音 · ":"")+
-      (local?$("asrModel").selectedOptions[0].text:$("speech").selectedOptions[0].text)+"　〉";
+    $("localAsr").hidden=official||!local;
+    $("speechSummary").textContent=(official?"连续语音 · 星图锐识":(live?"连续语音 · ":"")+
+      (local?$("asrModel").selectedOptions[0].text:$("speech").selectedOptions[0].text))+"　〉";
     $("gatewayVoice").hidden=!live;
     $("personalVoice").hidden=false;
     $("speaker").value=p.speaker;
@@ -875,7 +893,7 @@ function settings(){
     }
     renderSpeakerHint();
     const auto=local&&p.asrModel!=="sensevoice:small";
-    $("languageRow").hidden=p.speech==="raixis"||(hostedVoice&&p.speech==="raixis-live")||(auto&&!live);
+    $("languageRow").hidden=official||p.speech==="raixis"||(hostedVoice&&p.speech==="raixis-live")||(auto&&!live);
     $("languageLabel").textContent=live&&(!local||auto)?"本机预览语言":"口语语言";
     $("speechHint").textContent={local:"录音留在本机。再次点麦克风结束，转写后直接执行，最长 30 秒。",
       "whisper-local":"需自行启动兼容 Whisper 的本机服务（127.0.0.1:8178）。仅单次转写，服务不可用时不会转发云端。",
@@ -949,9 +967,10 @@ function settings(){
     if(p.dailyUpdates)maybeRunDailyUpdateCheck();
   };
   if($("overlayVisible")){
-    $("overlayVisible").checked=!!p.overlayVisible;
-    Promise.resolve(invoke("set_overlay_visible",{visible:!!p.overlayVisible})).catch(()=>{});
+    $("overlayVisible").checked=!official&&!!p.overlayVisible;
+    Promise.resolve(invoke("set_overlay_visible",{visible:!official&&!!p.overlayVisible})).catch(()=>{});
     $("overlayVisible").onchange=()=>{
+      if(official){$("overlayVisible").checked=false;return;}
       p.overlayVisible=$("overlayVisible").checked;
       save(p);
       Promise.resolve(invoke("set_overlay_visible",{visible:p.overlayVisible})).catch(()=>{});
@@ -1695,6 +1714,8 @@ function settings(){
   };
   $("linkProject").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive"}).catch(()=>{});
   $("linkLicense").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive/blob/main/NOTICE.md"}).catch(()=>{});
+  $("linkOfficialSite").onclick=()=>invoke("open_external",{url:"https://www.raixis.com"}).catch(()=>{});
+  $("linkOfficialNotice").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive/blob/main/NOTICE.md"}).catch(()=>{});
   $("linkFeedbackIssue").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive/issues/new?template=bug_report.yml"}).catch(()=>{});
   let feedbackQrSynced=false, feedbackQrBusy=false;
   function setFeedbackQrStatus(text){

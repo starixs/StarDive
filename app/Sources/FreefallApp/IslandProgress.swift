@@ -11,7 +11,7 @@ enum TurnProgress: Equatable {
 extension AppState {
     var automaticIslandVoice: Bool {
         guard !voiceKeptLocal, !voiceStaysLocal, provider != "Demo" else { return false }
-        if usesSkydive { return hostedSkydive || realtimeOnWake == LiveProviders.qwenDirect }
+        if usesStarDive { return hostedStarDive || realtimeOnWake == LiveProviders.qwenDirect }
         return usesSeedModel ? usesDoubaoLive : realtimeOnWake == selectedLiveProvider
     }
 
@@ -19,7 +19,7 @@ extension AppState {
     /// continuous voice). Legacy `.ready` / `.invitation` / standalone typing
     /// windows are retired in this mode.
     var usesUnifiedIsland: Bool {
-        edition == .official || automaticIslandVoice || (usesSkydive && !voiceKeptLocal && !voiceStaysLocal)
+        edition == .official || automaticIslandVoice || (usesStarDive && !voiceKeptLocal && !voiceStaysLocal)
     }
 
     func progress(_ next: TurnProgress) {

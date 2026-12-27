@@ -28,7 +28,7 @@ struct SleepAndStartCancelTests {
         state.onboarded = true
         state.raixisStatus = .signedIn(RaixisAccount.Profile(
             email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, skydiveAvailable: true
+            realtimeAvailable: true, stardiveAvailable: true
         ))
         state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
         state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
@@ -64,7 +64,7 @@ struct SleepAndStartCancelTests {
         state.onboarded = true
         state.raixisStatus = .signedIn(RaixisAccount.Profile(
             email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, skydiveAvailable: true
+            realtimeAvailable: true, stardiveAvailable: true
         ))
         state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
         state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
@@ -116,7 +116,7 @@ struct SleepAndStartCancelTests {
             state.onboarded = true
             state.raixisStatus = .signedIn(RaixisAccount.Profile(
                 email: "u@example.com", displayName: "User", credits: 100,
-                realtimeAvailable: true, skydiveAvailable: true
+                realtimeAvailable: true, stardiveAvailable: true
             ))
             state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
             state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }

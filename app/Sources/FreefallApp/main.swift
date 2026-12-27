@@ -70,7 +70,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = main
     }
 
+    private var previousApplication: NSRunningApplication?
+    private var foregroundObserver: NSObjectProtocol?
+
+    func applicationWillFinishLaunching(_ n: Notification) {
+        app.setActivationPolicy(.prohibited)
+        let workspace = NSWorkspace.shared
+        previousApplication = workspace.frontmostApplication
+        foregroundObserver = workspace.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let other = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  other.processIdentifier != getpid() else { return }
+            self?.previousApplication = other
+        }
+    }
+
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Restore the Dock and menu before creating any windows.
+        app.setActivationPolicy(.regular)
         if AppInstallLifecycle.prepareLaunch(onMoveFailed: { [weak self] in self?.finishLaunch() }) == .terminateNow { return }
         finishLaunch()
     }
@@ -222,10 +240,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         show("onboarding", resumePermissions: resumePermissions)
     }
 
-    /// Opening StarDive again (Dock, Finder, Spotlight) opens the command box,
-    /// so it is reachable even when the menu-bar icon hides behind the notch.
+    /// Reopening from Dock or Spotlight may activate us before the delegate
+    /// callback. Show the island passively and leave typing to an explicit edit.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !state.onboarded { show("onboarding") } else { openCommandBox() }
+        if !state.onboarded {
+            show("onboarding")
+        } else {
+            // AppKit may finish activation *after* this callback. Yield only
+            // while we still own focus. Never pull it back from a third app.
+            DispatchQueue.main.async { [weak self] in
+                guard sender.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
+                      let previous = self?.previousApplication, previous.processIdentifier != getpid(),
+                      !previous.isTerminated, sender.modalWindow == nil else { return }
+                sender.yieldActivation(to: previous)
+                previous.activate()
+            }
+            island.invite()
+        }
         return false
     }
 
@@ -380,12 +411,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if !tapBindings.isEmpty {
-            shortcutTap.onLazyModifierDown = { [weak self] in
-                self?.state.session?.noteExemptModifierPrefixDown()
-            }
-            shortcutTap.onSwallowedModifierRelease = { [weak self] in
-                self?.state.session?.noteExemptModifierReleased()
-            }
             shortcutTap.setBindings(tapBindings)
             if !shortcutTap.start() {
                 let permNote = tr("需要开启「辅助功能」权限，左 Shift 全局快捷键才能生效。",
@@ -461,6 +486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ n: Notification) {
         shortcutTap.stop()
+        if let foregroundObserver { NSWorkspace.shared.notificationCenter.removeObserver(foregroundObserver) }
         if let obs = shortcutActivationObserver {
             NotificationCenter.default.removeObserver(obs)
             shortcutActivationObserver = nil
@@ -814,6 +840,7 @@ if let i = argv.firstIndex(of: "--render-catalog"), i + 1 < argv.count {
 } else {
     let delegate = AppDelegate()
     app.delegate = delegate
-    app.setActivationPolicy(.regular)
+    // Suppress AppKit’s automatic activation during finishLaunching.
+    app.setActivationPolicy(.prohibited)
     withExtendedLifetime(delegate) { app.run() }
 }

@@ -17,7 +17,7 @@ from freefall.audio.speaker_embedding import (
 )
 from freefall.audio.speaker_profile import SpeakerProfileRecord
 from freefall.audio.utterance import is_stop
-from freefall.skydive.eou import is_abort_phrase
+from freefall.stardive.eou import is_abort_phrase
 
 _log = logging.getLogger(__name__)
 

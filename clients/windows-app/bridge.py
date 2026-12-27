@@ -1877,6 +1877,8 @@ class Task:
                 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(req.get("stream")))
             ):
                 raise Failure("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台或后台模式。")
+            if is_official_build() and route[1] != "raixis-live":
+                raise Failure("官方发行版仅支持星图锐识实时语音。")
             if req["speech"] == "local-live":
                 local_model(req)
             self.live_id = req["stream"]
@@ -2222,6 +2224,8 @@ def run(req, extra=b""):
             raise Failure("无法打开锐识充值页面，请检查默认浏览器。")
         return {}
     if op == "asr_model":
+        if is_official_build():
+            raise Failure("官方发行版不提供本机离线语音模型。")
         from freefall.audio import windows_asr as asr
 
         spec = req.get("asrModel")
@@ -2291,6 +2295,8 @@ def run(req, extra=b""):
             raise Failure("当前版本不支持此 API 密钥。")
         return key_settings(req)
     if op == "notes":
+        if is_official_build():
+            raise Failure("官方发行版不支持应用备注。")
         from freefall.app_notes import AppNotes
         from freefall.server.windows_memory import clean
 
@@ -3116,6 +3122,8 @@ def filter_voice_pcm(pcm: bytes) -> bytes:
 
 
 def speech_language(req):
+    if is_official_build():
+        return ""
     code = req.get("speechLanguage")
     return code if code in ("zh", "yue", "en", "ja", "ko") else ""
 
@@ -3125,6 +3133,8 @@ def transcribe_voice(req, timeline):
     from freefall.audio.utterance import clean_transcript
     from freefall.server.windows_ui import transcribe
 
+    if is_official_build() and req.get("speech") != "raixis":
+        raise Failure("官方发行版仅支持星图锐识云端语音服务。")
     pcm = base64.b64decode(req["pcm"], validate=True)
     if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or max(map(abs, memoryview(pcm).cast("h"))) < 100:
         raise Failure("录音太短或声音太轻，请重试。")

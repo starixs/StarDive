@@ -4,7 +4,7 @@ import Foundation
 import FreefallCore
 
 /// Runtime state and lifecycle manager for declarative micro-surfaces:
-/// - At most 1 `ephemeral` surface hosted in the expanded Agent Island.
+/// - At most 1 `ephemeral` surface hosted in the corner answer card.
 /// - At most 3 `pinned` surfaces hosted in top-right non-activating corner panels.
 /// - Locally drives `Countdown`, `Stopwatch`, and `Checklist` states with zero model calls.
 final class SurfaceStore: ObservableObject {
@@ -17,6 +17,7 @@ final class SurfaceStore: ObservableObject {
         var createdAt: Double
     }
 
+    @Published var answerFrame: NSRect?
     @Published private(set) var ephemeralSurface: Entry?
     @Published private(set) var pinnedSurfaces: [Entry] = []
 

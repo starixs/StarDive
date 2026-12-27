@@ -38,6 +38,38 @@ def test_release_paths_always_select_official_even_when_unsigned():
         assert "stage_edition.py" in read(path), path
 
 
+def test_official_dmg_lock_and_smoke_strip_mlx_and_huggingface():
+    from scripts import dmg_brain
+
+    oss_pins = dmg_brain.check_target_lock("macos")
+    official_pins = dmg_brain.check_target_lock("macos-official")
+    excluded = {
+        "filelock",
+        "fsspec",
+        "hf-xet",
+        "httpcore2",
+        "httpx2",
+        "huggingface-hub",
+        "mlx",
+        "mlx-metal",
+        "mlx-qwen3-asr",
+        "pyyaml",
+        "regex",
+        "tqdm",
+        "truststore",
+    }
+    assert excluded <= set(oss_pins)
+    assert not (excluded & set(official_pins))
+    assert {"sherpa-onnx", "sherpa-onnx-core", "numpy", "packaging"} <= set(official_pins)
+
+    oss_smoke = dmg_brain.smoke_code(official=False)
+    official_smoke = dmg_brain.smoke_code(official=True)
+    assert "mlx_qwen3_asr" in oss_smoke
+    assert "import " in official_smoke and "mlx_qwen3_asr" not in official_smoke.split(";", 1)[0]
+    assert "official DMG must not ship local-ASR MLX/HF modules" in official_smoke
+    assert "official DMG must not ship MLX or HuggingFace local-ASR wheels" in read("scripts/check_dmg.sh")
+
+
 @pytest.mark.skipif(not shutil.which("make"), reason="needs make")
 def test_local_and_official_app_targets_are_distinct():
     def dry_run(target):

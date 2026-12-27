@@ -8,10 +8,10 @@ from unittest.mock import AsyncMock
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.context import CompactionPolicy, ContextManager
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.context import CompactionPolicy, ContextManager
 
-from tests.test_skydive_ws_window import _Peer, _Turn, _created, _step
+from tests.test_stardive_ws_window import _Peer, _Turn, _created, _step
 
 
 def test_live_snapshot_tags_voice_goal_as_asr_homophone_hint_but_not_text_goal():

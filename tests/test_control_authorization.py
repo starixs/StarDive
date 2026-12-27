@@ -7,7 +7,16 @@ from test_hosted_tasks import hosted, until, ASR
 
 @pytest.mark.parametrize(
     "text,match",
-    [("允许本次。", True), ("对", False), ("不要允许本次", False), ("允许本次吗", False), ("允许本次", False)],
+    [
+        ("确定，删掉吧。", True),
+        ("确定吗？", False),
+        ("确定，别删", False),
+        ("允许本次。", True),
+        ("对", False),
+        ("不要允许本次", False),
+        ("允许本次吗", False),
+        ("允许本次", False),
+    ],
 )
 def test_card_needs_live_mic_and_client_decision(monkeypatch, text, match):
     as_brain_host(monkeypatch, "macos")
@@ -20,7 +29,15 @@ def test_card_needs_live_mic_and_client_decision(monkeypatch, text, match):
             s.user_tasks.add(3)
             a = s.live
             card = asyncio.create_task(
-                s.request("id", "confirm.request", 2, confirm_id="id", cmd_id="step", summary="发送", countdown_s=10)
+                s.request(
+                    "id",
+                    "confirm.request",
+                    2,
+                    confirm_id="id",
+                    cmd_id="step",
+                    summary="删除选中的文件吗？",
+                    countdown_s=10,
+                )
             )
             await until(lambda: any(k == "confirm.request" for k, _ in messages))
             assert next(d for k, d in messages if k == "confirm.request").get("voice")
@@ -38,3 +55,21 @@ def test_card_needs_live_mic_and_client_decision(monkeypatch, text, match):
             assert a.confirmation is None
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "speech,summary,allowed",
+    [
+        ("确定，删掉吧。", "把这个文件移到废纸篓吗？", True),
+        ("确认支付！", "要付款吗？", True),
+        ("确定，删掉吧。", "要付款吗？", False),
+        ("确认支付", "要删除这个文件吗？", False),
+        ("确定吗？", "要付款吗？", False),
+        ("确定，先别删", "要删除这个文件吗？", False),
+        ("我说的是确认删除", "要删除这个文件吗？", False),
+    ],
+)
+def test_spoken_decision_is_a_complete_answer_to_this_action(speech, summary, allowed):
+    from freefall.live.spoken_decision import agrees_with
+
+    assert agrees_with(speech, summary) is allowed

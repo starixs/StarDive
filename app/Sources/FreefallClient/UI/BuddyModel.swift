@@ -60,8 +60,14 @@ public final class BuddyModel: ObservableObject {
     public struct Confirm: Equatable {
         public var id: String
         public var summary: String
+        public var question: String {
+            let action = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if action.hasSuffix("？") || action.hasSuffix("?") { return action }
+            let separator = action.last.map { ".!。！".contains($0) } == true ? "" : tr("。", ".")
+            return action + separator + tr("确定要继续吗？", " Should I continue?")
+        }
+
         public var voice: Bool = false
-        var manualOnly = false
         public var total: Double
         public var start: Double
         /// The request keeps its own deadline even while the pointer pauses the local timer.
@@ -115,7 +121,7 @@ public final class BuddyModel: ObservableObject {
         public enum CalloutTone: String, Equatable, Sendable, CaseIterable {
             case info, warn, error, ok, note
 
-            /// Recognize only the five fixed Skydive tone colors (`CALLOUT_TONE_COLORS`);
+            /// Recognize only the five fixed StarDive tone colors (`CALLOUT_TONE_COLORS`);
             /// unknown or absent values fall back to `.info` (brand accent).
             public init(wireColor: String?) {
                 switch wireColor?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -142,7 +148,7 @@ public final class BuddyModel: ObservableObject {
         /// points); nil draws anywhere.
         public var clip: [CGRect]?
         public var fade: Double = 0.8
-        /// Non-nil for Skydive callouts (`shape == "text"`), keeping `ink.clip` active.
+        /// Non-nil for StarDive callouts (`shape == "text"`), keeping `ink.clip` active.
         public var calloutTone: CalloutTone? = nil
 
         public func opacity(at t: Double) -> Double {
@@ -280,13 +286,14 @@ public final class BuddyModel: ObservableObject {
     }
 
     public func requestConfirm(id: String, summary: String, countdown: Double, voice: Bool = false,
-                               requestWindow: Double? = nil, manualOnly: Bool = false) {
+                               requestWindow: Double? = nil) {
         onNeedsDisplay?()
         let window = requestWindow.map { $0.isFinite && $0 > 0 ? $0 : max(1, countdown) }
         let total = min(max(1, countdown), window ?? .infinity)
-        confirm = Confirm(id: id, summary: summary, voice: voice, manualOnly: manualOnly, total: total, start: clock(), requestWindow: window)
+        confirm = Confirm(id: id, summary: summary, voice: voice, total: total, start: clock(), requestWindow: window)
         set(state: .waiting, text: "Waiting for you")
-        Announcer.shared.announce(Confirm.spokenPrompt(summary, remaining: total), high: true)
+        let prompt = islandMode ? confirm?.question ?? summary : Confirm.spokenPrompt(summary, remaining: total)
+        Announcer.shared.announce(prompt, high: true)
     }
 
     /// A "no" always counts. A "yes" counts only from the user: never in the
@@ -296,7 +303,8 @@ public final class BuddyModel: ObservableObject {
         let now = clock()
         // An answer can arrive before the next animation frame checks the deadline.
         let allow = approved && c.remaining(at: now) > 0
-        if allow && c.manualOnly && (source == .program || source == .voice) { return }
+        // Island questions have no click, key, accessibility or automation approval path.
+        if allow && islandMode && (!c.voice || source != .voice) { return }
         if allow {
             if let why = Self.approvalRefusal(sinceShown: now - c.start, injected: injectedReason()) {
                 onLog?("confirmation \(c.id): approval by \(source.rawValue) ignored: \(why)")
@@ -311,7 +319,7 @@ public final class BuddyModel: ObservableObject {
     }
 
     public func hoverConfirm(_ inside: Bool) {
-        guard var c = confirm, !c.manualOnly else { return }
+        guard var c = confirm else { return }
         let t = clock()
         if inside, c.hoverStart == nil { c.hoverStart = t }
         if !inside, let h = c.hoverStart { c.pausedFor += t - h; c.hoverStart = nil }

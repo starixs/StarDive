@@ -347,6 +347,8 @@ ci-deps: tools-python tools-cargo-deny
 	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip $(PIP_AUDIT_IGNORES) -r .scratch/ci/pins.txt
 	@if [ -f scripts/brain-lock.txt ]; then \
 		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORES) -r scripts/brain-lock.txt; fi
+	@if [ -f scripts/brain-lock-official.txt ]; then \
+		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORES) -r scripts/brain-lock-official.txt; fi
 	@if [ -f scripts/brain-lock-windows.txt ]; then \
 		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORES) -r scripts/brain-lock-windows.txt; fi
 	$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip -r scripts/ci/requirements-tools.txt

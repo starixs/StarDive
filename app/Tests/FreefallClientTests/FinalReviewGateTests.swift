@@ -6,7 +6,7 @@ import Testing
 
 @Suite("ClientSession FinalReviewGate Integration & 200-Round Flight-Window Preemption (Lane B Step 2)")
 struct FinalReviewGateTests {
-    @MainActor private func makeSkydiveSession(poster: RecordingPoster, overlay: OverlayController? = nil) -> ClientSession {
+    @MainActor private func makeStarDiveSession(poster: RecordingPoster, overlay: OverlayController? = nil) -> ClientSession {
         var config = SessionConfig()
         config.mode = .drive
         config.captureEnabled = false
@@ -14,9 +14,9 @@ struct FinalReviewGateTests {
         config.confirmations = false
         let session = ClientSession(config: config, overlay: overlay, poster: poster)
         session.bindOverlay()
-        session.startLive(provider: LiveProviders.raixisSkydive)
+        session.startLive(provider: LiveProviders.raixisStarDive)
         session.handle(Envelope(type: EventType.liveState, ts: 0,
-                                data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+                                data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         let map = Mapping(shotW: 1000, shotH: 1000, display: PointerDispatchTests.display)
         session.latest = map
         session.frames[1] = map
@@ -27,7 +27,7 @@ struct FinalReviewGateTests {
     @MainActor @Test("200-round flight-window preemption race yields 0/200 late clicks")
     func twoHundredRoundFlightWindowPreemptionZeroLateClicks() async {
         let poster = RecordingPoster()
-        let session = makeSkydiveSession(poster: poster)
+        let session = makeStarDiveSession(poster: poster)
         var results: [(String, Bool, String?)] = []
         session.events.commandDone = { cmd, out in
             results.append((cmd.cmd_id, out.ok, out.error))
@@ -99,7 +99,7 @@ struct FinalReviewGateTests {
     @MainActor @Test("Synchronous interrupt while worker is queued vetoes command before Executor posts")
     func workerQueueFlightRaceVetoedBeforeExecutorPost() async {
         let poster = RecordingPoster()
-        let session = makeSkydiveSession(poster: poster)
+        let session = makeStarDiveSession(poster: poster)
         var outcome: ExecOutcome?
         session.events.commandDone = { _, out in outcome = out }
 
@@ -140,7 +140,7 @@ struct FinalReviewGateTests {
     func expiredAnnotationsProduceZeroFlashDraws() async {
         let poster = RecordingPoster()
         let overlay = OverlayController()
-        let session = makeSkydiveSession(poster: poster, overlay: overlay)
+        let session = makeStarDiveSession(poster: poster, overlay: overlay)
 
         session.finalReviewGate.recordInterrupt(at: 20.0, advanceEpoch: true)
 
@@ -247,7 +247,7 @@ struct FinalReviewGateTests {
     @MainActor @Test("ClientSession enforces Gate 2 readonly_mode and Gate 5 wait elapsed_credit_ms")
     func sessionReadOnlyAndWaitCredit() async {
         let poster = RecordingPoster()
-        let session = makeSkydiveSession(poster: poster)
+        let session = makeStarDiveSession(poster: poster)
         var done: [String: ExecOutcome] = [:]
         session.events.commandDone = { cmd, out in done[cmd.cmd_id] = out }
 
@@ -291,7 +291,7 @@ struct FinalReviewGateTests {
     @MainActor @Test("ADR 0001: playback-only live.activity (interrupted=true, cancel_actions=false) never fences actions")
     func playbackOnlyLiveActivityDoesNotFenceActions() async {
         let poster = RecordingPoster()
-        let session = makeSkydiveSession(poster: poster)
+        let session = makeStarDiveSession(poster: poster)
         var outcome: ExecOutcome?
         session.events.commandDone = { _, out in outcome = out }
 
@@ -323,7 +323,7 @@ struct FinalReviewGateTests {
     @MainActor @Test("Idle takeover without nack keeps epoch aligned and preserves exact hardware timestamp")
     func idleTakeoverWithoutNackPreservesEpochAndHardwareTs() async {
         let poster = RecordingPoster()
-        let session = makeSkydiveSession(poster: poster)
+        let session = makeStarDiveSession(poster: poster)
         var outcome: ExecOutcome?
         session.events.commandDone = { _, out in outcome = out }
 
@@ -372,9 +372,9 @@ struct FinalReviewGateTests {
         config.confirmations = true
         let session = ClientSession(config: config, overlay: overlay, poster: poster)
         session.bindOverlay()
-        session.startLive(provider: LiveProviders.raixisSkydive)
+        session.startLive(provider: LiveProviders.raixisStarDive)
         session.handle(Envelope(type: EventType.liveState, ts: 0,
-                                data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+                                data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         session.readClickOutcome = { _ in .empty }
 
         let display = PointerDispatchTests.display

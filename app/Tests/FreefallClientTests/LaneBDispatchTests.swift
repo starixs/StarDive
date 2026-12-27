@@ -10,7 +10,7 @@ import Testing
     private let display = PointerDispatchTests.display
 
     private func session(_ poster: EventPoster, mode: InputMode = .drive,
-                         provider: String? = LiveProviders.raixisSkydive,
+                         provider: String? = LiveProviders.raixisStarDive,
                          confirmations: Bool = true) -> ClientSession {
         var config = SessionConfig()
         config.mode = mode
@@ -30,10 +30,8 @@ import Testing
         s.executor.stubReviewRecipient()
         s.readClickOutcome = { _ in .empty }
         s.readFocusedOutcome = { .resolved(AXTargetSnapshot(role: "AXButton", title: "取消", defaultButton: "永久删除")) }
-        let mapping = Mapping(shotW: 1280, shotH: 800, display: display)
-        s.frames[1] = mapping
-        s.latest = mapping
-        s.history.record(seq: 1, ts: s.clock.now(), changedRect: nil, grid: grid(), display: display)
+        s.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: s.clock.now(), width: 1280, height: 800,
+                                   display: display, changedRect: nil, lumaGrid: grid()))
         return s
     }
 
@@ -66,19 +64,14 @@ import Testing
     }
 
     @Test(arguments: ["click 640 400", "press return", "press cmd+delete"])
-    func pausedTypedTurnStillNeedsLocalReview(_ line: String) async throws {
+    func pausedTypedTurnCannotFallBackToLocalApproval(_ line: String) async throws {
         let poster = RecordingPoster()
         let s = session(poster, provider: nil)
-        s.sendText("删除所选项目", liveProvider: LiveProviders.raixisSkydive)
+        s.sendText("删除所选项目", liveProvider: LiveProviders.raixisStarDive)
         var shown = 0
-        s.events.confirmationShown = { _ in
-            shown += 1
-            s.overlay?.model.answerConfirm(true, source: .voice)
-            #expect(s.overlay?.model.confirm != nil)
-            s.overlay?.model.answerConfirm(false, source: .click)
-        }
+        s.events.confirmationShown = { _ in shown += 1 }
         let result = try await send(line, to: s, sensitive: true, epoch: 3)
-        #expect(shown == 1)
+        #expect(shown == 0)
         #expect(result.error == "local_ax_guard_cancelled")
         #expect(poster.log.isEmpty)
     }
@@ -91,7 +84,6 @@ import Testing
         s.readFocusedOutcome = {
             line == "press return" ? .empty : .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除"))
         }
-        s.events.confirmationShown = { _ in s.overlay?.model.answerConfirm(false) }
         let result = try await send(line, to: s)
         #expect(result.error == "local_ax_guard_cancelled")
         #expect(poster.log.isEmpty)
@@ -109,7 +101,7 @@ import Testing
 
     @Test func resumingAudioKeepsEpochUntilTheTaskReallyRetires() {
         let s = session(RecordingPoster())
-        let provider = LiveProviders.raixisSkydive
+        let provider = LiveProviders.raixisStarDive
         let gate = s.finalReviewGate
         #expect(gate.checkTemporalAndEpoch(frameTs: 0, epoch: 3).isAllowed)
         s.stopLive(keepTask: true)
@@ -162,7 +154,6 @@ import Testing
             #expect(s.lastFocus == nil)
         }
         s.readFocusedOutcome = { .timedOut }
-        s.events.confirmationShown = { _ in s.overlay?.model.answerConfirm(false) }
         let out = try await send("press return", to: s, seq: kind == "differentDisplay" ? 2 : 1)
         #expect(out.ok == (kind != "fresh"))
         #expect(poster.log.isEmpty == (kind == "fresh"))
@@ -179,19 +170,14 @@ import Testing
         s.executor.targetAlive = { $0 == current }
         s.executor.preferAX = false
         s.readAppClickOutcome = { _, _ in kind == "timeout" ? .timedOut : .empty }
-        var now = 0.0
-        s.overlay?.model.clock = { now }
-        s.overlay?.model.injectedReason = { nil }
-        var shown = 0
-        s.events.confirmationShown = { _ in
-            shown += 1
-            now = 1
-            current = ProcessIdentity(pid: current.pid, startSec: 11, startUsec: 0)
-            s.overlay?.model.answerConfirm(true, source: .click)
-        }
-        let result = try await send(kind == "shortcut" ? "press cmd+delete" : "click 640 400",
-                                    to: s, sensitive: true)
-        #expect(shown == 1)
+        let item: [String: JSONValue] = [
+            "cmd_id": "first", "line": kind == "shortcut" ? "press cmd+delete" : "click 640 400",
+            "mode": "background", "frame_seq": 1, "epoch": 0, "sensitive_intent": true, "confirm_handoff": true
+        ]
+        let first = try await sendReviewCommand(item, to: s)
+        let token = try #require(first.observed["confirm_token"])
+        current = ProcessIdentity(pid: current.pid, startSec: 11, startUsec: 0)
+        let result = try await sendReviewCommand(item, to: s, token: token)
         #expect(result.error == "stale_target")
         #expect(poster.log.isEmpty)
     }
@@ -206,7 +192,7 @@ import Testing
         capture.display = area
         capture.fullDisplay = area
         capture.secureFields = { _ in .mask([]) }
-        capture.setSkydiveSampling(true)
+        capture.setStarDiveSampling(true)
         #expect(!capture.configuration(for: area).showsCursor)
         #expect(!capture.configuration(for: area, maxEdge: 2048).showsCursor)
 
@@ -339,7 +325,6 @@ import Testing
         let poster = RecordingPoster()
         let s = session(poster)
         s.readFocusedOutcome = { .resolved(AXTargetSnapshot(role: "AXButton", title: "取消", defaultButton: "确定")) }
-        s.events.confirmationShown = { _ in s.overlay?.model.answerConfirm(false) }
         let result = try await send("press return", to: s, sensitive: true)
         #expect(result.error == "local_ax_guard_cancelled")
         #expect(poster.log.isEmpty)
@@ -364,7 +349,7 @@ import Testing
     func rejectChangedPatchBeforeDispatch(_ kind: String) async throws {
         let poster = RecordingPoster()
         let s = session(poster, mode: kind == "late" ? .background : .drive,
-                        provider: kind == "drag" ? LiveProviders.seedRealtime : LiveProviders.raixisSkydive,
+                        provider: kind == "drag" ? LiveProviders.seedRealtime : LiveProviders.raixisStarDive,
                         confirmations: kind != "no-prompts")
         let x = kind == "offset" ? 655 : 640
         let next = grid(x)

@@ -14,7 +14,7 @@ struct QwenDirectEntryTests {
         let initial = AppState(store: store, edition: .openSource)
         let expectedInitial = provider == Bailian.name ? LiveProviders.qwenDirect : LiveProviders.appDefault
         #expect(initial.selectedLiveProvider == expectedInitial)
-        #expect(initial.usesSkydive == (provider == Bailian.name))
+        #expect(initial.usesStarDive == (provider == Bailian.name))
         initial.liveProvider = LiveProviders.qwenDirect
         initial.realtimeOnWake = initial.liveProvider
 
@@ -72,9 +72,9 @@ struct QwenDirectEntryTests {
         let official = AppState(store: store, edition: .official)
         official.raixisStatus = .signedIn(RaixisAccount.Profile(
             email: "t@example.com", displayName: "Test", credits: 100,
-            realtimeAvailable: true, skydiveAvailable: true
+            realtimeAvailable: true, stardiveAvailable: true
         ))
-        #expect(official.textLiveProvider == LiveProviders.raixisSkydive)
+        #expect(official.textLiveProvider == LiveProviders.raixisStarDive)
 
         let open = AppState(store: store, edition: .openSource)
         open.provider = "Local"
@@ -89,7 +89,7 @@ struct QwenDirectEntryTests {
 
         open.provider = Bailian.name
         open.liveProvider = LiveProviders.appDefault
-        #expect(open.usesSkydive)
+        #expect(open.usesStarDive)
         #expect(!open.usesPushToTalkShortcut)
         #expect(open.selectedLiveProvider == LiveProviders.qwenDirect)
         #expect(open.textLiveProvider == LiveProviders.qwenDirect)
@@ -98,18 +98,18 @@ struct QwenDirectEntryTests {
         var shortcutRefreshes = 0
         open.shortcutsChanged = { shortcutRefreshes += 1 }
         open.voiceLocal = true
-        #expect(!open.usesSkydive)
+        #expect(!open.usesStarDive)
         #expect(open.usesPushToTalkShortcut)
         #expect(shortcutRefreshes == 1)
         open.voiceLocal = false
         #expect(shortcutRefreshes == 2)
         open.speechModel = "sensevoice:small"
-        #expect(!open.usesSkydive && open.usesPushToTalkShortcut)
+        #expect(!open.usesStarDive && open.usesPushToTalkShortcut)
         #expect(shortcutRefreshes == 3)
         open.speechModel = ""
         #expect(shortcutRefreshes == 4)
         open.brainReportsVoiceLocal = true
-        #expect(!open.usesSkydive && open.usesPushToTalkShortcut)
+        #expect(!open.usesStarDive && open.usesPushToTalkShortcut)
         #expect(shortcutRefreshes == 5)
         open.brainReportsVoiceLocal = nil
         #expect(shortcutRefreshes == 6)
@@ -124,11 +124,11 @@ struct QwenDirectEntryTests {
         #expect(open.textLiveProvider == nil)
         open.firstLook = false
 
-        var payload = InputTextAppend(text: "点击按钮", liveProvider: LiveProviders.raixisSkydive)
+        var payload = InputTextAppend(text: "点击按钮", liveProvider: LiveProviders.raixisStarDive)
         let data = try JSONEncoder().encode(payload)
         let decoded = try JSONDecoder().decode(InputTextAppend.self, from: data)
-        #expect(decoded.live_provider == LiveProviders.raixisSkydive)
-        payload = InputTextAppend(text: "重放", replay: true, liveProvider: LiveProviders.raixisSkydive)
+        #expect(decoded.live_provider == LiveProviders.raixisStarDive)
+        payload = InputTextAppend(text: "重放", replay: true, liveProvider: LiveProviders.raixisStarDive)
         #expect(payload.live_provider == nil)
     }
 }

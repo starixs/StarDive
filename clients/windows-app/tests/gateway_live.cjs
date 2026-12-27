@@ -4,8 +4,8 @@ const path=require("node:path"),assert=require("node:assert/strict");
 (async()=>{
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try{
-  for(const [provider,speech] of [["raixis","seed"],["ark","raixis-live"],
-      ["raixis","raixis-live"],["ark","seed"],["raixis","local-live"]]){
+  for(const [isOfficial,provider,speech] of [[true,"raixis","seed"],[true,"ark","raixis-live"],
+      [true,"raixis","raixis-live"],[true,"ark","seed"],[false,"raixis","local-live"]]){
    const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
    const errors=[];
    page.on("pageerror",e=>errors.push(e.message));
@@ -14,9 +14,10 @@ const path=require("node:path"),assert=require("node:assert/strict");
     if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
     return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
    });
-   await page.addInitScript(({provider,speech})=>{
+   await page.addInitScript(({isOfficial,provider,speech})=>{
     localStorage.state="处理中";
-    localStorage.prefs=JSON.stringify({provider,speech,asrModel:"qwen3-asr:1.7b",mode:"drive",micDevice:"mock-mic",speechLanguage:"zh"});
+    const key=isOfficial?"prefs":"prefs-oss";
+    localStorage[key]=JSON.stringify({provider,speech,asrModel:"qwen3-asr:1.7b",mode:"drive",micDevice:"mock-mic",speechLanguage:"zh"});
     window.captures=0;window.liveRequests=0;window.handlers={};window.panels=[];
     window.lines=[];window.stops=0;
     window.SpeechSynthesisUtterance=class{constructor(text){this.text=text;}};
@@ -36,7 +37,8 @@ const path=require("node:path"),assert=require("node:assert/strict");
     };
     window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
      if(name==="island_activity")return window.islandActive=args.active;
-     if(name==="official_build"||name==="confirmation_default")return true;
+     if(name==="official_build")return isOfficial;
+     if(name==="confirmation_default")return true;
      if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
      if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
      if(name==="island_shape"){window.bounds=args.bounds;window.radius=args.radius;}
@@ -48,7 +50,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
       return new Promise(resolve=>window.finishLive=resolve);
      }
     }}};
-   },{provider,speech});
+   },{isOfficial,provider,speech});
    await page.goto("https://island.invalid/island.html");
    const pill=page.locator(".pill");
    await page.locator("#mic").waitFor({state:"hidden"});
@@ -103,9 +105,9 @@ const path=require("node:path"),assert=require("node:assert/strict");
     assert.equal(await page.evaluate(()=>window.audioSource),"mock-mic");
     assert.equal(await page.evaluate(()=>islandActive),true);
     assert.equal(await page.evaluate(()=>"micDevice" in req),false);
-    assert.equal(await page.evaluate(()=>req.speechLanguage),"zh");
-    assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis",speech==="local-live"?speech:"raixis-live",1]);
-    if(speech==="local-live")assert.equal(await page.evaluate(()=>req.asrModel),"qwen3-asr:1.7b");
+    assert.equal(await page.evaluate(()=>req.speechLanguage),isOfficial?"":"zh");
+    assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis",(!isOfficial&&speech==="local-live")?speech:"raixis-live",1]);
+    if(!isOfficial&&speech==="local-live")assert.equal(await page.evaluate(()=>req.asrModel),"qwen3-asr:1.7b");
     assert.deepEqual(await signal(),['""',"none"]);
     await page.mouse.move(0,0);
     await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);
@@ -157,21 +159,21 @@ const path=require("node:path"),assert=require("node:assert/strict");
      });
      assert.match(await page.innerText("#caption"),/蓝色/);
      assert.deepEqual(await page.evaluate(()=>lines),[]);
-     await page.evaluate(()=>{
+     await page.evaluate((key)=>{
       window.output=options=>{
-       const oldValue=localStorage.prefs;
-       localStorage.prefs=JSON.stringify({...JSON.parse(oldValue),...options});
-       dispatchEvent(new StorageEvent("storage",{key:"prefs",oldValue,newValue:localStorage.prefs}));
+       const oldValue=localStorage[key];
+       localStorage[key]=JSON.stringify({...JSON.parse(oldValue),...options});
+       dispatchEvent(new StorageEvent("storage",{key,oldValue,newValue:localStorage[key]}));
       };
       window.report=(kind,data)=>handlers.live({payload:{stream:req.stream,kind,...data}});
       output({read:true,voiceName:"local",voiceRate:1.3});
       report("transcript",{role:"agent",final:false,text:"未确认"});
       report("turn",{state:"done"});
       report("transcript",{role:"agent",final:true,text:"已完成"});
-     });
+     },isOfficial?"prefs":"prefs-oss");
      assert.deepEqual(await page.evaluate(()=>lines),[]);
      await page.evaluate(()=>{report("turn",{state:"done"});report("turn",{state:"done"});});
-     assert.deepEqual(await page.evaluate(()=>lines),[["已完成","local",1.3]]);
+     assert.deepEqual(await page.evaluate(()=>lines),isOfficial?[]:[["已完成","local",1.3]]);
      await page.evaluate(()=>{
       report("interrupted");
       report("transcript",{role:"agent",final:true,text:"过期回复"});
@@ -186,7 +188,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      });
      assert.match(await page.innerText("#caption"),/只显示文字/);
      assert.deepEqual(await page.evaluate(()=>[lines,stops,panels.includes("stop")]),
-       [[["已完成","local",1.3],["请补充","local",.8]],2,false]);
+       [isOfficial?[]:[["已完成","local",1.3],["请补充","local",.8]],isOfficial?0:2,false]);
      await page.evaluate(()=>{
       for(const m of [{kind:"transcript",role:"user",final:true,text:"下一句"},{kind:"turn",state:"done"}])
        handlers.live({payload:{stream:req.stream,...m}});
@@ -267,12 +269,12 @@ const path=require("node:path"),assert=require("node:assert/strict");
      handlers.confirm_request({payload:oldCard});
    });
    assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden),true);
-   await page.evaluate(()=>{
-     const oldValue=localStorage.prefs;
-     localStorage.prefs=JSON.stringify({...JSON.parse(oldValue),overlayVisible:true,voiceShortcut:"Ctrl+Alt+V"});
-     dispatchEvent(new StorageEvent("storage",{key:"prefs",oldValue,newValue:localStorage.prefs}));
-   });
-   await page.waitForFunction(()=>window.overlayCalls.at(-1)===true&&window.shortcutCalls.at(-1)==="Ctrl+Alt+V");
+   await page.evaluate((key)=>{
+     const oldValue=localStorage[key];
+     localStorage[key]=JSON.stringify({...JSON.parse(oldValue),overlayVisible:true,voiceShortcut:"Ctrl+Alt+V"});
+     dispatchEvent(new StorageEvent("storage",{key,oldValue,newValue:localStorage[key]}));
+   },isOfficial?"prefs":"prefs-oss");
+   await page.waitForFunction(expectOverlay=>window.overlayCalls.at(-1)===expectOverlay&&window.shortcutCalls.at(-1)==="Ctrl+Alt+V",!isOfficial);
    assert.equal(await page.evaluate(()=>panels.includes("stop")),false,"overlayVisible and voiceShortcut must not stop an active live call");
    await page.evaluate(()=>handlers["voice-toggle"]());
    assert.equal(await page.evaluate(()=>panels.includes("stop")),true,"second voice-toggle must stop active live call");

@@ -119,11 +119,11 @@ def test_windows_ws_20ms_fastbrain_wires_audio_gate_speaker_lock_and_decouples_w
 
     from freefall.audio import speaker_embedding as spk
     from freefall.audio.speaker_profile import MacSpeakerProfileStore, MemoryProfileBackend
-    from freefall.config import ARK_SEED, Config, RAIXIS_SEED, RAIXIS_SKYDIVE
+    from freefall.config import ARK_SEED, Config, RAIXIS_SEED, RAIXIS_STARDIVE
     from freefall.live.speaker_lock import SpeakerExecutionLock
     from freefall.server.dispatch import WireGate
     from freefall.server.session import HEADER, Session
-    from freefall.skydive.audio_gate import AudioGate
+    from freefall.stardive.audio_gate import AudioGate
     from test_lazy_transport import Peer
     from test_qwen_direct_session import _jpeg, _pcm24k_tone
 
@@ -159,7 +159,7 @@ def test_windows_ws_20ms_fastbrain_wires_audio_gate_speaker_lock_and_decouples_w
 
         peer = Peer()
         dial = AsyncMock(return_value=peer)
-        monkeypatch.setattr("freefall.skydive.adapters.qwen_realtime.ws_connect", dial)
+        monkeypatch.setattr("freefall.stardive.adapters.qwen_realtime.ws_connect", dial)
         monkeypatch.setattr(Config, "api_key", lambda self, vendor: "offline")
         monkeypatch.setattr(
             "freefall.server.session.Session._make_windows_audio_gate",
@@ -207,7 +207,7 @@ def test_windows_ws_20ms_fastbrain_wires_audio_gate_speaker_lock_and_decouples_w
         finally:
             await s.close()
 
-    asyncio.run(_check_provider(RAIXIS_SEED, RAIXIS_SKYDIVE))
+    asyncio.run(_check_provider(RAIXIS_SEED, RAIXIS_STARDIVE))
     asyncio.run(_check_provider(ARK_SEED, "qwen-direct:qwen3.8-omni-flash-realtime"))
     # Without owner_proof, stream_audio_live_client stays False.
     s_unverified = Session(Config(provider=ARK_SEED, decider="local", stt="none"))

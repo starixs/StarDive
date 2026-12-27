@@ -18,17 +18,15 @@ struct ConfirmHandoffAndSendGateTests {
         config.confirmations = true
         let s = ClientSession(config: config, overlay: OverlayController(), poster: poster)
         s.bindOverlay()
-        s.startLive(provider: LiveProviders.raixisSkydive)
+        s.startLive(provider: LiveProviders.raixisStarDive)
         s.handle(Envelope(type: EventType.liveState, ts: 0,
-                          data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+                          data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         let endpoint = ScreenEndpoint(id: display.id, rect: CGRect(x: 0, y: 0, width: display.widthPt,
                                                                     height: display.heightPt), scale: 1)
         s.inventory = { DisplayTopology([endpoint], main: endpoint.id) }
         s.executor.stubReviewRecipient()
-        let mapping = Mapping(shotW: 1280, shotH: 800, display: display)
-        s.frames[1] = mapping
-        s.latest = mapping
-        s.history.record(seq: 1, ts: s.clock.now(), changedRect: nil, display: display)
+        s.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: s.clock.now(), width: 1280, height: 800,
+                                   display: display, changedRect: nil))
         return s
     }
 
@@ -39,6 +37,43 @@ struct ConfirmHandoffAndSendGateTests {
         let deadline = ContinuousClock.now + .seconds(2)
         while result == nil && ContinuousClock.now < deadline { await Task.yield() }
         return try #require(result)
+    }
+
+    @Test(arguments: [true, false])
+    func noLocalApprovalFallback(island: Bool) async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        s.overlay?.islandMode = island
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除")) }
+        var shown = 0
+        s.events.confirmationShown = { _ in
+            shown += 1
+            s.overlay?.model.answerConfirm(false)
+        }
+        let out = try await send([
+            "cmd_id": "no_handoff", "line": "click 640 400", "mode": "drive", "frame_seq": 1,
+        ], to: s)
+        #expect(shown == 0 && s.overlay?.model.confirm == nil)
+        #expect(out.error == "local_ax_guard_cancelled")
+        #expect(out.observed["posted"] == "0" && out.observed["confirm_token"] == nil)
+        #expect(poster.log.isEmpty)
+    }
+
+    @Test func newQuestionRetiresPreviousApproval() async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        s.overlay?.islandMode = true
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除")) }
+        let first = try await send([
+            "cmd_id": "one", "line": "click 640 400", "mode": "drive", "frame_seq": 1, "confirm_handoff": true,
+        ], to: s)
+        let token = try #require(first.observed["confirm_token"])
+        s.confirm(ConfirmRequest(confirmID: "other", cmdID: "other", summary: "清空废纸篓吗？", countdown: 10))
+        let late = try await send([
+            "cmd_id": "late", "line": "click 640 400", "mode": "drive", "frame_seq": 1, "confirm_token": .string(token),
+        ], to: s)
+        #expect(late.error == "stale_target")
+        #expect(poster.log.isEmpty)
     }
 
     @Test("Send shortcuts match Cmd/Ctrl+Return while Option+Return and plain Return do not")

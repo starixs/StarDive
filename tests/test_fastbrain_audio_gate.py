@@ -4,7 +4,7 @@ import struct
 import pytest
 
 from freefall.audio.silero import SileroDetector
-from freefall.skydive.audio_gate import AudioGate
+from freefall.stardive.audio_gate import AudioGate
 
 QUIET = bytes(640)
 
@@ -115,11 +115,11 @@ def test_voice_fixtures_with_fan(tmp_path):
     assert len(paths) >= 14
     noise = np.frombuffer(fan(6), "<i2").astype("i")
     detectors = [SileroDetector(tmp_path / "missing")]
-    if os.getenv("SKYDIVE_SILERO_ONNX") or os.getenv("SKYDIVE_FIRERED_VAD_DIR"):
+    if os.getenv("STARDIVE_SILERO_ONNX") or os.getenv("STARDIVE_FIRERED_VAD_DIR"):
         detectors.append(SileroDetector())
         detector = detectors[-1]
         assert detector.available, detector.reason
-        if os.getenv("SKYDIVE_FIRERED_VAD_DIR"):
+        if os.getenv("STARDIVE_FIRERED_VAD_DIR"):
             assert detector.backend == "firered", detector.reason
         pcm, _ = read_wav(paths[0])
         voice = np.frombuffer(pcm, "<i2").astype("i")
@@ -196,8 +196,8 @@ def test_firered_packet_boundaries_reset_and_fallback(monkeypatch, tmp_path):
     from freefall.audio.firered_vad import _fbank
 
     monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path))
-    monkeypatch.setenv("SKYDIVE_FIRERED_VAD_DIR", str(tmp_path / "missing"))
-    monkeypatch.delenv("SKYDIVE_SILERO_ONNX", raising=False)
+    monkeypatch.setenv("STARDIVE_FIRERED_VAD_DIR", str(tmp_path / "missing"))
+    monkeypatch.delenv("STARDIVE_SILERO_ONNX", raising=False)
     directory = emb.model_dir(tmp_path)
     directory.mkdir()
     stats = b'{"means":[0],"inv_stddevs":[1]}'

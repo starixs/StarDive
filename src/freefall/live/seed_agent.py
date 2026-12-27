@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from . import spoken_decision
 from .. import __version__, draw
 from ..audio.utterance import is_stop
 from ..audio.voice import INTENT_COMPLETE
@@ -604,13 +605,11 @@ class SeedRealtimeAgent(LiveAgent):
         self._approval_mic = None
         self.hosted.clear()
         self._answered_control = True
-        if text.strip().rstrip("。.!！").lower() in {"拒绝", "取消", "不允许", "reject"}:
+        if spoken_decision.declined(text):
             s.resolve(key, False)
             return
-        pattern = (
-            r"(允许本次|allow once|确认)[。.!！]?" if key.startswith("local-") else r"(允许本次|allow once)[。.!！]?"
-        )
-        if not start or not (match := re.fullmatch(pattern, text.strip().lower())):
+        phrase = spoken_decision.affirmative(text)
+        if not start or not phrase:
             return
         item, seq = start
         if (
@@ -630,7 +629,7 @@ class SeedRealtimeAgent(LiveAgent):
             return
         # Never approve on the brain. The client still needs this exact visible
         # card and a post-settle live microphone packet, and makes the decision.
-        await s.emit("live.transcript", role="user", final=True, text=match[1], confirm_id=key, audio_seq=seq)
+        await s.emit("live.transcript", role="user", final=True, text=phrase, confirm_id=key, audio_seq=seq)
 
     def _observe(self, kind: str) -> None:
         self.timing.observe(kind)

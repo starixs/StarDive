@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from PIL import Image, ImageChops
 
-from ..config import RAIXIS_SKYDIVE
+from ..config import RAIXIS_STARDIVE
 from ..live.seed_view import SeedView, same_scene
 from ..raixis_auth import is_raixis_provider
 
@@ -66,7 +66,7 @@ def windows_private_click_session(session: Session) -> bool:
         and "input.private_click" in session.capabilities
         and not session.direct_live_client
         and live is not None
-        and getattr(live, "spec", None) == RAIXIS_SKYDIVE
+        and getattr(live, "spec", None) == RAIXIS_STARDIVE
         and not getattr(live, "_closed", False)
         and not (cancel_event is not None and cancel_event.is_set())
         and is_raixis_provider(session.cfg.provider)

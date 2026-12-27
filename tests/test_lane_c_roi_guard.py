@@ -26,13 +26,13 @@ from PIL import Image, ImageDraw
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.roi_guard import (
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.roi_guard import (
     ROIGuardResult,
     check_frame_roi_mutation,
     check_tile_grid_roi_mutation,
 )
-from freefall.skydive.vision import (
+from freefall.stardive.vision import (
     TILE_GRID_COLS,
     TILE_GRID_ROWS,
     TileDiffDetector,
@@ -403,7 +403,7 @@ def test_qwen_direct_pre_click_roi_guard_uses_zero_decode_grid_and_blocks_20x20_
         s.ring.push(newer_frame)
         agent = s.live = QwenDirectLiveAgent(s, adapter=_NoopAdapter())
 
-        from freefall.skydive.dsl import ActionCommand
+        from freefall.stardive.dsl import ActionCommand
 
         def _forbid_decode(*args, **kwargs):
             raise AssertionError("pre-click ROI guard must not decode JPEGs when tile_grid_rgb is present")

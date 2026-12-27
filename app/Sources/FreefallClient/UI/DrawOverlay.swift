@@ -27,6 +27,24 @@ public final class DrawingStore: ObservableObject {
 
     public var items: [DrawItem] { board.items }
 
+    // A question, approval or recovery card temporarily owns the same reading
+    // position. Preserve the answer and its lifetime without invisible hit targets.
+    @Published public private(set) var readingCovered = false
+    var visibleItems: [DrawItem] {
+        readingCovered ? items.filter { !$0.isReadingAnswer } : items
+    }
+
+    public func setReadingCovered(_ covered: Bool) {
+        guard readingCovered != covered else { return }
+        readingCovered = covered
+        if covered {
+            for item in items where item.isReadingAnswer {
+                cardFrames[item.id] = nil
+                if hover == item.id { hover = nil }
+            }
+        }
+    }
+
     /// Add a drawing. Throws `draw_limit` (too many kept or on screen) or `draw_paused`.
     public func add(_ item: DrawItem, element: AXNode? = nil) throws {
         if paused { throw DrawError.limit("draw_paused: the user turned drawing off") }
@@ -365,7 +383,7 @@ public final class DrawOverlayController {
     /// One frame (main thread, 60 Hz).
     func step(pointer: CGPoint, now t: Double) {
         store.tick(t)
-        let items = store.items
+        let items = store.visibleItems
         let hit = items.isEmpty ? nil : DrawHitTest.hit(pointer, items: items, cards: store.cardFrames, hover: store.hover,
                                                         time: t, bounds: bounds(for:))
         let hover: String? = { if case .shape(let i)? = hit { return i }; if case .close(let i)? = hit { return i }; return nil }()
@@ -397,7 +415,7 @@ public final class DrawOverlayController {
             return false
         }
         let p = Displays.pointer
-        guard let hit = DrawHitTest.hit(p, items: store.items, cards: store.cardFrames, hover: store.hover, time: store.now,
+        guard let hit = DrawHitTest.hit(p, items: store.visibleItems, cards: store.cardFrames, hover: store.hover, time: store.now,
                                         bounds: bounds(for:)) else { return false }
         let right = e.type == .rightMouseDown || e.modifierFlags.contains(.control)
         switch hit {
@@ -512,7 +530,7 @@ struct DrawLayerView: View {
     weak var controller: DrawOverlayController?
 
     var body: some View {
-        DrawLayerContent(items: store.items.filter { touches($0) }, time: store.now, bounds: bounds, hover: store.hover,
+        DrawLayerContent(items: store.visibleItems.filter { touches($0) }, time: store.now, bounds: bounds, hover: store.hover,
                          pointer: Displays.pointer,
                          onDismiss: { [weak store] id in store?.dismiss(id: id) },
                          onCardFrame: { [weak store] id, r in store?.cardFrames[id] = r })

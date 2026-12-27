@@ -19,17 +19,17 @@ from PIL import Image
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import Session
-from freefall.skydive import context as ctx_mod
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.context import (
+from freefall.stardive import context as ctx_mod
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.context import (
     ColdMemoryStore,
     CompactionPolicy,
     ContextManager,
     load_or_create_local_key,
     sanitize_memory_text,
 )
-from freefall.skydive.vision import scale_frame
+from freefall.stardive.vision import scale_frame
 
 
 def _jpeg(w: int = 320, h: int = 200, color=(200, 210, 220)) -> bytes:
@@ -70,10 +70,10 @@ def _table_counts(db: sqlite3.Connection) -> dict[str, int]:
 
 
 def test_memory_set_empty_revokes_qwen_direct_and_clears_four_sqlite_tables(tmp_path, monkeypatch):
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: bytes(32))
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: bytes(32))
 
     async def run():
-        db_path = tmp_path / "skydive_memory.sqlite"
+        db_path = tmp_path / "stardive_memory.sqlite"
         ws = _FakeWS()
         s = Session(Config(stt="none"), ws)
         s.mode = "drive"
@@ -160,7 +160,7 @@ def test_memory_set_empty_revokes_qwen_direct_and_clears_four_sqlite_tables(tmp_
     asyncio.run(run())
 
 
-def test_sensitive_credentials_never_persist_in_skydive_memory_or_sqlite():
+def test_sensitive_credentials_never_persist_in_stardive_memory_or_sqlite():
     samples = [
         ("密码是 MyS3cret!99", "MyS3cret!99"),
         ("密码: Abc!9876", "Abc!9876"),
@@ -209,13 +209,13 @@ def test_sensitive_credentials_never_persist_in_skydive_memory_or_sqlite():
         ensure_ascii=False,
     )
     for forbidden in ("MyPass!42", "token_abcdef1234567890", "992811", "Hunter2!99"):
-        assert forbidden not in dumped, f"secret {forbidden!r} leaked into Skydive memory/SQLite"
+        assert forbidden not in dumped, f"secret {forbidden!r} leaked into StarDive memory/SQLite"
     assert "湖心厅" in dumped
     store.close()
 
 
 def test_local_key_uses_macos_keychain_migrates_legacy_file_and_writes_atomic_0600(tmp_path, monkeypatch):
-    monkeypatch.delenv("SKYDIVE_MEMORY_KEY", raising=False)
+    monkeypatch.delenv("STARDIVE_MEMORY_KEY", raising=False)
     monkeypatch.setenv("FREEFALL_KEYCHAIN_SERVICE", "com.starixs.StarDive.test")
     fake_home = tmp_path / "home"
     fake_home.mkdir()
@@ -245,10 +245,10 @@ def test_local_key_uses_macos_keychain_migrates_legacy_file_and_writes_atomic_06
 
     monkeypatch.setattr(ctx_mod, "_run_security", fake_security)
 
-    # 1. Fresh macOS setup stores key in Keychain and creates NO plaintext .skydive_mem.key file.
+    # 1. Fresh macOS setup stores key in Keychain and creates NO plaintext .stardive_mem.key file.
     key1 = load_or_create_local_key()
     assert len(key1) == 32
-    legacy = fake_home / ".local" / "share" / "stardive" / ".skydive_mem.key"
+    legacy = fake_home / ".local" / "share" / "stardive" / ".stardive_mem.key"
     assert not legacy.exists()
     assert load_or_create_local_key() == key1
     b64_key1 = base64.b64encode(key1).decode("ascii")

@@ -41,12 +41,12 @@ extension SettingsView {
             label: tr("连续语音模式", "Voice mode"),
             options: [(LiveProviders.appDefault, tr("标准", "Standard")), (LiveProviders.qwenDirect, tr("多步任务", "Multi-step tasks"))],
             selection: Binding(
-                get: { state.usesSkydive ? LiveProviders.qwenDirect : LiveProviders.appDefault },
+                get: { state.usesStarDive ? LiveProviders.qwenDirect : LiveProviders.appDefault },
                 set: { next in
-                    let skydive = next == LiveProviders.qwenDirect
-                    guard state.canChooseSkydive, state.usesSkydive != skydive else { return }
+                    let stardive = next == LiveProviders.qwenDirect
+                    guard state.canChooseStarDive, state.usesStarDive != stardive else { return }
                     if state.usesArk {
-                        state.skydiveForArk = skydive
+                        state.stardiveForArk = stardive
                     } else {
                         let wakeEnabled = state.realtimeOnWake == state.selectedLiveProvider
                         state.liveProvider = next
@@ -64,13 +64,13 @@ extension SettingsView {
     }
 
     var accountVoiceTitle: String {
-        if state.hostedSkydive { return tr("千问实时语音", "Qwen Live") }
+        if state.hostedStarDive { return tr("千问实时语音", "Qwen Live") }
         return state.hostedVoice ? tr("实时音视频", "Live A/V") : tr("按句发送", "Send on pause")
     }
 
     @ViewBuilder private var voiceMode: some View {
         PreferenceGroup(tr("连续语音模式", "Voice mode"), icon: "waveform.and.mic") {
-            if state.canChooseSkydive {
+            if state.canChooseStarDive {
                 if state.provider != Bailian.name {
                     liveEnginePicker.disabled(voiceBusy)
                 }
@@ -79,10 +79,10 @@ extension SettingsView {
                         Text(verbatim: id).font(T.mono)
                     }
                 }
-                if state.usesSkydive || state.provider == Bailian.name {
+                if state.usesStarDive || state.provider == Bailian.name {
                     PreferenceHint(tr("千问会接收语音和共享画面。助手会按你选择的操作模式逐步检查结果，你可以随时打断或改口。",
                                       "Qwen receives your voice and shared screen. StarDive follows your control mode and checks each step. You can interrupt or change your request."))
-                    SkydiveControls(state: state, busy: voiceBusy)
+                    StarDiveControls(state: state, busy: voiceBusy)
                 } else {
                     PreferenceHint(tr("标准模式沿用当前的语音设置。选择「多步任务」后，可以用千问连续操作、检查结果，也能中途改口。桌面模型保持不变。",
                                       "Standard keeps your voice settings. Choose Multi-step tasks to use Qwen and check each step. You can interrupt at any time. Your desktop model stays the same."))
@@ -162,25 +162,25 @@ extension SettingsView {
                 state.speakerProfile.refresh()
             }
         let isOfficial = RaixisAccount.isRaixisOnly(edition: state.edition)
-        PreferenceGroup(isOfficial ? tr("语音识别", "Speech recognition") : tr("语音转文字", "Speech to text"), icon: "waveform") {
-            PreferenceRow(tr("口语语言", "Spoken language")) {
-                let languageOptions = BrainLaunch.Voice.languages.map { option in
-                    let zhName = option.code == "" ? "自动检测"
-                        : Locale(identifier: "zh-Hans").localizedString(forLanguageCode: option.code) ?? option.name
-                    return SeedSelectOption(option.code, title: tr(zhName, option.name))
+        if !isOfficial {
+            PreferenceGroup(tr("语音转文字", "Speech to text"), icon: "waveform") {
+                PreferenceRow(tr("口语语言", "Spoken language")) {
+                    let languageOptions = BrainLaunch.Voice.languages.map { option in
+                        let zhName = option.code == "" ? "自动检测"
+                            : Locale(identifier: "zh-Hans").localizedString(forLanguageCode: option.code) ?? option.name
+                        return SeedSelectOption(option.code, title: tr(zhName, option.name))
+                    }
+                    SeedSelect(
+                        tr("口语语言", "Spoken language"),
+                        selection: Binding(get: { state.voiceLanguage }, set: { code in
+                            state.voiceLanguage = code
+                            state.brainSettingsChanged()
+                        }),
+                        options: languageOptions,
+                        fallbackTitle: state.voiceLanguage
+                    )
+                    .frame(width: 244)
                 }
-                SeedSelect(
-                    tr("口语语言", "Spoken language"),
-                    selection: Binding(get: { state.voiceLanguage }, set: { code in
-                        state.voiceLanguage = code
-                        state.brainSettingsChanged()
-                    }),
-                    options: languageOptions,
-                    fallbackTitle: state.voiceLanguage
-                )
-                .frame(width: 244)
-            }
-            if !isOfficial {
                 PreferenceSwitch(tr("使用本机 Whisper 服务", "Use a local Whisper server"),
                                  tr("音频仅留本机，同时关闭连续语音。",
                                     "Audio stays local and Live stays off."),
@@ -191,7 +191,7 @@ extension SettingsView {
                 }
             }
         }
-        if state.hostedSkydive || !state.usesSkydive && (LiveProviders.isDoubao(state.providerSpec) || (!state.usesSeedModel && state.provider != "Demo")) {
+        if state.hostedStarDive || !state.usesStarDive && (LiveProviders.isDoubao(state.providerSpec) || (!state.usesSeedModel && state.provider != "Demo")) {
             let clips = state.usesSeedModel
             let ark = state.usesArk
             let stream = state.selectedLiveProvider
@@ -200,7 +200,7 @@ extension SettingsView {
                     PreferenceRow(tr("唤起小岛自动开启", "Start when summoned")) {
                         StatusTag(text: accountVoiceTitle, color: P.accent, symbol: "waveform", pillFill: P.tint)
                     }
-                    PreferenceHint(state.hostedSkydive ? state.liveAudioNote
+                    PreferenceHint(state.hostedStarDive ? state.liveAudioNote
                                    : state.hostedVoice
                                    ? ListeningGuidance.settingsHint
                                    : tr("停顿后自动发送，连按两次 Esc 关麦。",
@@ -263,12 +263,12 @@ extension SettingsView {
         }
         if !isOfficial {
             SpeechRecognitionSection(state: state)
+            spokenReplies
         }
-        spokenReplies
     }
 
     var cloudSpeechNote: String {
-        if state.hostedSkydive {
+        if state.hostedStarDive {
             return tr("千问实时语音的回复在小岛显示。下方朗读设置仅适用于其他回复。",
                       "Qwen Live shows replies in the island. Read-aloud settings apply only to other replies.")
         }
@@ -295,7 +295,7 @@ extension SettingsView {
                 PreferenceHint(tr("切换朗读会关闭连续语音。需要继续时请重新开启麦克风。",
                                   "Changing spoken replies stops Live. Turn the microphone back on to continue."))
             }
-            if state.usesSeedRealtime || state.hostedSkydive { PreferenceHint(cloudSpeechNote) }
+            if state.usesSeedRealtime || state.hostedStarDive { PreferenceHint(cloudSpeechNote) }
             let local = state.speechSettings.engine == .system
             if !RaixisAccount.isRaixisOnly(edition: state.edition) {
                 PreferenceRow(tr("朗读方式", "Voice engine")) {
@@ -338,13 +338,13 @@ extension SettingsView {
 }
 
 // The key draft belongs only to this editor, never to the desktop provider.
-private struct SkydiveControls: View {
+private struct StarDiveControls: View {
     @ObservedObject var state: AppState
     let busy: Bool
     @ViewState private var draft = KeychainDraft()
 
     var body: some View {
-        let local = state.localSkydive
+        let local = state.localStarDive
         let localVoice = state.voiceKeptLocal || state.voiceStaysLocal
         let saved = !local || (!state.startingLocalService && state.keyIsSaved(Bailian.key))
         if state.live {

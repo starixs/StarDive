@@ -845,3 +845,84 @@ def test_packaging_and_installer_hardening_invariants():
     pkg_ps1 = (ROOT / "windows-ui/package.ps1").read_text(encoding="utf-8")
     assert "rollback-manifest.txt" in pkg_ps1
     assert "brain-prev" in pkg_ps1
+
+
+def test_ci_downstream_jobs_handle_skipped_dispatch_guard_ancestor():
+    """GitHub Actions skips downstream jobs whose `if:` omits a status check function
+    whenever any transitive `needs:` ancestor (`dispatch-guard` on `main`) is skipped."""
+    import re
+
+    text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    jobs: dict[str, dict[str, object]] = {}
+    in_jobs = False
+    current: str | None = None
+    in_needs_list = False
+    for raw_line in text.splitlines():
+        if raw_line.startswith("jobs:"):
+            in_jobs = True
+            current = None
+            in_needs_list = False
+            continue
+        if not in_jobs:
+            continue
+        if raw_line and not raw_line[0].isspace():
+            break
+        m_job = re.match(r"^  ([A-Za-z0-9_-]+)\s*:", raw_line)
+        if m_job:
+            current = m_job.group(1)
+            jobs[current] = {"needs": [], "if": ""}
+            in_needs_list = False
+            continue
+        if current is None:
+            continue
+        if in_needs_list:
+            m_item = re.match(r"^      -\s*([A-Za-z0-9_-]+)", raw_line)
+            if m_item:
+                jobs[current]["needs"].append(m_item.group(1))
+                continue
+            in_needs_list = False
+        m_needs = re.match(r"^    needs:\s*(.*)$", raw_line)
+        if m_needs:
+            val = m_needs.group(1).split("#", 1)[0].strip()
+            if not val:
+                in_needs_list = True
+            elif val.startswith("[") and val.endswith("]"):
+                jobs[current]["needs"].extend(p.strip().strip("'\"") for p in val[1:-1].split(",") if p.strip())
+            else:
+                jobs[current]["needs"].append(val.strip("'\""))
+            continue
+        m_if = re.match(r"^    if:\s*(.+)$", raw_line)
+        if m_if:
+            jobs[current]["if"] = m_if.group(1).strip()
+
+    assert "dispatch-guard" in jobs and jobs["dispatch-guard"]["if"]
+
+    def _reaches(job_name: str, target: str) -> bool:
+        seen: set[str] = set()
+        stack = list(jobs[job_name]["needs"])
+        while stack:
+            cur = stack.pop()
+            if cur == target:
+                return True
+            if cur not in seen and cur in jobs:
+                seen.add(cur)
+                stack.extend(jobs[cur]["needs"])
+        return False
+
+    checked = []
+    for name, job in jobs.items():
+        if name == "dispatch-guard" or not _reaches(name, "dispatch-guard"):
+            continue
+        checked.append(name)
+        cond = str(job["if"])
+        assert any(fn in cond for fn in ("cancelled()", "always()")), (
+            f"CI job {name!r} transitively depends on skipped-on-main dispatch-guard "
+            f"without an explicit status check function in `if: {cond}`"
+        )
+        for parent in job["needs"]:
+            assert f"needs.{parent}.result" in cond, (
+                f"CI job {name!r} uses a status check function but does not verify needs.{parent}.result"
+            )
+    assert {"changes", "schema", "python", "rust", "linux-e2e", "swift", "install", "audit", "workflows", "msi"} <= set(
+        checked
+    )

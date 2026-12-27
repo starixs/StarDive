@@ -169,13 +169,13 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// the offline fake stay reachable from `stardive-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
-    static let skydiveModel = "qwen3.8-omni-flash-realtime"
-    public static let qwenDirect = "qwen-direct:\(skydiveModel)"
-    public static let raixisSkydive = "raixis-realtime:\(skydiveModel)"
+    static let stardiveModel = "qwen3.8-omni-flash-realtime"
+    public static let qwenDirect = "qwen-direct:\(stardiveModel)"
+    public static let raixisStarDive = "raixis-realtime:\(stardiveModel)"
 
-    public static func isSkydive(_ spec: String?) -> Bool {
+    public static func isStarDive(_ spec: String?) -> Bool {
         guard let spec else { return false }
-        return spec == qwenDirect || spec == raixisSkydive || spec.hasPrefix("qwen-direct:")
+        return spec == qwenDirect || spec == raixisStarDive || spec.hasPrefix("qwen-direct:")
     }
 
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai", "qwen-direct"]

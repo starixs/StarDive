@@ -4,7 +4,7 @@ import Foundation
 /// the wording is tested and the same in onboarding, the popover and the
 /// menu bar.
 public enum Disclosure {
-    public static let raixisSkydiveRecipient = "Raixis (Alibaba Cloud Qwen)"
+    public static let raixisStarDiveRecipient = "Raixis (Alibaba Cloud Qwen)"
     public static let raixisRealtimeRecipient = "Raixis (Doubao Live A/V)"
     public static let seedRealtimeRecipient = "Doubao Voice (Seed-Realtime)"
     /// The company that receives data for a brain vendor prefix; nil when
@@ -115,7 +115,7 @@ public enum Disclosure {
     /// `baseURL`: a self-hosted vendor's address as the brain reads it.
     public static func recipient(spec: String?, baseURL: (String) -> String? = { _ in nil }) -> String? {
         guard let raw = spec?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        if raw == LiveProviders.raixisSkydive { return raixisSkydiveRecipient }
+        if raw == LiveProviders.raixisStarDive { return raixisStarDiveRecipient }
         if raw == unknownSpeechSpec { return "an unknown speech-to-text service" }
         let parts = raw.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
         let vendor = parts[0].trimmingCharacters(in: .whitespaces).lowercased()

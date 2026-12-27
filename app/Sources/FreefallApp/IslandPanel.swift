@@ -37,19 +37,57 @@ struct StopControl: View {
     }
 }
 
-/// One nonactivating surface for every provider, on the display where the
-/// person invoked it. Only editing should take focus from the target app.
+/// The input pill and its non-activating answer card follow one session and display.
+final class CornerAnswerPanel: PinnedSurfacePanel {
+    let session: IslandSession
+
+    init(session: IslandSession) {
+        self.session = session
+        super.init(rootView: AnyView(CornerAnswer(session: session)))
+        title = "StarDive Answer"
+        isMovableByWindowBackground = false
+        (contentView as? FirstMouseHostingView<AnyView>)?.sizingOptions = []
+    }
+
+    static func position(size: CGSize, visible: NSRect, pill: NSRect) -> NSRect {
+        var rect = PinnedSurfaceController.topRightFrame(size: size, visible: visible)
+        if rect.intersects(pill.insetBy(dx: -12, dy: -12)) {
+            rect.origin.y = pill.minY - 12 - rect.height
+        }
+        return CommandBox.clamped(rect, to: visible)
+    }
+
+    func sync(visible: NSRect, pill: NSRect) {
+        guard session.corner != nil else { orderOut(nil); return }
+        session.state.overlay.drawing.store.setReadingCovered(true)
+        let target = Self.position(size: session.cornerSize, visible: visible, pill: pill)
+        session.state.surfaceStore.answerFrame = target
+        setFrame(target, display: true)
+        if !isVisible { orderFrontRegardless() }
+        OwnWindows.setTakingClicks([Displays.toQuartz(target)], source: "corner_answer")
+    }
+
+    override func orderOut(_ sender: Any?) {
+        session.state.surfaceStore.answerFrame = nil
+        session.state.overlay.drawing.store.setReadingCovered(false)
+        OwnWindows.setTakingClicks([], source: "corner_answer")
+        super.orderOut(sender)
+    }
+}
+
 final class IslandPanel: NSPanel {
     private static let log = Logger(subsystem: "com.starixs.StarDive", category: "Island")
     let session: IslandSession
+    private let answerPanel: CornerAnswerPanel
     private var transitionID = 0
     private var screenObserver: NSObjectProtocol?
 
     override var canBecomeMain: Bool { false }
-    override var canBecomeKey: Bool { session.phase == .typing || session.phase == .approval }
+    override var canBecomeKey: Bool { session.phase == .typing }
 
     init(session: IslandSession) {
         self.session = session
+        answerPanel = CornerAnswerPanel(session: session)
         let host = FirstMouseHostingView(rootView: AgentIsland(session: session))
         host.sizingOptions = []
         super.init(contentRect: .init(origin: .zero, size: IslandPhase.invitation.size),
@@ -67,11 +105,11 @@ final class IslandPanel: NSPanel {
         animationBehavior = .none
         session.overIsland = { [weak self] location in
             guard let self, isVisible else { return false }
-            return frame.contains(Displays.toAppKit(location))
+            let point = Displays.toAppKit(location)
+            return frame.contains(point) || (answerPanel.isVisible && answerPanel.frame.contains(point))
         }
         session.didChange = { [weak self] next in self?.transition(to: next) }
         session.finishEditing = { [weak self] in self?.finishEditing() }
-        session.focusDecision = { [weak self] in self?.makeKeyAndOrderFront(nil) }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -95,6 +133,7 @@ final class IslandPanel: NSPanel {
     }
 
     override func orderOut(_ sender: Any?) {
+        answerPanel.orderOut(nil)
         OwnWindows.setIslandFrame(nil)
         super.orderOut(sender)
     }
@@ -126,6 +165,7 @@ final class IslandPanel: NSPanel {
         let request = transitionID
         let reduce = Theme.Motion.reduce
         if next == .hidden {
+            answerPanel.orderOut(nil)
             finishEditing()
             ignoresMouseEvents = true
             OwnWindows.setIslandFrame(nil)
@@ -141,6 +181,7 @@ final class IslandPanel: NSPanel {
         let atPointer = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
         guard let display = (isVisible ? screen : atPointer) ?? NSScreen.main else { return }
         let target = Self.position(size: session.size, visible: display.visibleFrame)
+        answerPanel.sync(visible: display.visibleFrame, pill: target)
         let entering = !isVisible
         ignoresMouseEvents = false
         if entering {

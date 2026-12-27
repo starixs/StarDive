@@ -235,3 +235,121 @@ private func makeEditionState(edition: AppEdition, seed: (UserDefaults) -> Void 
     #expect(state.session == nil)
     #expect(state.status == .unreachable(BrainLaunch.ownBrainMissingNote))
 }
+
+@MainActor
+private func collectOfficialAccessibilityText(_ view: NSView) -> [String] {
+    var out: [String] = []
+    func visit(_ node: AnyObject) {
+        if let s = node.accessibilityLabel?(), !s.isEmpty { out.append(s) }
+        if let s = node.accessibilityTitle?(), !s.isEmpty { out.append(s) }
+        if let ax = node as? NSAccessibilityElement, let s = ax.accessibilityValue() as? String, !s.isEmpty {
+            out.append(s)
+        } else if let obj = node as? NSObject, obj.responds(to: #selector(NSAccessibilityElement.accessibilityValue)),
+                  let s = obj.perform(#selector(NSAccessibilityElement.accessibilityValue))?.takeUnretainedValue() as? String,
+                  !s.isEmpty {
+            out.append(s)
+        }
+        for child in node.accessibilityChildren?() ?? [] { visit(child as AnyObject) }
+    }
+    visit(view)
+    return out
+}
+
+@MainActor
+@Test func officialBuildConvergesCutSettingsWhileOpenSourceRetainsThem() {
+    _ = NSApplication.shared
+    let suite = "com.starixs.StarDive.official-converge.\(UUID().uuidString)"
+    let store = UserDefaults(suiteName: suite)!
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    store.set(true, forKey: "seeFreefall")
+    store.set(true, forKey: "drawingsVisible")
+    store.set("zh", forKey: "voiceLanguage")
+    store.set(true, forKey: "voiceOn")
+    store.set("sensevoice:small", forKey: "speechModel")
+    store.set(true, forKey: "voiceLocal")
+
+    let official = AppState(store: store, edition: .official)
+    official.keyIsSaved = { _ in false }
+    official.applyBrainSettings = {}
+
+    #expect(!official.letModelSeeFreefall)
+    #expect(!official.drawingsVisible)
+    #expect(official.voiceLanguage.isEmpty)
+    #expect(!official.voiceOn)
+    #expect(!official.liveVoice)
+    #expect(!official.speechSettings.enabled)
+    #expect(official.speechModel.isEmpty)
+    #expect(!official.voiceLocal)
+    #expect(!official.brainArguments.contains("--stt"))
+    #expect(!official.brainArguments.contains("--stt-language"))
+
+    // Official mutations are no-ops and never overwrite open-source UserDefaults.
+    official.letModelSeeFreefall = true
+    official.drawingsVisible = true
+    official.voiceLanguage = "en"
+    official.voiceOn = true
+    #expect(!official.letModelSeeFreefall)
+    #expect(!official.drawingsVisible)
+    #expect(official.voiceLanguage.isEmpty)
+    #expect(!official.voiceOn)
+    #expect(store.bool(forKey: "seeFreefall"))
+    #expect(store.bool(forKey: "drawingsVisible"))
+    #expect(store.string(forKey: "voiceLanguage") == "zh")
+    #expect(store.bool(forKey: "voiceOn"))
+
+    func paneText<V: View>(_ content: V, height: CGFloat = 1400) -> [String] {
+        let host = NSHostingView(
+            rootView: VStack { content }
+                .environment(\.accessibilityEnabled, true)
+                .environment(\.onboardingStatic, true)
+                .frame(width: 620, height: height)
+        )
+        host.frame = CGRect(x: 0, y: 0, width: 620, height: height)
+        host.layoutSubtreeIfNeeded()
+        return collectOfficialAccessibilityText(host)
+    }
+
+    let officialGeneral = paneText(SettingsView(state: official).general)
+    #expect(officialGeneral.contains { $0.contains(tr("允许屏幕标注", "Draw on screen")) })
+    #expect(!officialGeneral.contains { $0.contains(tr("让模型看到自己的标注", "Include annotations in captures")) })
+
+    let officialVoice = paneText(SettingsView(state: official).voice)
+    #expect(!officialVoice.contains { $0.contains(tr("口语语言", "Spoken language")) })
+    #expect(!officialVoice.contains { $0.contains(tr("朗读回复", "Speak replies")) })
+    #expect(!officialVoice.contains { $0.contains(tr("本机 Whisper", "local Whisper")) })
+    #expect(!officialVoice.contains { $0.contains("SenseVoice") })
+
+    let officialPrivacy = paneText(SettingsView(state: official).privacy)
+    #expect(!officialPrivacy.contains { $0.contains(tr("让模型看到 StarDive", "Show StarDive to the model")) })
+    #expect(!officialPrivacy.contains { $0.contains(tr("单个应用的备注", "Notes for one app")) })
+
+    let officialAbout = paneText(SettingsView(state: official).about)
+    #expect(officialAbout.contains { $0.contains(tr("星图锐识官方发行版", "Raixis Official Release")) })
+    #expect(!officialAbout.contains { $0.contains("PolyForm Noncommercial") })
+
+    // Open-source edition keeps all persisted preferences and settings UI intact.
+    let oss = AppState(store: store, edition: .openSource)
+    oss.keyIsSaved = { _ in false }
+    oss.applyBrainSettings = {}
+    #expect(oss.letModelSeeFreefall)
+    #expect(oss.drawingsVisible)
+    #expect(oss.voiceLanguage == "zh")
+    #expect(oss.voiceOn)
+    #expect(oss.speechModel == "sensevoice:small")
+    #expect(oss.voiceLocal)
+    #expect(oss.brainArguments.contains("--stt"))
+    #expect(oss.brainArguments.contains("--stt-language"))
+
+    let ossGeneral = paneText(SettingsView(state: oss).general)
+    #expect(ossGeneral.contains { $0.contains(tr("让模型看到自己的标注", "Include annotations in captures")) })
+    let ossVoice = paneText(SettingsView(state: oss).voice, height: 1800)
+    #expect(ossVoice.contains { $0.contains(tr("口语语言", "Spoken language")) })
+    #expect(ossVoice.contains { $0.contains(tr("朗读回复", "Speak replies")) })
+    let ossPrivacy = paneText(SettingsView(state: oss).privacy, height: 1800)
+    #expect(ossPrivacy.contains { $0.contains(tr("让模型看到 StarDive", "Show StarDive to the model")) })
+    #expect(ossPrivacy.contains { $0.contains(tr("单个应用的备注", "Notes for one app")) })
+    let ossAbout = paneText(SettingsView(state: oss).about)
+    #expect(ossAbout.contains { $0.contains("PolyForm Noncommercial") })
+}

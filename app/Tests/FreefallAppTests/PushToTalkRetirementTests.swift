@@ -75,7 +75,7 @@ struct PushToTalkRetirementTests {
         let state = AppState(store: store, edition: .official)
         state.raixisStatus = .signedIn(RaixisAccount.Profile(
             email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, skydiveAvailable: true
+            realtimeAvailable: true, stardiveAvailable: true
         ))
         let view = OnboardingView(state: state, flow: .walked(to: .share), previewGrants: [true, true, true])
         #expect(!view.talkHint.contains("按住"))

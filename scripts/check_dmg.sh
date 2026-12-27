@@ -128,6 +128,10 @@ for d in "$RUNTIME"/lib/python3*/site-packages/stardive-*.dist-info; do [ -d "$d
 [ -n "$OWN_PKG" ] || fail "no brain package (site-packages/freefall) inside the app"
 BRAIN_EDITION="$(env -i PATH="$CLEAN_PATH" HOME="$CHECK_HOME" "$PY" -I -B -c 'from freefall.edition import is_official_build; print("official" if is_official_build() else "opensource")')"
 [ "$APP_EDITION" = "$BRAIN_EDITION" ] || fail "app ($APP_EDITION) and brain ($BRAIN_EDITION) editions disagree"
+if [ "$APP_EDITION" = "official" ]; then
+  env -i PATH="$CLEAN_PATH" HOME="$CHECK_HOME" "$PY" -I -B -c 'from importlib.util import find_spec; bad = [m for m in ("mlx", "mlx_qwen3_asr", "huggingface_hub") if find_spec(m) is not None]; assert not bad, bad' \
+    || fail "official DMG must not ship MLX or HuggingFace local-ASR wheels"
+fi
 [ -n "$OWN_DIST" ] || fail "no stardive dist-info in the app's site-packages"
 LEAKS="$({
   find "$APP" -path "$RUNTIME" -prune -o -type f -exec grep -l -a -F -e "$HOME" -e "$HOME_P" {} +

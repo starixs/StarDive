@@ -360,13 +360,13 @@ private func makePatternBGRA(width: Int, height: Int, bg: UInt32, barColor: UInt
         #expect(onB)
     }
 
-    // MARK: - P0-3 + P2: Capture small-surface Skydive cruise <-> inspect alternation & heartbeat lumaGrid check
+    // MARK: - P0-3 + P2: Capture small-surface StarDive cruise <-> inspect alternation & heartbeat lumaGrid check
 
     @Test(arguments: [
         DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 600, heightPt: 450, scale: 2),
         DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 1),
     ])
-    func skydiveSmallSurfaceAlternatesCruiseAndInspectWithoutDropsOrFreeze(area: DisplayGeometry) throws {
+    func stardiveSmallSurfaceAlternatesCruiseAndInspectWithoutDropsOrFreeze(area: DisplayGeometry) throws {
         var frames: [CapturedFrame] = []
         var opts = CaptureOptions()
         opts.maxEdge = 1280
@@ -377,12 +377,12 @@ private func makePatternBGRA(width: Int, height: Int, bg: UInt32, barColor: UInt
         capture.fullDisplay = area
         capture.secureFields = { _ in .mask([]) }
         capture.updateStreamConfiguration = { _, done in done(nil) }
-        capture.setSkydiveSampling(true)
+        capture.setStarDiveSampling(true)
         capture.queue.sync {}
 
         #expect(capture.canChangeScale(for: area))
-        let cruiseCfg = capture.configuration(for: area, skydive: true, maxEdge: nil)
-        let inspectCfg = capture.configuration(for: area, skydive: true, maxEdge: 2048)
+        let cruiseCfg = capture.configuration(for: area, stardive: true, maxEdge: nil)
+        let inspectCfg = capture.configuration(for: area, stardive: true, maxEdge: 2048)
         #expect((cruiseCfg.width, cruiseCfg.height) != (inspectCfg.width, inspectCfg.height))
 
         let cruiseA = try makePatternBGRA(width: cruiseCfg.width, height: cruiseCfg.height, bg: 0xFFEEEEEE, barColor: 0xFF222222)
@@ -421,7 +421,7 @@ private func makePatternBGRA(width: Int, height: Int, bg: UInt32, barColor: UInt
         DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 600, heightPt: 450, scale: 2),
         DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 1),
     ])
-    func skydiveInspectFirstNeverFreezesSubsequentCruiseFrames(area: DisplayGeometry) throws {
+    func stardiveInspectFirstNeverFreezesSubsequentCruiseFrames(area: DisplayGeometry) throws {
         var frames: [CapturedFrame] = []
         var opts = CaptureOptions()
         opts.maxEdge = 1280
@@ -432,11 +432,11 @@ private func makePatternBGRA(width: Int, height: Int, bg: UInt32, barColor: UInt
         capture.fullDisplay = area
         capture.secureFields = { _ in .mask([]) }
         capture.updateStreamConfiguration = { _, done in done(nil) }
-        capture.setSkydiveSampling(true)
+        capture.setStarDiveSampling(true)
         capture.queue.sync {}
 
-        let cruiseCfg = capture.configuration(for: area, skydive: true, maxEdge: nil)
-        let inspectCfg = capture.configuration(for: area, skydive: true, maxEdge: 2048)
+        let cruiseCfg = capture.configuration(for: area, stardive: true, maxEdge: nil)
+        let inspectCfg = capture.configuration(for: area, stardive: true, maxEdge: 2048)
         let inspectPB = try makeSolidBGRA(width: inspectCfg.width, height: inspectCfg.height, value: 0xFFDDDDDD)
         let cruisePB = try makeSolidBGRA(width: cruiseCfg.width, height: cruiseCfg.height, value: 0xFFDDDDDD)
         let cruiseNext = try makeSolidBGRA(width: cruiseCfg.width, height: cruiseCfg.height, value: 0xFF333333)
@@ -471,11 +471,11 @@ private func makePatternBGRA(width: Int, height: Int, bg: UInt32, barColor: UInt
         capture.fullDisplay = area
         capture.secureFields = { _ in .mask([]) }
         capture.updateStreamConfiguration = { _, done in done(nil) }
-        capture.setSkydiveSampling(true)
+        capture.setStarDiveSampling(true)
         capture.queue.sync {}
 
-        let cruiseCfg = capture.configuration(for: area, skydive: true, maxEdge: nil)
-        let inspectCfg = capture.configuration(for: area, skydive: true, maxEdge: 2048)
+        let cruiseCfg = capture.configuration(for: area, stardive: true, maxEdge: nil)
+        let inspectCfg = capture.configuration(for: area, stardive: true, maxEdge: 2048)
         let cruisePB = try makeSolidBGRA(width: cruiseCfg.width, height: cruiseCfg.height, value: 0xFF999999)
 
         // Seed a mismatched `lastSurfaceGrid` with `filtered == nil` and `awaitingCruise == true`.

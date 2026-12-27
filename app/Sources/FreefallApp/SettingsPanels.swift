@@ -139,7 +139,7 @@ extension SettingsView {
                            "Only the input display accepts actions. The selected model can see reference screens. Mirrors share a view and the microphone is captured once.")
             return state.liveAudioNote + " " + scope
         }
-        if state.usesSeedRealtime || state.hostedSkydive {
+        if state.usesSeedRealtime || state.hostedStarDive {
             let scope = state.captureMode == .app
                 ? tr("只共享所选应用，其他区域会遮黑。", "Only the selected app is shared. Other areas are blacked out.")
                 : tr("画面附带屏幕布局和屏内鼠标位置，其他屏幕不传画面。", "Frames include display layout and pointer position on this screen. Other screens stay private.")
@@ -167,6 +167,7 @@ extension SettingsView {
     }
 
     @ViewBuilder var privacy: some View {
+        let isOfficial = RaixisAccount.isRaixisOnly(edition: state.edition)
         permissionsSection
         PreferenceGroup(tr("共享范围", "Sharing scope"), icon: "rectangle.on.rectangle") {
             SharingControls(state: state, apps: apps) {
@@ -188,7 +189,7 @@ extension SettingsView {
                         SeedInsetDivider()
                         PreferenceHint(state.disclosureText)
                         PreferenceHint(captureNote)
-                        if appNotes.answer.enabled, !appNotes.answer.apps.isEmpty {
+                        if !isOfficial, appNotes.answer.enabled, !appNotes.answer.apps.isEmpty {
                             PreferenceHint(appNotesDisclosure)
                         }
                     }
@@ -197,11 +198,15 @@ extension SettingsView {
                     .background(P.elevated)
                 }
             }
-            PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
-                             tr("关闭后，模型看不到浮层与指针。", "When off, the model cannot see overlays or the pointer."), $state.letModelSeeFreefall)
+            if !isOfficial {
+                PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
+                                 tr("关闭后，模型看不到浮层与指针。", "When off, the model cannot see overlays or the pointer."), $state.letModelSeeFreefall)
+            }
         }.onAppear { apps = preview ? ["Notes", "Safari"] : Self.appChoices(state.privateApp) }
         memorySection
-        appNotesSection
+        if !isOfficial {
+            appNotesSection
+        }
     }
 
     static func appChoices(_ saved: String) -> [String] {
@@ -608,15 +613,27 @@ extension SettingsView {
                 .disabled(!state.updateMenuEnabled)
             }
         }
-        PreferenceGroup(tr("许可与致谢", "License and acknowledgements"), icon: "doc.plaintext") {
-            PreferenceRow(tr("许可协议", "License")) {
-                Text("PolyForm Noncommercial").font(T.mono).foregroundStyle(P.ink2)
+        if RaixisAccount.isRaixisOnly(edition: state.edition) {
+            PreferenceGroup(tr("服务与法律信息", "Service and legal"), icon: "doc.plaintext") {
+                PreferenceRow(tr("发行版本", "Edition")) {
+                    Text(tr("星图锐识官方发行版", "Raixis Official Release")).font(T.callout).foregroundStyle(P.ink2)
+                }
+                HStack(spacing: 20) {
+                    Link(tr("星图锐识官网", "Raixis website"), destination: URL(string: "https://www.raixis.com")!)
+                    Link(tr("开源组件致谢", "Open-source notices"), destination: URL(string: "https://github.com/starixs/StarDive/blob/main/NOTICE.md")!)
+                }.buttonStyle(SeedActionLink())
             }
-            HStack(spacing: 20) {
-                Link(tr("项目主页", "Project"), destination: URL(string: "https://github.com/starixs/StarDive")!)
-                Link(tr("许可与来源", "Credits and licenses"), destination: URL(string: "https://github.com/starixs/StarDive/blob/main/NOTICE.md")!)
-                Link(tr("私密漏洞报告", "Security advisory"), destination: UserFeedback.GitHub.securityAdvisoryURL)
-            }.buttonStyle(SeedActionLink())
+        } else {
+            PreferenceGroup(tr("许可与致谢", "License and acknowledgements"), icon: "doc.plaintext") {
+                PreferenceRow(tr("许可协议", "License")) {
+                    Text("PolyForm Noncommercial").font(T.mono).foregroundStyle(P.ink2)
+                }
+                HStack(spacing: 20) {
+                    Link(tr("项目主页", "Project"), destination: URL(string: "https://github.com/starixs/StarDive")!)
+                    Link(tr("许可与来源", "Credits and licenses"), destination: URL(string: "https://github.com/starixs/StarDive/blob/main/NOTICE.md")!)
+                    Link(tr("私密漏洞报告", "Security advisory"), destination: UserFeedback.GitHub.securityAdvisoryURL)
+                }.buttonStyle(SeedActionLink())
+            }
         }
         PreferenceGroup(tr("反馈与故障诊断", "Feedback & troubleshooting"), icon: "waveform.path.ecg") {
             HStack(spacing: 12) {
@@ -656,14 +673,14 @@ extension SettingsView {
                 }
                 if let reportNote { PreferenceHint(reportNote) }
             }
-            if state.canAccessSkydiveReplay {
-                SkydiveReplayTools(state: state, busy: voiceBusy)
+            if state.canAccessStarDiveReplay {
+                StarDiveReplayTools(state: state, busy: voiceBusy)
             }
         }
     }
 }
 
-private struct SkydiveReplayTools: View {
+private struct StarDiveReplayTools: View {
     @ObservedObject var state: AppState
     let busy: Bool
     @ViewState private var expanded = false
@@ -715,7 +732,7 @@ private struct SkydiveReplayTools: View {
                     .tint(P.danger)
                 if state.live {
                     Button(tr("暂停聆听", "Pause listening")) { state.pauseListening() }
-                } else if state.localSkydive {
+                } else if state.localStarDive {
                     Button(tr("恢复聆听", "Resume listening")) { state.setLive(true) }
                         .disabled(state.testScope == nil)
                 }
@@ -743,11 +760,11 @@ private struct SkydiveReplayTools: View {
     }
 
     @ViewBuilder private var start: some View {
-        if state.usesSkydive && !state.localSkydive {
+        if state.usesStarDive && !state.localStarDive {
             PreferenceHint(tr("录制仅支持由 StarDive 自动启动的本机服务。", "Recording requires the local service started by StarDive."))
         } else if state.startingLocalService {
             PreferenceHint(tr("正在连接桌面服务…", "Connecting to the desktop service…"))
-        } else if !state.usesSkydive || state.voiceKeptLocal || state.voiceStaysLocal || !state.keyIsSaved(Bailian.key) {
+        } else if !state.usesStarDive || state.voiceKeptLocal || state.voiceStaysLocal || !state.keyIsSaved(Bailian.key) {
             PreferenceHint(tr("录制前请先选择「多步任务」、保存千问密钥并允许连续语音。",
                               "To record, select Multi-step tasks, save your Qwen key and allow live voice."))
             Button(tr("前往语音设置", "Open voice settings")) { state.settingsPane = .voice }
@@ -758,7 +775,7 @@ private struct SkydiveReplayTools: View {
             PreferenceRow("\(state.mode.title) · \(state.sharingScope)") {
                 Button {
                     replayError = nil
-                    state.recordSkydive()
+                    state.recordStarDive()
                 } label: {
                     Label(tr("录制本次实测", "Record this session"), systemImage: "record.circle")
                 }.disabled(busy || state.canStop || !state.onboarded || state.firstLook)

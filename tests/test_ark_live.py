@@ -1342,7 +1342,7 @@ def test_voice_proposal_needs_current_card_and_client_reply(session, monkeypatch
                 await hear("允许本次")
                 assert not proposals()
                 await s.emit("say", text="等待确认")
-                for words, expected in [("允许本次。", "允许本次"), ("Allow once.", "allow once")]:
+                for words, expected in [("允许本次。", "允许本次"), ("Allow once.", "allow once"), ("确定。", "确定")]:
                     await hear(words)
                     assert proposals()
                     assert proposals()[-1] == dict(

@@ -1359,7 +1359,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         let action = req["action"].as_str().unwrap_or("");
         let (ctx_text, enabled) = session_host::LocalMemory::format_from_snapshot(snapshot);
         if action == "clear" {
-            // Cascade-clear short-term history, VoiceContext, and Skydive 4-table store.
+            // Cascade-clear short-term history, VoiceContext, and StarDive 4-table store.
             app.state::<session_host::SessionHost>()
                 .sync_memory(String::new(), Some(enabled), Some(true));
         } else if !enabled {
@@ -1730,6 +1730,7 @@ fn is_allowed_external_url(url: &str) -> bool {
             | "https://github.com/starixs/StarDive/blob/main/NOTICE.md"
             | "https://github.com/starixs/StarDive/issues/new?template=bug_report.yml"
             | "https://github.com/starixs/StarDive/releases"
+            | "https://www.raixis.com"
             | "https://www.starixs.com/downloads/stardive"
             | "https://www.starixs.com/news/stardive"
     ) {
@@ -2326,6 +2327,7 @@ mod shell_tests {
             "https://github.com/starixs/StarDive/releases",
             "https://github.com/starixs/StarDive/releases/tag/v0.0.26",
             "https://github.com/starixs/StarDive/releases/tag/v0.0.26.1",
+            "https://www.raixis.com",
             "https://www.starixs.com/downloads/stardive",
             "https://www.starixs.com/news/stardive",
         ] {

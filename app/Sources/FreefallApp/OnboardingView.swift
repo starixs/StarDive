@@ -264,7 +264,7 @@ struct OnboardingView: View {
                 : tr("请返回检查模型和密钥", "Go back to check your model and key")
         }
         if !primaryEnabled { return tr("请先选择共享应用", "Choose an app to share") }
-        if (state.usesDoubaoLive || state.hostedSkydive) && state.automaticIslandVoice && grantedCount == 3 {
+        if (state.usesDoubaoLive || state.hostedStarDive) && state.automaticIslandVoice && grantedCount == 3 {
             if let key = state.workingPrimaryVoiceShortcut {
                 return tr("按 \(key.display) 唤醒并开麦，直接说话。", "Press \(key.display) to wake and start talking.")
             }

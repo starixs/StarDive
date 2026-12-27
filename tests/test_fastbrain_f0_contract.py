@@ -14,13 +14,13 @@ import pytest
 from PIL import Image
 
 from freefall import raixis_auth
-from freefall.config import RAIXIS_SEED, RAIXIS_SKYDIVE, Config
+from freefall.config import RAIXIS_SEED, RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.context import CompactionPolicy, ContextManager
-from freefall.skydive.vision import CRUISE_TOKEN_BUDGET, INSPECT_TOKEN_BUDGET, scale_frame
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.context import CompactionPolicy, ContextManager
+from freefall.stardive.vision import CRUISE_TOKEN_BUDGET, INSPECT_TOKEN_BUDGET, scale_frame
 
 SPEC = json.loads(
     (Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json").read_text(encoding="utf-8")
@@ -130,7 +130,7 @@ def test_fastbrain_locks_audio_in_only_even_when_speak_requested(monkeypatch):
         await direct.close()
 
         s.voice_session_id = "offline-voice-session"
-        hosted = QwenDirectLiveAgent(s, RAIXIS_SKYDIVE, speak=True)
+        hosted = QwenDirectLiveAgent(s, RAIXIS_STARDIVE, speak=True)
         assert hosted.speak is False
         await hosted.close()
 
@@ -524,9 +524,9 @@ def test_fastbrain_qwen_text_agent_preserves_monotonic_epoch_across_scope_recrea
 
         # Closing and recreating text agent on scope change must keep epoch >= 2.
         await s._close_qwen_text_agent()
-        assert s._skydive_text_epoch == 2
+        assert s._stardive_text_epoch == 2
         recreated = QwenDirectLiveAgent(
-            s, spec, adapter=_StubAdapter([]), stream_audio_live=False, initial_epoch=s._skydive_text_epoch
+            s, spec, adapter=_StubAdapter([]), stream_audio_live=False, initial_epoch=s._stardive_text_epoch
         )
         assert recreated._interrupt_seq == 2
         await recreated.close()

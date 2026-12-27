@@ -49,7 +49,7 @@ import Testing
 
     // When both current brain.log and older brain.1.log exist, compact report keeps newest brain.log traces first.
     let currentTraces = (1...25)
-        .map { "agent.trace ts=2026-12-25T06:40:00Z agent=skydive sid=a1b2c3d4 turn=1 step=\($0) ev=step tier=inspect hires=ok src=2048x1280" }
+        .map { "agent.trace ts=2026-12-25T06:40:00Z agent=stardive sid=a1b2c3d4 turn=1 step=\($0) ev=step tier=inspect hires=ok src=2048x1280" }
         .joined(separator: "\n")
     let olderLogs = (1...60)
         .map { "ERROR old-session-line-\($0)" }

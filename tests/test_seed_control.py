@@ -1785,3 +1785,9 @@ def test_seed_open_examples_match_the_session(monkeypatch, platform, mode, targe
                 await d.s.close()
 
     asyncio.run(run())
+
+
+def test_unverified_desktop_effect_preserves_unknown_receipt():
+    from freefall.live.seed_trace import error_code
+
+    assert error_code("effect_unknown") == "effect_unknown"

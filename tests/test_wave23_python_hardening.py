@@ -43,9 +43,17 @@ from freefall.providers.base import ProviderError
 from freefall.safety import gate
 from freefall.server import dispatch, session as session_mod
 from freefall.server.session import DisplayInbox, Session
-from freefall.skydive import arbiter, audio as skydive_audio, audio_gate, eou, flywheel, lazy_transport, private_replay
-from freefall.skydive.adapters import doubao_realtime, qwen_realtime
-from freefall.skydive.context import ColdMemoryStore, ContextManager
+from freefall.stardive import (
+    arbiter,
+    audio as stardive_audio,
+    audio_gate,
+    eou,
+    flywheel,
+    lazy_transport,
+    private_replay,
+)
+from freefall.stardive.adapters import doubao_realtime, qwen_realtime
+from freefall.stardive.context import ColdMemoryStore, ContextManager
 from freefall.types import Frame
 
 
@@ -420,7 +428,7 @@ def test_no_redirect_ws_connect_blocks_3xx_and_wired_across_all_6_sites():
     assert gemini_live.connect is _http.no_redirect_ws_connect
     assert interactions.connect is _http.no_redirect_ws_connect
     assert doubao_realtime.ws_connect is _http.no_redirect_ws_connect
-    assert skydive_audio.ws_connect is _http.no_redirect_ws_connect
+    assert stardive_audio.ws_connect is _http.no_redirect_ws_connect
 
 
 def test_openai_realtime_rejects_cleartext_non_loopback_base_url():
@@ -568,8 +576,8 @@ def test_qwen_realtime_asr_transcribe_stream_total_timeout(monkeypatch):
             async def __aexit__(self, *exc):
                 return False
 
-        monkeypatch.setattr(skydive_audio, "ws_connect", lambda *a, **kw: StalledWS())
-        asr = skydive_audio.QwenRealtimeASR(api_key="test-key")
+        monkeypatch.setattr(stardive_audio, "ws_connect", lambda *a, **kw: StalledWS())
+        asr = stardive_audio.QwenRealtimeASR(api_key="test-key")
         with pytest.raises(TimeoutError):
             await asr.transcribe_stream(b"\x00" * 640, total_timeout_s=0.05)
 
@@ -1107,7 +1115,7 @@ def test_structured_redacted_logging_across_core_modules(tmp_path, monkeypatch, 
     caplog.clear()
     t = [10.0]
     ag = audio_gate.AudioGate(detector=None, allow_fallback=True, clock=lambda: t[0])
-    with caplog.at_level(logging.WARNING, logger="freefall.skydive.audio_gate"):
+    with caplog.at_level(logging.WARNING, logger="freefall.stardive.audio_gate"):
         evs = ag.feed_packet(b"\x00" * 640, client_ts=1.0)
     assert any(e.kind == "drop_stale" for e in evs)
     assert any("audio_gate_drop" in r.getMessage() and "kind=drop_stale" in r.getMessage() for r in caplog.records)
@@ -1116,17 +1124,17 @@ def test_structured_redacted_logging_across_core_modules(tmp_path, monkeypatch, 
     caplog.clear()
     ctrl = eou.EOUController()
     ctrl.on_frame(voiced=True, chunk_ms=20, pcm_chunk=b"\x01\x00" * 320, now_ts=1.0, epoch=1, frame_ts=1.0)
-    with caplog.at_level(logging.INFO, logger="freefall.skydive.eou"):
+    with caplog.at_level(logging.INFO, logger="freefall.stardive.eou"):
         ctrl.commit()
     assert any("eou_commit" in r.getMessage() for r in caplog.records)
 
     # 5. arbiter.py: decide emits structured branch/epoch log without leaking user utterance text.
     caplog.clear()
     arb = arbiter.BargeInArbiter()
-    with caplog.at_level(logging.INFO, logger="freefall.skydive.arbiter"):
+    with caplog.at_level(logging.INFO, logger="freefall.stardive.arbiter"):
         dec = arb.decide("帮我打开秘密文档", is_busy=True, has_active_goal=True, epoch=3, speech_ts=1.0, frame_ts=1.0)
     assert dec.branch
-    arb_msgs = [r.getMessage() for r in caplog.records if r.name == "freefall.skydive.arbiter"]
+    arb_msgs = [r.getMessage() for r in caplog.records if r.name == "freefall.stardive.arbiter"]
     assert any("arbiter_decision" in m and "epoch=3" in m for m in arb_msgs)
     assert all("秘密文档" not in m for m in arb_msgs)
 
@@ -1172,12 +1180,12 @@ def test_structured_redacted_logging_across_core_modules(tmp_path, monkeypatch, 
             close=AsyncMock(),
         )
         lt = lazy_transport.LazyTransport(adapter, ContextManager())
-        with caplog.at_level(logging.INFO, logger="freefall.skydive.lazy_transport"):
+        with caplog.at_level(logging.INFO, logger="freefall.stardive.lazy_transport"):
             await lt.send(1, 1, 0, b"\x00" * 640)
             await asyncio.sleep(0.02)
             await lt.cancel(1, "user_barge_in")
             await lt.close()
-        lt_msgs = [r.getMessage() for r in caplog.records if r.name == "freefall.skydive.lazy_transport"]
+        lt_msgs = [r.getMessage() for r in caplog.records if r.name == "freefall.stardive.lazy_transport"]
         assert any("lazy_transport_connected" in m and "dial_ms=" in m for m in lt_msgs)
         assert any("lazy_transport_cancel" in m and "reason=user_barge_in" in m for m in lt_msgs)
 

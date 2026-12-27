@@ -10,7 +10,7 @@ import FreefallCore
         (43, CGRect(x: -100, y: 100, width: 600, height: 400))
     ]
 
-    @MainActor @Test(arguments: [LiveProviders.raixisSkydive, LiveProviders.qwenDirect],
+    @MainActor @Test(arguments: [LiveProviders.raixisStarDive, LiveProviders.qwenDirect],
                                 [InputMode.drive, .background])
     func sessionLiveOpen(_ provider: String, _ mode: InputMode) async throws {
         let app = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).app")

@@ -99,10 +99,9 @@ import Testing
     #expect(island.phase == .approval)
     island.send(.beginSpeech)
     #expect(!state.listening && model.confirm != nil)
-    state.approve(first, source: .program)
     #expect(model.confirm != nil)
     model.requestConfirm(id: "b", summary: "Second", countdown: 5)
-    state.approve(first, source: .click)
+    state.decline(first)
     #expect(model.confirm?.id == "b")
     state.decline(try #require(model.confirm))
     island.refresh()
@@ -174,7 +173,7 @@ import Testing
     state.tasks = []
     island.refresh()
     #expect(state.answer == nil && island.phase == .listening && store.items.count == 1)
-    client.confirm(ConfirmRequest(confirmID: "review", cmdID: "send", summary: "Send?", countdown: 60))
+    state.overlay.model.requestConfirm(id: "review", summary: "Delete?", countdown: client.confirmCountdown, voice: true)
     island.refresh()
     let c = try #require(state.pendingDecision)
     #expect(island.phase == .approval && c.total == 30)
@@ -225,12 +224,10 @@ import Testing
     state.status = .connected
     let model = state.overlay.model
     var responses: [Bool] = []
-    // Other executors in the test process can be posting input concurrently.
-    let input = InjectedInput()
+    state.overlay.islandMode = true
     var time = BuddyModel.now - 1
-    input.clock = { time }
     model.clock = { time }
-    model.injectedReason = { input.posting ? "StarDive was posting input" : nil }
+    model.injectedReason = { nil }
     model.onConfirm = { _, approved in responses.append(approved) }
     let scene = IslandSession(state: state)
     state.draft = "还没有发的内容"
@@ -243,21 +240,14 @@ import Testing
     #expect(state.draft == "还没有发的内容" && state.pendingDecision == nil)
     time += 0.1
     model.requestConfirm(id: "a", summary: "Replacement", countdown: 10)
-    let second = try #require(state.pendingDecision)
-    state.approve(second, source: .accessibility)
-    #expect(responses == [false])
     time += BuddyModel.approveSettle + 0.01
-    state.approve(first, source: .accessibility)
-    state.approve(second, source: .program)
-    #expect(responses == [false])
-    input.begin()
-    state.approve(second, source: .accessibility)
-    input.end()
-    #expect(responses == [false])
-    time += InjectedInput.grace + 0.01
-    state.approve(second, source: .accessibility)
-    state.approve(second, source: .accessibility)
-    #expect(responses == [false, true])
+    state.decline(first)
+    for source in [BuddyModel.ConfirmSource.accessibility, .key, .click, .program] {
+        model.answerConfirm(true, source: source)
+    }
+    #expect(responses == [false] && state.pendingDecision != nil)
+    scene.send(.stop)
+    #expect(responses == [false, false])
 }
 
 @MainActor
@@ -357,17 +347,15 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
 }
 
 @MainActor
-@Test func keyboardFocusIsRequestedExplicitlyAndNeverGrantsPermission() {
+@Test func keyboardInvocationDoesNotApproveOrReplaceThePendingQuestion() {
     let state = onboardingState()
     state.onboarded = true
     let island = IslandSession(state: state)
-    var focus = 0
-    island.focusDecision = { focus += 1 }
     state.overlay.model.requestConfirm(id: "focus", summary: "Decide", countdown: 10)
     island.refresh()
-    #expect(focus == 0 && island.phase == .approval)
+    #expect(island.phase == .approval)
     island.send(.edit)
-    #expect(focus == 1 && state.pendingDecision != nil)
+    #expect(island.phase == .approval && state.pendingDecision != nil)
     island.send(.stop)
     state.showAnswer("A result")
     island.refresh()
@@ -385,30 +373,6 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
 }
 
 @MainActor
-@Test func directionalBiasPreviewsChoiceWithoutGrantingPermission() {
-    let state = onboardingState()
-    state.onboarded = true
-    var answers: [Bool] = []
-    state.overlay.model.onConfirm = { _, ok in answers.append(ok) }
-    let island = IslandSession(state: state)
-    island.send(.biasRight)
-    #expect(island.decisionBias == .none)
-    state.overlay.model.requestConfirm(id: "g1", summary: "Send message?", countdown: 10)
-    island.refresh()
-    #expect(island.phase == .approval && island.decisionBias == .none)
-    island.send(.biasRight)
-    #expect(island.decisionBias == .allow && answers.isEmpty && state.pendingDecision != nil)
-    island.send(.biasLeft)
-    #expect(island.decisionBias == .decline && answers.isEmpty && state.pendingDecision != nil)
-    island.send(.clearBias)
-    #expect(island.decisionBias == .none)
-    island.send(.biasRight)
-    state.overlay.model.answerConfirm(false)
-    island.refresh()
-    #expect(island.decisionBias == .none && answers == [false])
-}
-
-@MainActor
 @Test func nonQuestionAnswerClearsQuestionPhaseAndOptions() {
     _ = NSApplication.shared
     let state = onboardingState()
@@ -416,7 +380,7 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
     state.quietSessions = true
     state.status = .connected
     state.provider = Doubao.name
-    state.skydiveForArk = true
+    state.stardiveForArk = true
     state.consent.accept(state.recipients(includeLive: true))
     state.live = true
     state.liveReady = true
@@ -427,10 +391,10 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
     state.wire(client)
     let island = IslandSession(state: state)
 
-    state.showAnswer("要点击含「发送」的控件吗？", question: true, options: ["允许本次", "取消"])
+    state.showAnswer("确定删除这个文件吗？可直接说「允许」或点击下方按钮确认。", question: true, options: ["允许本次", "取消"])
     island.refresh()
     #expect(island.phase == .reply && state.turnProgress == .question)
-    #expect(state.questionOptions == ["允许本次", "取消"])
+    #expect(state.questionOptions.isEmpty && state.answer == "确定删除这个文件吗？")
 
     state.showAnswer("已取消该操作。")
     island.refresh()

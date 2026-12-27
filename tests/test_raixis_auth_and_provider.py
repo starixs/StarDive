@@ -3043,6 +3043,9 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
         ["run", "--config", str(cfg_path), "--provider", "ark:coze-2-2-turbo-261215", "--text", "hi"],
         ["run", "--config", str(cfg_path), "--decider", "openai:gpt-6-luna", "--text", "hi"],
         ["run", "--config", str(cfg_path), "--stt", "openai:gpt-4o-mini-transcribe", "--text", "hi"],
+        ["run", "--config", str(cfg_path), "--stt", "whisper-local", "--text", "hi"],
+        ["run", "--config", str(cfg_path), "--stt", "sensevoice:small", "--text", "hi"],
+        ["run", "--config", str(cfg_path), "--stt", "qwen3-asr:1.7b", "--text", "hi"],
         ["run", "--config", str(cfg_path), "--key-env", "openai=OPENAI_API_KEY", "--text", "hi"],
         ["serve", "--config", str(cfg_path), "--provider", "fake:demo", "--port", "0"],
         ["serve", "--config", str(cfg_path), "--provider", "openrouter:anthropic/claude-haiku-5.5", "--port", "0"],
@@ -3053,7 +3056,10 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
         assert rc == 2, (argv, rc, err)
         assert "raixis:*" in err or "stardive login" in err, (argv, err)
 
-    # 4. Internal `--self-test` still allows `fake:demo` offline without Raixis login and preserves local STT.
+    assert cli.main(["speech-model", "status"]) == 1
+    assert "官方发行版" in capsys.readouterr().out
+
+    # 4. Internal `--self-test` still allows `fake:demo` offline without Raixis login and clamps STT to off.
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
     seen_cfgs: list[Config] = []
 
@@ -3066,6 +3072,7 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
         ["serve", "--config", str(cfg_path), "--self-test", "--app-provider", "fake:demo", "--port", "0"]
     ) in (0, None)
     assert seen_cfgs[-1].provider == "fake:demo" and seen_cfgs[-1].stt == "off"
+    assert not seen_cfgs[-1].app_notes and seen_cfgs[-1].stt_language == ""
     assert cli.main(
         [
             "serve",
@@ -3076,15 +3083,21 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
             "fake:demo",
             "--stt",
             "whisper-local",
+            "--stt-language",
+            "zh",
             "--port",
             "0",
         ]
     ) in (0, None)
-    assert seen_cfgs[-1].provider == "fake:demo" and seen_cfgs[-1].stt == "whisper-local"
+    assert seen_cfgs[-1].provider == "fake:demo" and seen_cfgs[-1].stt == "off"
+    assert not seen_cfgs[-1].app_notes and seen_cfgs[-1].stt_language == ""
 
-    # 5. Direct enforce_raixis_config accepts Raixis + local STT and rejects wildcard/third-party allowlists.
-    ok_cfg = raixis_auth.enforce_raixis_config(Config(stt="sensevoice:small", decider="local"))
-    assert ok_cfg.stt == "sensevoice:small"
+    # 5. Direct enforce_raixis_config accepts Raixis / off STT, rejects local STT and wildcard/third-party allowlists.
+    ok_cfg = raixis_auth.enforce_raixis_config(Config(stt="off", decider="local", app_notes=True, stt_language="zh"))
+    assert ok_cfg.stt == "off" and not ok_cfg.app_notes and ok_cfg.stt_language == ""
+    for local_stt in ("sensevoice:small", "whisper-local", "qwen3-asr:1.7b"):
+        with pytest.raises(ConfigError):
+            raixis_auth.enforce_raixis_config(Config(stt=local_stt, decider="local"))
     with pytest.raises(ConfigError):
         raixis_auth.enforce_raixis_config(Config(allowed_providers=["*"]))
     with pytest.raises(ConfigError):

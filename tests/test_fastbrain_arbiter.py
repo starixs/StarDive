@@ -1,7 +1,7 @@
 import pytest
 
-from freefall.skydive.arbiter import BargeInArbiter
-from freefall.skydive.mailbox import IntentMailbox, QueuedIntent, TemporalAnchor
+from freefall.stardive.arbiter import BargeInArbiter
+from freefall.stardive.mailbox import IntentMailbox, QueuedIntent, TemporalAnchor
 
 
 def decide(text, busy=True, options=()):

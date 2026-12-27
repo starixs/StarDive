@@ -18,13 +18,13 @@ from freefall.audio.silero import SileroDetector  # noqa: E402
 from freefall.live.base import resample_pcm16  # noqa: E402
 from freefall.live.qwen_direct import QwenDirectLiveAgent  # noqa: E402
 from freefall.live.qwen_duplex import QwenDuplex  # noqa: E402
-from freefall.skydive.adapters import qwen_realtime  # noqa: E402
-from freefall.skydive.audio_gate import AudioGate  # noqa: E402
-from freefall.skydive.vision import scale_frame  # noqa: E402
+from freefall.stardive.adapters import qwen_realtime  # noqa: E402
+from freefall.stardive.audio_gate import AudioGate  # noqa: E402
+from freefall.stardive.vision import scale_frame  # noqa: E402
 from test_mac_speaker_lock import OWNER, OTHER, make_lock  # noqa: E402
 from test_qwen_live_control import Client  # noqa: E402
-from test_skydive_private_replay import read_index  # noqa: E402
-from test_skydive_ws_window import _Peer, _Turn, _created  # noqa: E402
+from test_stardive_private_replay import read_index  # noqa: E402
+from test_stardive_ws_window import _Peer, _Turn, _created  # noqa: E402
 
 
 def tone(level):

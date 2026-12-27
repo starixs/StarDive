@@ -12,7 +12,7 @@ import pytest
 
 from brain_host import as_brain_host
 
-from freefall.config import RAIXIS_SKYDIVE, Config
+from freefall.config import RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server import windows_click, windows_ui
 from freefall.server.dispatch import LiveStep, WireGate
@@ -83,7 +83,7 @@ async def _make_session(
     desktop: bool = True,
     platform: str | None = "windows",
     provider: str = "raixis:doubao-seed",
-    live_spec: str | None = RAIXIS_SKYDIVE,
+    live_spec: str | None = RAIXIS_STARDIVE,
     confirmations: bool = True,
     decider: str = "local",
     drive_consent: bool = False,
@@ -123,7 +123,7 @@ async def _make_session(
         create_data["capture"] = capture
     await session.create(create_data)
     if live_spec is not None:
-        session.live = QwenDirectLiveAgent(session, live_spec, adapter=None if live_spec == RAIXIS_SKYDIVE else Mock())
+        session.live = QwenDirectLiveAgent(session, live_spec, adapter=None if live_spec == RAIXIS_STARDIVE else Mock())
     return session, ws
 
 
@@ -220,7 +220,7 @@ def test_stable_far_corner_badge_dispatches_private_click_across_many_frames(mon
 @pytest.mark.parametrize("boundary", ["start", "Listening", "Paused", "click", "plain", "key"])
 def test_private_span_starts_after_live_and_resets_at_input_boundaries(monkeypatch, boundary):
     async def run():
-        s, ws = await _make_session(monkeypatch, live_spec=None if boundary == "start" else RAIXIS_SKYDIVE)
+        s, ws = await _make_session(monkeypatch, live_spec=None if boundary == "start" else RAIXIS_STARDIVE)
         img = _frame_jpeg(badge=(10, 20, 30))
 
         async def push(seq):
@@ -229,7 +229,7 @@ def test_private_span_starts_after_live_and_resets_at_input_boundaries(monkeypat
         first = await push(1)
         second = await push(2)
         if boundary == "start":
-            s.live = QwenDirectLiveAgent(s, RAIXIS_SKYDIVE)
+            s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
         elif boundary in ("Listening", "Paused"):
             await s.label("Working")
             await s.label(boundary)
@@ -423,7 +423,7 @@ async def _field_session(
 
 @pytest.mark.parametrize("captured", [100.06, 100.15])
 def test_bound_click_waits_for_a_view_after_focus_has_settled(monkeypatch, captured):
-    from freefall.skydive.dsl import parse_dsl_line
+    from freefall.stardive.dsl import parse_dsl_line
 
     async def run():
         s, ws = await _field_session(monkeypatch, click_envelope={"ts": 100.15})
@@ -458,7 +458,7 @@ def test_bound_click_waits_for_a_view_after_focus_has_settled(monkeypatch, captu
 
 @pytest.mark.parametrize("state", ["late", "title", "titles", "titles_expired", "painted", "static", "held"])
 def test_bound_click_waits_for_focus_paint_before_planning_an_edit(monkeypatch, state):
-    from freefall.skydive.dsl import parse_dsl_line
+    from freefall.stardive.dsl import parse_dsl_line
 
     async def run():
         s, ws = await _field_session(monkeypatch, click_envelope={"ts": 100.05})
@@ -638,7 +638,7 @@ def test_bound_edit_out_of_range_clocks(monkeypatch, oversize):
     ],
 )
 def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state):
-    from freefall.skydive.dsl import parse_dsl_line
+    from freefall.stardive.dsl import parse_dsl_line
 
     async def run():
         s, ws = await _field_session(monkeypatch, edit_times=(100.2, 100.26))
@@ -697,7 +697,7 @@ def test_bound_edit_prefers_repaint_over_intermediate_pixels(monkeypatch, state)
 
 @pytest.mark.parametrize("changes", [(), (True,), (False, True, False), (True, False, True)])
 def test_bound_type_pins_last_verified_frame_and_checks_edit_receipt(monkeypatch, changes):
-    from freefall.skydive.dsl import parse_dsl_line
+    from freefall.stardive.dsl import parse_dsl_line
 
     async def run():
         s, ws = await _field_session(monkeypatch)

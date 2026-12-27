@@ -350,7 +350,7 @@ struct SettingsView: View {
                 }
                 if state.edition == .openSource {
                     let detail = state.usesRaixis ? accountVoiceTitle
-                        : state.usesSkydive ? tr("多步任务", "Multi-step tasks") : tr("标准", "Standard")
+                        : state.usesStarDive ? tr("多步任务", "Multi-step tasks") : tr("标准", "Standard")
                     destination(tr("连续语音", "Live voice"), detail, .voice)
                     SeedInsetDivider(leading: 16)
                 }
@@ -394,9 +394,11 @@ struct SettingsView: View {
         PreferenceGroup(tr("屏幕标注", "Screen annotations"), icon: "pencil.tip") {
             PreferenceSwitch(tr("允许屏幕标注", "Draw on screen"),
                              tr("按 Esc 清除，点击单个标注可关闭。", "Esc clears all. Click a mark to dismiss."), $state.drawingOn)
-            PreferenceSwitch(tr("让模型看到自己的标注", "Include annotations in captures"),
-                             tr("单应用共享时自动排除标注。", "Automatically excluded in one-app sharing."),
-                             $state.drawingsVisible)
+            if !RaixisAccount.isRaixisOnly(edition: state.edition) {
+                PreferenceSwitch(tr("让模型看到自己的标注", "Include annotations in captures"),
+                                 tr("单应用共享时自动排除标注。", "Automatically excluded in one-app sharing."),
+                                 $state.drawingsVisible)
+            }
         }
         startupSection
     }
@@ -423,7 +425,7 @@ struct SettingsView: View {
                             .padding(.horizontal, 11).frame(height: 28).background(P.quiet, in: RoundedRectangle(cornerRadius: 8))
                         SeedCounter(label: tr("等待确认的秒数", "Seconds before declining"), value: $state.countdown, range: 1...10)
                     }
-                    PreferenceHint(tr("超时自动拒绝，悬停可暂停倒计时。", "Timeout declines. Hover pauses the timer."))
+                    PreferenceHint(tr("请直接说出你的决定。超时未确认会自动拒绝。", "Say your decision aloud. Unanswered requests are declined on timeout."))
                 }
             }
             PreferenceGroup(tr("接管与停止", "Take over and stop"), icon: "hand.raised") {
@@ -712,7 +714,7 @@ struct SettingsView: View {
                         )
                     }
                     if let id = qwenVoiceModel {
-                        PreferenceRow(state.usesSkydive ? tr("实时语音 · 多步任务", "Live voice · Multi-step tasks")
+                        PreferenceRow(state.usesStarDive ? tr("实时语音 · 多步任务", "Live voice · Multi-step tasks")
                                                         : tr("实时语音 · 标准", "Live voice · Standard")) {
                             Text(verbatim: id).font(T.mono)
                             Button(tr("语音设置", "Voice settings")) { state.settingsPane = .voice }

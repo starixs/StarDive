@@ -133,7 +133,7 @@ import Testing
         let list = control(state)
         #expect(menu(Bailian.name) == ["qwen3-vl-plus", "qwen3.8-flash", "qwen3.7-plus"])
         let settings = SettingsView(state: state)
-        #expect(state.usesSkydive)
+        #expect(state.usesStarDive)
         #expect(state.selectedLiveProvider == LiveProviders.qwenDirect)
         #expect(settings.qwenVoiceModel == "qwen3.8-omni-flash-realtime")
         for name in ["qwen3.8-flash", "qwen3.7-plus", "qwen3-vl-plus"] {

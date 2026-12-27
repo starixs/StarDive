@@ -64,17 +64,15 @@ enum AppInstallLifecycle {
     }
 
     /// Runs early in `applicationDidFinishLaunching` before hotkeys, overlays, or the brain start.
-    /// Returns `.terminateNow` when an existing copy was activated or this copy is moving to
+    /// Returns `.terminateNow` when an existing copy is running or this copy is moving to
     /// Applications in the background (invoking `onMoveFailed` if the copy fails).
     static func prepareLaunch(onMoveFailed: @escaping @MainActor () -> Void = {}) -> LaunchDecision {
         // 1. Check duplicate running copies first so two StarDive instances never fight over permissions.
         switch currentRunningConflict() {
         case .none:
             break
-        case .sameInstall(let pid):
-            if let existing = NSRunningApplication(processIdentifier: pid) {
-                existing.activate()
-            }
+        case .sameInstall:
+            // Leave the running copy and the user's foreground app untouched.
             NSApp.terminate(nil)
             return .terminateNow
         case .differentInstall(let peers):

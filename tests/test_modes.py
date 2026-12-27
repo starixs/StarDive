@@ -9,7 +9,7 @@ from freefall.brain import BrainConfig
 from freefall.config import Config
 from freefall.modes import DEFAULT_MODE, VALID_MODES, ExecutionMode, parse_mode
 from freefall.server.session import Session
-from freefall.skydive.readonly_guard import evaluate_readonly_dispatch
+from freefall.stardive.readonly_guard import evaluate_readonly_dispatch
 
 
 def test_execution_mode_enum_and_parser():

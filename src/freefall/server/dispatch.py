@@ -46,7 +46,7 @@ from ..elements import MAX_TEXT, ElementTable, _clean_text
 from ..live.agent import windows_app_name, windows_desktop_open
 from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
-from ..skydive import vision
+from ..stardive import vision
 from ..act.keys import normalize_key
 from freefall.safety.gate import (
     AX_FOCUS_FAILED,
@@ -227,7 +227,7 @@ def _copy_view_changed(frame, latest):
     # heartbeats: permit cropping the source inspect frame when scene luma stayed static.
     if not vision.matches_capture_sizes(frame, latest):
         return True
-    from ..skydive.progress import _frame_stalled
+    from ..stardive.progress import _frame_stalled
 
     fl = vision.frame_tile_grid_luma(frame)
     ll = vision.frame_tile_grid_luma(latest)
@@ -1100,16 +1100,6 @@ class LiveStep:
         if self.command_observer:
             self.command_observer(item, reply)
         observed = (reply or {}).get("observed")
-        if (
-            reply
-            and reply.get("ok") is False
-            and error_code(reply.get("error")) == "local_ax_guard_confirm"
-            and isinstance(observed, dict)
-        ):
-            token = observed.get("confirm_token")
-            summary = observed.get("confirm_summary")
-            if isinstance(token, str) and token and isinstance(summary, str) and summary:
-                self.confirm_pending = (token, summary)
         if isinstance(observed, dict) and observed.get("open") == "app":
             name, bundle = observed.get("opened_app"), observed.get("opened_bundle")
             self.opened = (
@@ -1119,6 +1109,29 @@ class LiveStep:
             if observed.get("via") == "windows-app":
                 cmd_id = (item or {}).get("cmd_id") or (reply or {}).get("cmd_id")
                 self.open_cmd_id = cmd_id if isinstance(cmd_id, str) and cmd_id else None
+
+    def record_confirmation(self, item, reply):
+        observed = (reply or {}).get("observed")
+        # Only a negotiated, unposted first attempt may pause for a decision.
+        # A retry consumes the original decision and cannot ask a second time.
+        if (
+            reply
+            and reply.get("ok") is False
+            and error_code(reply.get("error")) == "local_ax_guard_confirm"
+            and item.get("confirm_handoff") is True
+            and item.get("confirm_token") is None
+            and not item.get("readonly_mode")
+            and self.confirm_handoff is True
+            and self.confirm_token is None
+            and not self.readonly_mode
+            and isinstance(observed, dict)
+            and observed.get("via") == "none"
+            and observed.get("posted") == "0"
+        ):
+            token = observed.get("confirm_token")
+            summary = observed.get("confirm_summary")
+            if isinstance(token, str) and 0 < len(token) <= 128 and isinstance(summary, str) and summary.strip():
+                self.confirm_pending = (token, summary)
 
     def valid(
         self,
@@ -1385,7 +1398,7 @@ class WireSink(Executor):
         else:
             # A Windows prompt can outlive the original mapping. The full-frame
             # check below validates the approved view against the latest image.
-            # A direct live client (macOS Skydive) or owner-proof Windows direct-WS
+            # A direct live client (macOS StarDive) or owner-proof Windows direct-WS
             # Drive client performs native sub-millisecond pre-dispatch ROI & surface
             # review in FinalReviewGate for click/double/drag/scroll/move; skip redundant
             # server-side Pillow JPEG decoding only for those natively guarded verbs.
@@ -1766,6 +1779,7 @@ class WireSink(Executor):
             reply = await _local_review(s, item, reply, frame, step, self.stopping)
         if step and step.record_command:
             step.record_command(None, reply)
+            step.record_confirmation(item, reply)
         if step and step.trace:
             status = "unknown" if not reply else "dispatched" if reply.get("ok") is True else "failed"
             step.trace("ack", status=status)
@@ -1803,7 +1817,12 @@ class WireSink(Executor):
                     (
                         isinstance(observed_err, dict)
                         and observed_err.get("via") == "none"
-                        and observed_err.get("posted", "0") == "0"
+                        # A confirmation handoff must prove zero dispatch. An
+                        # incomplete receipt cannot unlock another attempt.
+                        and (
+                            observed_err.get("posted") == "0"
+                            or ("posted" not in observed_err and step.error != "local_ax_guard_confirm")
+                        )
                     )
                     or (
                         observed_err is None

@@ -16,6 +16,7 @@ import FreefallCore
     state.tasks = []
     let session = IslandSession(state: state)
     let view = NSHostingView(rootView: AgentIsland(session: session))
+    let card = NSHostingView(rootView: CornerAnswer(session: session))
     let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 486, height: 210),
                           styleMask: [.borderless], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
@@ -29,6 +30,7 @@ import FreefallCore
         session.refresh()
         #expect(session.phase == expected)
         let size = session.size
+        window.contentView = view
         let visible = CGRect(x: -720, y: 22, width: 720, height: 455)
         let frame = IslandPanel.position(size: size, visible: visible)
         #expect(visible.contains(frame) && frame.midX == visible.midX)
@@ -37,7 +39,12 @@ import FreefallCore
         view.layoutSubtreeIfNeeded()
         #expect(view.fittingSize == size)
         if scroll {
-            let inside = try #require(scroller(view))
+            #expect(size.height <= 64)
+            window.contentView = card
+            window.setContentSize(session.cornerSize)
+            card.layoutSubtreeIfNeeded()
+            #expect(card.fittingSize == session.cornerSize)
+            let inside = try #require(scroller(card))
             let doc = try #require(inside.documentView)
             #expect(doc.frame.height > inside.contentSize.height)
             doc.scrollToVisible(CGRect(x: 0, y: doc.frame.maxY - 1, width: 1, height: 1))

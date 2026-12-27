@@ -11,8 +11,8 @@ import Testing
     }
 
     @MainActor @Test(arguments: ["screen", "app", "stopping"])
-    func raixisSkydivePointer(_ mode: String) {
-        checkLivePointer(mode, provider: LiveProviders.raixisSkydive)
+    func raixisStarDivePointer(_ mode: String) {
+        checkLivePointer(mode, provider: LiveProviders.raixisStarDive)
     }
 
     @MainActor private func checkLivePointer(_ mode: String, provider: String) {

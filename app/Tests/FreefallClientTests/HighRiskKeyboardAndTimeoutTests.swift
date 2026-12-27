@@ -112,16 +112,17 @@ struct HighRiskKeyboardAndTimeoutTests {
     }
 
     @MainActor @Test("ClientSession lets ordinary AX timeouts proceed while failing closed on sensitive intent or high-risk dialogs")
-    func sessionAXTimeoutFailClosedAndVoiceBypassBlocked() async {
+    func sessionAXTimeoutRequiresVerifiedHandoff() async throws {
         for kind in [
             "ordinary_click_timeout",
             "ordinary_return_timeout",
             "sensitive_click_deny",
             "sensitive_click_approve",
             "sensitive_click_unavailable_copy",
-            "sensitive_return_voice_bypass_blocked",
+            "sensitive_return_missing_handoff",
             "dialog_click_timeout_deny",
             "headless_sensitive_timeout",
+            "island_sensitive_click_timeout",
         ] {
             var config = SessionConfig()
             config.mode = .drive
@@ -129,15 +130,13 @@ struct HighRiskKeyboardAndTimeoutTests {
             config.inputTap = false
             let poster = RecordingPoster()
             let overlay = kind == "headless_sensitive_timeout" ? nil : OverlayController()
-            var now = 0.0
-            overlay?.model.clock = { now }
-            overlay?.model.injectedReason = { nil }
+            overlay?.islandMode = kind == "island_sensitive_click_timeout"
             let session = ClientSession(config: config, overlay: overlay, poster: poster)
             session.executor.stubReviewRecipient()
             session.bindOverlay()
-            session.startLive(provider: LiveProviders.raixisSkydive)
+            session.startLive(provider: LiveProviders.raixisStarDive)
             session.handle(Envelope(type: EventType.liveState, ts: 0,
-                                    data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+                                    data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
             let map = Mapping(shotW: 1000, shotH: 1000, display: PointerDispatchTests.display)
             session.latest = map
             session.frames[1] = map
@@ -156,29 +155,9 @@ struct HighRiskKeyboardAndTimeoutTests {
                 session.lastFocus = (role: "AXButton", title: "确定", context: "确认删除这个项目？")
             }
 
-            var shown = 0
-            var shownSummary = ""
-            var outcome: ExecOutcome?
-            session.events.commandDone = { _, out in outcome = out }
-            session.events.confirmationShown = { req in
-                shown += 1
-                shownSummary = req.summary
-                DispatchQueue.main.async {
-                    now = 1.0
-                    guard let model = overlay?.model else { return }
-                    if kind == "sensitive_return_voice_bypass_blocked" {
-                        // Voice approval MUST be rejected (manualOnly == true)
-                        model.answerConfirm(true, source: .voice)
-                        #expect(model.confirm != nil, "Voice approval must never bypass Gate 4 AX timeout prompt")
-                        model.answerConfirm(false, source: .click)
-                    } else if kind == "sensitive_click_approve" {
-                        model.answerConfirm(true, source: .click)
-                    } else {
-                        model.answerConfirm(false, source: .click)
-                    }
-                }
-            }
-
+            var unavailable = false
+            session.events.confirmationUnavailable = { unavailable = true }
+            session.events.confirmationShown = { _ in Issue.record("Local prompt must not appear") }
             let isClick = kind.contains("click") || kind == "headless_sensitive_timeout"
             let line = isClick ? "click 300 300" : "press return"
             var wireCmd: [String: JSONValue] = [
@@ -192,66 +171,64 @@ struct HighRiskKeyboardAndTimeoutTests {
             if kind.contains("sensitive") {
                 wireCmd["sensitive_intent"] = true
             }
-            session.handle(Envelope(type: EventType.commands, ts: 0.2, data: [
-                "cmds": [.object(wireCmd)]
-            ]))
-            let deadline = ContinuousClock.now + .seconds(3)
-            while session.inputUnfinished && ContinuousClock.now < deadline { await Task.yield() }
-            #expect(!session.inputUnfinished)
-
+            let handoff = !["island_sensitive_click_timeout", "headless_sensitive_timeout",
+                             "sensitive_return_missing_handoff"].contains(kind)
+            if handoff { wireCmd["confirm_handoff"] = true }
+            let outcome = try await sendReviewCommand(wireCmd, to: session)
+            #expect(overlay?.model.confirm == nil)
             if kind.hasPrefix("ordinary_") {
-                #expect(shown == 0, "Ordinary non-sensitive \(kind) must not block on AX timeout")
-                #expect(outcome?.ok == true)
-                #expect(!poster.log.isEmpty)
-            } else if kind == "headless_sensitive_timeout" {
-                #expect(shown == 0)
-                #expect(outcome?.ok == false && outcome?.error == "local_ax_guard_timeout")
-                #expect(poster.log.isEmpty)
-            } else if kind == "sensitive_click_approve" {
-                #expect(shown == 1)
-                #expect(shownSummary.contains("50") || shownSummary.contains("timed out") || shownSummary.contains("超时"))
-                #expect(clickReadCount == 1, "Approving a timeout prompt must not trigger a redundant second 50ms AX read")
-                #expect(outcome?.ok == true)
-                #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
-            } else if kind == "sensitive_click_unavailable_copy" {
-                #expect(shown == 1)
-                #expect(!shownSummary.contains("50ms") && !shownSummary.contains("50 ms") && !shownSummary.contains("超时") && !shownSummary.contains("timed out"),
-                        "AX unavailable prompt must not reuse timeout copy: \(shownSummary)")
-                #expect(outcome?.ok == false && outcome?.error == "local_ax_guard_cancelled")
-                #expect(poster.log.isEmpty)
+                #expect(outcome.ok && !poster.log.isEmpty)
+                continue
+            }
+            #expect(!outcome.ok && poster.log.isEmpty)
+            #expect(outcome.observed["posted"] == "0")
+            if !handoff {
+                #expect(unavailable == (kind == "island_sensitive_click_timeout"))
+                #expect(outcome.error == "local_ax_guard_timeout" && outcome.observed["confirm_token"] == nil)
+                continue
+            }
+            #expect(outcome.error == "local_ax_guard_confirm")
+            let token = try #require(outcome.observed["confirm_token"])
+            let summary = try #require(outcome.observed["confirm_summary"])
+            if kind == "sensitive_click_unavailable_copy" {
+                #expect(!summary.contains("50") && !summary.contains("超时") && !summary.contains("timed out"))
             } else {
-                #expect(shown == 1)
-                #expect(outcome?.ok == false && outcome?.error == "local_ax_guard_timeout")
-                #expect(poster.log.isEmpty)
+                #expect(summary.contains("50") || summary.contains("超时") || summary.contains("timed out"))
+            }
+            if kind == "sensitive_click_approve" {
+                let resumed = try await sendReviewCommand(wireCmd, to: session, token: token)
+                #expect(clickReadCount == 2, "Recheck the target even if the first AX read timed out")
+                #expect(resumed.ok)
+                #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
             }
         }
     }
 
-    @MainActor @Test("High-risk dialog Return submit and destructive chords block voice bypass while normal editors have 0 false positives")
-    func sessionHighRiskReturnDefaultButtonAndNormalEditorZeroFalsePositives() async {
+    @MainActor @Test("High-risk dialog Return and destructive chords require a dialogue, normal editors do not")
+    func sessionHighRiskReturnDefaultButtonAndNormalEditorZeroFalsePositives() async throws {
         struct Case {
             let id: String
             let line: String
             let focused: AXTargetSnapshot?
             let expectsPrompt: Bool
-            let approveClick: Bool
+            let approve: Bool
         }
         let cases: [Case] = [
             Case(id: "dialog_default_delete_deny", line: "press return",
                  focused: AXTargetSnapshot(role: "AXTextField", title: "输入名称", value: "prod-db", defaultButton: "永久删除"),
-                 expectsPrompt: true, approveClick: false),
+                 expectsPrompt: true, approve: false),
             Case(id: "dialog_default_pay_approve", line: "type ok\n",
                  focused: AXTargetSnapshot(role: "AXTextField", title: "备注", value: "", defaultButton: "确认支付"),
-                 expectsPrompt: true, approveClick: true),
+                 expectsPrompt: true, approve: true),
             Case(id: "chord_empty_trash_deny", line: "press cmd+option+shift+delete",
                  focused: AXTargetSnapshot(role: "AXOutline", title: "Finder"),
-                 expectsPrompt: true, approveClick: false),
+                 expectsPrompt: true, approve: false),
             Case(id: "normal_editor_return_safe", line: "press return",
                  focused: AXTargetSnapshot(role: "AXTextArea", title: "Notes", value: "请帮我删除并支付"),
-                 expectsPrompt: false, approveClick: false),
+                 expectsPrompt: false, approve: false),
             Case(id: "normal_search_enter_safe", line: "type invoice\n",
                  focused: AXTargetSnapshot(role: "AXSearchField", title: "搜索", value: ""),
-                 expectsPrompt: false, approveClick: false),
+                 expectsPrompt: false, approve: false),
         ]
 
         for tc in cases {
@@ -261,47 +238,31 @@ struct HighRiskKeyboardAndTimeoutTests {
             config.inputTap = false
             let poster = RecordingPoster()
             let overlay = OverlayController()
-            var now = 0.0
-            overlay.model.clock = { now }
-            overlay.model.injectedReason = { nil }
             let session = ClientSession(config: config, overlay: overlay, poster: poster)
             session.executor.stubReviewRecipient()
             session.bindOverlay()
-            session.startLive(provider: LiveProviders.raixisSkydive)
+            session.startLive(provider: LiveProviders.raixisStarDive)
             session.handle(Envelope(type: EventType.liveState, ts: 0,
-                                    data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
-            let map = Mapping(shotW: 1000, shotH: 1000, display: PointerDispatchTests.display)
-            session.latest = map
-            session.frames[1] = map
-            session.history.record(seq: 1, ts: 0.1, changedRect: nil, captured: 0.1)
+                                    data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
+            session.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: 0.1, width: 1000, height: 1000,
+                                       display: PointerDispatchTests.display, changedRect: nil, captured: 0.1))
             session.readFocusedOutcome = { tc.focused.map(AXReadOutcome.resolved) ?? .empty }
 
-            var shown = 0
-            session.events.confirmationShown = { _ in
-                shown += 1
-                DispatchQueue.main.async {
-                    now = 1.0
-                    // Attempt voice bypass first -> must stay open!
-                    overlay.model.answerConfirm(true, source: .voice)
-                    #expect(overlay.model.confirm != nil, "Voice bypass must be blocked for \(tc.id)")
-                    overlay.model.answerConfirm(tc.approveClick, source: .click)
+            let command: [String: JSONValue] = [
+                "cmd_id": .string(tc.id), "line": .string(tc.line), "mode": "drive", "frame_seq": 1,
+                "frame_ts": 0.1, "epoch": 0, "confirm_handoff": true
+            ]
+            let first = try await sendReviewCommand(command, to: session)
+            #expect((first.error == "local_ax_guard_confirm") == tc.expectsPrompt)
+            if tc.expectsPrompt {
+                #expect(poster.log.isEmpty && overlay.model.confirm == nil)
+                let token = try #require(first.observed["confirm_token"])
+                if tc.approve {
+                    let resumed = try await sendReviewCommand(command, to: session, token: token)
+                    #expect(resumed.ok)
                 }
             }
-            session.handle(Envelope(type: EventType.commands, ts: 0.2, data: [
-                "cmds": [[
-                    "cmd_id": .string(tc.id),
-                    "line": .string(tc.line),
-                    "mode": "drive",
-                    "frame_seq": 1,
-                    "frame_ts": 0.1,
-                    "epoch": 0,
-                ]]
-            ]))
-            let deadline = ContinuousClock.now + .seconds(3)
-            while session.inputUnfinished && ContinuousClock.now < deadline { await Task.yield() }
-            #expect(!session.inputUnfinished)
-            #expect(shown == (tc.expectsPrompt ? 1 : 0), "Unexpected prompt count for \(tc.id)")
-            let expectsInput = !tc.expectsPrompt || tc.approveClick
+            let expectsInput = !tc.expectsPrompt || tc.approve
             #expect(!poster.log.isEmpty == expectsInput, "Unexpected OS event posting for \(tc.id)")
         }
     }

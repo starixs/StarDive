@@ -7,12 +7,12 @@ import pytest
 
 import brain_host
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.skydive.dsl import parse_dsl_line
-from freefall.skydive.progress import TaskProgress
+from freefall.stardive.dsl import parse_dsl_line
+from freefall.stardive.progress import TaskProgress
 from test_qwen_direct_session import _StubAdapter
 from test_qwen_live_control import Client
 from test_realtime_inspect_roi import _RecordingRealtimeAdapter
-from test_skydive_gate_convergence import _FakeMacWS, _jpeg, _make_mac_session, _push_frame, _ScriptedAdapter
+from test_stardive_gate_convergence import _FakeMacWS, _jpeg, _make_mac_session, _push_frame, _ScriptedAdapter
 
 
 @pytest.fixture(autouse=True)
@@ -405,7 +405,7 @@ def test_new_audio_request_supersedes_pending_confirmation_and_can_retry_previou
         try:
             _push_frame(s, 1, 640, 400, _jpeg(640, 400, (40, 20, 20)))
             await agent._run_utterance(None, "请帮我检查", text_input=True, skip_fast_lane=True)
-            assert ws.answers[-1]["options"] == ["允许本次", "取消"]
+            assert not ws.answers[-1].get("options")
             await agent._run_utterance(bytes(640))
             assert "confirm_allow" in adapter.seen_texts[2]
             assert [cmd["line"] for cmd in ws.commands] == ['open "FakeApp"', "click 320 200", 'open "FakeApp"']
@@ -441,7 +441,7 @@ def test_readonly_confirmation_and_held_frame_never_authorize_a_retry():
             )
             assert not ws.commands
             await agent._run_utterance(None, "发送", text_input=True)
-            assert len(ws.commands) == 1 and ws.answers[-1]["options"] == ["允许本次", "取消"]
+            assert len(ws.commands) == 1 and not ws.answers[-1].get("options")
             await agent._run_utterance(None, "允许本次", text_input=True)
             assert ws.commands[-1]["confirm_token"] == "once"
             assert agent.stats["last_error"] == "confirm_target_changed"

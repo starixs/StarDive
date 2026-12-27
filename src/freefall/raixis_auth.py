@@ -52,7 +52,7 @@ from freefall import __version__
 from freefall.config import (
     RAIXIS_API,
     RAIXIS_SEED,
-    RAIXIS_SKYDIVE,
+    RAIXIS_STARDIVE,
     RAIXIS_TEST,
     Config,
     ConfigError,
@@ -1776,7 +1776,7 @@ def login_via_browser(
 
 
 _LOCAL_DECIDER_VENDORS = frozenset({"local", "heuristic", "none"})
-_LOCAL_STT_VENDORS = frozenset({"off", "whisper-local", "sensevoice", "qwen3-asr"})
+_OFFICIAL_OFF_STT_VENDORS = frozenset({"off"})
 
 
 def is_raixis_provider(spec: object) -> bool:
@@ -1803,7 +1803,7 @@ def is_raixis_stt(spec: object) -> bool:
     if not isinstance(spec, str) or not spec.strip():
         return False
     vendor, rest = split_spec(spec)
-    if vendor in _LOCAL_STT_VENDORS:
+    if vendor in _OFFICIAL_OFF_STT_VENDORS:
         return True
     return vendor == "raixis" and bool(rest)
 
@@ -1811,7 +1811,7 @@ def is_raixis_stt(spec: object) -> bool:
 def is_raixis_live_provider(spec: object) -> bool:
     if not isinstance(spec, str):
         return False
-    return not spec.strip() or spec == RAIXIS_SKYDIVE or is_raixis_provider(spec)
+    return not spec.strip() or spec == RAIXIS_STARDIVE or is_raixis_provider(spec)
 
 
 def is_raixis_grounder(spec: object) -> bool:
@@ -1851,10 +1851,11 @@ def require_official_operation(provider: object = None, decider: object = None) 
 
 def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) -> Config:
     """Validate all model, voice and safety settings of an official release."""
+    cfg.app_notes = False
+    cfg.stt_language = ""
     if allow_self_test_demo and cfg.provider == "fake:demo":
         cfg.decider = "local"
-        if split_spec(cfg.stt)[0] not in _LOCAL_STT_VENDORS:
-            cfg.stt = "off"
+        cfg.stt = "off"
         cfg.live_provider = ""
         cfg.grounder = ""
         cfg.allowed_providers = []
@@ -1871,7 +1872,7 @@ def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) ->
         )
     if not is_raixis_stt(cfg.stt):
         raise ConfigError(
-            f"{RAIXIS_ONLY_ERROR}（不支持 stt={cfg.stt!r}；请使用 {RAIXIS_SEED} 或本机离线语音 sensevoice:small / whisper-local / off）"
+            f"{RAIXIS_ONLY_ERROR}（不支持 stt={cfg.stt!r}；官方发行版不提供本机离线转写，请使用 {RAIXIS_SEED} 或 off）"
         )
     if not is_raixis_live_provider(cfg.live_provider):
         raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 live_provider={cfg.live_provider!r}；请使用 {RAIXIS_SEED}）")

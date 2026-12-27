@@ -204,7 +204,7 @@ public enum DiagnosticReport {
     }
 
     private static let agentTraceEnumValues: [String: Set<String>] = [
-        "agent": ["skydive", "planner", "seed"],
+        "agent": ["stardive", "planner", "seed"],
         "ev": ["session_start", "step", "tool", "turn_end", "session_end", "speaker_rejected"],
         "in": ["voice", "text", "wake", "routine", "other"],
         "mode": ["drive", "background", "other"],

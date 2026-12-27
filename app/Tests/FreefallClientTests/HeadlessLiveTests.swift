@@ -128,6 +128,8 @@ import Testing
         hear("one", 9)
         s.sendLiveMicrophone(spoken, seq: 1, capturedAt: now)
         hear("one", 1, text: "不允许本次")
+        hear("one", 1, text: "确定吗？")
+        hear("one", 1, text: "确定，删掉吧")
         hear("one", 1, final: false)
         hear("one", 1, role: "agent")
         hear("other", 1)
@@ -153,8 +155,11 @@ import Testing
         hear("two", 3)
         #expect(decisions == ["one"] && model.confirm?.id == "two")
         model.answerConfirm(false)
+        var unavailable = false
+        s.events.confirmationUnavailable = { unavailable = true }
         request("manual", voice: false)
-        #expect(model.confirm?.voice == false)
+        #expect(unavailable)
+        #expect(model.confirm == nil)
         now += 1
         s.sendLiveMicrophone(spoken, seq: 4, capturedAt: now)
         hear("manual", 4)
@@ -278,13 +283,13 @@ extension HeadlessLiveTests {
         s.handle(Envelope(type: EventType.confirmRequest, ts: 3, data: [
             "confirm_id": "manual", "summary": "Send?", "countdown_s": 60, "voice": true
         ]))
-        #expect(s.overlay?.model.confirm?.voice == false)
+        #expect(s.overlay?.model.confirm == nil)
         s.stopLive()
         s.receiveMedia(frame)
         #expect(output.queued.isEmpty)
     }
 
-    @Test(arguments: [LiveProviders.qwenDirect, LiveProviders.raixisSkydive, "qwen-direct:custom-fast"])
+    @Test(arguments: [LiveProviders.qwenDirect, LiveProviders.raixisStarDive, "qwen-direct:custom-fast"])
     func fastBrainLocksAudioInOnlyForBothDirectAndHosted(provider: String) throws {
         final class Output: LiveVoiceOutput {
             var queued: [Data] = []

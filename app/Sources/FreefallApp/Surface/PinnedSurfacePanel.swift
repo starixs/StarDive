@@ -7,7 +7,7 @@ import SwiftUI
 /// Non-activating, screen-capture-excluded floating panel hosting pinned micro-surfaces
 /// (such as locally ticking countdowns) stacked in the top-right corner of the active screen.
 /// Users may drag it anywhere on screen; closing all pinned surfaces resets the custom anchor.
-final class PinnedSurfacePanel: NSPanel {
+class PinnedSurfacePanel: NSPanel {
     override var canBecomeMain: Bool { false }
     override var canBecomeKey: Bool { false }
 
@@ -69,8 +69,9 @@ final class PinnedSurfaceController {
     init(store: SurfaceStore) {
         self.store = store
         self.cancellable = store.$pinnedSurfaces
+            .combineLatest(store.$answerFrame.removeDuplicates())
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] entries in
+            .sink { [weak self] entries, _ in
                 self?.sync(entries: entries)
             }
         self.screenObserver = NotificationCenter.default.addObserver(
@@ -79,7 +80,7 @@ final class PinnedSurfaceController {
             queue: .main
         ) { [weak self] _ in
             guard let self, !self.store.pinnedSurfaces.isEmpty else { return }
-            self.reposition()
+            self.sync(entries: self.store.pinnedSurfaces)
         }
     }
 
@@ -94,6 +95,14 @@ final class PinnedSurfaceController {
         return CommandBox.clamped(NSRect(x: x, y: y, width: size.width, height: size.height), to: visible)
     }
 
+    // Leave room for a decision or reply. The widget keeps running even if
+    // a very short display cannot fit both panels.
+    static func avoidingAnswer(_ frame: NSRect, answer: NSRect?, visible: NSRect) -> NSRect? {
+        guard let answer, frame.intersects(answer) else { return frame }
+        let below = frame.offsetBy(dx: 0, dy: answer.minY - 10 - frame.maxY)
+        return visible.contains(below) ? below : nil
+    }
+
     private func sync(entries: [SurfaceStore.Entry]) {
         if entries.isEmpty {
             panel?.orderOut(nil)
@@ -102,7 +111,11 @@ final class PinnedSurfaceController {
             return
         }
         let panel = ensurePanel()
-        reposition(panel: panel)
+        guard reposition(panel: panel) else {
+            panel.orderOut(nil)
+            OwnWindows.setTakingClicks([], source: "pinned_surfaces")
+            return
+        }
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
@@ -124,10 +137,9 @@ final class PinnedSurfaceController {
         return created
     }
 
-    private func reposition(panel targetPanel: PinnedSurfacePanel? = nil) {
-        guard let panel = targetPanel ?? self.panel else { return }
+    private func reposition(panel: PinnedSurfacePanel) -> Bool {
         let atPointer = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
-        guard let display = (panel.isVisible ? panel.screen : atPointer) ?? NSScreen.main else { return }
+        guard let display = (panel.isVisible ? panel.screen : atPointer) ?? NSScreen.main else { return false }
         panel.contentView?.layoutSubtreeIfNeeded()
         let fitting = panel.contentView?.fittingSize ?? CGSize(width: Self.panelWidth, height: 68)
         let size = CGSize(width: Self.panelWidth, height: max(56, min(420, ceil(fitting.height))))
@@ -142,9 +154,13 @@ final class PinnedSurfaceController {
         } else {
             frame = Self.topRightFrame(size: size, visible: display.visibleFrame)
         }
+        guard let adjusted = Self.avoidingAnswer(frame, answer: store.answerFrame, visible: display.visibleFrame) else {
+            return false
+        }
         isProgrammaticMove = true
-        panel.setFrame(frame, display: true)
+        panel.setFrame(adjusted, display: true)
         isProgrammaticMove = false
+        return true
     }
 }
 

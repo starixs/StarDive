@@ -7,7 +7,7 @@ Covers:
   TTL expiry pruning, emit_surface interrupt race, and QwenDirectLiveAgent readonly UI guard.
 - [S-2] synthesize_mandarin_pcm PowerShell quote-injection hardening and POSIX private cache dir.
 - [S-3] QwenDirectLiveAgent pure-audio confirm_allow screen-frame isolation.
-- [S-5] Windows Skydive memory key DPAPI fail-closed and legacy plaintext key migration.
+- [S-5] Windows StarDive memory key DPAPI fail-closed and legacy plaintext key migration.
 - [S-6] PrivateReplay redact.py integration, trajectory.jsonl pre-write redaction, and 0700/0600 modes.
 - [S-7] hotfix.py notes_url & archive-bomb limits, and TaskStore symlink refusal + 0700/0600 modes.
 """
@@ -33,10 +33,10 @@ from freefall import hotfix, raixis_auth, update
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import Session
-from freefall.skydive import audio as skydive_audio
-from freefall.skydive import context as skydive_context
-from freefall.skydive.dsl import parse_dsl_line
-from freefall.skydive.private_replay import PrivateReplay, _clean, replay_root
+from freefall.stardive import audio as stardive_audio
+from freefall.stardive import context as stardive_context
+from freefall.stardive.dsl import parse_dsl_line
+from freefall.stardive.private_replay import PrivateReplay, _clean, replay_root
 from freefall.tasks import TaskStore
 from freefall.ui_surface import (
     CAP_UI_PINNED,
@@ -46,7 +46,7 @@ from freefall.ui_surface import (
     normalize_ui_tool_args,
     validate_surface_payload,
 )
-from test_skydive_gate_convergence import _FakeMacWS, _jpeg, _make_mac_session, _push_frame, _ScriptedAdapter
+from test_stardive_gate_convergence import _FakeMacWS, _jpeg, _make_mac_session, _push_frame, _ScriptedAdapter
 
 
 class _FakeWS:
@@ -447,7 +447,7 @@ def test_qwen_direct_readonly_blocks_writable_ui_surfaces_but_allows_pure_displa
 # ------------------------------------------------------------------ [S-2] audio.py TTS & cache
 def test_synthesize_mandarin_pcm_windows_uses_literal_ps_and_env_no_quote_injection(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(skydive_audio, "_find_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(stardive_audio, "_find_ffmpeg", lambda: "ffmpeg")
     fake_ps = tmp_path / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     fake_ps.parent.mkdir(parents=True)
     fake_ps.write_bytes(b"")
@@ -464,13 +464,13 @@ def test_synthesize_mandarin_pcm_windows_uses_literal_ps_and_env_no_quote_inject
             # ffmpeg writes valid tiny wav
             out = Path(argv[-1])
             with wave.open(str(out), "wb") as wf:
-                wf.setparams((1, 2, skydive_audio.SAMPLE_RATE, 0, "NONE", "not compressed"))
+                wf.setparams((1, 2, stardive_audio.SAMPLE_RATE, 0, "NONE", "not compressed"))
                 wf.writeframes(b"\x01\x02" * 16)
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     evil_text = "你好\u2019; Start-Process calc.exe; \u2018$(whoami)'`n"
-    pcm = skydive_audio.synthesize_mandarin_pcm(evil_text, cache_dir=tmp_path / "cache", pad_silence_ms=0)
+    pcm = stardive_audio.synthesize_mandarin_pcm(evil_text, cache_dir=tmp_path / "cache", pad_silence_ms=0)
     assert pcm == b"\x01\x02" * 16
     assert len(seen_calls) == 2
     ps_argv, ps_env = seen_calls[0]
@@ -485,9 +485,9 @@ def test_synthesize_mandarin_pcm_windows_uses_literal_ps_and_env_no_quote_inject
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions/symlink test")
 def test_synthesize_mandarin_pcm_posix_private_cache_dir_permissions_and_symlink_refusal(tmp_path, monkeypatch):
-    monkeypatch.delenv("SKYDIVE_AUDIO_CACHE", raising=False)
+    monkeypatch.delenv("STARDIVE_AUDIO_CACHE", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(skydive_audio, "_find_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(stardive_audio, "_find_ffmpeg", lambda: "ffmpeg")
 
     def fake_run(argv, **kwargs):
         if argv[0] == "say":
@@ -496,7 +496,7 @@ def test_synthesize_mandarin_pcm_posix_private_cache_dir_permissions_and_symlink
         else:
             out = Path(argv[-1])
             with wave.open(str(out), "wb") as wf:
-                wf.setparams((1, 2, skydive_audio.SAMPLE_RATE, 0, "NONE", "not compressed"))
+                wf.setparams((1, 2, stardive_audio.SAMPLE_RATE, 0, "NONE", "not compressed"))
                 wf.writeframes(b"\x00\x01" * 10)
         return subprocess.CompletedProcess(argv, 0)
 
@@ -507,7 +507,7 @@ def test_synthesize_mandarin_pcm_posix_private_cache_dir_permissions_and_symlink
     default_dir.mkdir(parents=True)
     os.chmod(default_dir, 0o755)
 
-    pcm = skydive_audio.synthesize_mandarin_pcm("测试语音", pad_silence_ms=0)
+    pcm = stardive_audio.synthesize_mandarin_pcm("测试语音", pad_silence_ms=0)
     assert pcm == b"\x00\x01" * 10
     assert (os.lstat(default_dir).st_mode & 0o777) == 0o700
     wavs = list(default_dir.glob("zh_*.wav"))
@@ -520,7 +520,7 @@ def test_synthesize_mandarin_pcm_posix_private_cache_dir_permissions_and_symlink
     link_dir = tmp_path / "link_cache"
     link_dir.symlink_to(real_dir)
     with pytest.raises(PermissionError):
-        skydive_audio.synthesize_mandarin_pcm("测试", cache_dir=link_dir)
+        stardive_audio.synthesize_mandarin_pcm("测试", cache_dir=link_dir)
 
 
 # ------------------------------------------------------------------ [S-3] Pure-audio confirm_allow isolation
@@ -732,7 +732,7 @@ def test_pure_audio_confirm_allow_sends_zero_wire_images_on_qwen_realtime(monkey
 
 # ------------------------------------------------------------------ [S-5] Windows DPAPI fail-closed & migration
 def test_windows_dpapi_key_fail_closed_and_migrates_legacy_plaintext(tmp_path, monkeypatch):
-    monkeypatch.delenv("SKYDIVE_MEMORY_KEY", raising=False)
+    monkeypatch.delenv("STARDIVE_MEMORY_KEY", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(sys, "platform", "win32")
 
@@ -744,20 +744,20 @@ def test_windows_dpapi_key_fail_closed_and_migrates_legacy_plaintext(tmp_path, m
 
     monkeypatch.setattr(raixis_auth, "_windows_session_bytes", fake_dpapi)
 
-    # 1. Legacy plaintext key exists -> migrates into .skydive_mem.dpapi and securely unlinks legacy file.
-    legacy = tmp_path / ".local" / "share" / "stardive" / ".skydive_mem.key"
+    # 1. Legacy plaintext key exists -> migrates into .stardive_mem.dpapi and securely unlinks legacy file.
+    legacy = tmp_path / ".local" / "share" / "stardive" / ".stardive_mem.key"
     legacy.parent.mkdir(parents=True)
     orig_key = bytes(range(32))
     legacy.write_bytes(orig_key)
 
-    k1 = skydive_context.load_or_create_local_key(use_keychain=False)
+    k1 = stardive_context.load_or_create_local_key(use_keychain=False)
     assert k1 == orig_key
     assert not legacy.exists()
-    dpapi_path = tmp_path / ".stardive" / ".skydive_mem.dpapi"
+    dpapi_path = tmp_path / ".stardive" / ".stardive_mem.dpapi"
     assert dpapi_path.is_file() and dpapi_path.read_bytes() == b"DPAPI:" + orig_key
 
     # 2. Subsequent load reads from DPAPI file.
-    k2 = skydive_context.load_or_create_local_key(use_keychain=False)
+    k2 = stardive_context.load_or_create_local_key(use_keychain=False)
     assert k2 == orig_key
 
     # 3. DPAPI unprotect failure raises KeychainUnavailableError and NEVER writes plaintext fallback.
@@ -765,14 +765,14 @@ def test_windows_dpapi_key_fail_closed_and_migrates_legacy_plaintext(tmp_path, m
         raise OSError("DPAPI unavailable")
 
     monkeypatch.setattr(raixis_auth, "_windows_session_bytes", broken_dpapi)
-    with pytest.raises(skydive_context.KeychainUnavailableError):
-        skydive_context.load_or_create_local_key(use_keychain=False)
+    with pytest.raises(stardive_context.KeychainUnavailableError):
+        stardive_context.load_or_create_local_key(use_keychain=False)
     assert not legacy.exists()
 
     # 4. DPAPI protect failure on fresh install raises KeychainUnavailableError and NEVER writes plaintext fallback.
     dpapi_path.unlink()
-    with pytest.raises(skydive_context.KeychainUnavailableError):
-        skydive_context.load_or_create_local_key(use_keychain=False)
+    with pytest.raises(stardive_context.KeychainUnavailableError):
+        stardive_context.load_or_create_local_key(use_keychain=False)
     assert not legacy.exists()
     assert not dpapi_path.exists()
 
@@ -817,7 +817,7 @@ def test_private_replay_redacts_trajectory_and_html_and_enforces_owner_permissio
 
     if os.name == "posix":
         # Pre-existing loose replay_root is tightened to 0o700.
-        root_dir = tmp_path / "Library/Application Support/StarDive/Skydive Replays"
+        root_dir = tmp_path / "Library/Application Support/StarDive/StarDive Replays"
         root_dir.mkdir(parents=True)
         os.chmod(root_dir, 0o755)
         assert replay_root() == root_dir
@@ -872,7 +872,7 @@ def test_private_replay_root_rejects_symlink(tmp_path, monkeypatch):
     parent.mkdir(parents=True)
     target = tmp_path / "outside"
     target.mkdir()
-    (parent / "Skydive Replays").symlink_to(target)
+    (parent / "StarDive Replays").symlink_to(target)
     with pytest.raises(PermissionError):
         replay_root()
 

@@ -51,7 +51,7 @@ public struct Mapping: Equatable, Sendable {
         return (max(1, Int((pw * k).rounded())), max(1, Int((ph * k).rounded())))
     }
 
-    /// Match skydive.vision.compute_tile_dimensions, including Python's ties-to-even rounding.
+    /// Match stardive.vision.compute_tile_dimensions, including Python's ties-to-even rounding.
     public static func alignedFrameSize(widthPt: Double, heightPt: Double, scale: Double,
                                         budgetTokens: Int = 768, tileSize: Int = 32) -> (Int, Int) {
         precondition(budgetTokens > 0 && tileSize > 0)

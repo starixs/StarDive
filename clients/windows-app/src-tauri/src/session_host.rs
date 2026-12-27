@@ -712,7 +712,7 @@ impl SessionHost {
     /// Synchronize memory state (`memory.set`) with the resident Brain immediately.
     /// When memory is turned off or cleared, passes `text = ""` (and `clear = Some(true)`
     /// for explicit clear) to trigger cascade clearing of short-term history,
-    /// `VoiceContext`, and the Skydive 4-table cold/hot store.
+    /// `VoiceContext`, and the StarDive 4-table cold/hot store.
     pub fn sync_memory(&self, text: String, enabled: Option<bool>, clear: Option<bool>) {
         let _ = self.send_cmd(HostCmd::MemorySync { text, enabled, clear });
     }

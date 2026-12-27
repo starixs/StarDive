@@ -103,7 +103,7 @@ public struct FrameGate {
     public mutating func reset() { last = nil }
 }
 
-/// Pure pacing state machine for Skydive 30 fps local sampling.
+/// Pure pacing state machine for StarDive 30 fps local sampling.
 /// Inspects every sampled frame cheaply and decides whether to encode/send now,
 /// record a trailing recapture intent until `minInterval` elapses, or skip.
 public struct FramePacer: Sendable {

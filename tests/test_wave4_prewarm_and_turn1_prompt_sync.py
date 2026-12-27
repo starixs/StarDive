@@ -8,11 +8,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from freefall.skydive.adapters import qwen_realtime as wire
-from freefall.skydive.context import ContextManager
-from freefall.skydive.lazy_transport import LazyTransport
+from freefall.stardive.adapters import qwen_realtime as wire
+from freefall.stardive.context import ContextManager
+from freefall.stardive.lazy_transport import LazyTransport
 from test_lazy_transport import run_virtual
-from test_skydive_ws_window import _Peer, _Turn
+from test_stardive_ws_window import _Peer, _Turn
 
 SECOND = b"\x01\x00" * 16_000
 TAIL = b"\x02\x00" * 8_000

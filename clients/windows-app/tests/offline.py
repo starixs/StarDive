@@ -227,8 +227,20 @@ def test_raixis_only_surface():
             assert "锐识" in str(exc)
         else:
             raise AssertionError("non-raixis live route accepted")
+        try:
+            bridge.run(dict(op="asr_model", action="status", asrModel="qwen3-asr:0.6b"))
+        except bridge.Failure as exc:
+            assert "官方发行版" in str(exc)
+        else:
+            raise AssertionError("official build allowed local asr_model")
+        try:
+            bridge.run(dict(op="notes", action="read"))
+        except bridge.Failure as exc:
+            assert "官方发行版" in str(exc)
+        else:
+            raise AssertionError("official build allowed app notes")
         assert not account.called
-        print("PASS Raixis-only surface rejects Ark/DeepSeek/Seed ops and non-Raixis providers")
+        print("PASS Raixis-only surface rejects Ark/DeepSeek/Seed ops, local ASR/notes and non-Raixis providers")
 
 
 def test_source_surface():

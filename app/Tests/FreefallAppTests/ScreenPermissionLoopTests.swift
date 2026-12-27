@@ -41,9 +41,9 @@ import Testing
         #expect(state.screenCaptureRefused && state.needsScreenPermissionHelp)
         #expect(state.session == nil && !state.arkFrameReady && state.pendingText.isEmpty)
         #expect(state.draft == "synthetic request")
-        #expect(panes == [.privacy])
+        #expect(panes.isEmpty)
         source.events.captureInterrupted(.permission)
-        #expect(panes == [.privacy])
+        #expect(panes.isEmpty)
 
         let reloaded = AppState(store: state.defaults, edition: .openSource)
         reloaded.readPermissions = state.readPermissions
@@ -55,7 +55,7 @@ import Testing
         reloaded.connect()
         reloaded.retryArkAccess()
         #expect(starts == 0 && reloaded.session == nil)
-        #expect(panes == [.privacy, .privacy])
+        #expect(panes == [.privacy])
         #expect(reloaded.checkReadiness(for: .typed)?.id == "screen-recording")
         #expect(reloaded.canReconnectCapture(reloaded.currentPermissions()))
         reloaded.reconnectAfterPermissionCheck()

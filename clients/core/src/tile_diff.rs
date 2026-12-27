@@ -2,7 +2,7 @@
 //! detector (Plan A: pure Rust CPU), and Gate 3 `64x64` ROI patch mutation guard.
 //!
 //! Pixel & tile semantics align 1:1 with macOS `MetalTileDiffer` (PR #434) and
-//! Python `src/freefall/skydive/vision.py`:
+//! Python `src/freefall/stardive/vision.py`:
 //! - Exact `32x32` RGB grid (`3072` raw bytes, `4096`-char Base64) + BT.601 luma
 //!   `(r * 299 + g * 587 + b * 114 + 500) / 1000`.
 //! - Coarse tile thresholds: luma delta >= 12, RGB max-channel delta >= 12.
@@ -10,9 +10,9 @@
 //!   baseline frame so tiny UI updates (calculator digits, checkboxes) are never
 //!   washed out by a `32x32` tile mean.
 
-/// Fixed Skydive tile grid columns (aligned with `vision.py` & `MetalTileDiff.swift`).
+/// Fixed StarDive tile grid columns (aligned with `vision.py` & `MetalTileDiff.swift`).
 pub const TILE_GRID_COLS: usize = 32;
-/// Fixed Skydive tile grid rows.
+/// Fixed StarDive tile grid rows.
 pub const TILE_GRID_ROWS: usize = 32;
 /// Total tiles (`32 * 32 = 1024`).
 pub const TILE_GRID_TILES: usize = TILE_GRID_COLS * TILE_GRID_ROWS;

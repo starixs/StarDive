@@ -112,7 +112,7 @@
 <label>麦克风<select id="micDevice"><option value="">系统默认</option></select></label>
 <p id="micHint" role="status"></p>
 <label id="speechService">语音服务<select id="speech"><option value="local">本机识别</option><option value="whisper-local">本机 Whisper 服务</option><option value="raixis">星图锐识 · 云端转写</option></select></label>
-<label>交互方式<select id="speechMode"><option value="single">单次录音</option><option value="live">连续语音</option></select></label>
+<label id="speechModeRow">交互方式<select id="speechMode"><option value="single">单次录音</option><option value="live">连续语音</option></select></label>
 <div id="localAsr" hidden>
 <label>本地语音模型<select id="asrModel"><option value="sensevoice:small">SenseVoice Small · 内置</option><option value="qwen3-asr:0.6b">千问 Qwen3-ASR 0.6B</option><option value="qwen3-asr:1.7b">千问 Qwen3-ASR 1.7B</option></select></label>
 <p id="asrStatus" role="status"></p>
@@ -140,6 +140,7 @@
 <p id="idlePauseHint">静默超时后自动关麦，任务继续执行。点击小岛上的麦克风即可恢复。</p>
 </div><p id="liveDisclosure"></p>
 </div>
+<div id="voiceOutputSection">
 <h3>语音输出</h3><div class="prefCard">
 <label>朗读回复<input id="read" type="checkbox" aria-describedby="replyHint"></label>
 <div class="replyRow">
@@ -154,6 +155,7 @@
 </div>
 <p id="replyHint">用 Windows 本机声音朗读文字任务和连续语音的回复。关闭后仍显示文字。按 Esc 可停止朗读。</p>
 <p id="voiceStatus" role="status"></p></div>
+</div>
 </section>
 <section hidden>
 <h3>共享范围</h3><div class="prefCard"><div class="segments" id="scopes"><button>整个屏幕</button><button>单个应用</button></div>
@@ -163,8 +165,10 @@
 <strong>数据与共享说明</strong>
 <p>小岛显示当前共享范围和模型。提交后仅发送所选范围的画面、指令与单应用控件信息；后台与单应用模式严格绑定进程与启动时间，绝不读取密码框。</p>
 </div>
+<div id="overlayVisibleSection">
 <label>让模型看到 StarDive 浮层<input id="overlayVisible" type="checkbox"></label>
 <p>关闭后，系统截屏、录屏和模型抓屏均看不到小岛与标注浮层（设置页仍可截屏反馈）。</p>
+</div>
 </div>
 <h3>会话隐私</h3>
 <p>小岛显示共享范围和模型。提交后直接共享指令、画面和控件信息，可能计费。运行时 Windows 会显示捕获边框，停止后不再共享。</p>
@@ -179,6 +183,7 @@
 <div class="actions"><button id="memoryClear" disabled>清空记忆</button><button id="memoryCancel" hidden>取消</button></div>
 <button class="regular" id="memoryRetry" hidden>重新读取记忆</button><p id="memoryNote" role="status"></p></div>
 </div>
+<div id="appNotesSection">
 <h3>应用备注</h3><div class="prefCard">
 <p>备注单独保存在本机，独立于记忆开关。匹配当前前台或指定应用时，会随请求发给当前模型，切换服务后仍然适用。请勿填写敏感信息。</p>
 <div id="noteList"></div>
@@ -186,6 +191,7 @@
 <form id="noteForm"><input id="noteText" maxlength="200" autocomplete="off" placeholder="单行备注，最多 200 字" aria-label="应用备注" disabled>
 <button id="noteAdd" class="regular" disabled>添加</button></form>
 <p id="noteStatus" role="status"></p>
+</div>
 </div>
 </section>
 <section hidden>
@@ -204,9 +210,11 @@
 </section>
 <section hidden>
 <div class="brandCard"><img src="mark.png" alt=""><div class="brandMeta"><strong>StarDive</strong><div class="mono">版本 <span id="appVersion">—</span></div><p>用语音或文字，和模型一起操作桌面。</p></div><button class="wechatPill" id="openWeChatQr" type="button" hidden><svg class="wechatIcon" viewBox="0 0 24 24" aria-hidden="true"><path fill="#07C160" d="M8.5 2.5C4.36 2.5 1 5.34 1 8.85c0 1.98 1.07 3.74 2.74 4.91l-.74 2.49 2.66-1.36c.9.25 1.85.39 2.84.39.27 0 .53-.02.79-.04a5.6 5.6 0 0 1-.29-1.79c0-3.44 3.22-6.23 7.2-6.23.29 0 .58.02.86.05C16.32 4.52 12.78 2.5 8.5 2.5zm-2.6 5a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1zm5.2 0a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1z"/><path fill="#07C160" d="M16.2 8.7c-3.42 0-6.2 2.34-6.2 5.23s2.78 5.23 6.2 5.23c.73 0 1.44-.11 2.09-.31l2.14 1.09-.59-2c1.43-.96 2.36-2.4 2.36-4.01 0-2.89-2.78-5.23-6-5.23zm-2.05 4.25a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84zm4.1 0a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84z"/></svg><span>微信反馈群</span></button></div>
-<h3>运行信息与更新</h3><div class="prefCard">
+<h3 id="updateSectionHeading">运行信息与更新</h3><div class="prefCard">
+<div id="runtimeStackInfo">
 <label>图形界面<span>Tauri 2 · WebView2</span></label>
 <label>桌面服务<span>Python · 仅本机回环</span></label>
+</div>
 <p>提交指令后，任务、画面和控件信息会发送给所选服务。</p>
 <div class="actions">
 <button id="checkUpdate">检查更新</button>
@@ -233,9 +241,17 @@
 <p>开源自编译版请前往 GitHub 提交 Issue，可附带下方「复制诊断报告」中的脱敏环境信息。</p>
 <div class="inlineActions"><button class="regular" id="linkFeedbackIssue" type="button">前往 GitHub 反馈</button></div>
 </div>
+<div id="officialLicenseSection" hidden>
+<h3>服务与法律信息</h3><div class="prefCard">
+<label>发行版本<span>星图锐识官方发行版</span></label>
+<div class="inlineActions"><button class="linkBtn" id="linkOfficialSite" type="button">星图锐识官网</button><button class="linkBtn" id="linkOfficialNotice" type="button">开源组件致谢</button></div>
+</div>
+</div>
+<div id="ossLicenseSection">
 <h3>许可与致谢</h3><div class="prefCard">
 <label>许可协议<span class="mono">PolyForm Noncommercial</span></label>
 <div class="inlineActions"><button class="linkBtn" id="linkProject" type="button">项目主页</button><button class="linkBtn" id="linkLicense" type="button">许可与来源</button></div>
+</div>
 </div>
 <h3>故障诊断</h3><div class="prefCard">
 <div class="inlineActions"><button class="regular" id="copyDiagnostic" type="button">复制诊断报告</button><button class="linkBtn" id="diagDetailsBtn" type="button">包含哪些内容？</button></div>

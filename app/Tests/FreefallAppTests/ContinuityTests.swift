@@ -125,14 +125,14 @@ struct ContinuityTests {
         #expect(state.memoryContext.isEmpty)
     }
 
-    @Test func skydiveDisambiguationOptionsSupportVoiceFirstAndIdempotentClick() throws {
+    @Test func stardiveDisambiguationOptionsSupportVoiceFirstAndIdempotentClick() throws {
         _ = NSApplication.shared
         let state = onboardingState()
         state.onboarded = true
         state.quietSessions = true
         state.status = .connected
         state.provider = Doubao.name
-        state.skydiveForArk = true
+        state.stardiveForArk = true
         state.consent.accept(state.recipients(includeLive: true))
         state.live = true
         state.liveReady = true
@@ -143,7 +143,7 @@ struct ContinuityTests {
         state.wire(client)
         let island = IslandSession(state: state)
 
-        // Live Skydive question with options populates island choices and suppresses auto-dismiss.
+        // Live StarDive question with options populates island choices and suppresses auto-dismiss.
         client.handle(Envelope(type: EventType.liveTranscript, ts: 1, data: [
             "role": "agent",
             "text": "要操作哪个页面？",
@@ -196,7 +196,7 @@ struct ContinuityTests {
         state.quietSessions = true
         state.status = .connected
         state.provider = Doubao.name
-        state.skydiveForArk = true
+        state.stardiveForArk = true
         state.consent.accept(state.recipients(includeLive: true))
         state.live = true
         state.liveReady = true

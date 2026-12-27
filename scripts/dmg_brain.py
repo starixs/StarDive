@@ -57,7 +57,8 @@ CN_RUNTIME_URL = (
     f"{RUNTIME['release']}/{RUNTIME['asset'].replace('+', '%2B')}"
 )
 
-LOCK = ROOT / "scripts" / "brain-lock.txt"  # every wheel the brain installs, by SHA-256
+LOCK = ROOT / "scripts" / "brain-lock.txt"  # every wheel the open-source DMG brain installs, by SHA-256
+OFFICIAL_LOCK = ROOT / "scripts" / "brain-lock-official.txt"  # official DMG brain (no MLX/HF local-ASR wheels)
 # The Windows MSI's brain (clients/windows/packaging/build-msi.ps1): base
 # dependencies only, for the python.org embeddable Python's minor version.
 WINDOWS_LOCK = ROOT / "scripts" / "brain-lock-windows.txt"
@@ -203,11 +204,17 @@ def _norm(name: str) -> str:
 
 
 # Extras the DMG brain ships with. local-stt: on-device speech (public #115);
-# shipped here, hashed in the lock, so nothing installs packages at runtime.
+# official-voice: sherpa-onnx + numpy only for FireRedVAD / optional voiceprint,
+# omitting MLX & HuggingFace wheels that official releases never use.
 BRAIN_EXTRAS = ("local-stt",)
+OFFICIAL_BRAIN_EXTRAS = ("official-voice",)
 # What each shipped extra must import in the staged brain (smoke): a broken
 # speech engine then fails the build instead of the first on-device request.
-EXTRA_IMPORTS = {"local-stt": ("sherpa_onnx", "mlx_qwen3_asr", "numpy")}
+EXTRA_IMPORTS = {
+    "local-stt": ("sherpa_onnx", "mlx_qwen3_asr", "numpy"),
+    "official-voice": ("sherpa_onnx", "numpy"),
+}
+OFFICIAL_EXCLUDED_MODULES = ("mlx", "mlx_qwen3_asr", "huggingface_hub")
 
 
 _OPS = {
@@ -319,6 +326,7 @@ def check_lock(lock: dict[str, tuple[str, list[str]]], pins: dict[str, str], nam
 # the extras it ships, the Python minor version, and platform.machine.
 TARGETS = {
     "macos": (LOCK, "aarch64-apple-darwin", "darwin", BRAIN_EXTRAS, PY_MINOR, "arm64"),
+    "macos-official": (OFFICIAL_LOCK, "aarch64-apple-darwin", "darwin", OFFICIAL_BRAIN_EXTRAS, PY_MINOR, "arm64"),
     "windows": (WINDOWS_LOCK, "x86_64-pc-windows-msvc", "win32", BRAIN_EXTRAS, WINDOWS_PY_MINOR, "AMD64"),
 }
 
@@ -352,7 +360,7 @@ def write_lock(root: Path = ROOT, target: str = "macos") -> None:
     req = work / f"in-{target}.txt"
     req.write_text("".join(f"{n}=={v}\n" for n, v in sorted(pins.items())), encoding="utf-8")
     env = dict(os.environ, UV_CONFIG_FILE=os.devnull, UV_NO_CONFIG="1")
-    if target == "macos":
+    if target in ("macos", "macos-official"):
         # Match the app's deployment target. uv defaults to 13.0 for Darwin,
         # which excludes the MLX wheels required by the local speech extra.
         env["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
@@ -506,9 +514,15 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
     # --no-deps), from PyPI only, with no pip config file or PIP_* variable
     # from this machine. Then the brain itself, offline, built with the
     # setuptools the lock just installed (--no-build-isolation).
-    runtime_pins = pinned(root / "pyproject.toml")
-    pins = runtime_pins | pinned(root / "pyproject.toml", build=True)
-    check_lock(parse_lock(LOCK.read_text(encoding="utf-8")), pins)
+    edition = (os.environ.get("STARDIVE_EDITION") or "opensource").strip().lower()
+    if edition not in {"opensource", "official"}:
+        raise SystemExit(f"error: STARDIVE_EDITION must be opensource or official, got {edition!r}")
+    is_official = edition == "official"
+    lock_file = OFFICIAL_LOCK if is_official else LOCK
+    extras = OFFICIAL_BRAIN_EXTRAS if is_official else BRAIN_EXTRAS
+    runtime_pins = pinned(root / "pyproject.toml", extras=extras)
+    pins = runtime_pins | pinned(root / "pyproject.toml", build=True, extras=extras)
+    check_lock(parse_lock(lock_file.read_text(encoding="utf-8")), pins, lock_file.name)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PIP_", "PYTHON"))}
     env.update(PIP_CONFIG_FILE=os.devnull, PIP_NO_INPUT="1", TMPDIR=str(work))  # scratch stays in the build folder
     common = [
@@ -531,7 +545,7 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
 
     wheels_cache = cache / "wheels"
     wheels_cache.mkdir(parents=True, exist_ok=True)
-    lock_sha256 = sha256(LOCK)
+    lock_sha256 = sha256(lock_file)
 
     def _install_from_wheelhouse() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -547,7 +561,7 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
                 "--report",
                 str(report_path),
                 "-r",
-                str(LOCK),
+                str(lock_file),
             ],
             env=env,
             cwd=work,
@@ -586,7 +600,7 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
                     "--dest",
                     str(wheels_cache),
                     "-r",
-                    str(LOCK),
+                    str(lock_file),
                 ],
                 env=env,
                 cwd=work,
@@ -686,7 +700,7 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
     }
     (brain / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     shutil.rmtree(work, ignore_errors=True)  # manifest.json keeps what the pip report said
-    smoke(py)
+    smoke(py, official=is_official)
     return brain
 
 
@@ -896,7 +910,7 @@ def leaks(app: Path, needles: list[bytes], own_needles: list[bytes] | None = Non
     return found
 
 
-SMOKE_IMPORTS = (
+BASE_SMOKE_IMPORTS = (
     "sys",
     "freefall.cli",
     "freefall.server",
@@ -910,7 +924,9 @@ SMOKE_IMPORTS = (
     "mcp",
     "cryptography",
     "pydantic_core",
-) + tuple(m for name in BRAIN_EXTRAS for m in EXTRA_IMPORTS[name])
+)
+SMOKE_IMPORTS = BASE_SMOKE_IMPORTS + tuple(m for name in BRAIN_EXTRAS for m in EXTRA_IMPORTS[name])
+OFFICIAL_SMOKE_IMPORTS = BASE_SMOKE_IMPORTS + tuple(m for name in OFFICIAL_BRAIN_EXTRAS for m in EXTRA_IMPORTS[name])
 
 
 PILLOW_SMOKE = f"""
@@ -929,10 +945,17 @@ with Image.open(buffer, formats=["JPEG"]) as decoded:
 """
 
 
-def smoke_code() -> str:
+def smoke_code(official: bool = False) -> str:
+    imports = OFFICIAL_SMOKE_IMPORTS if official else SMOKE_IMPORTS
+    excluded_check = (
+        f"from importlib.util import find_spec as _find_spec; "
+        f"_leftover = [m for m in {OFFICIAL_EXCLUDED_MODULES!r} if _find_spec(m) is not None]; "
+        "assert not _leftover, f'official DMG must not ship local-ASR MLX/HF modules: {_leftover}'; "
+        if official
+        else ""
+    )
     return (
-        f"import {', '.join(SMOKE_IMPORTS)}; "
-        "from freefall.audio import local_speech; "
+        f"import {', '.join(imports)}; " + excluded_check + "from freefall.audio import local_speech; "
         "from freefall.audio.silero import SileroDetector; "
         "assert sys.prefix.endswith('/brain/python'), sys.prefix; "
         "assert local_speech.is_bundled(local_speech.BUNDLED_DEFAULT), 'bundled speech model missing'; "
@@ -943,11 +966,11 @@ def smoke_code() -> str:
     )
 
 
-def smoke(py: Path) -> None:
+def smoke(py: Path, *, official: bool = False) -> None:
     """The staged brain imports everything it needs with no outside Python,
     the shipped extras included."""
     env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/")}
-    code = smoke_code()
+    code = smoke_code(official=official)
     out = subprocess.run([py, "-I", "-B", "-c", code], capture_output=True, text=True, env=env, cwd="/")
     if out.returncode != 0:
         raise SystemExit(f"error: the staged brain did not import:\n{out.stderr[-2000:]}")

@@ -1327,7 +1327,10 @@ mod motion_tests {
             x: (r.left + r.right) / 2,
             y: (r.top + r.bottom) / 2,
         };
-        let h = hit_at(point, None).unwrap();
+        let mut input = WinInput::default();
+        let display = input.display_filter.resolve();
+        let spec = display.as_deref();
+        let h = hit_at(point, None, spec).unwrap();
         if std::env::var_os("STARDIVE_TEST_OCCLUDED").is_some() {
             assert_eq!(probe::pid_of(h), probe::pid_of(front));
             assert_ne!(probe::pid_of(h), pid);
@@ -1335,11 +1338,10 @@ mod motion_tests {
                 pid,
                 start_time: probe::start_time(pid).unwrap(),
             };
-            assert_eq!(hit_at(point, Some(binding)), Err("off_target_window: hit".into()));
+            assert_eq!(hit_at(point, Some(binding), spec), Err("off_target_window: hit".into()));
             return;
         }
         assert_eq!(probe::pid_of(h), pid);
-        let mut input = WinInput::default();
         let state = input.landing.at(point, pid);
         println!("fixture probe {state:?}");
         if std::env::var_os("STARDIVE_TEST_CANVAS").is_some() {
@@ -1357,8 +1359,8 @@ mod motion_tests {
             pid,
             start_time: probe::start_time(pid).unwrap(),
         };
-        assert_eq!(hit_at(point, Some(binding)).unwrap(), h);
-        assert!(hit_at(point, Some(TargetBinding { pid, start_time: 0 })).is_err());
+        assert_eq!(hit_at(point, Some(binding), spec).unwrap(), h);
+        assert!(hit_at(point, Some(TargetBinding { pid, start_time: 0 }), spec).is_err());
         let result = input.drive(&pressed, None);
         if std::env::var_os("STARDIVE_TEST_DISABLED").is_some() {
             assert_eq!(result, Err("element_disabled".into()));

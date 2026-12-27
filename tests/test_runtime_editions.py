@@ -138,6 +138,26 @@ def test_official_service_rechecks_mcp_and_live_overrides(official_build, monkey
             with pytest.raises(LiveStartError, match="raixis:"):
                 await s.live_start("openai-realtime:test")
             assert s.job is None and s.live is None
+            assert s.app_notes is False
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_official_session_never_falls_back_to_local_stt(official_build, monkeypatch, empty_config):
+    from freefall.audio import local_speech
+
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
+    monkeypatch.setattr(
+        local_speech, "downloaded", lambda exclude=None: pytest.fail("official build must not fall back to local STT")
+    )
+
+    async def run():
+        s = Session(Config(data_dir=str(empty_config.parent)))
+        try:
+            with pytest.raises(RuntimeError):
+                await s.transcribe(b"\x00\x20" * 4800)
         finally:
             await s.close()
 

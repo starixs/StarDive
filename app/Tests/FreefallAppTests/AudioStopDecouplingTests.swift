@@ -18,7 +18,7 @@ private final class DecoupleTestMic: MicrophoneStreaming {
 
 @MainActor
 struct AudioStopDecouplingTests {
-    private func makeSkydiveSession(
+    private func makeStarDiveSession(
         store: UserDefaults,
         mic: DecoupleTestMic
     ) -> (IslandSession, AppState, ClientSession, () -> [Envelope]) {
@@ -26,7 +26,7 @@ struct AudioStopDecouplingTests {
         state.onboarded = true
         state.raixisStatus = .signedIn(RaixisAccount.Profile(
             email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, skydiveAvailable: true
+            realtimeAvailable: true, stardiveAvailable: true
         ))
         state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
         state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
@@ -49,18 +49,18 @@ struct AudioStopDecouplingTests {
         return (island, state, client, { sent })
     }
 
-    @Test func pauseListeningDuringActiveSkydiveTaskDoesNotHaltOrNackAndReceivesFinalReply() throws {
+    @Test func pauseListeningDuringActiveStarDiveTaskDoesNotHaltOrNackAndReceivesFinalReply() throws {
         let suite = "AudioStopDecouplingTests.pause.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suite)!
         defer { store.removePersistentDomain(forName: suite) }
 
         let mic = DecoupleTestMic()
-        let (island, state, client, sent) = makeSkydiveSession(store: store, mic: mic)
+        let (island, state, client, sent) = makeStarDiveSession(store: store, mic: mic)
         defer { client.close() }
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(state.live && state.liveReady && mic.starts == 1)
 
@@ -88,7 +88,7 @@ struct AudioStopDecouplingTests {
 
         // Brain acknowledges audio stop with live.state(on: false) -> still does NOT halt task.
         client.handle(Envelope(type: EventType.liveState, ts: 2.2, data: [
-            "on": false, "provider": .string(LiveProviders.raixisSkydive)
+            "on": false, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(client.inputUnfinished)
         #expect(client.hasDrainingLive)
@@ -118,12 +118,12 @@ struct AudioStopDecouplingTests {
         defer { store.removePersistentDomain(forName: suite) }
 
         let mic = DecoupleTestMic()
-        let (island, state, client, sent) = makeSkydiveSession(store: store, mic: mic)
+        let (island, state, client, sent) = makeStarDiveSession(store: store, mic: mic)
         defer { client.close() }
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
         island.refresh()
@@ -142,10 +142,10 @@ struct AudioStopDecouplingTests {
 
         // Brain acks paused off then resumed on.
         client.handle(Envelope(type: EventType.liveState, ts: 2.1, data: [
-            "on": false, "provider": .string(LiveProviders.raixisSkydive)
+            "on": false, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         client.handle(Envelope(type: EventType.liveState, ts: 2.2, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(state.live && state.liveReady)
 
@@ -163,12 +163,12 @@ struct AudioStopDecouplingTests {
         defer { store.removePersistentDomain(forName: suite) }
 
         let mic = DecoupleTestMic()
-        let (island, state, client, sent) = makeSkydiveSession(store: store, mic: mic)
+        let (island, state, client, sent) = makeStarDiveSession(store: store, mic: mic)
         defer { client.close() }
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
 
@@ -184,12 +184,12 @@ struct AudioStopDecouplingTests {
         defer { store.removePersistentDomain(forName: suite) }
 
         let mic = DecoupleTestMic()
-        let (island, state, client, sent) = makeSkydiveSession(store: store, mic: mic)
+        let (island, state, client, sent) = makeStarDiveSession(store: store, mic: mic)
         defer { client.close() }
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
         client.handle(Envelope(type: EventType.commands, ts: 2.1, data: [
@@ -214,12 +214,12 @@ struct AudioStopDecouplingTests {
         defer { store.removePersistentDomain(forName: suite) }
 
         let mic = DecoupleTestMic()
-        let (island, state, client, _) = makeSkydiveSession(store: store, mic: mic)
+        let (island, state, client, _) = makeStarDiveSession(store: store, mic: mic)
         defer { client.close() }
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         // Brain shows approval card while label is Waiting -> pausing mic MUST keep drainingLiveProvider.
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Waiting"]))
@@ -229,7 +229,7 @@ struct AudioStopDecouplingTests {
         island.toggleLive()
         #expect(!state.live && client.hasDrainingLive)
         client.handle(Envelope(type: EventType.liveState, ts: 2.2, data: [
-            "on": false, "provider": .string(LiveProviders.raixisSkydive)
+            "on": false, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(client.hasDrainingLive)
         state.overlay.model.answerConfirm(false)
@@ -239,7 +239,7 @@ struct AudioStopDecouplingTests {
         island.toggleLive()
         #expect(state.live && client.hasDrainingLive, "Must retain draining provider across startLive RTT window")
         client.handle(Envelope(type: EventType.liveState, ts: 3.1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(state.live && state.liveReady && !client.hasDrainingLive)
     }
@@ -250,17 +250,17 @@ struct AudioStopDecouplingTests {
         defer { store.removePersistentDomain(forName: suite) }
 
         let mic = DecoupleTestMic()
-        let (island, state, client, _) = makeSkydiveSession(store: store, mic: mic)
+        let (island, state, client, _) = makeStarDiveSession(store: store, mic: mic)
         defer { client.close() }
 
         // Idle pause + off ack clears lastAudioPausedProvider so later typed task does not inherit drainingLiveProvider.
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         island.toggleLive()
         client.handle(Envelope(type: EventType.liveState, ts: 1.5, data: [
-            "on": false, "provider": .string(LiveProviders.raixisSkydive)
+            "on": false, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Thinking"]))
         #expect(!client.hasDrainingLive)
@@ -269,7 +269,7 @@ struct AudioStopDecouplingTests {
         // Unexpected disconnect while draining halts queued commands and clears stuck working state.
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 3, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 3.1, data: ["label": "Working"]))
         client.handle(Envelope(type: EventType.commands, ts: 3.2, data: [
@@ -277,10 +277,10 @@ struct AudioStopDecouplingTests {
         ]))
         island.toggleLive()
         client.handle(Envelope(type: EventType.liveState, ts: 3.3, data: [
-            "on": false, "provider": .string(LiveProviders.raixisSkydive)
+            "on": false, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         client.handle(Envelope(type: EventType.liveState, ts: 3.4, data: [
-            "on": false, "provider": .string(LiveProviders.raixisSkydive), "error": "live session closed"
+            "on": false, "provider": .string(LiveProviders.raixisStarDive), "error": "live session closed"
         ]))
         #expect(!client.inputUnfinished && !client.hasDrainingLive && state.label == .idle && state.answerIsProblem)
 
@@ -300,12 +300,12 @@ struct AudioStopDecouplingTests {
         defer { store.removePersistentDomain(forName: suite) }
 
         let mic = DecoupleTestMic()
-        let (island, state, client, _) = makeSkydiveSession(store: store, mic: mic)
+        let (island, state, client, _) = makeStarDiveSession(store: store, mic: mic)
         defer { client.close() }
-        var skydiveStoppedCount = 0
-        let prevStopped = client.events.skydiveStopped
-        client.events.skydiveStopped = {
-            skydiveStoppedCount += 1
+        var stardiveStoppedCount = 0
+        let prevStopped = client.events.stardiveStopped
+        client.events.stardiveStopped = {
+            stardiveStoppedCount += 1
             prevStopped()
         }
 
@@ -329,10 +329,10 @@ struct AudioStopDecouplingTests {
         #expect(state.drainingLiveTask)
         #expect(island.phase == .working)
         #expect(state.canStop)
-        #expect(skydiveStoppedCount == 0)
+        #expect(stardiveStoppedCount == 0)
 
         // Intermediate Listening between Step 1 and Step 2 halts local one-shot state
-        // WITHOUT clearing drainingLiveProvider, drainingLiveTask, or firing skydiveStopped.
+        // WITHOUT clearing drainingLiveProvider, drainingLiveTask, or firing stardiveStopped.
         client.handle(Envelope(type: EventType.commands, ts: 2.2, data: [
             "cmds": [["cmd_id": "c_step1", "line": "wait 500", "mode": "drive"]]
         ]))
@@ -344,7 +344,7 @@ struct AudioStopDecouplingTests {
         #expect(state.drainingLiveTask)
         #expect(island.phase == .working, "Island must remain working across inter-step Listening while task_active=true")
         #expect(state.canStop)
-        #expect(skydiveStoppedCount == 0)
+        #expect(stardiveStoppedCount == 0)
 
         // Step 2 command still accepted, followed by final answer and explicit task_active=false retirement.
         client.handle(Envelope(type: EventType.commands, ts: 2.4, data: [
@@ -364,7 +364,7 @@ struct AudioStopDecouplingTests {
         #expect(!client.hasDrainingLive)
         #expect(!client.hasExplicitDrainingTask)
         #expect(!state.drainingLiveTask)
-        #expect(skydiveStoppedCount == 1)
+        #expect(stardiveStoppedCount == 1)
         #expect(island.phase == .reply)
     }
 
@@ -374,12 +374,12 @@ struct AudioStopDecouplingTests {
         defer { store.removePersistentDomain(forName: suite) }
 
         let mic = DecoupleTestMic()
-        let (island, state, client, _) = makeSkydiveSession(store: store, mic: mic)
+        let (island, state, client, _) = makeStarDiveSession(store: store, mic: mic)
         defer { client.close() }
-        var skydiveStoppedCount = 0
-        let prevStopped = client.events.skydiveStopped
-        client.events.skydiveStopped = {
-            skydiveStoppedCount += 1
+        var stardiveStoppedCount = 0
+        let prevStopped = client.events.stardiveStopped
+        client.events.stardiveStopped = {
+            stardiveStoppedCount += 1
             prevStopped()
         }
 
@@ -393,7 +393,7 @@ struct AudioStopDecouplingTests {
         client.handle(Envelope(type: EventType.liveState, ts: 1.1, data: [
             "on": false, "provider": .string(LiveProviders.qwenDirect)
         ]))
-        #expect(skydiveStoppedCount == 0, "Stale idle-pause ack after immediate resume must not fire skydiveStopped")
+        #expect(stardiveStoppedCount == 0, "Stale idle-pause ack after immediate resume must not fire stardiveStopped")
         client.handle(Envelope(type: EventType.liveState, ts: 1.2, data: [
             "on": true, "provider": .string(LiveProviders.qwenDirect)
         ]))
@@ -402,13 +402,13 @@ struct AudioStopDecouplingTests {
         // Case B: Explicit draining -> user resumes mic -> late clean task_active=false lands before on=true.
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2.1, data: ["label": "Working"]))
         island.toggleLive()
         client.handle(Envelope(type: EventType.liveState, ts: 2.2, data: [
             "on": false, "audio_on": false, "task_active": true,
-            "provider": .string(LiveProviders.raixisSkydive)
+            "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(client.hasExplicitDrainingTask)
 
@@ -417,12 +417,12 @@ struct AudioStopDecouplingTests {
         #expect(state.live)
         client.handle(Envelope(type: EventType.liveState, ts: 2.3, data: [
             "on": false, "audio_on": false, "task_active": false,
-            "provider": .string(LiveProviders.raixisSkydive)
+            "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(state.live, "Late clean draining retirement must not cancel a newly requested live start")
         #expect(!client.hasDrainingLive)
         client.handle(Envelope(type: EventType.liveState, ts: 2.4, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(state.live && state.liveReady)
     }

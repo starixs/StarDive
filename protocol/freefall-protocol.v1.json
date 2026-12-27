@@ -396,7 +396,7 @@
       "properties": {
         "provider": {"type": ["string", "null"]},
         "speak": {"type": ["boolean", "null"], "description": "Play the live model's voice. Spoken replies are opt-in: anything but true keeps it silent (transcripts still arrive)."},
-        "record_replay": {"type": ["boolean", "null"], "description": "One explicit request from the local owner for a private Skydive replay. Applies to this live stream only. The service acknowledges recording with live.state.replay_id."}
+        "record_replay": {"type": ["boolean", "null"], "description": "One explicit request from the local owner for a private StarDive replay. Applies to this live stream only. The service acknowledges recording with live.state.replay_id."}
       },
       "examples": [{}, {"provider": "gemini-live", "speak": true}, {"provider": "qwen-direct:qwen3.8-omni-flash-realtime", "record_replay": true}, {"provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "speak": false}]
     },
@@ -671,7 +671,7 @@
         "provider": {"type": ["string", "null"]},
         "fps": {"type": ["number", "null"]},
         "audio_rate": {"type": "integer"},
-        "replay_id": {"type": "string", "description": "Opaque local episode identifier for a requested private Skydive recording. Never a file path."},
+        "replay_id": {"type": "string", "description": "Opaque local episode identifier for a requested private StarDive recording. Never a file path."},
         "error": {"type": "string"}
       },
       "examples": [{"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}, {"on": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime", "replay_id": "ep-20261223T043615Z-0123456789abcdef0123456789abcdef"}, {"on": true, "provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "fps": 4, "audio_rate": 24000}, {"on": false, "audio_on": false, "task_active": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"}, {"on": false, "audio_on": false, "task_active": false, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"}]

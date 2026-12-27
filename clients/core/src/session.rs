@@ -815,7 +815,7 @@ impl<T: Transport> Client<T> {
     ///
     /// Mirrors macOS `ClientSession.setMemory(_:enabled:clear:)`:
     /// - Sending `text = ""` with `enabled = None, clear = None` disables memory and
-    ///   cascade-clears short-term history, `VoiceContext`, and the Skydive 4-table store.
+    ///   cascade-clears short-term history, `VoiceContext`, and the StarDive 4-table store.
     /// - Passing `clear = Some(true)` wipes session and managed fast-brain memory immediately
     ///   while honoring `enabled`.
     pub fn send_memory_set(&mut self, text: &str, enabled: Option<bool>, clear: Option<bool>) -> Result<(), String> {

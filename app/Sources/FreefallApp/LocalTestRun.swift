@@ -32,7 +32,7 @@ final class LocalTestRun {
 
     // Only link an ID acknowledged by the current, verified brain. Never
     // discover episodes by scanning other recordings or comparing dates.
-    func changed(from previous: SkydiveReplay, to next: SkydiveReplay) {
+    func changed(from previous: StarDiveReplay, to next: StarDiveReplay) {
         guard previous != next else { return }
         switch next {
         case .recording(let episode):
@@ -60,7 +60,7 @@ struct TestScope: Equatable {
 
 extension AppState {
     var testScope: TestScope? {
-        guard canAccessSkydiveReplay, !needsTarget, linkedDisplays == nil, disclosureAccepted else { return nil }
+        guard canAccessStarDiveReplay, !needsTarget, linkedDisplays == nil, disclosureAccepted else { return nil }
         return TestScope(mode: captureMode, display: captureMode == .screen ? sharedDisplayID : nil,
                          app: captureMode == .app ? sharedApp : nil, includeOwnWindows: letModelSeeFreefall)
     }

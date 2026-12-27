@@ -25,7 +25,7 @@ struct IdleSilenceAutoPauseTests {
         state.onboarded = true
         state.raixisStatus = .signedIn(RaixisAccount.Profile(
             email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, skydiveAvailable: true
+            realtimeAvailable: true, stardiveAvailable: true
         ))
         state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
         state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
@@ -80,7 +80,7 @@ struct IdleSilenceAutoPauseTests {
 
         // Brain confirms live session is ready -> arms 5-minute (300s) idle pause timer.
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(state.liveReady)
         #expect(scheduled.count == 1)
@@ -118,7 +118,7 @@ struct IdleSilenceAutoPauseTests {
 
         state.setLive(true)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(scheduled.count == 1)
         let firstWork = scheduled[0].1
@@ -156,7 +156,7 @@ struct IdleSilenceAutoPauseTests {
         let island = IslandSession(state: state)
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(scheduled.count == 1 && !scheduled[0].1.isCancelled)
 
@@ -192,10 +192,10 @@ struct IdleSilenceAutoPauseTests {
         island.toggleLive()
         #expect(state.live && !state.listeningPaused && !state.pausedByIdleSilence)
         client.handle(Envelope(type: EventType.liveState, ts: 1.5, data: [
-            "on": false, "provider": .string(LiveProviders.raixisSkydive)
+            "on": false, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(scheduled.count == 3 && !scheduled[2].1.isCancelled)
 

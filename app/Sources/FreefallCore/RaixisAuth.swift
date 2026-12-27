@@ -77,7 +77,7 @@ public enum RaixisAccount {
         public let rechargeURL: URL
         public let jevAvailable: Bool
         public let realtimeAvailable: Bool
-        public let skydiveAvailable: Bool
+        public let stardiveAvailable: Bool
         public let timedCredits: Int
         public let timedCreditsExpiresAt: String?
         public let onboardingUnlock: OnboardingUnlock?
@@ -85,7 +85,7 @@ public enum RaixisAccount {
         public init(email: String, displayName: String, credits: Int, creditDebt: Int = 0,
                     creditsExact: Double? = nil, creditDebtExact: Double? = nil,
                     rechargeURL: URL = RaixisAccount.rechargeURL, jevAvailable: Bool = false,
-                    realtimeAvailable: Bool = false, skydiveAvailable: Bool = false,
+                    realtimeAvailable: Bool = false, stardiveAvailable: Bool = false,
                     timedCredits: Int = 0, timedCreditsExpiresAt: String? = nil,
                     onboardingUnlock: OnboardingUnlock? = nil) {
             self.email = email
@@ -97,7 +97,7 @@ public enum RaixisAccount {
             self.rechargeURL = rechargeURL
             self.jevAvailable = jevAvailable
             self.realtimeAvailable = realtimeAvailable
-            self.skydiveAvailable = skydiveAvailable
+            self.stardiveAvailable = stardiveAvailable
             self.timedCredits = timedCredits
             self.timedCreditsExpiresAt = timedCreditsExpiresAt
             self.onboardingUnlock = onboardingUnlock
@@ -252,7 +252,7 @@ public enum RaixisAccount {
             return Profile(email: email, displayName: displayName, credits: credits, creditDebt: creditDebt,
                            creditsExact: creditsExact, creditDebtExact: creditDebtExact, rechargeURL: url,
                            jevAvailable: raw.jev_available == true, realtimeAvailable: raw.realtime_available?.value == true,
-                           skydiveAvailable: raw.realtime_models?.value?.contains(LiveProviders.skydiveModel) == true,
+                           stardiveAvailable: raw.realtime_models?.value?.contains(LiveProviders.stardiveModel) == true,
                            timedCredits: timedCredits, timedCreditsExpiresAt: timedCreditsExpiresAt,
                            onboardingUnlock: onboardingUnlock)
         }
@@ -267,7 +267,7 @@ public enum RaixisAccount {
 
         public var realtimeProvider: String? {
             guard case .signedIn(let profile) = self else { return nil }
-            if profile.skydiveAvailable { return LiveProviders.raixisSkydive }
+            if profile.stardiveAvailable { return LiveProviders.raixisStarDive }
             return profile.realtimeAvailable ? LiveProviders.raixisRealtime : nil
         }
 

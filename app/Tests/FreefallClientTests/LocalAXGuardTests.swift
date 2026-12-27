@@ -4,6 +4,28 @@ import Foundation
 import FreefallCore
 import Testing
 
+/// The live agent either stops at the refusal or submits the same action once
+/// with its original token and a fresh command ID after a verified answer.
+@MainActor
+func sendReviewCommand(_ command: [String: JSONValue], to session: ClientSession,
+                       token: String? = nil, afterSubmit: ((Envelope) -> Void)? = nil) async throws -> ExecOutcome {
+    var item = command
+    if let token {
+        item["cmd_id"] = .string(UUID().uuidString)
+        item["confirm_token"] = .string(token)
+        item.removeValue(forKey: "confirm_handoff")
+    }
+    var result: ExecOutcome?
+    session.events.commandDone = { _, out in result = out }
+    let message = Envelope(type: EventType.commands, ts: 1, data: ["cmds": [.object(item)]])
+    session.handle(message)
+    afterSubmit?(message)
+    let deadline = ContinuousClock.now + .seconds(5)
+    while session.inputUnfinished && ContinuousClock.now < deadline { await Task.yield() }
+    #expect(!session.inputUnfinished)
+    return try #require(result)
+}
+
 @Suite("LocalAXGuard ClickPacing & QwenDirect LiveProvider")
 struct LocalAXGuardTests {
     @Test func combinedButtonLabelsKeepTheirAction() {
@@ -72,6 +94,24 @@ struct LocalAXGuardTests {
         #expect(LocalAXGuard.matchRiskKeyword(in: tradeConfirm) != nil)
         let tradeCancel = AXTargetSnapshot(role: "AXButton", title: "取消", dialog: "确认委托买入 100 股？")
         #expect(LocalAXGuard.matchRiskKeyword(in: tradeCancel) == nil)
+    }
+
+    @Test("Chinese clear, reset and dissolve labels confirm while search clear stays safe")
+    func chineseClearResetAndDissolveKeywords() {
+        for name in ["清除全部数据", "清除浏览数据", "恢复出厂重置", "重置所有设置", "重置密码", "解散群聊", "作废发票", "注销账户", "註銷帳號", "永久清除搜索记录"] {
+            let button = AXTargetSnapshot(role: "AXButton", title: name)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected match for \(name)")
+        }
+        for name in [
+            "清空搜索", "清除搜索", "清除筛选", "清除缓存", "清除搜尋", "清除篩選", "清除過濾", "清除快取",
+            "重置筛选", "重置过滤", "重置搜索", "重置缩放", "重置视图", "重置排序", "重置篩選", "重置搜尋", "重置縮放", "重置視圖",
+            "打开设置",
+        ] {
+            let button = AXTargetSnapshot(role: "AXButton", title: name)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) == nil, "unexpected match for \(name)")
+        }
+        let clearConfirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: "要清除所有内容吗？")
+        #expect(LocalAXGuard.matchRiskKeyword(in: clearConfirm) != nil)
     }
 
     @Test("safe controls pass immediately without ClickPacing prompt")
@@ -174,22 +214,22 @@ extension LocalAXGuardTests {
     @MainActor @Test(arguments: ["ordinary", "approve", "deny", "timeout", "takeover", "changed", "headless",
                                 "late", "queued", "surface", "frame", "lost", "double", "right",
                                 "stopping", "starting", "restarted"])
-    func sessionClick(_ scenario: String) async {
-        await checkClick(scenario, provider: LiveProviders.qwenDirect)
+    func sessionClick(_ scenario: String) async throws {
+        try await checkClick(scenario, provider: LiveProviders.qwenDirect)
     }
 
     @MainActor @Test(arguments: ["approve", "deny", "takeover", "starting", "stopping", "restarted"])
-    func raixisSkydiveClick(_ scenario: String) async {
-        await checkClick(scenario, provider: LiveProviders.raixisSkydive)
+    func raixisStarDiveClick(_ scenario: String) async throws {
+        try await checkClick(scenario, provider: LiveProviders.raixisStarDive)
     }
 
     @MainActor @Test(arguments: ["distant", "target", "transient", "missing", "resized", "unknown", "drift"],
-                     [LiveProviders.qwenDirect, LiveProviders.raixisSkydive])
-    func clickChecksThePatchAcrossEveryFrame(_ change: String, provider: String) async {
-        await checkClick("ordinary", provider: provider, change: change)
+                     [LiveProviders.qwenDirect, LiveProviders.raixisStarDive])
+    func clickChecksThePatchAcrossEveryFrame(_ change: String, provider: String) async throws {
+        try await checkClick("ordinary", provider: provider, change: change)
     }
 
-    @MainActor private func checkClick(_ scenario: String, provider: String, change: String? = nil) async {
+    @MainActor private func checkClick(_ scenario: String, provider: String, change: String? = nil) async throws {
         var config = SessionConfig()
         config.mode = .drive
         config.captureEnabled = false
@@ -197,9 +237,6 @@ extension LocalAXGuardTests {
         let poster = RecordingPoster()
         let overlay = OverlayController()
         let model = overlay.model
-        var now = 0.0
-        model.clock = { now }
-        model.injectedReason = { nil }
         let session = ClientSession(config: config, overlay: scenario == "headless" ? nil : overlay, poster: poster)
         session.executor.stubReviewRecipient()
         session.bindOverlay()
@@ -257,60 +294,53 @@ extension LocalAXGuardTests {
             return AXTargetSnapshot(role: "AXButton", title: ordinary ? "保存草稿" :
                 (scenario == "changed" && reads > 1 ? "付款" : "删除"))
         }
-        var shown = 0
-        session.events.confirmationShown = { _ in
-            shown += 1
-            DispatchQueue.main.async {
-                #expect(poster.log.isEmpty)
-                now = 1
-                switch scenario {
-                case "deny", "queued", "double", "right": model.answerConfirm(false)
-                case "late":
-                    now = 20
-                    model.answerConfirm(true, source: .click)
-                case "surface":
-                    session.latest = nil
-                    model.answerConfirm(true, source: .click)
-                case "frame":
-                    session.history.record(seq: 2, ts: session.clock.now(), changedRect: [5, 5, 20, 20])
-                    model.answerConfirm(true, source: .click)
-                case "approve":
-                    model.answerConfirm(true)
-                    model.answerConfirm(true, source: .voice)
-                    #expect(model.confirm != nil)
-                    model.pillRect = CGRect(x: 0, y: 0, width: 40, height: 40)
-                    #expect(session.isReviewInteraction(.interrupt, ObservedInput(kind: .mouseDown, userData: 0,
-                                                                                  time: 1, x: 20, y: 20)))
-                    #expect(!session.isReviewInteraction(.interrupt, ObservedInput(kind: .keyDown, userData: 0, time: 1)))
-                    model.answerConfirm(true, source: .click)
-                case "timeout": model.advance(pointer: .zero, now: 20)
-                case "takeover": session.userInput(.interrupt)
-                default: model.answerConfirm(true, source: .click)
-                }
-                model.answerConfirm(true, source: .click)
+        session.events.confirmationShown = { _ in Issue.record("Unexpected local confirmation") }
+        let line = scenario == "double" ? "double 10 10" : (scenario == "right" ? "click 10 10 right" : "click 10 10")
+        let item: [String: JSONValue] = [
+            "cmd_id": "c1", "line": .string(change == nil ? line : "click 640 400"),
+            "mode": .string(config.mode.rawValue), "frame_seq": 1, "confirm_handoff": .bool(scenario != "headless")
+        ]
+        if scenario == "starting" || scenario == "stopping" {
+            // A blocked live session drops the command before dispatch and never issues a receipt.
+            session.events.commandDone = { _, _ in Issue.record("Unexpected dispatch during live transition") }
+            let message = Envelope(type: EventType.commands, ts: 1, data: ["cmds": [.object(item)]])
+            session.handle(message)
+            session.handle(message)
+            #expect(!session.inputUnfinished && model.confirm == nil)
+            #expect(poster.log.isEmpty && reads == 0)
+            return
+        }
+        let first = try await sendReviewCommand(item, to: session) { message in
+            session.handle(message)
+            if scenario == "queued" {
+                session.handle(Envelope(type: EventType.commands, ts: 2, data: [
+                    "cmds": [["cmd_id": "c2", "line": "press enter", "mode": "drive"]]
+                ]))
             }
         }
-        let line = scenario == "double" ? "double 10 10" : (scenario == "right" ? "click 10 10 right" : "click 10 10")
-        let message = Envelope(type: EventType.commands, ts: 1, data: [
-            "cmds": [["cmd_id": "c1", "line": .string(change == nil ? line : "click 640 400"),
-                      "mode": .string(config.mode.rawValue), "frame_seq": 1]]
-        ])
-        session.handle(message)
-        session.handle(message)
-        if scenario == "queued" {
-            session.handle(Envelope(type: EventType.commands, ts: 2, data: [
-                "cmds": [["cmd_id": "c2", "line": "press enter", "mode": "drive"]]
-            ]))
-        }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while session.inputUnfinished && ContinuousClock.now < deadline { await Task.yield() }
-        #expect(!session.inputUnfinished)
-        session.handle(message)
+        session.handle(Envelope(type: EventType.commands, ts: 1, data: ["cmds": [.object(item)]]))
         #expect(!session.inputUnfinished)
         #expect(model.confirm == nil)
+        if !ordinary && scenario != "headless" {
+            #expect(first.error == "local_ax_guard_confirm" && first.observed["posted"] == "0")
+            #expect(poster.log.isEmpty)
+            let token = try #require(first.observed["confirm_token"])
+            switch scenario {
+            case "surface": session.latest = nil
+            case "frame": session.history.record(seq: 2, ts: session.clock.now(), changedRect: [5, 5, 20, 20])
+            case "takeover": session.userInput(.interrupt)
+            case "late": session.halt(nack: nil)
+            default: break
+            }
+            if !["deny", "queued", "double", "right", "timeout"].contains(scenario) {
+                let resumed = try await sendReviewCommand(item, to: session, token: token)
+                #expect(resumed.ok == (scenario == "approve"))
+                #expect(resumed.observed["confirm_token"] == nil)
+            }
+        } else {
+            #expect(first.observed["confirm_token"] == nil)
+        }
         let downs = poster.log.filter { $0.0.kind == .mouseDown }.count
-        print("sky-ax \(scenario) prompts=\(shown) downs=\(downs) events=\(poster.log.count)")
-        #expect(shown == (ordinary || scenario == "headless" ? 0 : 1))
         if ["ordinary", "approve", "restarted"].contains(scenario) && (change == nil || change == "distant") {
             #expect(downs == 1)
             #expect(poster.log.filter { $0.0.kind == .mouseUp }.count == 1)
@@ -322,7 +352,7 @@ extension LocalAXGuardTests {
 
 extension LocalAXGuardTests {
     @MainActor @Test(arguments: ["ordinary", "canvas", "approve", "deny", "rebound", "unbound"])
-    func privateClick(_ scenario: String) async {
+    func privateClick(_ scenario: String) async throws {
         var config = SessionConfig()
         config.mode = .background
         config.captureMode = .app
@@ -344,9 +374,6 @@ extension LocalAXGuardTests {
             if scenario == "canvas" { return nil }
             return AXTargetSnapshot(role: "AXButton", title: scenario == "ordinary" ? "保存草稿" : "删除")
         }
-        var now = 0.0
-        overlay.model.clock = { now }
-        overlay.model.injectedReason = { nil }
         session.bindOverlay()
         session.handle(Envelope(type: EventType.liveState, ts: 0,
                                 data: ["on": true, "provider": .string(LiveProviders.qwenDirect)]))
@@ -354,20 +381,21 @@ extension LocalAXGuardTests {
         session.latest = map
         session.frames[1] = map
         session.history.record(seq: 1, ts: session.clock.now(), changedRect: nil)
-        session.events.confirmationShown = { _ in
+        let item: [String: JSONValue] = [
+            "cmd_id": "private", "line": "click 10 10", "mode": "background", "frame_seq": 1, "confirm_handoff": true
+        ]
+        let first = try await sendReviewCommand(item, to: session)
+        if ["approve", "deny", "rebound"].contains(scenario) {
             #expect(poster.log.isEmpty)
-            now = 1
+            let token = try #require(first.observed["confirm_token"])
             if scenario == "rebound" {
                 current = ProcessIdentity(pid: bound.pid, startSec: 2, startUsec: 0)
             }
-            overlay.model.answerConfirm(scenario != "deny", source: .click)
+            if scenario != "deny" {
+                let resumed = try await sendReviewCommand(item, to: session, token: token)
+                #expect(resumed.ok == (scenario == "approve"))
+            }
         }
-        session.handle(Envelope(type: EventType.commands, ts: 1, data: [
-            "cmds": [["cmd_id": "private", "line": "click 10 10", "mode": "background", "frame_seq": 1]]
-        ]))
-        let deadline = ContinuousClock.now + .seconds(5)
-        while session.inputUnfinished && ContinuousClock.now < deadline { await Task.yield() }
-        #expect(!session.inputUnfinished)
         let downs = poster.log.filter { $0.0.kind == .mouseDown }.count
         print("sky-ax private \(scenario) system=\(systemReads) app=\(appReads) downs=\(downs)")
         #expect(systemReads == 0)
@@ -385,25 +413,20 @@ extension LocalAXGuardTests {
         "key_chord_deny", "key_chord_approve",
         "focus_delete_deny", "focus_delete_approve", "focus_safe_enter", "focus_icon_sensitive_deny",
     ])
-    func skydiveKeyboardAndSemanticFallback(_ scenario: String) async {
+    func stardiveKeyboardAndSemanticFallback(_ scenario: String) async throws {
         var config = SessionConfig()
         config.mode = .drive
         config.captureEnabled = false
         let poster = RecordingPoster()
         let overlay = OverlayController()
-        var now = 0.0
-        overlay.model.clock = { now }
-        overlay.model.injectedReason = { nil }
         let session = ClientSession(config: config, overlay: overlay, poster: poster)
         session.executor.stubReviewRecipient()
         session.bindOverlay()
-        session.startLive(provider: LiveProviders.raixisSkydive)
+        session.startLive(provider: LiveProviders.raixisStarDive)
         session.handle(Envelope(type: EventType.liveState, ts: 0,
-                                data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
-        let map = Mapping(shotW: 100, shotH: 100, display: PointerDispatchTests.display)
-        session.latest = map
-        session.frames[1] = map
-        session.history.record(seq: 1, ts: session.clock.now(), changedRect: nil)
+                                data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
+        session.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: session.clock.now(), width: 100, height: 100,
+                                   display: PointerDispatchTests.display, changedRect: nil))
         session.readClickTarget = { _ in
             switch scenario {
             case "icon_sensitive_approve", "icon_sensitive_deny":
@@ -424,15 +447,6 @@ extension LocalAXGuardTests {
                 return nil
             default:
                 return nil
-            }
-        }
-        var shown = 0
-        session.events.confirmationShown = { _ in
-            shown += 1
-            DispatchQueue.main.async {
-                now = 1
-                let allow = scenario.hasSuffix("_approve")
-                overlay.model.answerConfirm(allow, source: .click)
             }
         }
         let line: String
@@ -458,14 +472,16 @@ extension LocalAXGuardTests {
             "frame_seq": 1,
         ]
         if sensitive { cmdObj["sensitive_intent"] = true }
-        session.handle(Envelope(type: EventType.commands, ts: 1, data: ["cmds": [.object(cmdObj)]]))
-        let deadline = ContinuousClock.now + .seconds(5)
-        while session.inputUnfinished && ContinuousClock.now < deadline { await Task.yield() }
-        #expect(!session.inputUnfinished)
+        cmdObj["confirm_handoff"] = true
+        let first = try await sendReviewCommand(cmdObj, to: session)
         #expect(overlay.model.confirm == nil)
-
         let expectsPrompt = !["named_safe_sensitive", "focus_safe_enter"].contains(scenario)
-        #expect(shown == (expectsPrompt ? 1 : 0))
+        #expect((first.error == "local_ax_guard_confirm") == expectsPrompt)
+        if scenario.hasSuffix("_approve") {
+            let token = try #require(first.observed["confirm_token"])
+            let resumed = try await sendReviewCommand(cmdObj, to: session, token: token)
+            #expect(resumed.ok)
+        }
         let expectsInput = ["icon_sensitive_approve", "named_safe_sensitive", "key_chord_approve",
                             "focus_delete_approve", "focus_safe_enter"].contains(scenario)
         #expect(poster.log.isEmpty == !expectsInput)

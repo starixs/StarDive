@@ -13,17 +13,17 @@ import pytest
 from PIL import Image, ImageDraw
 
 import brain_host
-from freefall.config import RAIXIS_SKYDIVE, Config
+from freefall.config import RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-from freefall.skydive.context import ColdMemoryStore
-from freefall.skydive.dsl import ActionCommand
-from freefall.skydive.fast_lane import match_fast_lane
-from freefall.skydive.pointer_trail import HumanPointerTrail
-from freefall.skydive.roi_guard import check_frame_roi_mutation
-from freefall.skydive.vision import TILE_GRID_COLS, TILE_GRID_ROWS, rgb_grid_to_luma, scale_frame
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.context import ColdMemoryStore
+from freefall.stardive.dsl import ActionCommand
+from freefall.stardive.fast_lane import match_fast_lane
+from freefall.stardive.pointer_trail import HumanPointerTrail
+from freefall.stardive.roi_guard import check_frame_roi_mutation
+from freefall.stardive.vision import TILE_GRID_COLS, TILE_GRID_ROWS, rgb_grid_to_luma, scale_frame
 from freefall.types import Frame
 
 
@@ -230,7 +230,7 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
 def test_mid_session_upgrade_rebases_logical_steps_and_clears_stale_disk_notes(tmp_path, monkeypatch):
     """Upgrading `:memory:` -> disk when disk already holds steps 1..3 + old notes must
     rebase RAM steps to 4..5 (zero logical_step collision) and prevent stale notes mixing."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-p0-rebase-key-32bytes!!!!")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-p0-rebase-key-32bytes!!!!")
 
     async def run():
         # Session 1: persist steps 1..3 + old VFS notes on disk.
@@ -299,8 +299,8 @@ def test_mid_session_upgrade_rebases_logical_steps_and_clears_stale_disk_notes(t
 
 
 def test_revoke_vacuum_error_propagates_and_same_session_reenable_restores_recovery(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-p0-revoke-key-32bytes!!!!")
-    db_path = tmp_path / "fastbrain-memory.sqlite"
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-p0-revoke-key-32bytes!!!!")
+    db_path = tmp_path / "stardive-memory.sqlite"
     store = ColdMemoryStore(db_path, encrypt=True)
     try:
         store.upsert_task("s/voice_goal", "敏感数据", "active")
@@ -323,7 +323,7 @@ def test_revoke_vacuum_error_propagates_and_same_session_reenable_restores_recov
         s.memory = "初始记忆"
         s.platform = "macos"
         s.voice_session_id = "hosted-sid"
-        agent = s.live = QwenDirectLiveAgent(s, spec=RAIXIS_SKYDIVE)
+        agent = s.live = QwenDirectLiveAgent(s, spec=RAIXIS_STARDIVE)
         agent.adapter.open = AsyncMock(return_value=None)  # type: ignore[method-assign]
         agent.adapter.close = AsyncMock(return_value=None)  # type: ignore[method-assign]
         await agent.start()
@@ -349,7 +349,7 @@ def test_revoke_vacuum_error_propagates_and_same_session_reenable_restores_recov
         s2.memory = "恢复后记忆"
         s2.platform = "macos"
         s2.voice_session_id = "hosted-sid-2"
-        agent2 = s2.live = QwenDirectLiveAgent(s2, spec=RAIXIS_SKYDIVE)
+        agent2 = s2.live = QwenDirectLiveAgent(s2, spec=RAIXIS_STARDIVE)
         try:
             assert agent2.context.active_primary_goal_text == "重开后的新任务"
         finally:

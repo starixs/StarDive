@@ -11,15 +11,15 @@ from websockets.frames import Close
 from freefall import raixis_auth as auth
 from freefall.live.base import resample_pcm16
 from freefall.live.qwen_direct import _PendingConfirm
-from freefall.skydive.adapters import qwen_realtime as wire
-from freefall.skydive.context import ContextManager
-from freefall.skydive.dsl import ActionCommand
-from freefall.skydive.lazy_transport import LazyTransport
+from freefall.stardive.adapters import qwen_realtime as wire
+from freefall.stardive.context import ContextManager
+from freefall.stardive.dsl import ActionCommand
+from freefall.stardive.lazy_transport import LazyTransport
 from test_fastbrain_full_duplex_e2e import OWNER, SILENCE, VOICE, live, make_lock, tone, until, uploaded
 from test_lazy_transport import run_virtual
 from test_mac_speaker_lock import SECOND, embedding_at
-from test_skydive_hosted import MODEL, Socket
-from test_skydive_ws_window import _Peer, _Turn
+from test_stardive_hosted import MODEL, Socket
+from test_stardive_ws_window import _Peer, _Turn
 
 pytest_plugins = ["test_hosted_dial"]
 
@@ -215,7 +215,7 @@ def test_short_noise_never_starts_unavailable_probe(monkeypatch, trailing_silenc
 
 @pytest.mark.parametrize("score", [0.33, 0.42])
 def test_short_command_with_soft_onset_uploads_only_after_verification(monkeypatch, score):
-    monkeypatch.delenv("SKYDIVE_SPEAKER_THRESHOLD", raising=False)
+    monkeypatch.delenv("STARDIVE_SPEAKER_THRESHOLD", raising=False)
 
     async def run():
         seen = []

@@ -17,12 +17,6 @@ enum IslandContent: Equatable {
     }
 }
 
-/// Visual directional lean for an active approval (hover, arrow keys, or a
-/// future gesture adapter). Leaning never grants permission on its own.
-enum DecisionBias: Equatable {
-    case none, decline, allow
-}
-
 /// Extension points for input adapters and continuously updated readers.
 /// Nothing registers these providers in the client yet.
 protocol IslandInputSource {
@@ -32,7 +26,6 @@ protocol IslandInputSource {
 
 enum IslandInput: Equatable {
     case invoke, beginSpeech, tapSpeech, endSpeech, edit, stop, dismiss
-    case biasLeft, biasRight, clearBias
 }
 
 protocol IslandReadingSource {
@@ -63,9 +56,9 @@ enum IslandPhase: String {
         case .typing: return .init(width: 456, height: 64)
         case .listening: return .init(width: 348, height: 58)
         case .processing, .working: return .init(width: 416, height: 64)
-        case .approval: return .init(width: 486, height: 196)
+        case .approval: return .init(width: 380, height: 268)
         case .reply: return .init(width: 486, height: 268)
-        case .problem: return .init(width: 456, height: 146)
+        case .problem: return .init(width: 456, height: 198)
         case .finished: return .init(width: 356, height: 58)
         }
     }
@@ -91,7 +84,6 @@ final class IslandSession: ObservableObject {
     @Published private(set) var completion = ""
     private(set) var completionSignal: IslandSignal = .idle
     @Published private(set) var heldToTalk = false
-    @Published private(set) var decisionBias: DecisionBias = .none
     var overIsland: (CGPoint) -> Bool = { _ in false }
     var pointer: () -> CGPoint = { Displays.pointer }
 
@@ -116,9 +108,69 @@ final class IslandSession: ObservableObject {
             && (phase == .ready || phase == .typing || isPausedListeningPhase)
     }
 
-    /// Reserve space for real controls first, then as many lines as are needed
-    /// up to the reading limit. Longer text scrolls without moving the controls.
+    // A conversation can keep accepting input while its last question is visible.
+    // Only a live local decision can supply the approval payload.
+    struct Corner: Equatable {
+        let phase: IslandPhase
+        let content: IslandContent?
+        let revision: UInt64
+    }
+    @Published private(set) var corner: Corner?
+    private var dismissedCorner: Corner?
+    private var lastCornerSize: CGSize = .zero
+
+    var pillPhase: IslandPhase {
+        switch phase {
+        case .approval, .reply, .problem:
+            return state.live || state.usesUnifiedIsland ? .listening : .ready
+        default: return phase
+        }
+    }
+
+    func closeCorner() {
+        guard let corner, corner.phase != .approval else { return }
+        self.corner = nil
+        if corner.phase == .reply { state.surfaceStore.dismissEphemeral() }
+        var dismissedContent = corner.content
+        if corner.phase == .problem && state.answerRevision == corner.revision {
+            state.dismissProblemNotice()
+            // After clearing a detailed notice, refresh can fall back to the
+            // shorter cause of the same failure. Dismiss that version too.
+            if case .unreachable(let reason) = state.status {
+                dismissedContent = .text(reason)
+            } else if state.arkCaptureIssue == nil, state.overlay.model.state == .error {
+                dismissedContent = .text(state.overlay.model.labelText)
+            }
+        }
+        dismissedCorner = Corner(phase: corner.phase, content: dismissedContent, revision: state.answerRevision)
+        hover(false)
+        didChange(phase)
+    }
+
+    private func updateCorner(_ next: IslandPhase, _ payload: IslandContent?) {
+        let card: Corner
+        switch next {
+        case .approval, .problem, .reply:
+            card = Corner(phase: next, content: payload, revision: state.answerRevision)
+        case .typing where state.answer != nil:
+            // Do not tear down the editor to receive a reply or a capture error.
+            let text = state.answerIsProblem ? state.problemDescription : state.answer
+            card = Corner(phase: state.answerIsProblem ? .problem : .reply,
+                          content: text.map(IslandContent.text), revision: state.answerRevision)
+        default:
+            if next == .hidden { dismissedCorner = nil }
+            if corner != nil { corner = nil }
+            return
+        }
+        // Dismissing a surface removes it from the store. A later card can reuse the same fallback text.
+        let hasSurface = card.phase == .reply && state.surfaceStore.ephemeralSurface != nil
+        guard hasSurface || card != dismissedCorner else { return }
+        dismissedCorner = nil
+        if corner != card { corner = card }
+    }
+
     var size: CGSize {
+        let phase = pillPhase
         var result = phase.size
         if phase == .ready && !state.automaticIslandVoice {
             // Account for longer mode names and custom shortcuts in the same row.
@@ -134,31 +186,40 @@ final class IslandSession: ObservableObject {
             result.width = max(result.width, 468)
             result.height += 40
         }
+        return result
+    }
+
+    /// Keep controls in view. Long replies and decisions scroll within the card.
+    var cornerSize: CGSize {
+        guard let corner else { return .zero }
+        let phase = corner.phase
+        var result = phase.size
+        if phase == .reply && state.surfaceStore.ephemeralSurface == nil {
+            result.width = 380
+        }
         let text: String
-        switch content {
-        case .approval(let decision): text = decision.summary
+        switch corner.content {
+        case .approval(let decision): text = decision.question
         case .text(let body) where phase == .reply || phase == .problem: text = body
         case .outline(let title, let items, _) where phase == .reply:
             text = ([title] + items).joined(separator: "\n")
         default: return result
         }
-        let decision = phase == .approval
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 4
-        let font = NSFont.systemFont(ofSize: decision ? 17 : 14, weight: decision ? .semibold : .regular)
+        let font = NSFont.systemFont(ofSize: 14)
         let measured = (text as NSString).boundingRect(
             with: NSSize(width: result.width - 46, height: result.height),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: font, .paragraphStyle: style])
-        let decisionHint: CGFloat = decision && state.live && state.pendingDecision?.voice != true ? 27 : 0
         let optionRow: CGFloat = phase == .reply && !state.questionOptions.isEmpty ? 40 : 0
         if phase == .reply && state.surfaceStore.ephemeralSurface != nil {
             result.height = min(340, max(172, ceil(measured.height) + 124))
             return result
         }
-        let chrome: CGFloat = decision ? 126 + decisionHint : (phase == .reply ? 84 + optionRow : 114)
-        result.height += decisionHint + optionRow
-        result.height = min(result.height, max(decision ? 142 : 116 + optionRow, ceil(measured.height) + chrome))
+        let chrome: CGFloat = phase == .problem ? 130 : 84 + optionRow
+        result.height += optionRow
+        result.height = min(result.height, max(116 + optionRow, ceil(measured.height) + chrome))
         return result
     }
 
@@ -184,7 +245,7 @@ final class IslandSession: ObservableObject {
     private var presented = false
     private var invitation = false
     private var awaitingSpeech = false
-    private var latestAnswer: String?
+    private var latestAnswerRevision: UInt64?
     private var latestSurfaceID: String?
     private var latestTask: String?
     private var lastProblem: String?
@@ -192,8 +253,6 @@ final class IslandSession: ObservableObject {
     private var annotations: [String] = []
     private var wasBusy = false
     var finishEditing: () -> Void = {}
-    var focusDecision: () -> Void = {}
-    @Published private(set) var decisionFocusRequest = 0
     var didChange: (IslandPhase) -> Void = { _ in }
 
     init(state: AppState, preview: IslandPhase? = nil) {
@@ -202,6 +261,7 @@ final class IslandSession: ObservableObject {
             phase = preview
             if preview == .approval, let c = state.pendingDecision { content = .approval(c) }
             else if let text = state.answer { content = .text(text) }
+            updateCorner(preview, content)
             return
         }
         state.fallbackToTypingForMissingMicrophone = { [weak self] in
@@ -250,17 +310,11 @@ final class IslandSession: ObservableObject {
         }
         guard state.onboarded else { return }
         if state.pendingDecision != nil && input != .stop {
-            if input == .biasLeft { decisionBias = .decline; return }
-            if input == .biasRight { decisionBias = .allow; return }
-            if input == .clearBias { decisionBias = .none; return }
             refresh()
-            if input == .invoke || input == .edit {
-                focusDecision()
-                decisionFocusRequest &+= 1
-            }
             return
         }
         if state.needsRaixisSignIn, [.invoke, .edit, .beginSpeech, .tapSpeech].contains(input) {
+            dismissedCorner = nil
             invitation = false
             presented = true
             editing = false
@@ -269,9 +323,6 @@ final class IslandSession: ObservableObject {
             return
         }
         switch input {
-        case .biasLeft, .biasRight, .clearBias:
-            decisionBias = .none
-            return
         case .invoke:
             invitation = false
             presented = true
@@ -279,7 +330,7 @@ final class IslandSession: ObservableObject {
                 if !state.answerIsProblem { state.answer = nil }
                 editing = !state.automaticIslandVoice && !state.draft.isEmpty && state.answer == nil
                 completion = ""
-                latestAnswer = state.answer
+                latestAnswerRevision = state.answerRevision
             }
             if !editing, !awaitingSpeech {
                 if state.listeningPaused && state.canResumeFromInvoke {
@@ -409,7 +460,7 @@ final class IslandSession: ObservableObject {
         finishEditing()
         cancelWait()
         completion = ""
-        latestAnswer = nil
+        latestAnswerRevision = nil
         latestSurfaceID = nil
         lastProblem = nil
         state.surfaceStore.dismissEphemeral()
@@ -445,7 +496,10 @@ final class IslandSession: ObservableObject {
     }
 
     private var shouldSuppressTimeout: Bool {
-        state.canStop || (phase == .reply && (state.turnProgress == .question || state.surfaceStore.ephemeralSurface != nil))
+        if phase == .reply {
+            return state.turnProgress == .question || state.surfaceStore.ephemeralSurface != nil
+        }
+        return state.canStop
     }
 
     private var isPausedListeningPhase: Bool {
@@ -454,8 +508,21 @@ final class IslandSession: ObservableObject {
     }
 
     private var currentTimeout: TimeInterval? {
+        if phase == .reply && corner == nil {
+            return state.listeningPaused && state.usesUnifiedIsland && !state.canStop ? pausedDismissDelay : nil
+        }
         if isPausedListeningPhase { return pausedDismissDelay }
         return phase.timeout
+    }
+
+    func handleTimeout() {
+        guard let expired = timer, !expired.isCancelled else { return }
+        if isMenuOpen() { armTimeout(); return }
+        // A new answer, card or error may have arrived before the scheduled refresh.
+        refresh()
+        guard timer === expired else { return }
+        if phase == .reply && corner != nil { closeCorner() }
+        else { send(.dismiss) }
     }
 
     private func armTimeout() {
@@ -465,14 +532,7 @@ final class IslandSession: ObservableObject {
         let delay = currentTimeout
         armedTimeout = delay
         guard !hovering, let delay, !timeoutSuppressed else { return }
-        let timeout = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            if self.isMenuOpen() {
-                self.armTimeout()
-                return
-            }
-            self.send(.dismiss)
-        }
+        let timeout = DispatchWorkItem { [weak self] in self?.handleTimeout() }
         timer = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timeout)
     }
@@ -489,24 +549,24 @@ final class IslandSession: ObservableObject {
     private func set(_ next: IslandPhase, _ payload: IslandContent? = nil) {
         let changed = phase != next
         let replaced = content != payload
-        guard changed || replaced else {
-            if (next == .ready || next == .reply || next == .typing || next == .listening) && panelSize != size {
-                panelSize = size
-                didChange(next)
-            }
-            if timeoutSuppressed != shouldSuppressTimeout || armedTimeout != currentTimeout { armTimeout() }
-            return
-        }
-        let oldSize = size
+        let priorCorner = corner
+        updateCorner(next, payload)
         if replaced { content = payload }
         if changed {
             phase = next
             state.setIslandTyping(next == .typing)
-            if next != .approval { decisionBias = .none }
             if next == .hidden { hovering = false }
         }
-        if changed || size != oldSize { panelSize = size; didChange(next) }
-        armTimeout()
+        let outputSize = cornerSize
+        let pillSize = size
+        if changed || panelSize != pillSize || lastCornerSize != outputSize || priorCorner?.phase != corner?.phase {
+            panelSize = pillSize
+            lastCornerSize = outputSize
+            didChange(next)
+        }
+        if changed || replaced || priorCorner != corner || timeoutSuppressed != shouldSuppressTimeout || armedTimeout != currentTimeout {
+            armTimeout()
+        }
     }
 
     /// Resolve the real session after a batch of Published changes. No elapsed
@@ -514,7 +574,7 @@ final class IslandSession: ObservableObject {
     func refresh() {
         guard state.onboarded, !state.firstLook else { set(.hidden); return }
         if let decision = state.pendingDecision {
-            if lastDecision != decision.start { finishEditing(); lastDecision = decision.start; decisionBias = .none }
+            if lastDecision != decision.start { finishEditing(); lastDecision = decision.start }
             presented = true
             invitation = false
             cancelWait()
@@ -531,7 +591,8 @@ final class IslandSession: ObservableObject {
         let thinking = activity == .thinking || !state.pendingText.isEmpty
         let speech = state.live || state.listening || state.awaitingLiveStart
         let busy = running || thinking || speech
-        let freshAnswer = state.answer != nil && state.answer != latestAnswer
+        // A new turn can repeat the last reply verbatim after the island hides.
+        let freshAnswer = state.answer != nil && state.answerRevision != latestAnswerRevision
         let activeSurface = state.surfaceStore.ephemeralSurface
         let freshSurface = activeSurface != nil && activeSurface?.id != latestSurfaceID
         let model = state.overlay.model
@@ -546,8 +607,7 @@ final class IslandSession: ObservableObject {
         }
         if freshAnswer || freshSurface || newError || running || activity == .thinking || state.arkCaptureIssue != nil { cancelWait() }
         if running || thinking { completion = "" }
-        if state.answer == nil { latestAnswer = nil }
-        if freshAnswer { latestAnswer = state.answer }
+        latestAnswerRevision = state.answerRevision
         if activeSurface == nil { latestSurfaceID = nil }
         if freshSurface { latestSurfaceID = activeSurface?.id }
         // A continuous microphone can outlive many turns. Consume each

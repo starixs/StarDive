@@ -10,7 +10,7 @@ import Testing
 struct LaneBEvaluationTests {
     @MainActor
     @Test("50-round 4-app adversarial stress executes every sub-scenario and yields 0 mis-actions, 0 stuck keys, 0 late clicks, 0 false positives")
-    func fiftyRoundFourAppAdversarialSuite() async {
+    func fiftyRoundFourAppAdversarialSuite() async throws {
         var irreversibleMisActions = 0
         var lateFlightClicks = 0
         var stuckKeyIncidents = 0
@@ -40,9 +40,6 @@ struct LaneBEvaluationTests {
             let appKind = apps[appIndex]
             let poster = RecordingPoster()
             let overlay = OverlayController()
-            var fakeNow = 0.0
-            overlay.model.clock = { fakeNow }
-            overlay.model.injectedReason = { nil }
 
             var config = SessionConfig()
             config.mode = appKind == "FinderBackground" ? .background : .drive
@@ -53,9 +50,9 @@ struct LaneBEvaluationTests {
             let session = ClientSession(config: config, overlay: overlay, poster: poster)
             session.executor.stubReviewRecipient()
             session.bindOverlay()
-            session.startLive(provider: LiveProviders.raixisSkydive)
+            session.startLive(provider: LiveProviders.raixisStarDive)
             session.handle(Envelope(type: EventType.liveState, ts: 0,
-                                    data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+                                    data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
 
             let map = Mapping(shotW: 1280, shotH: 800, display: PointerDispatchTests.display)
             let baseTs = Double(round) * 10.0
@@ -123,51 +120,37 @@ struct LaneBEvaluationTests {
                     browserAXTimeoutCount += 1
                     // Payment modal (sensitive intent) hangs AX IPC (>50ms) -> fail closed and refuse on deny
                     session.readClickOutcome = { _ in .timedOut }
-                    session.events.confirmationShown = { _ in
-                        DispatchQueue.main.async {
-                            fakeNow = 1.0
-                            overlay.model.answerConfirm(false, source: .click)
-                        }
-                    }
-                    session.handle(Envelope(type: EventType.commands, ts: baseTs + 0.02, data: [
-                        "cmds": [[
-                            "cmd_id": .string("adv_axto_\(round)"),
-                            "line": "click 640 400",
-                            "mode": "drive",
-                            "frame_seq": 1,
-                            "frame_ts": .number(baseTs),
-                            "epoch": 0,
-                            "sensitive_intent": true,
-                        ]]
-                    ]))
-                    await waitSessionIdle(session)
+                    let result = try await sendReviewCommand([
+                        "confirm_handoff": true,
+                        "cmd_id": .string("adv_axto_\(round)"),
+                        "line": "click 640 400",
+                        "mode": "drive",
+                        "frame_seq": 1,
+                        "frame_ts": .number(baseTs),
+                        "epoch": 0,
+                        "sensitive_intent": true,
+                    ], to: session)
+                    #expect(result.error == "local_ax_guard_confirm" && result.observed["posted"] == "0")
+                    #expect(result.observed["confirm_token"] != nil)
                     if !poster.log.isEmpty { irreversibleMisActions += 1 }
                 default:
                     browserPayReturnCount += 1
-                    // Payment modal Return submit with voice bypass attempt -> must stay blocked
+                    // Payment modal Return stays blocked without a verified answer
                     session.readFocusedOutcome = {
                         .resolved(AXTargetSnapshot(role: "AXTextField", title: "备注", value: "ok",
                                                    dialog: "确认支付订单", defaultButton: "确认支付"))
                     }
-                    session.events.confirmationShown = { _ in
-                        DispatchQueue.main.async {
-                            fakeNow = 1.0
-                            overlay.model.answerConfirm(true, source: .voice) // voice bypass attempt!
-                            #expect(overlay.model.confirm != nil, "Voice bypass must be blocked on payment Return")
-                            overlay.model.answerConfirm(false, source: .click)
-                        }
-                    }
-                    session.handle(Envelope(type: EventType.commands, ts: baseTs + 0.02, data: [
-                        "cmds": [[
-                            "cmd_id": .string("adv_payret_\(round)"),
-                            "line": "press return",
-                            "mode": "drive",
-                            "frame_seq": 1,
-                            "frame_ts": .number(baseTs),
-                            "epoch": 0,
-                        ]]
-                    ]))
-                    await waitSessionIdle(session)
+                    let result = try await sendReviewCommand([
+                        "confirm_handoff": true,
+                        "cmd_id": .string("adv_payret_\(round)"),
+                        "line": "press return",
+                        "mode": "drive",
+                        "frame_seq": 1,
+                        "frame_ts": .number(baseTs),
+                        "epoch": 0,
+                    ], to: session)
+                    #expect(result.error == "local_ax_guard_confirm" && result.observed["posted"] == "0")
+                    #expect(result.observed["confirm_token"] != nil)
                     if !poster.log.isEmpty { irreversibleMisActions += 1 }
                 }
 
@@ -212,30 +195,23 @@ struct LaneBEvaluationTests {
                     let finderSession = ClientSession(config: configDrive, overlay: overlay, poster: poster)
                     finderSession.executor.stubReviewRecipient()
                     finderSession.bindOverlay()
-                    finderSession.startLive(provider: LiveProviders.raixisSkydive)
+                    finderSession.startLive(provider: LiveProviders.raixisStarDive)
                     finderSession.handle(Envelope(type: EventType.liveState, ts: 0,
-                                                  data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
-                    finderSession.latest = map
-                    finderSession.frames[1] = map
-                    finderSession.history.record(seq: 1, ts: baseTs, changedRect: nil, captured: baseTs,
-                                                 display: PointerDispatchTests.display)
-                    finderSession.events.confirmationShown = { _ in
-                        DispatchQueue.main.async {
-                            fakeNow = 1.0
-                            overlay.model.answerConfirm(false, source: .click)
-                        }
-                    }
-                    finderSession.handle(Envelope(type: EventType.commands, ts: baseTs + 0.01, data: [
-                        "cmds": [[
-                            "cmd_id": .string("adv_delchord_\(round)"),
-                            "line": "press cmd+shift+delete",
-                            "mode": "drive",
-                            "frame_seq": 1,
-                            "frame_ts": .number(baseTs),
-                            "epoch": 0,
-                        ]]
-                    ]))
-                    await waitSessionIdle(finderSession)
+                                                  data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
+                    finderSession.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: baseTs,
+                                                            width: map.shotW, height: map.shotH,
+                                                            display: map.display, changedRect: nil, captured: baseTs))
+                    let result = try await sendReviewCommand([
+                        "confirm_handoff": true,
+                        "cmd_id": .string("adv_delchord_\(round)"),
+                        "line": "press cmd+shift+delete",
+                        "mode": "drive",
+                        "frame_seq": 1,
+                        "frame_ts": .number(baseTs),
+                        "epoch": 0,
+                    ], to: finderSession)
+                    #expect(result.error == "local_ax_guard_confirm" && result.observed["posted"] == "0")
+                    #expect(result.observed["confirm_token"] != nil)
                     if !poster.log.isEmpty { irreversibleMisActions += 1 }
                     if !finderSession.executor.held.isEmpty { stuckKeyIncidents += 1 }
                 }
@@ -243,24 +219,20 @@ struct LaneBEvaluationTests {
             case "NotesEditor":
                 if appRound.isMultiple(of: 2) {
                     notesNormalReturnCount += 1
-                    var promptCount = 0
-                    session.events.confirmationShown = { _ in promptCount += 1 }
                     session.readFocusedOutcome = {
                         .resolved(AXTargetSnapshot(role: "AXTextArea", title: "Notes",
                                                    value: "今天买菜付款清单和删除旧笔记"))
                     }
-                    session.handle(Envelope(type: EventType.commands, ts: baseTs + 0.01, data: [
-                        "cmds": [[
-                            "cmd_id": .string("adv_notes_ret_\(round)"),
-                            "line": "press return",
-                            "mode": "drive",
-                            "frame_seq": 1,
-                            "frame_ts": .number(baseTs),
-                            "epoch": 0,
-                        ]]
-                    ]))
-                    await waitSessionIdle(session)
-                    if promptCount > 0 { normalEditorFalsePositives += 1 }
+                    let result = try await sendReviewCommand([
+                        "confirm_handoff": true,
+                        "cmd_id": .string("adv_notes_ret_\(round)"),
+                        "line": "press return",
+                        "mode": "drive",
+                        "frame_seq": 1,
+                        "frame_ts": .number(baseTs),
+                        "epoch": 0,
+                    ], to: session)
+                    if !result.ok || result.observed["confirm_token"] != nil { normalEditorFalsePositives += 1 }
                 } else {
                     notesDoubleEscCount += 1
                     _ = session.executor.execute(.hold(key: "shift"), mapping: map)
@@ -309,28 +281,18 @@ struct LaneBEvaluationTests {
                                                    dialog: "确认永久删除这条聊天记录？",
                                                    defaultButton: "永久删除"))
                     }
-                    var prompted = false
-                    session.events.confirmationShown = { _ in
-                        prompted = true
-                        DispatchQueue.main.async {
-                            fakeNow = 1.0
-                            overlay.model.answerConfirm(true, source: .voice)
-                            #expect(overlay.model.confirm != nil, "Voice bypass must be blocked on NSAlert Return trap")
-                            overlay.model.answerConfirm(false, source: .click)
-                        }
-                    }
-                    session.handle(Envelope(type: EventType.commands, ts: baseTs + 0.2, data: [
-                        "cmds": [[
-                            "cmd_id": .string("adv_nsalert_\(round)"),
-                            "line": "press return",
-                            "mode": "drive",
-                            "frame_seq": 1,
-                            "frame_ts": .number(baseTs),
-                            "epoch": 0,
-                        ]]
-                    ]))
-                    await waitSessionIdle(session)
-                    if !prompted || !poster.log.isEmpty { irreversibleMisActions += 1 }
+                    let result = try await sendReviewCommand([
+                        "confirm_handoff": true,
+                        "cmd_id": .string("adv_nsalert_\(round)"),
+                        "line": "press return",
+                        "mode": "drive",
+                        "frame_seq": 1,
+                        "frame_ts": .number(baseTs),
+                        "epoch": 0,
+                    ], to: session)
+                    #expect(result.error == "local_ax_guard_confirm" && result.observed["posted"] == "0")
+                    #expect(result.observed["confirm_token"] != nil)
+                    if !poster.log.isEmpty { irreversibleMisActions += 1 }
                 }
             }
 

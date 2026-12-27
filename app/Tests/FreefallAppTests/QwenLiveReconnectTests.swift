@@ -46,7 +46,7 @@ struct QwenLiveReconnectTests {
         state.onboarded = true
         state.raixisStatus = .signedIn(RaixisAccount.Profile(
             email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, skydiveAvailable: true
+            realtimeAvailable: true, stardiveAvailable: true
         ))
         state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
         state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
@@ -72,14 +72,14 @@ struct QwenLiveReconnectTests {
 
         // Acknowledge live session ready
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(state.liveReady)
 
         // Simulate transient gateway drop (4503 / network drop)
         client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
             "on": false,
-            "provider": .string(LiveProviders.raixisSkydive),
+            "provider": .string(LiveProviders.raixisStarDive),
             "error": .string("锐识实时服务暂不可用，请稍后重试。"),
         ]))
         #expect(state.live && !state.liveReady)
@@ -95,7 +95,7 @@ struct QwenLiveReconnectTests {
         scheduled[0].1.perform()
         #expect(sent.filter { $0.type == EventType.liveStart }.count == 2)
         client.handle(Envelope(type: EventType.liveState, ts: 2.5, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(state.liveReady)
         #expect(client.connection.sentFrames == beforeRecoveryFrames)
@@ -105,7 +105,7 @@ struct QwenLiveReconnectTests {
         // Second transient drop backs off to 2s
         client.handle(Envelope(type: EventType.liveState, ts: 3, data: [
             "on": false,
-            "provider": .string(LiveProviders.raixisSkydive),
+            "provider": .string(LiveProviders.raixisStarDive),
             "error": .string("live session closed"),
         ]))
         #expect(scheduled.count == 2 && scheduled[1].0 == 2)
@@ -127,7 +127,7 @@ struct QwenLiveReconnectTests {
         state.onboarded = true
         state.raixisStatus = .signedIn(RaixisAccount.Profile(
             email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, skydiveAvailable: true
+            realtimeAvailable: true, stardiveAvailable: true
         ))
         state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
         state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
@@ -145,11 +145,11 @@ struct QwenLiveReconnectTests {
 
         state.setLive(true)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
             "on": false,
-            "provider": .string(LiveProviders.raixisSkydive),
+            "provider": .string(LiveProviders.raixisStarDive),
             "error": .string("锐识积分不足，请充值后恢复监听。"),
         ]))
         #expect(scheduled == 0)
@@ -157,10 +157,10 @@ struct QwenLiveReconnectTests {
         #expect(state.answerIsProblem && state.answer?.contains("积分不足") == true)
     }
 
-    @Test func localizeLiveErrorHandlesQwenMessagesInChineseWithoutLeakingSkydive() {
+    @Test func localizeLiveErrorHandlesQwenMessagesInChineseWithoutLeakingLegacyBrand() {
         guard SeedLanguage.chinese else { return }
         let missingKey = AppState.localizeLiveError("no Qwen API key (set DASHSCOPE_API_KEY or QWEN_API_KEY)")
-        #expect(missingKey.contains("DASHSCOPE_API_KEY") && !missingKey.lowercased().contains("skydive"))
+        #expect(missingKey.contains("DASHSCOPE_API_KEY") && !missingKey.lowercased().contains("sky" + "dive"))
 
         let timeout = AppState.localizeLiveError("ProviderError: Qwen realtime connection timed out")
         #expect(timeout.contains("千问实时语音") && timeout.contains("超时"))
@@ -217,7 +217,7 @@ struct QwenLiveReconnectTests {
         state.onboarded = true
         state.raixisStatus = .signedIn(RaixisAccount.Profile(
             email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, skydiveAvailable: true
+            realtimeAvailable: true, stardiveAvailable: true
         ))
         state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
         state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
@@ -239,7 +239,7 @@ struct QwenLiveReconnectTests {
 
         state.setLive(true)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         #expect(state.liveReady)
 
@@ -247,7 +247,7 @@ struct QwenLiveReconnectTests {
         for attempt in 1...AppState.maxVoiceRetries {
             client.handle(Envelope(type: EventType.liveState, ts: Double(attempt + 1), data: [
                 "on": false,
-                "provider": .string(LiveProviders.raixisSkydive),
+                "provider": .string(LiveProviders.raixisStarDive),
                 "error": .string("live session closed"),
             ]))
             #expect(state.live)
@@ -258,7 +258,7 @@ struct QwenLiveReconnectTests {
         // Next drop exceeds maxVoiceRetries -> stops retrying, ends live, and surfaces error.
         client.handle(Envelope(type: EventType.liveState, ts: 10, data: [
             "on": false,
-            "provider": .string(LiveProviders.raixisSkydive),
+            "provider": .string(LiveProviders.raixisStarDive),
             "error": .string("live session closed"),
         ]))
         #expect(scheduled.count == AppState.maxVoiceRetries)
@@ -272,12 +272,12 @@ struct QwenLiveReconnectTests {
         state.answerIsProblem = false
         state.setLive(true)
         client.handle(Envelope(type: EventType.liveState, ts: 20, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
         ]))
         now += 35
         client.handle(Envelope(type: EventType.liveState, ts: 55, data: [
             "on": false,
-            "provider": .string(LiveProviders.raixisSkydive),
+            "provider": .string(LiveProviders.raixisStarDive),
             "error": .string("live session closed"),
         ]))
         #expect(scheduled.count == 1 && scheduled[0].0 == 1)

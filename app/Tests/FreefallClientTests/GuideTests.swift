@@ -230,7 +230,7 @@ final class FakeSink: PCMSink {
         #expect(overlay.model.ink.count == 1)
     }
 
-    @MainActor @Test func skydiveCalloutMapsFiveToneColorsAndStreamsInPlace() throws {
+    @MainActor @Test func stardiveCalloutMapsFiveToneColorsAndStreamsInPlace() throws {
         let overlay = OverlayController()
         var config = SessionConfig()
         config.captureEnabled = false
@@ -302,7 +302,7 @@ final class FakeSink: PCMSink {
             #expect(fallback.calloutTone == .info && fallback.color == Theme.Palette.brand)
         }
 
-        // Skydive geometry shapes and non-Skydive text keep brand color and calloutTone == nil.
+        // StarDive geometry shapes and non-StarDive text keep brand color and calloutTone == nil.
         session.handle(Envelope(type: EventType.inkDraw, ts: 0, data: [
             "shape": "circle", "params": ["x": 100, "y": 100, "r": 20], "color": "#d97706"
         ]))
@@ -381,7 +381,7 @@ final class FakeSink: PCMSink {
         }
     }
 
-    @MainActor @Test func skydiveCalloutDrawsCardOffAnchorInsideCornersClipAndLeavesPlainTextAlone() throws {
+    @MainActor @Test func stardiveCalloutDrawsCardOffAnchorInsideCornersClipAndLeavesPlainTextAlone() throws {
         let overlay = OverlayController()
         var config = SessionConfig()
         config.captureEnabled = false
@@ -456,7 +456,7 @@ final class FakeSink: PCMSink {
         #expect(!clippedRaster.hasInkOutside(narrowClip))
         #expect(clippedRaster.opaqueCount > 400)
 
-        // Non-Skydive plain text stays plain text (no opaque paper card).
+        // Non-StarDive plain text stays plain text (no opaque paper card).
         let plainSession = ClientSession(config: config, overlay: OverlayController(), poster: RecordingPoster())
         plainSession.latest = map
         plainSession.handle(Envelope(type: EventType.inkDraw, ts: 0, data: [
@@ -969,7 +969,7 @@ final class FakeSink: PCMSink {
 }
 
 @Suite struct InkLayerCalloutTests {
-    private static func makeSession(display: DisplayGeometry, skydive: Bool = true) -> (ClientSession, OverlayController, Mapping) {
+    private static func makeSession(display: DisplayGeometry, stardive: Bool = true) -> (ClientSession, OverlayController, Mapping) {
         let overlay = OverlayController()
         var config = SessionConfig()
         config.captureEnabled = false
@@ -978,7 +978,7 @@ final class FakeSink: PCMSink {
                           shotH: Int(display.heightPt * display.scale),
                           display: display)
         session.latest = map
-        if skydive {
+        if stardive {
             session.handle(Envelope(type: EventType.liveState, ts: 0,
                                     data: ["on": true, "provider": .string(LiveProviders.qwenDirect)]))
         }
@@ -1064,9 +1064,9 @@ final class FakeSink: PCMSink {
         #expect(layout.dot == anchor && layout.card.isNull && layout.leader == nil)
     }
 
-    @MainActor @Test func skydiveCalloutPreservesTtlClearTakeoverAndVariableLengthStreaming() throws {
+    @MainActor @Test func stardiveCalloutPreservesTtlClearTakeoverAndVariableLengthStreaming() throws {
         let display = DisplayGeometry(id: 3, x: 0, y: 0, widthPt: 400, heightPt: 260, scale: 2)
-        let (session, overlay, _) = Self.makeSession(display: display, skydive: true)
+        let (session, overlay, _) = Self.makeSession(display: display, stardive: true)
 
         // Variable-length streaming: short -> long multiline -> revised, still 1 merged ink item.
         for chunk in ["⚠ 请", "⚠ 请先核对", "⚠ 请先核对总价与数量\n确认后再提交", "⚠ 请先核对总价"] {
