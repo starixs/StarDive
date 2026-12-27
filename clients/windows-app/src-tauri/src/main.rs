@@ -1581,19 +1581,39 @@ fn open_external(window: WebviewWindow, url: String) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_semver3(version: &str) -> Result<(u32, u32, u32), String> {
+    if version != version.trim() {
+        return Err("无效的版本号".into());
+    }
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3
+        || parts.iter().any(|p| {
+            p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()) || (p.len() > 1 && p.starts_with('0'))
+        })
+    {
+        return Err("无效的版本号".into());
+    }
+    let major = parts[0].parse::<u32>().map_err(|_| "无效的版本号".to_string())?;
+    let minor = parts[1].parse::<u32>().map_err(|_| "无效的版本号".to_string())?;
+    let patch = parts[2].parse::<u32>().map_err(|_| "无效的版本号".to_string())?;
+    Ok((major, minor, patch))
+}
+
+fn ensure_upgrade_version(target_version: &str, current_version: &str) -> Result<(u32, u32, u32), String> {
+    let target = parse_semver3(target_version)?;
+    let current = parse_semver3(current_version)?;
+    if target <= current {
+        return Err("不允许降级或重复安装旧版本更新".into());
+    }
+    Ok(target)
+}
+
 #[tauri::command]
 async fn install_update(app: AppHandle, window: WebviewWindow, version: String) -> Result<(), String> {
     if window.label() != "main" {
         return Err("拒绝请求".into());
     }
-    let parts: Vec<&str> = version.split('.').collect();
-    if parts.len() != 3
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err("无效的版本号".into());
-    }
+    ensure_upgrade_version(&version, env!("CARGO_PKG_VERSION"))?;
     {
         let runtime = app.state::<Running>();
         let lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
@@ -2028,5 +2048,40 @@ mod shell_tests {
             parsed["pcm"].as_str().unwrap().len(),
             freefall_windows::audio::PACKET_BASE64_LEN
         );
+    }
+
+    #[test]
+    fn install_update_rejects_downgrade_same_and_malformed_versions() {
+        assert_eq!(parse_semver3("0.0.26"), Ok((0, 0, 26)));
+        assert_eq!(ensure_upgrade_version("0.0.27", "0.0.26"), Ok((0, 0, 27)));
+        assert_eq!(ensure_upgrade_version("0.1.0", "0.0.26"), Ok((0, 1, 0)));
+        assert_eq!(ensure_upgrade_version("1.0.0", "0.99.99"), Ok((1, 0, 0)));
+
+        // Reject equal and older versions (downgrade protection).
+        assert!(ensure_upgrade_version("0.0.26", "0.0.26").is_err());
+        assert!(ensure_upgrade_version("0.0.25", "0.0.26").is_err());
+        assert!(ensure_upgrade_version("0.0.0", "0.0.26").is_err());
+        assert!(ensure_upgrade_version("0.0.9", "0.0.10").is_err());
+
+        // Reject malformed, leading-zero, whitespace, and path-like strings.
+        for bad in [
+            "",
+            "0.0",
+            "0.0.27.1",
+            "01.0.0",
+            "0.01.0",
+            "0.0.01",
+            " 0.0.27",
+            "0.0.27 ",
+            "../0.0.27",
+            "0.0.27-rc1",
+            "v0.0.27",
+        ] {
+            assert!(
+                ensure_upgrade_version(bad, "0.0.26").is_err(),
+                "expected {bad:?} to fail"
+            );
+        }
+        assert!(ensure_upgrade_version(env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_VERSION")).is_err());
     }
 }

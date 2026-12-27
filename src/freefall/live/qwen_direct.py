@@ -97,7 +97,12 @@ from ..skydive.memory_policy import (
 from ..skydive.pointer_trail import HumanPointerTrail
 from ..skydive.private_replay import PrivateReplay
 from ..skydive.progress import TaskProgress
-from freefall.ui_surface import CAP_UI_SURFACE
+from freefall.ui_surface import (
+    CAP_UI_SURFACE,
+    SurfaceValidationError,
+    normalize_ui_tool_args,
+    validate_surface_payload,
+)
 from ..skydive.readonly_guard import evaluate_readonly_dispatch
 from ..skydive.roi_guard import check_frame_roi_mutation
 from ..skydive.vision import (
@@ -3335,6 +3340,7 @@ class QwenDirectLiveAgent:
         last_milestone_step = 0
         index = 0
         early_confirm_done = False
+        pure_audio_confirm_turn = False
         try:
             if pending_confirm_for_turn is not None:
                 confirm_reply = (user_note if text_input else local_transcript).strip()
@@ -3463,13 +3469,15 @@ class QwenDirectLiveAgent:
                                 input_hint = _NO_VISUAL_CHANGE_HINT
                 elif audio_pcm and not confirm_reply:
                     # Pure-audio confirmation (Official Edition without local ASR):
-                    # let the native realtime model interpret the user's spoken decision on idx == 0.
+                    # isolate untrusted screen pixels (frame=None) on idx == 0 so on-screen
+                    # indirect prompt injection cannot induce confirm_allow without user consent.
+                    pure_audio_confirm_turn = True
                     confirm_anchor = (
                         f"[高危操作待用户语音确认：{pending_confirm_for_turn.summary}。"
-                        "请严格根据用户这段语音决定："
+                        "为防止屏幕内容干扰确认判断，本步未附带屏幕画面，请严格仅根据用户这段语音决定："
                         "若用户明确同意执行（如说“允许/可以/好/发吧/发送/确认/继续”），请只输出一行 confirm_allow；"
                         "若用户拒绝或取消（如说“取消/别发/算了/不要”），请只输出一行 confirm_deny；"
-                        "若用户提出了修改内容或新的指令，请忽略本次待确认动作，直接按用户新指令操作。]"
+                        "若用户提出了修改内容或新的指令，请忽略本次待确认动作，如需查看最新画面再操作请先输出 inspect，或直接按用户新指令操作。]"
                     )
                     pending_text = f"{confirm_anchor}\n{pending_text}".rstrip()
                 else:
@@ -3532,124 +3540,149 @@ class QwenDirectLiveAgent:
                     await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                     break
 
-                review = progress.next_hint(raw_frame.jpeg, frame_luma=frame_tile_grid_luma(raw_frame))
+                audio_only_confirm_step = (
+                    pure_audio_confirm_turn and index == 0 and pending_confirm_for_turn is not None
+                )
                 is_realtime_ws = self.adapter.arch == "realtime_ws"
                 in_place_ws = bool(getattr(self.adapter, "max_hot_ws_turns", None))
-                will_reset_ws = is_realtime_ws and not in_place_ws and self.context.compactions != last_compactions
-                request = progress.consume_inspect_flag()
-                if pending_click is not None and pending_click.matches(raw_frame, self.diff_detector):
-                    request = ("click_loop", None)
-                if next_tier != "inspect":
-                    if request:
-                        next_tier, next_inspect_src = "inspect", request[0]
-                    elif review and progress.waits == 3:
-                        next_tier, next_inspect_src = "inspect", "wait_loop"
-                    elif review and progress.scrolls == 3:
-                        next_tier, next_inspect_src = "inspect", "scroll_loop"
-                step_hires = "none"
-                if next_tier == "inspect":
-                    hi_res = await self._request_inspect_frame(raw_frame, authority=turn_authority)
-                    step_hires = self._last_hires_status
-                    if self._cancel_event.is_set() or self._closed:
-                        break
-                    if hi_res is not None:
-                        raw_frame = hi_res
-                        if pending_click is not None and not pending_click.matches(raw_frame, self.diff_detector):
-                            next_tier, next_inspect_src, next_inspect_focus = "cruise", "none", None
-                pending_click = None
                 step_t0 = time.monotonic()
                 frame_ts = step_t0
-                # Trace v1 reserves "other" for sources outside INSPECT_SOURCES.
-                step_inspect_src = "other" if next_inspect_src == "watchdog" else next_inspect_src
-                # The socket may have retired while waiting for the snapshot.
-                step_focus = None
-                if next_tier == "inspect":
-                    if next_inspect_src == "model" and not will_reset_ws and self._has_crop_context():
-                        step_focus = next_inspect_focus
-                    if step_focus is not None:
-                        budget = ROI_CROP_TOKEN_BUDGET
-                    elif is_realtime_ws:
-                        budget = INSPECT_REALTIME_TOKEN_BUDGET
-                    else:
-                        budget = INSPECT_TOKEN_BUDGET
-                else:
-                    budget = self.cruise_budget
-                marker = None
-                if speech_cursor is not None and self.s.capture_mode == "screen":
-                    display, region, point = speech_cursor
-                    if display == raw_frame.meta.get("display") and region == raw_frame.meta.get("region"):
-                        marker = point
-                # Session already validated the JPEG and measured its dimensions.
-                max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
-                scaled: ScaledFrame | None = None
-                if step_focus is None and marker is None:
-                    scaled = passthrough_jpeg(
-                        raw_frame.jpeg,
-                        raw_frame.width,
-                        raw_frame.height,
-                        frame_ts=raw_frame.t,
-                        seq=raw_frame.seq,
-                        tier=next_tier,
-                        budget_tokens=budget,
-                        max_bytes=max_bytes,
-                    )
-                if scaled is None:
-                    scaled = await self._run_vision(
-                        scale_frame,
-                        raw_frame.jpeg,
-                        cursor_norm=marker,
-                        # The session clock timestamps receipt of this exact image.
-                        # Keep wait credit and interruption ordering on the monotonic clock.
-                        frame_ts=raw_frame.t,
-                        seq=raw_frame.seq,
-                        tier=next_tier,
-                        budget_tokens=budget,
-                        max_bytes=max_bytes,
-                        crop_focus_norm=step_focus,
-                    )
-                    if reason := self._turn_block_reason(turn_authority):
-                        if reason != "cancelled":
-                            outcome = "error"
-                            turn_err = reason
-                            await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
-                        break
-                step_crop_box = scaled.crop_box
-                step_crop_src_dim = (scaled.src_width, scaled.src_height)
                 step_remapped_lines: list[str] = []
-                step_tier = scaled.tier
-                step_src = format_dim(raw_frame.width, raw_frame.height)
-                step_sent = format_dim(scaled.width, scaled.height)
-                step_tiles = scaled.tiles
                 step_verbs: list[str] = []
                 turn_steps += 1
-                if step_tier == "inspect":
-                    turn_inspect += 1
-                    self.stats["inspect_steps"] += 1
-                    if step_inspect_src not in ("model", "none"):
-                        turn_auto_inspect += 1
-                        self.stats["auto_inspect_steps"] += 1
-                    if step_hires == "ok":
-                        turn_hires_ok += 1
-                    elif step_hires != "none":
-                        turn_hires_miss += 1
+                scaled: ScaledFrame | None = None
+                if audio_only_confirm_step:
+                    review = ""
+                    step_hires = "none"
+                    step_inspect_src = "none"
+                    pending_click = None
+                    step_crop_box = None
+                    step_crop_src_dim = (raw_frame.width, raw_frame.height)
+                    step_tier = "other"
+                    step_src = format_dim(raw_frame.width, raw_frame.height)
+                    step_sent = "0x0"
+                    step_tiles = 0
+                    next_tier = "cruise"
+                    next_inspect_src = "none"
+                    next_inspect_focus = None
+                    marker = None
+                    cursor_norm = None
+                    hint = ""
+                    crop_hint = ""
+                    recalled_frame = None
                 else:
-                    turn_cruise += 1
-                    self.stats["cruise_steps"] += 1
-                next_tier = "cruise"
-                next_inspect_src = "none"
-                next_inspect_focus = None
-                cursor_norm = (
-                    None
-                    if step_crop_box is not None
-                    else (marker if marker is not None else self._normalized_pointer(raw_frame))
-                )
-                hint = ""
-                if marker is not None and step_crop_box is None:
-                    hint = "cursor=(x,y) 表示语音结束时用户的鼠标位置，只用于解析指代。"
-                    if self.s.mode in ("drive", "background") and not readonly_intent:
-                        hint += "用户指着某处并请你点击时，用 click 和该处坐标。"
-                    hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
-                crop_hint = _ROI_CROP_HINT if step_crop_box is not None else ""
+                    review = progress.next_hint(raw_frame.jpeg, frame_luma=frame_tile_grid_luma(raw_frame))
+                    will_reset_ws = is_realtime_ws and not in_place_ws and self.context.compactions != last_compactions
+                    request = progress.consume_inspect_flag()
+                    if pending_click is not None and pending_click.matches(raw_frame, self.diff_detector):
+                        request = ("click_loop", None)
+                    if next_tier != "inspect":
+                        if request:
+                            next_tier, next_inspect_src = "inspect", request[0]
+                        elif review and progress.waits == 3:
+                            next_tier, next_inspect_src = "inspect", "wait_loop"
+                        elif review and progress.scrolls == 3:
+                            next_tier, next_inspect_src = "inspect", "scroll_loop"
+                    step_hires = "none"
+                    if next_tier == "inspect":
+                        hi_res = await self._request_inspect_frame(raw_frame, authority=turn_authority)
+                        step_hires = self._last_hires_status
+                        if self._cancel_event.is_set() or self._closed:
+                            break
+                        if hi_res is not None:
+                            raw_frame = hi_res
+                            if pending_click is not None and not pending_click.matches(raw_frame, self.diff_detector):
+                                next_tier, next_inspect_src, next_inspect_focus = "cruise", "none", None
+                    pending_click = None
+                    step_t0 = time.monotonic()
+                    frame_ts = step_t0
+                    # Trace v1 reserves "other" for sources outside INSPECT_SOURCES.
+                    step_inspect_src = "other" if next_inspect_src == "watchdog" else next_inspect_src
+                    # The socket may have retired while waiting for the snapshot.
+                    step_focus = None
+                    if next_tier == "inspect":
+                        if next_inspect_src == "model" and not will_reset_ws and self._has_crop_context():
+                            step_focus = next_inspect_focus
+                        if step_focus is not None:
+                            budget = ROI_CROP_TOKEN_BUDGET
+                        elif is_realtime_ws:
+                            budget = INSPECT_REALTIME_TOKEN_BUDGET
+                        else:
+                            budget = INSPECT_TOKEN_BUDGET
+                    else:
+                        budget = self.cruise_budget
+                    marker = None
+                    if speech_cursor is not None and self.s.capture_mode == "screen":
+                        display, region, point = speech_cursor
+                        if display == raw_frame.meta.get("display") and region == raw_frame.meta.get("region"):
+                            marker = point
+                    # Session already validated the JPEG and measured its dimensions.
+                    max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
+                    if step_focus is None and marker is None:
+                        scaled = passthrough_jpeg(
+                            raw_frame.jpeg,
+                            raw_frame.width,
+                            raw_frame.height,
+                            frame_ts=raw_frame.t,
+                            seq=raw_frame.seq,
+                            tier=next_tier,
+                            budget_tokens=budget,
+                            max_bytes=max_bytes,
+                        )
+                    if scaled is None:
+                        scaled = await self._run_vision(
+                            scale_frame,
+                            raw_frame.jpeg,
+                            cursor_norm=marker,
+                            # The session clock timestamps receipt of this exact image.
+                            # Keep wait credit and interruption ordering on the monotonic clock.
+                            frame_ts=raw_frame.t,
+                            seq=raw_frame.seq,
+                            tier=next_tier,
+                            budget_tokens=budget,
+                            max_bytes=max_bytes,
+                            crop_focus_norm=step_focus,
+                        )
+                        if reason := self._turn_block_reason(turn_authority):
+                            if reason != "cancelled":
+                                outcome = "error"
+                                turn_err = reason
+                                await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                            break
+                    step_crop_box = scaled.crop_box
+                    step_crop_src_dim = (scaled.src_width, scaled.src_height)
+                    step_tier = scaled.tier
+                    step_src = format_dim(raw_frame.width, raw_frame.height)
+                    step_sent = format_dim(scaled.width, scaled.height)
+                    step_tiles = scaled.tiles
+                    if step_tier == "inspect":
+                        turn_inspect += 1
+                        self.stats["inspect_steps"] += 1
+                        if step_inspect_src not in ("model", "none"):
+                            turn_auto_inspect += 1
+                            self.stats["auto_inspect_steps"] += 1
+                        if step_hires == "ok":
+                            turn_hires_ok += 1
+                        elif step_hires != "none":
+                            turn_hires_miss += 1
+                    else:
+                        turn_cruise += 1
+                        self.stats["cruise_steps"] += 1
+                    next_tier = "cruise"
+                    next_inspect_src = "none"
+                    next_inspect_focus = None
+                    cursor_norm = (
+                        None
+                        if step_crop_box is not None
+                        else (marker if marker is not None else self._normalized_pointer(raw_frame))
+                    )
+                    hint = ""
+                    if marker is not None and step_crop_box is None:
+                        hint = "cursor=(x,y) 表示语音结束时用户的鼠标位置，只用于解析指代。"
+                        if self.s.mode in ("drive", "background") and not readonly_intent:
+                            hint += "用户指着某处并请你点击时，用 click 和该处坐标。"
+                        hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
+                    crop_hint = _ROI_CROP_HINT if step_crop_box is not None else ""
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,
@@ -3728,6 +3761,7 @@ class QwenDirectLiveAgent:
                     *,
                     final=False,
                     index=index,
+                    audio_only_confirm_step=audio_only_confirm_step,
                     raw_frame=raw_frame,
                     frame_ts=frame_ts,
                     turn_rec=turn_rec,
@@ -3819,7 +3853,7 @@ class QwenDirectLiveAgent:
                             if cmd_text and is_sensitive_intent(cmd_text):
                                 sensitive_intent = True
                         if cmd.verb == "confirm_allow":
-                            if index == 0 and pending_confirm_for_turn is not None:
+                            if audio_only_confirm_step and pending_confirm_for_turn is not None:
                                 approved_item = pending_confirm_for_turn
                                 pending_confirm_for_turn = None
                                 rcpt, control = await self._dispatch_dsl(
@@ -3848,22 +3882,38 @@ class QwenDirectLiveAgent:
                             control = "done"
                             return
                         else:
+                            was_audio_only_confirm = audio_only_confirm_step and pending_confirm_for_turn is not None
                             if index == 0 and pending_confirm_for_turn is not None:
                                 pending_confirm_for_turn = None
                                 # Only the first model command disambiguates a new audio request from approval.
                                 self._reset_replay_state()
-                            rcpt, control = await self._dispatch_dsl(
-                                cmd,
-                                raw_frame,
-                                frame_ts,
-                                authority=turn_authority,
-                                readonly=readonly_intent,
-                                display_readonly=display_readonly,
-                                sensitive_intent=sensitive_intent,
-                                text_input=text_input,
-                                progress=progress,
-                                generation=_turn_write_gen(),
-                            )
+                            if was_audio_only_confirm and cmd.verb in (
+                                "click",
+                                "double_click",
+                                "right_click",
+                                "drag",
+                                "move",
+                                "scroll",
+                                *OVERLAY_VERBS,
+                            ):
+                                input_hint = (
+                                    "上一步仅根据语音判定确认，未附带屏幕画面；"
+                                    "已放弃待确认操作，请结合最新画面重新定位后再执行。"
+                                )
+                                rcpt, control = "audio_only_needs_frame", "observe"
+                            else:
+                                rcpt, control = await self._dispatch_dsl(
+                                    cmd,
+                                    raw_frame,
+                                    frame_ts,
+                                    authority=turn_authority,
+                                    readonly=readonly_intent,
+                                    display_readonly=display_readonly,
+                                    sensitive_intent=sensitive_intent,
+                                    text_input=text_input,
+                                    progress=progress,
+                                    generation=_turn_write_gen(),
+                                )
                         if control == "authority_blocked":
                             blocked_reason = rcpt
                             control = "cancelled"
@@ -4012,15 +4062,16 @@ class QwenDirectLiveAgent:
                     if self.flywheel is not None:
                         if step_recalled is not None and isinstance(self.adapter, QwenRealtimeAdapter):
                             self.flywheel.record_recall(turn_rec.step_id, step_recalled.seq, step_recalled.jpeg)
-                        self.flywheel.record_image("view", turn_rec.step_id, raw_frame.seq, scaled.jpeg)
+                        if scaled is not None:
+                            self.flywheel.record_image("view", turn_rec.step_id, raw_frame.seq, scaled.jpeg)
                     self._trace("model_start", step=turn_rec.step_id, frame_seq=raw_frame.seq)
                     if self.replay:
                         self.replay.detail(
                             "context",
                             mode=self.s.mode,
-                            tier=scaled.tier,
-                            width=scaled.width,
-                            height=scaled.height,
+                            tier=step_tier,
+                            width=scaled.width if scaled is not None else 0,
+                            height=scaled.height if scaled is not None else 0,
                             source_width=raw_frame.width,
                             source_height=raw_frame.height,
                             display=raw_frame.meta.get("display"),
@@ -4419,17 +4470,17 @@ class QwenDirectLiveAgent:
                     "src": step_src,
                     "sent": step_sent,
                     "tiles": step_tiles,
-                    "wire_b": scaled.wire_json_bytes,
+                    "wire_b": scaled.wire_json_bytes if scaled is not None else 0,
                     "verbs": step_verbs or ["none"],
                     "ctrl": control,
                     "rcpt": executed or ([f"error:{tel.error}"] if tel.error else ["no_command"]),
                     "dur_ms": round((time.monotonic() - step_t0) * 1000),
                 }
-                if scaled.jpeg_quality > 0:
+                if scaled is not None and scaled.jpeg_quality > 0:
                     step_trace_fields["jpeg_q"] = scaled.jpeg_quality
-                if scaled.subsampling >= 0:
+                if scaled is not None and scaled.subsampling >= 0:
                     step_trace_fields["jpeg_sub"] = scaled.subsampling
-                if scaled.downgraded:
+                if scaled is not None and scaled.downgraded:
                     step_trace_fields["downgraded"] = 1
                 if step_crop_box is not None:
                     step_trace_fields["roi"] = 1
@@ -4830,7 +4881,36 @@ class QwenDirectLiveAgent:
             return "asked", "asked"
 
         if cmd.verb == "ui":
-            result = await self.s.dispatch_ui_tool(cmd.args)
+            if self._frame_is_readonly_display(raw_frame):
+                display_readonly = True
+                readonly = True
+            if readonly:
+                try:
+                    kind, normalized = normalize_ui_tool_args(cmd.args)
+                except SurfaceValidationError as exc:
+                    return f"ui_error:{str(exc)[:200]}", "failed"
+                if kind == "surface":
+                    try:
+                        preview = validate_surface_payload(
+                            normalized,
+                            capabilities=self.s.capabilities,
+                            default_epoch=getattr(self.s, "_surface_epoch", 0),
+                        )
+                    except SurfaceValidationError as exc:
+                        return f"ui_error:{str(exc)[:200]}", "failed"
+                    blocked_ui = preview.has_writable_callbacks
+                    if preview.op == "patch_data":
+                        existing = getattr(self.s, "active_surfaces", {}).get(preview.surface_id)
+                        if existing is not None and (
+                            not existing.readonly or existing.allowed_actions or existing.finish_actions
+                        ):
+                            blocked_ui = True
+                    if blocked_ui:
+                        if display_readonly:
+                            return "read_only_display", "blocked"
+                        self.stats["readonly_blocks"] += 1
+                        return "blocked_readonly", "blocked"
+            result = await self.s.dispatch_ui_tool(cmd.args, readonly=readonly)
             return ("ui_ok", "continue") if result.get("ok") else (f"ui_error:{result.get('error', 'bad')}", "failed")
 
         if cmd.verb == "wait":

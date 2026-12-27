@@ -168,4 +168,46 @@ assert.equal(Surface.parseSurface({
   store.dispose();
 }
 
-console.log("PASS Windows micro-surface engine (10 primitives, CSP/XSS, timers, checklist, KV copy/insert, choices, Esc)");
+// 5. Prototype pollution & inherited property traversal defenses in resolvePointer / mergeData / parseSurface.
+{
+  const data = { user: { name: "Alice" } };
+  assert.equal(Surface.resolvePointer("/user/name", data), "Alice");
+  assert.equal(Surface.resolvePointer("/toString", data), undefined);
+  assert.equal(Surface.resolvePointer("/__proto__/toString", data), undefined);
+  assert.equal(Surface.resolvePointer("/constructor/prototype", data), undefined);
+  assert.equal(Surface.resolvePointer("/user/constructor", data), undefined);
+  assert.equal(Surface.resolvePointer("/user/__proto__", data), undefined);
+  assert.equal(Surface.resolvePointer("/prototype", data), undefined);
+
+  const evilPatch = JSON.parse(
+    '{"__proto__":{"polluted":"yes"},"constructor":{"prototype":{"polluted2":"yes"}},"prototype":{"x":1},"nested":{"__proto__":{"p3":1},"safe":"ok"},"ok":123}'
+  );
+  const merged = Surface.mergeData({ base: 1 }, evilPatch);
+  assert.equal(({}).polluted, undefined);
+  assert.equal(({}).polluted2, undefined);
+  assert.equal(({}).p3, undefined);
+  assert.equal(Object.getPrototypeOf(merged), null);
+  assert.equal(merged.base, 1);
+  assert.equal(merged.ok, 123);
+  assert.equal(merged.nested.safe, "ok");
+  assert.equal(Object.prototype.hasOwnProperty.call(merged, "__proto__"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(merged, "constructor"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(merged, "prototype"), false);
+
+  const parsed = Surface.parseSurface({
+    surface_id: "proto_test",
+    op: "upsert",
+    placement: "island",
+    lifecycle: "ephemeral",
+    fallback_text: "safe",
+    data: evilPatch,
+    components: [{ id: "root", type: "Text", text: { "@path": "/nested/safe" } }],
+  });
+  assert.ok(parsed);
+  assert.equal(Object.getPrototypeOf(parsed.data), null);
+  assert.equal(({}).polluted, undefined);
+  assert.equal(Surface.resolvePointer("/nested/safe", parsed.data), "ok");
+  assert.equal(Surface.resolvePointer("/__proto__/polluted", parsed.data), undefined);
+}
+
+console.log("PASS Windows micro-surface engine (10 primitives, CSP/XSS, prototype-pollution, timers, checklist, KV copy/insert, choices, Esc)");

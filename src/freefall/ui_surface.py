@@ -45,6 +45,7 @@ MAX_TTL_MS = 86_400_000
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,120}$")
+_FORBIDDEN_KEYS = frozenset({"__proto__", "prototype", "constructor"})
 
 ALLOWED_OPS = frozenset({"upsert", "patch_data"})
 ALLOWED_PLACEMENTS = frozenset({"island", "corner_pill"})
@@ -103,6 +104,8 @@ class ValidatedSurface:
     fallback_text: str
     allowed_actions: frozenset[str]
     finish_actions: frozenset[str]
+    ttl_ms: int | None = None
+    has_writable_callbacks: bool = False
 
 
 @dataclass
@@ -116,6 +119,10 @@ class ActiveSurfaceRecord:
     allowed_actions: frozenset[str]
     finish_actions: frozenset[str]
     finish_invalidated: bool = False
+    expires_at: float | None = None
+    data_version: int = 0
+    readonly: bool = False
+    in_flight: bool = False
 
 
 def _clean_text(value: Any, *, max_len: int, field_name: str, allow_empty: bool = False) -> str:
@@ -131,6 +138,8 @@ def _clean_text(value: Any, *, max_len: int, field_name: str, allow_empty: bool 
 def _clean_id(value: Any, *, field_name: str) -> str:
     if not isinstance(value, str) or not _ID_RE.fullmatch(value):
         raise SurfaceValidationError(f"{field_name} must match {_ID_RE.pattern}")
+    if value in _FORBIDDEN_KEYS:
+        raise SurfaceValidationError(f"{field_name} key {value!r} is forbidden")
     return value
 
 
@@ -141,6 +150,9 @@ def _validate_text_or_path(value: Any, *, max_len: int, field_name: str) -> str 
         path = value["@path"]
         if not isinstance(path, str) or not _PATH_RE.fullmatch(path):
             raise SurfaceValidationError(f"{field_name}.@path is invalid")
+        segments = [seg.replace("~1", "/").replace("~0", "~") for seg in path[1:].split("/")]
+        if any(not seg or seg in _FORBIDDEN_KEYS for seg in segments):
+            raise SurfaceValidationError(f"{field_name}.@path contains forbidden segment")
         return {"@path": path}
     raise SurfaceValidationError(f"{field_name} must be a string or {{'@path': '/...'}}")
 
@@ -156,6 +168,8 @@ def _validate_context_map(raw: Any, *, field_name: str) -> dict[str, Any]:
     for k, v in raw.items():
         if not isinstance(k, str) or not _ID_RE.fullmatch(k):
             raise SurfaceValidationError(f"{field_name} key {k!r} is invalid")
+        if k in _FORBIDDEN_KEYS:
+            raise SurfaceValidationError(f"{field_name} key {k!r} is forbidden")
         if isinstance(v, dict) and set(v.keys()) == {"@path"}:
             out[k] = _validate_text_or_path(v, max_len=MAX_TEXT_LEN, field_name=f"{field_name}.{k}")
         elif isinstance(v, str):
@@ -194,6 +208,8 @@ def _validate_data_tree(raw: Any, *, depth: int = 0) -> dict[str, Any]:
     for k, v in raw.items():
         if not isinstance(k, str) or not _ID_RE.fullmatch(k):
             raise SurfaceValidationError(f"data key {k!r} is invalid")
+        if k in _FORBIDDEN_KEYS:
+            raise SurfaceValidationError(f"data key {k!r} is forbidden")
         if isinstance(v, str):
             out[k] = _clean_text(v, max_len=MAX_TEXT_LEN, field_name=f"data.{k}", allow_empty=True)
         elif isinstance(v, (bool, int, float)):
@@ -493,7 +509,8 @@ def validate_surface_payload(
         field_name="fallback_text",
     )
 
-    epoch = raw.get("epoch", default_epoch)
+    # Epoch is strictly server-owned: never allow model/caller payloads to spoof or null it.
+    epoch = default_epoch
     if epoch is not None and (type(epoch) is not int or epoch < 0):
         raise SurfaceValidationError("epoch must be a non-negative integer")
 
@@ -515,10 +532,15 @@ def validate_surface_payload(
 
     allowed_actions: frozenset[str] = frozenset()
     finish_actions: frozenset[str] = frozenset()
+    has_insertable = False
 
     if op == "upsert":
         components, allowed_actions, finish_actions = _validate_components(raw.get("components"))
         wire["components"] = components
+        has_insertable = any(
+            comp["type"] == "KeyValue" and any(item.get("insertable") is True for item in comp["items"])
+            for comp in components
+        )
     elif raw.get("components") is not None:
         raise SurfaceValidationError("patch_data must not include components")
 
@@ -537,6 +559,8 @@ def validate_surface_payload(
         fallback_text=fallback_text,
         allowed_actions=allowed_actions,
         finish_actions=finish_actions,
+        ttl_ms=ttl_ms,
+        has_writable_callbacks=bool(allowed_actions or finish_actions or has_insertable),
     )
 
 
@@ -876,7 +900,9 @@ def normalize_ui_tool_args(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             payload["fallback_text"] = args["fallback_text"]
         return "surface", payload
 
-    return "surface", dict(args)
+    normalized_raw = dict(args)
+    normalized_raw.pop("epoch", None)
+    return "surface", normalized_raw
 
 
 def format_ui_action_prompt(surface_id: str, action: str, context: dict[str, Any] | None = None) -> str:

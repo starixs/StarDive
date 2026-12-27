@@ -54,6 +54,10 @@ HOTFIX_TOP_KEYS = {
 }
 HOTFIX_ASSET_KEYS = {"name", "sha256", "size"}
 MAX_HOTFIX_BYTES = 32 * 1024 * 1024  # pure-Python brain bundle is ~1-2 MB
+MAX_ARCHIVE_FILES = 2000
+MAX_ARCHIVE_MEMBER_BYTES = 16 * 1024 * 1024  # 16 MiB per extracted file
+MAX_ARCHIVE_TOTAL_BYTES = 128 * 1024 * 1024  # 128 MiB total decompressed bytes
+_EXTRACT_CHUNK_BYTES = 64 * 1024
 MAX_ACTIVE_BYTES = 64 * 1024
 MAX_PATCH_FAILURES = 2
 FORBIDDEN_SUFFIXES = frozenset({".so", ".dylib", ".pyd", ".dll", ".exe", ".com", ".bat", ".cmd", ".ps1"})
@@ -229,6 +233,7 @@ def parse_hotfix_manifest(raw: bytes) -> HotfixManifest:
     for k in ("published", "notes_url"):
         if not isinstance(data[k], str):
             raise UpdateError(f"{bad} ({k}).")
+    update._validate_notes_url(data["notes_url"], bad)
     deps = data["deps_sha256"]
     if not isinstance(deps, dict) or not deps:
         raise UpdateError(f"{bad} (deps_sha256).")
@@ -361,14 +366,24 @@ def extract_brain_archive(archive_path: Path, dest_dir: Path) -> int:
     dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     resolved_dest = dest_dir.resolve()
     count = 0
+    entries = 0
+    total_bytes = 0
     with tarfile.open(archive_path, "r:gz") as tf:
-        for member in tf.getmembers():
+        for member in tf:
+            entries += 1
+            if entries > MAX_ARCHIVE_FILES * 2:
+                raise UpdateError(f"Hotfix archive exceeds max entry count ({MAX_ARCHIVE_FILES * 2}).")
             if member.issym() or member.islnk() or member.isdev() or member.isfifo():
                 raise UpdateError(f"Hotfix archive contains forbidden link/special file: {member.name}")
             if member.isdir():
                 continue
             if not member.isfile():
                 raise UpdateError(f"Hotfix archive contains unsupported entry: {member.name}")
+            count += 1
+            if count > MAX_ARCHIVE_FILES:
+                raise UpdateError(f"Hotfix archive exceeds max file count ({MAX_ARCHIVE_FILES}).")
+            if member.size < 0 or member.size > MAX_ARCHIVE_MEMBER_BYTES:
+                raise UpdateError(f"Hotfix archive file exceeds size limit: {member.name}")
             rel = Path(member.name)
             if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != "freefall":
                 raise UpdateError(f"Hotfix archive contains unexpected path: {member.name}")
@@ -381,10 +396,23 @@ def extract_brain_archive(archive_path: Path, dest_dir: Path) -> int:
             src_fh = tf.extractfile(member)
             if src_fh is None:
                 raise UpdateError(f"Hotfix archive entry could not be read: {member.name}")
-            with src_fh:
-                data = src_fh.read()
-            target.write_bytes(data)
-            count += 1
+            member_bytes = 0
+            try:
+                with src_fh, target.open("wb") as out_fh:
+                    while True:
+                        chunk = src_fh.read(_EXTRACT_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        member_bytes += len(chunk)
+                        if member_bytes > MAX_ARCHIVE_MEMBER_BYTES:
+                            raise UpdateError(f"Hotfix archive file exceeds size limit: {member.name}")
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_ARCHIVE_TOTAL_BYTES:
+                            raise UpdateError("Hotfix archive exceeds total decompressed size limit.")
+                        out_fh.write(chunk)
+            except BaseException:
+                target.unlink(missing_ok=True)
+                raise
     if not (resolved_dest / "freefall" / "__init__.py").is_file():
         raise UpdateError("Hotfix archive is missing freefall/__init__.py.")
     return count
