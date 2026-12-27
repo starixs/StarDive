@@ -10,7 +10,7 @@ from freefall.stardive.action_barrier import (
     PostActionBarrier,
     ReplayLockState,
     command_ack_timeout_s,
-    resolve_wire_frame_ts,
+    is_proven_post_action_frame,
 )
 from freefall.types import Frame
 
@@ -24,14 +24,17 @@ def _frame(seq: int, t: float, *, captured=None, client_ts=None, meta_received: 
     return Frame(jpeg=b"x", width=640, height=400, t=t, seq=seq, meta=meta)
 
 
-def test_resolve_wire_frame_ts_prefers_captured_over_client_ts_and_ignores_invalid():
-    assert resolve_wire_frame_ts(None) is None
-    assert resolve_wire_frame_ts(_frame(1, 9.0, captured=1.25, client_ts=1.35)) == 1.25
-    assert resolve_wire_frame_ts(_frame(1, 9.0, client_ts=1.35)) == 1.35
-    # Invalid / negative / boolean / NaN values must never leak onto the wire.
-    assert resolve_wire_frame_ts(_frame(1, 9.0, captured=True, client_ts=1.35)) == 1.35
-    assert resolve_wire_frame_ts(_frame(1, 9.0, captured=-0.5, client_ts=math.nan)) is None
-    assert resolve_wire_frame_ts(_frame(1, 9.0)) is None
+def test_is_proven_post_action_frame_requires_valid_strictly_later_captured():
+    assert not is_proven_post_action_frame(None, source_seq=1, client_at=2.0)
+    assert not is_proven_post_action_frame(_frame(1, 3.0, captured=2.5), source_seq=1, client_at=2.0)
+    assert not is_proven_post_action_frame(_frame(2, 3.0, captured=2.5), source_seq=1, client_at=None)
+    assert not is_proven_post_action_frame(
+        _frame(2, 3.0, captured=2.5, meta_received=False), source_seq=1, client_at=2.0
+    )
+    assert not is_proven_post_action_frame(_frame(2, 3.0, captured=2.0), source_seq=1, client_at=2.0)
+    assert not is_proven_post_action_frame(_frame(2, 3.0, captured=True), source_seq=1, client_at=0.5)
+    assert not is_proven_post_action_frame(_frame(2, 3.0, captured=math.nan), source_seq=1, client_at=0.5)
+    assert is_proven_post_action_frame(_frame(2, 3.0, captured=2.01), source_seq=1, client_at=2.0)
 
 
 def test_command_ack_timeout_is_tiered_by_verb():
@@ -46,7 +49,7 @@ def test_command_ack_timeout_is_tiered_by_verb():
 
 
 def test_anchor_rejects_inflight_pre_action_frame_even_with_higher_seq_and_arrival():
-    anchor = ActionClockAnchor(source_seq=10, acknowledged_at=2.0, client_at=2.0, verb="click")
+    anchor = ActionClockAnchor(source_seq=10, acknowledged_at=2.0, client_at=2.0)
 
     # Original pre-action frame -> stale
     assert anchor.classify(_frame(10, 1.9, captured=1.8)) == FrameCausality.PRE_ACTION_STALE
@@ -66,27 +69,32 @@ def test_anchor_rejects_inflight_pre_action_frame_even_with_higher_seq_and_arriv
 
 
 def test_anchor_falls_back_to_arrival_time_when_client_at_is_absent():
-    anchor = ActionClockAnchor(source_seq=5, acknowledged_at=3.0, client_at=None, verb="click")
+    anchor = ActionClockAnchor(source_seq=5, acknowledged_at=3.0, client_at=None)
     assert anchor.classify(_frame(5, 3.5)) == FrameCausality.PRE_ACTION_STALE
     assert anchor.classify(_frame(6, 2.9)) == FrameCausality.PRE_ACTION_STALE
     assert anchor.classify(_frame(6, 3.1)) == FrameCausality.ARRIVAL_POST_ACTION
     assert anchor.is_post_action(_frame(6, 3.1))
 
 
-def test_post_action_barrier_flags_inflight_stale_frame_and_never_leaks_dimensions():
+def test_post_action_barrier_distinguishes_proven_stale_vs_unconfirmed_meta_and_hides_pixels():
     barrier = PostActionBarrier()
     f1 = _frame(1, 1.0, captured=0.9)
     assert barrier.classify(f1) == FrameCausality.UNBOUND
     assert barrier.step_tag(f1) == "seq=1"
     assert barrier.stale_frame_warning(f1) == ""
 
-    barrier.record_dispatched(source_seq=1, acknowledged_at=2.0, client_at=2.0, verb="click")
+    barrier.record_dispatched(source_seq=1, acknowledged_at=2.0, client_at=2.0)
     inflight_old = _frame(2, 2.04, captured=1.95)
     assert barrier.needs_fresh_wait(inflight_old)
     assert barrier.step_tag(inflight_old) == "seq=2 post_action=pending"
     warning = barrier.stale_frame_warning(inflight_old)
     assert "采集于上一步动作完成之前" in warning
     assert "640" not in warning and "400" not in warning
+
+    no_meta = _frame(2, 2.04, meta_received=False)
+    unknown_warning = barrier.stale_frame_warning(no_meta)
+    assert "采集时间尚未确认" in unknown_warning
+    assert "采集于上一步动作完成之前" not in unknown_warning
 
     fresh = _frame(3, 2.20, captured=2.10)
     assert not barrier.needs_fresh_wait(fresh)
@@ -114,7 +122,7 @@ def test_replay_lock_state_locks_unlocks_and_resets_both_keys():
 
 
 @pytest.mark.parametrize("bad_meta", [None, "not-a-dict"])
-def test_resolve_wire_frame_ts_handles_missing_meta(bad_meta):
-    f = Frame(jpeg=b"", width=10, height=10, t=1.0, seq=1)
+def test_is_proven_post_action_frame_handles_malformed_meta(bad_meta):
+    f = Frame(jpeg=b"", width=10, height=10, t=1.0, seq=2)
     f.meta = bad_meta  # type: ignore[assignment]
-    assert resolve_wire_frame_ts(f) is None
+    assert not is_proven_post_action_frame(f, source_seq=1, client_at=0.5)

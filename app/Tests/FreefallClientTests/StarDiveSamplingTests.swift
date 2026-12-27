@@ -1671,4 +1671,48 @@ import Testing
         #expect(post.changedRect == [])
         #expect(!c.queue.sync { c.hasActionFallback })
     }
+
+    @MainActor
+    @Test func pausedTypedTakeoverAfterObservedEpochTriggersFreshSnapshotOnStaticScreen() async throws {
+        var config = SessionConfig()
+        config.mode = .drive
+        config.recordInputOnly = true
+        config.captureEnabled = false
+        config.inputTap = false
+        let session = ClientSession(config: config)
+        defer { session.close() }
+        let box = TraceBox()
+        var now = 0.0
+        var snapshotCalls = 0
+        let staticPB = try Self.buffer(fill: Self.grayBGRA(140), stardive: false)
+        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 10.0, stardive: false, clockNow: { now }, box: box)
+        c.actionQuietDelay = 0.01
+        c.snapshot = { _, done in
+            snapshotCalls += 1
+            done(staticPB)
+        }
+        session.capturer = c
+        #expect(!c.stardiveSampling)
+        c.queue.sync {
+            c.process(staticPB, status: .complete, displayTime: nil, captured: 0.0)
+        }
+        #expect(box.frames.count == 1)
+
+        // Observe epoch 1 via a paused typed direct-review command, then interrupt while working.
+        session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+        session.handle(Envelope(type: EventType.commands, ts: 0.1, data: [
+            "epoch": 1,
+            "cmds": [["cmd_id": "typed-wait", "line": "wait 2000", "mode": "drive"]]
+        ]))
+        let beforeInterrupt = session.clock.now()
+        now = beforeInterrupt + 0.05
+        session.userInput(.interrupt)
+
+        await box.waitForCount(2)
+        let post = try #require(box.frames.last)
+        #expect(snapshotCalls == 1)
+        #expect(try #require(post.captured) > beforeInterrupt)
+        #expect(post.changedRect == [])
+        #expect(!c.queue.sync { c.hasActionFallback })
+    }
 }
