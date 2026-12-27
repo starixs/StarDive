@@ -130,12 +130,16 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
         # Count UTF-16 units, not code points: an emoji is one Python
         # character but two units, and CGEventKeyboardSetUnicodeString takes
         # at most TYPE_CHUNK units per event (same as the Swift planner).
+        # Keep a CRLF pair in one event: Windows normalizes CRLF per event, so
+        # splitting the pair would turn one Return into two.
+        text = a["text"]
         evs = []
         chunk = ""
         units = 0
-        for ch in a["text"]:
+        for i, ch in enumerate(text):
             u = len(ch.encode("utf-16-le", "surrogatepass")) // 2
-            if units + u > TYPE_CHUNK:
+            crlf_pair = ch == "\r" and i + 1 < len(text) and text[i + 1] == "\n"
+            if units + u > TYPE_CHUNK or (crlf_pair and chunk and units + u + 1 > TYPE_CHUNK):
                 evs.append(OSEvent("unicode", text=chunk, flags=f))
                 chunk = ""
                 units = 0

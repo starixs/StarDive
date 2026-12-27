@@ -285,12 +285,18 @@ pub fn plan_events(
             let text = a.get("text").and_then(Value::as_str).ok_or(PlanError::Invalid)?;
             // Count UTF-16 units, not code points: an emoji is one char but two
             // units, and Quartz takes at most TYPE_CHUNK units per event.
+            // Keep a CRLF pair in one event: Windows normalizes CRLF per event,
+            // so splitting the pair would turn one Return into two.
             let mut evs = vec![];
             let mut chunk = String::new();
             let mut units = 0usize;
-            for ch in text.chars() {
+            let mut it = text.chars().peekable();
+            while let Some(ch) = it.next() {
                 let u = ch.len_utf16();
-                if units + u > TYPE_CHUNK {
+                let crlf_pair = ch == '\r' && it.peek() == Some(&'\n');
+                if units + u > TYPE_CHUNK
+                    || (crlf_pair && !chunk.is_empty() && units + u + 1 > TYPE_CHUNK)
+                {
                     evs.push(OsEvent {
                         text: Some(std::mem::take(&mut chunk)),
                         flags: f,
