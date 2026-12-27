@@ -18,7 +18,7 @@ StarDive 早期在实时语音与快脑实验阶段沿用了旧称 `Skydive` / `
    - `NOTICE.md` 中指向外部上游仓库的真实 GitHub 链接（修改会导致外链失效）。
    - 本 ADR 中用于指明已退役术语的说明文字。
 4. **全量切换的升级影响**：
-   - 因本决策明确全量切换且不留旧称双轨代码，阶段 2/3 合入后：旧 `SKYDIVE_*` 环境变量需切换为对应 `STARDIVE_*` 变量；本机以旧 Keychain/DPAPI 键加密的本地记忆库或旧 `skydiveForArk` 偏好与 `Skydive Replays` 目录不会自动沿用旧键读取，升级后按新 `StarDive` 键重新初始化。
+   - 因本决策明确全量切换且不留旧称双轨代码，阶段 2/3 合入后：旧 `SKYDIVE_*` 环境变量需切换为对应 `STARDIVE_*` 变量；本地加密记忆库同步切为 `stardive-memory.sqlite` 并与 `stardive-memory-key` / `.stardive_mem.dpapi` 配对（清除记忆时同步清理旧 `fastbrain-memory.sqlite` 残留），确保升级后立即可用、不因旧密钥 MAC 校验失败而静默关闭持久化；旧 `skydiveForArk` 偏好与 `Skydive Replays` 目录不再沿用旧键，升级后按新 `StarDive` 键初始化。
 
 ## 验收与尚未覆盖
 
