@@ -3,7 +3,7 @@
 import pytest
 
 from freefall.audio.utterance import is_stop
-from freefall.skydive.eou import evaluate_semantic_closure, is_abort_phrase
+from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure, is_abort_phrase
 
 STOP_PHRASES = [
     # Polite, urgent or soft lead-ins joined to an existing stop word.
@@ -85,6 +85,7 @@ FULL_TASKS = [
     "等等再打开邮件",
     "算了帮我查一下天气",
     "停一下音乐",
+    "你不做了？",
 ]
 
 
@@ -100,3 +101,49 @@ def test_chinese_stop_phrase_interrupts_at_once(text):
 def test_chinese_full_task_with_stop_word_is_not_a_stop(text):
     assert not is_stop(text)
     assert not is_abort_phrase(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "请停止，请停止！",
+        "请停止，请停止请停止",
+        "请停止请停止、请停止",
+        "先别动先别动",
+        "先别动，先别动",
+        "麻烦，停下",
+        "麻烦，停一下",
+        "请停，请停",
+        "先停一下，先停一下",
+        "快停手，快停手",
+        "帮我停下，帮我停下",
+    ],
+)
+def test_repeated_chinese_stop_with_lead_in(text):
+    assert is_stop(text)
+    assert is_abort_phrase(text)
+    closure = evaluate_semantic_closure(text)
+    assert closure.tier == "complete" and closure.is_stop_fastpath and closure.reason == "stop"
+
+
+def _frame(c, pcm, ms):
+    return c.on_frame(voiced=bool(pcm), chunk_ms=ms, pcm_chunk=pcm, now_ts=2.0, epoch=1, frame_ts=1.5)
+
+
+def test_leadin_stop_partial_commits_before_resumed_speech():
+    """A probe that hears only "请停下" aborts at 240 ms, before "音乐" arrives at 260 ms.
+
+    This is the same ambiguity as "请停止" vs "请停止播放": the stop fast path
+    cannot wait for the rest of the sentence, so the tail starts a new utterance.
+    """
+    c = EOUController()
+    _frame(c, b"a", 20)
+    [probe] = _frame(c, b"", 200)
+    assert probe.kind == "probe_asr"
+    [commit] = c.on_semantic_probe(probe.utterance_id, evaluate_semantic_closure("请停下"))
+    assert commit.kind == "commit_utterance" and c.closure.is_stop_fastpath
+    assert c.state == EOUState.COMMITTED
+    first = c.utterance_id
+    # 20 ms later the rest of "请停下音乐" resumes speech as a new utterance.
+    assert not _frame(c, b"b", 20)
+    assert c.state == EOUState.SPEAKING and c.utterance_id == first + 1

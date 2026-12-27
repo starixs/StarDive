@@ -13,13 +13,19 @@ python scripts/bench_zh_stop_phrases.py
 This calls the real `is_stop`, `is_abort_phrase` and
 `evaluate_semantic_closure` on text only. It opens no microphone or screen, uses
 no network, model, key or input device, and always exits 0. The JSON lists every
-phrase with its three booleans and a summary with two pairs of counts:
+phrase with its three booleans and a summary with three pairs of counts:
 
 - `stops_recognized` / `stops_total`: 69 whole-utterance stop requests that
   must be `is_stop`, `is_abort_phrase` and an EOU stop fast path.
-- `tasks_misread` / `tasks_total`: 16 full tasks that contain a stop word
+- `tasks_misread` / `tasks_total`: 17 full tasks that contain a stop word
   (`停止播放`, `先停一下音乐`, `取消订阅`, `别点保存`, `StarDive请不要停止`,
-  ...) and must not be classified as a stop.
+  `你不做了？`, ...) and must not be classified as a stop.
+- `repeats_recognized` / `repeats_total`: 14 repeated stops with or without a
+  pause and with or without a lead-in (`请停止，请停止！`, `先别动先别动`,
+  `麻烦，停下`, `请停，请停`, ...). The whole phrase is checked before each
+  lead-in is removed, so every existing stop word still survives every repeat
+  form (the 28 Chinese stop words from main in six repeat forms: 168/168), while
+  fourfold repeats such as `停停 停停` still stay out.
 
 The 13 existing guard phrases pass on main. The other 56 are common Chinese
 stop forms that main misses:
@@ -37,11 +43,18 @@ stop forms that main misses:
   `请别再点了`, `麻烦别点了`, `别再操作了算了`).
 
 With the lead-in stripping, the added stop words and the extended EOU abort
-pattern, the expected summary is 69 of 69 stops recognized and 0 of 16 tasks
-misread. On main before the fix, the same script reports 13 of 69 recognized
-and 0 of 16 tasks misread: an idle utterance such as `请停下` or `别做了` is
-not recognized as a stop, so a running task keeps going (or the turn is planned
-as a new task) instead of stopping at once.
+pattern, the expected summary is 69 of 69 stops recognized, 0 of 17 tasks
+misread and 14 of 14 repeated stops recognized. On main before the fix, the
+same script reports 13 of 69 stops, 0 of 17 tasks and 9 of 14 repeats: an idle
+utterance such as `请停下` or `别做了` is not recognized as a stop, so a running
+task keeps going (or the turn is planned as a new task) instead of stopping at
+once.
+
+A leading 你 is not a lead-in: `你不做了？` is a question and stays a task.
+The immediate stop fast path still acts on the first partial that is a stop
+word, so a probe that hears only `请停下` aborts before `音乐` arrives; this is
+the same ambiguity as `请停止` against `请停止播放` and is covered by
+`test_leadin_stop_partial_commits_before_resumed_speech`.
 
 The cases are synthetic and verify whole-utterance classification only. They do
 not estimate recognition accuracy on real speech transcripts.

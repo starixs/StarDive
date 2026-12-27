@@ -193,10 +193,12 @@ _STOP_WORDS = {
 _STOP_WORDS = {_norm(w) for w in _STOP_WORDS}
 _POLITE = r"hey|ok|okay|please|star ?dive|seed ?dive|freefall|s'il te plait|por favor|bitte|من فضلك"
 # Mandarin and Cantonese join a polite or urgent lead-in to the stop word
-# without a space ("请停下", "快停手", "麻烦停一下"). Strip one lead-in at a
-# time, then require the rest to be a complete stop word on its own, so a
-# full task ("请停下音乐", "先停一下音乐") still never matches.
-_ZH_LEAD = re.compile(r"^(?:请你?|請你?|麻烦你?|麻煩你?|帮我|幫我|快(?:点|點)?|赶紧|趕緊|马上|馬上|先|再|你)")
+# without a space ("请停下", "快停手", "麻烦停一下"). Check the whole phrase
+# (including repeated stops) first, then strip one lead-in at a time and
+# require the rest to be a complete stop word on its own, so a full task
+# ("请停下音乐", "先停一下音乐") still never matches. A leading 你 is not a
+# lead-in: "你不做了？" is a question, not a request to stop.
+_ZH_LEAD = re.compile(r"^(?:请你?|請你?|麻烦你?|麻煩你?|帮我|幫我|快(?:点|點)?|赶紧|趕緊|马上|馬上|先|再)")
 _LEAD = re.compile(rf"^(?:(?:{_POLITE})\s+)+")
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 
@@ -210,19 +212,28 @@ _JOINED_STOPS = {
 }
 
 
+def _is_stop_word(s: str) -> bool:
+    """One stop word, after removing any joined lead-ins ("请停下", "麻烦，停下")."""
+    for _ in range(4):
+        if s in _STOP_WORDS:
+            return True
+        m = _ZH_LEAD.match(s)
+        if not m or m.end() == len(s):
+            return False
+        s = s[m.end() :].lstrip()
+    return s in _STOP_WORDS
+
+
 def is_stop(text: str) -> bool:
     s = _norm(clean_transcript(text))
     s = _TRAIL.sub("", _LEAD.sub("", s)).strip()
     # Mandarin ASR can join the product name and the first Han character.
     # Only a complete stop phrase can win after removing this prefix.
     s = re.sub(r"^(?:star|seed) ?dive(?=[\u4e00-\u9fff])", "", s)
-    for _ in range(3):
-        m = _ZH_LEAD.match(s)
-        if not m or m.end() == len(s):
-            break
-        s = s[m.end() :]
-    if s in _JOINED_STOPS or s in _STOP_WORDS:
+    if s in _JOINED_STOPS or _is_stop_word(s):
         return True
-    # "stop, stop" / "arrête arrête"
+    # "stop, stop" / "arrête arrête" / "请停止，请停止！": each half is one
+    # whole stop word, including a lead-in ("请停，请停"), but a joined
+    # repeat ("停停 停停") is four stops and stays out.
     parts = s.split()
-    return len(parts) in (2, 3) and len(set(parts)) == 1 and parts[0] in _STOP_WORDS
+    return len(parts) in (2, 3) and len(set(parts)) == 1 and _is_stop_word(parts[0])

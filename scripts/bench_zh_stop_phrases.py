@@ -104,6 +104,25 @@ FULL_TASKS = (
     "算了帮我查一下天气",
     "停一下音乐",
     "取消我的会员",
+    "你不做了？",
+)
+
+# Repeated stops, with or without a pause and with or without a lead-in.
+REPEATS = (
+    "请停止，请停止！",
+    "请停止，请停止请停止",
+    "请停止请停止、请停止",
+    "请停，请停",
+    "先别动先别动",
+    "先别动，先别动",
+    "停，停停！",
+    "停下，停下！",
+    "算了，算了！",
+    "取消，取消！",
+    "麻烦，停下",
+    "麻烦，停一下",
+    "快停手，快停手",
+    "帮我停下，帮我停下",
 )
 
 
@@ -120,15 +139,19 @@ def _row(text: str) -> dict:
 def run() -> dict:
     stops = [_row(text) for text in STOPS]
     tasks = [_row(text) for text in FULL_TASKS]
+    repeats = [_row(text) for text in REPEATS]
     return dict(
         summary=dict(
             stops_recognized=sum(row["is_stop"] and row["abort"] and row["fastpath"] for row in stops),
             stops_total=len(stops),
             tasks_misread=sum(row["is_stop"] or row["abort"] or row["fastpath"] for row in tasks),
             tasks_total=len(tasks),
+            repeats_recognized=sum(row["is_stop"] and row["abort"] and row["fastpath"] for row in repeats),
+            repeats_total=len(repeats),
         ),
         stops=stops,
         tasks=tasks,
+        repeats=repeats,
     )
 
 
