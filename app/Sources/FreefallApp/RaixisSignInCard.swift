@@ -207,13 +207,13 @@ struct RaixisSignInCard: View {
                         .accessibilityElement(children: .combine)
                         Spacer(minLength: 8)
                         StatusTag(
-                            text: tr("积分 \(profile.credits)", "\(profile.credits) credits"),
+                            text: tr("积分 \(profile.formattedCredits)", "\(profile.formattedCredits) credits"),
                             color: lowCredits ? P.hold : P.accent,
                             symbol: "sparkles",
                             pillFill: lowCredits ? P.warning : P.tint
                         )
                         .accessibilityElement(children: .ignore)
-                        .obLabel(tr("剩余积分 \(profile.credits)", "\(profile.credits) credits remaining"))
+                        .obLabel(tr("剩余积分 \(profile.formattedCredits)", "\(profile.formattedCredits) credits remaining"))
                     }
                 }
 
@@ -222,8 +222,8 @@ struct RaixisSignInCard: View {
                 }
 
                 if lowCredits {
-                    let warning = profile.creditDebt > 0
-                        ? tr("当前欠费 \(profile.creditDebt) 积分", "Owes \(profile.creditDebt) credits")
+                    let warning = profile.hasCreditDebt
+                        ? tr("当前欠费 \(profile.formattedCreditDebt) 积分", "Owes \(profile.formattedCreditDebt) credits")
                         : tr("积分余额不足", "Out of credits")
                     RaixisCreditWarning(state: state, warning: warning, rechargeURL: profile.rechargeURL)
                 }

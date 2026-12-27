@@ -594,6 +594,11 @@ pub struct LiveActivity {
     pub epoch: Option<u64>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRequest {
+    pub max_edge: u32,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct UiAction {
     pub surface_id: String,
@@ -641,6 +646,7 @@ pub enum BrainEvent {
     Say(Say),
     Error(ErrorEvent),
     AxQuery(AxQuery),
+    FrameRequest(FrameRequest),
     TaskUpdated(TaskUpdated),
     LiveState(brain::LiveState),
     LiveTranscript(brain::LiveTranscript),
@@ -725,6 +731,7 @@ impl BrainEvent {
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
+            ev::FRAME_REQUEST => BrainEvent::FrameRequest(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
             ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),

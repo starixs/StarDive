@@ -323,6 +323,8 @@ pub struct Client<T: Transport> {
     voice_frames_received: u64,
     /// Monotonic serial for native overlay pointer animations.
     pointer_serial: u64,
+    /// Coalesced on-demand high-resolution inspect capture request (`frame.request`).
+    pending_inspect_max_edge: Option<u32>,
 }
 
 impl<T: Transport> Client<T> {
@@ -331,7 +333,7 @@ impl<T: Transport> Client<T> {
         let started = Instant::now();
         let final_gate = Arc::new(FinalReviewGate::new());
         if let Some(overlay) = b.overlay.as_mut() {
-            overlay.attach_final_gate(Arc::clone(&final_gate), started);
+            overlay.attach_final_gate(Arc::clone(&final_gate), started, cfg.mode == Mode::Drive);
         }
         Client {
             cfg,
@@ -376,6 +378,7 @@ impl<T: Transport> Client<T> {
             voice_output: None,
             voice_frames_received: 0,
             pointer_serial: 0,
+            pending_inspect_max_edge: None,
         }
     }
 
@@ -393,9 +396,19 @@ impl<T: Transport> Client<T> {
 
     pub fn set_final_gate(&mut self, gate: Arc<FinalReviewGate>) {
         if let Some(overlay) = self.b.overlay.as_mut() {
-            overlay.attach_final_gate(Arc::clone(&gate), self.started);
+            overlay.attach_final_gate(Arc::clone(&gate), self.started, self.cfg.mode == Mode::Drive);
         }
         self.final_gate = gate;
+        self.sync_agent_busy(false);
+    }
+
+    fn sync_agent_busy(&self, executing: bool) {
+        let busy = self.cfg.mode == Mode::Drive
+            && (executing
+                || !self.queue.is_empty()
+                || !self.b.input.held().is_empty()
+                || !self.unreported_buttons.is_empty());
+        self.final_gate.set_agent_busy(busy);
     }
 
     fn captured_ts_for(&self, seq: Option<u32>) -> Option<f64> {
@@ -483,6 +496,18 @@ impl<T: Transport> Client<T> {
         self.queue.clear();
         self.wake = None;
         self.finished.clear();
+        self.pending_inspect_max_edge = None;
+        self.sync_agent_busy(false);
+    }
+
+    /// Take any coalesced `frame.request(max_edge)` waiting for immediate capture.
+    pub fn take_pending_inspect(&mut self) -> Option<u32> {
+        self.pending_inspect_max_edge.take()
+    }
+
+    /// True when a `frame.request` is queued and should bypass pacing cooldown.
+    pub fn has_pending_inspect(&self) -> bool {
+        self.pending_inspect_max_edge.is_some()
     }
 
     pub fn set_pointer_tolerance(&mut self, value: safety::PointerTolerance) {
@@ -629,6 +654,13 @@ impl<T: Transport> Client<T> {
         }
         if self.b.capture.supports_tile_grid() {
             capabilities.push("vision.tile_grid".into());
+        }
+        // Windows Private Background `input.private_click` / `input.bound_type`
+        // requires pixel-identical frame dimensions across the proof chain on
+        // both client and brain (`windows_click.py`), so keep it mutually
+        // exclusive with resolution-changing `frame.inspect`.
+        if self.b.capture.supports_frame_inspect() && !advertise_private_click {
+            capabilities.push("frame.inspect".into());
         }
         if self.cfg.platform.as_deref() == Some("windows")
             && self.cfg.mode == Mode::Drive
@@ -887,6 +919,7 @@ impl<T: Transport> Client<T> {
             self.seed_live = false;
             self.hosted_qwen_text = false;
             self.raixis_qwen_live = false;
+            self.pending_inspect_max_edge = None;
             self.reset_private_state();
         }
         let payload = brain::LiveStop {
@@ -923,6 +956,7 @@ impl<T: Transport> Client<T> {
             return Ok(());
         }
         self.stopped = true;
+        self.hosted_qwen_text = false;
         self.clear_observations();
         self.pending.clear();
         self.halt(NackScope::Escape)
@@ -940,6 +974,7 @@ impl<T: Transport> Client<T> {
 
     fn clear_observations(&mut self) {
         self.review = None;
+        self.pending_inspect_max_edge = None;
         self.frames.clear();
         self.frame_times.clear();
         self.tables.clear();
@@ -956,8 +991,9 @@ impl<T: Transport> Client<T> {
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        self.sync_agent_busy(false);
         let at = self.now();
-        self.final_gate.record_interrupt(at, true);
+        self.final_gate.record_interrupt(at, false);
         if let Some(overlay) = self.b.overlay.as_mut() {
             overlay.clear();
         }
@@ -974,6 +1010,9 @@ impl<T: Transport> Client<T> {
             released,
         };
         self.send(ev::INPUT_NACK, &nack)?;
+        if self.seed_live || self.final_gate.has_observed_epoch() {
+            self.final_gate.advance_epoch_floor();
+        }
         self.send_results()
     }
 
@@ -1047,6 +1086,17 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        self.capture_once_with(None)
+    }
+
+    /// Capture and send one on-demand high-resolution inspect frame capped at up
+    /// to `max_edge` (`1280..=4096`) on its long edge. Never posts input and
+    /// never widens the sharing scope.
+    pub fn capture_inspect(&mut self, max_edge: u32) -> Result<bool, String> {
+        self.capture_once_with(Some(max_edge.clamp(1280, 4096)))
+    }
+
+    fn capture_once_with(&mut self, inspect_max_edge: Option<u32>) -> Result<bool, String> {
         if self.guard.tripped().is_some() || self.sharing_stopped()? {
             self.invalidate_private_frames();
             return Ok(false);
@@ -1059,6 +1109,15 @@ impl<T: Transport> Client<T> {
             return Err(err);
         }
         let display = self.cfg.scope.display();
+        let display_scale = self
+            .b
+            .capture
+            .displays()
+            .into_iter()
+            .find(|d| d.id == display)
+            .map(|d| d.scale)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
         let Some(bounds) = self.b.capture.display_bounds(display) else {
             self.invalidate_private_frames();
             return Err("unknown display".into());
@@ -1109,14 +1168,14 @@ impl<T: Transport> Client<T> {
             None
         };
         let timed = self.private_click_active() && plan.windows == Some(1);
-        let result = if timed {
-            self.b.capture.grab_with_time(display, &plan)
-        } else {
-            self.b
-                .capture
-                .grab(display, &plan)
-                .map(|frame| (frame, FrameCaptureTime::Unsupported))
-        };
+        let result = self.b.capture.grab_with_options(
+            display,
+            &plan,
+            crate::backend::GrabOptions {
+                timed,
+                inspect_max_edge,
+            },
+        );
         let (frame, reported) = match result {
             Ok(frame) => frame,
             Err(err) => {
@@ -1154,7 +1213,10 @@ impl<T: Transport> Client<T> {
             width: frame.width,
             height: frame.height,
             display,
-            scale: frame.width as f64 / plan.region[2],
+            // Display backing scale (aligned with macOS `Capture.swift`): stays
+            // constant across cruise and `frame.inspect` resolutions so the brain's
+            // `same_surface_geometry` and `_inspect_at_limit` stay accurate.
+            scale: display_scale,
             changed_rect: tile.as_ref().and_then(|t| t.changed_rect.map(|r| r.to_vec())),
             region: private.then_some(plan.region),
             windows: plan.windows,
@@ -1441,7 +1503,9 @@ impl<T: Transport> Client<T> {
                     // nothing stays held; the brain forgets its holds here too.
                     self.queue.clear();
                     self.wake = None;
+                    self.pending_inspect_max_edge = None;
                     self.release_input();
+                    self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
                         overlay.clear();
                     }
@@ -1490,6 +1554,7 @@ impl<T: Transport> Client<T> {
                     self.preempt_stale_queue_for_epoch(incoming_epoch, prior_epoch);
                 }
                 self.queue.extend(c.cmds.iter().cloned());
+                self.sync_agent_busy(false);
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
@@ -1599,6 +1664,19 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            BrainEvent::FrameRequest(req) => {
+                if !self.stopped
+                    && self.guard.tripped().is_none()
+                    && !self.private_click_active()
+                    && self.b.capture.supports_frame_inspect()
+                    && (1280..=4096).contains(&req.max_edge)
+                {
+                    self.pending_inspect_max_edge = Some(
+                        self.pending_inspect_max_edge
+                            .map_or(req.max_edge, |prev| prev.max(req.max_edge)),
+                    );
+                }
+            }
             BrainEvent::LiveActivity(activity) => {
                 if activity.interrupted == Some(true) {
                     self.flush_voice();
@@ -1618,7 +1696,9 @@ impl<T: Transport> Client<T> {
                     }
                     self.queue.clear();
                     self.wake = None;
+                    self.pending_inspect_max_edge = None;
                     self.release_input();
+                    self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
                         overlay.clear();
                     }
@@ -1679,7 +1759,9 @@ impl<T: Transport> Client<T> {
                 self.finished.push(result);
                 self.queue.pop_front();
             }
+            self.sync_agent_busy(false);
         }
+        self.sync_agent_busy(false);
         let had_finished = !self.finished.is_empty();
         self.send_results()?;
         if had_finished && !self.sharing_stopped()? {
@@ -1731,6 +1813,7 @@ impl<T: Transport> Client<T> {
             }
         }
         self.queue = kept;
+        self.sync_agent_busy(false);
     }
 
     fn send_results(&mut self) -> Result<(), String> {
@@ -1751,6 +1834,7 @@ impl<T: Transport> Client<T> {
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         #[cfg(windows)]
         let trace = crate::timing::begin(&c.cmd_id);
+        self.sync_agent_busy(true);
         let _ = self.b.input.take_posted_at();
         let _ = self.b.ax.take_posted_at();
         let track_posted = self.private_click_active();
@@ -1788,6 +1872,7 @@ impl<T: Transport> Client<T> {
             (self.run(c, pending.filter(|_| c.confirm_token.is_some())), None)
         };
         let post_run = Instant::now();
+        self.sync_agent_busy(false);
         if let Some((serial, verb)) = pointer_anim {
             if let Some(overlay) = self.b.overlay.as_mut() {
                 overlay.finish_pointer(serial, outcome.is_ok(), verb);
@@ -1830,19 +1915,20 @@ impl<T: Transport> Client<T> {
                 }
             }
             Err(error) => {
-                // Report explicit zero-delivery receipt on FinalReviewGate vetoes
-                // so the brain distinguishes guaranteed non-delivery from unknown outcomes.
+                // Report explicit zero-delivery receipt on pre-dispatch FinalReviewGate vetoes
+                // (including Gate 3 `stale_target`) so the brain distinguishes guaranteed
+                // non-delivery from unknown outcomes and can replan on a fresh frame.
                 let zero_delivery = input_posted.is_none()
                     && ax_posted.is_none()
-                    && ((error == "stale_target" && c.confirm_token.is_some())
-                        || matches!(
-                            error.as_str(),
-                            "readonly_mode"
-                                | "stale_context"
-                                | "local_ax_guard_confirm"
-                                | "local_ax_guard_cancelled"
-                                | "local_ax_guard_timeout"
-                        ));
+                    && matches!(
+                        error.as_str(),
+                        "stale_target"
+                            | "readonly_mode"
+                            | "stale_context"
+                            | "local_ax_guard_confirm"
+                            | "local_ax_guard_cancelled"
+                            | "local_ax_guard_timeout"
+                    );
                 CommandResult {
                     cmd_id: c.cmd_id.clone(),
                     ok: false,
@@ -2383,21 +2469,25 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
-        // Gate 3 (<0.5 ms): 64x64 local ROI mutation check before pointer clicks/drags.
-        let roi_point = match &line {
-            Line::Click { x, y, .. } | Line::Double { x, y } | Line::Drag { x1: x, y1: y, .. } => Some((*x, *y)),
-            _ => None,
+        // Gate 3 (<0.5 ms): 64x64 local ROI mutation check before pointer actions
+        // (ADR 0001: check both start and drop target for drags, plus scroll and move).
+        let (roi_first, roi_second) = match &line {
+            Line::Click { x, y, .. } | Line::Double { x, y } | Line::Scroll { x, y, .. } | Line::Move { x, y } => {
+                (Some((*x, *y)), None)
+            }
+            Line::Drag { x1, y1, x2, y2 } => (Some((*x1, *y1)), Some((*x2, *y2))),
+            _ => (None, None),
         };
-        if let Some((fx, fy)) = roi_point
-            && self.b.capture.check_roi_mutated(
+        for (fx, fy) in [roi_first, roi_second].into_iter().flatten() {
+            if self.b.capture.check_roi_mutated(
                 seq,
                 fx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                 fy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                 FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
-            )
-        {
-            self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
-            return Err("stale_target".into());
+            ) {
+                self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
+                return Err("stale_target".into());
+            }
         }
         // Gate 4 (50 ms local single-point UIA/AX high-risk review, strictly aligned
         // with macOS `reviewAct = acting && config.confirmations`).
@@ -2594,7 +2684,9 @@ impl<T: Transport> Client<T> {
     pub fn release_input(&mut self) -> Vec<String> {
         self.review = None;
         self.invalidate_private_frames();
-        self.release(true)
+        let released = self.release(true);
+        self.sync_agent_busy(false);
+        released
     }
 
     /// Release active OS screen-capture streams (so system indicators like the

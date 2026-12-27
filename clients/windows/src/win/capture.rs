@@ -12,11 +12,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame, FrameCaptureTime, SampleResult};
+use freefall_client_core::backend::{Capture, Frame, FrameCaptureTime, GrabOptions, SampleResult};
 use freefall_client_core::pacing::FrameGate;
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
-use freefall_client_core::tile_diff::{CpuTileDiffer, TileDiffSummary, roi_patch_mutated};
+use freefall_client_core::tile_diff::{CpuTileDiffer, TileDiffSummary, roi_grid_mutated, roi_patch_mutated_scaled};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
     IDirect3D11CaptureFramePoolStatics2, IGraphicsCaptureSessionStatics,
@@ -51,6 +51,15 @@ use crate::winlist;
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
+/// Full-resolution BGRA frames kept for exact Gate 3 ROI checks & `copy_region`
+/// (24 frames covers >5 s at 4 FPS + inspect, aligned with ADR 0001).
+const ROI_FRAMES_KEEP: usize = 24;
+/// Lightweight 256x160 3-plane grids kept for Gate 3 fallback across slow planner turns
+/// (aligned 1:1 with `session::KEEP_FRAMES = 128`, ~15 MiB worst-case).
+const ROI_GRIDS_KEEP: usize = 128;
+
+type LastEncodedFrame = ([f64; 4], Arc<Bgra>, Arc<Vec<u8>>);
+type RoiGridEntry = (u32, [f64; 4], u32, u32, Arc<Vec<u8>>);
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("capture: {what}: {e}")
@@ -757,8 +766,9 @@ pub struct WinCapture {
     /// Dense 256x160 3-plane color change gate for zero-encode 30 FPS local sampling.
     gate: FrameGate,
     /// Sample grid and change flag from the most recent `grab`, committed into
-    /// `gate` by `commit_sent_frame` ONLY when the frame genuinely changed
-    /// (heartbeats never reset the gradual-change baseline).
+    /// `gate` by `commit_sent_frame` ONLY when the frame genuinely changed or
+    /// established the initial baseline (heartbeats and unchanged inspect
+    /// snapshots never reset the gradual-change baseline).
     pending_commit: Option<(Vec<u8>, bool)>,
     /// Plan A (pure Rust CPU) 32x32 tile grid differ (always present for fallback).
     cpu_tile: CpuTileDiffer,
@@ -771,10 +781,13 @@ pub struct WinCapture {
     gpu_tile_fresh: bool,
     /// The metadata baseline advances only on successful frame delivery.
     sent_tiles: SentTiles,
-    /// Uncompressed post-fit BGRA of the last encoded frame, recorded into `roi_frames` on send.
-    last_encoded_bgra: Option<Arc<Bgra>>,
-    /// 16-frame ring of uncompressed BGRA frames for `<0.5 ms` Gate 3 `64x64` ROI checks.
-    roi_frames: VecDeque<(u32, Arc<Bgra>)>,
+    /// Uncompressed post-fit BGRA, its shared `plan.region`, and its `256x160`
+    /// 3-plane sample grid from the last encoded frame, recorded on send.
+    last_encoded_bgra: Option<LastEncodedFrame>,
+    /// 24-frame ring of `(seq, region, bgra)` for `<0.5 ms` Gate 3 `64x64` ROI checks.
+    roi_frames: VecDeque<(u32, [f64; 4], Arc<Bgra>)>,
+    /// 128-frame ring of `(seq, region, w, h, grid)` for long-window Gate 3 fallback.
+    roi_grids: VecDeque<RoiGridEntry>,
 }
 
 impl WinCapture {
@@ -825,7 +838,8 @@ impl WinCapture {
             gpu_tile_fresh: false,
             sent_tiles: SentTiles::default(),
             last_encoded_bgra: None,
-            roi_frames: VecDeque::with_capacity(16),
+            roi_frames: VecDeque::with_capacity(ROI_FRAMES_KEEP),
+            roi_grids: VecDeque::with_capacity(ROI_GRIDS_KEEP),
         })
     }
 
@@ -863,6 +877,7 @@ impl WinCapture {
         self.gpu_tile_fresh = false;
         self.sent_tiles = SentTiles::default();
         self.roi_frames.clear();
+        self.roi_grids.clear();
     }
 
     fn monitor_stream(
@@ -958,12 +973,15 @@ impl WinCapture {
     fn encode(
         &mut self,
         img: Bgra,
+        region: [f64; 4],
         dpi: u32,
         owner: Option<TargetBinding>,
         tiles: Option<Arc<TileDiffSummary>>,
+        inspect_max_edge: Option<u32>,
     ) -> Result<Frame, String> {
         let grid = FrameGate::sample_bgra(&img.data, img.width, img.height);
         let changed = self.gate.diff(&grid, img.width, img.height).is_some();
+        let roi_grid = Arc::new(grid.clone());
         self.pending_commit = Some((grid, changed));
         // Private captures reduce only the final black-composited view.
         let tiles =
@@ -973,12 +991,21 @@ impl WinCapture {
         }
         self.gpu_tile_fresh = false;
         let env_edge = std::env::var("STARDIVE_MAX_EDGE").ok();
-        let max_edge = frame::resolve_max_edge(img.width, img.height, dpi, env_edge.as_deref());
+        let (max_edge, quality) = match inspect_max_edge {
+            Some(req) => (
+                frame::resolve_inspect_max_edge(img.width, img.height, dpi, env_edge.as_deref(), req),
+                super::jpeg::INSPECT_QUALITY,
+            ),
+            None => (
+                frame::resolve_max_edge(img.width, img.height, dpi, env_edge.as_deref()),
+                super::jpeg::QUALITY,
+            ),
+        };
         let img = frame::fit(img, max_edge);
-        let jpeg = self.jpeg.encode(&img)?;
+        let jpeg = self.jpeg.encode_with_quality(&img, quality)?;
         let (width, height) = (img.width, img.height);
         self.sent_tiles.stage(tiles);
-        self.last_encoded_bgra = Some(Arc::new(img));
+        self.last_encoded_bgra = Some((region, Arc::new(img), roi_grid));
         Ok(Frame {
             jpeg,
             width,
@@ -988,6 +1015,79 @@ impl WinCapture {
     }
 }
 
+fn check_roi_ring(
+    roi_frames: &VecDeque<(u32, [f64; 4], Arc<Bgra>)>,
+    roi_grids: &VecDeque<RoiGridEntry>,
+    source_seq: u32,
+    x: i32,
+    y: i32,
+    radius: u32,
+) -> bool {
+    let has_frames = !roi_frames.is_empty() || !roi_grids.is_empty();
+    if !has_frames {
+        return false;
+    }
+    if let (Some((source_region, source)), Some((latest_region, latest))) = (
+        roi_frames
+            .iter()
+            .rev()
+            .find(|(s, _, _)| *s == source_seq)
+            .map(|(_, r, b)| (*r, Arc::clone(b))),
+        roi_frames.back().map(|(_, r, b)| (*r, Arc::clone(b))),
+    ) {
+        if Arc::ptr_eq(&source, &latest) {
+            return false;
+        }
+        // Only frames covering the exact same shared region may compare across scales
+        // (prevents treating a moved or resized Private window as the same surface).
+        if source_region != latest_region {
+            return true;
+        }
+        return roi_patch_mutated_scaled(
+            &source.data,
+            source.width,
+            source.height,
+            &latest.data,
+            latest.width,
+            latest.height,
+            x,
+            y,
+            radius,
+        );
+    }
+    if let (Some((src_region, sw, sh, src_grid)), Some((lat_region, lw, lh, lat_grid))) = (
+        roi_grids
+            .iter()
+            .rev()
+            .find(|(s, _, _, _, _)| *s == source_seq)
+            .map(|(_, r, w, h, g)| (*r, *w, *h, Arc::clone(g))),
+        roi_grids.back().map(|(_, r, w, h, g)| (*r, *w, *h, Arc::clone(g))),
+    ) {
+        if Arc::ptr_eq(&src_grid, &lat_grid) {
+            return false;
+        }
+        if src_region != lat_region {
+            return true;
+        }
+        return roi_grid_mutated(
+            &src_grid,
+            sw,
+            sh,
+            &lat_grid,
+            lw,
+            lh,
+            FrameGate::COLS,
+            FrameGate::ROWS,
+            x,
+            y,
+            radius,
+        );
+    }
+    // Fail closed (aligned with macOS Safety.swift::FrameHistory.isStale):
+    // once frames have been recorded, an evicted or unknown source_seq cannot
+    // be proven unchanged.
+    true
+}
 fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     let x1 = a[0].max(b[0]);
     let y1 = a[1].max(b[1]);
@@ -1057,11 +1157,24 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        self.grab_checked(display, plan, false).map(|(frame, _)| frame)
+        self.grab_checked(display, plan, false, None).map(|(frame, _)| frame)
     }
 
     fn grab_with_time(&mut self, display: u32, plan: &CapturePlan) -> Result<(Frame, FrameCaptureTime), String> {
-        self.grab_checked(display, plan, true)
+        self.grab_checked(display, plan, true, None)
+    }
+
+    fn supports_frame_inspect(&self) -> bool {
+        true
+    }
+
+    fn grab_with_options(
+        &mut self,
+        display: u32,
+        plan: &CapturePlan,
+        opts: GrabOptions,
+    ) -> Result<(Frame, FrameCaptureTime), String> {
+        self.grab_checked(display, plan, opts.timed, opts.inspect_max_edge)
     }
 
     fn has_pending_frame(&mut self) -> bool {
@@ -1311,6 +1424,7 @@ impl Capture for WinCapture {
         self.reset_sampling();
         self.last_encoded_bgra = None;
         self.roi_frames.clear();
+        self.roi_grids.clear();
     }
 
     fn supports_tile_grid(&self) -> bool {
@@ -1343,43 +1457,30 @@ impl Capture for WinCapture {
     }
 
     fn copy_region(&mut self, seq: u32, rect: [u32; 4]) -> Result<(), String> {
-        let (_, image) = self
+        let (_, _, image) = self
             .roi_frames
             .iter()
-            .find(|(s, _)| *s == seq)
+            .find(|(s, _, _)| *s == seq)
             .ok_or("no_frame_mapping")?;
         super::clipboard::copy(image, rect)
     }
 
     fn record_sent_frame(&mut self, seq: u32) {
-        if let Some(bgra) = self.last_encoded_bgra.clone() {
-            self.roi_frames.push_back((seq, bgra));
-            while self.roi_frames.len() > 16 {
+        if let Some((region, bgra, grid)) = self.last_encoded_bgra.clone() {
+            let (w, h) = (bgra.width, bgra.height);
+            self.roi_frames.push_back((seq, region, bgra));
+            while self.roi_frames.len() > ROI_FRAMES_KEEP {
                 self.roi_frames.pop_front();
+            }
+            self.roi_grids.push_back((seq, region, w, h, grid));
+            while self.roi_grids.len() > ROI_GRIDS_KEEP {
+                self.roi_grids.pop_front();
             }
         }
     }
 
     fn check_roi_mutated(&mut self, source_seq: u32, x: i32, y: i32, radius: u32) -> bool {
-        let Some(source) = self
-            .roi_frames
-            .iter()
-            .rev()
-            .find(|(s, _)| *s == source_seq)
-            .map(|(_, b)| Arc::clone(b))
-        else {
-            return false;
-        };
-        // Compare against the latest live frame (if a newer monitor/window frame arrived
-        // or the most recently sent frame differs from source_seq).
-        let latest = self.roi_frames.back().map(|(_, b)| Arc::clone(b));
-        let Some(latest) = latest else {
-            return false;
-        };
-        if Arc::ptr_eq(&source, &latest) || source.width != latest.width || source.height != latest.height {
-            return false;
-        }
-        roi_patch_mutated(&source.data, &latest.data, source.width, source.height, x, y, radius)
+        check_roi_ring(&self.roi_frames, &self.roi_grids, source_seq, x, y, radius)
     }
 }
 
@@ -1389,9 +1490,10 @@ impl WinCapture {
         display: u32,
         plan: &CapturePlan,
         timed: bool,
+        inspect_max_edge: Option<u32>,
     ) -> Result<(Frame, FrameCaptureTime), String> {
         super::desktop_guard::require()?;
-        let (frame, mut captured_at, pending) = self.grab_planned(display, plan, Instant::now())?;
+        let (frame, mut captured_at, pending) = self.grab_planned(display, plan, Instant::now(), inspect_max_edge)?;
         check_display(display, &self.monitors, &monitors())?;
         if let Some(pending) = pending {
             let hwnd = pending.hwnd;
@@ -1424,13 +1526,14 @@ impl WinCapture {
         display: u32,
         plan: &CapturePlan,
         grab_started: Instant,
+        inspect_max_edge: Option<u32>,
     ) -> Result<(Frame, FrameCaptureTime, Option<PendingRecheck>), String> {
         let dpi = self.display_dpi(display);
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, tiles) = self.monitor_stream(display, plan.region, grab_started)?;
             return Ok((
-                self.encode(img, dpi, None, Some(tiles))?,
+                self.encode(img, plan.region, dpi, None, Some(tiles), inspect_max_edge)?,
                 FrameCaptureTime::Unsupported,
                 None,
             ));
@@ -1495,13 +1598,75 @@ impl WinCapture {
             })
             .collect();
         let img = frame::composite(plan.region, &layers);
-        Ok((self.encode(img, dpi, Some(target), None)?, single_window_time, pending))
+        Ok((
+            self.encode(img, plan.region, dpi, Some(target), None, inspect_max_edge)?,
+            single_window_time,
+            pending,
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roi_ring_fails_closed_when_shared_region_changes_even_at_same_aspect() {
+        let mut ring = VecDeque::new();
+        let grids = VecDeque::new();
+        let f1 = Arc::new(Bgra::black(320, 180));
+        let f2 = Arc::new(Bgra::black(640, 360));
+        // Same shared region at 2x inspect resolution -> allowed and unchanged.
+        ring.push_back((1, [0.0, 0.0, 1920.0, 1080.0], Arc::clone(&f1)));
+        ring.push_back((2, [0.0, 0.0, 1920.0, 1080.0], Arc::clone(&f2)));
+        assert!(!check_roi_ring(&ring, &grids, 1, 160, 90, 32));
+
+        // Moved/resized Private window with identical 16:9 aspect -> must fail closed!
+        ring.push_back((3, [100.0, 50.0, 1280.0, 720.0], f2));
+        assert!(check_roi_ring(&ring, &grids, 1, 160, 90, 32));
+    }
+
+    #[test]
+    fn roi_ring_fails_closed_when_source_seq_is_missing_and_falls_back_to_grid_ring() {
+        let mut ring = VecDeque::new();
+        let mut grids = VecDeque::new();
+        let region = [0.0, 0.0, 1920.0, 1080.0];
+        let black = Bgra::black(320, 180);
+        let black_grid = Arc::new(FrameGate::sample_bgra(&black.data, black.width, black.height));
+
+        // Empty rings (before first capture) do not veto.
+        assert!(!check_roi_ring(&ring, &grids, 1, 160, 90, 32));
+
+        // Non-empty ring with evicted/unknown source_seq MUST fail closed (never fail-open).
+        ring.push_back((20, region, Arc::new(black.clone())));
+        assert!(check_roi_ring(&ring, &grids, 1, 160, 90, 32));
+
+        // When source_seq rotated out of full-res `roi_frames` (24) but remains in the
+        // 128-frame `roi_grids` ring, unchanged pixels pass and mutated pixels fail closed.
+        grids.push_back((1, region, 320, 180, Arc::clone(&black_grid)));
+        grids.push_back((20, region, 320, 180, Arc::clone(&black_grid)));
+        assert!(!check_roi_ring(&ring, &grids, 1, 160, 90, 32));
+
+        let mut white_patch = black.clone();
+        for py in 70..110 {
+            for px in 140..180 {
+                let o = ((py * white_patch.width + px) * 4) as usize;
+                white_patch.data[o] = 255;
+                white_patch.data[o + 1] = 255;
+                white_patch.data[o + 2] = 255;
+            }
+        }
+        let mutated_grid = Arc::new(FrameGate::sample_bgra(
+            &white_patch.data,
+            white_patch.width,
+            white_patch.height,
+        ));
+        grids.push_back((21, region, 320, 180, mutated_grid));
+        assert!(check_roi_ring(&ring, &grids, 1, 160, 90, 32));
+
+        // Evicted from BOTH rings -> fail closed.
+        assert!(check_roi_ring(&ring, &grids, 999, 160, 90, 32));
+    }
 
     #[test]
     fn stale_or_scaled_monitor_buffers_are_rejected_before_cropping() {

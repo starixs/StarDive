@@ -306,6 +306,20 @@ def _browser_login(extra):
     return _profile(profile)
 
 
+def _parse_amount(val) -> float:
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val) if math.isfinite(val) else 0.0
+    if isinstance(val, str):
+        try:
+            parsed = float(val.strip())
+            return parsed if math.isfinite(parsed) else 0.0
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
 def _profile(data):
     models = data.get("realtime_models")
     qwen = (
@@ -320,9 +334,9 @@ def _profile(data):
         email=data.get("email") or "",
         realtime=qwen or data.get("realtime_available") is True,
         qwenRealtime=qwen,
-        credits=int(data.get("credits") or 0),
-        debt=int(data.get("credit_debt") or 0),
-        timedCredits=int(data.get("timed_credits") or 0),
+        credits=_parse_amount(data.get("credits")),
+        debt=_parse_amount(data.get("credit_debt")),
+        timedCredits=_parse_amount(data.get("timed_credits")),
         timedCreditsExpiresAt=str(data.get("timed_credits_expires_at") or ""),
         onboardingUnlock=unlock if isinstance(unlock, dict) else None,
     )
@@ -2374,12 +2388,42 @@ def run(req, extra=b""):
     if op == "live":
         return Task(extra).run(req)
     if op == "voice":
+        from freefall.providers.base import ProviderError
+        from freefall.raixis_auth import RaixisAuthError
+
         timeline = Timeline("voice")
         if os.environ.get("STARDIVE_JOURNAL") == "1":
             timeline.observer = private_row
         try:
             timeline.add("recording_received")
             return transcribe_voice(req, timeline)
+        except RaixisAuthError as exc:
+            timeline.add("failed")
+            if exc.status_code == 402:
+                raise Failure("锐识积分不足，请充值后重试。") from None
+            if exc.status_code in (401, 403):
+                raise Failure("锐识登录已过期，请重新登录。") from None
+            raise Failure("锐识语音服务暂不可用，请检查网络和登录状态后重试。") from None
+        except ProviderError as exc:
+            timeline.add("failed")
+            is_raixis = req.get("speech") == "raixis" or getattr(exc, "vendor", None) == "raixis"
+            if exc.status == 402:
+                raise Failure(
+                    "锐识积分不足，请充值后重试。" if is_raixis else "语音服务余额不足（402），请检查账号余额。"
+                ) from None
+            if exc.status == 401:
+                raise Failure(
+                    "锐识登录已过期，请重新登录。" if is_raixis else "语音服务鉴权失败（401），请检查 API 密钥。"
+                ) from None
+            if exc.status == 403:
+                raise Failure(
+                    "锐识账号暂无语音权限，请检查账号状态。"
+                    if is_raixis
+                    else "语音服务拒绝访问（403），请检查账号权限。"
+                ) from None
+            if exc.status == 429:
+                raise Failure("语音请求过于频繁，请稍后重试。") from None
+            raise Failure("语音转写请求未完成，请检查网络和服务状态后重试。") from None
         except Exception:
             timeline.add("failed")
             raise
@@ -3068,7 +3112,38 @@ def transcribe_voice(req, timeline):
             text = clean_transcript(asyncio.run(recognizer(model).transcribe(pcm, 24000)))
         else:
             text = clean_transcript(asyncio.run(transcribe(model, pcm)))
-    except Exception:
+    except Exception as exc:
+        from freefall.providers.base import ProviderError
+        from freefall.raixis_auth import RaixisAuthError
+
+        if isinstance(exc, RaixisAuthError):
+            if exc.status_code == 402:
+                raise Failure("锐识积分不足，请充值后重试。") from None
+            if exc.status_code in (401, 403):
+                raise Failure("锐识登录已过期，请重新登录。") from None
+            raise Failure("锐识语音服务暂不可用，请检查网络和登录状态后重试。") from None
+        if isinstance(exc, ProviderError):
+            if exc.status == 402:
+                raise Failure(
+                    "锐识积分不足，请充值后重试。"
+                    if model == RAIXIS_SEED
+                    else "语音服务余额不足（402），请检查账号余额。"
+                ) from None
+            if exc.status == 401:
+                raise Failure(
+                    "锐识登录已过期，请重新登录。"
+                    if model == RAIXIS_SEED
+                    else "语音服务鉴权失败（401），请检查 API 密钥。"
+                ) from None
+            if exc.status == 403:
+                raise Failure(
+                    "锐识账号暂无语音权限，请检查账号状态。"
+                    if model == RAIXIS_SEED
+                    else "语音服务拒绝访问（403），请检查账号权限。"
+                ) from None
+            if exc.status == 429:
+                raise Failure("语音请求过于频繁，请稍后重试。") from None
+            raise Failure("语音转写请求未完成，请检查网络和服务状态后重试。") from None
         if model == "whisper-local":
             raise Failure("本机 Whisper 转写失败，请检查 127.0.0.1:8178 上的语音服务。") from None
         raise

@@ -206,4 +206,90 @@ struct QwenLiveReconnectTests {
         #expect(!AppState.isTransientLiveError("WebSocket close 4422"))
         #expect(!AppState.isTransientLiveError("当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"))
     }
+
+    @Test func voiceRetriesStopAtMaxVoiceRetriesAndResetAfterStableConnection() {
+        let suite = "QwenLiveReconnectTests.maxRetries.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let mic = StubMic()
+        let state = AppState(store: store, mic: mic, edition: .official)
+        state.onboarded = true
+        state.raixisStatus = .signedIn(RaixisAccount.Profile(
+            email: "u@example.com", displayName: "User", credits: 100,
+            realtimeAvailable: true, skydiveAvailable: true
+        ))
+        state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+        state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+        state.recordReadiness = { _ in }
+        state.startAudioWatch = { _ in { } }
+
+        var now: TimeInterval = 10
+        state.audioClock = { now }
+        var scheduled: [(TimeInterval, DispatchWorkItem)] = []
+        state.scheduleReconnect = { delay, work in scheduled.append((delay, work)) }
+
+        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        client.connection.sentTap = { _ in }
+        client.connection.mediaTap = { _ in }
+        state.session = client
+        state.wire(client)
+        state.status = .connected
+        state.arkFrameReady = true
+
+        state.setLive(true)
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+        ]))
+        #expect(state.liveReady)
+
+        // First 5 drops schedule backoff retries (1, 2, 4, 8, 16s).
+        for attempt in 1...AppState.maxVoiceRetries {
+            client.handle(Envelope(type: EventType.liveState, ts: Double(attempt + 1), data: [
+                "on": false,
+                "provider": .string(LiveProviders.raixisSkydive),
+                "error": .string("live session closed"),
+            ]))
+            #expect(state.live)
+            #expect(scheduled.count == attempt)
+            scheduled.last?.1.perform()
+        }
+
+        // Next drop exceeds maxVoiceRetries -> stops retrying, ends live, and surfaces error.
+        client.handle(Envelope(type: EventType.liveState, ts: 10, data: [
+            "on": false,
+            "provider": .string(LiveProviders.raixisSkydive),
+            "error": .string("live session closed"),
+        ]))
+        #expect(scheduled.count == AppState.maxVoiceRetries)
+        #expect(!state.live)
+        #expect(mic.stops == 1)
+        #expect(state.answerIsProblem)
+
+        // Stable connection (>= 30s) resets retry count back to 1s backoff.
+        scheduled.removeAll()
+        state.answer = nil
+        state.answerIsProblem = false
+        state.setLive(true)
+        client.handle(Envelope(type: EventType.liveState, ts: 20, data: [
+            "on": true, "provider": .string(LiveProviders.raixisSkydive)
+        ]))
+        now += 35
+        client.handle(Envelope(type: EventType.liveState, ts: 55, data: [
+            "on": false,
+            "provider": .string(LiveProviders.raixisSkydive),
+            "error": .string("live session closed"),
+        ]))
+        #expect(scheduled.count == 1 && scheduled[0].0 == 1)
+    }
+
+    @Test func localizeLiveErrorProvidesDedicatedRaixisCreditsMessageFor402() {
+        guard SeedLanguage.chinese else { return }
+        let seed402 = AppState.localizeLiveError("Seed-Realtime connection refused (HTTP 402)")
+        #expect(seed402.contains("积分不足") && seed402.contains("充值"))
+        #expect(!seed402.contains("检查网络或密钥"))
+
+        let ws4402 = AppState.localizeLiveError("WebSocket close 4402")
+        #expect(ws4402.contains("积分不足") && ws4402.contains("充值"))
+    }
 }

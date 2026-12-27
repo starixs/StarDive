@@ -66,6 +66,7 @@ const MEMORY_ENTRY_LIMIT: usize = 12;
 const MAX_SPEAKER_PROFILE_BYTES: u64 = 64 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const WINDOWS_SPEAKER_PROFILE_FILE: &str = "speaker-eres2netv2-v1.bin";
+pub const RAIXIS_PROFILE_TTL: Duration = Duration::from_secs(60);
 
 /// Fail-closed hard defense ensuring `local-live` (on-device offline transcription)
 /// can NEVER enter `SessionHost::execute_live` and stream raw audio to the cloud.
@@ -120,15 +121,58 @@ pub(crate) fn validate_speaker_mode(req: &Value, service_home: &Path) -> Result<
     Ok(speaker.to_string())
 }
 
+fn parse_amount(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()).unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+pub fn is_auth_or_billing_error(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    trimmed.contains("401")
+        || trimmed.contains("402")
+        || trimmed.contains("积分")
+        || trimmed.contains("欠费")
+        || trimmed.contains("登录已过期")
+        || trimmed.contains("重新登录")
+}
+
+fn mark_raixis_profile_stale(profile: &Arc<Mutex<Option<RaixisProfile>>>) {
+    if let Ok(mut guard) = profile.lock()
+        && let Some(p) = guard.as_mut()
+    {
+        p.stale = true;
+    }
+}
+
 /// Cached Raixis account status synced from `whoami` / `login` / `logout`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RaixisProfile {
     pub signed: bool,
     pub expired: bool,
     pub realtime: bool,
     pub qwen_realtime: bool,
-    pub credits: i64,
-    pub debt: i64,
+    pub credits: f64,
+    pub debt: f64,
+    pub fetched_at: Instant,
+    pub stale: bool,
+}
+
+impl Default for RaixisProfile {
+    fn default() -> Self {
+        Self {
+            signed: false,
+            expired: false,
+            realtime: false,
+            qwen_realtime: false,
+            credits: 0.0,
+            debt: 0.0,
+            fetched_at: Instant::now(),
+            stale: false,
+        }
+    }
 }
 
 impl RaixisProfile {
@@ -138,9 +182,19 @@ impl RaixisProfile {
             expired: v["expired"].as_bool().unwrap_or(false),
             realtime: v["realtime"].as_bool().unwrap_or(false),
             qwen_realtime: v["qwenRealtime"].as_bool().unwrap_or(false),
-            credits: v["credits"].as_i64().unwrap_or(0),
-            debt: v["debt"].as_i64().unwrap_or(0),
+            credits: parse_amount(&v["credits"]),
+            debt: parse_amount(&v["debt"]),
+            fetched_at: Instant::now(),
+            stale: false,
         }
+    }
+
+    pub fn is_stale(&self, ttl: Duration) -> bool {
+        self.stale || self.fetched_at.elapsed() >= ttl
+    }
+
+    pub fn needs_refresh(&self, ttl: Duration) -> bool {
+        !self.signed || self.debt > 0.0 || self.credits <= 0.0 || self.is_stale(ttl)
     }
 
     pub fn validate_for_run(&self) -> Result<(), String> {
@@ -151,7 +205,7 @@ impl RaixisProfile {
                 "请先登录锐识账号".into()
             });
         }
-        if self.debt > 0 || self.credits <= 0 {
+        if self.debt > 0.0 || self.credits <= 0.0 {
             return Err("锐识积分不足或存在欠费，请检查账号。".into());
         }
         Ok(())
@@ -244,9 +298,14 @@ impl Run {
     }
 
     fn bind(self: &Arc<Self>, session: &mut PersistentSession) -> Result<(), String> {
+        let interrupts_on_input = session.key.mode == Mode::Drive;
         let client = &mut session.client;
         client.final_gate().bind_run(self.input.token.clone());
-        freefall_windows::win::monitor::attach_final_gate(client.final_gate(), client.started_at());
+        freefall_windows::win::monitor::attach_final_gate(
+            client.final_gate(),
+            client.started_at(),
+            interrupts_on_input,
+        );
         let weak = Arc::downgrade(self);
         client.set_user_monitor(Box::new(move || {
             weak.upgrade()
@@ -475,6 +534,10 @@ impl SessionHost {
         if let Ok(mut guard) = self.raixis_profile.lock() {
             *guard = profile;
         }
+    }
+
+    pub fn invalidate_raixis_profile(&self) {
+        mark_raixis_profile_stale(&self.raixis_profile);
     }
 
     pub fn cached_raixis_profile(&self) -> Option<RaixisProfile> {
@@ -795,6 +858,11 @@ fn run_session_worker(
                         let _ = app.emit_to("main", "storage-warning", message);
                     }
                 }
+                if req["provider"].as_str().unwrap_or("raixis") == "raixis"
+                    || res.as_ref().is_err_and(|e| is_auth_or_billing_error(e))
+                {
+                    mark_raixis_profile_stale(&raixis_profile);
+                }
                 let _ = app.emit_to("main", "memory-changed", ());
                 let _ = reply.send(res);
                 if shutdown_flag.load(Ordering::Acquire) {
@@ -830,6 +898,7 @@ fn run_session_worker(
                 }
                 app.state::<NativeAudioService>().interrupt();
                 voice_player.flush();
+                mark_raixis_profile_stale(&raixis_profile);
                 let _ = app.emit_to("main", "memory-changed", ());
                 let _ = reply.send(res);
                 if shutdown_flag.load(Ordering::Acquire) {
@@ -1239,9 +1308,13 @@ fn execute_task(
             return Err(format!("确认回传失败：{err}"));
         }
         let now = Instant::now();
-        let mut wait = LOCAL_SAMPLE_INTERVAL
-            .saturating_sub(now.saturating_duration_since(last_sample))
-            .min(Duration::from_millis(25));
+        let mut wait = if session.client.has_pending_inspect() {
+            Duration::ZERO
+        } else {
+            LOCAL_SAMPLE_INTERVAL
+                .saturating_sub(now.saturating_duration_since(last_sample))
+                .min(Duration::from_millis(25))
+        };
         if let Some(due) = pacer.next_due_in(now) {
             wait = wait.min(due);
         }
@@ -1321,8 +1394,20 @@ fn execute_task(
                     );
                 }
                 BrainEvent::Error(e) => {
+                    if is_auth_or_billing_error(&e.message)
+                        || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
+                    {
+                        mark_raixis_profile_stale(raixis_profile);
+                    }
                     last_error = Some(friendly_problem(&e.message, &service.provider));
-                    if task_state.is_none() && (e.code == "missing_key" || (live_text && e.code == "task")) {
+                    if task_state.is_none()
+                        && (e.code == "missing_key"
+                            || (live_text
+                                && matches!(
+                                    e.code.as_str(),
+                                    "task" | "insufficient_credits" | "auth_expired" | "live_error"
+                                )))
+                    {
                         break Err(last_error.clone().unwrap());
                     }
                 }
@@ -1762,9 +1847,13 @@ fn execute_live(
             return Err(format!("确认回传失败：{err}"));
         }
         let now = Instant::now();
-        let mut wait = LOCAL_SAMPLE_INTERVAL
-            .saturating_sub(now.saturating_duration_since(last_sample))
-            .min(Duration::from_millis(20));
+        let mut wait = if session.client.has_pending_inspect() {
+            Duration::ZERO
+        } else {
+            LOCAL_SAMPLE_INTERVAL
+                .saturating_sub(now.saturating_duration_since(last_sample))
+                .min(Duration::from_millis(20))
+        };
         if let Some(due) = pacer.next_due_in(now) {
             wait = wait.min(due);
         }
@@ -1852,6 +1941,9 @@ fn execute_live(
                         );
                         if !live_on {
                             if let Some(err) = st.error.as_deref().filter(|e| !e.is_empty()) {
+                                if is_auth_or_billing_error(err) {
+                                    mark_raixis_profile_stale(raixis_profile);
+                                }
                                 end_error = Some(friendly_problem(err, "raixis"));
                             } else if muted {
                                 ended_muted = true;
@@ -1972,6 +2064,11 @@ fn execute_live(
                     );
                 }
                 BrainEvent::Error(e) => {
+                    if is_auth_or_billing_error(&e.message)
+                        || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
+                    {
+                        mark_raixis_profile_stale(raixis_profile);
+                    }
                     let msg = friendly_problem(&e.message, "raixis");
                     let _ = app.emit_to(
                         "island",
@@ -2057,6 +2154,19 @@ fn step_frame_pacer(
         && pacer.note_boundary(None, false)
     {
         flush_now = true;
+    }
+
+    if let Some(max_edge) = client.take_pending_inspect() {
+        pacer.note_attempt(now);
+        if client.capture_inspect(max_edge)? {
+            let done = Instant::now();
+            pacer.note_sent(done, client.last_frame_captured_at());
+            if !pacer.has_action_boundary() {
+                *action_armed_at = None;
+            }
+            *last_sample = done;
+            return Ok(());
+        }
     }
 
     if flush_now {
@@ -3633,6 +3743,54 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
 
         // Without an ack, drain returns false so caller drops the stale session.
         assert!(!drain_live_stop_ack(&mut client, Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn raixis_profile_parses_fractional_and_string_amounts_and_tracks_staleness() {
+        let frac = RaixisProfile::from_bridge_value(&json!({
+            "signed": true,
+            "realtime": true,
+            "qwenRealtime": true,
+            "credits": 0.5,
+            "debt": 0
+        }));
+        assert!((frac.credits - 0.5).abs() < 1e-9);
+        assert_eq!(frac.debt, 0.0);
+        assert!(frac.validate_for_run().is_ok());
+        assert!(!frac.is_stale(Duration::from_secs(60)));
+        assert!(!frac.needs_refresh(Duration::from_secs(60)));
+        assert!(frac.is_stale(Duration::ZERO));
+        assert!(frac.needs_refresh(Duration::ZERO));
+
+        let frac_debt = RaixisProfile::from_bridge_value(&json!({
+            "signed": true,
+            "credits": "88.9",
+            "debt": "0.25"
+        }));
+        assert!((frac_debt.credits - 88.9).abs() < 1e-9);
+        assert!((frac_debt.debt - 0.25).abs() < 1e-9);
+        assert!(frac_debt.validate_for_run().is_err());
+        assert!(frac_debt.needs_refresh(Duration::from_secs(60)));
+
+        let bad_str = RaixisProfile::from_bridge_value(&json!({
+            "signed": true,
+            "credits": "not-a-number",
+            "debt": null
+        }));
+        assert_eq!(bad_str.credits, 0.0);
+        assert!(bad_str.validate_for_run().is_err());
+        assert!(bad_str.needs_refresh(Duration::from_secs(60)));
+
+        let slot = Arc::new(Mutex::new(Some(frac)));
+        mark_raixis_profile_stale(&slot);
+        let invalidated = slot.lock().unwrap().clone().unwrap();
+        assert!(invalidated.is_stale(Duration::from_secs(60)));
+        assert!(invalidated.needs_refresh(Duration::from_secs(60)));
+
+        assert!(is_auth_or_billing_error("HTTP 402"));
+        assert!(is_auth_or_billing_error("锐识积分不足，请充值后恢复监听。"));
+        assert!(is_auth_or_billing_error("锐识登录已过期，请重新登录。"));
+        assert!(!is_auth_or_billing_error("网络超时，请重试。"));
     }
 }
 

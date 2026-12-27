@@ -946,7 +946,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             && app
                 .state::<session_host::SessionHost>()
                 .cached_raixis_profile()
-                .is_none_or(|p| !p.signed)
+                .is_none_or(|p| p.needs_refresh(session_host::RAIXIS_PROFILE_TTL))
             && let Ok(val) = execute(app.clone(), json!({"op": "whoami"}), None)
         {
             app.state::<session_host::SessionHost>()
@@ -956,9 +956,13 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
-        return app
+        let res = app
             .state::<session_host::SessionHost>()
             .run(reservation.ok_or("会话不可用")?, app.clone(), req);
+        if res.as_ref().is_err_and(|e| session_host::is_auth_or_billing_error(e)) {
+            app.state::<session_host::SessionHost>().invalidate_raixis_profile();
+        }
+        return res;
     }
     if op == "live" && !live_uses_bridge(&req) {
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
@@ -968,7 +972,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             && app
                 .state::<session_host::SessionHost>()
                 .cached_raixis_profile()
-                .is_none_or(|p| !p.signed)
+                .is_none_or(|p| p.needs_refresh(session_host::RAIXIS_PROFILE_TTL))
         {
             let val = execute(app.clone(), json!({"op": "whoami"}), None)?;
             app.state::<session_host::SessionHost>()
@@ -978,9 +982,13 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
-        return app
+        let res = app
             .state::<session_host::SessionHost>()
             .run(reservation.ok_or("会话不可用")?, app.clone(), req);
+        if res.as_ref().is_err_and(|e| session_host::is_auth_or_billing_error(e)) {
+            app.state::<session_host::SessionHost>().invalidate_raixis_profile();
+        }
+        return res;
     }
     let key_op = key_operation(op);
     let _download = if op == "asr_model" && req["action"] == "install" {
@@ -1199,6 +1207,17 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     drop(_running_guard);
     if op == "live" {
         let _ = app.emit_to("main", "memory-changed", ());
+        app.state::<session_host::SessionHost>().invalidate_raixis_profile();
+    }
+    if op == "recharge" && result.is_ok() {
+        app.state::<session_host::SessionHost>().invalidate_raixis_profile();
+    }
+    if matches!(op, "task" | "voice")
+        && result
+            .as_ref()
+            .is_err_and(|e| session_host::is_auth_or_billing_error(e))
+    {
+        app.state::<session_host::SessionHost>().invalidate_raixis_profile();
     }
     if op == "memory"
         && !read_memory
@@ -1606,19 +1625,39 @@ fn open_external(window: WebviewWindow, url: String) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_semver3(version: &str) -> Result<(u32, u32, u32), String> {
+    if version != version.trim() {
+        return Err("无效的版本号".into());
+    }
+    let parts: Vec<&str> = version.split('.').collect();
+    if parts.len() != 3
+        || parts.iter().any(|p| {
+            p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()) || (p.len() > 1 && p.starts_with('0'))
+        })
+    {
+        return Err("无效的版本号".into());
+    }
+    let major = parts[0].parse::<u32>().map_err(|_| "无效的版本号".to_string())?;
+    let minor = parts[1].parse::<u32>().map_err(|_| "无效的版本号".to_string())?;
+    let patch = parts[2].parse::<u32>().map_err(|_| "无效的版本号".to_string())?;
+    Ok((major, minor, patch))
+}
+
+fn ensure_upgrade_version(target_version: &str, current_version: &str) -> Result<(u32, u32, u32), String> {
+    let target = parse_semver3(target_version)?;
+    let current = parse_semver3(current_version)?;
+    if target <= current {
+        return Err("不允许降级或重复安装旧版本更新".into());
+    }
+    Ok(target)
+}
+
 #[tauri::command]
 async fn install_update(app: AppHandle, window: WebviewWindow, version: String) -> Result<(), String> {
     if window.label() != "main" {
         return Err("拒绝请求".into());
     }
-    let parts: Vec<&str> = version.split('.').collect();
-    if parts.len() != 3
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err("无效的版本号".into());
-    }
+    ensure_upgrade_version(&version, env!("CARGO_PKG_VERSION"))?;
     {
         let runtime = app.state::<Running>();
         let lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
@@ -2084,5 +2123,40 @@ mod shell_tests {
         ] {
             assert!(!is_allowed_external_url(bad), "expected rejected: {bad}");
         }
+    }
+
+    #[test]
+    fn install_update_rejects_downgrade_same_and_malformed_versions() {
+        assert_eq!(parse_semver3("0.0.26"), Ok((0, 0, 26)));
+        assert_eq!(ensure_upgrade_version("0.0.27", "0.0.26"), Ok((0, 0, 27)));
+        assert_eq!(ensure_upgrade_version("0.1.0", "0.0.26"), Ok((0, 1, 0)));
+        assert_eq!(ensure_upgrade_version("1.0.0", "0.99.99"), Ok((1, 0, 0)));
+
+        // Reject equal and older versions (downgrade protection).
+        assert!(ensure_upgrade_version("0.0.26", "0.0.26").is_err());
+        assert!(ensure_upgrade_version("0.0.25", "0.0.26").is_err());
+        assert!(ensure_upgrade_version("0.0.0", "0.0.26").is_err());
+        assert!(ensure_upgrade_version("0.0.9", "0.0.10").is_err());
+
+        // Reject malformed, leading-zero, whitespace, and path-like strings.
+        for bad in [
+            "",
+            "0.0",
+            "0.0.27.1",
+            "01.0.0",
+            "0.01.0",
+            "0.0.01",
+            " 0.0.27",
+            "0.0.27 ",
+            "../0.0.27",
+            "0.0.27-rc1",
+            "v0.0.27",
+        ] {
+            assert!(
+                ensure_upgrade_version(bad, "0.0.26").is_err(),
+                "expected {bad:?} to fail"
+            );
+        }
+        assert!(ensure_upgrade_version(env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_VERSION")).is_err());
     }
 }

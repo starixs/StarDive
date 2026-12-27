@@ -1,5 +1,6 @@
 import json
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
@@ -203,17 +204,45 @@ class AdapterTests(IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"answers": {"done": {"type": "noul", "noul": 0.9}}})
 
         decider = RaixisJevDecider()
-        tokens = iter(["tok-1", "tok-2"])
-        with patch("freefall.raixis_auth.get_access_token", side_effect=lambda **_: next(tokens)) as get_tok:
+        refreshed = SimpleNamespace(access_token="tok-2")
+        with (
+            patch("freefall.raixis_auth.get_access_token", return_value="tok-1") as get_tok,
+            patch("freefall.raixis_auth.refresh_saved_session", return_value=refreshed) as refresh_tok,
+        ):
             with mock_http(handle):
                 r1 = await decider.decide(QUESTIONS[:1], text="first")
             with mock_http(handle):
                 r2 = await decider.decide(QUESTIONS[:1], text="second")
         self.assertEqual(r1[0].probability, 0.9)
         self.assertEqual(r2[0].probability, 0.9)
-        # First call loads tok-1; second call hits cached tok-1 -> 401 -> refreshes tok-2 and retries.
+        # First call loads tok-1; second call hits cached tok-1 -> 401 -> calls refresh_saved_session -> retries with tok-2.
         self.assertEqual(calls, ["Bearer tok-1", "Bearer tok-1", "Bearer tok-2"])
-        self.assertEqual(get_tok.call_count, 2)
+        self.assertEqual(get_tok.call_count, 1)
+        refresh_tok.assert_called_once_with(failed_access_token="tok-1")
+
+        # Uncached (first-ever) 401 must also refresh and retry once instead of failing immediately.
+        uncached_calls = []
+
+        def handle_uncached(request):
+            uncached_calls.append(request.headers["authorization"])
+            if len(uncached_calls) == 1:
+                return httpx.Response(401, json={"error": "expired"})
+            return httpx.Response(200, json={"answers": {"done": {"type": "noul", "noul": 0.95}}})
+
+        fresh_decider = RaixisJevDecider()
+        with (
+            patch("freefall.raixis_auth.get_access_token", return_value="stale-tok") as get_tok2,
+            patch(
+                "freefall.raixis_auth.refresh_saved_session",
+                return_value=SimpleNamespace(access_token="fresh-tok"),
+            ) as refresh_tok2,
+            mock_http(handle_uncached),
+        ):
+            r3 = await fresh_decider.decide(QUESTIONS[:1], text="first-uncached")
+        self.assertEqual(r3[0].probability, 0.95)
+        self.assertEqual(uncached_calls, ["Bearer stale-tok", "Bearer fresh-tok"])
+        self.assertEqual(get_tok2.call_count, 1)
+        refresh_tok2.assert_called_once_with(failed_access_token="stale-tok")
 
     async def test_jev_openrouter(self):
         def handle(request):

@@ -531,6 +531,57 @@ class AccountTests(unittest.TestCase):
             with self.assertRaisesRegex(bridge.Failure, "欠费"):
                 bridge.allowed_account()
 
+    def test_fractional_and_string_credits_and_debt_parsing(self):
+        # Fractional balance in (0, 1) must not truncate to 0 and reject user.
+        with self.cli(ok=True, authenticated=True, display_name="Frac", credits=0.5, credit_debt=0):
+            profile = bridge.allowed_account()
+            self.assertAlmostEqual(profile["credits"], 0.5)
+            self.assertEqual(profile["debt"], 0.0)
+
+        # Fractional debt in (0, 1) must not truncate to 0 and bypass debt check.
+        with self.cli(ok=True, authenticated=True, display_name="FracDebt", credits=10, credit_debt=0.25):
+            profile = bridge.run({"op": "whoami"})
+            self.assertAlmostEqual(profile["debt"], 0.25)
+            with self.assertRaisesRegex(bridge.Failure, "欠费"):
+                bridge.allowed_account()
+
+        # Numeric strings parse cleanly; malformed strings degrade safely to 0.0.
+        with self.cli(ok=True, authenticated=True, display_name="StrNum", credits="88.9", credit_debt="0.0"):
+            profile = bridge.allowed_account()
+            self.assertAlmostEqual(profile["credits"], 88.9)
+            self.assertEqual(profile["debt"], 0.0)
+        with self.cli(ok=True, authenticated=True, display_name="BadNum", credits="not-a-num", credit_debt=None):
+            profile = bridge.run({"op": "whoami"})
+            self.assertEqual(profile["credits"], 0.0)
+            with self.assertRaisesRegex(bridge.Failure, "积分不足"):
+                bridge.allowed_account()
+
+    def test_voice_op_maps_provider_and_auth_401_402_to_readable_failure(self):
+        import base64
+        from freefall.providers.base import ProviderError
+        from freefall.raixis_auth import RaixisAuthError
+
+        pcm_b64 = base64.b64encode((b"\x00\x20" * 4800)).decode("ascii")
+        req = {"op": "voice", "speech": "raixis", "pcm": pcm_b64}
+
+        for exc, expected in (
+            (ProviderError("Raixis HTTP 402", status=402, vendor="raixis"), "积分不足"),
+            (ProviderError("Raixis HTTP 401", status=401, vendor="raixis"), "登录已过期"),
+            (ProviderError("Raixis HTTP 403", status=403, vendor="raixis"), "语音权限"),
+            (RaixisAuthError("expired", status_code=401), "登录已过期"),
+            (RaixisAuthError("no credits", status_code=402), "积分不足"),
+        ):
+            with (
+                self.subTest(exc=exc),
+                patch.object(bridge, "filter_voice_pcm", return_value=b"\x00\x20" * 4800),
+                patch.object(bridge, "allowed_account", return_value={"signed": True, "credits": 10.0, "debt": 0.0}),
+                patch("freefall.server.windows_ui.transcribe", side_effect=exc),
+            ):
+                with self.assertRaises(bridge.Failure) as err:
+                    bridge.run(req)
+                self.assertIn(expected, str(err.exception))
+                self.assertNotIn("ProviderError", str(err.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -340,6 +340,38 @@ import Testing
         #expect(parsed.timedCredits == 0)
         #expect(parsed.onboardingUnlock == nil)
     }
+
+    @Test func profileParsesFractionalAndStringCreditsAndDebtAndSwitchesRechargeURL() throws {
+        // Fractional credits in (0, 1) must NOT be treated as zero / low credits.
+        let fracCreditsJSON = #"{"ok": true, "authenticated": true, "email": "a@example.com", "credits": 0.5, "credit_debt": 0}"#
+        let fracCredits = try #require(RaixisAccount.Profile.parse(Data(fracCreditsJSON.utf8)))
+        #expect(fracCredits.creditsExact == 0.5)
+        #expect(!fracCredits.hasLowCredits)
+        #expect(!fracCredits.hasCreditDebt)
+        #expect(fracCredits.formattedCredits == "0.5")
+
+        // Fractional debt in (0, 1) must NOT be truncated to 0 and slip past debt warning.
+        let fracDebtJSON = #"{"ok": true, "authenticated": true, "email": "b@example.com", "credits": 10, "credit_debt": 0.25}"#
+        let fracDebt = try #require(RaixisAccount.Profile.parse(Data(fracDebtJSON.utf8)))
+        #expect(fracDebt.creditDebtExact == 0.25)
+        #expect(fracDebt.hasCreditDebt)
+        #expect(fracDebt.hasLowCredits)
+        #expect(fracDebt.formattedCreditDebt == "0.25")
+
+        // Numeric strings must parse cleanly without returning nil.
+        let strJSON = #"{"ok": true, "authenticated": true, "email": "c@example.com", "credits": "88.9", "credit_debt": "0.0"}"#
+        let strProfile = try #require(RaixisAccount.Profile.parse(Data(strJSON.utf8)))
+        #expect(strProfile.credits == 88)
+        #expect(strProfile.creditsExact == 88.9)
+        #expect(strProfile.formattedCredits == "88.9")
+        #expect(!strProfile.hasLowCredits)
+
+        // defaultRechargeURL / validatedRechargeURL switch domain for testGateway.
+        #expect(RaixisAccount.defaultRechargeURL(testGateway: false).host == "www.raixis.com")
+        #expect(RaixisAccount.defaultRechargeURL(testGateway: true).host == "test.raixis.com")
+        #expect(RaixisAccount.validatedRechargeURL(nil, testGateway: true).host == "test.raixis.com")
+        #expect(RaixisAccount.validatedRechargeURL("https://evil.example/recharge", testGateway: true).host == "test.raixis.com")
+    }
 }
 
 @Test func hostedVoiceRequiresAnExplicitCapabilityAndSeparateConsent() {
