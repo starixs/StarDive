@@ -409,8 +409,10 @@ impl Accessibility for WinAx {
             {
                 return Err("stale_target".into());
             }
+            super::interrupt::check()?;
             let posted_at = Instant::now();
             invoke.Invoke().map_err(|_| "folder_unverified")?;
+            super::interrupt::check()?;
             self.posted_at = Some(posted_at);
         }
         Ok("ax-press")
@@ -452,6 +454,7 @@ impl Accessibility for WinAx {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                         .map_err(err("act"))?;
+                    super::interrupt::check()?;
                     let at = Instant::now();
                     p.Invoke().map_err(err("act"))?;
                     at
@@ -460,6 +463,7 @@ impl Accessibility for WinAx {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                         .map_err(err("act"))?;
+                    super::interrupt::check()?;
                     let at = Instant::now();
                     p.Toggle().map_err(err("act"))?;
                     at
@@ -468,6 +472,7 @@ impl Accessibility for WinAx {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
                         .map_err(err("act"))?;
+                    super::interrupt::check()?;
                     let at = Instant::now();
                     p.Select().map_err(err("act"))?;
                     at
@@ -476,6 +481,7 @@ impl Accessibility for WinAx {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
                         .map_err(err("act"))?;
+                    super::interrupt::check()?;
                     let at = Instant::now();
                     p.Expand().map_err(err("act"))?;
                     at
@@ -484,11 +490,13 @@ impl Accessibility for WinAx {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
                         .map_err(err("act"))?;
+                    super::interrupt::check()?;
                     let at = Instant::now();
                     p.DoDefaultAction().map_err(err("act"))?;
                     at
                 }
                 UiaAct::Focus => {
+                    super::interrupt::check()?;
                     let at = Instant::now();
                     live.SetFocus().map_err(err("act"))?;
                     at
@@ -498,17 +506,20 @@ impl Accessibility for WinAx {
                         .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                         .map_err(err("act"))?;
                     let value = BSTR::from(v.as_str());
+                    super::interrupt::check()?;
                     let at = Instant::now();
                     p.SetValue(&value).map_err(err("act"))?;
                     at
                 }
             }
         };
+        super::interrupt::check()?;
         // A posted UIA call is not proof of focus or a completed edit. Re-read
         // this element only, never the desktop, and never post a second time.
         if matches!(act, UiaAct::Focus | UiaAct::SetValue(_)) {
             wait_for_field(|| {
-                if monitor::motion_epoch() != Some(epoch) {
+                super::desktop_guard::require().map_err(|_| "input: stopped")?;
+                if !field_readback_allowed(epoch, monitor::motion_epoch(), matches!(act, UiaAct::SetValue(_))) {
                     return Err("input: stopped");
                 }
                 // SAFETY: read only the bound process's existing UIA element.
@@ -621,6 +632,7 @@ pub(super) fn background_press(
                         return Ok(None);
                     };
                     verify()?;
+                    super::interrupt::check()?;
                     let at = Instant::now();
                     (at, p.Toggle())
                 }
@@ -630,6 +642,7 @@ pub(super) fn background_press(
                         return Ok(None);
                     };
                     verify()?;
+                    super::interrupt::check()?;
                     let at = Instant::now();
                     (at, p.Select())
                 }
@@ -638,10 +651,12 @@ pub(super) fn background_press(
                         return Ok(None);
                     };
                     verify()?;
+                    super::interrupt::check()?;
                     let at = Instant::now();
                     (at, p.Invoke())
                 }
             };
+            super::interrupt::check()?;
             return call
                 .map(|_| Some(("ax-press", posted_at)))
                 .map_err(|_| "press_unverified".into());
@@ -650,22 +665,73 @@ pub(super) fn background_press(
     Ok(None)
 }
 
+// SetValue already returned. A pointer move doesn't invalidate the value
+// on this bound element. Verify it without reposting. The session still
+// receives every pointer event for takeover before the next action.
+fn field_readback_allowed(before: (u64, u64), now: Option<(u64, u64)>, verifying_value: bool) -> bool {
+    now.is_some_and(|current| current == before || (verifying_value && current.0 == before.0))
+}
+
 fn wait_for_field(mut read: impl FnMut() -> Result<bool, &'static str>) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
     loop {
-        if read()? {
+        super::interrupt::check()?;
+        let ready = read()?;
+        super::interrupt::check()?;
+        if ready {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
             return Err("focus_unverified".into());
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        super::interrupt::pause(std::time::Duration::from_millis(10));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Accessibility, IUIAutomation2, Interface, WinAx, wait_for_field};
+
+    #[test]
+    fn stop_during_uia_read_prevents_another_call() {
+        let input = crate::win::interrupt::InputRun::default();
+        let worker = input.clone();
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            worker.scoped(|| {
+                let mut calls = 0;
+                let result = wait_for_field(|| {
+                    calls += 1;
+                    entered.send(()).unwrap();
+                    blocked.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    Ok(true) // even a late success cannot authorize a follow-up
+                });
+                assert!(result.is_err());
+                assert_eq!(calls, 1);
+                assert!(crate::win::interrupt::check().is_err());
+            })
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let now = std::time::Instant::now();
+        input.token.stop();
+        assert!(input.token.stopped());
+        let fence = now.elapsed();
+        resume.send(()).unwrap();
+        join.join().unwrap();
+        eprintln!("mock UIA fence={fence:?} return={:?}", now.elapsed());
+    }
+
+    #[test]
+    fn applied_value_can_be_verified_after_pointer_motion_but_not_after_stop() {
+        use super::field_readback_allowed;
+        let before = (12, 30);
+        assert!(field_readback_allowed(before, Some(before), true));
+        assert!(field_readback_allowed(before, Some((12, 31)), true));
+        assert!(!field_readback_allowed(before, Some((12, 31)), false));
+        assert!(!field_readback_allowed(before, Some((13, 30)), true));
+        assert!(!field_readback_allowed(before, None, true));
+    }
 
     #[test]
     fn read_until_ready_without_reposting() {

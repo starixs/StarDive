@@ -110,6 +110,37 @@ fn cmd(line: &str) -> WireCommand {
 }
 
 #[test]
+fn emergency_revokes_local_card_before_worker_cleanup() {
+    use crate::final_gate::RunInterrupt;
+
+    let (mut c, _peer, _, h) = fixture();
+    let run = RunInterrupt::default();
+    c.final_gate().bind_run(run.clone());
+    let mut action = cmd("click 10 20");
+    action.confirm_handoff = Some(true);
+    action.sensitive_intent = Some(true);
+    let obs = c.execute(&action).observed.unwrap();
+    let id = "local-c1";
+    c.handle(&BrainEvent::ConfirmRequest(ConfirmRequest {
+        confirm_id: id.into(),
+        cmd_id: Some("c1".into()),
+        summary: obs["confirm_summary"].as_str().unwrap().into(),
+        countdown_s: 30.,
+    }))
+    .unwrap();
+    assert!(c.review_active(id));
+    run.stop();
+    assert!(!c.review_active(id));
+    assert!(c.send_confirm_reply(id, true).is_err());
+    c.send_user_stop().unwrap();
+    c.reset_stopped_for_new_run();
+    c.final_gate().bind_run(RunInterrupt::default());
+    assert!(!c.review_active(id));
+    assert!(!c.stopped());
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
 fn local_gate_only_releases_the_exact_approved_action_once() {
     for line in ["click 10 20", "click 100 40", "press alt+f4"] {
         for case in [

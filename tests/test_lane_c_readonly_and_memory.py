@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import os
 import sqlite3
 import time
 from io import BytesIO
@@ -572,7 +573,21 @@ def test_retiring_disk_writer_keeps_the_loop_available_until_close_finishes(tmp_
 
 def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, monkeypatch):
     """Queuing and encrypting 25 full frames to disk WAL SQLite must keep event-loop jitter < 2 ms."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-jitter-bench-key-32bytes!")
+    # Redaction scans the environment and resolves proxies on every enqueue.
+    # Use fixed inputs instead of measuring the runner's credentials and OS
+    # proxy discovery. Keep the real scrubber and encrypted store in the loop.
+    key, password = "fixture-jitter-value", "fixture-proxy-value"
+    monkeypatch.setattr(
+        os,
+        "environ",
+        {
+            "HOME": str(tmp_path),
+            "USERPROFILE": str(tmp_path),
+            "SKYDIVE_MEMORY_KEY": "lane-c-jitter-bench-key-32bytes!",
+            "JITTER_API_KEY": key,
+            "https_proxy": f"http://fixture:{password}@127.0.0.1:9",
+        },
+    )
     frames = [
         scale_frame(
             _jpeg(1088, 704, color=((i * 17) % 255, (i * 31) % 255, 140)), frame_ts=float(i), seq=i, tier="cruise"
@@ -626,7 +641,9 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
             for idx, sf in enumerate(frames, 1):
                 t0 = time.perf_counter()
                 loop.call_soon(probe, t0)
-                rec = agent.context.start_turn(user_text=f"步骤 {idx}", frame=sf, cursor_norm=(500, 500))
+                rec = agent.context.start_turn(
+                    user_text=f"步骤 {idx} {key} {password}", frame=sf, cursor_norm=(500, 500)
+                )
                 agent.context.queue_turn(rec, f"click {400 + idx} 500", "click->ok")
                 agent.context.queue_note(f"第 {idx} 步状态摘要")
                 dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -640,6 +657,7 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
         finally:
             await agent.close()
 
+        assert rec.user_text.endswith("[redacted] [redacted]")
         assert callbacks == len(frames) + 2 * writes
         assert agent.stats["write_failures"] == 0
         assert writes >= len(frames)

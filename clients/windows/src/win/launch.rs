@@ -85,6 +85,7 @@ fn is_default_browser_path(path: &str) -> bool {
 }
 
 fn check(epoch: LaunchEpoch) -> Result<(), String> {
+    super::interrupt::check()?;
     let Some((input, motion)) = monitor::motion_epoch() else {
         return Err("input: stopped".into());
     };
@@ -281,6 +282,7 @@ fn shell_button(name: &str, epoch: LaunchEpoch) -> Result<bool, String> {
         }
         check(epoch)?;
         mark("open_shell_invoke");
+        super::interrupt::check()?;
         pattern.Invoke().map_err(|_| "focus_unverified".to_string())?;
         Ok(true)
     }
@@ -301,11 +303,17 @@ fn request_focus(h: HWND) {
     // SAFETY: callers verified the matching HWND and checked the motion epoch.
     unsafe {
         if IsIconic(h).as_bool() {
+            if super::interrupt::check().is_err() {
+                return;
+            }
             mark(if ShowWindowAsync(h, SW_RESTORE).as_bool() {
                 "open_restore_queued"
             } else {
                 "open_restore_failed"
             });
+        }
+        if super::interrupt::check().is_err() {
+            return;
         }
         mark(if SetForegroundWindow(h).as_bool() {
             "open_focus_accepted"
@@ -403,6 +411,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                 check(epoch)?;
                 mark("open_hidden_main");
                 // SAFETY: unique catalog-matched main window on the selected monitor.
+                super::interrupt::check()?;
                 if !unsafe { ShowWindowAsync(h, if w.iconic { SW_RESTORE } else { SW_SHOW }) }.as_bool() {
                     mark("open_restore_failed");
                     return Err("focus_unverified".into());
@@ -450,6 +459,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
+                super::interrupt::check()?;
                 let _child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
                 mark("open_spawned");
             }
@@ -463,6 +473,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                     CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
                         .map_err(|_| "unsupported_app")?;
                 check(epoch)?;
+                super::interrupt::check()?;
                 activated = Some(
                     manager
                         .ActivateApplication(&HSTRING::from(id.as_str()), PCWSTR::null(), AO_NONE)

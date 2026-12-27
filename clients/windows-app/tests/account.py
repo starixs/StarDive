@@ -425,10 +425,31 @@ class AccountTests(unittest.TestCase):
         with self.cli(ok=True, authenticated=True, display_name="Sample", credits=0):
             self.assertEqual(
                 bridge.run({"op": "whoami"}),
-                dict(signed=True, name="Sample", email="", realtime=False, qwenRealtime=False, credits=0, debt=0),
+                dict(
+                    signed=True,
+                    name="Sample",
+                    email="",
+                    realtime=False,
+                    qwenRealtime=False,
+                    credits=0,
+                    debt=0,
+                    timedCredits=0,
+                    timedCreditsExpiresAt="",
+                    onboardingUnlock=None,
+                ),
             )
             with self.assertRaisesRegex(bridge.Failure, "积分不足"):
                 bridge.allowed_account()
+
+    def test_whoami_reads_current_debt_after_top_up(self):
+        with self.cli(ok=True, authenticated=True, credits=5, credit_debt=12):
+            self.assertEqual(bridge.run({"op": "whoami"})["debt"], 12)
+            with self.assertRaisesRegex(bridge.Failure, "欠费"):
+                bridge.allowed_account()
+        with self.cli(ok=True, authenticated=True, credits=5, credit_debt=0):
+            profile = bridge.run({"op": "whoami"})
+            self.assertEqual((profile["debt"], profile["credits"]), (0, 5))
+            bridge.allowed_account()
 
     def test_positive_balance(self):
         with self.cli(ok=True, authenticated=True, display_name="Sample", credits=321):

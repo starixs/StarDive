@@ -8,6 +8,7 @@ import json
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import MAX_MEMORY_CHARS, MEMORY_END, MEMORY_START, insert_text, memory_hint
 
+from brain_host import as_brain_host
 from test_server import ack, client, send, until
 
 
@@ -330,7 +331,8 @@ def test_reactivation_keeps_the_original_origin(monkeypatch):
     asyncio.run(run())
 
 
-def test_insert_limit_matches_the_app():
+def test_insert_limit_matches_the_app(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     # The app caps Insert at 2000 Unicode scalars (Python code points): exactly
     # that is accepted, one more is refused.
     thumb = "\U0001f44d\U0001f3fd"  # 1 grapheme, 2 code points
@@ -342,6 +344,24 @@ def test_insert_limit_matches_the_app():
             await until(ws, "error", code="bad_event")
             await send(ws, "answer.insert", text=thumb * 1000)
             c = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, c)
+            assert await s.job == [c["line"] + " (ok)"]
+
+    asyncio.run(run())
+
+
+def test_windows_drive_insert_refuses_oversize_then_accepts_exact_limit(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        async with client(platform="windows") as (ws, s):
+            text = "\U0001f44d\U0001f3fd" * 500  # 1000 Unicode scalars
+            await send(ws, "answer.insert", text=text + "x")
+            await until(ws, "error", code="insert")
+            assert "refused: too long for Windows Drive" in (await s.job)[0]
+            await send(ws, "answer.insert", text=text)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == f'type "{text}"'
             await ack(ws, c)
             assert await s.job == [c["line"] + " (ok)"]
 

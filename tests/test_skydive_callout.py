@@ -16,7 +16,7 @@ from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server import windows_ui
 from freefall.server.session import HEADER, NoModel, Session
 from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.dsl import ActionCommand, parse_dsl_line, parse_dsl_text
+from freefall.skydive.dsl import ActionCommand, DSLStreamParser, parse_dsl_line, parse_dsl_text
 from freefall.skydive.runtime import SkydiveRuntime
 from freefall.types import Frame
 from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
@@ -215,6 +215,23 @@ def test_unclosed_quote_never_leaks_following_lines_as_click_or_type():
         ActionCommand("draw_label", {"x": 100, "y": 200, "text": "旧标注"}, raw="draw_label 100 200 “旧标注”"),
         ActionCommand("done", {"text": "ok"}, raw="done 'ok'"),
     ]
+
+
+def test_quoted_type_distinguishes_destinations_from_literal_text():
+    assert parse_dsl_line("type “draft” INTO a field") is None
+    assert parse_dsl_line('type "message" in the editor') is None
+    assert parse_dsl_line('type "a note in the editor"').args["text"] == "a note in the editor"
+    assert parse_dsl_line('type "a" and "b"').args["text"] == '"a" and "b"'
+    assert parse_dsl_line("type 'unfinished") is None
+
+
+def test_streamed_type_quarantines_unclosed_quotes_and_recovers():
+    parser = DSLStreamParser()
+    events = parser.feed('type "partial')
+    events += parser.feed('\nclick 500 500\nkey Enter"\ntype "ok"\n')
+    events += parser.finish()
+    assert [e.command for e in events if e.kind == "ready"] == [ActionCommand("type", {"text": "ok"}, raw='type "ok"')]
+    assert [e.verb for e in events if e.kind == "cancelled"] == ["type"]
 
 
 def test_streamed_callout_tones_and_escapes_mac_and_windows(monkeypatch):

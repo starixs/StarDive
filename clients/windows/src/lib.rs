@@ -78,7 +78,7 @@ pub fn disclosure(a: &Args) -> String {
         "StarDive is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
          Esc twice may not reach StarDive while a window running as administrator has focus; \
-         click another window first, or close this terminal to stop.",
+         a detected higher-integrity foreground or desktop switch ends this run. Start again on a normal desktop.",
         a.brain
     )
 }
@@ -287,6 +287,19 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         None
     };
     let background = a.mode == freefall_client_core::protocol::Mode::Background;
+    let run = win::interrupt::InputRun::default();
+    let (release, wait) = std::sync::mpsc::channel();
+    let stop = {
+        let token = run.token.clone();
+        let release = release.clone();
+        move || {
+            if token.stop() {
+                let _ = release.send(());
+            }
+        }
+    };
+    let monitor = win::monitor::Monitor::start_for_run(background, stop.clone())?;
+    monitor.guard().check().map_err(|r| r.message())?;
     let target = a
         .private
         .as_deref()
@@ -301,7 +314,6 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         return Err("selected application changed".into());
     }
     let backends = win::backends(target, background)?;
-    let monitor = win::monitor::Monitor::start()?;
     if should_prewarm_catalog(a, desktop_launch(a), std::env::var_os("STARDIVE_DISPLAY").is_some()) {
         win::catalog::prewarm_async();
     }
@@ -311,6 +323,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         std::thread::spawn(move || {
             let mut line = String::new();
             let _ = std::io::stdin().read_line(&mut line);
+            stop();
             win::monitor::pipe_closed();
             let _ = tx.send(());
         });
@@ -337,7 +350,25 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    std::thread::scope(|scope| {
+        let releasing = run.clone();
+        scope.spawn(move || {
+            let _ = wait.recv();
+            if !releasing.release() {
+                eprintln!("input release unverified");
+            }
+        });
+        // Wake the scoped helper even if the runner unwinds while a pipe
+        // reader still owns a sender.
+        struct Finish(std::sync::mpsc::Sender<()>);
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let _finish = Finish(release);
+        run.scoped(|| runner::run_with_output(CLIENT_NAME, a, backends, hooks, output))
+    })
 }
 
 #[cfg(not(windows))]

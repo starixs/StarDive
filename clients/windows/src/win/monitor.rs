@@ -13,19 +13,30 @@ use freefall_client_core::safety::UserEvent;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
 };
+use windows::Win32::UI::WindowsAndMessaging::{EVENT_SYSTEM_DESKTOPSWITCH, WINEVENT_OUTOFCONTEXT};
 
+use super::desktop_guard::{self, CURRENT, DesktopGuard, Reason};
 use crate::hooks::{self, Pumped};
 
 type FinalGateHook = (Arc<FinalReviewGate>, Instant);
-static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
+// A hook that is still winding down can only signal its original run.
+struct HookSink {
+    tx: Sender<UserEvent>,
+    background: bool,
+    kill: freefall_client_core::safety::KillSwitch,
+    emergency: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+thread_local! {
+    static SINK: std::cell::RefCell<Option<HookSink>> = const { std::cell::RefCell::new(None) };
+}
 /// Optional synchronous Gate 1 fence updated directly on the low-level hook thread.
 static FINAL_GATE: OnceLock<Mutex<Option<FinalGateHook>>> = OnceLock::new();
-/// Set when GetMessageW fails on the hook thread (the hooks are gone).
-static LOST: AtomicBool = AtomicBool::new(false);
+
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 
 pub fn attach_final_gate(gate: Arc<FinalReviewGate>, started: Instant) {
@@ -68,30 +79,69 @@ pub(super) fn motion_epoch() -> Option<(u64, u64)> {
 /// The user-input count; `u64::MAX` once the hooks are lost (Esc twice can
 /// no longer be seen, so typing stops).
 pub fn user_input_count() -> u64 {
-    if LOST.load(Ordering::SeqCst) {
+    if CURRENT
+        .lock()
+        .map_or(true, |g| g.as_ref().is_some_and(|g| g.reason().is_some()))
+    {
         return u64::MAX;
     }
     USER_INPUT.load(Ordering::SeqCst)
 }
 
-fn forward(e: Option<UserEvent>) {
-    if let Some(e) = &e
-        && hooks::counts_as_user_input(e)
-    {
-        USER_INPUT.fetch_add(1, Ordering::SeqCst);
-        if let Some(slot) = FINAL_GATE.get()
-            && let Ok(guard) = slot.try_lock()
-            && let Some((gate, started)) = guard.as_ref()
-        {
-            gate.record_interrupt(started.elapsed().as_secs_f64(), true);
+impl HookSink {
+    fn forward(&mut self, e: UserEvent) {
+        if hooks::counts_as_user_input(&e) {
+            if matches!(
+                e.kind,
+                freefall_client_core::safety::UserEventKind::KeyDown { escape: true }
+            ) && self.kill.on_escape(e.t)
+                && let Some(stop) = &self.emergency
+            {
+                stop();
+            }
+            USER_INPUT.fetch_add(1, Ordering::SeqCst);
+            if !self.background
+                && let Some(slot) = FINAL_GATE.get()
+                && let Ok(guard) = slot.try_lock()
+                && let Some((gate, started)) = guard.as_ref()
+            {
+                gate.record_interrupt(started.elapsed().as_secs_f64(), true);
+            }
         }
+        let _ = self.tx.send(e);
     }
-    if let (Some(e), Some(sink)) = (e, SINK.get())
-        && let Ok(guard) = sink.lock()
-        && let Some(tx) = guard.as_ref()
-    {
-        let _ = tx.send(e);
+}
+
+fn forward(e: Option<UserEvent>) {
+    if let Some(e) = e {
+        SINK.with_borrow_mut(|slot| {
+            if let Some(sink) = slot {
+                sink.forward(e);
+            }
+        });
     }
+}
+
+thread_local! {
+    static DESKTOP: std::cell::OnceCell<Arc<DesktopGuard>> = const { std::cell::OnceCell::new() };
+}
+
+// Even a switch back between two samples invalidates the previous run.
+// OUTOFCONTEXT delivers the notification on the installing thread.
+unsafe extern "system" fn switched(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: windows::Win32::Foundation::HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    DESKTOP.with(|slot| {
+        if let Some(guard) = slot.get() {
+            guard.stop(Reason::Desktop);
+        }
+    });
 }
 
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -150,19 +200,43 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 pub struct Monitor {
     rx: Receiver<UserEvent>,
     thread: u32,
+    worker: Option<std::thread::JoinHandle<()>>,
+    guard: Arc<DesktopGuard>,
+    reported: std::cell::Cell<bool>,
 }
 
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
+        Self::start_inner(false, None)
+    }
+
+    pub fn start_for_run(background: bool, emergency: impl Fn() + Send + Sync + 'static) -> Result<Monitor, String> {
+        Self::start_inner(background, Some(Arc::new(emergency)))
+    }
+
+    fn start_inner(background: bool, emergency: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<Monitor, String> {
         let (tx, rx) = channel();
-        let sink = SINK.get_or_init(|| Mutex::new(None));
-        *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
+        let mut current = CURRENT.lock().map_err(|_| Reason::Monitor.message())?;
+        if current.is_some() {
+            return Err(Reason::Monitor.message().into());
+        }
+        let mut guard = DesktopGuard::new();
+        guard.emergency = emergency.clone();
+        let guard = Arc::new(guard);
+        let worker = guard.clone();
         now();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("freefall-input-monitor".into())
             .spawn(move || {
+                use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, WM_TIMER};
+                SINK.replace(Some(HookSink {
+                    tx,
+                    background,
+                    emergency,
+                    kill: freefall_client_core::safety::KillSwitch::new(),
+                }));
                 // SAFETY: hooks are installed and removed on this thread, which
                 // runs the message loop they need.
                 unsafe {
@@ -182,22 +256,47 @@ impl Monitor {
                             return;
                         }
                     };
-                    let _ = ready_tx.send(Ok(GetCurrentThreadId()));
+                    DESKTOP.with(|slot| {
+                        let _ = slot.set(worker.clone());
+                    });
+                    let switches = SetWinEventHook(
+                        EVENT_SYSTEM_DESKTOPSWITCH,
+                        EVENT_SYSTEM_DESKTOPSWITCH,
+                        None,
+                        Some(switched),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    );
+                    // Force creation of the message queue before publishing the thread ID.
+                    let timer = SetTimer(None, 0, desktop_guard::TICK_MS, None);
+                    if switches.is_invalid() || timer == 0 || ready_tx.send(Ok(GetCurrentThreadId())).is_err() {
+                        if !switches.is_invalid() {
+                            let _ = UnhookWinEvent(switches);
+                        }
+                        let _ = UnhookWindowsHookEx(kb);
+                        let _ = UnhookWindowsHookEx(ms);
+                        return;
+                    }
                     let mut msg = MSG::default();
                     loop {
                         match hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0) {
+                            Pumped::Message if msg.message == WM_TIMER && msg.wParam.0 == timer => {
+                                worker.tick();
+                                if worker.finished() {
+                                    break;
+                                }
+                            }
                             Pumped::Message => {
                                 let _ = TranslateMessage(&msg);
                                 DispatchMessageW(&msg);
                             }
-                            Pumped::Quit => break,
-                            Pumped::Failed => {
-                                // Never spin on -1: end the loop and stop the session.
-                                LOST.store(true, Ordering::SeqCst);
-                                break;
-                            }
+                            Pumped::Quit | Pumped::Failed => break,
                         }
                     }
+                    worker.lost();
+                    let _ = UnhookWinEvent(switches);
+                    let _ = KillTimer(None, timer);
                     let _ = UnhookWindowsHookEx(kb);
                     let _ = UnhookWindowsHookEx(ms);
                 }
@@ -206,7 +305,18 @@ impl Monitor {
         let thread = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "monitor: hook thread did not start")??;
-        Ok(Monitor { rx, thread })
+        *current = Some(guard.clone());
+        Ok(Monitor {
+            rx,
+            thread,
+            worker: Some(handle),
+            guard,
+            reported: Default::default(),
+        })
+    }
+
+    pub fn guard(&self) -> Arc<DesktopGuard> {
+        self.guard.clone()
     }
 
     /// Everything the user did since the last call. If the hook thread died,
@@ -216,9 +326,19 @@ impl Monitor {
     }
 
     pub fn drain_with_status(&self) -> (Vec<UserEvent>, bool) {
-        let mut events: Vec<UserEvent> = self.rx.try_iter().collect();
-        let lost = LOST.swap(false, Ordering::SeqCst);
-        if lost {
+        let mut events = Vec::new();
+        loop {
+            match self.rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.guard.lost();
+                    break;
+                }
+            }
+        }
+        let lost = self.guard.check().is_err();
+        if lost && !self.reported.replace(true) {
             events.extend(hooks::hooks_lost(now()));
         }
         (events, lost)
@@ -228,15 +348,164 @@ impl Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         set_confirm_window(0);
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
         detach_final_gate();
-        if let Some(sink) = SINK.get()
-            && let Ok(mut g) = sink.lock()
+        self.guard.retire();
+        // Finish retiring the old hooks before the next session can install
+        // its final gate. The timer also exits on the latched stop.
+        // SAFETY: only our worker's message queue receives WM_QUIT.
+        if worker.is_finished() || unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+            let _ = worker.join();
+        }
+        if let Ok(mut current) = CURRENT.lock()
+            && current.as_ref().is_some_and(|g| Arc::ptr_eq(g, &self.guard))
         {
-            *g = None;
+            *current = None;
         }
-        // SAFETY: ends the hook thread's message loop; it unhooks itself.
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    #[test]
+    fn restriction_ends_both_modes_including_late_commands_and_frames() {
+        use freefall_client_core::{
+            Client, ClientConfig, fakes,
+            privacy::{CaptureScope, TargetBinding},
+            protocol::Mode,
+            transport::{Transport, mem_pair},
+        };
+        use serde_json::json;
+        for mode in [Mode::Drive, Mode::Background] {
+            for reason in [Reason::Desktop, Reason::Elevated, Reason::Unknown, Reason::Monitor] {
+                let (_tx, rx) = channel();
+                let guard = Arc::new(DesktopGuard::simulated());
+                let monitor = Monitor {
+                    rx,
+                    thread: 0,
+                    worker: None,
+                    guard: guard.clone(),
+                    reported: Default::default(),
+                };
+                let (client, mut peer) = mem_pair();
+                let binding = TargetBinding {
+                    pid: 4242,
+                    start_time: 1,
+                };
+                let private = mode == Mode::Background;
+                let (backends, h) = fakes::backends(private.then_some(binding));
+                let mut cfg = ClientConfig::new("guard-test/0.1");
+                cfg.mode = mode;
+                if private {
+                    cfg.scope = CaptureScope::Private {
+                        display: 1,
+                        binding,
+                        name: "FixtureApp".into(),
+                    };
+                }
+                let mut client = Client::new(cfg, client, backends);
+                client.set_user_monitor(Box::new(move || monitor.drain()));
+                let mut say = |kind: &str, data: serde_json::Value| {
+                    peer.send_text(json!({"type":kind,"id":"evt_b","session":"s_1","ts":1.0,"data":data}).to_string())
+                        .unwrap()
+                };
+                say("session.created", json!({"session":"s_1","brain":"freefall/0.2"}));
+                let timeout = Duration::from_secs(1);
+                client.start(timeout).unwrap();
+                assert!(client.capture_once().unwrap());
+                let command = |id: &str| json!({"cmds":[{"cmd_id":id,"line": if private {"click 10 10"} else {"hold control"},"frame_seq":1,"mode":mode.as_str()}]});
+                say("computer.commands", command("normal"));
+                client.pump(timeout).unwrap();
+                assert!(!h.posted.borrow().is_empty());
+                guard.stop(reason);
+                client.poll_user().unwrap();
+                assert!(client.stopped());
+                assert!(h.held.borrow().is_empty());
+                let posted = h.posted.borrow().len();
+                for id in ["restricted", "recovered"] {
+                    say("computer.commands", command(id));
+                    client.pump(timeout).unwrap();
+                    assert_eq!(h.posted.borrow().len(), posted);
+                    assert!(h.acted.borrow().is_empty());
+                    assert!(!client.capture_once().unwrap());
+                    assert_eq!(*h.grabs.borrow(), 1);
+                    guard.tick(); // ordinary desktop again
+                }
+                assert_eq!(guard.reason(), Some(reason));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "installs the normal hooks on an interactive Windows desktop"]
+    fn native_monitor_exit_stops_and_only_a_new_monitor_recovers() {
+        let (stop, stopped) = channel();
+        let monitor = Monitor::start_for_run(true, move || stop.send(()).unwrap()).unwrap();
+        let guard = monitor.guard();
+        guard.check().unwrap();
+        // SAFETY: quit only our own test worker. Never inject input.
         unsafe {
-            let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
+            PostThreadMessageW(monitor.thread, WM_QUIT, WPARAM(0), LPARAM(0)).unwrap();
         }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while guard.reason().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(guard.reason(), Some(Reason::Monitor));
+        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(monitor.drain_with_status().1);
+        drop(monitor);
+        let fresh = Monitor::start().unwrap();
+        fresh.guard().check().unwrap();
+        assert_eq!(guard.check(), Err(Reason::Monitor));
+    }
+
+    #[test]
+    fn closed_hook_channel_cannot_pass_as_idle() {
+        let (tx, rx) = channel();
+        drop(tx);
+        let monitor = Monitor {
+            rx,
+            thread: 0,
+            worker: None,
+            guard: Arc::new(DesktopGuard::new()),
+            reported: Default::default(),
+        };
+        let (events, lost) = monitor.drain_with_status();
+        assert!(lost, "a dead monitor was considered healthy");
+        assert_eq!(events.len(), 2);
+        assert_eq!(monitor.guard.reason(), Some(Reason::Monitor));
+        assert!(monitor.drain().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_input_and_tagged_esc_do_not_stop_but_physical_double_escape_does() {
+        let (tx, _rx) = channel();
+        let token = freefall_client_core::final_gate::RunInterrupt::default();
+        let run = token.clone();
+        let mut sink = HookSink {
+            tx,
+            background: true,
+            kill: freefall_client_core::safety::KillSwitch::new(),
+            emergency: Some(Arc::new(move || {
+                run.stop();
+            })),
+        };
+        sink.forward(hooks::mouse(hooks::WM_LBUTTONDOWN, 0, 0.1).unwrap());
+        for (vk, tag, t) in [(65, 0, 0.2), (27, crate::keys::EXTRA_INFO, 0.3), (27, 0, 0.4)] {
+            sink.forward(hooks::keyboard(hooks::WM_KEYDOWN, vk, tag, t).unwrap());
+            assert!(!token.stopped());
+        }
+        sink.forward(hooks::keyboard(hooks::WM_KEYDOWN, 27, 0, 0.8).unwrap());
+        assert!(token.stopped());
     }
 }

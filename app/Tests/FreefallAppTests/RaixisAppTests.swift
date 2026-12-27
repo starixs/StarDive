@@ -91,6 +91,69 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
 }
 
 @MainActor
+@Test func creditRefreshRequiresBothClearedDebtAndUsableCredits() {
+    let suite = "com.starixs.StarDive.credit-refresh"
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.raixisStatus = .signedIn(.init(email: "", displayName: "Demo", credits: 0, creditDebt: 12))
+    var requests = 0
+    var finish: ((Int32?, Data, Data, Bool) -> Void)?
+    state.runRaixisCLI = { args, _, done in
+        #expect(args == ["whoami", "--json"])
+        requests += 1
+        finish = done
+        return {}
+    }
+    state.refreshLowCreditBalance()
+    state.refreshLowCreditBalance()
+    #expect(requests == 1)
+    #expect(state.refreshingRaixisAccount)
+    #expect(state.lowCreditProfile?.creditDebt == 12)
+    finish?(0, Data(#"{"ok":true,"authenticated":true,"credits":10,"credit_debt":2}"#.utf8), Data(), false)
+    #expect(state.lowCreditProfile?.creditDebt == 2)
+    #expect(!state.refreshingRaixisAccount)
+    state.refreshLowCreditBalance()
+    finish?(0, Data(#"{"ok":true,"authenticated":true,"credits":0,"credit_debt":0}"#.utf8), Data(), false)
+    #expect(state.lowCreditProfile?.credits == 0)
+    state.refreshLowCreditBalance()
+    finish?(0, Data(#"{"ok":true,"authenticated":true,"credits":10,"credit_debt":0}"#.utf8), Data(), false)
+    #expect(state.lowCreditProfile == nil)
+    #expect(state.raixisStatus.isSignedIn)
+    state.refreshLowCreditBalance()
+    #expect(requests == 3)
+}
+
+@MainActor
+@Test func creditRefreshKeepsWarningOnFailureButHonorsExpiredSession() {
+    let suite = "com.starixs.StarDive.credit-refresh-retry"
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.raixisStatus = .signedIn(.init(email: "", displayName: "Demo", credits: 0, creditDebt: 12))
+    state.runRaixisCLI = { _, _, done in
+        done(nil, Data(), Data(), true)
+        return {}
+    }
+    state.refreshLowCreditBalance()
+    #expect(state.creditRefreshFailed)
+    #expect(state.lowCreditProfile?.creditDebt == 12)
+    #expect(!state.refreshingRaixisAccount)
+    state.runRaixisCLI = { _, _, done in
+        done(3, Data(#"{"ok":false,"error":"network offline"}"#.utf8), Data(), false)
+        return {}
+    }
+    state.refreshLowCreditBalance()
+    #expect(state.creditRefreshFailed)
+    #expect(state.lowCreditProfile?.creditDebt == 12)
+    state.runRaixisCLI = { _, _, done in
+        done(3, Data(#"{"ok":false,"error":"Raixis session expired"}"#.utf8), Data(), false)
+        return {}
+    }
+    state.refreshLowCreditBalance()
+    #expect(!state.creditRefreshFailed)
+    #expect(state.raixisStatus == .signedOut)
+}
+
+@MainActor
 @Test func raixisRefreshAndSignOutBehavior() {
     let (state, store) = raixisTestState(suite: "com.starixs.StarDive.raixis-signout")
     defer { store.removePersistentDomain(forName: "com.starixs.StarDive.raixis-signout") }

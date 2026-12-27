@@ -1450,7 +1450,14 @@ final class AppState: ObservableObject {
     }
     @Published var raixisSigningOut = false
     private var raixisSignInCancel: (() -> Void)?
-    private var raixisRefreshCancel: (() -> Void)?
+    @Published private var raixisRefreshCancel: (() -> Void)?
+    @Published private(set) var creditRefreshFailed = false
+    var refreshingRaixisAccount: Bool { raixisRefreshCancel != nil }
+    var lowCreditProfile: RaixisAccount.Profile? {
+        guard case .signedIn(let profile) = raixisStatus,
+              profile.creditDebt > 0 || profile.credits <= 0 else { return nil }
+        return profile
+    }
     private var raixisSignOutCancel: (() -> Void)?
     private var raixisOpToken = UUID()
     /// Runs a `stardive` CLI auth subcommand off the main thread; replaced in tests.
@@ -4244,10 +4251,16 @@ final class AppState: ObservableObject {
         if wasHosted { applyBrainSettings() }
     }
 
+    func refreshLowCreditBalance() {
+        guard lowCreditProfile != nil else { return }
+        refreshRaixisAccount()
+    }
+
     /// Checks saved Raixis credentials via `stardive whoami --json`.
     func refreshRaixisAccount(showError: Bool = false) {
         guard raixisStatus != .signingIn, !raixisSigningOut, raixisSignOutCancel == nil else { return }
         if !showError && raixisRefreshCancel != nil { return }
+        creditRefreshFailed = false
         raixisRefreshCancel?()
         raixisRefreshCancel = nil
         let token = UUID()
@@ -4265,6 +4278,11 @@ final class AppState: ObservableObject {
                 return
             }
             let err = RaixisAccount.parseError(stdout) ?? RaixisAccount.parseError(stderr)
+            if self.lowCreditProfile != nil && (timedOut || !RaixisAccount.isNotSignedInError(err)) {
+                // A failed balance lookup does not establish a sign-out or a successful top-up.
+                self.creditRefreshFailed = true
+                return
+            }
             if timedOut {
                 if showError {
                     self.raixisStatus = .failed(tr("查询锐识账号超时，请重试。", "Checking Raixis account timed out. Please try again."))
@@ -4296,6 +4314,7 @@ final class AppState: ObservableObject {
         raixisRefreshCancel = nil
         let token = UUID()
         raixisOpToken = token
+        creditRefreshFailed = false
         raixisStatus = .signingIn
         var finished = false
         let cancel = runRaixisCLI(["login", "--json"], 310) { [weak self] _, stdout, stderr, timedOut in

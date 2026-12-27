@@ -6,7 +6,10 @@ const request = (op, options = {}) => invoke("request", {req: sessionOptions(opt
 const continuous=p=>p.speech==="raixis-live"||p.speech==="local-live";
 const onDevice=p=>p.speech==="local"||p.speech==="local-live";
 // Playback is local to the WebView. Never pass installed voice identifiers or UI-only prefs to the service.
-function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmTimeout,overlayVisible,voiceShortcut,idlePauseMinutes,...options},op) {return {...options,op};}
+function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,idlePauseMinutes,...options},op) {
+  if(op==="task")options.confirmTimeout=confirmTimeout;
+  return {...options,op};
+}
 const DEFAULT_IDLE_PAUSE_MINUTES=5;
 const IDLE_PAUSE_OPTIONS=[0,1,3,5,10];
 function normalizeIdlePauseMinutes(value){
@@ -125,9 +128,20 @@ let official=true;
 // Keep a locally chosen destination and sharing scope separate from the official app.
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:false,confirmTimeout:5,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES};
-function prefs(raw=localStorage.getItem(prefKey())) {
-  const p={...defaults,...JSON.parse(raw || "{}")};
+  confirmRisky:true,confirmTimeout:3,pace:1,tolerance:"standard",pointer:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES};
+function storedPrefs(raw){
+  try{
+    const value=JSON.parse((raw===undefined?localStorage.getItem(prefKey()):raw)||"{}");
+    if(value&&typeof value==="object"&&!Array.isArray(value))return value;
+  }catch{}
+  return {};
+}
+function prefs(raw) {
+  const saved=storedPrefs(raw);
+  const p={...defaults,...saved};
+  // Old builds persisted their implicit false alongside unrelated preferences.
+  p.reviewPending=saved.confirmRisky===false&&saved.confirmReviewed!==true;
+  p.confirmRisky=saved.confirmRisky!==false||p.reviewPending;
   if(!["drive","background"].includes(p.mode))p.mode="drive";
   delete p.drive;
   p.read=p.read===true;
@@ -135,7 +149,7 @@ function prefs(raw=localStorage.getItem(prefKey())) {
   p.overlayVisible=p.overlayVisible===true;
   p.voiceShortcut=normalizeVoiceShortcut(p.voiceShortcut);
   p.idlePauseMinutes=normalizeIdlePauseMinutes(p.idlePauseMinutes);
-  p.confirmTimeout=Number.isFinite(Number(p.confirmTimeout))?Math.max(1,Math.min(10,Math.round(Number(p.confirmTimeout)))):5;
+  p.confirmTimeout=Number.isInteger(p.confirmTimeout)?Math.max(1,Math.min(10,p.confirmTimeout)):defaults.confirmTimeout;
   if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
   p.voiceRate=Number.isFinite(p.voiceRate)?Math.max(.5,Math.min(1.5,p.voiceRate)):1;
@@ -161,7 +175,10 @@ function prefs(raw=localStorage.getItem(prefKey())) {
   delete p.gatewaySpeak;
   return p;
 }
-function save(p) { localStorage.setItem(prefKey(),JSON.stringify(p)); }
+function save({reviewPending,...p}) {
+  if(reviewPending)p.confirmRisky=false; // Preserve the legacy value until the user reviews it.
+  localStorage.setItem(prefKey(),JSON.stringify(p));
+}
 const localVoices=()=>window.speechSynthesis?.getVoices().filter(v=>v.localService)??[];
 let spoken=null;
 function stopSpeech(){
@@ -188,14 +205,16 @@ addEventListener("pagehide",stopSpeech);
 const svg = path => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="'+path+'"/></svg>';
 $("stop").onclick = () => panel("stop");
 if($("clearInk"))$("clearInk").onclick=()=>panel("dismiss-latest");
-let escapeAt = -1000;
+let escapeAt = -Infinity;
+function resetEscape(){escapeAt=-Infinity;}
 addEventListener("keydown", e=>{
   if(e.key!=="Escape" || e.repeat) return;
   stopSpeech();
   const now=performance.now();
-  if(now-escapeAt<600) panel("stop");
-  else panel("dismiss-ink");
-  escapeAt=now;
+  const stop=now-escapeAt<600;
+  // Consume the pair. The second press cannot start the next task's pair.
+  escapeAt=stop?-Infinity:now;
+  panel(stop?"stop":"dismiss-ink");
 });
 
 function micOptions({micDevice}=prefs()){
@@ -577,7 +596,8 @@ function voiceProfile(hooks={}){
 function settings(){
   invoke("journal_enabled").then(value=>{$("journalNotice").hidden=value!==true;}).catch(()=>{});
   const setup=$("onboardingModal"), setupSeen=prefKey()+"-setup-seen";
-  const firstRun=!localStorage.getItem(prefKey())&&!localStorage.getItem(setupSeen);
+  let firstRun=false;
+  try{firstRun=!localStorage.getItem(prefKey())&&!localStorage.getItem(setupSeen);}catch{}
   let signedIn=false, permissionsOnly=false, draftScope=null;
   const p=prefs(), nav=[...document.querySelectorAll("nav button")];
   // A previous local choice must never silently start sending audio to the cloud.
@@ -648,7 +668,7 @@ function settings(){
       profileState=st;
       renderSpeakerHint();
       syncSetup();
-      const savedPref=JSON.parse(localStorage.getItem(prefKey())||"{}");
+      const savedPref=storedPrefs();
       if(st.loaded&&st.enrolled&&st.enabled&&!savedPref.speaker&&p.speaker!=="saved"){
         p.speaker="saved";save(p);render();
       }
@@ -705,7 +725,7 @@ function settings(){
   addEventListener("storage",e=>{if(e.key==="state"&&e.newValue==="处理中")stopPreview();});
   listen("cancel-recording",stopPreview);
   listen("cancel",stopPreview);
-  const legacyPrefs=JSON.parse(localStorage.getItem(prefKey())||"{}");
+  const legacyPrefs=storedPrefs();
   if((legacyPrefs.provider && legacyPrefs.provider!==p.provider) || (legacyPrefs.speech && legacyPrefs.speech!==p.speech) || "gatewaySpeak" in legacyPrefs){
     delete legacyPrefs.gatewaySpeak;
     save({...legacyPrefs,provider:p.provider,speech:p.speech});
@@ -867,6 +887,7 @@ function settings(){
       background:"在共享范围内操作，鼠标留给你。"}[p.mode];
     [...$("scopes").children].forEach((b,i)=>b.classList.toggle("active",p.scope===["screen","app"][i]));
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
+    $("confirmRisky").checked=p.confirmRisky;
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
     $("countdownMinus").disabled=p.confirmTimeout<=1;
     $("countdownPlus").disabled=p.confirmTimeout>=10;
@@ -903,9 +924,23 @@ function settings(){
       save(p);render();
     };
   }
-  $("countdownMinus").onclick=()=>{if(p.confirmTimeout>1){p.confirmTimeout--;save(p);render();}};
-  $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10){p.confirmTimeout++;save(p);render();}};
-  $("sharingDetailsBtn").onclick=()=>{$("sharingDetails").hidden=!$("sharingDetails").hidden;};
+  function saveConfirmation(changes){
+    try{
+      const next={...p,...changes};
+      save(next);
+      Object.assign(p,next);
+      $("confirmRisky").setCustomValidity("");
+    }catch{
+      $("confirmRisky").setCustomValidity("设置未保存，请检查本机存储后重试。");
+      $("confirmRisky").reportValidity();
+    }
+    render();
+  }
+  $("confirmRisky").onchange=()=>saveConfirmation({
+    confirmRisky:$("confirmRisky").checked,confirmReviewed:true,reviewPending:false
+  });
+  $("countdownMinus").onclick=()=>{if(p.confirmTimeout>1)saveConfirmation({confirmTimeout:p.confirmTimeout-1});};
+  $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10)saveConfirmation({confirmTimeout:p.confirmTimeout+1});};
   $("dailyUpdates").onchange=()=>{p.dailyUpdates=$("dailyUpdates").checked;save(p);};
   if($("overlayVisible")){
     $("overlayVisible").checked=!!p.overlayVisible;
@@ -1035,7 +1070,7 @@ function settings(){
       $("launchNote").textContent=String(e||"无法更改登录启动设置。");
     }
   };
-  for (const id of ["pace","confirmRisky","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
+  for (const id of ["pace","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=async()=>{
       voiceCtrl.stop();
@@ -1289,10 +1324,25 @@ function settings(){
     if(!$("memoryOn").closest("section").hidden)memoryAction("read");
   });
   const buttons=["login","whoami","logout","recharge"].map($);
-  let accountBusy=false;
+  let accountBusy=false,lowCredits=false;
+  const balanceRefresh=$("balanceRefresh"),balanceError=$("balanceError");
+  async function recharge(){
+    try{await request("recharge");}
+    catch(e){
+      $("accountNote").textContent=String(e);
+      if(lowCredits){
+        balanceError.textContent="未能打开充值页，请稍后重试。";
+        balanceError.hidden=false;
+      }
+    }
+  }
   async function accountAction(op){
     if(accountBusy)return;
     accountBusy=true;
+    balanceRefresh.disabled=true;
+    balanceRefresh.textContent="刷新中…";
+    balanceError.hidden=true;
+    $("accountBannerAction").disabled=true;
     syncSetup();
     $("cancelLogin").hidden=op!=="login";
     buttons.forEach(x=>x.disabled=true);
@@ -1300,6 +1350,8 @@ function settings(){
     try{
       const a=await request(op);
       signedIn=a.signed===true;
+      lowCredits=signedIn&&(a.debt>0||a.credits<=0);
+      balanceRefresh.hidden=!official||!lowCredits;
       $("accountDescription").hidden=signedIn;
       $("accountBadge").textContent=a.signed?"已登录":a.expired?"已过期":"未登录";
       $("accountEmail").hidden=!a.signed||!a.email||a.email===a.name;
@@ -1329,16 +1381,20 @@ function settings(){
         $("accountBannerText").textContent=a.expired?"锐识账号登录已过期，请重新登录":"未登录锐识账号";
         $("accountBannerAction").textContent="立即登录";
         $("accountBannerAction").onclick=()=>{page(2);accountAction("login");};
-      }else if(official&&(a.debt>0||a.credits<=0)){
+      }else if(official&&lowCredits){
         $("accountBanner").hidden=false;
         $("accountBannerText").textContent=a.debt>0?a.name+" · 欠费 "+a.debt+" 积分":a.name+" · 积分余额不足";
         $("accountBannerAction").textContent="立即充值";
-        $("accountBannerAction").onclick=()=>request("recharge").catch(e=>{$("accountNote").textContent=String(e);});
+        $("accountBannerAction").onclick=recharge;
       }else{
         $("accountBanner").hidden=true;
       }
     }catch(e){
-      if(op==="whoami"){
+      if(op==="whoami"&&lowCredits){
+        // Keep the last known balance until the server confirms recovery or sign-out.
+        balanceError.textContent="刷新失败，显示上次余额。请检查网络后重试。";
+        balanceError.hidden=false;
+      }else if(op==="whoami"){
         signedIn=false;
         $("accountBadge").textContent="未同步";
         $("accountEmail").hidden=$("recharge").hidden=true;
@@ -1350,6 +1406,9 @@ function settings(){
       $("accountNote").textContent=String(e);
     }finally{
       accountBusy=false;
+      balanceRefresh.disabled=false;
+      balanceRefresh.textContent="刷新余额";
+      $("accountBannerAction").disabled=false;
       $("cancelLogin").hidden=true;
       buttons.forEach(x=>x.disabled=false);
       if(op==="login"&&signedIn)loginPending=true;
@@ -1359,9 +1418,11 @@ function settings(){
     }
   }
   buttons.filter(b=>b.id!=="recharge").forEach(b=>b.onclick=()=>accountAction(b.id));
-  $("recharge").onclick=async()=>{
-    try{await request("recharge");}catch(e){$("accountNote").textContent=String(e);}
-  };
+  $("recharge").onclick=recharge;
+  balanceRefresh.onclick=()=>accountAction("whoami");
+  window.addEventListener("focus",()=>{
+    if(lowCredits&&p.provider==="raixis")accountAction("whoami");
+  });
   $("cancelLogin").onclick=()=>panel("cancel-login");
   addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh"&&p.provider==="raixis")accountAction("whoami");});
   // Keys are submitted only to the native settings channel. Never store them in preferences or task requests.
@@ -1841,8 +1902,10 @@ function settings(){
   listen("open-history",()=>page(7));
   listen("open-update",()=>{page(6);$("checkUpdate").click();});
   listen("progress",({payload:m})=>{$("service").textContent=m.event==="status"?m.text:"处理中";});
-  listen("cancel",()=>{$("service").textContent="已停止";});
-  addEventListener("storage",e=>{if(e.key==="state")$("service").textContent=e.newValue;});
+  listen("cancel",()=>{resetEscape();$("service").textContent="已停止";});
+  addEventListener("storage",e=>{
+    if(e.key==="state"){resetEscape();$("service").textContent=e.newValue;}
+  });
   render();page(0);
   voiceCtrl.refresh(true);
   if(p.provider==="raixis")accountAction("whoami");
@@ -1890,10 +1953,11 @@ function island(){
   // WebView2 populates the installed voices asynchronously on first access.
   localVoices();
   if(window.ResizeObserver)observeIsland($("voiceSignal").parentElement);
-  let busy=false, recording=null, generation=0;
+  let busy=false, recording=null, generation=0, cancelledGeneration=-1;
   const caption=$("caption"), input=$("prompt");
   const pill=caption.closest(".pill");
   let journalId="", paint=0, collapse, draftId="";
+  let activeConfirmId="", confirmTick=null;
   function stamp(stage,id=journalId,seq=0){
     if(!id)return;
     invoke("journal_ui",{id,stage,timestamp:Date.now(),seq}).catch(()=>{});
@@ -1937,6 +2001,7 @@ function island(){
     style.setProperty("--light-y",e.clientY+"px");
   },{passive:true});
   const say=(title,note,stage="")=>{
+    if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
     ++paint;
     const split=title.indexOf(" · ");
     caption.firstElementChild.textContent=split<0?title:title.slice(0,split);
@@ -2003,7 +2068,6 @@ function island(){
     pill.classList?.toggle("has-choices",true);
     return true;
   }
-  let activeConfirmId="", confirmTick=null;
   const surfaceSlot=$("surfaceSlot");
   const islandSurfaceStore=globalThis.StarDiveSurface?globalThis.StarDiveSurface.createStore({
     onAction(payload){
@@ -2021,7 +2085,9 @@ function island(){
   }):null;
   function renderIslandSurface(){
     if(!surfaceSlot||!islandSurfaceStore)return;
-    const entry=islandSurfaceStore.ephemeral;
+    // Keep the surface in its store while the confirmation owns the island.
+    if(activeConfirmId&&surfaceSlot.hidden)return;
+    const entry=activeConfirmId?null:islandSurfaceStore.ephemeral;
     surfaceSlot.replaceChildren();
     if(!entry){
       surfaceSlot.hidden=true;
@@ -2036,6 +2102,7 @@ function island(){
     pill.dataset.reply="true";
     pill.classList?.toggle("has-surface",true);
     requestAnimationFrame?.(()=>{
+      if(surfaceSlot.hidden)return;
       const h=Math.max(150,Math.min(350,Math.ceil(pill.scrollHeight)+14));
       Promise.resolve(invoke("island_resize",{height:h})).catch(()=>{});
     });
@@ -2047,34 +2114,42 @@ function island(){
     const bar=$("confirmBar");
     if(bar){bar.hidden=true;bar.replaceChildren?.();}
     pill.classList?.toggle("has-confirm",false);
+    if(islandSurfaceStore?.ephemeral&&surfaceSlot?.hidden)renderIslandSurface();
   }
   function showConfirm(m){
     const id=String(m?.confirmId||"").trim();
     const summary=String(m?.summary||"敏感操作").trim();
     const scope=String(m?.scope||"").trim();
-    let left=Math.max(1,Math.min(60,Math.round(Number(m?.countdownS)||15)));
+    // Account for delayed delivery and throttled timers. Rust owns the deadline.
+    const shown=performance.now();
+    const budget=Math.min(m.remainingMs,m.expiresAtMs-Date.now());
+    const remaining=()=>Number.isFinite(budget)?Math.max(0,budget-(performance.now()-shown)):0;
     const bar=$("confirmBar");
     if(!id||!bar||!bar.replaceChildren||typeof document.createElement!=="function")return;
     clearChoices();
     clearConfirm();
-    activeConfirmId=id;
     let settled=false;
     const textEl=document.createElement("span");
     textEl.className="confirm-text";
-    const renderText=()=>{
-      const head=summary.length>42?summary.slice(0,42)+"…":summary;
-      textEl.textContent=`${head}（${left}s · 默认拒绝）`;
-      textEl.title=scope?`${scope}\n${summary}`:summary;
-    };
-    renderText();
+    textEl.textContent=summary;
+    textEl.title=scope?scope+"\n"+summary:summary;
     const actions=document.createElement("span");
     actions.className="confirm-actions";
-    const sendDecision=approved=>async event=>{
-      if(!event?.isTrusted||settled||activeConfirmId!==id)return;
+    const timer=document.createElement("span");
+    timer.setAttribute("role","timer");
+    const finish=async(approved,expired=false)=>{
+      if(settled||activeConfirmId!==id)return;
       settled=true;
       clearConfirm(id);
-      say(approved?"已允许本步":"已拒绝操作",summary);
-      try{await invoke("confirm_reply",{confirmId:id,approved});}catch{}
+      say(expired?"确认已超时":approved?"正在提交确认":"已拒绝操作",summary);
+      try{await invoke("confirm_reply",{confirmId:id,approved});}
+      catch{if(!activeConfirmId)say("确认回传失败","请核对任务状态，不会自动重试");}
+    };
+    const sendDecision=approved=>event=>{
+      if(!event?.isTrusted||settled||activeConfirmId!==id)return;
+      if(!remaining())return finish(false,true);
+      if(approved&&performance.now()-shown<500)return;
+      return finish(approved);
     };
     const allowBtn=document.createElement("button");
     allowBtn.type="button";allowBtn.className="allow";allowBtn.textContent=id.startsWith("local-")?"确认":"允许本次";
@@ -2082,26 +2157,32 @@ function island(){
     const denyBtn=document.createElement("button");
     denyBtn.type="button";denyBtn.className="deny";denyBtn.textContent=id.startsWith("local-")?"取消":"拒绝";
     denyBtn.onclick=sendDecision(false);
-    actions.append(allowBtn,denyBtn);
+    actions.append(timer,allowBtn,denyBtn);
     bar.append(textEl,actions);
     bar.hidden=false;
     clearTimeout(collapse);
     pill.dataset.reply="true";
     pill.classList?.toggle("has-confirm",true);
     say("确认敏感操作",summary);
-    confirmTick=setInterval(()=>{
-      left-=1;
-      if(left<=0){
-        if(!settled&&activeConfirmId===id){
-          settled=true;
-          clearConfirm(id);
-          say("确认已超时","默认拒绝本次敏感操作");
-          Promise.resolve(invoke("confirm_reply",{confirmId:id,approved:false})).catch(()=>{});
-        }
-        return;
-      }
-      renderText();
-    },1000);
+    if(prefs().confirmRisky){
+      const hint=document.createElement("span");
+      hint.className="confirm-hint";
+      hint.textContent="（可在设置›隐私与安全›安全中关闭）";
+      caption.firstElementChild.append(hint);
+      caption.title="确认敏感操作"+hint.textContent+"　"+summary;
+    }
+    activeConfirmId=id;
+    if(islandSurfaceStore?.ephemeral)renderIslandSurface();
+    const update=()=>{
+      if(settled||activeConfirmId!==id)return;
+      const ms=remaining();
+      if(!ms)return finish(false,true);
+      const label=Math.ceil(ms/1000)+" 秒后拒绝";
+      if(timer.textContent!==label)timer.textContent=label;
+      allowBtn.disabled=performance.now()-shown<500;
+    };
+    confirmTick=setInterval(update,50);
+    update();
   }
   const destination=p=>{
     const scope=p.scope==="screen"?"整屏 "+(p.target==="pointer"?"鼠标所在屏":p.label):p.label;
@@ -2192,6 +2273,7 @@ function island(){
           if(found?.label)deviceLabel=found.label;
         }catch{}
       }
+      if(!current()||muted)return false;
       const nativeInfo=await Promise.resolve(invoke("native_mic_start",{
         stream:id,
         deviceId:p.micDevice||null,
@@ -2503,6 +2585,7 @@ function island(){
       if(current()){
         if(e?.name==="OverconstrainedError"&&p.micDevice&&!mic)
           say("所选麦克风不可用","请重新连接设备，或在设置 → 模型与语音 → 语音中选择系统默认。","failure_visible");
+        else if(String(e).startsWith("已停止："))say("已停止",String(e).slice(4),"failure_visible");
         else say(gateway?"连续语音中断":"实时音视频中断",String(e),"failure_visible");
       }
     }
@@ -2541,6 +2624,7 @@ function island(){
     localStorage.setItem("state",active?"处理中":"待命");
   }
   function state(value){
+    if(busy!==value)resetEscape();
     busy=value;$("mic").disabled=busy&&!live?.connected;$("keyboard").disabled=busy;
     publishActivity();
   }
@@ -2582,7 +2666,8 @@ function island(){
         if(clearInput)input.value="";
         say("待核对",note);return true;
       }
-      if(gen===generation)say(/^(已取消|未授权)/.test(note)?"未授权":/^(已连续|键鼠安全|控制通道)/.test(note)?"已停止":"未完成",note);
+      if(gen===generation && note.startsWith("已停止："))say("已停止",note.slice(4),"failure_visible");
+      else if(gen===generation)say(/^(已取消|未授权)/.test(note)?"未授权":/^(已连续|键鼠安全|控制通道)/.test(note)?"已停止":"未完成",note);
       return false;
     }
     finally{state(false);}
@@ -2596,8 +2681,9 @@ function island(){
     }
     await submitTask(text,p,{clearInput:true});
   }
+  const currentEvent=m=>generation!==cancelledGeneration&&(!m?.journalId||m.journalId===journalId);
   listen("progress",({payload:m})=>{
-    if(!busy)return;
+    if(!busy||!currentEvent(m))return;
     const verbs={open:"打开应用",click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动",wait:"等待画面更新",do:"执行操作",done:"核对结果"};
     if(live?.connected&&m.event==="step"){
       clearChoices();
@@ -2631,17 +2717,25 @@ function island(){
       :(cur.provider==="raixis"?{...cur,speech:cur.speech==="local"?"local-live":"raixis-live"}:cur);
     await liveCall(livePrefs);
   });
-  listen("confirm_request",({payload:m})=>showConfirm(m));
-  listen("confirm_dismiss",({payload:m})=>clearConfirm(String(m?.confirmId||"")));
+  listen("confirm_request",({payload:m})=>{if(currentEvent(m))showConfirm(m);});
+  listen("confirm_dismiss",({payload:m})=>{
+    const id=String(m?.confirmId||"");
+    if(id&&id!==activeConfirmId)return;
+    clearConfirm(id);
+    if(m?.expired)say("确认已超时","默认拒绝本次敏感操作");
+    else if(id)say("确认已结束","本次请求已失效");
+  });
   listen("ui_surface",({payload:m})=>{islandSurfaceStore?.apply(m);});
   listen("ui_surface_close",({payload:m})=>{islandSurfaceStore?.close(m);});
   listen("ui_surface_escape",()=>{islandSurfaceStore?.handleEscapeStop();});
-  listen("cancel",()=>{
-    generation++;clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
+  listen("cancel",event=>{
+    resetEscape();cancelledGeneration=++generation;clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
+    clearTimeout(collapse);delete pill.dataset.reply;
     live?.close();
     recording?.cancel();
     panel("clear");edit(false);
-    say("已停止","已执行的操作不会自动撤销");
+    if(typeof event?.payload==="string"&&event.payload.startsWith("已停止："))say("已停止",event.payload.slice(4),"failure_visible");
+    else say("已停止","已执行的操作不会撤销，请核对结果");
   });
   addEventListener("storage",e=>{
     if(e.key!==prefKey())return;
@@ -2748,8 +2842,9 @@ function island(){
 invoke("official_build").then(value=>{
   official=value!==false;
   if(!official)Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"});
-  invoke("confirmation_default").catch(()=>false).then(enabled=>{
-    defaults.confirmRisky=enabled===true;
-    if($("settings"))settings();else island();
-  });
+  if($("settings"))settings();else island();
+},()=>{
+  // Without the edition we cannot safely select a preference store.
+  if($("settings"))$("settings").textContent="无法识别应用版本，已暂停操作。请重启 StarDive。";
+  else $("caption").firstElementChild.textContent="无法识别应用版本，已暂停操作";
 });

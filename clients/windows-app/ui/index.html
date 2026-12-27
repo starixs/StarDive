@@ -10,7 +10,11 @@
 <div id="voiceWarning" role="status" hidden><span>当前声纹不可用，请重新录制。</span><button id="repairVoice">重新录制</button></div>
 <article>
 <section>
-<div id="accountBanner" class="bannerCard" hidden><span id="accountBannerText"></span><button id="accountBannerAction" type="button"></button></div>
+<div id="accountBanner" class="bannerCard" hidden>
+<div role="status"><span id="accountBannerText"></span><small id="balanceError" hidden></small></div>
+<button id="balanceRefresh" type="button" hidden>刷新余额</button>
+<button id="accountBannerAction" type="button"></button>
+</div>
 <div class="generalGroup">
 <button class="row" data-jump="2">当前模型<span id="modelSummary"></span></button>
 <button class="row" data-jump="3">语音输入<span id="speechSummary"></span></button>
@@ -45,7 +49,7 @@
 </div><h3>结束本轮</h3><div class="prefCard">
 <label>停止任务并关麦<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
 <label>提交指令 / 取消<span><kbd>Enter</kbd>　<kbd>Esc</kbd></span></label>
-</div><p>管理员窗口可能拦截 Esc。也可以从小岛或任务栏菜单停止。</p>
+</div><p>普通桌面也可点小岛或托盘的「停止」。管理员窗口、UAC 或锁屏时，双 Esc 可能无效。检测到受限状态会停止前台和后台操作，返回普通桌面后请重新提交。</p>
 </section>
 <section hidden>
 <h3>模型与服务</h3>
@@ -193,7 +197,7 @@
 <p>默认前台控制，回车或点击发送直接执行。移动鼠标可接管，已执行的操作不会自动撤销。</p>
 <label>鼠标接管灵敏度<select id="tolerance"><option value="sensitive">灵敏</option><option value="standard">标准</option><option value="assistive">宽松</option></select></label>
 <label>紧急停止<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
-<p>连按两次 Esc，或在任务栏菜单中选择「停止」。</p>
+<p>在普通桌面连按两次 Esc，或在任务栏菜单中选择「停止」。安全桌面无法操作小岛和托盘。</p>
 </div>
 </section>
 <section hidden>

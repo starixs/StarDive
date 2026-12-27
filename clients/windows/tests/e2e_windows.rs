@@ -107,6 +107,160 @@ struct Fixture {
     out: Receiver<String>,
 }
 
+#[test]
+fn desktop_guard_accepts_switching_between_ordinary_fixtures() {
+    if !enabled() {
+        return;
+    }
+    let a = launch_fixture(&["--guard-a"]);
+    let b = launch_fixture(&["--guard-b"]);
+    let monitor = win::monitor::Monitor::start().unwrap();
+    for (label, fx) in [("A", &a), ("B", &b), ("A", &a)] {
+        if std::env::var("FREEFALL_MANUAL_FOCUS").as_deref() == Ok("1") {
+            // Interactive Windows can refuse a background test process's
+            // SetForegroundWindow. Observe real activation without forcing it.
+            eprintln!("Activate StarDive Fixture {label} (pid={})", fx.pid);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            // SAFETY: read only the identity of the active window.
+            while win::probe::pid_of(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() })
+                != fx.pid
+            {
+                assert!(Instant::now() < deadline, "fixture {label} was not activated");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } else {
+            foreground_fixture(fx, None);
+        }
+        eprintln!("Foreground {label} pid={}", fx.pid);
+        assert_eq!(monitor.guard().check(), Ok(()));
+        let output = Command::new(env!("CARGO_BIN_EXE_stardive-fixture"))
+            .arg("--desktop-status")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "ordinary");
+        assert!(!monitor.drain_with_status().1);
+    }
+}
+
+/// Run the real probe on a fresh thread attached to our own empty,
+/// non-input desktop. Never change the user's input desktop or open a
+/// protected desktop. The owning monitor stays on the interactive desktop.
+fn lose_input_desktop(guard: std::sync::Arc<win::desktop_guard::DesktopGuard>) {
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, GetThreadDesktop, SetThreadDesktop,
+    };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::core::{HSTRING, PCWSTR};
+    std::thread::spawn(move || {
+        // SAFETY: this thread owns no windows or hooks. Restore its borrowed
+        // desktop before closing the temporary handle, even if probing fails.
+        unsafe {
+            let thread = GetCurrentThreadId();
+            let original = GetThreadDesktop(thread).unwrap();
+            let name = HSTRING::from(format!("StarDiveFixture-{}-{thread}", std::process::id()));
+            let owned = CreateDesktopW(
+                &name,
+                PCWSTR::null(),
+                None,
+                Default::default(),
+                DESKTOP_CREATEWINDOW.0 | DESKTOP_READOBJECTS.0,
+                None,
+            )
+            .unwrap();
+            let result = SetThreadDesktop(owned).map(|_| guard.check());
+            SetThreadDesktop(original).unwrap();
+            CloseDesktop(owned).unwrap();
+            assert_eq!(result.unwrap(), Err(win::desktop_guard::Reason::Desktop));
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn desktop_guard_blocks_native_writes_and_frames_after_input_desktop_loss_drive() {
+    check_desktop_loss(false);
+}
+
+#[test]
+fn desktop_guard_blocks_native_writes_and_frames_after_input_desktop_loss_background() {
+    check_desktop_loss(true);
+}
+
+fn check_desktop_loss(background: bool) {
+    if !enabled() {
+        return;
+    }
+    use win::{desktop_guard::Reason, monitor::Monitor};
+    let _com = win::init().unwrap();
+    let fx = fixture();
+    let target = TargetBinding {
+        pid: fx.pid,
+        start_time: win::probe::start_time(fx.pid).unwrap(),
+    };
+    let mut b = win::backends(Some(target), background).unwrap();
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "stardive-fixture".into(),
+    };
+    let bounds = b.capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(&scope, bounds, &b.capture.windows()).unwrap();
+    let monitor = Monitor::start().unwrap();
+    let guard = monitor.guard();
+    guard.check().unwrap();
+    let frame = b.capture.grab(1, &plan).unwrap();
+    assert_eq!(frame.owner, Some(target));
+    let size = [frame.width, frame.height];
+    let tree = b.ax.tree(target, plan.region, size).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let field = table.iter().find(|e| e.role == "field").unwrap();
+    let button = table.iter().find(|e| e.title.as_deref() == Some("Press me")).unwrap();
+    let receive = || fx.out.recv_timeout(Duration::from_secs(5)).unwrap();
+    b.ax.act(target, field, &AxAction::Insert("safe".into())).unwrap();
+    b.ax.act(target, button, &AxAction::Press).unwrap();
+    assert_eq!(receive(), "pressed name=safe");
+
+    // Refresh the cached value so a stale-target fence cannot mask a missing stop.
+    let tree = b.ax.tree(target, plan.region, size).unwrap();
+    let (table, _) = privacy::element_table(&tree, target, size);
+    let field = table.iter().find(|e| e.role == "field").unwrap();
+    let button = table.iter().find(|e| e.title.as_deref() == Some("Press me")).unwrap();
+    lose_input_desktop(guard.clone());
+    // Already back on the normal desktop. The old run must stay stopped.
+    assert_eq!(guard.check(), Err(Reason::Desktop));
+    let (events, lost) = monitor.drain_with_status();
+    assert!(lost && events.len() >= 2);
+    for (element, action) in [(field, AxAction::Insert("stale".into())), (button, AxAction::Press)] {
+        let error = b.ax.act(target, element, &action).unwrap_err();
+        assert!(
+            error == "input: stopped" || error == Reason::Desktop.message(),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        b.capture.grab(1, &plan).err().as_deref(),
+        Some(Reason::Desktop.message())
+    );
+    drop(monitor);
+
+    let fresh = Monitor::start().unwrap();
+    fresh.guard().check().unwrap();
+    assert_eq!(guard.check(), Err(Reason::Desktop));
+    // A new, explicit action on the same real form proves that neither
+    // the late insertion nor the late button press reached the receiver.
+    b.ax.act(target, field, &AxAction::Insert("-new".into())).unwrap();
+    b.ax.act(target, button, &AxAction::Press).unwrap();
+    assert_eq!(receive(), "pressed name=safe-new");
+    assert!(fx.out.try_recv().is_err());
+    assert_eq!(b.capture.grab(1, &plan).unwrap().owner, Some(target));
+    eprintln!(
+        "pid={} background={background} initial=safe stopped=Desktop late_writes=0 late_grabs=0 fresh=safe-new",
+        fx.pid
+    );
+}
+
 fn fixture() -> Fixture {
     launch_fixture(&[])
 }
@@ -276,7 +430,11 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     };
     assert_eq!(cfg.platform.as_deref(), Some("windows"));
     let t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+    let monitor = win::monitor::Monitor::start().unwrap();
+    let guard = monitor.guard();
+    guard.check().unwrap();
     let mut c = Client::new(cfg, t, b);
+    c.set_user_monitor(Box::new(move || monitor.drain()));
     c.start(Duration::from_secs(10)).unwrap();
     assert!(c.capture_once().unwrap(), "first Private-mode frame: {:?}", c.log);
 
@@ -353,6 +511,18 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     );
     assert!(reads.borrow().iter().all(|r| *r == target));
     assert!(frames.borrow().iter().all(|(o, _, _)| *o == Some(target)));
+
+    let sent = frames.borrow().len();
+    lose_input_desktop(guard.clone());
+    assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
+    assert!(c.stopped());
+    assert!(!c.capture_once().unwrap());
+    assert_eq!(frames.borrow().len(), sent);
+    assert_eq!(guard.reason(), Some(win::desktop_guard::Reason::Desktop));
+    eprintln!(
+        "private pid={} verified UIA receipt, KillAll, held stop, no next frame",
+        fx.pid
+    );
 }
 
 #[test]

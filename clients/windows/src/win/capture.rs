@@ -1080,6 +1080,7 @@ impl Capture for WinCapture {
     }
 
     fn sample_change(&mut self, display: u32, plan: &CapturePlan) -> Result<SampleResult, String> {
+        super::desktop_guard::require()?;
         let now = Instant::now();
         let Some(keep) = &plan.keep else {
             let Some(m) = self.monitors.get(display.wrapping_sub(1) as usize).copied() else {
@@ -1389,6 +1390,7 @@ impl WinCapture {
         plan: &CapturePlan,
         timed: bool,
     ) -> Result<(Frame, FrameCaptureTime), String> {
+        super::desktop_guard::require()?;
         let (frame, mut captured_at, pending) = self.grab_planned(display, plan, Instant::now())?;
         check_display(display, &self.monitors, &monitors())?;
         if let Some(pending) = pending {
@@ -1413,6 +1415,7 @@ impl WinCapture {
                 check_display(display, &self.monitors, &monitors())?;
             }
         }
+        super::desktop_guard::require()?;
         Ok((frame, captured_at))
     }
 

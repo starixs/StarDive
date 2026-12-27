@@ -33,7 +33,7 @@ ApplicationFrameHost, which draws every Store app's frame:
 matches, the error lists the visible windows it considered (title, executable
 file name, and why each did not count); titles can name your files, so edit
 them before sharing that list.
-Esc twice stops everything.
+On the normal desktop, press Esc twice to stop everything.
 
 Background refuses explicit focus requests and disables automatic focus
 before UI Automation pattern actions. If StarDive cannot verify that setting,
@@ -89,15 +89,21 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
 
-Esc twice stops the session in every mode. Takeover (user input interrupting
+On the normal desktop, double Esc stops either mode. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button in
 drive mode, and not in background mode, as in the macOS app: the rest of the
 batch never runs and held keys are let go.
 
-Esc twice may not reach StarDive while a window running as administrator
-has focus: Windows does not pass input meant for an elevated window to a
-non-elevated process's hooks. Click a normal window first, or close the
-terminal running `stardive-windows`. The client says so before the first frame.
+Double Esc may not reach the hooks over an elevated window. The island
+and tray are unavailable on the secure desktop. Both modes stop when
+the input desktop changes, foreground integrity exceeds the client's,
+or the monitor fails. Unknown permissions block dispatch and media.
+Check the last operation after unlocking or returning to a normal window,
+then start a new request. Earlier commands and approvals cannot resume.
+Keep StarDive at normal user privileges. The monitor checks hook setup,
+thread exit and message-pump stalls. Windows can silently remove a hook
+without notifying the application. A responsive thread alone cannot
+prove that every key will reach it.
 
 The drive fixes above are tested with fakes on
 any OS and, on the Windows runner, by `tests/e2e_windows.rs`.

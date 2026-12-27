@@ -38,7 +38,6 @@ const assets=path.resolve(__dirname,"../ui");
       const {req}=args||{};
       if(name==="island_activity")return window.islandActive===true;
       if(name==="official_build")return localStorage.edition!=="opensource";
-      if(name==="confirmation_default")return false;
       if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
       if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
       if(name==="set_voice_shortcut_suspended"){(window.shortcutSuspended??=[]).push(Boolean(args.suspended));return null;}
@@ -105,7 +104,9 @@ const assets=path.resolve(__dirname,"../ui");
         return {choices:["Sample"],notes};
       }
       if(req.op==="funnel")return {ok:true,stage:req.stage};
+      if(req.op==="recharge")return {};
       if(req.op==="whoami"){
+        if(window.holdBalance)await new Promise(resolve=>{window.holdBalance=false;window.finishBalance=resolve;});
         if(window.offline)throw new Error("服务暂不可用");
         return window.account||{signed:true,name:"示例账号",credits:123,debt:0};
       }
@@ -223,16 +224,101 @@ const assets=path.resolve(__dirname,"../ui");
   await snap("general");
   assert.deepEqual(await page.evaluate(()=>calls.filter(x=>x==="whoami")),["whoami"]);
   assert.equal(await page.textContent("#profile"),"示例账号 · 123 积分");
+  // Top-up is external. A successful browser launch is not proof that credits arrived.
+  await page.evaluate(()=>{
+    window.account={signed:true,name:"示例账号",credits:0,debt:12};
+    dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"}));
+  });
+  await page.waitForSelector("#accountBanner");
+  assert.match(await page.innerText("#accountBannerText"),/欠费 12 积分/);
+  assert.equal(await page.isVisible("#balanceRefresh"),true);
+  await snap("credit-debt");
+  await page.click("#accountBannerAction");
+  assert.equal(await page.evaluate(()=>calls.at(-1)),"recharge");
+  assert.equal(await page.isVisible("#accountBanner"),true);
+  await page.evaluate(()=>{
+    window.offline=true;
+    dispatchEvent(new Event("focus"));
+  });
+  await page.waitForSelector("#balanceError");
+  assert.match(await page.innerText("#accountBannerText"),/欠费 12 积分/);
+  await snap("credit-offline");
+  await page.evaluate(()=>{window.offline=false;account.debt=0;});
+  await page.click("#balanceRefresh");
+  assert.match(await page.innerText("#accountBannerText"),/积分余额不足/);
+  assert.equal(await page.isVisible("#balanceError"),false);
+  await page.evaluate(()=>{account.credits=123;account.debt=1;});
+  await page.click("#balanceRefresh");
+  assert.match(await page.innerText("#accountBannerText"),/欠费 1 积分/);
+  const before=await page.evaluate(()=>{
+    account.debt=0;
+    window.holdBalance=true;
+    const count=calls.length;
+    dispatchEvent(new Event("focus"));
+    dispatchEvent(new Event("focus"));
+    return count;
+  });
+  assert.equal(await page.isDisabled("#balanceRefresh"),true);
+  assert.deepEqual(await page.evaluate(n=>calls.slice(n).filter(x=>x==="whoami"),before),["whoami"]);
+  await page.evaluate(()=>window.finishBalance());
+  await page.waitForSelector("#accountBanner",{state:"hidden"});
+  assert.equal(await page.textContent("#profile"),"示例账号 · 123 积分");
+  await snap("credit-restored");
+  assert.equal(await page.evaluate(()=>{
+    const count=calls.length;
+    dispatchEvent(new Event("focus"));
+    return calls.slice(count).includes("whoami");
+  }),false);
+  console.log("PASS credit debt, retry, zero balance, focus refresh, coalescing and recovery");
   assert.match(await page.innerText("#modelSummary"),/星图锐识/);
   assert.match(await page.innerText("#speechSummary"),/连续语音.*星图锐识/);
   assert.match(await page.innerText("#summary"),/开始共享时鼠标所在屏幕/);
   assert.equal(await page.locator('#modes button.active').getAttribute("data-mode"),"drive");
   assert.equal(await page.inputValue("#pace"),"1");
   assert.deepEqual(await page.locator("#modes button").evaluateAll(nodes=>nodes.map(b=>b.dataset.mode)),["drive","background"]);
-  assert.equal(await page.isChecked("#confirmRisky"),false);
+  assert.equal(await page.isChecked("#confirmRisky"),true);
   assert.equal(await page.inputValue("#tolerance"),"standard");
-  assert.equal(await page.textContent("#countdownValue"),"5 秒");
+  assert.equal(await page.textContent("#countdownValue"),"3 秒");
   await snap("general");
+  const security=async()=>{
+    await page.click('[data-page="2"]');
+    await page.click("#tabs button:last-child");
+    await page.waitForSelector("#confirmRisky");
+  };
+  await security();
+  assert.equal(await page.isVisible(".prefCard #confirmRisky"),true);
+  for(const [button,count] of [["Minus",2],["Plus",9]]){
+    for(let i=0;i<count;i++)await page.click("#countdown"+button);
+    assert.equal(await page.isDisabled("#countdown"+button),true);
+  }
+  await page.uncheck("#confirmRisky");
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),false);
+  assert.equal(await page.textContent("#countdownValue"),"10 秒");
+  await page.evaluate(()=>localStorage.prefs=JSON.stringify({confirmRisky:false,confirmTimeout:5}));
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  assert.equal(await page.textContent("#countdownValue"),"5 秒");
+  await snap("confirmation-settings");
+  await page.click("#countdownMinus");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).confirmRisky),false);
+  await page.uncheck("#confirmRisky");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).confirmReviewed),true);
+  await page.check("#confirmRisky");
+  await page.reload();
+  await security();
+  assert.equal(await page.textContent("#countdownValue"),"4 秒");
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  await page.evaluate(()=>localStorage.prefs="{corrupt");
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  assert.equal(await page.textContent("#countdownValue"),"3 秒");
+  await page.evaluate(()=>localStorage.removeItem("prefs"));
+  await page.reload();
+  await page.waitForSelector("#modes button");
   await page.click('[data-jump="2"]');
   assert.equal(await page.locator("[data-provider]").count(),0);
   assert.equal(await page.locator("#providerKey").count(),0);
@@ -255,6 +341,10 @@ const assets=path.resolve(__dirname,"../ui");
   assert.match(await page.textContent("#login"),/锐识账号/);
   await page.click("#login");
   assert.equal(await page.textContent("#profile"),"示例账号 · 0 积分");
+  await page.evaluate(()=>window.account.credits=100);
+  await page.click("#whoami");
+  assert.equal(await page.locator("#accountBanner").evaluate(el=>el.hidden),true);
+  assert.equal(await page.textContent("#profile"),"示例账号 · 100 积分");
   await page.evaluate(()=>window.offline=true);
   await page.click("#whoami");
   assert.equal(await page.textContent("#profile"),"账号状态暂时无法确认");
@@ -262,6 +352,8 @@ const assets=path.resolve(__dirname,"../ui");
   await page.evaluate(()=>{window.offline=false;window.account={signed:false,expired:true}});
   await page.click("#whoami");
   assert.equal(await page.textContent("#profile"),"登录已过期，请重新登录");
+  assert.equal(await page.textContent("#accountBannerAction"),"立即登录");
+  assert.equal(await page.locator("#balanceRefresh").evaluate(el=>el.hidden),true);
   assert.equal(await page.isVisible("#login"),true);
   // Local and cloud transcription share the same interaction mode selector.
   await page.click("#tabs button:last-child");
@@ -671,8 +763,42 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.isVisible("#ossFeedbackCard"),true);
   assert.equal(await page.evaluate(()=>calls.includes("feedback_qr")),false);
   await snap("source-about-feedback");
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  await page.uncheck("#confirmRisky");
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),false);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).confirmRisky),true);
+  await page.evaluate(()=>localStorage.edition="official");
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  await page.evaluate(()=>{
+    const original=Storage.prototype.setItem;
+    Storage.prototype.setItem=function(key,value){
+      if(key==="prefs")throw new Error("unavailable");
+      original.call(this,key,value);
+    };
+  });
+  await page.click("#confirmRisky");
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  assert.match(await page.$eval("#confirmRisky",el=>el.validationMessage),/未保存/);
+  await page.evaluate(()=>sessionStorage.failPrefsRead="1");
+  await page.addInitScript(()=>{
+    const original=Storage.prototype.getItem;
+    Storage.prototype.getItem=function(key){
+      if(key==="prefs"&&sessionStorage.failPrefsRead)throw new Error("unavailable");
+      return original.call(this,key);
+    };
+  });
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#confirmRisky"),true);
+  assert.equal(await page.textContent("#countdownValue"),"3 秒");
   assert.deepEqual(errors,[]);
   console.log("PASS source build local model, direct keys, disclosure, settings separation and optional account");
+  await page.evaluate(()=>sessionStorage.removeItem("failPrefsRead"));
   // Reinstall on the same PC: old device template and stale island state.
   await page.evaluate(()=>{
     localStorage.clear();
