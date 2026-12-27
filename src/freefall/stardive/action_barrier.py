@@ -1,9 +1,9 @@
 """Causal frame barrier, replay lock state, and wire-timing primitives for StarDive CUA.
 
 Consolidates per-turn action/frame synchronization logic into one pure-memory module:
-- `resolve_wire_frame_ts`: extracts a frame's client-clock timestamp (prefers hardware
-  `captured` over send-time `client_ts`; never substitutes a server clock).
 - `command_ack_timeout_s`: verb-tiered client receipt timeout replacing a flat 30 s stall.
+- `is_proven_post_action_frame`: checks whether client capture metadata proves a frame
+  was captured strictly after action dispatch.
 - `ActionClockAnchor` / `FrameCausality` / `PostActionBarrier`: classifies candidate
   frames against the last acknowledged mutating action so in-flight pre-action frames
   cannot masquerade as post-action observations.
@@ -41,21 +41,20 @@ def _valid_nonneg_client_ts(value: Any) -> float | None:
     return out if math.isfinite(out) else None
 
 
-def resolve_wire_frame_ts(frame: Frame | None) -> float | None:
-    """Return a frame's client-clock timestamp, preferring hardware capture time.
-
-    Checks `meta["captured"]` before `meta["client_ts"]` and never substitutes a
-    server-clock timestamp.
-    """
-    if frame is None:
-        return None
+def is_proven_post_action_frame(
+    frame: Frame | None,
+    *,
+    source_seq: int,
+    client_at: float | None,
+) -> bool:
+    """True only when client metadata proves capture happened strictly after dispatch."""
+    if frame is None or frame.seq <= source_seq or client_at is None:
+        return False
     meta = getattr(frame, "meta", None)
-    if not isinstance(meta, dict):
-        return None
+    if not isinstance(meta, dict) or not meta.get("meta_received"):
+        return False
     captured = _valid_nonneg_client_ts(meta.get("captured"))
-    if captured is not None:
-        return captured
-    return _valid_nonneg_client_ts(meta.get("client_ts"))
+    return captured is not None and captured > client_at
 
 
 def command_ack_timeout_s(verb: str, *, wait_ms: float | None = None) -> float:
@@ -79,19 +78,10 @@ class ActionClockAnchor:
     source_seq: int
     acknowledged_at: float
     client_at: float | None
-    verb: str
-    click_norm: tuple[int, int] | None = None
-    frame_size: tuple[int, int] | None = None
 
     def is_proven_post_action(self, frame: Frame) -> bool:
         """True only when client metadata proves capture happened strictly after dispatch."""
-        if frame.seq <= self.source_seq or self.client_at is None:
-            return False
-        meta = frame.meta
-        if not meta.get("meta_received"):
-            return False
-        captured = _valid_nonneg_client_ts(meta.get("captured"))
-        return captured is not None and captured > self.client_at
+        return is_proven_post_action_frame(frame, source_seq=self.source_seq, client_at=self.client_at)
 
     def classify(self, frame: Frame | None) -> FrameCausality:
         """Classify `frame` relative to this action anchor."""
@@ -124,11 +114,9 @@ class PostActionBarrier:
 
     def __init__(self) -> None:
         self.anchor: ActionClockAnchor | None = None
-        self.observed_frame: Frame | None = None
 
     def clear(self) -> None:
         self.anchor = None
-        self.observed_frame = None
 
     def record_dispatched(
         self,
@@ -136,21 +124,13 @@ class PostActionBarrier:
         source_seq: int,
         acknowledged_at: float,
         client_at: float | None,
-        verb: str,
-        click_norm: tuple[int, int] | None = None,
-        frame_size: tuple[int, int] | None = None,
-        observed_frame: Frame | None = None,
     ) -> ActionClockAnchor:
         anchor = ActionClockAnchor(
             source_seq=source_seq,
             acknowledged_at=acknowledged_at,
             client_at=client_at,
-            verb=verb,
-            click_norm=click_norm,
-            frame_size=frame_size,
         )
         self.anchor = anchor
-        self.observed_frame = observed_frame if anchor.is_post_action(observed_frame) else None
         return anchor
 
     def classify(self, frame: Frame | None) -> FrameCausality:
@@ -170,17 +150,20 @@ class PostActionBarrier:
         return self.anchor.is_post_action(frame)
 
     def stale_frame_warning(self, frame: Frame | None) -> str:
-        """Return an explicit model note when the frame predates the last acknowledged action."""
+        """Return an explicit model note when the frame predates or has not proven post-action capture."""
         if self.anchor is None or frame is None:
             return ""
         if self.classify(frame) != FrameCausality.PRE_ACTION_STALE:
             return ""
-        # Only emit the strong pre-action warning when client timing explicitly
-        # proves an in-flight frame predates the click (or when the ring never
-        # advanced after a click with client timing).
         if self.anchor.client_at is not None and frame.seq > self.anchor.source_seq:
+            captured = _valid_nonneg_client_ts(frame.meta.get("captured"))
+            if captured is not None and captured <= self.anchor.client_at:
+                return (
+                    "[帧因果提醒] 当前画面采集于上一步动作完成之前，并非动作后的界面结果。"
+                    "切勿因为画面看似未变化而盲目重复点击，请先输出 wait 300 或 inspect 获取动作后最新画面。"
+                )
             return (
-                "[帧因果提醒] 当前画面采集于上一步动作完成之前，并非动作后的界面结果。"
+                "[帧因果提醒] 当前画面采集时间尚未确认，可能并非动作后的最终结果。"
                 "切勿因为画面看似未变化而盲目重复点击，请先输出 wait 300 或 inspect 获取动作后最新画面。"
             )
         return ""

@@ -64,6 +64,7 @@ from ..server.action_approval import sensitive_intent as is_sensitive_intent
 from ..stardive.action_barrier import (
     PostActionBarrier,
     ReplayLockState,
+    is_proven_post_action_frame as _is_proven_post_action_frame,
 )
 from ..stardive.arbiter import matches_option
 from freefall.stardive.context import (
@@ -269,6 +270,10 @@ def _line_to_action_command(line: str, cmd: Command, frame: Frame) -> ActionComm
             else ("right_click" if cmd.args.get("button") == "right" else "click")
         )
         return ActionCommand(verb, {"x": xn, "y": yn}, raw=f"{verb} {xn} {yn}")
+    if cmd.verb == "scroll" and all(k in cmd.args for k in ("x", "y", "dx", "dy")):
+        xn, yn = logical_to_norm(float(cmd.args["x"]), float(cmd.args["y"]), frame.width, frame.height)
+        dx, dy = int(cmd.args["dx"]), int(cmd.args["dy"])
+        return ActionCommand("scroll", {"x": xn, "y": yn, "dx": dx, "dy": dy}, raw=f"scroll {xn} {yn} {dx} {dy}")
     if cmd.verb == "open":
         text = str(cmd.args.get("text", ""))
         return ActionCommand("open", {"text": text}, raw=f"open {text}")
@@ -2400,6 +2405,23 @@ class QwenDirectLiveAgent:
             actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
             for cmd in began_ai_cmds:
                 self._finish_ai_pointer_move(cmd.verb, cmd.args, raw_frame, sent=actually_moved)
+            if (
+                actually_moved
+                and step.acknowledged_at is None
+                and not busy_rejected
+                and not (step.error == "local_ax_guard_confirm" and step.confirm_pending is not None)
+            ):
+                # Cancellation during the ACK wait must still lock a possibly delivered action
+                # across both pixel line and resolution-independent normalized coordinates.
+                for line, cmd in zip(planned.lines, planned.commands):
+                    if cmd.verb in MUTATING:
+                        key = line.casefold() if cmd.verb == "open" else line
+                        norm_key = _replay_norm_key(_line_to_action_command(line, cmd, raw_frame))
+                        self._replay_lock.lock(
+                            key,
+                            norm_key,
+                            unconfirmed=f"{cmd.verb}->{step.error or 'effect_unknown'}",
+                        )
             if not busy_rejected and not self._closed and not self.s.stopping:
                 await self.s.label("Listening")
 
@@ -2430,17 +2452,6 @@ class QwenDirectLiveAgent:
                 self.duplex.mailbox.clear_all()
             await self._ask_confirmation(summary, text_input=text_input)
         elif step.sent and not getattr(step, "not_executed", False) and not acknowledged:
-            # Dispatched with unknown or rejected outcome: preserve exact anti-replay state
-            # across both pixel line and resolution-independent normalized coordinates.
-            for line, cmd in zip(planned.lines, planned.commands):
-                if cmd.verb in MUTATING:
-                    key = line.casefold() if cmd.verb == "open" else line
-                    norm_key = _replay_norm_key(_line_to_action_command(line, cmd, raw_frame))
-                    self._replay_lock.lock(
-                        key,
-                        norm_key,
-                        unconfirmed=f"{cmd.verb}->{step.error or 'effect_unknown'}",
-                    )
             self.stats["last_error"] = step.error or "effect_unknown"
             await self._emit_reply(_failure_reply_message(step.error or "effect_unknown"), text_input=text_input)
         elif not step.sent or getattr(step, "not_executed", False):
@@ -2928,7 +2939,14 @@ class QwenDirectLiveAgent:
                             min(wait_rem, 0.05),
                         )
                         if post is not None and self._turn_block_reason(turn_authority) is None:
-                            return post
+                            return next(
+                                (
+                                    f
+                                    for f in reversed(self.s.ring.latest(8))
+                                    if self.s.frame_hold(f) is None and barrier.is_post_action(f)
+                                ),
+                                post,
+                            )
                         continue
                 return frame
             remaining = deadline - loop.time()
@@ -5261,11 +5279,14 @@ class QwenDirectLiveAgent:
                         return ("confirm_target_changed" if step.error == "stale_target" else step.error), "failed"
                     if parsed.verb == "open" and step.error in ("open_not_found", "open_needs_location"):
                         # Client explicitly confirmed no app was launched and no input was posted.
-                        # Keep `key` in `_unknown_lines` so the same open is never retried, and let
+                        # Keep `key` locked so the same open is never retried, and let
                         # the model observe the refusal and fall back (e.g. open a browser).
-                        self._unknown_lines.add(key)
-                        self._unconfirmed = ""
+                        self._replay_lock.lock(key)
+                        self._replay_lock.clear_unconfirmed()
                         return step.error, "observe"
+                    if not step.sent and parsed.verb != "open" and self._opened and not self._target_valid():
+                        self._replay_lock.clear_unconfirmed()
+                        return "target_not_frontmost", "observe"
                     if (not step.sent or step.not_executed) and step.error in ("stale_target", "stale_context"):
                         # Only replan a proven zero-delivery refusal, and only on a newer valid frame.
                         fresh = await self.s.ring.wait_for(
@@ -5290,36 +5311,18 @@ class QwenDirectLiveAgent:
                     self._opened = (name or parsed.args["text"], bundle)
                     self._opened_windows_fg = None
 
-                def record_barrier(observed_frame: Frame | None) -> None:
+                def record_barrier() -> None:
                     if barrier is None:
                         return
-                    click_pt = (
-                        (int(cmd.args["x"]), int(cmd.args["y"]))
-                        if cmd.verb in ("click", "double_click", "right_click")
-                        and "x" in cmd.args
-                        and "y" in cmd.args
-                        else None
-                    )
                     barrier.record_dispatched(
                         source_seq=raw_frame.seq,
                         acknowledged_at=acknowledged_at,
                         client_at=step.client_at,
-                        verb=parsed.verb,
-                        click_norm=click_pt,
-                        frame_size=(raw_frame.width, raw_frame.height),
-                        observed_frame=observed_frame,
                     )
 
                 def is_proven_post_action_frame(f: Frame) -> bool:
-                    captured = f.meta.get("captured")
-                    return (
-                        f.seq > raw_frame.seq
-                        and step.client_at is not None
-                        and bool(f.meta.get("meta_received"))
-                        and isinstance(captured, (int, float))
-                        and not isinstance(captured, bool)
-                        and captured > step.client_at
-                        and self.s.frame_hold(f) is None
+                    return self.s.frame_hold(f) is None and _is_proven_post_action_frame(
+                        f, source_seq=raw_frame.seq, client_at=step.client_at
                     )
 
                 saw_reverted_flash = False
@@ -5580,7 +5583,7 @@ class QwenDirectLiveAgent:
                                     self._replay_lock.unlock(key, norm_key, clear_unconfirmed=True)
                                 else:
                                     self._replay_lock.clear_unconfirmed()
-                                record_barrier(post_open)
+                                record_barrier()
                                 if self.flywheel is not None:
                                     self.flywheel.record_image(
                                         "evidence", self.context.step_count, post_open.seq, post_open.jpeg
@@ -5617,7 +5620,7 @@ class QwenDirectLiveAgent:
                         return "effect_unknown", "failed"
                     self._clicked_field = step.text_target
                     self._replay_lock.clear_unconfirmed()
-                    record_barrier(post_frame)
+                    record_barrier()
                     if post_frame is None:
                         self._trace("receipt", step=self.context.step_count, status="dispatched")
                     else:
@@ -5633,7 +5636,7 @@ class QwenDirectLiveAgent:
                     self._replay_lock.unlock(key, norm_key, clear_unconfirmed=True)
                 else:
                     self._replay_lock.clear_unconfirmed()
-                record_barrier(changed)
+                record_barrier()
                 self._clicked_field = step.text_target
                 if self.flywheel is not None:
                     self.flywheel.record_image("evidence", self.context.step_count, changed.seq, changed.jpeg)

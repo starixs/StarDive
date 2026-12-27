@@ -62,6 +62,7 @@ class ClickZoneState:
     anchor_luma: bytes | None = None
     anchor_hash: str = ""
     prompted: bool = False
+    first_hit_charged: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -660,7 +661,8 @@ class TaskProgress:
                 # legitimate multi-click sequence so dead buttons cannot spin forever.
                 self.stall_reason = "same_zone_click"
                 if zone.hits == 2:
-                    self.stall_score = max(0.0, self.stall_score - 1.0)
+                    self.stall_score = max(0.0, self.stall_score - zone.first_hit_charged)
+                    zone.first_hit_charged = 0.0
                 elif zone.hits >= 12:
                     stall_delta = 1.0
                     self.stall_score += stall_delta
@@ -676,6 +678,8 @@ class TaskProgress:
                 stall_delta = 1.0
                 self.stall_score += stall_delta
                 self.stall_reason = "no_progress"
+                if zone is not None and zone.hits == 1:
+                    zone.first_hit_charged = stall_delta
             else:
                 if small_local_change and self._record_small_click_and_check_cycle(click_points):
                     stall_delta = 2.0
@@ -876,6 +880,7 @@ class TaskProgress:
                 # region is live; reset its streak instead of escalating to same-zone stall.
                 zone.hits = 1
                 zone.failed_hits = 0
+                zone.first_hit_charged = 0.0
                 zone.last_reason = receipt or ""
                 zone.anchor_jpeg = anchor_jpeg
                 zone.anchor_hash = hashlib.sha256(frame_jpeg).hexdigest()[:16]
