@@ -3782,27 +3782,6 @@ public final class ClientSession {
         DispatchQueue.main.asyncAfter(deadline: .now() + muteModifierGrace, execute: work)
     }
 
-    /// Called synchronously by `GlobalShortcutTap` when Left Shift enters lazy
-    /// deferral during Drive mode so `muteModifierGrace` (0.35s) arms and holds
-    /// `pump()` even when `GlobalShortcutTap` sits ahead of `UserInputTap`.
-    /// No-op in non-takeover modes (e.g. Background) or when idle.
-    public func noteExemptModifierPrefixDown() {
-        guard !closed, acceptsTakeover, !exemptShortcuts.isEmpty else { return }
-        guard !exemptShortcutAwaitingModifierRelease, pendingMuteModifierWork == nil else { return }
-        armExemptModifierGrace()
-    }
-
-    /// Called synchronously when `GlobalShortcutTap` swallows a shortcut chord's
-    /// modifier key-up (or resets) so `pump()` resumes immediately even if the
-    /// listen-only `UserInputTap` sits downstream and never sees that key-up.
-    public func noteExemptModifierReleased() {
-        pendingMuteModifierWork?.cancel()
-        pendingMuteModifierWork = nil
-        exemptShortcutAwaitingModifierRelease = false
-        muteModifierSuppressedUntil = 0
-        releaseExemptModifierHold()
-    }
-
     /// Called synchronously by global shortcut handlers right as an exempted
     /// shortcut fires so the preceding modifier prefix never interrupts a
     /// running foreground task, and `pump()` stays held until the modifier key
