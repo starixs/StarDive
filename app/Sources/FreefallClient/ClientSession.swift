@@ -2116,23 +2116,8 @@ public final class ClientSession {
                 events.label(l)
             }
         case EventType.commands:
-            guard !ordinaryTakeover else { return }
             if let c = try? env.payload(CommandsEvent.self) {
-                // A command delivered again never runs twice; the brain
-                // already has (or will get) the first run's result.
-                let fresh = c.cmds.filter { cmd in
-                    if seenCmds.take(cmd.cmd_id) { return true }
-                    events.log("cmd \(cmd.cmd_id): delivered again, not run")
-                    return false
-                }
-                if liveBlocked {
-                    let refused = ExecOutcome(ok: false, error: "stale_target", via: "none")
-                    if !fresh.isEmpty {
-                        send(EventType.commandResults, CommandResults(results: fresh.map { commandResult($0, refused) }))
-                    }
-                    return
-                }
-                queue += fresh.map { cmd in
+                let prepared: [WireCommand] = c.cmds.map { cmd in
                     var w = cmd
                     let guarded = w.single_window != nil || w.private_click_seq != nil || w.after_click != nil
                     if w.frame_seq == nil && w.single_window == nil { w.frame_seq = c.frame_seq }
@@ -2145,6 +2130,29 @@ public final class ClientSession {
                     if c.sensitive_intent == true { w.sensitive_intent = true }
                     return w
                 }
+                if ordinaryTakeover {
+                    let direct = prepared.filter { needsDirectReview($0) && seenCmds.take($0.cmd_id) }
+                    if !direct.isEmpty {
+                        let refused = ExecOutcome(ok: false, error: "stale_context", via: "none")
+                        send(EventType.commandResults, CommandResults(results: direct.map { commandResult($0, refused) }))
+                    }
+                    return
+                }
+                // A command delivered again never runs twice; the brain
+                // already has (or will get) the first run's result.
+                let fresh = prepared.filter { cmd in
+                    if seenCmds.take(cmd.cmd_id) { return true }
+                    events.log("cmd \(cmd.cmd_id): delivered again, not run")
+                    return false
+                }
+                if liveBlocked {
+                    let refused = ExecOutcome(ok: false, error: "stale_target", via: "none")
+                    if !fresh.isEmpty {
+                        send(EventType.commandResults, CommandResults(results: fresh.map { commandResult($0, refused) }))
+                    }
+                    return
+                }
+                queue += fresh
                 pump()
             }
         case EventType.safetyStarted, EventType.safetyFinished:
@@ -3652,10 +3660,16 @@ public final class ClientSession {
         if out.ok, out.observed["open"] == "app" {
             publishState(force: true)
         }
+        let realAction = out.ok && out.via != "noop" && out.via != "overlay" && out.via != "none"
+        let needsReplanFrame = !out.ok && out.via == "none"
+            && (out.error == "stale_target" || out.error == "stale_context")
         if stardiveSamplingActive {
-            let realAction = out.ok && out.via != "noop" && out.via != "overlay" && out.via != "none"
-            capturer?.noteStarDiveBoundary(after: realAction ? (out.postedAt ?? clock.now()) : nil,
-                                          allowUnchanged: realAction)
+            let after: Double? = realAction ? (out.postedAt ?? clock.now())
+                : (needsReplanFrame ? clock.now() : nil)
+            capturer?.noteStarDiveBoundary(after: after, allowUnchanged: realAction || needsReplanFrame)
+        } else if needsDirectReview(cmd), realAction || needsReplanFrame {
+            let after = realAction ? (out.postedAt ?? clock.now()) : clock.now()
+            capturer?.noteStarDiveBoundary(after: after, allowUnchanged: true, allowOutsideStarDive: true)
         }
         // The local note may name another app: log and show it, never send it.
         // While the model may see StarDive the pill can land in a frame, so
@@ -4054,10 +4068,11 @@ public final class ClientSession {
             released = preReleased + laterReleased
         }
         guard let scope else { return }
-        if stardiveSamplingActive, !stopped {
+        if (stardiveSamplingActive || finalReviewGate.hasObservedEpoch), !stopped {
             // Force a fresh post-interrupt frame even on a static screen so subsequent
             // actions after takeover carry a capture timestamp after `fenceTs`.
-            capturer?.noteStarDiveBoundary(after: fenceTs, allowUnchanged: true)
+            capturer?.noteStarDiveBoundary(after: fenceTs, allowUnchanged: true,
+                                           allowOutsideStarDive: !stardiveSamplingActive)
         }
         if forceNack || interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
             if mayTalk && connection.isOpen && (stardive || finalReviewGate.hasObservedEpoch) {

@@ -416,4 +416,43 @@ extension PlanningTakeoverTests {
         s.userStop()
         #expect(!s.inputUnfinished)
     }
+
+    @MainActor @Test func ordinaryTakeoverRefusesDirectReviewCommandsWithStaleContext() {
+        var config = SessionConfig()
+        config.mode = .drive
+        config.recordInputOnly = true
+        config.captureEnabled = false
+        let s = ClientSession(config: config)
+        var results = [CommandResult]()
+        s.connection.sentTap = { event in
+            if event.type == EventType.commandResults,
+               let batch = try? event.payload(CommandResults.self) {
+                results += batch.results
+            }
+        }
+        s.startLive(provider: LiveProviders.qwenDirect)
+        s.handle(Envelope(type: EventType.liveState, ts: 0, data: [
+            "on": true, "provider": .string(LiveProviders.qwenDirect)
+        ]))
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+        s.userInput(.interrupt)
+        #expect(results.isEmpty)
+
+        s.handle(Envelope(type: EventType.commands, ts: 1, data: [
+            "epoch": 2,
+            "cmds": [["cmd_id": "late-direct", "line": "click 10 10", "mode": "drive"]]
+        ]))
+        #expect(results.count == 1)
+        #expect(results.first?.cmd_id == "late-direct")
+        #expect(results.first?.ok == false)
+        #expect(results.first?.error == "stale_context")
+        #expect(!s.busy && s.queue.isEmpty)
+
+        // Duplicate delivery of the same cmd_id is not answered twice.
+        s.handle(Envelope(type: EventType.commands, ts: 2, data: [
+            "epoch": 2,
+            "cmds": [["cmd_id": "late-direct", "line": "click 10 10", "mode": "drive"]]
+        ]))
+        #expect(results.count == 1)
+    }
 }
