@@ -141,6 +141,48 @@ def test_submit_feedback_auto_fills_email_and_refreshes_on_401(tmp_path):
     ]
 
 
+def test_submit_feedback_email_lookup_refreshes_on_401_and_reuses_new_token(tmp_path):
+    store = _saved_store(tmp_path, access_token="tok_expired", refresh_token="ref_valid")
+    calls: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth_hdr = request.headers.get("authorization")
+        calls.append((request.method, request.url.path, auth_hdr))
+        if request.url.path == "/api/seeddive/v1/account":
+            if auth_hdr == "Bearer tok_expired":
+                return httpx.Response(401, json={"detail": "token expired"})
+            return httpx.Response(200, json={"email": "refreshed@example.com", "credits": 50})
+        if request.url.path == "/api/auth/refresh":
+            return httpx.Response(
+                200,
+                json={"access_token": "tok_fresh", "refresh_token": "ref_fresh", "expires_in": 3600},
+            )
+        if request.url.path == "/api/feedback/bug":
+            assert auth_hdr == "Bearer tok_fresh"
+            parts = _parse_multipart(request)
+            body = json.loads(parts["payload"][0][2].decode("utf-8"))
+            assert body["email"] == "refreshed@example.com"
+            return httpx.Response(200, json={"id": "fb-100", "message": "ok"})
+        return httpx.Response(500)
+
+    res = submit_feedback(
+        title="邮箱接口 401 刷新",
+        description="测试 fetch_account 遇 401 自动刷新并透传新令牌",
+        email=None,
+        store=store,
+        api_base_url="https://api.raixis.com",
+        transport=httpx.MockTransport(handler),
+        use_env_token=False,
+    )
+    assert res == {"id": "fb-100", "message": "ok"}
+    assert calls == [
+        ("GET", "/api/seeddive/v1/account", "Bearer tok_expired"),
+        ("POST", "/api/auth/refresh", None),
+        ("GET", "/api/seeddive/v1/account", "Bearer tok_fresh"),
+        ("POST", "/api/feedback/bug", "Bearer tok_fresh"),
+    ]
+
+
 def test_submit_feedback_scrubs_bearer_and_refuses_redirects(tmp_path):
     store = _saved_store(tmp_path, access_token="tok_super_secret_xyz")
 

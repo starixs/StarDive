@@ -1405,7 +1405,7 @@ function settings(){
         $("accountBadge").textContent="未同步";
         $("accountEmail").hidden=$("recharge").hidden=true;
         $("accountBanner").hidden=true;
-        hostedVoice=false;render();
+        hostedVoice=false;qwenRealtime=false;render();
         $("profile").textContent="账号状态暂时无法确认";
         $("login").hidden=$("logout").hidden=false;
       }
@@ -2663,10 +2663,12 @@ function island(){
     clearChoices();
     stopSpeech();input.blur?.();
     state(true);edit(false);say("正在准备",p.label);panel("clear");
+    let submitted=false;
     try{
       startLog("submitted",originDraftId||draftId);draftId="";
       const model=effectiveModel(p), baseUrl=effectiveBaseUrl(p);
       const taskReq={...p,text:cleaned,journalId,...(model?{model}:{}),...(baseUrl?{baseUrl}:{})};
+      submitted=true;
       const answer=await request("task",taskReq);
       if(gen!==generation)return true;
       if(clearInput)input.value="";
@@ -2687,7 +2689,10 @@ function island(){
       else if(gen===generation)say(/^(已取消|未授权)/.test(note)?"未授权":/^(已连续|键鼠安全|控制通道)/.test(note)?"已停止":"未完成",note);
       return false;
     }
-    finally{state(false);}
+    finally{
+      state(false);
+      if(submitted&&p.provider==="raixis")localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
+    }
   }
   async function send(event){
     const text=input.value.trim(), p=prefs();

@@ -443,6 +443,28 @@ class ArkConversation:
         if self._candidate is None and not self._pending_phrases:
             self._listening.set()
 
+    def _terminal_provider_message(self, exc: ProviderError) -> str | None:
+        if exc.status not in (401, 402, 403):
+            return None
+        is_raixis = isinstance(self.backend, RaixisProvider) or getattr(exc, "vendor", None) == "raixis"
+        if exc.status == 402:
+            return (
+                "锐识积分不足，请充值后恢复监听。" if is_raixis else "方舟账户余额不足（HTTP 402），请充值后恢复监听。"
+            )
+        if exc.status == 401:
+            return "锐识登录已过期，请重新登录。" if is_raixis else "方舟鉴权失败（HTTP 401），请检查 API 密钥。"
+        return "锐识账号暂无语音权限，请检查账号状态。" if is_raixis else "方舟拒绝访问（HTTP 403），请检查模型权限。"
+
+    async def _stop_on_terminal_provider_error(self, exc: ProviderError) -> bool:
+        msg = self._terminal_provider_message(exc)
+        if msg is None:
+            return False
+        self.backend.terminal_error = msg
+        code = "insufficient_credits" if exc.status == 402 else ("auth_expired" if exc.status == 401 else "audio")
+        await self.s.emit("error", code=code, message=msg)
+        await self.s.live_stop(disconnected=True)
+        return True
+
     async def _check_phrase(self, origin, pcm, seq):
         # The microphone can fire on noise or the assistant's own playback.
         # Hold new dispatches, leaving any in-flight receipt and Stop alone.
@@ -491,6 +513,11 @@ class ArkConversation:
                     if seq == self._caption_seq:
                         self._stage("understood", text)
                     self.turn = self._spawn(self._finish(self.generation, self.ready, pcm, verified=text))
+        except ProviderError as exc:
+            if current() and await self._stop_on_terminal_provider_error(exc):
+                return
+            if current():
+                await self.s.emit("error", code="audio", message="语音核对失败，未提交此句。")
         except Exception:
             if current():
                 await self.s.emit("error", code="audio", message="语音核对失败，未提交此句。")
@@ -611,6 +638,11 @@ class ArkConversation:
             await s.start(text, provider=self.backend.name)
             self.job, self.task_id = s.job, s.current
             await asyncio.shield(self.job)
+        except ProviderError as exc:
+            if self._current(generation) and await self._stop_on_terminal_provider_error(exc):
+                return
+            if self._current(generation):
+                await s.emit("error", code="audio", message="Doubao Live could not process that request. Try again.")
         except Exception:
             if self._current(generation):
                 await s.emit("error", code="audio", message="Doubao Live could not process that request. Try again.")

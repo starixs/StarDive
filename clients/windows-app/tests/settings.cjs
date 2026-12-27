@@ -410,6 +410,17 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#whoami");
   await page.click("#tabs button:last-child");
   assert.match(await page.innerText("#liveDisclosure"),/锐识.*阿里云千问.*音频.*所选画面.*停止.*Esc/);
+  // Transient whoami failure must reset qwenRealtime together with hostedVoice (no split UI state).
+  await page.click("#tabs button:first-child");
+  await page.evaluate(()=>{window.offline=true;});
+  await page.click("#whoami");
+  await page.click("#tabs button:last-child");
+  assert.doesNotMatch(await page.innerText("#liveDisclosure"),/阿里云千问/);
+  await page.click("#tabs button:first-child");
+  await page.evaluate(()=>{window.offline=false;});
+  await page.click("#whoami");
+  await page.click("#tabs button:last-child");
+  assert.match(await page.innerText("#liveDisclosure"),/锐识.*阿里云千问.*音频.*所选画面.*停止.*Esc/);
   assert.doesNotMatch(await page.innerText("#liveDisclosure"),/最长 5 分钟/);
   assert.equal(await page.inputValue("#idlePause"),"5");
   assert.deepEqual(await page.locator("#idlePause option").allTextContents(),["关闭","1 分钟","3 分钟","5 分钟","10 分钟"]);

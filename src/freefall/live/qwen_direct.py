@@ -42,10 +42,14 @@ from ..config import (
 from ..providers.base import ProviderError
 from freefall.redact import batch_redactor, error_text, redact_provider_text
 from ..skydive.adapters.base import ModelSessionAdapter
-from ..skydive.adapters.qwen_realtime import (
+from freefall.skydive.adapters.qwen_realtime import (
+    HostedError,
     QwenRealtimeAdapter,
     direct_error,
+    fatal_hosted_status,
+    fatal_telemetry_status,
     hosted_error,
+    hosted_error_event_code,
     realtime_error_message,
 )
 from ..skydive.audio import (
@@ -4209,13 +4213,24 @@ class QwenDirectLiveAgent:
                     )
                     if self.replay:
                         self.replay.detail("interruption", reason=type(exc).__name__)
-                    message = "操作中断，请检查当前画面。"
+                    hosted_fatal_status = fatal_hosted_status(exc) if self.spec == RAIXIS_SKYDIVE else None
+                    is_hosted_error = self.spec == RAIXIS_SKYDIVE and (
+                        isinstance(exc, HostedError) or hosted_fatal_status is not None
+                    )
                     if self.spec == RAIXIS_SKYDIVE:
-                        message += hosted_error(exc)
+                        hosted_msg = hosted_error(exc)
+                        message = (
+                            hosted_msg
+                            if (text_input and is_hosted_error)
+                            else ("操作中断，请检查当前画面。" + hosted_msg)
+                        )
                         if self.duplex:
-                            self.duplex.report_dial_failure(exc)
+                            self.duplex.report_dial_failure(exc, message=hosted_msg)
+                        elif hosted_fatal_status is not None and self.s.live is self:
+                            self.backend.terminal_error = hosted_msg
+                            asyncio.create_task(self.s.live_stop(disconnected=True))
                     else:
-                        message += direct_error(exc)
+                        message = "操作中断，请检查当前画面。" + direct_error(exc)
                     can_save_ckpt = bool(
                         transient_exc
                         and (index > 0 or action_steps > 0)
@@ -4230,6 +4245,12 @@ class QwenDirectLiveAgent:
                         self.context._queue_checkpoint(generation=_turn_write_gen())
                         message += " 当前进度与笔记已保存，恢复后说「继续」可从断点接着执行。"
                         await self._emit_reply(message, text_input=text_input, kind="question", options=["继续"])
+                    elif text_input and is_hosted_error:
+                        await self.s.emit(
+                            "error",
+                            code=hosted_error_event_code(hosted_fatal_status),
+                            message=message,
+                        )
                     else:
                         await self._emit_reply(message, text_input=text_input)
                     if isinstance(self.adapter, QwenRealtimeAdapter):
@@ -4340,6 +4361,7 @@ class QwenDirectLiveAgent:
                         and not self._closed
                         and not self._memory_revoked
                     )
+                    fatal_tel_status = fatal_telemetry_status(tel.error) if self._hosted else None
                     if control != "failed":
                         err_msg = realtime_error_message(tel.error, hosted=(self.spec == RAIXIS_SKYDIVE))
                         if can_save_ckpt:
@@ -4348,8 +4370,24 @@ class QwenDirectLiveAgent:
                             self.context._queue_checkpoint(generation=_turn_write_gen())
                             err_msg += " 当前进度与笔记已保存，说「继续」可从断点接着执行。"
                             await self._emit_reply(err_msg, text_input=text_input, kind="question", options=["继续"])
+                        elif text_input and fatal_tel_status is not None:
+                            await self.s.emit(
+                                "error",
+                                code=hosted_error_event_code(fatal_tel_status),
+                                message=err_msg,
+                            )
                         else:
                             await self._emit_reply(err_msg, text_input=text_input)
+                    if fatal_tel_status is not None:
+                        fatal_msg = realtime_error_message(tel.error, hosted=True)
+                        if self.duplex:
+                            self.duplex.report_dial_failure(
+                                HostedError(fatal_msg, status_code=fatal_tel_status),
+                                message=fatal_msg,
+                            )
+                        elif self.s.live is self:
+                            self.backend.terminal_error = fatal_msg
+                            asyncio.create_task(self.s.live_stop(disconnected=True))
                     if isinstance(self.adapter, QwenRealtimeAdapter):
                         if tel.cancelled or self._cancel_event.is_set() or self._closed or self._memory_revoked:
                             await self.adapter.close(abort=True)

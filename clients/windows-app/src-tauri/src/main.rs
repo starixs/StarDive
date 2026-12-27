@@ -946,7 +946,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             && app
                 .state::<session_host::SessionHost>()
                 .cached_raixis_profile()
-                .is_none_or(|p| !p.signed)
+                .is_none_or(|p| p.needs_refresh(session_host::RAIXIS_PROFILE_TTL))
             && let Ok(val) = execute(app.clone(), json!({"op": "whoami"}), None)
         {
             app.state::<session_host::SessionHost>()
@@ -956,9 +956,13 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
-        return app
+        let res = app
             .state::<session_host::SessionHost>()
             .run(reservation.ok_or("会话不可用")?, app.clone(), req);
+        if res.as_ref().is_err_and(|e| session_host::is_auth_or_billing_error(e)) {
+            app.state::<session_host::SessionHost>().invalidate_raixis_profile();
+        }
+        return res;
     }
     if op == "live" && !live_uses_bridge(&req) {
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
@@ -968,7 +972,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             && app
                 .state::<session_host::SessionHost>()
                 .cached_raixis_profile()
-                .is_none_or(|p| !p.signed)
+                .is_none_or(|p| p.needs_refresh(session_host::RAIXIS_PROFILE_TTL))
         {
             let val = execute(app.clone(), json!({"op": "whoami"}), None)?;
             app.state::<session_host::SessionHost>()
@@ -978,9 +982,13 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
-        return app
+        let res = app
             .state::<session_host::SessionHost>()
             .run(reservation.ok_or("会话不可用")?, app.clone(), req);
+        if res.as_ref().is_err_and(|e| session_host::is_auth_or_billing_error(e)) {
+            app.state::<session_host::SessionHost>().invalidate_raixis_profile();
+        }
+        return res;
     }
     let key_op = key_operation(op);
     let _download = if op == "asr_model" && req["action"] == "install" {
@@ -1197,6 +1205,17 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     drop(_running_guard);
     if op == "live" {
         let _ = app.emit_to("main", "memory-changed", ());
+        app.state::<session_host::SessionHost>().invalidate_raixis_profile();
+    }
+    if op == "recharge" && result.is_ok() {
+        app.state::<session_host::SessionHost>().invalidate_raixis_profile();
+    }
+    if matches!(op, "task" | "voice")
+        && result
+            .as_ref()
+            .is_err_and(|e| session_host::is_auth_or_billing_error(e))
+    {
+        app.state::<session_host::SessionHost>().invalidate_raixis_profile();
     }
     if op == "memory"
         && !read_memory

@@ -1094,3 +1094,53 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
     ]))
     #expect(cliCalls.contains(["funnel", "first_command_sent", "--mode", "background", "--json"]))
 }
+
+@MainActor
+@Test func taskCreditRefreshContinuesPastThirdTaskWithThrottleAndSession402RefreshesImmediately() {
+    let suite = "com.starixs.StarDive.raixis-throttle-refresh"
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.raixisStatus = .signedIn(.init(email: "alice@example.com", displayName: "Alice", credits: 100))
+    state.completedUserTaskCount = 5  // Already well past the old <= 3 cutoff!
+
+    var clock: TimeInterval = 100
+    state.creditRefreshClock = { clock }
+    var whoamiCalls = 0
+    state.runRaixisCLI = { args, _, done in
+        if args.first == "whoami" {
+            whoamiCalls += 1
+            done(0, Data(#"{"ok":true,"authenticated":true,"email":"alice@example.com","credits":95}"#.utf8), Data(), false)
+        } else {
+            done(0, Data(#"{"ok":true}"#.utf8), Data(), false)
+        }
+        return {}
+    }
+
+    // 6th task triggers refresh.
+    state.taskUpdated(TaskUpdated(taskID: "t6", state: "done", title: "Task 6", origin: "user"))
+    #expect(state.completedUserTaskCount == 6)
+    #expect(whoamiCalls == 1)
+
+    // 7th task within 15s is throttled.
+    clock += 5
+    state.taskUpdated(TaskUpdated(taskID: "t7", state: "done", title: "Task 7", origin: "user"))
+    #expect(state.completedUserTaskCount == 7)
+    #expect(whoamiCalls == 1)
+
+    // 8th task after >= 15s refreshes again.
+    clock += 12
+    state.taskUpdated(TaskUpdated(taskID: "t8", state: "done", title: "Task 8", origin: "user"))
+    #expect(state.completedUserTaskCount == 8)
+    #expect(whoamiCalls == 2)
+
+    // 402 / insufficient_credits session error triggers an immediate refresh even inside the throttle window.
+    let session = ClientSession(config: SessionConfig(), overlay: state.overlay)
+    state.session = session
+    state.wire(session)
+    clock += 1
+    session.handle(Envelope(type: EventType.error, ts: 1, data: [
+        "code": .string("insufficient_credits"),
+        "message": .string("锐识积分不足，请充值后恢复监听。"),
+    ]))
+    #expect(whoamiCalls == 3)
+}

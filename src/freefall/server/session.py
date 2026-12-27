@@ -189,6 +189,16 @@ def _transcription_error(spec: str, exc: Exception) -> str:
     if isinstance(exc.__cause__, httpx.TransportError):
         exc = exc.__cause__
     reason = stt_failure_reason(exc)
+    if reason == "HTTP 402":
+        return (
+            "锐识积分不足，请充值后重试。" if spec.startswith("raixis:") else "账号余额不足（HTTP 402），请充值后重试。"
+        )
+    if reason == "HTTP 401":
+        return (
+            "锐识登录已过期，请重新登录。"
+            if spec.startswith("raixis:")
+            else "语音服务鉴权失败（HTTP 401），请检查密钥。"
+        )
     if reason.startswith("HTTP "):
         return f"Transcription failed ({reason})."
     return {
