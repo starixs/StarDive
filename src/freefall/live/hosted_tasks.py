@@ -134,6 +134,13 @@ _STANDALONE_VERBS_EN = (
 )
 _EN_VERBS_BY_LENGTH = tuple(sorted(_STANDALONE_VERBS_EN, key=len, reverse=True))
 _EN_TARGET_PARTICLES = frozenset({"in", "on", "to", "at", "for", "into", "up", "down", "off", "out", "over"})
+# A short direction after scroll, or an arrow-key name after press, is the
+# whole target ("scroll down", "press Up"). Any other bare particle after an
+# English verb is a dangling phrasal-verb tail ("click in", "fill in on").
+_EN_PARTICLE_TARGETS = {
+    "scroll": frozenset({"up", "down", "left", "right", "top", "bottom"}),
+    "press": frozenset({"up", "down", "left", "right"}),
+}
 # A question without punctuation ("右击哪个") is still a question, not a target.
 _QUESTION_TARGET = re.compile(
     r"^(?:哪(?:个|些|里|儿|边|位|种|一个|一些|一边)?|什么|啥|谁|怎么|怎样|如何|为什么|为何|多少|几|第几(?:个)?)"
@@ -171,6 +178,7 @@ def standalone_request(text: str, *, scoped=False) -> bool:
         )
     prefix = re.match(r"(?:(?:请|帮我|麻烦|你|再|然后|现在|接着|please|，|,|\s)*)", words, re.I)
     after = words[prefix.end() :]
+    verb = None
     zh_target = next((after[len(v) :] for v in _ZH_VERBS_BY_LENGTH if after.startswith(v)), None)
     if zh_target is not None:
         target = zh_target.strip().lower()
@@ -186,7 +194,9 @@ def standalone_request(text: str, *, scoped=False) -> bool:
         if rest is None:
             return False
         target = rest.strip().lower()
-    if target in _EN_TARGET_PARTICLES or _QUESTION_TARGET.match(target):
+    if _QUESTION_TARGET.match(target):
+        return False
+    if verb is not None and target in _EN_TARGET_PARTICLES and target not in _EN_PARTICLE_TARGETS.get(verb, ()):
         return False
     return target not in {"", "了", "一下", "文件夹", "它", "it", "this", "that", "again"} and not re.search(
         r"\b(it|that|this|again|same|previous)\b", target

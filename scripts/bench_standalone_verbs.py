@@ -69,6 +69,17 @@ REQUESTS = (
     "export the list",
     "refresh the page",
     "please right-click the icon",
+    # Short scroll directions and arrow-key names are whole targets.
+    "scroll down",
+    "scroll up",
+    "please scroll down",
+    "scroll down one page",
+    "press Up",
+    "press Down",
+    "press enter",
+    "scroll to top",
+    "输入in",
+    "type in the box",
 )
 
 # Fragments, questions and negations that must stay out of a new task.
@@ -127,6 +138,13 @@ FRAGMENTS = (
     "导出报告失败",
     "save failed",
     "right-click doesn't work",
+    # A dangling particle after an English verb has no target yet.
+    "click in",
+    "type in",
+    "fill in on",
+    "fill in in",
+    "switch to to",
+    "scroll to",
 )
 
 

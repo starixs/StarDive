@@ -45,6 +45,17 @@ from freefall.live.hosted_tasks import standalone_request
         "export the list",
         "refresh the page",
         "please right-click the icon",
+        # Short directions and arrow-key names are a whole target.
+        "scroll down",
+        "scroll up",
+        "please scroll down",
+        "scroll down one page",
+        "press Up",
+        "press Down",
+        "press enter",
+        "scroll to top",
+        "输入in",
+        "type in the box",
     ],
 )
 def test_non_dian_action_verbs_open_a_standalone_request(text):
@@ -94,6 +105,13 @@ def test_non_dian_action_verbs_open_a_standalone_request(text):
         "导出报告失败",
         "save failed",
         "right-click doesn't work",
+        # A dangling particle after an English verb has no target yet.
+        "click in",
+        "type in",
+        "fill in on",
+        "fill in in",
+        "switch to to",
+        "scroll to",
     ],
 )
 def test_fragments_with_non_dian_verbs_stay_out_of_a_new_task(text):
