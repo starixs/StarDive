@@ -2469,50 +2469,94 @@ class QwenDirectLiveAgent:
     def audio_paused(self) -> bool:
         return self._audio_paused
 
-    def is_running_task(self) -> bool:
+    def _has_active_or_queued_task(self) -> bool:
         return not self._closed and (
             (self._active_turn is not None and not self._active_turn.done()) or self._has_queued_task()
         )
 
-    def pause_audio(self) -> bool:
-        """Stop mic ingestion without interrupting an in-flight or queued task turn.
+    def _has_pending_speech(self) -> bool:
+        controller = self.native_vad or self.duplex
+        if controller is not None:
+            return controller.has_pending_speech()
+        return bool(self.vad.is_speaking or any(not t.done() for t in self._speech_checks))
 
-        Returns True when an active turn continues draining without audio, or
-        False when idle so the session can shut down the stream immediately.
+    def is_running_task(self) -> bool:
+        return self._has_active_or_queued_task() or (
+            not self._closed and self._audio_paused and self._has_pending_speech()
+        )
+
+    def pause_audio(self) -> bool:
+        """Stop mic ingestion without interrupting an in-flight, queued, or just-spoken idle turn.
+
+        Returns True when an active/queued task or flushed idle utterance continues
+        draining without audio, or False when idle so the session can shut down immediately.
         """
-        if self._closed or self._retiring or not self.is_running_task():
+        if self._closed or self._retiring:
             return False
-        self._audio_paused = True
-        if self.native_vad:
-            self.native_vad.reset_gate()
-            self.native_vad.reset_candidate("cancelled")
-        if self.duplex:
-            self.duplex.reset_gate()
-            self.duplex.reset_candidate("cancelled", include_finishing=True)
-        # Preserve an already-queued utterance or text turn if `_loop` has not
-        # dequeued it yet, and never cancel an in-flight prestream send on an
-        # active turn (doing so would close the WS mid-step-0).
-        has_active = self._active_turn is not None and not self._active_turn.done()
-        if has_active:
+        if self._has_active_or_queued_task():
+            self._audio_paused = True
+            if self.native_vad:
+                self.native_vad.reset_gate()
+                self.native_vad.reset_candidate("cancelled")
             if self.duplex:
-                self.duplex.mailbox.clear_all()
-            self._clear_audio_input(speech_reason="cancelled", cancel_tx=False, keep_text_turns=True)
-        else:
-            # A complete utterance or text turn is already queued for `_loop`:
-            # stop accepting new audio without discarding that queued task.
+                self.duplex.reset_gate()
+                self.duplex.reset_candidate("cancelled", include_finishing=True)
+            # Preserve an already-queued utterance or text turn if `_loop` has not
+            # dequeued it yet, and never cancel an in-flight prestream send on an
+            # active turn (doing so would close the WS mid-step-0).
+            has_active = self._active_turn is not None and not self._active_turn.done()
+            if has_active:
+                if self.duplex:
+                    self.duplex.mailbox.clear_all()
+                self._clear_audio_input(speech_reason="cancelled", cancel_tx=False, keep_text_turns=True)
+            else:
+                # A complete utterance or text turn is already queued for `_loop`:
+                # stop accepting new audio without discarding that queued task.
+                self._wake_when_settled = False
+                self._discard_pending_audio(cancel_in_flight=False)
+                self._pcm16_buf.clear()
+                self._speech_authority = None
+                self.vad.reset()
+                self.onset_gate.reset()
+                tasks, self._speech_checks = self._speech_checks, []
+                check_ids, self._speech_check_ids = self._speech_check_ids, {}
+                for task in tasks:
+                    self._skip_speech(check_ids.get(task), "cancelled")
+                    task.cancel()
+                self._barge_recording = False
+                self._speech_ready.set()
+            return True
+
+        if self._audio_paused:
+            return self._has_pending_speech()
+
+        # Manual idle mute (no prior discard): flush any just-spoken utterance through
+        # the normal voiceprint/EOU gates so it executes while the mic stays muted.
+        if self.duplex is not None:
+            if not self.duplex.flush_for_pause():
+                return False
+            self._audio_paused = True
             self._wake_when_settled = False
-            self._discard_pending_audio(cancel_in_flight=False)
             self._pcm16_buf.clear()
             self._speech_authority = None
-            self.vad.reset()
-            self.onset_gate.reset()
-            tasks, self._speech_checks = self._speech_checks, []
-            check_ids, self._speech_check_ids = self._speech_check_ids, {}
-            for task in tasks:
-                self._skip_speech(check_ids.get(task), "cancelled")
-                task.cancel()
-            self._barge_recording = False
-            self._speech_ready.set()
+            return True
+
+        if not self.vad.is_speaking:
+            return False
+        utt = self.vad.flush()
+        self._pcm16_buf.clear()
+        self.onset_gate.reset()
+        self._barge_recording = False
+        self._speech_ready.set()
+        if utt is None:
+            self._speech_authority = None
+            return False
+        self._audio_paused = True
+        self._wake_when_settled = False
+        self._enqueue_utterance(utt, None)
+        if not self._has_active_or_queued_task():
+            self._audio_paused = False
+            return False
         return True
 
     def resume_audio(self, spec: str, *, record_replay: bool = False) -> bool:
@@ -2526,7 +2570,13 @@ class QwenDirectLiveAgent:
         return True
 
     def _should_retire_paused(self) -> bool:
-        if not self._audio_paused or self._closed or self._retiring or not self._queue.empty():
+        if (
+            not self._audio_paused
+            or self._closed
+            or self._retiring
+            or not self._queue.empty()
+            or self.is_running_task()
+        ):
             return False
         self._retiring = True
         retire = getattr(self.s, "retire_paused_live", None)

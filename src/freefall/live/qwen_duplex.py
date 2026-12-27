@@ -40,6 +40,7 @@ _log = logging.getLogger(__name__)
 _GATE_ERROR_EMIT_COOLDOWN_S = 5.0
 _DRAIN_WAIT_TIMEOUT_S = 1.5
 _DEFAULT_DUPLEX_MAX_PENDING_BYTES = 4 * 1024 * 1024  # 4 MiB OOM safety cap on LazyTransport backlog
+_SPEECH_EVENT_KINDS = frozenset({"begin", "open", "audio", "close", "flush", "probe", "speaker"})
 
 
 @dataclass
@@ -490,6 +491,47 @@ class QwenDuplex:
         if self.worker is None or self.worker.done():
             self.worker = asyncio.create_task(self.process())
 
+    def has_pending_speech(self) -> bool:
+        with self._gate_lock:
+            gate_open = self.gate.state == "open"
+        if gate_open or self.current is not None or self.finishing is not None or bool(self.mailbox._pending):
+            return True
+        return any(kind in _SPEECH_EVENT_KINDS for kind, _ in getattr(self.events, "_queue", ()))
+
+    def flush_for_pause(self) -> bool:
+        """Close any open gate and finalize an in-flight idle utterance while muting.
+
+        Returns True when a candidate utterance remains to finalize (or is already
+        finalizing / queued), False when completely silent/idle.
+        """
+        close_metrics: dict = {}
+        with self._gate_lock:
+            self._gate_epoch += 1
+            gate_open = self.gate.state == "open"
+            if gate_open:
+                if self.audio_eval:
+                    close_metrics = self.gate.last_utterance_metrics()
+                self.gate.close_utterance()
+            else:
+                self.gate.reset()
+            self.calibrate = True
+        if gate_open:
+            self.put("flush", ("flush", close_metrics))
+            return True
+        queued = list(getattr(self.events, "_queue", ()))
+        has_speech_events = any(kind in _SPEECH_EVENT_KINDS for kind, _ in queued)
+        has_close_or_flush = any(kind in ("close", "flush") for kind, _ in queued)
+        if (
+            (self.current is not None or any(kind in ("begin", "open", "audio") for kind, _ in queued))
+            and not has_close_or_flush
+            and self.finishing is None
+        ):
+            self.put("flush", ("flush", close_metrics))
+            return True
+        return bool(
+            has_speech_events or self.current is not None or self.finishing is not None or self.mailbox._pending
+        )
+
     def flush(self):
         if self.gate.state == "open":
             closed_uid = self.gate.utterance_id
@@ -862,6 +904,8 @@ class QwenDuplex:
                 else:
                     # The threshold frame remains unfinished for join(), but later frames can flow.
                     verification.add_done_callback(partial(self._verification_done, queue, c))
+        if queue is self.events and self.worker is my_worker and not self.has_pending_speech():
+            self.agent._should_retire_paused()
 
     def record_voice(self, c, pcm):
         if self.agent.replay:

@@ -289,8 +289,8 @@ struct DecoupleVoicePauseFromTaskTests {
         #expect(island.phase != .typing)
     }
 
-    @Test func idleManualMuteDiscardsAudioWithoutOpeningVoiceDraft() {
-        let suite = "DecoupleVoicePauseFromTaskTests.idleMuteDiscard.\(UUID().uuidString)"
+    @Test func idleManualMuteStarDiveFlushesWithoutDiscardAndTransitionsToDrainingTask() throws {
+        let suite = "DecoupleVoicePauseFromTaskTests.idleMuteFlush.\(UUID().uuidString)"
         let (island, state, client, _, store) = makeOfficialIsland(suite: suite)
         defer { store.removePersistentDomain(forName: suite); client.close() }
         var sent: [Envelope] = []
@@ -304,21 +304,70 @@ struct DecoupleVoicePauseFromTaskTests {
         #expect(state.live && island.phase == .listening)
         sent.removeAll()
 
-        // Manual idle mute discards unfinished audio and never opens a transcribed draft.
+        // Manual idle mute in StarDive must NOT send discard, so the brain can flush and run just-spoken speech.
         island.wakeOrToggleVoice()
         #expect(state.listeningPaused && !state.live)
-        #expect(sent.contains { $0.type == EventType.inputAudioEnd && $0.data["discard"]?.bool == true })
-        #expect(sent.contains { $0.type == EventType.liveStop })
+        #expect(!sent.contains { $0.type == EventType.inputAudioEnd && $0.data["discard"]?.bool == true })
+        let stopPayload = try sent.last(where: { $0.type == EventType.liveStop })?.payload(LiveStop.self)
+        #expect(stopPayload?.keep_task == true)
 
-        client.handle(Envelope(type: EventType.liveTranscript, ts: 2, data: [
+        // Brain accepts the flushed utterance and keeps draining with task_active=true.
+        client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
+            "on": false, "audio_on": false, "task_active": true, "provider": .string(LiveProviders.raixisStarDive)]))
+        island.refresh()
+        #expect(client.hasExplicitDrainingTask)
+        #expect(state.drainingLiveTask)
+        #expect(state.hasActiveTask)
+        #expect(state.canStop)
+        #expect(island.isTimeoutSuppressed)
+
+        // Late user transcript still never hijacks draft (ADR 0002 pure-audio boundary preserved).
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 2.1, data: [
             "role": "user", "text": "不应转成草稿", "final": false]))
-        client.handle(Envelope(type: EventType.liveState, ts: 3, data: [
+        #expect(state.draft.isEmpty)
+        #expect(!sent.contains { $0.type == EventType.inputTextAppend })
+
+        // Flushed task transitions into Thinking -> Working -> final reply -> clean retirement while muted.
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 2.2, data: ["label": "Working"]))
+        island.refresh()
+        #expect(island.phase == .working)
+
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 3.0, data: [
+            "role": "agent", "text": "闭麦前说的需求已完成", "final": true]))
+        client.handle(Envelope(type: EventType.liveState, ts: 3.1, data: [
             "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisStarDive)]))
         island.refresh()
 
-        #expect(state.draft.isEmpty)
-        #expect(island.phase != .typing)
-        #expect(!sent.contains { $0.type == EventType.inputTextAppend })
+        #expect(!client.hasDrainingLive)
+        #expect(!state.drainingLiveTask)
+        #expect(state.answer == "闭麦前说的需求已完成")
+        #expect(island.phase == .reply)
+    }
+
+    @Test func idleManualMuteRejectedByGateOrVoiceprintRetiresCleanlyWhileStayingPaused() {
+        let suite = "DecoupleVoicePauseFromTaskTests.idleMuteReject.\(UUID().uuidString)"
+        let (island, state, client, _, store) = makeOfficialIsland(suite: suite)
+        defer { store.removePersistentDomain(forName: suite); client.close() }
+
+        island.wakeOrToggleVoice()
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
+        island.refresh()
+
+        // Brain enters draining briefly to verify flushed audio, then rejects it (voiceprint mismatch / noise).
+        island.wakeOrToggleVoice()
+        client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
+            "on": false, "audio_on": false, "task_active": true, "provider": .string(LiveProviders.raixisStarDive)]))
+        island.refresh()
+        #expect(state.drainingLiveTask && state.canStop)
+
+        client.handle(Envelope(type: EventType.liveState, ts: 2.1, data: [
+            "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisStarDive)]))
+        island.refresh()
+        #expect(!client.hasDrainingLive)
+        #expect(!state.drainingLiveTask)
+        #expect(state.listeningPaused && !state.live)
+        #expect(island.phase == .listening)
     }
 
     @Test func sleepAndSilenceTimeoutDiscardAudioWithoutCapturingDraft() {
@@ -341,6 +390,17 @@ struct DecoupleVoicePauseFromTaskTests {
         client.handle(Envelope(type: EventType.liveTranscript, ts: 2, data: [
             "role": "user", "text": "不应保留", "final": false]))
         #expect(state.draft.isEmpty)
+
+        // System sleep must also discard buffered audio before hard-stopping live.
+        client.handle(Envelope(type: EventType.liveState, ts: 2.5, data: [
+            "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisStarDive)]))
+        island.wakeOrToggleVoice()
+        client.handle(Envelope(type: EventType.liveState, ts: 3, data: [
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
+        sent.removeAll()
+        state.handleSystemSleep()
+        #expect(sent.contains { $0.type == EventType.inputAudioEnd && $0.data["discard"]?.bool == true })
+        #expect(sent.contains { $0.type == EventType.liveStop && $0.data["keep_task"] == nil })
     }
 
     @Test func soloLeftShiftPassesThroughUntouchedWhileLeftShiftZAndXStillSwallow() throws {
