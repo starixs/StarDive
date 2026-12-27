@@ -4154,7 +4154,7 @@ final class AppState: ObservableObject {
         sendMemory()
     }
 
-    /// Tracks an offline Clear Memory request so the brain purges fastbrain-memory.sqlite on next connect.
+    /// Tracks an offline Clear Memory request so the brain purges stardive-memory.sqlite on next connect.
     var pendingMemoryClear = false
 
     /// The planner context for the brain: the memory when on, else "".
