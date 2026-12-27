@@ -366,6 +366,7 @@ def test_native_vad_tx_audio_4401_emits_error_stops_live_and_redacts_close_reaso
     g = gateway
 
     async def run():
+        g.s.platform = "macos"
         g.s.capabilities = {"seed.direct"}
         await g.s.live_start(SPEC)
         agent = g.s.live
