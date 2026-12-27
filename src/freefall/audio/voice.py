@@ -78,6 +78,12 @@ def stt_failure_reason(exc: BaseException) -> str:
         return "no server answered"
     if isinstance(exc, httpx.TransportError):
         return "network error"
+    status = getattr(exc, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return f"HTTP {status}"
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return f"HTTP {status_code}"
     text = str(exc)
     if m := re.search(r"\bHTTP (\d{3})\b", text):
         return f"HTTP {m.group(1)}"

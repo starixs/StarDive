@@ -369,7 +369,7 @@ def test_ci_and_release_install_check_and_remove_the_msi():
         "-notin @(0, 3010, 1641)",
         "still lists StarDive after uninstall",
         "is still there after uninstall",
-        "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities",
+        "import freefall.cli, pywintypes, win32api, win32con, win32job, win32file, win32security, mcp.os.win32.utilities",
     ):
         assert needle in CHECK, needle
 
@@ -377,9 +377,12 @@ def test_ci_and_release_install_check_and_remove_the_msi():
 def test_only_what_the_brain_runs_is_shipped():
     for name in ('"setuptools"', '"_distutils_hack"', '"distutils-precedence.pth"', '"pythonwin"', '"win32comext"'):
         assert name in SCRIPT, name
-    assert '$Win32Keep = @("win32api.pyd", "win32job.pyd", "_win32sysloader.pyd")' in SCRIPT
-    # The build proves the pruned pywin32 still loads what mcp imports.
-    assert "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities" in SCRIPT
+    assert (
+        '$Win32Keep = @("win32api.pyd", "win32job.pyd", "win32file.pyd", "win32security.pyd", "_win32sysloader.pyd")'
+        in SCRIPT
+    )
+    # The build proves the pruned pywin32 still loads MCP and private storage APIs.
+    assert "import pywintypes, win32api, win32con, win32job, win32file, win32security, mcp.os.win32.utilities" in SCRIPT
     prune = SCRIPT.index("$Win32Keep")
     assert prune < SCRIPT.index("import pywintypes, win32api") and prune < SCRIPT.index("-m compileall")
 

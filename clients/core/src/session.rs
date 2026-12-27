@@ -122,6 +122,17 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 // source frame's coordinate mapping mid-turn.
 const KEEP_FRAMES: usize = 128;
 const KEEP_TABLES: usize = 8;
+/// Upper bound on retained client diagnostic/session histories (`log`, `said`,
+/// `labels`, `results`, `refusals`) so long-lived sessions never grow unbounded.
+pub const MAX_HISTORY: usize = 512;
+
+fn push_bounded<V>(vec: &mut Vec<V>, item: V) {
+    if vec.len() >= MAX_HISTORY {
+        let excess = vec.len() + 1 - MAX_HISTORY;
+        vec.drain(..excess);
+    }
+    vec.push(item);
+}
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -306,6 +317,9 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Monotonic count of command results recorded over the session lifetime
+    /// (never shrinks when `results` evicts old entries past `MAX_HISTORY`).
+    results_total: usize,
     /// Conservative timestamp of the last real mutating action dispatch, for
     /// post-action FramePacer VIP boundary bypass.
     last_action_posted_at: Option<Instant>,
@@ -323,6 +337,8 @@ pub struct Client<T: Transport> {
     voice_frames_received: u64,
     /// Monotonic serial for native overlay pointer animations.
     pointer_serial: u64,
+    /// Coalesced on-demand high-resolution inspect capture request (`frame.request`).
+    pending_inspect_max_edge: Option<u32>,
 }
 
 impl<T: Transport> Client<T> {
@@ -331,7 +347,7 @@ impl<T: Transport> Client<T> {
         let started = Instant::now();
         let final_gate = Arc::new(FinalReviewGate::new());
         if let Some(overlay) = b.overlay.as_mut() {
-            overlay.attach_final_gate(Arc::clone(&final_gate), started);
+            overlay.attach_final_gate(Arc::clone(&final_gate), started, cfg.mode == Mode::Drive);
         }
         Client {
             cfg,
@@ -369,6 +385,7 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            results_total: 0,
             last_action_posted_at: None,
             last_frame_captured_at: None,
             last_capture_plan: None,
@@ -376,6 +393,7 @@ impl<T: Transport> Client<T> {
             voice_output: None,
             voice_frames_received: 0,
             pointer_serial: 0,
+            pending_inspect_max_edge: None,
         }
     }
 
@@ -393,9 +411,19 @@ impl<T: Transport> Client<T> {
 
     pub fn set_final_gate(&mut self, gate: Arc<FinalReviewGate>) {
         if let Some(overlay) = self.b.overlay.as_mut() {
-            overlay.attach_final_gate(Arc::clone(&gate), self.started);
+            overlay.attach_final_gate(Arc::clone(&gate), self.started, self.cfg.mode == Mode::Drive);
         }
         self.final_gate = gate;
+        self.sync_agent_busy(false);
+    }
+
+    fn sync_agent_busy(&self, executing: bool) {
+        let busy = self.cfg.mode == Mode::Drive
+            && (executing
+                || !self.queue.is_empty()
+                || !self.b.input.held().is_empty()
+                || !self.unreported_buttons.is_empty());
+        self.final_gate.set_agent_busy(busy);
     }
 
     fn captured_ts_for(&self, seq: Option<u32>) -> Option<f64> {
@@ -473,6 +501,12 @@ impl<T: Transport> Client<T> {
         self.voice_frames_received
     }
 
+    /// Monotonic total of command results recorded by this client, safe for
+    /// incremental change detection even after `results` hits `MAX_HISTORY`.
+    pub fn results_total(&self) -> usize {
+        self.results_total
+    }
+
     /// Clear stopped/interrupted state before starting a fresh task or live call
     /// on a persistent WebSocket session.
     pub fn reset_stopped_for_new_run(&mut self) {
@@ -483,6 +517,18 @@ impl<T: Transport> Client<T> {
         self.queue.clear();
         self.wake = None;
         self.finished.clear();
+        self.pending_inspect_max_edge = None;
+        self.sync_agent_busy(false);
+    }
+
+    /// Take any coalesced `frame.request(max_edge)` waiting for immediate capture.
+    pub fn take_pending_inspect(&mut self) -> Option<u32> {
+        self.pending_inspect_max_edge.take()
+    }
+
+    /// True when a `frame.request` is queued and should bypass pacing cooldown.
+    pub fn has_pending_inspect(&self) -> bool {
+        self.pending_inspect_max_edge.is_some()
     }
 
     pub fn set_pointer_tolerance(&mut self, value: safety::PointerTolerance) {
@@ -629,6 +675,13 @@ impl<T: Transport> Client<T> {
         }
         if self.b.capture.supports_tile_grid() {
             capabilities.push("vision.tile_grid".into());
+        }
+        // Windows Private Background `input.private_click` / `input.bound_type`
+        // requires pixel-identical frame dimensions across the proof chain on
+        // both client and brain (`windows_click.py`), so keep it mutually
+        // exclusive with resolution-changing `frame.inspect`.
+        if self.b.capture.supports_frame_inspect() && !advertise_private_click {
+            capabilities.push("frame.inspect".into());
         }
         if self.cfg.platform.as_deref() == Some("windows")
             && self.cfg.mode == Mode::Drive
@@ -887,6 +940,7 @@ impl<T: Transport> Client<T> {
             self.seed_live = false;
             self.hosted_qwen_text = false;
             self.raixis_qwen_live = false;
+            self.pending_inspect_max_edge = None;
             self.reset_private_state();
         }
         let payload = brain::LiveStop {
@@ -923,6 +977,7 @@ impl<T: Transport> Client<T> {
             return Ok(());
         }
         self.stopped = true;
+        self.hosted_qwen_text = false;
         self.clear_observations();
         self.pending.clear();
         self.halt(NackScope::Escape)
@@ -940,6 +995,7 @@ impl<T: Transport> Client<T> {
 
     fn clear_observations(&mut self) {
         self.review = None;
+        self.pending_inspect_max_edge = None;
         self.frames.clear();
         self.frame_times.clear();
         self.tables.clear();
@@ -956,8 +1012,9 @@ impl<T: Transport> Client<T> {
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        self.sync_agent_busy(false);
         let at = self.now();
-        self.final_gate.record_interrupt(at, true);
+        self.final_gate.record_interrupt(at, false);
         if let Some(overlay) = self.b.overlay.as_mut() {
             overlay.clear();
         }
@@ -974,6 +1031,9 @@ impl<T: Transport> Client<T> {
             released,
         };
         self.send(ev::INPUT_NACK, &nack)?;
+        if self.seed_live || self.final_gate.has_observed_epoch() {
+            self.final_gate.advance_epoch_floor();
+        }
         self.send_results()
     }
 
@@ -1047,6 +1107,17 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        self.capture_once_with(None)
+    }
+
+    /// Capture and send one on-demand high-resolution inspect frame capped at up
+    /// to `max_edge` (`1280..=4096`) on its long edge. Never posts input and
+    /// never widens the sharing scope.
+    pub fn capture_inspect(&mut self, max_edge: u32) -> Result<bool, String> {
+        self.capture_once_with(Some(max_edge.clamp(1280, 4096)))
+    }
+
+    fn capture_once_with(&mut self, inspect_max_edge: Option<u32>) -> Result<bool, String> {
         if self.guard.tripped().is_some() || self.sharing_stopped()? {
             self.invalidate_private_frames();
             return Ok(false);
@@ -1059,6 +1130,15 @@ impl<T: Transport> Client<T> {
             return Err(err);
         }
         let display = self.cfg.scope.display();
+        let display_scale = self
+            .b
+            .capture
+            .displays()
+            .into_iter()
+            .find(|d| d.id == display)
+            .map(|d| d.scale)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
         let Some(bounds) = self.b.capture.display_bounds(display) else {
             self.invalidate_private_frames();
             return Err("unknown display".into());
@@ -1067,7 +1147,7 @@ impl<T: Transport> Client<T> {
             Ok(p) => p,
             Err(why) => {
                 self.invalidate_private_frames();
-                self.log.push(format!("no frame: {why:?}"));
+                push_bounded(&mut self.log, format!("no frame: {why:?}"));
                 return Ok(false);
             }
         };
@@ -1109,14 +1189,14 @@ impl<T: Transport> Client<T> {
             None
         };
         let timed = self.private_click_active() && plan.windows == Some(1);
-        let result = if timed {
-            self.b.capture.grab_with_time(display, &plan)
-        } else {
-            self.b
-                .capture
-                .grab(display, &plan)
-                .map(|frame| (frame, FrameCaptureTime::Unsupported))
-        };
+        let result = self.b.capture.grab_with_options(
+            display,
+            &plan,
+            crate::backend::GrabOptions {
+                timed,
+                inspect_max_edge,
+            },
+        );
         let (frame, reported) = match result {
             Ok(frame) => frame,
             Err(err) => {
@@ -1128,8 +1208,10 @@ impl<T: Transport> Client<T> {
         let captured = single_window_captured_at(self.started, grab_started, post_grab, reported);
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.invalidate_private_frames();
-            self.log
-                .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
+            push_bounded(
+                &mut self.log,
+                format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")),
+            );
             return Ok(false);
         }
         if self.sharing_stopped()? {
@@ -1154,7 +1236,10 @@ impl<T: Transport> Client<T> {
             width: frame.width,
             height: frame.height,
             display,
-            scale: frame.width as f64 / plan.region[2],
+            // Display backing scale (aligned with macOS `Capture.swift`): stays
+            // constant across cruise and `frame.inspect` resolutions so the brain's
+            // `same_surface_geometry` and `_inspect_at_limit` stay accurate.
+            scale: display_scale,
             changed_rect: tile.as_ref().and_then(|t| t.changed_rect.map(|r| r.to_vec())),
             region: private.then_some(plan.region),
             windows: plan.windows,
@@ -1292,8 +1377,10 @@ impl<T: Transport> Client<T> {
             && self.cfg.mode == Mode::Background
             && self.cfg.platform.as_deref() == Some("linux")
         {
-            self.log
-                .push("first frame has no usable accessibility elements for Linux Background mode".into());
+            push_bounded(
+                &mut self.log,
+                "first frame has no usable accessibility elements for Linux Background mode".into(),
+            );
         }
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
@@ -1441,12 +1528,14 @@ impl<T: Transport> Client<T> {
                     // nothing stays held; the brain forgets its holds here too.
                     self.queue.clear();
                     self.wake = None;
+                    self.pending_inspect_max_edge = None;
                     self.release_input();
+                    self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
                         overlay.clear();
                     }
                 }
-                self.labels.push(l.label.clone());
+                push_bounded(&mut self.labels, l.label.clone());
             }
             BrainEvent::InkDraw(ink) => {
                 if self.stopped() {
@@ -1482,14 +1571,15 @@ impl<T: Transport> Client<T> {
                     overlay.draw(ink, region, mapped.map(|m| m.frame));
                 }
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
-            BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
+            BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone()),
+            BrainEvent::Error(e) => push_bounded(&mut self.log, format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
                 if let Some(incoming_epoch) = c.cmds.iter().filter_map(|cmd| cmd.epoch).max() {
                     let prior_epoch = self.final_gate.min_accepted_epoch();
                     self.preempt_stale_queue_for_epoch(incoming_epoch, prior_epoch);
                 }
                 self.queue.extend(c.cmds.iter().cloned());
+                self.sync_agent_busy(false);
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
@@ -1505,10 +1595,10 @@ impl<T: Transport> Client<T> {
                     }
                 }
                 if self.cfg.confirm == ConfirmPolicy::Defer {
-                    self.log.push(format!("confirm deferred: {}", r.summary));
+                    push_bounded(&mut self.log, format!("confirm deferred: {}", r.summary));
                 } else {
                     let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                    self.log.push(format!("confirm {:?}: {}", approved, r.summary));
+                    push_bounded(&mut self.log, format!("confirm {:?}: {}", approved, r.summary));
                     self.send(
                         ev::CONFIRM_REPLY,
                         &ConfirmReply {
@@ -1599,6 +1689,19 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
+            BrainEvent::FrameRequest(req) => {
+                if !self.stopped
+                    && self.guard.tripped().is_none()
+                    && !self.private_click_active()
+                    && self.b.capture.supports_frame_inspect()
+                    && (1280..=4096).contains(&req.max_edge)
+                {
+                    self.pending_inspect_max_edge = Some(
+                        self.pending_inspect_max_edge
+                            .map_or(req.max_edge, |prev| prev.max(req.max_edge)),
+                    );
+                }
+            }
             BrainEvent::LiveActivity(activity) => {
                 if activity.interrupted == Some(true) {
                     self.flush_voice();
@@ -1618,7 +1721,9 @@ impl<T: Transport> Client<T> {
                     }
                     self.queue.clear();
                     self.wake = None;
+                    self.pending_inspect_max_edge = None;
                     self.release_input();
+                    self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
                         overlay.clear();
                     }
@@ -1679,7 +1784,9 @@ impl<T: Transport> Client<T> {
                 self.finished.push(result);
                 self.queue.pop_front();
             }
+            self.sync_agent_busy(false);
         }
+        self.sync_agent_busy(false);
         let had_finished = !self.finished.is_empty();
         self.send_results()?;
         if had_finished && !self.sharing_stopped()? {
@@ -1731,6 +1838,7 @@ impl<T: Transport> Client<T> {
             }
         }
         self.queue = kept;
+        self.sync_agent_busy(false);
     }
 
     fn send_results(&mut self) -> Result<(), String> {
@@ -1739,18 +1847,20 @@ impl<T: Transport> Client<T> {
         }
         let results = std::mem::take(&mut self.finished);
         // Keep the single-use proof out of the resident client's result history.
-        self.results.extend(results.iter().cloned().map(|mut result| {
+        for mut result in results.iter().cloned() {
             if let Some(Value::Object(fields)) = &mut result.observed {
                 fields.remove("confirm_token");
             }
-            result
-        }));
+            push_bounded(&mut self.results, result);
+            self.results_total = self.results_total.saturating_add(1);
+        }
         self.send(ev::COMMAND_RESULTS, &CommandResults { results })
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         #[cfg(windows)]
         let trace = crate::timing::begin(&c.cmd_id);
+        self.sync_agent_busy(true);
         let _ = self.b.input.take_posted_at();
         let _ = self.b.ax.take_posted_at();
         let track_posted = self.private_click_active();
@@ -1788,6 +1898,7 @@ impl<T: Transport> Client<T> {
             (self.run(c, pending.filter(|_| c.confirm_token.is_some())), None)
         };
         let post_run = Instant::now();
+        self.sync_agent_busy(false);
         if let Some((serial, verb)) = pointer_anim {
             if let Some(overlay) = self.b.overlay.as_mut() {
                 overlay.finish_pointer(serial, outcome.is_ok(), verb);
@@ -1830,19 +1941,20 @@ impl<T: Transport> Client<T> {
                 }
             }
             Err(error) => {
-                // Report explicit zero-delivery receipt on FinalReviewGate vetoes
-                // so the brain distinguishes guaranteed non-delivery from unknown outcomes.
+                // Report explicit zero-delivery receipt on pre-dispatch FinalReviewGate vetoes
+                // (including Gate 3 `stale_target`) so the brain distinguishes guaranteed
+                // non-delivery from unknown outcomes and can replan on a fresh frame.
                 let zero_delivery = input_posted.is_none()
                     && ax_posted.is_none()
-                    && ((error == "stale_target" && c.confirm_token.is_some())
-                        || matches!(
-                            error.as_str(),
-                            "readonly_mode"
-                                | "stale_context"
-                                | "local_ax_guard_confirm"
-                                | "local_ax_guard_cancelled"
-                                | "local_ax_guard_timeout"
-                        ));
+                    && matches!(
+                        error.as_str(),
+                        "stale_target"
+                            | "readonly_mode"
+                            | "stale_context"
+                            | "local_ax_guard_confirm"
+                            | "local_ax_guard_cancelled"
+                            | "local_ax_guard_timeout"
+                    );
                 CommandResult {
                     cmd_id: c.cmd_id.clone(),
                     ok: false,
@@ -2213,17 +2325,20 @@ impl<T: Transport> Client<T> {
                 // the agent still holds before reporting the failure.
                 let released = self.release_input();
                 if !released.is_empty() {
-                    self.log.push(format!("released after a failed post: {released:?}"));
+                    push_bounded(&mut self.log, format!("released after a failed post: {released:?}"));
                 }
                 if self.cfg.platform.as_deref() == Some("windows")
                     && self.cfg.mode == Mode::Background
                     && e == "off_target_window"
                     && let Some(hint) = refusal_hint(events)
                 {
-                    self.refusals.push(InputRefusal {
-                        cmd_id: c.cmd_id.clone(),
-                        hint,
-                    });
+                    push_bounded(
+                        &mut self.refusals,
+                        InputRefusal {
+                            cmd_id: c.cmd_id.clone(),
+                            hint,
+                        },
+                    );
                 }
                 Err(e)
             }
@@ -2383,21 +2498,25 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
-        // Gate 3 (<0.5 ms): 64x64 local ROI mutation check before pointer clicks/drags.
-        let roi_point = match &line {
-            Line::Click { x, y, .. } | Line::Double { x, y } | Line::Drag { x1: x, y1: y, .. } => Some((*x, *y)),
-            _ => None,
+        // Gate 3 (<0.5 ms): 64x64 local ROI mutation check before pointer actions
+        // (ADR 0001: check both start and drop target for drags, plus scroll and move).
+        let (roi_first, roi_second) = match &line {
+            Line::Click { x, y, .. } | Line::Double { x, y } | Line::Scroll { x, y, .. } | Line::Move { x, y } => {
+                (Some((*x, *y)), None)
+            }
+            Line::Drag { x1, y1, x2, y2 } => (Some((*x1, *y1)), Some((*x2, *y2))),
+            _ => (None, None),
         };
-        if let Some((fx, fy)) = roi_point
-            && self.b.capture.check_roi_mutated(
+        for (fx, fy) in [roi_first, roi_second].into_iter().flatten() {
+            if self.b.capture.check_roi_mutated(
                 seq,
                 fx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                 fy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                 FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
-            )
-        {
-            self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
-            return Err("stale_target".into());
+            ) {
+                self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
+                return Err("stale_target".into());
+            }
         }
         // Gate 4 (50 ms local single-point UIA/AX high-risk review, strictly aligned
         // with macOS `reviewAct = acting && config.confirmations`).
@@ -2594,7 +2713,9 @@ impl<T: Transport> Client<T> {
     pub fn release_input(&mut self) -> Vec<String> {
         self.review = None;
         self.invalidate_private_frames();
-        self.release(true)
+        let released = self.release(true);
+        self.sync_agent_busy(false);
+        released
     }
 
     /// Release active OS screen-capture streams (so system indicators like the
@@ -2617,7 +2738,7 @@ impl<T: Transport> Client<T> {
         match res {
             Ok(names) => names,
             Err(e) => {
-                self.log.push(format!("release failed: {e}"));
+                push_bounded(&mut self.log, format!("release failed: {e}"));
                 Vec::new()
             }
         }
@@ -5486,5 +5607,77 @@ mod tests {
         assert!(c.capture_once().unwrap());
         assert_eq!(*handles.grabs.borrow(), 2);
         assert!(c.last_frame_captured_at().is_some());
+    }
+
+    #[test]
+    fn client_history_vectors_are_fifo_bounded_and_results_total_stays_monotonic() {
+        let (backends, _) = fakes::backends(None);
+        let cfg = ClientConfig::new("stardive-windows/0.1");
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        let total = MAX_HISTORY + 25;
+
+        for i in 0..total {
+            peer.send_text(encode(
+                ev::LABEL_UPDATED,
+                Some("s1"),
+                i as f64,
+                i as u64 + 1,
+                &json!({"label": format!("L{i}")}),
+            ))
+            .unwrap();
+            c.pump(Duration::from_millis(50)).unwrap();
+        }
+        assert_eq!(c.labels.len(), MAX_HISTORY);
+        assert_eq!(c.labels.first().map(String::as_str), Some("L25"));
+        assert_eq!(
+            c.labels.last().map(String::as_str),
+            Some(format!("L{}", total - 1).as_str())
+        );
+
+        for i in 0..total {
+            peer.send_text(encode(
+                ev::SAY,
+                Some("s1"),
+                i as f64,
+                i as u64 + 1,
+                &json!({"text": format!("S{i}")}),
+            ))
+            .unwrap();
+            c.pump(Duration::from_millis(50)).unwrap();
+        }
+        assert_eq!(c.said.len(), MAX_HISTORY);
+        assert_eq!(c.said.first().map(String::as_str), Some("S25"));
+
+        for i in 0..total {
+            peer.send_text(encode(
+                ev::ERROR,
+                Some("s1"),
+                i as f64,
+                i as u64 + 1,
+                &json!({"code": "e", "message": format!("E{i}")}),
+            ))
+            .unwrap();
+            c.pump(Duration::from_millis(50)).unwrap();
+        }
+        assert_eq!(c.log.len(), MAX_HISTORY);
+        assert!(c.log.first().unwrap().ends_with("E25"));
+
+        for i in 0..total {
+            peer.send_text(encode(
+                ev::COMMANDS,
+                Some("s1"),
+                i as f64,
+                i as u64 + 1,
+                &json!({"cmds": [{"cmd_id": format!("c{i}"), "line": "say ok", "mode": "drive"}]}),
+            ))
+            .unwrap();
+            c.pump(Duration::from_millis(50)).unwrap();
+            drain(&mut peer);
+        }
+        assert_eq!(c.results.len(), MAX_HISTORY);
+        assert_eq!(c.results_total(), total);
+        assert_eq!(c.results.first().unwrap().cmd_id, "c25");
+        assert_eq!(c.results.last().unwrap().cmd_id, format!("c{}", total - 1));
     }
 }

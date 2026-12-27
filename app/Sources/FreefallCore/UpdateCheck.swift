@@ -288,9 +288,10 @@ public enum UpdateCheck {
         return args
     }
 
-    public static func hotfixHealthArguments(ok: Bool, patchRoot: String? = nil) -> [String] {
+    public static func hotfixHealthArguments(ok: Bool, patchRoot: String? = nil, patchVersion: String? = nil) -> [String] {
         var args = module + ["hotfix-health", "--json", ok ? "--ok" : "--failed"]
         if let patchRoot, !patchRoot.isEmpty { args += ["--patch-root", patchRoot] }
+        if let patchVersion { args += ["--patch-version", patchVersion] }
         return args
     }
 
@@ -501,8 +502,10 @@ public enum UpdateCheck {
             return UpdateCheck.parseHotfixStatus(d)
         }
 
-        public func recordHotfixHealth(ok: Bool, patchRoot: String? = nil, timeout: TimeInterval = 15) -> HotfixHealth? {
-            guard let d = run(UpdateCheck.hotfixHealthArguments(ok: ok, patchRoot: patchRoot), timeout: timeout) else { return nil }
+        public func recordHotfixHealth(ok: Bool, patchRoot: String? = nil, patchVersion: String? = nil,
+                                       timeout: TimeInterval = 15) -> HotfixHealth? {
+            let args = UpdateCheck.hotfixHealthArguments(ok: ok, patchRoot: patchRoot, patchVersion: patchVersion)
+            guard let d = run(args, timeout: timeout) else { return nil }
             return UpdateCheck.parseHotfixHealth(d)
         }
     }

@@ -427,6 +427,7 @@ class AccountTests(unittest.TestCase):
                 bridge.run({"op": "whoami"}),
                 dict(
                     signed=True,
+                    funnelKey="",
                     name="Sample",
                     email="",
                     realtime=False,
@@ -440,6 +441,65 @@ class AccountTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(bridge.Failure, "积分不足"):
                 bridge.allowed_account()
+
+    def test_funnel_persists_only_success_per_account_and_stage(self):
+        from freefall import raixis_auth
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(bridge.Path, "home", return_value=Path(temp)),
+            patch.object(raixis_auth, "default_store") as store,
+            patch.object(raixis_auth, "get_access_token", return_value="token") as token,
+            patch.object(raixis_auth, "report_activation_funnel") as post,
+        ):
+            session = SimpleNamespace(email="sample@example.org", user_id="1", access_token="token")
+            store.return_value.load.return_value = session
+            key = bridge._profile({"email": session.email, "user_id": 1})["funnelKey"]
+            request = dict(op="funnel", stage="first_command_sent", mode="background", accountKey=key, text="private")
+            post.side_effect = OSError("offline")
+            self.assertFalse(bridge.run(request)["ok"])
+            post.side_effect = None
+            post.return_value = dict(ok=False, stage="first_command_sent")
+            self.assertFalse(bridge.run(request)["ok"])
+            post.side_effect = lambda stage, **kwargs: dict(ok=True, stage=stage)
+            self.assertTrue(bridge.run(request)["ok"])
+            self.assertTrue(bridge.run(request)["ok"])
+            self.assertEqual(post.call_count, 3)
+            post.assert_called_with("first_command_sent", mode="background", access_token="token", timeout=5.0)
+            token.assert_called_with(store=store.return_value, use_env_token=False, timeout=5.0)
+            self.assertTrue(bridge.run(dict(op="funnel", stage="permissions_granted", accountKey=key))["ok"])
+            post.assert_called_with("permissions_granted", mode=None, access_token="token", timeout=5.0)
+            session.user_id = "2"
+            self.assertFalse(bridge.run(request)["ok"])
+            other = bridge._profile({"email": session.email, "user_id": "2"})["funnelKey"]
+            self.assertTrue(bridge.run(dict(request, accountKey=other))["ok"])
+            self.assertEqual(post.call_count, 5)
+            for path in Path(temp).rglob("*"):
+                self.assertNotIn(session.email, str(path))
+                if path.is_file():
+                    self.assertEqual(path.read_bytes(), b"")
+
+    def test_funnel_rejects_invalid_or_changed_session(self):
+        from freefall import raixis_auth
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(bridge.Path, "home", return_value=Path(temp)),
+            patch.object(raixis_auth, "default_store") as store,
+            patch.object(raixis_auth, "get_access_token", return_value="new"),
+            patch.object(raixis_auth, "report_activation_funnel") as post,
+        ):
+            session = SimpleNamespace(email="sample@example.org", user_id=None, access_token="old")
+            key = bridge._profile({"email": "Sample@example.org"})["funnelKey"]
+            request = dict(op="funnel", stage="share_selected", mode="drive", accountKey=key)
+            for invalid in (dict(stage="unknown"), dict(mode="window title"), dict(mode=[])):
+                with self.assertRaises(bridge.Failure):
+                    bridge.run(dict(request, **invalid))
+            store.assert_not_called()
+            store.return_value.load.side_effect = [None, session, session]
+            self.assertFalse(bridge.run(request)["ok"])
+            self.assertFalse(bridge.run(request)["ok"])
+            post.assert_not_called()
 
     def test_whoami_reads_current_debt_after_top_up(self):
         with self.cli(ok=True, authenticated=True, credits=5, credit_debt=12):
@@ -530,6 +590,57 @@ class AccountTests(unittest.TestCase):
         with self.cli(ok=True, authenticated=True, credits=30, credit_debt=1, realtime_available=True):
             with self.assertRaisesRegex(bridge.Failure, "欠费"):
                 bridge.allowed_account()
+
+    def test_fractional_and_string_credits_and_debt_parsing(self):
+        # Fractional balance in (0, 1) must not truncate to 0 and reject user.
+        with self.cli(ok=True, authenticated=True, display_name="Frac", credits=0.5, credit_debt=0):
+            profile = bridge.allowed_account()
+            self.assertAlmostEqual(profile["credits"], 0.5)
+            self.assertEqual(profile["debt"], 0.0)
+
+        # Fractional debt in (0, 1) must not truncate to 0 and bypass debt check.
+        with self.cli(ok=True, authenticated=True, display_name="FracDebt", credits=10, credit_debt=0.25):
+            profile = bridge.run({"op": "whoami"})
+            self.assertAlmostEqual(profile["debt"], 0.25)
+            with self.assertRaisesRegex(bridge.Failure, "欠费"):
+                bridge.allowed_account()
+
+        # Numeric strings parse cleanly; malformed strings degrade safely to 0.0.
+        with self.cli(ok=True, authenticated=True, display_name="StrNum", credits="88.9", credit_debt="0.0"):
+            profile = bridge.allowed_account()
+            self.assertAlmostEqual(profile["credits"], 88.9)
+            self.assertEqual(profile["debt"], 0.0)
+        with self.cli(ok=True, authenticated=True, display_name="BadNum", credits="not-a-num", credit_debt=None):
+            profile = bridge.run({"op": "whoami"})
+            self.assertEqual(profile["credits"], 0.0)
+            with self.assertRaisesRegex(bridge.Failure, "积分不足"):
+                bridge.allowed_account()
+
+    def test_voice_op_maps_provider_and_auth_401_402_to_readable_failure(self):
+        import base64
+        from freefall.providers.base import ProviderError
+        from freefall.raixis_auth import RaixisAuthError
+
+        pcm_b64 = base64.b64encode((b"\x00\x20" * 4800)).decode("ascii")
+        req = {"op": "voice", "speech": "raixis", "pcm": pcm_b64}
+
+        for exc, expected in (
+            (ProviderError("Raixis HTTP 402", status=402, vendor="raixis"), "积分不足"),
+            (ProviderError("Raixis HTTP 401", status=401, vendor="raixis"), "登录已过期"),
+            (ProviderError("Raixis HTTP 403", status=403, vendor="raixis"), "语音权限"),
+            (RaixisAuthError("expired", status_code=401), "登录已过期"),
+            (RaixisAuthError("no credits", status_code=402), "积分不足"),
+        ):
+            with (
+                self.subTest(exc=exc),
+                patch.object(bridge, "filter_voice_pcm", return_value=b"\x00\x20" * 4800),
+                patch.object(bridge, "allowed_account", return_value={"signed": True, "credits": 10.0, "debt": 0.0}),
+                patch("freefall.server.windows_ui.transcribe", side_effect=exc),
+            ):
+                with self.assertRaises(bridge.Failure) as err:
+                    bridge.run(req)
+                self.assertIn(expected, str(err.exception))
+                self.assertNotIn("ProviderError", str(err.exception))
 
 
 if __name__ == "__main__":

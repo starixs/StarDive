@@ -299,9 +299,9 @@ and `stardive-windows` both work by name in a new terminal (public #1105).
 - **Only what the brain runs,** as the macOS DMG does (`PRUNE_SITE` in
   `scripts/dmg_brain.py`). setuptools is left out after the build: its
   unsigned launchers would ship, and its `distutils-precedence.pth` would run
-  at every brain start. Of pywin32 only what mcp imports stays: `pywintypes`,
-  `win32api`, `win32con` and `win32job` (with `_win32sysloader` and the
-  pywintypes DLL). Pythonwin, COM, ISAPI, the service host, the demos, tests,
+  at every brain start. The bundled pywin32 modules support MCP job objects and private
+  Windows storage. They include `pywintypes`, `win32api`, `win32con`, `win32job`,
+  `win32file`, `win32security`, `_win32sysloader` and the pywintypes DLL. Pythonwin, COM, ISAPI, the service host, the demos, tests,
   headers and the other extension modules are left out. The build, and the
   install check on the installed copy, import these modules and fail if they
   do not load.

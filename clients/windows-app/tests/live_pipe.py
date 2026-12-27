@@ -4,10 +4,22 @@ from pathlib import Path
 import io
 import json
 import sys
+import types
 from unittest.mock import MagicMock, patch
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(sys.executable).parents[2]))
-from bridge import Task
+if sys.platform != "win32" and "native" not in sys.modules:
+    _stub = types.ModuleType("native")
+    _stub.apps = lambda: []
+    _stub.dismissible_dialog = None
+    _stub.focus_bound_app = lambda *_a, **_k: "target_ready"
+    _stub.prepare_bound_app = lambda *_a, **_k: "target_ready"
+    _stub.screens = lambda: []
+    _stub.u = MagicMock()
+    sys.modules["native"] = _stub
+from bridge import Task  # noqa: E402
 
 
 def check():

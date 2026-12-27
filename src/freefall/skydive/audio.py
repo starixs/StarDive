@@ -18,6 +18,7 @@ import math
 import os
 import shutil
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -410,6 +411,59 @@ def _find_ffmpeg() -> str:
     raise FileNotFoundError("ffmpeg not found in PATH or /opt/homebrew/bin")
 
 
+_WIN_TTS_PS_SCRIPT = (
+    "$ErrorActionPreference='Stop'; "
+    "Add-Type -AssemblyName System.Speech; "
+    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+    "try { "
+    "$s.SetOutputToWaveFile($env:STARDIVE_TTS_OUT); "
+    "$s.Speak($env:STARDIVE_TTS_TEXT) "
+    "} finally { $s.Dispose() }"
+)
+
+
+def _find_windows_powershell() -> str:
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    cand = os.path.join(system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if os.path.isfile(cand):
+        return cand
+    found = shutil.which("powershell.exe") or shutil.which("powershell")
+    if found:
+        return found
+    raise FileNotFoundError("powershell.exe not found")
+
+
+def _default_audio_cache_dir() -> Path:
+    return Path.home() / ".stardive" / "cache" / "audio"
+
+
+def _ensure_private_audio_cache_dir(cdir: Path) -> None:
+    if cdir.is_symlink():
+        raise PermissionError(f"audio cache directory must not be a symlink: {cdir}")
+    if os.name == "posix":
+        cdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = os.lstat(cdir)
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"audio cache path is not a directory: {cdir}")
+        if st.st_uid != os.getuid():
+            raise PermissionError(f"audio cache directory is not owned by current user: {cdir}")
+        if (st.st_mode & 0o777) != 0o700:
+            os.chmod(cdir, 0o700)
+    else:
+        cdir.mkdir(parents=True, exist_ok=True)
+
+
+def _ensure_safe_audio_cache_file(path: Path) -> None:
+    if path.is_symlink():
+        raise PermissionError(f"audio cache file must not be a symlink: {path}")
+    if os.name == "posix" and path.exists():
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"audio cache entry is not a regular file: {path}")
+        if st.st_uid != os.getuid():
+            raise PermissionError(f"audio cache file is not owned by current user: {path}")
+
+
 def synthesize_mandarin_pcm(
     text: str,
     *,
@@ -424,10 +478,11 @@ def synthesize_mandarin_pcm(
     via `SKYDIVE_AUDIO_CACHE` to remote Windows test hosts). Otherwise uses
     macOS `say` or Windows SAPI5 `System.Speech` + `ffmpeg`.
     """
-    cdir = Path(cache_dir or os.environ.get("SKYDIVE_AUDIO_CACHE") or "/tmp/skydive_audio_cache")
-    cdir.mkdir(parents=True, exist_ok=True)
+    cdir = Path(cache_dir or os.environ.get("SKYDIVE_AUDIO_CACHE") or _default_audio_cache_dir()).expanduser()
+    _ensure_private_audio_cache_dir(cdir)
     key = hashlib.sha256(f"{voice}:{rate_wpm}:{pad_silence_ms}:{text}".encode("utf-8")).hexdigest()[:16]
     wav_path = cdir / f"zh_{key}.wav"
+    _ensure_safe_audio_cache_file(wav_path)
     if not wav_path.exists():
         import uuid
 
@@ -436,62 +491,76 @@ def synthesize_mandarin_pcm(
         ffmpeg = _find_ffmpeg()
         if sys.platform == "win32":
             raw_wav = cdir / f"zh_{key}_{tag}_raw.wav"
-            escaped = text.replace("'", "''")
-            ps = (
-                "Add-Type -AssemblyName System.Speech; "
-                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                f"$s.SetOutputToWaveFile('{raw_wav}'); "
-                f"$s.Speak('{escaped}'); $s.Dispose()"
-            )
-            subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True)
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(raw_wav),
-                    "-ar",
-                    str(SAMPLE_RATE),
-                    "-ac",
-                    "1",
-                    "-f",
-                    "wav",
-                    str(tmp_wav),
-                ],
-                check=True,
-            )
+            ps_exe = _find_windows_powershell()
+            ps_env = {
+                **os.environ,
+                "STARDIVE_TTS_OUT": str(raw_wav),
+                "STARDIVE_TTS_TEXT": text.replace("\x00", ""),
+            }
             try:
-                raw_wav.unlink()
-            except OSError:
-                pass
+                subprocess.run(
+                    [ps_exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _WIN_TTS_PS_SCRIPT],
+                    env=ps_env,
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(raw_wav),
+                        "-ar",
+                        str(SAMPLE_RATE),
+                        "-ac",
+                        "1",
+                        "-f",
+                        "wav",
+                        str(tmp_wav),
+                    ],
+                    check=True,
+                )
+                os.replace(tmp_wav, wav_path)
+            finally:
+                for p in (raw_wav, tmp_wav):
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
         else:
             aiff_path = cdir / f"zh_{key}_{tag}.aiff"
-            subprocess.run(["say", "-v", voice, "-r", str(rate_wpm), "-o", str(aiff_path), text], check=True)
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(aiff_path),
-                    "-ar",
-                    str(SAMPLE_RATE),
-                    "-ac",
-                    "1",
-                    "-f",
-                    "wav",
-                    str(tmp_wav),
-                ],
-                check=True,
-            )
             try:
-                aiff_path.unlink()
-            except OSError:
-                pass
-        os.replace(tmp_wav, wav_path)
+                subprocess.run(["say", "-v", voice, "-r", str(rate_wpm), "-o", str(aiff_path), text], check=True)
+                if aiff_path.exists() and not aiff_path.is_symlink():
+                    os.chmod(aiff_path, 0o600)
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(aiff_path),
+                        "-ar",
+                        str(SAMPLE_RATE),
+                        "-ac",
+                        "1",
+                        "-f",
+                        "wav",
+                        str(tmp_wav),
+                    ],
+                    check=True,
+                )
+                os.chmod(tmp_wav, 0o600)
+                os.replace(tmp_wav, wav_path)
+                os.chmod(wav_path, 0o600)
+            finally:
+                for p in (aiff_path, tmp_wav):
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
 
     with wave.open(str(wav_path), "rb") as wf:
         pcm = wf.readframes(wf.getnframes())

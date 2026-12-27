@@ -1482,9 +1482,10 @@ impl freefall_client_core::backend::Overlay for WinOverlay {
         &mut self,
         gate: std::sync::Arc<freefall_client_core::final_gate::FinalReviewGate>,
         started: Instant,
+        interrupts_on_input: bool,
     ) {
         self.gate = Some(std::sync::Arc::clone(&gate));
-        super::monitor::attach_final_gate(gate, started);
+        super::monitor::attach_final_gate(gate, started, interrupts_on_input);
     }
 
     fn draw(&mut self, ink: &freefall_client_core::protocol::InkDraw, region: [f64; 4], frame: Option<[u32; 2]>) {

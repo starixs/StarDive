@@ -182,3 +182,110 @@ def test_qianwen_error_helper_categorizes_without_echoing_message(code, expected
     msg = qianwen._error({"error": {"code": code, "message": "sk-secret-raw-text"}})
     assert expected in msg.lower()
     assert "sk-secret-raw-text" not in msg
+
+
+@pytest.mark.parametrize(
+    "code,expected_status",
+    [
+        ("401", 401),
+        ("Unauthorized", 401),
+        ("403", 403),
+        ("AccessDenied", 403),
+        ("insufficient_credit", 402),
+        ("account_debt_overdue", 402),
+        ("402", 402),
+        ("429", 429),
+    ],
+)
+def test_refusal_status_recognizes_401_403_credit_and_debt(code, expected_status):
+    assert wire._refusal_status(code) == expected_status
+
+
+def test_hosted_text_input_emits_error_event_instead_of_say_on_hosted_and_telemetry_refusal():
+    from freefall.config import RAIXIS_SKYDIVE
+
+    class RecordingClient(Client):
+        def __init__(self):
+            super().__init__("success")
+            self.events: list[tuple[str, dict]] = []
+
+        async def send(self, raw):
+            msg = json.loads(raw)
+            self.events.append((msg["type"], msg["data"]))
+            await super().send(raw)
+
+    class RefusingAdapter:
+        arch = "realtime_ws"
+        name = RAIXIS_SKYDIVE
+
+        def __init__(self, *, exc=None, tel_error=""):
+            self._exc = exc
+            self.last_telemetry = TurnTelemetry(
+                model="qwen3.8-omni-flash-realtime",
+                arch="realtime_ws",
+                audio_mode="text",
+                error=tel_error,
+            )
+
+        async def open(self, _system: str) -> None:
+            return None
+
+        async def close(self, *, abort: bool = False) -> None:
+            return None
+
+        async def stream_turn(self, **_kwargs):
+            if self._exc is not None:
+                raise self._exc
+            if False:
+                yield ""
+
+    def make_hosted_agent(client: RecordingClient, stub: RefusingAdapter) -> QwenDirectLiveAgent:
+        agent = QwenDirectLiveAgent(client.session, RAIXIS_SKYDIVE, db_path=":memory:")
+        agent.adapter = stub
+        if agent.duplex is not None:
+            agent.duplex.native_stream = False
+        return agent
+
+    async def run():
+        # 1. GatewayRefusal 402 on text_input -> emits error(code="insufficient_credits"), NOT say
+        client = RecordingClient()
+        client.frame(1)
+        agent = make_hosted_agent(
+            client, RefusingAdapter(exc=wire.GatewayRefusal("锐识积分不足，请充值后恢复监听。", "turn", 402))
+        )
+        await agent._run_utterance(b"", user_note="帮我点按钮", text_input=True)
+        says = [d for kind, d in client.events if kind == "say"]
+        errs = [d for kind, d in client.events if kind == "error"]
+        assert says == []
+        assert len(errs) == 1
+        assert errs[0]["code"] == "insufficient_credits"
+        assert "积分不足" in errs[0]["message"]
+        await agent.stop_stream()
+
+        # 2. HostedError 401 on text_input -> emits error(code="auth_expired"), NOT say
+        client2 = RecordingClient()
+        client2.frame(1)
+        agent2 = make_hosted_agent(
+            client2, RefusingAdapter(exc=wire.HostedError("锐识登录已过期，请重新登录。", status_code=401))
+        )
+        await agent2._run_utterance(b"", user_note="检查页面", text_input=True)
+        assert [d for kind, d in client2.events if kind == "say"] == []
+        errs2 = [d for kind, d in client2.events if kind == "error"]
+        assert len(errs2) == 1
+        assert errs2[0]["code"] == "auth_expired"
+        assert "登录已过期" in errs2[0]["message"]
+        await agent2.stop_stream()
+
+        # 3. Hosted tel.error with credit/debt on voice -> stops listening unconditionally
+        client3 = RecordingClient()
+        client3.frame(1)
+        agent3 = make_hosted_agent(client3, RefusingAdapter(tel_error="account_debt"))
+        client3.session.live = agent3
+        await agent3._run_utterance(bytes(640))
+        if agent3.duplex and agent3.duplex.disconnect is not None:
+            await asyncio.wait_for(agent3.duplex.disconnect, 2)
+        assert client3.session.live is None
+        assert client3.states and client3.states[-1]["on"] is False
+        assert "积分不足" in (client3.states[-1].get("error") or "")
+
+    asyncio.run(run())

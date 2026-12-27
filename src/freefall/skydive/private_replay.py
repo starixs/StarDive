@@ -7,19 +7,94 @@ import base64
 import hashlib
 import json
 import os
-import re
+import stat
 import time
 import wave
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
-from .audio import SAMPLE_RATE
-from .flywheel import FlywheelRecorder
+from freefall.redact import MAX_SCAN, batch_redactor
+from freefall.skydive.audio import SAMPLE_RATE
+from freefall.skydive.flywheel import FlywheelRecorder
+
+_STRUCTURAL_KEYS = frozenset(
+    {
+        "kind",
+        "schema",
+        "episode_id",
+        "id",
+        "file",
+        "trajectory",
+        "sha256",
+        "tier",
+        "direction",
+        "type",
+        "phase",
+        "verb",
+        "status",
+        "mode",
+        "capture",
+        "model",
+        "cmd_id",
+        "event_id",
+        "response_id",
+        "item_id",
+        "previous_item_id",
+        "state",
+        "scope",
+    }
+)
+
+
+def _ensure_private_dir(path: Path, *, create: bool = True) -> Path:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise PermissionError("replay directory unavailable")
+    if os.name == "posix":
+        if create:
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path.exists():
+            st = os.lstat(path)
+            if not stat.S_ISDIR(st.st_mode):
+                raise PermissionError("replay directory unavailable")
+            if st.st_uid != os.getuid():
+                raise PermissionError("replay directory not owned by current user")
+            if (st.st_mode & 0o777) != 0o700:
+                os.chmod(path, 0o700)
+    elif create:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _chmod_owner_file(path: Path) -> None:
+    if os.name == "posix":
+        try:
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and (st.st_mode & 0o777) != 0o600:
+                os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _write_private_bytes(path: Path, data: bytes) -> None:
+    if os.name == "posix":
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.chmod(path, 0o600)
+        except BaseException:
+            raise
+    else:
+        path.write_bytes(data)
 
 
 def replay_root() -> Path:
-    return Path.home() / "Library/Application Support/StarDive/Skydive Replays"
+    root = Path.home() / "Library/Application Support/StarDive/Skydive Replays"
+    _ensure_private_dir(root, create=False)
+    return root
 
 
 def _select(data, *keys):
@@ -28,19 +103,56 @@ def _select(data, *keys):
     }
 
 
-_SECRET = re.compile(
-    r"(?i)\b(?:sk-[a-z0-9_-]{16,}|bearer\s+[\w./+=-]{8,}|(?:api[_-]?key|access_token)\s*[:=]\s*[\w./+=-]{8,})"
-)
+def _scrub_text(text: str, scrub: Callable[[str], str]) -> str:
+    if not text:
+        return text
+    if len(text) <= MAX_SCAN:
+        return scrub(text)
+    chunk_limit = MAX_SCAN - 512
+    parts: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        end = min(pos + chunk_limit, n)
+        if end < n:
+            ws = max(text.rfind(" ", pos + chunk_limit // 2, end), text.rfind("\n", pos + chunk_limit // 2, end))
+            if ws > pos:
+                end = ws + 1
+        parts.append(scrub(text[pos:end]))
+        pos = end
+    return "".join(parts)
 
 
 def _clean(text: str) -> str:
-    return _SECRET.sub("[已隐藏凭据]", text)
+    if not text:
+        return text
+    return _scrub_text(text, batch_redactor())
+
+
+def _redact_obj(obj: Any, scrub: Callable[[str], str], *, key: str | None = None) -> Any:
+    if isinstance(obj, str):
+        if key in _STRUCTURAL_KEYS:
+            return obj
+        return _scrub_text(obj, scrub)
+    if isinstance(obj, dict):
+        return {k: _redact_obj(v, scrub, key=k if isinstance(k, str) else None) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_obj(item, scrub) for item in obj]
+    return obj
 
 
 def _save_audio(path: Path, pcm: bytes | bytearray) -> None:
-    with wave.open(str(path), "wb") as f:
-        f.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
-        f.writeframes(pcm)
+    if os.name == "posix":
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as raw:
+            with wave.open(raw, "wb") as f:
+                f.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+                f.writeframes(pcm)
+        os.chmod(path, 0o600)
+    else:
+        with wave.open(str(path), "wb") as f:
+            f.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+            f.writeframes(pcm)
 
 
 class PrivateReplay(FlywheelRecorder):
@@ -50,16 +162,14 @@ class PrivateReplay(FlywheelRecorder):
     byte_budget = 256 * 1024 * 1024
 
     def __init__(self, *, model: str, mode: str, capture: str):
-        root = replay_root()
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if root.is_symlink() or root.parent.is_symlink():
-            raise OSError("replay directory unavailable")
+        root = _ensure_private_dir(replay_root(), create=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         self._template = Path(__file__).with_name("trace.html").read_text(encoding="utf-8")
         self._origin = time.monotonic()
         super().__init__(
             root, episode_id=f"ep-{stamp}-{uuid4().hex}", meta={"model": model, "mode": mode, "capture": capture}
         )
+        _ensure_private_dir(self.dir, create=False)
         self._turn = self._step = self._speech = 0
         self._action_id: int | None = None
         self._command_id: str | None = None
@@ -78,6 +188,11 @@ class PrivateReplay(FlywheelRecorder):
         self._written = self._entries = 0
         self._last_mic_sample = 0
         self._snapshot("recording")
+
+    def _open_volume(self, directory: Path) -> None:
+        super()._open_volume(directory)
+        _ensure_private_dir(directory, create=False)
+        _ensure_private_dir(self.frames_dir, create=False)
 
     def record_image(self, role, step, seq, jpeg):
         super().record_image(role, step, seq, jpeg)
@@ -119,7 +234,7 @@ class PrivateReplay(FlywheelRecorder):
         if not any(pcm):
             return
         try:
-            from ..audio import local_speech
+            from freefall.audio import local_speech
 
             spec = local_speech.BUNDLED_DEFAULT
             if not local_speech.is_bundled(spec):
@@ -155,7 +270,7 @@ class PrivateReplay(FlywheelRecorder):
             if not reply:
                 row["status"] = "no_ack"
             elif reply.get("error"):
-                from ..live.seed_trace import error_code
+                from freefall.live.seed_trace import error_code
 
                 row["error"] = error_code(reply["error"])
             if reply and type(reply.get("at")) in (int, float):
@@ -172,17 +287,21 @@ class PrivateReplay(FlywheelRecorder):
         self._rows.append({"at": round((ts - self._origin) * 1000, 2), "kind": kind, **fields})
 
     def _write_line(self, obj: dict) -> None:
-        super()._write_line(obj)
-        kind = obj["kind"]
+        safe_obj = _redact_obj(obj, batch_redactor())
+        super()._write_line(safe_obj)
+        _chmod_owner_file(self.trajectory_path)
+        kind = safe_obj["kind"]
         if kind == "audio":
             # Full per-packet timing remains in the v1 trajectory. Keep a seek table in the viewer.
             if self._audio_bytes >= self._last_mic_sample + 16000 or not self._last_mic_sample:
-                self._append(obj["ts"], "mic", **_select(obj, "audio_seq", "client_ts", "total_bytes", "bytes"))
+                self._append(
+                    safe_obj["ts"], "mic", **_select(safe_obj, "audio_seq", "client_ts", "total_bytes", "bytes")
+                )
                 self._last_mic_sample = self._audio_bytes
         elif kind == "frame":
-            self._append(obj["ts"], kind, **_select(obj, "seq", "file", "w", "h", "tier", "bytes"))
+            self._append(safe_obj["ts"], kind, **_select(safe_obj, "seq", "file", "w", "h", "tier", "bytes"))
         elif kind != "sei":
-            self._append(obj["ts"], kind, **obj.get("payload", {}))
+            self._append(safe_obj["ts"], kind, **safe_obj.get("payload", {}))
 
     def _flush_audio(self, socket: int) -> dict:
         pcm = self._buffers.pop(socket, None)
@@ -220,7 +339,7 @@ class PrivateReplay(FlywheelRecorder):
                 sha = hashlib.sha256(image).hexdigest()
                 if sha not in self._images:
                     path = f"frames/sent_{len(self._images):06d}.jpg"
-                    (self.audio_path.parent / path).write_bytes(image)
+                    _write_private_bytes(self.audio_path.parent / path, image)
                     self._images[sha] = path
                 result.update(file=self._images[sha], sha256=sha, bytes=len(image))
             elif name == "session.update":
@@ -268,7 +387,9 @@ class PrivateReplay(FlywheelRecorder):
             "mic_ms": round(self._audio_bytes / 32),
             "events": self._rows,
         }
-        raw = _clean(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+        scrub = batch_redactor()
+        safe_data = _redact_obj(data, scrub)
+        raw = json.dumps(safe_data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         raw = raw.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e")
         directory = self.audio_path.parent
         name = "index.html"
@@ -310,7 +431,7 @@ class PrivateReplay(FlywheelRecorder):
     def _rotate(self):
         self._finish_buffers("audio_fragment")
         self._audio_files.close()
-        self.manifest_path.write_text(json.dumps(self.manifest(), ensure_ascii=False), encoding="utf-8")
+        _write_private_bytes(self.manifest_path, json.dumps(self.manifest(), ensure_ascii=False).encode("utf-8"))
         self._snapshot("closed", rotating=True)
         self._part += 1
         directory = self.dir / f"part-{self._part:04d}"
@@ -388,6 +509,12 @@ class PrivateReplay(FlywheelRecorder):
                         self._in_turn = False
                         save = True
                 super()._write_batch([entry])
+                if kind == "frame":
+                    _chmod_owner_file(self.frames_dir / f"f_{body[0]:06d}.jpg")
+                elif kind == "image":
+                    _chmod_owner_file(self.frames_dir / f"{body[1]}_{body[2]:06d}.jpg")
+                elif kind == "audio":
+                    _chmod_owner_file(self.audio_path)
         if batch[-1][0] == "close":
             self._finish_buffers("uncommitted")
         elif save or (not self._damage and time.monotonic() - self._last_save > 5):
@@ -403,6 +530,7 @@ class PrivateReplay(FlywheelRecorder):
                 task.cancel()
         try:
             manifest = await super().close()
+            await asyncio.to_thread(_chmod_owner_file, self.manifest_path)
             await asyncio.to_thread(self._snapshot, "closed")
             return manifest
         except (OSError, ValueError, wave.Error):

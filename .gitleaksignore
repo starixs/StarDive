@@ -15,3 +15,4 @@ bb5e957d978fda3e08befd22afc0c195b0606933:tests/test_wave23_python_hardening.py:g
 c93abe06d6926645215fd5aa2c8141fa2bb7dbdb:tests/test_app_notes.py:generic-api-key:570
 c93abe06d6926645215fd5aa2c8141fa2bb7dbdb:tests/test_raixis_funnel.py:generic-api-key:39
 c93abe06d6926645215fd5aa2c8141fa2bb7dbdb:tests/test_raixis_funnel.py:generic-api-key:101
+1027d2398ee2899425760d37974905fca34007a4:clients/core/src/session/feature_tests.rs:generic-api-key:499
