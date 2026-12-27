@@ -47,9 +47,12 @@ def test_qwen_direct_runtime_system_prompt_uses_stardive_only() -> None:
             adapter=SimpleNamespace(),
             db_path=":memory:",
         )
-        prompt = agent._effective_base_prompt()
-        assert "You are StarDive, a real-time desktop control agent." in prompt
-        assert not _BANNED_RE.search(prompt), f"Legacy name leaked into {platform} prompt"
+        try:
+            prompt = agent._effective_base_prompt()
+            assert "You are StarDive, a real-time desktop control agent." in prompt
+            assert not _BANNED_RE.search(prompt), f"Legacy name leaked into {platform} prompt"
+        finally:
+            agent.context.store.close()
 
 
 def test_brain_system_prompt_has_no_legacy_name() -> None:
