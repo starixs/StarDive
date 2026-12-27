@@ -64,7 +64,6 @@ from ..server.action_approval import sensitive_intent as is_sensitive_intent
 from ..stardive.action_barrier import (
     PostActionBarrier,
     ReplayLockState,
-    resolve_wire_frame_ts,
 )
 from ..stardive.arbiter import matches_option
 from freefall.stardive.context import (
@@ -2951,7 +2950,12 @@ class QwenDirectLiveAgent:
 
     @staticmethod
     def _frame_wire_ts(frame: Frame, fallback_ts: float) -> float | None:
-        return resolve_wire_frame_ts(frame)
+        # Compare before converting: even isfinite() first coerces a large
+        # integer to a float. Never substitute a server-clock timestamp.
+        client_ts = frame.meta.get("client_ts")
+        if type(client_ts) is not int and type(client_ts) is not float:
+            return None
+        return float(client_ts) if 0 <= client_ts <= sys.float_info.max else None
 
     async def _draw_overlay(
         self, cmd: ActionCommand, frame: Frame, *, preview: bool = False, frame_ts: float | None = None
@@ -5612,10 +5616,7 @@ class QwenDirectLiveAgent:
                     ):
                         return "effect_unknown", "failed"
                     self._clicked_field = step.text_target
-                    if confirm_token is not None and post_frame is not None:
-                        self._replay_lock.unlock(key, norm_key, clear_unconfirmed=True)
-                    else:
-                        self._replay_lock.clear_unconfirmed()
+                    self._replay_lock.clear_unconfirmed()
                     record_barrier(post_frame)
                     if post_frame is None:
                         self._trace("receipt", step=self.context.step_count, status="dispatched")
@@ -5628,7 +5629,7 @@ class QwenDirectLiveAgent:
                             "receipt", step=self.context.step_count, status="dispatched", evidence_seq=post_frame.seq
                         )
                     return "dispatched_no_visual_change", "observe"
-                if parsed.verb == "open" or confirm_token is not None:
+                if parsed.verb == "open" and confirm_token is None:
                     self._replay_lock.unlock(key, norm_key, clear_unconfirmed=True)
                 else:
                     self._replay_lock.clear_unconfirmed()

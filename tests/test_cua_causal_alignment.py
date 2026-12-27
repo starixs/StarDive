@@ -92,7 +92,7 @@ def test_stuck_pre_action_inflight_frame_warns_model_and_tags_pending(monkeypatc
     asyncio.run(run())
 
 
-def test_wire_frame_ts_uses_captured_timestamp_not_send_timestamp(monkeypatch):
+def test_barrier_prefers_captured_timestamp_over_client_send_timestamp(monkeypatch):
     brain_host.as_brain_host(monkeypatch, "macos")
 
     async def run():
@@ -105,9 +105,16 @@ def test_wire_frame_ts_uses_captured_timestamp_not_send_timestamp(monkeypatch):
             frame = _push_frame(s, 1, 640, 400, _jpeg(640, 400, (30, 30, 30)), ts=2.5)
             frame.meta["client_ts"] = 2.5
             frame.meta["captured"] = 2.15
+            # Wire frame_ts preserves the client_ts contract (clients independently enforce capturedTs),
+            # while PostActionBarrier classifies causality strictly by captured (2.15 < 2.3).
             await agent._dispatch_dsl(parse_dsl_line("click 500 500"), frame, time.monotonic())
             assert len(ws.commands) == 1
-            assert ws.commands[0]["frame_ts"] == 2.15
+            assert ws.commands[0]["frame_ts"] == 2.5
+
+            barrier = PostActionBarrier()
+            barrier.record_dispatched(source_seq=0, acknowledged_at=2.0, client_at=2.3, verb="click")
+            assert barrier.classify(frame).value == "pre_action_stale"
+            assert barrier.stale_frame_warning(frame) is not None
         finally:
             await agent.close()
 
@@ -199,7 +206,7 @@ def test_stale_target_waits_past_500ms_static_heartbeat_instead_of_false_fail(mo
     asyncio.run(run())
 
 
-def test_confirmed_action_unlocks_replay_lock_on_success(monkeypatch):
+def test_confirmed_action_stays_one_shot_while_allowing_followup_actions(monkeypatch):
     brain_host.as_brain_host(monkeypatch, "macos")
 
     async def run():
@@ -219,11 +226,14 @@ def test_confirmed_action_unlocks_replay_lock_on_success(monkeypatch):
                 parse_dsl_line("click 500 500"), f1, time.monotonic(), confirm_token="tok_once"
             )
             assert (rcpt1, ctrl1) == ("dispatched_check_new_frame", "observe")
-            # Must not stay permanently locked as effect_unknown after verified execution.
             f2 = s.ring.newest()
             assert f2 is not None
-            rcpt2, ctrl2 = await agent._dispatch_dsl(parse_dsl_line("click 500 500"), f2, time.monotonic())
-            assert (rcpt2, ctrl2) == ("dispatched_check_new_frame", "observe")
+            # Confirmed high-risk target stays strictly one-shot within the turn.
+            rcpt_dup, ctrl_dup = await agent._dispatch_dsl(parse_dsl_line("click 500 500"), f2, time.monotonic())
+            assert (rcpt_dup, ctrl_dup) == ("effect_unknown", "failed")
+            # A different follow-up action is not blocked because unconfirmed state cleared.
+            rcpt_next, ctrl_next = await agent._dispatch_dsl(parse_dsl_line("click 200 200"), f2, time.monotonic())
+            assert (rcpt_next, ctrl_next) == ("dispatched_check_new_frame", "observe")
             assert len(ws.commands) == 2
         finally:
             await agent.close()

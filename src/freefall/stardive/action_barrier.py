@@ -1,16 +1,14 @@
 """Causal frame barrier, replay lock state, and wire-timing primitives for StarDive CUA.
 
-Consolidates scattered per-turn action/frame synchronization logic into one small,
-pure-memory module:
-- `resolve_wire_frame_ts`: single source of truth for client-clock frame timestamps
-  sent on `WireCommand.frame_ts` and `ink.draw.frame_ts` (prefers real capture time
-  `captured` over wire send time `client_ts`; never substitutes a server clock).
+Consolidates per-turn action/frame synchronization logic into one pure-memory module:
+- `resolve_wire_frame_ts`: extracts a frame's client-clock timestamp (prefers hardware
+  `captured` over send-time `client_ts`; never substitutes a server clock).
 - `command_ack_timeout_s`: verb-tiered client receipt timeout replacing a flat 30 s stall.
 - `ActionClockAnchor` / `FrameCausality` / `PostActionBarrier`: classifies candidate
   frames against the last acknowledged mutating action so in-flight pre-action frames
   cannot masquerade as post-action observations.
 - `ReplayLockState`: owns unknown/unconfirmed action deduplication across main and
-  fast-lane dispatch, including safe unlock on verified confirmation.
+  fast-lane dispatch.
 """
 
 from __future__ import annotations
@@ -44,12 +42,10 @@ def _valid_nonneg_client_ts(value: Any) -> float | None:
 
 
 def resolve_wire_frame_ts(frame: Frame | None) -> float | None:
-    """Return the client-clock timestamp to send on wire commands and annotations.
+    """Return a frame's client-clock timestamp, preferring hardware capture time.
 
-    Prefers the hardware capture instant (`meta["captured"]`) when present so
-    client Gate 1 (`FinalReviewGate`) evaluates true capture causality even if
-    the frame ages out of local history. Falls back to `meta["client_ts"]` and
-    never substitutes a server clock.
+    Checks `meta["captured"]` before `meta["client_ts"]` and never substitutes a
+    server-clock timestamp.
     """
     if frame is None:
         return None
