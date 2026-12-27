@@ -1119,17 +1119,23 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        self.capture_once_with(None)
+        self.capture_once_with(None, false)
+    }
+
+    /// Capture and send one confirmed-unchanged post-action fallback frame
+    /// after the idle confirmation window elapsed with zero new OS frames.
+    pub fn capture_idle_confirm(&mut self) -> Result<bool, String> {
+        self.capture_once_with(None, true)
     }
 
     /// Capture and send one on-demand high-resolution inspect frame capped at up
     /// to `max_edge` (`1280..=4096`) on its long edge. Never posts input and
     /// never widens the sharing scope.
     pub fn capture_inspect(&mut self, max_edge: u32) -> Result<bool, String> {
-        self.capture_once_with(Some(max_edge.clamp(1280, 4096)))
+        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), false)
     }
 
-    fn capture_once_with(&mut self, inspect_max_edge: Option<u32>) -> Result<bool, String> {
+    fn capture_once_with(&mut self, inspect_max_edge: Option<u32>, idle_confirm: bool) -> Result<bool, String> {
         if self.guard.tripped().is_some() || self.sharing_stopped()? {
             self.invalidate_private_frames();
             return Ok(false);
@@ -1207,6 +1213,7 @@ impl<T: Transport> Client<T> {
             crate::backend::GrabOptions {
                 timed,
                 inspect_max_edge,
+                idle_confirm,
             },
         );
         let (frame, reported) = match result {
@@ -1270,10 +1277,11 @@ impl<T: Transport> Client<T> {
         }
         self.b.capture.commit_sent_frame();
         self.last_capture_plan = Some((display, plan.clone()));
-        self.last_frame_captured_at = Some(match reported {
-            FrameCaptureTime::Known(at) if at <= post_grab => at.min(grab_started),
-            _ => grab_started,
-        });
+        self.last_frame_captured_at = match reported {
+            FrameCaptureTime::Known(at) if at <= post_grab => Some(at.min(grab_started)),
+            FrameCaptureTime::Unsupported => Some(grab_started),
+            FrameCaptureTime::Unavailable | FrameCaptureTime::Known(_) => None,
+        };
         self.frames.push_back((
             seq,
             Mapping {
@@ -4136,6 +4144,7 @@ mod tests {
             s.borrow_mut().last_single_window_captured_at = bad;
             assert!(c.capture_once().unwrap());
             assert_eq!(last_frame_meta(&mut peer)["captured"].as_f64().unwrap(), 0.0);
+            assert_eq!(c.last_frame_captured_at(), None);
         }
 
         // Unsupported backend and multi-window plans keep the pre-grab timestamp.

@@ -397,16 +397,19 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    func noteStarDiveBoundary(after: Double? = nil, allowUnchanged: Bool = false) {
-        guard !stopped, stardiveSampling else { return }
+    func noteStarDiveBoundary(after: Double? = nil, allowUnchanged: Bool = false,
+                              allowOutsideStarDive: Bool = false) {
+        let allowed = stardiveSampling || (allowOutsideStarDive && allowUnchanged)
+        guard !stopped, allowed else { return }
         let token = pendingToken
         queue.async { [weak self] in
-            guard let self, !self.stopped, self.pendingToken == token, self.stardiveSampling else { return }
+            guard let self, !self.stopped, self.pendingToken == token,
+                  self.stardiveSampling || (allowOutsideStarDive && allowUnchanged) else { return }
             if allowUnchanged, let after, self.newestProvenCapture > after { return }
             let flush = self.pacer.noteBoundary(after: after, allowUnchanged: allowUnchanged,
                                                 pendingCaptured: self.trailing?.observedAt)
             if allowUnchanged { self.scheduleActionFallback(token: token) }
-            if flush { self.flushPending(token: token, bypassPace: true) }
+            if flush, self.stardiveSampling { self.flushPending(token: token, bypassPace: true) }
         }
     }
 
@@ -476,14 +479,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             cancelActionFallback()
             return
         }
-        guard !stopped, stardiveSampling, pacer.hasActionBoundary, lastHold == nil else {
+        guard !stopped, pacer.hasActionBoundary, lastHold == nil else {
             cancelActionFallback()
             return
         }
         actionFallbackTimer?.cancel()
         actionFallbackTimer = nil
         refreshRegionIfDue()
-        guard !stopped, stardiveSampling, pacer.hasActionBoundary, !regionPending, movingTo == nil else { return }
+        guard !stopped, pacer.hasActionBoundary, !regionPending, movingTo == nil else { return }
         requestSnapshot(.actionBoundary)
     }
 
@@ -1056,9 +1059,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                         intent.bypassPace = intent.bypassPace || bypassPace
                         trailing = intent
                     }
-                case .actionBoundary where stardiveSampling:
+                case .actionBoundary:
                     actionSnapshotQueued = pacer.hasActionBoundary
-                case .quiet, .trailing, .actionBoundary:
+                case .quiet, .trailing:
                     break
                 }
             }
@@ -1082,7 +1085,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             guard stardiveSampling, trailing != nil else { return }
         case .actionBoundary:
             inspectMaxEdge = nil
-            guard stardiveSampling, pacer.actionBoundarySatisfied(by: asked) else { return }
+            guard pacer.actionBoundarySatisfied(by: asked) else { return }
         case .inspect(let maxEdge):
             inspectMaxEdge = maxEdge
             guard lastHold == nil else { return }
@@ -1109,12 +1112,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     if !self.stopped, !self.snapshotPending, !self.regionPending, self.movingTo == nil {
                         if let edge = retryInspect, self.lastHold == nil {
                             self.requestSnapshot(.inspect(maxEdge: edge))
-                        } else if self.stardiveSampling {
-                            if retryAction, self.pacer.hasActionBoundary, self.lastHold == nil {
-                                self.requestSnapshot(.actionBoundary)
-                            } else if retryTrailing, self.trailing != nil {
-                                self.requestSnapshot(.trailing(bypassPace: retryBypass))
-                            }
+                        } else if retryAction, self.pacer.hasActionBoundary, self.lastHold == nil {
+                            self.requestSnapshot(.actionBoundary)
+                        } else if self.stardiveSampling, retryTrailing, self.trailing != nil {
+                            self.requestSnapshot(.trailing(bypassPace: retryBypass))
                         }
                     }
                 }
@@ -1133,7 +1134,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.process(pb, status: nil, displayTime: nil, captured: asked,
                                  afterHold: false, fromSnapshot: true, bypassPace: true, maxEdge: maxEdge)
                 case .actionBoundary:
-                    guard self.stardiveSampling, self.pendingToken == token, self.lastHold == nil,
+                    guard self.pendingToken == token, self.lastHold == nil,
                           self.seq == sentSeq || self.deliveryFloor < asked,
                           self.pacer.actionBoundarySatisfied(by: asked) else { return }
                     self.process(pb, status: nil, displayTime: nil, captured: asked, fromSnapshot: true)
@@ -1211,10 +1212,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         refreshRegionIfDue()
         // This frame's own geometry: masking and mapping never use another config's.
         guard let area = geometry(of: pb, displayTime: displayTime, maxEdge: maxEdge, fromSnapshot: fromSnapshot) else { return }
-        if stardiveSampling, maxEdge == nil, let captured, captured < deliveryFloor { return }
+        if (stardiveSampling || pacer.hasActionBoundary), maxEdge == nil, let captured, captured < deliveryFloor { return }
         // A rejected or in-flight rate decrease can leave a 30 Hz stream
         // feeding ordinary capture. Cap work locally until the change lands.
-        if !stardiveSampling, maxEdge == nil, !afterHold, rateUpdatePending || appliedStarDive != false,
+        if !stardiveSampling, maxEdge == nil, !afterHold, !pacer.actionBoundarySatisfied(by: captured),
+           rateUpdatePending || appliedStarDive != false,
            now() - max(lastSent, lastEmitAttempt) < stardiveMinSendInterval { return }
         // Idle means unchanged from the stream, which may differ from a snapshot.
         if let status, status != .complete, !(status == .idle && awaitingCruise) {
@@ -1269,7 +1271,15 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let currentTime = now()
         if !stardiveSampling {
-            if afterHold || changed != nil || currentTime - lastSent >= options.heartbeat {
+            let hitAction = pacer.actionBoundarySatisfied(by: captured)
+            if afterHold || hitAction || changed != nil || currentTime - lastSent >= options.heartbeat {
+                if afterHold {
+                    pacer.reset()
+                    cancelActionFallback()
+                } else if pacer.hasActionBoundary {
+                    pacer.noteSent(captured: captured)
+                    if !pacer.hasActionBoundary { cancelActionFallback() }
+                }
                 // An empty rect marks a heartbeat: same picture, nothing to re-check.
                 emitCommitted(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured, grid: grid,
                               filtered: transitionGrid)
@@ -1347,12 +1357,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let currentTime = now()
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         let matchingGrid = lastSurfaceGrid.flatMap { $0.width == w && $0.height == h ? $0 : nil }
-        if !stardiveSampling {
-            guard currentTime - lastSent >= options.heartbeat else { return }
-            lastEmitAttempt = currentTime
-            emit(pb, width: w, height: h, changed: [], area: area, captured: captured, lumaGrid: matchingGrid)
-            return
-        }
         if pacer.consumeIdleBoundary(now: currentTime, captured: captured) {
             cancelPending()
             if let grid = sampleGrid(pb, width: w, height: h) {
@@ -1362,6 +1366,12 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 lastEmitAttempt = currentTime
                 emit(pb, width: w, height: h, changed: [], area: area, captured: captured, lumaGrid: matchingGrid)
             }
+            return
+        }
+        if !stardiveSampling {
+            guard currentTime - lastSent >= options.heartbeat else { return }
+            lastEmitAttempt = currentTime
+            emit(pb, width: w, height: h, changed: [], area: area, captured: captured, lumaGrid: matchingGrid)
             return
         }
         let recentAttempt = max(lastSent, lastEmitAttempt)

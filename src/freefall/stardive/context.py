@@ -2225,13 +2225,17 @@ class ContextManager:
         sei_note: str = "",
         receipt: str = "",
         recalled_frame: ScaledFrame | None = None,
+        frame_tag: str = "",
     ) -> TurnRecord:
         if receipt and self._window_turns and not self._window_turns[-1].receipt:
             self._window_turns[-1].receipt = receipt
         self._step_counter += 1
         tail_parts: list[str] = []
         if frame is not None:
-            tail_parts.append(f"[step={self._step_counter} t={frame.frame_ts:.3f}s tier={frame.tier} grid=0..1000]")
+            tag_part = f" {frame_tag}" if frame_tag else ""
+            tail_parts.append(
+                f"[step={self._step_counter}{tag_part} t={frame.frame_ts:.3f}s tier={frame.tier} grid=0..1000]"
+            )
         else:
             tail_parts.append(f"[step={self._step_counter} grid=0..1000]")
         if cursor_norm is not None:

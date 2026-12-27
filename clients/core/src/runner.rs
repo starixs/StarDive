@@ -492,7 +492,9 @@ pub fn run_with_output(
                     }
                     let done = Instant::now();
                     pacer.note_sent(done, c.last_frame_captured_at());
-                    action_armed_at = None;
+                    if !pacer.has_action_boundary() {
+                        action_armed_at = None;
+                    }
                     last = done;
                     last_sample = done;
                     continue;
@@ -522,8 +524,7 @@ pub fn run_with_output(
                         SampleResult::Sampled {
                             changed, captured_at, ..
                         } => {
-                            let effective_cap = captured_at.or(Some(now));
-                            if pacer.on_sample(changed, now, effective_cap, false) == PaceDecision::SendNow {
+                            if pacer.on_sample(changed, now, captured_at, false) == PaceDecision::SendNow {
                                 pacer.note_attempt(now);
                                 let sent = c.capture_once()?;
                                 if c.stopped() {
@@ -533,7 +534,7 @@ pub fn run_with_output(
                                     return Err("desktop capture refused".into());
                                 }
                                 let done = Instant::now();
-                                pacer.note_sent(done, c.last_frame_captured_at().or(effective_cap));
+                                pacer.note_sent(done, c.last_frame_captured_at());
                                 if !pacer.has_action_boundary() {
                                     action_armed_at = None;
                                 }
@@ -550,7 +551,12 @@ pub fn run_with_output(
                             let decision = pacer.on_idle(now, confirmed_idle.or(captured_at));
                             if decision == PaceDecision::SendNow {
                                 pacer.note_attempt(now);
-                                let sent = c.capture_once()?;
+                                let prev_cap = c.last_frame_captured_at();
+                                let sent = if confirmed_idle.is_some() {
+                                    c.capture_idle_confirm()?
+                                } else {
+                                    c.capture_once()?
+                                };
                                 if c.stopped() {
                                     break;
                                 }
@@ -558,8 +564,9 @@ pub fn run_with_output(
                                     return Err("desktop capture refused".into());
                                 }
                                 let done = Instant::now();
-                                pacer.note_sent(done, c.last_frame_captured_at().or(confirmed_idle));
-                                if !pacer.has_action_boundary() {
+                                let sent_cap = c.last_frame_captured_at();
+                                pacer.note_sent(done, sent_cap);
+                                if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
                                     action_armed_at = None;
                                 }
                                 last = done;
@@ -908,12 +915,17 @@ fn wait_for_task_with_live<T: Transport>(
         let recent_start = c.results.len() - added_results;
         if observe_input
             && c.results[recent_start..].iter().any(|result| {
-                result.ok
+                (result.ok
                     && result
                         .observed
                         .as_ref()
                         .and_then(|v| v["via"].as_str())
-                        .is_some_and(|via| via != "noop")
+                        .is_some_and(|via| via != "noop"))
+                    || (!result.ok
+                        && result
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| matches!(e, "stale_target" | "stale_context")))
             })
         {
             paint.posted(now);
@@ -971,7 +983,9 @@ fn wait_for_task_with_live<T: Transport>(
                 }
                 let done = Instant::now();
                 pacer.note_sent(done, c.last_frame_captured_at());
-                action_armed_at = None;
+                if !pacer.has_action_boundary() {
+                    action_armed_at = None;
+                }
                 last_frame = elapsed();
                 continue;
             }
@@ -986,8 +1000,7 @@ fn wait_for_task_with_live<T: Transport>(
                     changed, captured_at, ..
                 } => {
                     pacing_supported = Some(true);
-                    let effective_cap = captured_at.or(Some(wall_now));
-                    if pacer.on_sample(changed, wall_now, effective_cap, false) == PaceDecision::SendNow {
+                    if pacer.on_sample(changed, wall_now, captured_at, false) == PaceDecision::SendNow {
                         pacer.note_attempt(wall_now);
                         c.capture_once()
                             .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
@@ -998,7 +1011,7 @@ fn wait_for_task_with_live<T: Transport>(
                             return Err("desktop capture refused".into());
                         }
                         let done = Instant::now();
-                        pacer.note_sent(done, c.last_frame_captured_at().or(effective_cap));
+                        pacer.note_sent(done, c.last_frame_captured_at());
                         if !pacer.has_action_boundary() {
                             action_armed_at = None;
                         }
@@ -1013,8 +1026,13 @@ fn wait_for_task_with_live<T: Transport>(
                         .map(|_| wall_now);
                     if pacer.on_idle(wall_now, confirmed_idle.or(captured_at)) == PaceDecision::SendNow {
                         pacer.note_attempt(wall_now);
-                        c.capture_once()
-                            .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
+                        let prev_cap = c.last_frame_captured_at();
+                        let res = if confirmed_idle.is_some() {
+                            c.capture_idle_confirm()
+                        } else {
+                            c.capture_once()
+                        };
+                        res.map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
                         if c.stopped() {
                             return Ok(());
                         }
@@ -1022,8 +1040,9 @@ fn wait_for_task_with_live<T: Transport>(
                             return Err("desktop capture refused".into());
                         }
                         let done = Instant::now();
-                        pacer.note_sent(done, c.last_frame_captured_at().or(confirmed_idle));
-                        if !pacer.has_action_boundary() {
+                        let sent_cap = c.last_frame_captured_at();
+                        pacer.note_sent(done, sent_cap);
+                        if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
                             action_armed_at = None;
                         }
                         last_frame = elapsed();

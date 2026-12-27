@@ -205,7 +205,7 @@ public enum DiagnosticReport {
 
     private static let agentTraceEnumValues: [String: Set<String>] = [
         "agent": ["stardive", "planner", "seed"],
-        "ev": ["session_start", "step", "tool", "turn_end", "session_end", "speaker_rejected"],
+        "ev": ["session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected"],
         "in": ["voice", "text", "wake", "routine", "other"],
         "mode": ["drive", "background", "other"],
         "capture": ["screen", "app", "other"],
@@ -228,7 +228,9 @@ public enum DiagnosticReport {
         "turn", "step", "idx", "tiles", "roi", "downgraded", "wire_b", "zooms", "steps", "turns",
         "cruise", "inspect", "model_inspect", "auto_inspect", "hires_ok", "hires_miss",
         "cmds", "roi_blk", "barge", "ws_roll", "compactions",
-        "ttft_ms", "dur_ms", "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",
+        "fseq", "cap_send_ms", "frame_age_ms", "prep_ms", "submit_tok_ms", "ttft_ms",
+        "tok_ready_ms", "disp_ack_ms", "send_inj_ms", "cap_inj_ms", "dur_ms",
+        "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",
         "code", "voiced_ms",
     ]
 

@@ -510,3 +510,155 @@ def overview(frames: list[Frame]) -> Frame:
         min(f.t for f in frames),
         meta={"overview": [f.meta["ordinal"] for f in frames]},
     )
+
+
+_MAX_JPEG_DIM = 65_500
+
+
+@dataclass(frozen=True)
+class MosaicThumb:
+    """Pixel-space slot rectangle of one read-only reference display thumbnail."""
+
+    display_id: int
+    ordinal: int
+    x0_px: int
+    y0_px: int
+    x1_px: int
+    y1_px: int
+
+
+@dataclass(frozen=True)
+class MosaicHit:
+    kind: str  # "active" | "thumbnail" | "gutter"
+    x_norm: int | None = None
+    y_norm: int | None = None
+    display_id: int | None = None
+    ordinal: int | None = None
+
+
+@dataclass(frozen=True)
+class MosaicComposition:
+    """Single composite read-only view: active display on left + approved reference thumbnails on right.
+
+    Stores exact pixel dimensions as ground truth so active-pane remapping rounds only once
+    and gutter pixels between the active pane and thumbnail strip never bleed into active input.
+    """
+
+    image: Image.Image
+    active_display_id: int
+    main_width: int
+    main_height: int
+    canvas_width: int
+    canvas_height: int
+    thumbnails: tuple[MosaicThumb, ...]
+    shown_references: tuple[Frame, ...]
+    total_candidates: int
+
+    def map_point(self, x_norm: int, y_norm: int) -> MosaicHit:
+        px = float(x_norm) * self.canvas_width / 1000.0
+        py = float(y_norm) * self.canvas_height / 1000.0
+        if (
+            0.0 <= px < self.main_width
+            and 0.0 <= py <= self.canvas_height
+            and self.main_width > 0
+            and self.main_height > 0
+        ):
+            rx = max(0, min(1000, round(px * 1000.0 / self.main_width)))
+            ry = max(0, min(1000, round(py * 1000.0 / self.main_height)))
+            return MosaicHit(kind="active", x_norm=rx, y_norm=ry, display_id=self.active_display_id)
+        for thumb in self.thumbnails:
+            if thumb.x0_px <= px <= thumb.x1_px and thumb.y0_px <= py <= thumb.y1_px:
+                return MosaicHit(kind="thumbnail", display_id=thumb.display_id, ordinal=thumb.ordinal)
+        return MosaicHit(kind="gutter")
+
+    def map_active_point(self, x_norm: int, y_norm: int) -> tuple[int, int]:
+        """Project an active-display 0..1000 point (e.g. cursor) into mosaic 0..1000 coordinates."""
+        if self.canvas_width <= 0 or self.main_width <= 0:
+            return x_norm, y_norm
+        mx = max(0, min(1000, round(float(x_norm) * self.main_width / self.canvas_width)))
+        my = max(0, min(1000, int(y_norm)))
+        return mx, my
+
+
+def compose_linked_mosaic(
+    active: Frame,
+    references: list[Frame],
+    *,
+    max_thumbs: int = 4,
+) -> MosaicComposition:
+    """Compose active display (left pane) + priority-selected read-only reference thumbnails (right strip).
+
+    Returns an in-memory `PIL.Image` (avoiding redundant intermediate JPEG encode/decode)
+    suitable for direct `scale_frame()` ingestion off the asyncio event loop.
+    """
+    if not references:
+        raise ValueError("mosaic requires at least one reference display")
+    with Image.open(BytesIO(active.jpeg), formats=["JPEG"]) as raw_active:
+        act_img = raw_active.convert("RGB")
+        main_w, main_h = act_img.size
+
+    gap = 8
+    strip_w = max(180, min(320, round(main_w * 0.24)))
+    canvas_w = main_w + gap + strip_w
+    canvas_h = main_h
+    if canvas_w > _MAX_JPEG_DIM or canvas_h > _MAX_JPEG_DIM:
+        raise ValueError(f"mosaic canvas {canvas_w}x{canvas_h} exceeds JPEG dimension limit")
+
+    min_slot_h = 48
+    max_fit = (canvas_h - gap) // (min_slot_h + gap)
+    if max_fit < 1:
+        raise ValueError(f"active display height {canvas_h} too small for reference strip")
+
+    # Select priority-ordered references FIRST (honoring explicit user mentions & rotation),
+    # then arrange the chosen subset by display ordinal for stable visual layout.
+    cap = min(max(1, max_thumbs), max_fit)
+    selected = list(references[:cap])
+    shown = sorted(selected, key=lambda f: int(f.meta.get("ordinal", 999)))
+
+    canvas = Image.new("RGB", (canvas_w, canvas_h), "#0f172a")
+    canvas.paste(act_img, (0, 0))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((0, 0, main_w - 1, main_h - 1), outline="#ef4444", width=3)
+    font = ImageFont.load_default(size=13)
+
+    n = len(shown)
+    slot_h = (canvas_h - gap * (n + 1)) // n
+    thumbs: list[MosaicThumb] = []
+    strip_x = main_w + gap
+    for idx, ref in enumerate(shown):
+        y0_px = gap + idx * (slot_h + gap)
+        y1_px = y0_px + slot_h
+        header_h = 20
+        img_h = max(16, slot_h - header_h - 4)
+        img_w = max(24, strip_w - 8)
+        with Image.open(BytesIO(ref.jpeg), formats=["JPEG"]) as raw_ref:
+            thumb_img = raw_ref.convert("RGB")
+            thumb_img.thumbnail((img_w, img_h), Image.Resampling.BILINEAR)
+            px = strip_x + (strip_w - thumb_img.width) // 2
+            py = y0_px + header_h + (img_h - thumb_img.height) // 2
+            canvas.paste(thumb_img, (px, py))
+        ordinal = int(ref.meta.get("ordinal", idx + 2))
+        draw.rectangle((strip_x, y0_px, strip_x + strip_w - 1, y1_px - 1), outline="#64748b", width=1)
+        draw.text((strip_x + 6, y0_px + 3), f"SCREEN {ordinal} RO", fill="#f8fafc", font=font)
+        thumbs.append(
+            MosaicThumb(
+                display_id=int(ref.meta["display"]),
+                ordinal=ordinal,
+                x0_px=strip_x,
+                y0_px=y0_px,
+                x1_px=strip_x + strip_w,
+                y1_px=y1_px,
+            )
+        )
+
+    return MosaicComposition(
+        image=canvas,
+        active_display_id=int(active.meta.get("display", 0)),
+        main_width=main_w,
+        main_height=main_h,
+        canvas_width=canvas_w,
+        canvas_height=canvas_h,
+        thumbnails=tuple(thumbs),
+        shown_references=tuple(shown),
+        total_candidates=len(references),
+    )

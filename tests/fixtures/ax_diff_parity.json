@@ -1,0 +1,162 @@
+{
+  "frame": [1000, 1000],
+  "max_nodes": 50,
+  "move_threshold_norm": 12,
+  "snapshot_1": {
+    "role": "AXWindow",
+    "title": "Settings",
+    "rect": [0, 0, 1000, 1000],
+    "children": [
+      {
+        "role": "AXGroup",
+        "rect": [0, 0, 1000, 1000],
+        "children": [
+          {
+            "role": "AXGroup",
+            "rect": [0, 0, 1000, 1000],
+            "children": [
+              {
+                "role": "AXStaticText",
+                "title": "API Endpoint",
+                "rect": [40, 100, 160, 30]
+              },
+              {
+                "role": "AXTextField",
+                "value": "https://api.local",
+                "rect": [220, 100, 400, 30]
+              },
+              {
+                "role": "AXSecureTextField",
+                "title": "Password",
+                "value": "SuperSecret123",
+                "rect": [220, 150, 400, 30],
+                "children": [
+                  {
+                    "role": "AXStaticText",
+                    "title": "HiddenChild",
+                    "rect": [230, 155, 100, 20]
+                  }
+                ]
+              },
+              {
+                "role": "AXButton",
+                "title": "Save",
+                "rect": [220, 220, 120, 40],
+                "children": [
+                  {
+                    "role": "AXStaticText",
+                    "title": "Save",
+                    "rect": [240, 230, 80, 20]
+                  }
+                ]
+              },
+              {
+                "role": "AXLink",
+                "title": "Privacy Docs",
+                "value": "https://example.com/private?token=abc",
+                "rect": [220, 290, 180, 24]
+              },
+              {
+                "role": "AXButton",
+                "title": "Hidden Offscreen",
+                "rect": [1200, 220, 120, 40]
+              },
+              {
+                "role": "AXButton",
+                "title": "Invisible Zero",
+                "visible": false,
+                "rect": [220, 350, 120, 40]
+              },
+              {
+                "role": "AXStaticText",
+                "title": "   ",
+                "rect": [220, 400, 100, 20]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "snapshot_2": {
+    "role": "AXWindow",
+    "title": "Settings",
+    "rect": [0, 0, 1000, 1000],
+    "children": [
+      {
+        "role": "AXGroup",
+        "rect": [0, 0, 1000, 1000],
+        "children": [
+          {
+            "role": "AXStaticText",
+            "title": "API Endpoint",
+            "rect": [40, 100, 160, 30]
+          },
+          {
+            "role": "AXTextField",
+            "value": "https://api.v2.local",
+            "rect": [220, 100, 400, 30]
+          },
+          {
+            "role": "AXButton",
+            "title": "Save",
+            "enabled": false,
+            "rect": [220, 220, 120, 40]
+          },
+          {
+            "role": "AXSheet",
+            "title": "Confirm",
+            "rect": [300, 300, 400, 200],
+            "children": [
+              {
+                "role": "AXButton",
+                "title": "Apply Now",
+                "rect": [450, 420, 120, 40]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "expected_pruned_1": [
+    {
+      "role": "textfield",
+      "name": "API Endpoint",
+      "value": "https://api.local",
+      "enabled": true,
+      "layer": "",
+      "x": 420,
+      "y": 115
+    },
+    {
+      "role": "button",
+      "name": "Save",
+      "value": "",
+      "enabled": true,
+      "layer": "",
+      "x": 280,
+      "y": 240
+    },
+    {
+      "role": "link",
+      "name": "[Privacy Docs](link)",
+      "value": "",
+      "enabled": true,
+      "layer": "",
+      "x": 310,
+      "y": 302
+    }
+  ],
+  "expected_diff_1": [
+    "+c1 textfield \"API Endpoint\" = \"https://api.local\" @420,115",
+    "+c2 button \"Save\" @280,240",
+    "+c3 link \"[Privacy Docs](link)\" @310,302"
+  ],
+  "expected_diff_2": [
+    "+c4 button \"Apply Now\" (in sheet) @510,440",
+    "~c1 textfield \"API Endpoint\" = \"https://api.v2.local\" @420,115",
+    "~c2 button \"Save\" (disabled) @280,240",
+    "-c3"
+  ]
+}

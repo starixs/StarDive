@@ -8,6 +8,8 @@ import FreefallCore
 /// `StarDive.eventTag` and are ignored.
 public final class UserInputTap {
     public var onDecision: ((InputArbiter.Decision, ObservedInput) -> Void)?
+    /// Real physical keyboard/mouse activity observed while the arbiter ignored it (e.g. continued typing after takeover).
+    public var onPhysicalActivity: ((ObservedInput) -> Void)?
     /// Every Esc the user presses (not ours): stops speech and clears ink.
     public var onEscape: (() -> Void)?
     /// Whether the session is planning or running a command the user can interrupt.
@@ -112,7 +114,12 @@ public final class UserInputTap {
     public func handle(_ input: ObservedInput) -> InputArbiter.Decision {
         if input.kind == .keyDown, input.keyCode == 53, !input.isOurs { onEscape?() }
         let d = arbiter.observe(input, agentBusy: agentBusy())
-        if d != .ignore { onDecision?(d, input) }
+        if d != .ignore {
+            onDecision?(d, input)
+        } else if !input.isOurs,
+                  input.kind == .keyDown || input.kind == .mouseDown || input.kind == .scroll || input.kind == .mouseDrag {
+            onPhysicalActivity?(input)
+        }
         return d
     }
 
