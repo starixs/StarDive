@@ -569,9 +569,11 @@ def match(
         chord = re.sub(r"\s(key|keys)$", "", chord, flags=re.I).strip()
         chord = " ".join(chord.split())
         # "+" separates keys, and "++" ends with a literal "+" key (cmd++ is
-        # cmd and "+", as in keys.parse_combo). Splitting on "+" first lost
-        # that last key, so hand the combo to parse_combo intact.
-        keys = parse_combo(chord.replace(" ", "") if "+" in chord else "+".join(chord.split()))
+        # cmd and "+", as in keys.parse_combo). Whitespace around "+" is not a
+        # separator ("shift + t", "cmd + +"), so trim it first; any remaining
+        # whitespace still separates keys ("ctrl shift+t").
+        chord = re.sub(r"\s*\+\s*", "+", chord)
+        keys = parse_combo("+".join(chord.split()))
         if not keys or len(keys) > 5:
             return None
         return Intent("press", keys=tuple(keys))
@@ -622,6 +624,10 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "repeat":
         return [f"scroll {x} {y} {_scaled(intent.dx, intent.scale)} {_scaled(intent.dy, intent.scale)}"]
     if k == "press":
+        # A lone "+" key cannot be spelled "press +" (parse_combo treats "+" as
+        # an empty chord); use its key alias. "cmd++" keeps the ++ spelling.
+        if intent.keys == ("+",):
+            return ["press plus"]
         return ["press " + "+".join(intent.keys)]
     if k == "type":
         return ["type " + quote(intent.text)]
