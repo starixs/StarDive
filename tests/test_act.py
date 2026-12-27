@@ -205,6 +205,22 @@ def test_type_chunks_and_scroll_direction():
     assert plan("scroll 10 10 0 -5")[1].dy == 1
 
 
+@pytest.mark.parametrize(
+    ("text", "units", "chars"),
+    [
+        ("\U0001f600" * 11, [20, 2], [10, 1]),
+        ("a" * 19 + "\U0001f600" + "bb", [19, 4], [19, 3]),
+        ("a" * 15 + "\U0001f600" * 5, [19, 6], [17, 3]),
+        ("e\u0301" * 12, [20, 4], [20, 4]),
+    ],
+)
+def test_type_chunks_count_utf16_units_without_splitting_characters(text, units, chars):
+    evs = plan(f'type "{text}"')
+    assert [len(e.text.encode("utf-16-le")) // 2 for e in evs] == units
+    assert [len(e.text) for e in evs] == chars
+    assert "".join(e.text for e in evs) == text
+
+
 def test_drag_has_down_moves_up():
     kinds = [e.kind for e in plan("drag 0 0 100 100") if e.kind != "sleep"]
     assert kinds[0] == "mouse_move" and kinds[1] == "mouse_down" and kinds[-1] == "mouse_up"

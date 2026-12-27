@@ -283,15 +283,32 @@ pub fn plan_events(
         }
         "type" => {
             let text = a.get("text").and_then(Value::as_str).ok_or(PlanError::Invalid)?;
-            let chars: Vec<char> = text.chars().collect();
-            Ok(chars
-                .chunks(TYPE_CHUNK)
-                .map(|c| OsEvent {
-                    text: Some(c.iter().collect()),
+            // Count UTF-16 units, not code points: an emoji is one char but two
+            // units, and Quartz takes at most TYPE_CHUNK units per event.
+            let mut evs = vec![];
+            let mut chunk = String::new();
+            let mut units = 0usize;
+            for ch in text.chars() {
+                let u = ch.len_utf16();
+                if units + u > TYPE_CHUNK {
+                    evs.push(OsEvent {
+                        text: Some(std::mem::take(&mut chunk)),
+                        flags: f,
+                        ..OsEvent::new("unicode")
+                    });
+                    units = 0;
+                }
+                chunk.push(ch);
+                units += u;
+            }
+            if !chunk.is_empty() {
+                evs.push(OsEvent {
+                    text: Some(chunk),
                     flags: f,
                     ..OsEvent::new("unicode")
-                })
-                .collect())
+                });
+            }
+            Ok(evs)
         }
         "press" => {
             let keys: Vec<&str> = a
