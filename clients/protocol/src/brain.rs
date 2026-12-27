@@ -70,6 +70,8 @@ pub struct SessionCreate {
     pub owner_nonce: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_revision: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

@@ -160,13 +160,14 @@
         "platform": {"enum": ["macos", "windows", "linux"], "description": "The keyboard the planner writes for: ctrl shortcuts on windows and linux, cmd on macos. Absent: the brain assumes its own OS."},
         "app_notes": {"type": "boolean"},
         "owner_nonce": {"type": "string", "pattern": "^[A-Za-z0-9]{32,128}$", "description": "Fresh per session, from the app that started the brain only."},
-        "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "hex HMAC-SHA256(owner token, \"freefall owner app\\n\" + owner_nonce). The token itself is never sent."}
+        "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "hex HMAC-SHA256(owner token, \"freefall owner app\\n\" + owner_nonce). The token itself is never sent."},
+        "state_revision": {"type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "Last brain state revision observed by this client before reconnecting; lets the brain detect state drift and reset incremental caches."}
       },
       "examples": [{"client": "Freefall.app/0.3", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "modes": ["drive"], "mode": "drive", "input_backend": "cgevent", "capabilities": ["ax.query", "ax.elements", "live", "voice.out"]},
                    {"client": "StarDive.app", "platform": "macos", "mode": "background", "modes": ["background"], "input_backend": "ax+pid", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "capture": "app", "target_app": "FixtureApp", "capabilities": ["ax.elements", "input.single_window"]},
                    {"client": "stardive-windows", "platform": "windows", "mode": "drive", "modes": ["drive"], "input_backend": "win32", "displays": [{"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [0, 0]}], "capabilities": ["ax.query", "ink.norm1000", "input.open_app"]},
                    {"client": "stardive-windows", "platform": "windows", "mode": "background", "modes": ["background"], "input_backend": "win32", "displays": [{"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [0, 0]}], "capture": "app", "target_app": "FixtureApp", "capabilities": ["ax.elements", "input.private_click", "input.bound_type"]},
-                   {"client": "StarDive.app", "platform": "macos", "modes": ["drive"], "mode": "drive", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "input_backend": "cgevent", "capabilities": ["audio.fallback_id"]}]
+                   {"client": "StarDive.app", "platform": "macos", "modes": ["drive"], "mode": "drive", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "input_backend": "cgevent", "capabilities": ["audio.fallback_id"], "state_revision": 4}]
     },
     "Display": {
       "x-swift": "DisplayInfo", "x-direction": "client-to-brain",
@@ -471,11 +472,12 @@
         "speech_fallback_id": {"type": "boolean", "description": "Echo the recording end event ID in a request for on-device transcription. Only for audio.fallback_id clients."},
         "display_segments": {"type": "boolean", "description": "Accepts kind 4 for the selected display set after mutual owner verification."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
-        "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
+        "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."},
+        "state_revision": {"type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "Current monotonic brain state revision for this session."}
       },
-      "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false},
+      "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false, "state_revision": 0},
                    {"session": "s_2", "brain": "freefall/0.2", "display_segments": true},
-                   {"session": "s_3", "brain": "freefall/0.2", "speech_fallback_id": true}]
+                   {"session": "s_3", "brain": "freefall/0.2", "speech_fallback_id": true, "state_revision": 5}]
     },
     "LabelUpdated": {
       "x-events": ["computer.label.updated"], "x-direction": "brain-to-client", "x-swift": "LabelUpdated",

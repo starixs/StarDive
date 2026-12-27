@@ -162,4 +162,46 @@ import Testing
         #expect(note.contains(tr("自动启动本机服务", "Start the local service automatically")))
         #expect(note.contains(tr("设置 → 高级与关于 → 运行服务", "Settings > Advanced & About > Desktop service")))
     }
+
+    @Test func reconnectStateRevisionSendsAndDetectsDrift() throws {
+        var cfg = SessionConfig()
+        cfg.mode = .drive
+        cfg.recordInputOnly = true
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        cfg.lastStateRevision = 4
+        let s = ClientSession(config: cfg)
+        let sent = Box<[Envelope]>([])
+        s.connection.sentTap = { sent.value.append($0) }
+        s.opened()
+        let create = try #require(sent.value.first)
+        guard case .object(let o) = create.data, let rev = o["state_revision"]?.int else {
+            Issue.record("state_revision missing from session.create")
+            return
+        }
+        #expect(rev == 4)
+
+        let drifted = Envelope(
+            type: EventType.sessionCreated,
+            ts: 0,
+            data: .object(["session": "s_drift", "brain": "freefall/0.2", "state_revision": 7])
+        )
+        s.handle(drifted)
+        #expect(s.brainStateRevision == 7)
+        #expect(s.stateRevisionDriftDetected)
+        s.close()
+
+        var cfgSame = SessionConfig()
+        cfgSame.mode = .drive
+        cfgSame.recordInputOnly = true
+        cfgSame.captureEnabled = false
+        cfgSame.inputTap = false
+        cfgSame.lastStateRevision = 7
+        let s2 = ClientSession(config: cfgSame)
+        s2.opened()
+        s2.handle(drifted)
+        #expect(s2.brainStateRevision == 7)
+        #expect(!s2.stateRevisionDriftDetected)
+        s2.close()
+    }
 }
