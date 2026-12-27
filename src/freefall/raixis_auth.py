@@ -60,6 +60,11 @@ from freefall.config import (
     split_spec,
 )
 from freefall.edition import is_official_build as is_official_build
+from freefall.raixis_callback_page import (
+    CALLBACK_CSP,
+    CallbackKind,
+    render_callback_page,
+)
 from freefall.redact import error_text, redact_provider_text
 
 _log = logging.getLogger(__name__)
@@ -76,6 +81,7 @@ KEYCHAIN_ACCOUNT = "RAIXIS_TEST_SESSION" if RAIXIS_TEST else "RAIXIS_SESSION"
 
 REFRESH_SKEW_S = 60.0
 HTTP_TIMEOUT_S = 20.0
+RECHARGE_HANDOFF_TIMEOUT_S = 3.0
 LOGIN_TIMEOUT_S = 300.0
 
 _PLATFORM_LABELS: dict[str, tuple[str, str]] = {
@@ -152,35 +158,12 @@ _SHARING_RETRY_S = (0.001, 0.004, 0.016, 0.032, 0.064)
 _WIN32_LOCK_TIMEOUT_S = 25.0
 _REFRESH_LOCK = threading.Lock()
 
-_HTML_OK = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Signed in to StarDive</h1>"
-    "<p>You can close this tab and return to StarDive.</p></body></html>"
-)
-_HTML_ALREADY = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Sign-in already completed</h1>"
-    "<p>You can close this tab and return to StarDive.</p></body></html>"
-)
-_HTML_BAD_STATE = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Invalid sign-in request</h1>"
-    "<p>State verification failed. Please start sign-in again from StarDive.</p></body></html>"
-)
-_HTML_MISSING_CODE = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Missing authorization code</h1>"
-    "<p>Please start sign-in again from StarDive.</p></body></html>"
-)
-_HTML_DENIED = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Sign-in canceled</h1>"
-    "<p>Authorization was canceled or denied. You can close this tab.</p></body></html>"
-)
-_HTML_NOT_FOUND = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Not found</h1></body></html>"
-)
+_HTML_OK = render_callback_page("ok")
+_HTML_ALREADY = render_callback_page("already")
+_HTML_BAD_STATE = render_callback_page("bad_state")
+_HTML_MISSING_CODE = render_callback_page("missing_code")
+_HTML_DENIED = render_callback_page("denied")
+_HTML_NOT_FOUND = render_callback_page("not_found")
 
 
 class RaixisAuthError(RuntimeError):
@@ -1259,6 +1242,114 @@ def fetch_account(
     return account
 
 
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+
+
+def _is_allowed_recharge_url(raw: object, *, api_base_url: str | None = None) -> bool:
+    """Allow HTTPS URLs on raixis.com / *.raixis.com (port 443) without credentials,
+    or loopback URLs matching an explicit loopback `api_base_url` during local tests."""
+    if not isinstance(raw, str):
+        return False
+    trimmed = raw.strip()
+    if not trimmed or any(ch.isspace() or ch in ('"', "\\") for ch in trimmed):
+        return False
+    try:
+        parts = urlsplit(trimmed)
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    netloc_host = parts.netloc.rsplit("@", 1)[-1].split(":", 1)[0]
+    if "%" in netloc_host:
+        return False
+    raw_host = (parts.hostname or "").rstrip(".").lower()
+    if not raw_host:
+        return False
+    if parts.scheme.lower() == "https" and port in (None, 443):
+        labels = raw_host.split(".")
+        if all(_DNS_LABEL_RE.fullmatch(label) for label in labels) and (
+            raw_host == "raixis.com" or raw_host.endswith(".raixis.com")
+        ):
+            return True
+    if api_base_url and _is_loopback(raw_host) and parts.scheme.lower() in ("http", "https"):
+        base_parts = urlsplit(api_base_url)
+        if _is_loopback(base_parts.hostname or "") and parts.scheme.lower() == base_parts.scheme.lower():
+            return True
+    return False
+
+
+def request_recharge_url(
+    *,
+    access_token: str | None = None,
+    store: CredentialStore | None = None,
+    api_base_url: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+    timeout: float = RECHARGE_HANDOFF_TIMEOUT_S,
+    fallback_url: str | None = None,
+    use_env_token: bool = True,
+) -> str:
+    """Request a short-lived one-time web handoff URL for StarDive recharge.
+
+    Never raises and never logs the returned ticket: any auth/network/server error
+    or unexpected URL falls back silently to `fallback_url` (if valid) or `RECHARGE_URL`.
+    """
+    base = api_base(api_base_url)
+    fallback = (
+        fallback_url.strip()
+        if isinstance(fallback_url, str) and _is_allowed_recharge_url(fallback_url, api_base_url=base)
+        else RECHARGE_URL
+    )
+    try:
+        env_token = os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip() if use_env_token and access_token is None else ""
+        if access_token is not None or env_token:
+            token = access_token if access_token is not None else env_token
+            can_retry = False
+            cred_store = None
+        else:
+            cred_store = store or default_store()
+            token = get_access_token(
+                store=cred_store,
+                api_base_url=base,
+                transport=transport,
+                timeout=timeout,
+                use_env_token=use_env_token,
+            )
+            if not token:
+                return fallback
+            can_retry = True
+
+        def _post(bearer: str) -> httpx.Response:
+            with _http_client(base, transport=transport, timeout=timeout) as client:
+                return client.post(
+                    f"{base}/api/auth/desktop/web-handoff",
+                    headers={"authorization": f"Bearer {bearer}"},
+                    json={"target": "stardive_recharge"},
+                )
+
+        resp = _post(token)
+        if resp.status_code == 401 and can_retry and cred_store is not None:
+            refreshed = refresh_saved_session(
+                store=cred_store,
+                api_base_url=base,
+                transport=transport,
+                timeout=timeout,
+                failed_access_token=token,
+            )
+            resp = _post(refreshed.access_token)
+        if resp.status_code != 200:
+            return fallback
+        data = resp.json()
+        if not isinstance(data, dict):
+            return fallback
+        url = data.get("url")
+        if _is_allowed_recharge_url(url, api_base_url=base):
+            return str(url).strip()
+    except (RaixisAuthError, httpx.HTTPError, OSError, ValueError):
+        return fallback
+    return fallback
+
+
 def logout(
     *,
     store: CredentialStore | None = None,
@@ -1664,7 +1755,7 @@ def login_via_browser(
                 self.send_header("Content-Length", str(len(encoded)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("Content-Security-Policy", "default-src 'none'")
+                self.send_header("Content-Security-Policy", CALLBACK_CSP)
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -1673,15 +1764,19 @@ def login_via_browser(
             except OSError:
                 return
 
+        def _send_page(self, status: int, kind: CallbackKind) -> None:
+            accept_language = self.headers.get("Accept-Language") if self.headers else None
+            self._send_html(status, render_callback_page(kind, accept_language=accept_language))
+
         def do_GET(self) -> None:  # noqa: N802
             parts = urlsplit(self.path)
             if parts.path != "/callback":
-                self._send_html(404, _HTML_NOT_FOUND)
+                self._send_page(404, "not_found")
                 return
             params = parse_qs(parts.query, keep_blank_values=False)
             got_state = (params.get("state") or [""])[0]
             if not got_state or not hmac.compare_digest(got_state, expected_state):
-                self._send_html(400, _HTML_BAD_STATE)
+                self._send_page(400, "bad_state")
                 return
             if params.get("error"):
                 won = False
@@ -1691,14 +1786,14 @@ def login_via_browser(
                         result["denied"] = True
                         won = True
                 try:
-                    self._send_html(400, _HTML_DENIED if won else _HTML_ALREADY)
+                    self._send_page(400, "denied" if won else "already")
                 finally:
                     if won:
                         done.set()
                 return
             got_code = (params.get("code") or [""])[0].strip()
             if not got_code:
-                self._send_html(400, _HTML_MISSING_CODE)
+                self._send_page(400, "missing_code")
                 return
             won = False
             with lock:
@@ -1707,7 +1802,7 @@ def login_via_browser(
                     result["code"] = got_code
                     won = True
             try:
-                self._send_html(200, _HTML_OK if won else _HTML_ALREADY)
+                self._send_page(200, "ok" if won else "already")
             finally:
                 if won:
                     done.set()

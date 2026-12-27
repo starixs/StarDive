@@ -713,6 +713,7 @@ class QwenDuplex:
 
     async def close(self):
         self._closed = True
+        self.speaker.end_call()
         with self._gate_lock:
             self._gate_epoch += 1
             if self.audio_eval:

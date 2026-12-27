@@ -70,12 +70,11 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const WINDOWS_SPEAKER_PROFILE_FILE: &str = "speaker-eres2netv2-v1.bin";
 pub const RAIXIS_PROFILE_TTL: Duration = Duration::from_secs(60);
 
-/// Fail-closed hard defense ensuring `local-live` (on-device offline transcription)
-/// can NEVER enter `SessionHost::execute_live` and stream raw audio to the cloud.
+/// Only cloud Live is supported. On-device recognition is push-to-talk only.
 pub(crate) fn validate_live_speech_mode(speech: &str) -> Result<(), String> {
     match speech.trim() {
         "raixis-live" => Ok(()),
-        "local-live" => Err("本机离线转写模式禁止经由云端直连通道上传音频。".into()),
+        "local-live" => Err("本机转写不支持连续语音，请使用单次录音。".into()),
         _ => Err("StarDive 仅支持通过锐识网关使用连续语音。".into()),
     }
 }
@@ -460,6 +459,8 @@ struct SessionKey {
     confirm_risky: bool,
     pointer_tolerance: String,
     pointer_visual: bool,
+    // A completed recording must never enter a previously active Live stream.
+    live: bool,
 }
 
 struct PersistentSession {
@@ -541,14 +542,6 @@ impl SessionHost {
         self.active.lock().map_or(true, |g| g.is_some())
     }
 
-    pub fn has_live_stream(&self, stream_id: &str) -> bool {
-        self.live_audio
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|b| b.stream_id == stream_id))
-            .unwrap_or(false)
-    }
-
     pub fn update_raixis_profile(&self, profile: Option<RaixisProfile>) {
         if let Ok(mut guard) = self.raixis_profile.lock() {
             *guard = profile;
@@ -625,7 +618,7 @@ impl SessionHost {
         let run = reservation.run.clone();
         run.check()?;
         let (reply, rx) = mpsc::sync_channel(1);
-        let cmd = if req["op"] == "task" {
+        let cmd = if req["op"] == "task" || req["op"] == "voice" {
             HostCmd::RunTask { app, req, reply, run }
         } else {
             let speech = match req.get("speech") {
@@ -1366,6 +1359,39 @@ fn run_session_worker(
                 // Late control messages arriving after a run already exited are safely ignored.
             }
             Ok(HostCmd::RunTask { run, app, req, reply }) => {
+                if req["op"] == "voice" {
+                    let result = run.input.scoped(|| {
+                        let model = recording_model(&req, official)?;
+                        if model == "raixis" {
+                            let p = raixis_profile.lock().map_err(|_| "账号状态异常")?;
+                            p.as_ref().ok_or("请先登录锐识账号。")?.validate_for_run()?;
+                        }
+                        let pcm = req["pcm"]
+                            .as_str()
+                            .and_then(crate::decode_pcm)
+                            .ok_or("录音格式无效。")?;
+                        let service = resolve_service(&req, official)?;
+                        let (s, _) = ensure_connected_session(
+                            &run,
+                            &mut session,
+                            official,
+                            &overlay,
+                            &app,
+                            &req,
+                            &service,
+                            &shutdown_flag,
+                            &voice_player,
+                            &voice_enabled,
+                        )?;
+                        transcribe_recording(&run, s, model, &pcm)
+                    });
+                    let result = run.finish(&mut session, result);
+                    if req["speech"] == "raixis" {
+                        mark_raixis_profile_stale(&raixis_profile);
+                    }
+                    let _ = reply.send(result);
+                    continue;
+                }
                 let started = SystemTime::now();
                 let res = run.input.scoped(|| {
                     execute_task(
@@ -1537,6 +1563,19 @@ fn ensure_connected_session<'a>(
     let mut fp = BrainFingerprint::new(service.spec.clone(), official);
     fp.base_url = service.base_url.clone();
     fp.extra_args = vec!["--stt".into(), "off".into()];
+    // These local-only settings participate in the resident brain fingerprint.
+    // A new live call reads its calibration from disk, never from the WebView.
+    if req["op"] == "live" {
+        let uid = req["micProfile"].as_str().unwrap_or("default");
+        if uid != "default" && (uid.len() != 64 || !uid.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err("麦克风标识无效，请重新选择设备。".into());
+        }
+        fp.extra_env.insert("STARDIVE_WINDOWS_MIC".into(), uid.to_owned());
+        fp.extra_env.insert(
+            "STARDIVE_SPEAKER".into(),
+            req["speaker"].as_str().unwrap_or("off").trim().to_owned(),
+        );
+    }
     if let Some(lang) = req["speechLanguage"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         fp.extra_env.insert("STARDIVE_SPEECH_LANGUAGE".into(), lang.to_string());
     }
@@ -1544,17 +1583,6 @@ fn ensure_connected_session<'a>(
         let clamped = pace.min(2);
         fp.extra_env.insert("STARDIVE_PACE".into(), clamped.to_string());
     }
-    if req["op"].as_str() == Some("live") && req["speech"].as_str().map(str::trim) == Some("local-live") {
-        let asr_spec = resolve_windows_asr_model(req)?;
-        fp.extra_env.insert("STARDIVE_LIVE".into(), "1".into());
-        fp.extra_env.insert("STARDIVE_WINDOWS_ASR".into(), asr_spec);
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            let blurt = std::path::PathBuf::from(profile).join(".blurt/models/qwen3-asr-0.6b-int8");
-            fp.extra_env
-                .insert("STARDIVE_BLURT_ASR".into(), blurt.to_string_lossy().into_owned());
-        }
-    }
-
     let _ = app.emit(
         "progress",
         json!({"journalId": req["journalId"], "event": "status", "text": "正在连接本机服务"}),
@@ -1583,6 +1611,7 @@ fn ensure_connected_session<'a>(
         confirm_risky,
         pointer_tolerance: tolerance_str.clone(),
         pointer_visual,
+        live: req["op"] == "live",
     };
 
     let reusable = slot
@@ -2123,7 +2152,7 @@ fn execute_live(
         Some(Value::String(s)) => s.as_str(),
         Some(_) => "",
     };
-    // Second hard defense (fail-closed): never allow `local-live` on the raw-audio WS host.
+    // Never reinterpret a stale on-device preference as permission for cloud audio.
     validate_live_speech_mode(speech)?;
 
     let paths = BrainRuntimePaths::discover_desktop()?;
@@ -2167,6 +2196,10 @@ fn execute_live(
         voice_player,
         voice_enabled,
     )?;
+
+    if session.created.voice_local == Some(true) {
+        return Err("本机服务已启用本地转写，无法开启连续语音。".into());
+    }
 
     let report = |stage| {
         crate::funnel::report(
@@ -2914,6 +2947,60 @@ fn validate_model_id(provider: &str, raw: &str) -> Result<String, String> {
         return Err("模型 ID 仅支持字母、数字及 . _ : @ / + -，且不能包含空格或换行。".into());
     }
     Ok(model.to_string())
+}
+
+fn recording_model(req: &Value, official: bool) -> Result<String, String> {
+    match req["speech"].as_str() {
+        Some("raixis") if req["provider"] == "raixis" => Ok("raixis".into()),
+        Some("whisper-local") if !official => Ok("whisper-local".into()),
+        Some("local") if !official => resolve_windows_asr_model(req),
+        _ => Err("请重新选择可用的转写方式。".into()),
+    }
+}
+
+// A transcription does not authorize input execution. Read the reply without
+// pumping desktop commands or starting screen capture. The UI rechecks scope.
+fn transcribe_recording(
+    run: &Run,
+    session: &mut PersistentSession,
+    model: String,
+    pcm: &[u8],
+) -> Result<Value, String> {
+    use freefall_client_core::transport::{Incoming, Transport};
+    if session.created.stt.as_deref() != Some("off") || (model == "raixis" && session.created.voice_local == Some(true))
+    {
+        return Err("当前会话的转写设置已变化，请重新录音。".into());
+    }
+    if !(9600..=1_440_000).contains(&pcm.len()) || pcm.len() & 1 != 0 {
+        return Err("录音长度无效，请重试。".into());
+    }
+    run.check()?;
+    let seq = session.sender.send_recording(session.client.now(), pcm)?;
+    run.check()?;
+    session.client.request_transcript(model)?;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < deadline {
+        run.check()?;
+        match session.client.transport_mut().recv(Duration::from_millis(50))? {
+            Some(Incoming::Closed) => return Err("本机转写连接已关闭。".into()),
+            Some(Incoming::Text(line)) => match BrainEvent::parse(&line)? {
+                BrainEvent::LiveTranscript(t)
+                    if t.role == Speaker::User
+                        && t.is_final == Some(true)
+                        && t.acting == Some(false)
+                        && t.recording_seq == Some(seq)
+                        && t.audio_seq.is_none()
+                        && t.confirm_id.is_none() =>
+                {
+                    return Ok(json!({"text": t.text}));
+                }
+                BrainEvent::Error(e) => return Err(friendly_problem(&e.message, &session.provider)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Err("转写超时，请重新录音。".into())
 }
 
 fn resolve_windows_asr_model(req: &Value) -> Result<String, String> {
@@ -3978,6 +4065,30 @@ mod tests {
     }
 
     #[test]
+    fn recorded_audio_precedes_end_without_realtime_drops() {
+        use freefall_client_core::media::{self, MediaKind};
+        use freefall_client_core::transport::{Incoming, Transport, mem_pair};
+        let (client, mut peer) = mem_pair();
+        let transport = PrioritizedWsTransport::from_transport(client, BackpressureConfig::default());
+        let tx = transport.sender();
+        assert!(tx.send_recording(0.0, &[0; 3]).is_err());
+        assert!(tx.send_recording(0.0, &vec![0; 1_440_002]).is_err());
+        let pcm: Vec<u8> = (0..30).flat_map(|n| vec![n; 48_000]).collect();
+        let last = tx.send_recording(0.0, &pcm).unwrap();
+        tx.send_control_text("end".into()).unwrap();
+        for (index, chunk) in pcm.chunks(48_000).enumerate() {
+            let Some(Incoming::Binary(frame)) = peer.recv(Duration::from_secs(2)).unwrap() else {
+                panic!("missing recording frame");
+            };
+            let (kind, _, seq, bytes) = media::decode(&frame).unwrap();
+            assert_eq!(kind, MediaKind::AudioIn);
+            assert_eq!(seq, last - 29 + index as u32);
+            assert_eq!(bytes, chunk);
+        }
+        assert!(matches!(peer.recv(Duration::from_secs(2)).unwrap(), Some(Incoming::Text(t)) if t == "end"));
+    }
+
+    #[test]
     fn ws_uplink_rejects_muted_stale_and_partial_audio_without_advancing_sequence() {
         use freefall_client_core::media::{self, MediaKind};
         use freefall_client_core::transport::{Incoming, Transport, mem_pair};
@@ -4017,7 +4128,7 @@ mod tests {
     fn local_live_is_explicitly_rejected_fail_closed_by_session_host() {
         assert!(validate_live_speech_mode("raixis-live").is_ok());
         let err = validate_live_speech_mode("local-live").unwrap_err();
-        assert!(err.contains("禁止"), "unexpected error: {err}");
+        assert!(err.contains("不支持连续语音"), "unexpected error: {err}");
         assert!(validate_live_speech_mode("whisper-local").is_err());
         assert!(validate_live_speech_mode("").is_err());
     }
@@ -4281,6 +4392,25 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert!(record().is_err());
         assert_eq!(fs::read(&history).unwrap(), b"{}");
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn recording_route_is_explicit_and_cannot_reactivate_local_live() {
+        for speech in ["local-live", "raixis-live", "unknown", ""] {
+            assert!(recording_model(&json!({"speech":speech}), false).is_err());
+        }
+        let local = json!({"speech":"local","provider":"raixis","asrModel":"qwen3-asr:1.7b"});
+        assert_eq!(recording_model(&local, false).unwrap(), "qwen3-asr:1.7b");
+        assert!(recording_model(&local, true).is_err());
+        assert!(recording_model(&json!({"speech":"raixis","provider":"ollama"}), false).is_err());
+        assert_eq!(
+            recording_model(&json!({"speech":"whisper-local"}), false).unwrap(),
+            "whisper-local"
+        );
+        assert_eq!(
+            recording_model(&json!({"speech":"raixis","provider":"raixis"}), true).unwrap(),
+            "raixis"
+        );
     }
 
     #[test]

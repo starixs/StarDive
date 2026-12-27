@@ -1,4 +1,4 @@
-# StarDive 0.0.26 · 模型选择与桌面操作
+# StarDive 0.0.27 · 模型选择与桌面操作
 
 本页介绍 [Starixs/StarDive 主分支](https://github.com/starixs/StarDive)的 macOS 客户端与命令行。[base 分支](https://github.com/starixs/StarDive/tree/base)保留更换界面前的代码与安装名。项目网站的 0.5.x 录像只说明当时的实验。
 
@@ -8,12 +8,12 @@
 
 从 DMG 安装时，将 **StarDive** 拖入「应用程序」文件夹。以后可以在「应用程序」面板搜索 `StarDive`，也可以从访达双击打开。运行时，程序坞和屏幕顶部菜单栏都会显示 StarDive 图标。点击程序坞图标可继续首次设置或唤起 Agent Island，右键点击菜单栏图标可打开设置或退出。
 
-当前 Mac 版仅支持 **macOS 14 及以上版本、Apple 芯片（M 系列）**，暂不适配 macOS 14 以下系统及 Intel 芯片 Mac。我们计划于下个月（2027 年 1 月）起逐步推进 **Intel 芯片 Mac（macOS 14+）** 适配，欢迎有兴趣的开发者通过 [GitHub Issues](https://github.com/starixs/StarDive/issues) 或 [Pull Request](https://github.com/starixs/StarDive/compare) 加入适配计划。构建前请先安装 Xcode 或命令行工具，建议使用 Python 3.12 或 3.13。运行 `make app-adhoc` 会创建本地虚拟环境、编译 Swift 客户端并做临时签名。
+当前 Mac 版仅支持 **macOS 14 及以上版本、Apple 芯片（M 系列）**，暂不适配 macOS 14 以下系统及 Intel 芯片 Mac。我们计划于下个月（2027 年 1 月）起逐步推进 **Intel 芯片 Mac（macOS 14+）** 适配，欢迎有兴趣的开发者通过 [GitHub Issues](https://github.com/starixs/StarDive/issues) 或 [Pull Request](https://github.com/starixs/StarDive/compare) 加入适配计划。构建前请先安装 Xcode 或命令行工具，建议使用 Python 3.12 或 3.13。运行 `make app` 会创建本地虚拟环境、编译 Swift 客户端并用本机稳定签名，重建后无需反复授予 macOS 权限（国内镜像可用 `make app-cn`）。
 
 ```sh
 git clone https://github.com/starixs/StarDive.git
 cd StarDive
-make app-adhoc
+make app
 open -g app/build/FixtureApp.app
 make open
 ```
@@ -77,7 +77,7 @@ make open
 
 `make app` 使用稳定签名流程，可能创建专用本机签名钥匙串。`make app-adhoc` 适合临时构建，重建后可能要再次授权。`make dmg` 在 Apple 芯片 Mac 上生成带 Python 服务的 `dist/StarDive.dmg`。`make dmg-check` 会挂载并使用模拟数据自检。没有开发者签名或公证时，macOS 可能阻止打开。先核对来源和校验值，遵循所在环境的安装要求。
 
-| 数据 | 0.0.26 的位置 |
+| 数据 | 0.0.27 的位置 |
 |---|---|
 | 应用与钥匙串服务标识 | `com.starixs.StarDive` |
 | 本机模型和记忆 | `~/.stardive/` |

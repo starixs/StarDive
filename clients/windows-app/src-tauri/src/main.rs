@@ -146,91 +146,29 @@ impl Drop for ChildJob {
 
 struct ChildJobState(Option<Arc<ChildJob>>);
 
-/// Tracks the active `local-live` stream ID when `bridge.py` owns the on-device
-/// continuous transcription session (keeping raw audio strictly local).
-#[derive(Clone, Default)]
-struct BridgeLiveStream(Arc<Mutex<Option<String>>>);
-
-impl BridgeLiveStream {
-    fn set(&self, stream: String) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(stream);
-    }
-
-    fn matches(&self, stream: &str) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(stream)
-    }
-
-    fn clear_if(&self, stream: &str) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_deref() == Some(stream) {
-            *guard = None;
-        }
-    }
-
-    fn clear(&self) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
-    }
-}
-
-const BRIDGE_AUDIO_QUEUE_CAP: usize = 12;
 const BRIDGE_CONTROL_QUEUE_CAP: usize = 64;
-
-fn encode_base64_standard(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 #[derive(Default)]
-struct BridgeAudioQueue {
-    stream_id: Option<String>,
-    pending_pcm: Vec<u8>,
+struct BridgeControlQueue {
     control_lines: VecDeque<(u64, String)>,
     control_dropped: u64,
-    frames: VecDeque<(u64, String, String)>,
-    dropped: u64,
-    generation: u64,
     session_gen: u64,
     session_active: bool,
     closed: bool,
 }
 
-impl BridgeAudioQueue {
+impl BridgeControlQueue {
     fn activate_session(&mut self) {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.session_active = true;
         self.control_lines.clear();
         self.control_dropped = 0;
-        let _ = self.clear_and_take_dropped();
     }
 
-    fn deactivate_session(&mut self) -> (u64, u64) {
+    fn deactivate_session(&mut self) -> u64 {
         self.session_active = false;
         self.session_gen = self.session_gen.wrapping_add(1);
         self.control_lines.clear();
-        let ctrl_dropped = std::mem::replace(&mut self.control_dropped, 0);
-        let audio_dropped = self.clear_and_take_dropped();
-        (audio_dropped, ctrl_dropped)
+        std::mem::take(&mut self.control_dropped)
     }
 
     /// Enqueue a high-priority control JSON line for `bridge.py` stdin without
@@ -250,148 +188,60 @@ impl BridgeAudioQueue {
         (true, overflowed)
     }
 
-    /// Accumulate 20 ms (`960 B`) PCM16LE slices into exact `PACKET_BYTES` (`2048 B`)
-    /// chunks encoded as 2732-char base64 JSON lines for `bridge.py` / `windows_ui.py`.
-    fn push_pcm(&mut self, stream: &str, pcm: &[u8]) -> usize {
-        if self.closed || pcm.is_empty() {
-            return 0;
-        }
-        if self.stream_id.as_deref() != Some(stream) {
-            self.stream_id = Some(stream.to_string());
-            self.pending_pcm.clear();
-        }
-        self.pending_pcm.extend_from_slice(pcm);
-        let mut emitted = 0usize;
-        while self.pending_pcm.len() >= freefall_windows::audio::PACKET_BYTES {
-            let chunk: Vec<u8> = self
-                .pending_pcm
-                .drain(..freefall_windows::audio::PACKET_BYTES)
-                .collect();
-            let b64 = encode_base64_standard(&chunk);
-            while self.frames.len() >= BRIDGE_AUDIO_QUEUE_CAP {
-                self.frames.pop_front();
-                self.dropped = self.dropped.saturating_add(1);
+    fn next_control(&mut self) -> Option<String> {
+        while let Some((generation, line)) = self.control_lines.pop_front() {
+            if self.session_active && generation == self.session_gen {
+                return Some(line);
             }
-            let gen_id = self.generation;
-            self.frames.push_back((
-                gen_id,
-                stream.to_string(),
-                json!({"stream": stream, "pcm": b64}).to_string(),
-            ));
-            emitted += 1;
         }
-        emitted
-    }
-
-    fn clear_and_take_dropped(&mut self) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
-        self.pending_pcm.fill(0);
-        self.pending_pcm.clear();
-        self.stream_id = None;
-        self.frames.clear();
-        std::mem::replace(&mut self.dropped, 0)
+        None
     }
 }
 
-enum BridgeStdinItem {
-    Control {
-        line: String,
-    },
-    Audio {
-        frame_gen: u64,
-        cur_gen: u64,
-        stream_id: String,
-        line: String,
-    },
-}
-
-/// Worker loop shared between production (`BridgeAudioForwarder`) and offline unit tests.
-/// Drains high-priority control messages strictly ahead of PCM audio frames so `execute()`
-/// stdout reading never deadlocks on Windows' 4 KB anonymous stdin pipe.
-/// Intentionally does NOT gate on `NativeMicGate.open`: native WASAPI already checks its
-/// gate before enqueuing, whereas WebView `getUserMedia` fallback (`invoke("live_pcm")`)
-/// runs with `NativeMicGate.open == false` and must still reach `bridge.py`.
-fn run_bridge_audio_worker<F>(
-    queue: Arc<(Mutex<BridgeAudioQueue>, Condvar)>,
-    bridge_live: BridgeLiveStream,
-    mut write_line: F,
-) where
-    F: FnMut(&str),
-{
+// Login and settings still use a bounded control pipe. Live audio only goes to SessionHost.
+fn run_control_worker(queue: Arc<(Mutex<BridgeControlQueue>, Condvar)>, mut write_line: impl FnMut(&str)) {
     let (lock, cv) = &*queue;
     loop {
-        let item = {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while q.control_lines.is_empty() && q.frames.is_empty() && !q.closed {
-                q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
-            }
-            if q.closed {
-                return;
-            }
-            if let Some((line_gen, line)) = q.control_lines.pop_front() {
-                if q.session_active && line_gen == q.session_gen {
-                    Some(BridgeStdinItem::Control { line })
-                } else {
-                    None
-                }
-            } else {
-                q.frames
-                    .pop_front()
-                    .map(|(frame_gen, stream_id, line)| BridgeStdinItem::Audio {
-                        frame_gen,
-                        cur_gen: q.generation,
-                        stream_id,
-                        line,
-                    })
-            }
-        };
-        match item {
-            Some(BridgeStdinItem::Control { line }) => write_line(&line),
-            Some(BridgeStdinItem::Audio {
-                frame_gen,
-                cur_gen,
-                stream_id,
-                line,
-            }) => {
-                if frame_gen == cur_gen && bridge_live.matches(&stream_id) {
-                    write_line(&line);
-                }
-            }
-            None => continue,
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while q.control_lines.is_empty() && !q.closed {
+            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        if q.closed {
+            return;
+        }
+        if let Some(line) = q.next_control() {
+            drop(q);
+            write_line(&line);
         }
     }
 }
 
-/// Non-blocking bounded stdin writer for `bridge.py`: carries both prioritized
-/// control JSON lines (never blocking `execute()`'s stdout loop) and droppable
-/// PCM frames for on-device `local-live` runs.
-struct BridgeAudioForwarder {
-    queue: Arc<(Mutex<BridgeAudioQueue>, Condvar)>,
+struct BridgeControlWriter {
+    queue: Arc<(Mutex<BridgeControlQueue>, Condvar)>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
-impl Default for BridgeAudioForwarder {
+impl Default for BridgeControlWriter {
     fn default() -> Self {
         Self {
-            queue: Arc::new((Mutex::new(BridgeAudioQueue::default()), Condvar::new())),
+            queue: Arc::new((Mutex::new(BridgeControlQueue::default()), Condvar::new())),
             worker: Mutex::new(None),
         }
     }
 }
 
-impl BridgeAudioForwarder {
+impl BridgeControlWriter {
     fn ensure_worker(&self, app: &AppHandle) {
         let mut w = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if w.is_some() {
             return;
         }
         let queue = Arc::clone(&self.queue);
-        let bridge_live = app.state::<BridgeLiveStream>().inner().clone();
         let app = app.clone();
         if let Ok(handle) = std::thread::Builder::new()
             .name("stardive-bridge-stdin-writer".into())
             .spawn(move || {
-                run_bridge_audio_worker(queue, bridge_live, move |line| {
+                run_control_worker(queue, move |line| {
                     let running = app.state::<Running>();
                     let mut lock = running.0.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(pipe) = lock.as_mut()
@@ -416,15 +266,12 @@ impl BridgeAudioForwarder {
 
     fn deactivate_session(&self) {
         let (lock, cv) = &*self.queue;
-        let (audio_dropped, ctrl_dropped) = {
+        let ctrl_dropped = {
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             let counts = q.deactivate_session();
             cv.notify_all();
             counts
         };
-        if audio_dropped > 0 {
-            log_bridge_note("WARNING", "audio_pipe_dropped", None, None, Some(audio_dropped as i64));
-        }
         if ctrl_dropped > 0 {
             log_bridge_note("WARNING", "control_pipe_dropped", None, None, Some(ctrl_dropped as i64));
         }
@@ -446,28 +293,6 @@ impl BridgeAudioForwarder {
         }
     }
 
-    fn push_pcm20ms(&self, app: &AppHandle, stream: &str, pcm: &[u8]) {
-        self.ensure_worker(app);
-        let (lock, cv) = &*self.queue;
-        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if q.push_pcm(stream, pcm) > 0 {
-            cv.notify_one();
-        }
-    }
-
-    fn clear(&self) {
-        let (lock, cv) = &*self.queue;
-        let dropped = {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let d = q.clear_and_take_dropped();
-            cv.notify_all();
-            d
-        };
-        if dropped > 0 {
-            log_bridge_note("WARNING", "audio_pipe_dropped", None, None, Some(dropped as i64));
-        }
-    }
-
     fn shutdown(&self) {
         let (lock, cv) = &*self.queue;
         {
@@ -484,36 +309,23 @@ impl BridgeAudioForwarder {
     }
 }
 
-impl Drop for BridgeAudioForwarder {
+impl Drop for BridgeControlWriter {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-/// Returns true when a `live` request must stay on the on-device `bridge.py`
-/// offline transcription path instead of streaming raw audio over `SessionHost`.
-fn live_uses_bridge(req: &Value) -> bool {
-    req["speech"].as_str().map(str::trim) == Some("local-live")
-}
-
-/// RAII guard ensuring `Running.0`, `ActiveChild`, and any `local-live` bridge
-/// stream slot are always cleared even if `execute()` returns early or unwinds.
 struct RunningSlotGuard<'a> {
     runtime: &'a Running,
     active_child: &'a ActiveChild,
-    bridge_live: &'a BridgeLiveStream,
-    audio_fwd: &'a BridgeAudioForwarder,
+    control_writer: &'a BridgeControlWriter,
     pid: Option<u32>,
-    live_stream: Option<String>,
 }
 
 impl Drop for RunningSlotGuard<'_> {
     fn drop(&mut self) {
-        if let Some(ref stream) = self.live_stream {
-            self.bridge_live.clear_if(stream);
-        }
         if let Some(pid) = self.pid {
-            self.audio_fwd.deactivate_session();
+            self.control_writer.deactivate_session();
             self.runtime.0.lock().unwrap_or_else(|e| e.into_inner()).take();
             self.active_child.clear_if(pid);
         }
@@ -634,6 +446,21 @@ fn show(app: &AppHandle, label: &str) {
     }
 }
 
+/// Brings the main StarDive window back above the browser once OAuth sign-in succeeds.
+fn bring_main_to_front_after_login(app: &AppHandle) {
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_ui.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            // Briefly pulse topmost so Windows foreground lock cannot leave the app behind the browser.
+            let _ = window.set_always_on_top(true);
+            let _ = window.set_focus();
+            let _ = window.set_always_on_top(false);
+        }
+    });
+}
+
 static BRIDGE_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 fn service_home_dir() -> Option<PathBuf> {
@@ -716,7 +543,7 @@ pub(crate) fn log_bridge_error(stage: &str, op: Option<&str>, os_err: Option<i32
 }
 
 fn notify(app: &AppHandle, msg: Value) {
-    app.state::<BridgeAudioForwarder>().push_control(app, msg.to_string());
+    app.state::<BridgeControlWriter>().push_control(app, msg.to_string());
 }
 
 fn notify_stop(app: &AppHandle) {
@@ -774,8 +601,6 @@ fn cancel_local(app: &AppHandle, reason: Option<&str>) {
     *stream = None;
     app.state::<native_audio::NativeAudioService>().interrupt();
     drop(stream);
-    app.state::<BridgeAudioForwarder>().clear();
-    app.state::<BridgeLiveStream>().clear();
     let _ = app.emit_to("island", "confirm_dismiss", json!({}));
     let _ = app.emit_to("island", "ui_surface_escape", json!({}));
     let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
@@ -786,9 +611,9 @@ fn cancel_local(app: &AppHandle, reason: Option<&str>) {
 /// Ordered, idempotent desktop exit sequence (runs synchronously on a worker
 /// thread or during process exit):
 /// 1. Cancel any in-flight 30 s resident Brain startup wait lock-free;
-/// 2. Gate mic, clear bridge queues/streams, stop active session, stop native audio,
+/// 2. Gate mic, stop active session, stop native audio,
 ///    and synchronously break any stalled 4 KB bridge pipe via `notify_stop`;
-/// 3. Join the bridge audio writer thread;
+/// 3. Join the settings control writer thread;
 /// 4. Join the Rust `SessionHost` worker thread;
 /// 5. Stop the resident Python Brain cleanly.
 fn shutdown_app_services(app: &AppHandle) {
@@ -797,15 +622,13 @@ fn shutdown_app_services(app: &AppHandle) {
     voice_shortcut::shutdown();
     island::shutdown();
     app.state::<NativeMicGate>().open.store(false, Ordering::Release);
-    app.state::<BridgeAudioForwarder>().clear();
-    app.state::<BridgeLiveStream>().clear();
     app.state::<session_host::SessionHost>().stop_active();
     let _ = app.emit_to("island", "confirm_dismiss", json!({}));
     let _ = app.emit("cancel", ());
     clear_overlay(app);
     app.state::<native_audio::NativeAudioService>().stop(None);
     notify_stop(app);
-    app.state::<BridgeAudioForwarder>().shutdown();
+    app.state::<BridgeControlWriter>().shutdown();
     app.state::<session_host::SessionHost>().shutdown();
     app.state::<brain_manager::BrainManager>().shutdown();
 }
@@ -818,8 +641,6 @@ fn begin_quit(app: &AppHandle) {
     // before handing blocking joins off the main UI thread.
     app.state::<brain_manager::BrainManager>().request_shutdown();
     app.state::<NativeMicGate>().open.store(false, Ordering::Release);
-    app.state::<BridgeAudioForwarder>().clear();
-    app.state::<BridgeLiveStream>().clear();
     app.state::<session_host::SessionHost>().stop_active();
     let _ = app.emit_to("island", "confirm_dismiss", json!({}));
     let _ = app.emit("cancel", ());
@@ -1053,6 +874,18 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     if op == "apps" {
         return desktop_enum::apps_json();
     }
+    if op == "voice" {
+        if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
+            return Err("请先停止当前任务".into());
+        }
+        let host = app.state::<session_host::SessionHost>();
+        if req["speech"] == "raixis" {
+            let val = execute(app.clone(), json!({"op": "whoami"}), None)?;
+            let profile = session_host::RaixisProfile::from_bridge_value(&val);
+            host.update_raixis_profile(Some(profile));
+        }
+        return host.run(reservation.ok_or("会话不可用")?, app.clone(), req);
+    }
     if op == "task" {
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
@@ -1067,7 +900,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             app.state::<session_host::SessionHost>()
                 .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
         }
-        // Re-check after `whoami` to close the TOCTOU window with a concurrent `local-live` start.
+        // Re-check after `whoami` to close the TOCTOU window with a concurrent settings operation.
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
@@ -1079,7 +912,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         }
         return res;
     }
-    if op == "live" && !live_uses_bridge(&req) {
+    if op == "live" {
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
@@ -1093,7 +926,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             app.state::<session_host::SessionHost>()
                 .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
         }
-        // Re-check after `whoami` to close the TOCTOU window with a concurrent `local-live` start.
+        // Re-check after `whoami` to close the TOCTOU window with a concurrent settings operation.
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
@@ -1127,10 +960,8 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             | "logout"
             | "whoami"
             | "recharge"
-            | "task"
-            | "live"
-            | "voice"
             | "voice_profile"
+            | "mic_profile"
             | "asr_model"
             | "version_info"
             | "update_check"
@@ -1149,7 +980,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
     let job = !(read_memory
         || (key_op && op.ends_with("_status"))
-        || (op == "voice_profile" && req["action"] == "status")
+        || (matches!(op, "voice_profile" | "mic_profile") && req["action"] == "status")
         || matches!(
             op,
             "screens"
@@ -1171,28 +1002,9 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         "version_info" | "update_check" | "update_apply" | "update_download" | "feedback_qr"
     );
     let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?, use_boot)?;
-    let journal_id = if matches!(op, "voice" | "live") {
-        req.get("journalId").and_then(Value::as_str).unwrap_or("").to_owned()
-    } else {
-        String::new()
-    };
-    if journal::append(&journal_id, json!({"event":"bridge_start","mode":op})) {
-        cmd.env("STARDIVE_JOURNAL", "1");
-    }
-    if op == "live" {
-        cmd.env("STARDIVE_ISLAND_INPUT", "1");
-    }
     let mut lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
     if job && (lock.is_some() || app.state::<session_host::SessionHost>().is_busy()) {
         return Err("请先停止当前任务".into());
-    }
-    if op == "live" && req["mode"] == "drive" {
-        if let Some(island_win) = app.get_webview_window("island") {
-            island::set_no_activate(&island_win, true);
-        }
-        if let Some(required_pid) = island::restore_target_pid(&req) {
-            app.state::<island::FocusTracker>().restore_external_focus(required_pid);
-        }
     }
     let mut child = cmd.spawn().map_err(|err| {
         log_bridge_error("bridge_spawn", Some(op), err.raw_os_error(), None);
@@ -1218,43 +1030,28 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         return Err("无法提交指令".into());
     }
     let active_child = app.state::<ActiveChild>();
-    let bridge_live = app.state::<BridgeLiveStream>();
-    let audio_fwd = app.state::<BridgeAudioForwarder>();
+    let control_writer = app.state::<BridgeControlWriter>();
     let child_pid = child.id();
-    let live_stream = if op == "live" {
-        req["stream"].as_str().map(str::to_string)
-    } else {
-        None
-    };
     let _running_guard = if job {
         *lock = Some(pipe);
         active_child.set(child_pid);
-        audio_fwd.activate_session(&app);
-        if let Some(ref stream) = live_stream {
-            bridge_live.set(stream.clone());
-        }
+        control_writer.activate_session(&app);
         RunningSlotGuard {
             runtime: &runtime,
             active_child: &active_child,
-            bridge_live: &bridge_live,
-            audio_fwd: &audio_fwd,
+            control_writer: &control_writer,
             pid: Some(child_pid),
-            live_stream,
         }
     } else {
         drop(pipe);
         RunningSlotGuard {
             runtime: &runtime,
             active_child: &active_child,
-            bridge_live: &bridge_live,
-            audio_fwd: &audio_fwd,
+            control_writer: &control_writer,
             pid: None,
-            live_stream: None,
         }
     };
     drop(lock);
-    let mut local_profile = None;
-    let mut local_listening = false;
     let mut result = Err("操作已停止或本机服务意外退出".to_string());
     if let Some(stdout) = child.stdout.take() {
         let mut reader = BufReader::new(stdout);
@@ -1270,9 +1067,6 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
                         continue;
                     };
                     match msg["event"].as_str() {
-                        Some("journal") => {
-                            journal::append(&journal_id, msg["row"].clone());
-                        }
                         Some("voice_model_progress") if op == "voice_profile" => {
                             let _ = app.emit_to("main", "voice-model-progress", &msg);
                         }
@@ -1281,25 +1075,6 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
                         }
                         Some("update_progress") if op == "update_download" => {
                             let _ = app.emit_to("main", "update-progress", &msg);
-                        }
-                        Some("live_account") if op == "live" => {
-                            local_profile = Some(session_host::RaixisProfile::from_bridge_value(&msg));
-                        }
-                        Some("live") if op == "live" => {
-                            if msg["kind"] == "state" {
-                                local_listening = msg["on"] == true;
-                            } else if msg["kind"] == "audio_paused" {
-                                local_listening = msg["paused"] == false;
-                            }
-                            if let Some(stage) = funnel::Stage::local_live(&msg, local_listening) {
-                                let mode = req["mode"].as_str().unwrap_or("");
-                                let profile = local_profile.as_ref();
-                                if stage == funnel::Stage::Permissions {
-                                    funnel::report(&app, profile, "raixis", funnel::Stage::Share, mode);
-                                }
-                                funnel::report(&app, profile, "raixis", stage, mode);
-                            }
-                            let _ = app.emit_to("island", "live", &msg);
                         }
                         Some("draw") => {
                             let ev = &msg["drawing"];
@@ -1333,23 +1108,8 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     if status != Some(0) || result.is_err() {
         log_bridge_note("WARNING", "bridge_exit", Some(op), None, status.map(i64::from));
     }
-    journal::append(
-        &journal_id,
-        json!({"event":"bridge_exit","exit_code":status,"ok":result.is_ok()}),
-    );
     drop(_running_guard);
-    if op == "live" {
-        let _ = app.emit_to("main", "memory-changed", ());
-        app.state::<session_host::SessionHost>().invalidate_raixis_profile();
-    }
     if op == "recharge" && result.is_ok() {
-        app.state::<session_host::SessionHost>().invalidate_raixis_profile();
-    }
-    if matches!(op, "task" | "voice")
-        && result
-            .as_ref()
-            .is_err_and(|e| session_host::is_auth_or_billing_error(e))
-    {
         app.state::<session_host::SessionHost>().invalidate_raixis_profile();
     }
     if op == "memory"
@@ -1379,6 +1139,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         if op == "login" {
             app.state::<session_host::SessionHost>().disconnect();
             app.state::<brain_manager::BrainManager>().stop_resident();
+            bring_main_to_front_after_login(&app);
         }
     }
     if op == "logout" && result.is_ok() {
@@ -1403,31 +1164,26 @@ fn journal_enabled() -> bool {
 }
 
 #[tauri::command]
-fn voice_played(app: AppHandle, window: WebviewWindow, stream: String) {
-    if window.label() == "island" && stream.len() == 36 {
-        notify(&app, json!({"stream":stream,"played":true}));
-    }
-}
-
-#[tauri::command]
 async fn live_pcm(app: AppHandle, window: WebviewWindow, stream: String, pcm: String) -> Result<(), String> {
     if window.label() != "island" || stream.len() != 36 {
         return Err("实时音频格式不符".into());
     }
     let raw = decode_base64_pcm(&pcm).ok_or("实时音频格式不符")?;
-    if !app
-        .state::<session_host::SessionHost>()
-        .push_live_pcm20ms(&stream, &raw)
-        && app.state::<BridgeLiveStream>().matches(&stream)
-    {
-        app.state::<BridgeAudioForwarder>().push_pcm20ms(&app, &stream, &raw);
-    }
+    app.state::<session_host::SessionHost>()
+        .push_live_pcm20ms(&stream, &raw);
     Ok(())
 }
 
 fn decode_base64_pcm(input: &str) -> Option<Vec<u8>> {
     // A single 960-byte frame encodes without padding.
     if input.len() != freefall_windows::audio::LIVE_PACKET_BYTES / 3 * 4 || input.contains('=') {
+        return None;
+    }
+    decode_pcm(input)
+}
+
+fn decode_pcm(input: &str) -> Option<Vec<u8>> {
+    if input.len() > 1_920_000 || input.trim_end_matches('=').contains('=') || input.ends_with("===") {
         return None;
     }
     let val = |b: u8| -> Option<u32> {
@@ -1468,17 +1224,7 @@ async fn live_audio(app: AppHandle, window: WebviewWindow, stream: String, activ
     }
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<session_host::SessionHost>();
-        if host.has_live_stream(&stream) {
-            host.set_live_audio(stream, active)
-        } else if app.state::<BridgeLiveStream>().matches(&stream) {
-            if !active {
-                app.state::<BridgeAudioForwarder>().clear();
-            }
-            notify(&app, json!({"stream": stream, "live_audio": active}));
-            Ok(())
-        } else {
-            host.set_live_audio(stream, active)
-        }
+        host.set_live_audio(stream, active)
     })
     .await
     .map_err(|_| "实时语音控制失败".to_string())?
@@ -1498,29 +1244,35 @@ async fn live_text(app: AppHandle, window: WebviewWindow, stream: String, text: 
     let payload = trimmed.to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<session_host::SessionHost>();
-        if host.has_live_stream(&stream) {
-            host.send_live_text(stream, payload)
-        } else if app.state::<BridgeLiveStream>().matches(&stream) {
-            notify(&app, json!({"stream": stream, "text": payload}));
-            Ok(())
-        } else {
-            host.send_live_text(stream, payload)
-        }
+        host.send_live_text(stream, payload)
     })
     .await
     .map_err(|_| "实时文本传输失败".to_string())?
 }
 
 #[tauri::command]
-async fn native_mic_devices(app: AppHandle, window: WebviewWindow) -> Result<Vec<Value>, String> {
+async fn native_mic_devices(
+    app: AppHandle,
+    window: WebviewWindow,
+    device_id: Option<String>,
+    device_label: Option<String>,
+) -> Result<Vec<Value>, String> {
     if !matches!(window.label(), "main" | "island") {
         return Err("拒绝请求".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let devices = app.state::<native_audio::NativeAudioService>().list_devices()?;
+        let selected = if device_id.as_deref().is_some_and(|id| !id.is_empty()) {
+            freefall_windows::audio::match_device(&devices, device_id.as_deref(), device_label.as_deref())
+        } else {
+            devices.iter().find(|d| d.is_default)
+        };
         Ok(devices
-            .into_iter()
-            .map(|d| json!({"id": d.id, "name": d.name, "isDefault": d.is_default}))
+            .iter()
+            .map(|d| {
+                json!({"id": d.id, "name": d.name, "isDefault": d.is_default,
+                "selected": selected.is_some_and(|s| s.id == d.id)})
+            })
             .collect())
     })
     .await
@@ -1573,15 +1325,9 @@ async fn native_mic_start(
             {
                 return;
             }
-            if !app_pkt
+            app_pkt
                 .state::<session_host::SessionHost>()
-                .push_live_pcm20ms(sid, &pcm)
-                && app_pkt.state::<BridgeLiveStream>().matches(sid)
-            {
-                app_pkt
-                    .state::<BridgeAudioForwarder>()
-                    .push_pcm20ms(&app_pkt, sid, &pcm);
-            }
+                .push_live_pcm20ms(sid, &pcm);
             let elapsed_ms = started_at.elapsed().as_millis() as u64;
             let prev = last_emit.load(Ordering::Relaxed);
             if elapsed_ms.saturating_sub(prev) >= 85 {
@@ -1633,9 +1379,6 @@ fn native_mic_gate(app: AppHandle, window: WebviewWindow, stream: String, open: 
         && current.as_deref() == Some(stream.as_str())
     {
         gate.open.store(open, Ordering::Release);
-        if !open {
-            app.state::<BridgeAudioForwarder>().clear();
-        }
     }
 }
 
@@ -1652,7 +1395,6 @@ async fn native_mic_stop(app: AppHandle, window: WebviewWindow, stream: Option<S
                 gate.open.store(false, Ordering::Release);
                 *current = None;
             }
-            app.state::<BridgeAudioForwarder>().clear();
         }
         app.state::<native_audio::NativeAudioService>().stop(stream.as_deref());
     })
@@ -1864,7 +1606,8 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
 async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Value, String> {
     if !matches!(window.label(), "main" | "island")
         || (req["op"].as_str().is_some_and(key_operation) && window.label() != "main")
-        || (req["op"] == "live" && (window.label() != "island" || !window.is_visible().unwrap_or(false)))
+        || (matches!(req["op"].as_str(), Some("voice" | "live"))
+            && (window.label() != "island" || !window.is_visible().unwrap_or(false)))
         || (req["op"] == "task"
             && (window.label() != "island"
                 || !window.is_visible().unwrap_or(false)
@@ -1879,6 +1622,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
                     | "recharge"
                     | "logout"
                     | "voice_profile"
+                    | "mic_profile"
                     | "notes"
                     | "speaker"
                     | "asr_model"
@@ -1900,7 +1644,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
         funnel::report(&app, profile.as_ref(), "raixis", funnel::Stage::Share, mode);
         return Ok(Value::Null);
     }
-    let reservation = if req["op"] == "task" || (req["op"] == "live" && !live_uses_bridge(&req)) {
+    let reservation = if matches!(req["op"].as_str(), Some("task" | "voice" | "live")) {
         Some(app.state::<session_host::SessionHost>().reserve(app.clone())?)
     } else {
         None
@@ -1939,8 +1683,7 @@ fn main() {
         .manage(funnel::Funnel::default())
         .manage(ActiveChild::default())
         .manage(ChildJobState(child_job))
-        .manage(BridgeLiveStream::default())
-        .manage(BridgeAudioForwarder::default())
+        .manage(BridgeControlWriter::default())
         .manage(brain_manager)
         .manage(OverlayVisibility::default())
         .manage(overlay_service.clone())
@@ -1986,7 +1729,6 @@ fn main() {
             native_mic_start,
             native_mic_gate,
             native_mic_stop,
-            voice_played
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -2172,150 +1914,17 @@ mod shell_tests {
     }
 
     #[test]
-    fn local_live_routes_to_bridge_and_repacketizes_20ms_frames_to_2732_b64() {
-        assert!(live_uses_bridge(&json!({"op": "live", "speech": "local-live"})));
-        assert!(live_uses_bridge(&json!({"op": "live", "speech": " local-live "})));
-        assert!(!live_uses_bridge(&json!({"op": "live", "speech": "raixis-live"})));
-        assert!(!live_uses_bridge(&json!({"op": "live"})));
-
-        let mut q = BridgeAudioQueue::default();
-        let frame20ms = vec![0x42u8; freefall_windows::audio::LIVE_PACKET_BYTES];
-        // 2 * 960 = 1920 < 2048 -> 0 emitted; 3rd 960 = 2880 -> 1 emitted (2048 B -> 2732 b64 chars), 832 B left.
-        assert_eq!(q.push_pcm("s1", &frame20ms), 0);
-        assert_eq!(q.push_pcm("s1", &frame20ms), 0);
-        assert_eq!(q.push_pcm("s1", &frame20ms), 1);
-        let (_, stream_id, line) = q.frames.pop_front().unwrap();
-        assert_eq!(stream_id, "s1");
-        let parsed: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(parsed["stream"], "s1");
-        let b64 = parsed["pcm"].as_str().unwrap();
-        assert_eq!(b64.len(), freefall_windows::audio::PACKET_BASE64_LEN);
-        assert!(b64.ends_with('='));
-    }
-
-    #[test]
-    fn bridge_audio_forwarder_delivers_webview_frames_when_native_mic_gate_is_closed() {
-        let gate = NativeMicGate::default();
-        assert!(!gate.open.load(Ordering::Acquire));
-
-        let bridge_live = BridgeLiveStream::default();
-        bridge_live.set("stream-webview-1".into());
-        let queue = Arc::new((Mutex::new(BridgeAudioQueue::default()), Condvar::new()));
-        let delivered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-
-        let q_worker = Arc::clone(&queue);
-        let live_worker = bridge_live.clone();
-        let sink = Arc::clone(&delivered);
-        let handle = std::thread::spawn(move || {
-            run_bridge_audio_worker(q_worker, live_worker, move |line| {
-                sink.lock().unwrap().push(line.to_string());
-            });
-        });
-
-        let frame20ms = vec![0x2Au8; freefall_windows::audio::LIVE_PACKET_BYTES];
-        {
-            let (lock, cv) = &*queue;
-            let mut q = lock.lock().unwrap();
-            // Matching active WebView stream (3 x 960 B -> 1 x 2048 B packet) must be forwarded
-            // even though `NativeMicGate.open == false`.
-            q.push_pcm("stream-webview-1", &frame20ms);
-            q.push_pcm("stream-webview-1", &frame20ms);
-            q.push_pcm("stream-webview-1", &frame20ms);
-            // Non-matching stream must be dropped by `BridgeLiveStream::matches`.
-            q.push_pcm("stream-other", &frame20ms);
-            q.push_pcm("stream-other", &frame20ms);
-            q.push_pcm("stream-other", &frame20ms);
-            cv.notify_all();
+    fn settings_pipe_is_bounded_and_discards_previous_session_controls() {
+        let mut q = BridgeControlQueue::default();
+        assert_eq!(q.push_control("stale".into()), (false, false));
+        q.activate_session();
+        for n in 0..=BRIDGE_CONTROL_QUEUE_CAP {
+            assert_eq!(q.push_control(n.to_string()), (true, n == BRIDGE_CONTROL_QUEUE_CAP));
         }
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while delivered.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        {
-            let (lock, cv) = &*queue;
-            let mut q = lock.lock().unwrap();
-            q.closed = true;
-            let _ = q.clear_and_take_dropped();
-            cv.notify_all();
-        }
-        handle.join().unwrap();
-
-        let lines = delivered.lock().unwrap();
-        assert_eq!(lines.len(), 1);
-        let parsed: Value = serde_json::from_str(&lines[0]).unwrap();
-        assert_eq!(parsed["stream"], "stream-webview-1");
-        assert_eq!(
-            parsed["pcm"].as_str().unwrap().len(),
-            freefall_windows::audio::PACKET_BASE64_LEN
-        );
-    }
-
-    #[test]
-    fn bridge_stdin_writer_prioritizes_control_lines_over_audio_and_never_blocks_on_overflow() {
-        let bridge_live = BridgeLiveStream::default();
-        bridge_live.set("stream-1".into());
-        let queue = Arc::new((Mutex::new(BridgeAudioQueue::default()), Condvar::new()));
-        let delivered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-
-        let frame20ms = vec![0x33u8; freefall_windows::audio::LIVE_PACKET_BYTES];
-        {
-            let (lock, _) = &*queue;
-            let mut q = lock.lock().unwrap();
-            // Inactive session drops control lines immediately.
-            assert_eq!(q.push_control(r#"{"draw":"ignored"}"#.into()), (false, false));
-            q.activate_session();
-            // Fill audio queue first, then enqueue control line.
-            for _ in 0..6 {
-                q.push_pcm("stream-1", &frame20ms);
-            }
-            assert_eq!(q.push_control(r#"{"draw":"d1","ok":true}"#.into()), (true, false));
-            // Overflow control queue cleanly without blocking.
-            for idx in 0..BRIDGE_CONTROL_QUEUE_CAP {
-                let (enq, _) = q.push_control(format!(r#"{{"draw":"c{idx}"}}"#));
-                assert!(enq);
-            }
-            assert_eq!(q.control_lines.len(), BRIDGE_CONTROL_QUEUE_CAP);
-            assert!(q.control_dropped >= 1);
-            // Reset and verify strict priority ordering: control before audio.
-            q.activate_session();
-            q.push_pcm("stream-1", &frame20ms);
-            q.push_pcm("stream-1", &frame20ms);
-            q.push_pcm("stream-1", &frame20ms);
-            assert_eq!(q.push_control(r#"{"draw":"priority","ok":true}"#.into()), (true, false));
-        }
-
-        let q_worker = Arc::clone(&queue);
-        let live_worker = bridge_live.clone();
-        let sink = Arc::clone(&delivered);
-        let handle = std::thread::spawn(move || {
-            run_bridge_audio_worker(q_worker, live_worker, move |line| {
-                sink.lock().unwrap().push(line.to_string());
-            });
-        });
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while delivered.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        {
-            let (lock, cv) = &*queue;
-            let mut q = lock.lock().unwrap();
-            q.closed = true;
-            let _ = q.deactivate_session();
-            cv.notify_all();
-        }
-        handle.join().unwrap();
-
-        let lines = delivered.lock().unwrap();
-        assert_eq!(lines.len(), 2);
-        let first: Value = serde_json::from_str(&lines[0]).unwrap();
-        let second: Value = serde_json::from_str(&lines[1]).unwrap();
-        assert_eq!(first["draw"], "priority");
-        assert_eq!(second["stream"], "stream-1");
-        assert!(second["pcm"].is_string());
+        assert_eq!(q.next_control().as_deref(), Some("1"));
+        assert_eq!(q.deactivate_session(), 1);
+        q.activate_session();
+        assert!(q.next_control().is_none());
     }
 
     #[test]

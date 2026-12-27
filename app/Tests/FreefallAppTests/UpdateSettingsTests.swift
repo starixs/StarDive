@@ -309,6 +309,7 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
     let signer = ThreadCheckingSigner()
     let installer = UpdateInstaller(profile: profile, signatures: signer)
     let u = UpdateController(state: state, appURL: running, current: "0.2.0", installer: installer)
+    u.bundleRegistrar = { _ in }
 
     let relaunchedOnMain = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
         u.relauncher = { cont.resume(returning: Thread.isMainThread) }
@@ -403,4 +404,138 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
     #expect(busyStartup.cgImage != nil)
     let busyAbout = ImageRenderer(content: settings.about.frame(width: 560).environment(\.onboardingStatic, true))
     #expect(busyAbout.cgImage != nil)
+}
+
+@MainActor
+@Test func updateRelaunchRegistersBundleAndColdOpensNewInstance() throws {
+    let args = UpdateController.relaunchArguments(pid: 4242, appPath: "/Applications/StarDive.app")
+    #expect(args.count == 5)
+    #expect(args[0] == "-c")
+    #expect(args[1].contains("/usr/bin/open -n \"$2\""))
+    #expect(args[3] == "4242")
+    #expect(args[4] == "/Applications/StarDive.app")
+
+    let appURL = URL(fileURLWithPath: "/Applications/StarDive.app")
+    #expect(UpdateController.shouldRegisterBundle(
+        url: appURL,
+        hostBundleURL: appURL,
+        processName: "StarDive",
+        environment: [:]
+    ))
+    // Never register from Swift Testing / XCTest / CLI hosts or skip-guarded runs.
+    #expect(!UpdateController.shouldRegisterBundle(
+        url: appURL,
+        hostBundleURL: URL(fileURLWithPath: "/Library/Developer/CommandLineTools/usr/bin"),
+        processName: "swiftpm-testing-helper",
+        environment: [:]
+    ))
+    #expect(!UpdateController.shouldRegisterBundle(
+        url: appURL,
+        hostBundleURL: appURL,
+        processName: "swiftpm-testing-helper",
+        environment: [:]
+    ))
+    #expect(!UpdateController.shouldRegisterBundle(
+        url: appURL,
+        hostBundleURL: appURL,
+        processName: "StarDive",
+        environment: ["XCTestConfigurationFilePath": "/tmp/test.xctestconfiguration"]
+    ))
+    #expect(!UpdateController.shouldRegisterBundle(
+        url: appURL,
+        hostBundleURL: appURL,
+        processName: "StarDive",
+        environment: ["XCTestBundlePath": "/tmp/Tests.xctest"]
+    ))
+    #expect(!UpdateController.shouldRegisterBundle(
+        url: appURL,
+        hostBundleURL: appURL,
+        processName: "StarDive",
+        environment: [AppInstallGuard.skipEnvKey: "1"]
+    ))
+    #expect(!UpdateController.shouldRegisterBundle(
+        url: URL(fileURLWithPath: "/usr/local/bin/StarDive"),
+        hostBundleURL: appURL,
+        processName: "StarDive",
+        environment: [:]
+    ))
+
+    let suite = "com.starixs.StarDive.update-relaunch-register-tests"
+    guard let store = UserDefaults(suiteName: suite) else { return }
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    let u = UpdateController(state: AppState(store: store), appURL: appURL, current: "0.0.27")
+    var events: [String] = []
+    u.bundleRegistrar = { url in events.append("register:\(url.path)") }
+    u.relauncher = { events.append("relaunch") }
+    u.relaunch()
+    #expect(events == ["register:/Applications/StarDive.app", "relaunch"])
+}
+
+@MainActor
+@Test func moveToApplicationsReplacesExistingBundleDirectlyWithoutExtraCopies() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("ff-install-replace-\(UUID().uuidString.prefix(8))")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let apps = root.appendingPathComponent("Applications")
+    let dmgV1 = root.appendingPathComponent("v1/StarDive.app")
+    let dmgV2 = root.appendingPathComponent("v2/StarDive.app")
+    let target = apps.appendingPathComponent("StarDive.app")
+
+    func makeBundle(at url: URL, version: String) throws {
+        try FileManager.default.createDirectory(at: url.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        let plist: [String: Any] = ["CFBundleIdentifier": "com.starixs.StarDive",
+                                    "CFBundleShortVersionString": version,
+                                    "CFBundleExecutable": "StarDive",
+                                    "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: url.appendingPathComponent("Contents/Info.plist"))
+    }
+    func setQuarantine(_ path: String) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        p.arguments = ["-w", "com.apple.quarantine", "0081;00000000;Safari;", path]
+        try p.run()
+        p.waitUntilExit()
+        try #require(p.terminationStatus == 0)
+    }
+    func hasQuarantine(_ path: String) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        p.arguments = ["-p", "com.apple.quarantine", path]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+    try makeBundle(at: dmgV1, version: "0.0.26")
+    try makeBundle(at: dmgV2, version: "0.0.27")
+
+    // Fresh install
+    try AppInstallLifecycle.installStagedBundle(from: dmgV1, to: target)
+    #expect(UpdateInstaller.bundleInfo(target).version == "0.0.26")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+
+    // Replace existing quarantined bundle directly without restoring old quarantine or leaving copies
+    try setQuarantine(target.path)
+    #expect(hasQuarantine(target.path))
+    try AppInstallLifecycle.installStagedBundle(from: dmgV2, to: target)
+    #expect(UpdateInstaller.bundleInfo(target).version == "0.0.27")
+    #expect(!hasQuarantine(target.path))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+
+    // Copy failure preserves existing installed bundle and leaves no staging directory
+    #expect(throws: Error.self) {
+        try AppInstallLifecycle.installStagedBundle(from: root.appendingPathComponent("missing/StarDive.app"), to: target)
+    }
+    #expect(UpdateInstaller.bundleInfo(target).version == "0.0.27")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+
+    // Replace a dangling/broken symlink cleanly at target
+    try FileManager.default.removeItem(at: target)
+    try FileManager.default.createSymbolicLink(at: target, withDestinationURL: root.appendingPathComponent("nonexistent/Old.app"))
+    try AppInstallLifecycle.installStagedBundle(from: dmgV2, to: target)
+    #expect(UpdateInstaller.bundleInfo(target).version == "0.0.27")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
 }

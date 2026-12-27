@@ -79,6 +79,8 @@ pub struct InputAudioEnd {
     pub pointer: Option<Point>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcribe_only: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -672,6 +674,8 @@ pub struct LiveTranscript {
     pub confirm_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_seq: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

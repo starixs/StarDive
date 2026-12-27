@@ -1471,8 +1471,10 @@ final class AppState: ObservableObject {
     @Published var raixisSigningOut = false
     private var raixisSignInCancel: (() -> Void)?
     @Published private var raixisRefreshCancel: (() -> Void)?
+    @Published private var raixisRechargeCancel: (() -> Void)?
     @Published private(set) var creditRefreshFailed = false
     var refreshingRaixisAccount: Bool { raixisRefreshCancel != nil }
+    var openingRaixisRecharge: Bool { raixisRechargeCancel != nil }
     var lowCreditProfile: RaixisAccount.Profile? {
         guard case .signedIn(let profile) = raixisStatus,
               profile.hasLowCredits else { return nil }
@@ -1489,6 +1491,8 @@ final class AppState: ObservableObject {
         arguments, timeout, done in
         AppState.runBrainTool(arguments: arguments, timeout: timeout, done: done)
     }
+    /// Brings StarDive back to the front once browser sign-in succeeds; wired by AppDelegate.
+    var activateAfterRaixisSignIn: () -> Void = {}
     /// Runs `stardive feedback --stdin --json` with a UTF-8 JSON payload on stdin; replaced in tests.
     lazy var runRaixisFeedbackCLI: ([String], Data, TimeInterval, @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void = {
         arguments, stdin, timeout, done in
@@ -4432,6 +4436,9 @@ final class AppState: ObservableObject {
                     && self.session == nil && !self.brainIsRunning() {
                     self.connect()
                 }
+                if self.testRun == nil {
+                    self.activateAfterRaixisSignIn()
+                }
                 return
             }
             if timedOut {
@@ -4464,6 +4471,31 @@ final class AppState: ObservableObject {
         raixisRefreshCancel = nil
     }
 
+    /// Requests a short-lived one-time web handoff URL via `stardive recharge-url --json`
+    /// so the user lands directly on the StarDive recharge page already signed in; falls
+    /// back silently to `fallback` on any error or timeout.
+    func openRaixisRecharge(fallback: URL) {
+        guard !raixisSigningOut, raixisRechargeCancel == nil else { return }
+        let safeFallback = RaixisAccount.validatedRechargeURL(fallback.absoluteString)
+        var finished = false
+        let cancel = runRaixisCLI(
+            ["recharge-url", "--json", "--fallback-url", safeFallback.absoluteString],
+            5
+        ) { [weak self] code, stdout, _, timedOut in
+            finished = true
+            guard let self else { return }
+            self.raixisRechargeCancel = nil
+            guard !self.raixisSigningOut else { return }
+            let target = (!timedOut && code == 0)
+                ? RaixisAccount.parseRechargeURL(stdout, fallback: safeFallback)
+                : safeFallback
+            _ = self.openExternalURL(target)
+        }
+        if !finished {
+            raixisRechargeCancel = cancel
+        }
+    }
+
     /// Signs out via `stardive logout --json` and stops any active Raixis brain/session/reconnect.
     func signOutRaixis() {
         guard !raixisSigningOut else { return }
@@ -4471,6 +4503,8 @@ final class AppState: ObservableObject {
         raixisSignInCancel = nil
         raixisRefreshCancel?()
         raixisRefreshCancel = nil
+        raixisRechargeCancel?()
+        raixisRechargeCancel = nil
         let token = UUID()
         raixisOpToken = token
         raixisSigningOut = true

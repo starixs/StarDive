@@ -1892,6 +1892,14 @@ def build_parser() -> argparse.ArgumentParser:
     whoami.add_argument("--json", action="store_true", help="machine-readable JSON output")
     whoami.set_defaults(func=cmd_whoami)
 
+    recharge_url_p = sub.add_parser(
+        "recharge-url",
+        help="request a short-lived one-time web handoff URL for StarDive credits recharge",
+    )
+    recharge_url_p.add_argument("--fallback-url", default=None, help="optional validated fallback recharge URL")
+    recharge_url_p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    recharge_url_p.set_defaults(func=cmd_recharge_url)
+
     feedback = sub.add_parser("feedback", help="submit feedback to Raixis (reads JSON payload from stdin with --stdin)")
     feedback.add_argument("--stdin", action="store_true", help="read a JSON payload object from stdin")
     feedback.add_argument("--category", default="functional", help="feedback category")
@@ -2723,6 +2731,17 @@ def cmd_whoami(args) -> int:
         print(json.dumps({**account, "ok": True, "authenticated": True}, ensure_ascii=True))
         return 0
     _print_raixis_account(account)
+    return 0
+
+
+def cmd_recharge_url(args) -> int:
+    from freefall import raixis_auth
+
+    url = raixis_auth.request_recharge_url(fallback_url=getattr(args, "fallback_url", None))
+    if args.json:
+        print(json.dumps({"ok": True, "url": url}, ensure_ascii=True))
+        return 0
+    print(url)
     return 0
 
 

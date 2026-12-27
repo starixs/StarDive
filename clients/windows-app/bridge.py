@@ -1872,15 +1872,11 @@ class Task:
             if (
                 not island
                 or route[0] != "raixis"
-                or route[1] not in ("raixis-live", "local-live")
+                or route[1] != "raixis-live"
                 or req.get("mode") not in ("drive", "background")
                 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(req.get("stream")))
             ):
                 raise Failure("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台或后台模式。")
-            if is_official_build() and route[1] != "raixis-live":
-                raise Failure("官方发行版仅支持星图锐识实时语音。")
-            if req["speech"] == "local-live":
-                local_model(req)
             self.live_id = req["stream"]
             self.reply_voice = False
             req = dict(req, provider="raixis", text="Raixis-Live")
@@ -2018,8 +2014,6 @@ class Task:
             if speaker == "saved" and not default_windows_profile_path().is_file():
                 raise Failure("请先在语音设置里录入声纹，或改为仅本次通话。")
             env["STARDIVE_SPEAKER"] = speaker
-            if req.get("speech") == "local-live":
-                env["STARDIVE_WINDOWS_ASR"] = local_model(req)
         options = dict(creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.PIPE, stderr=sp.DEVNULL)
         emit("status", text="正在连接本机服务")
         previous = None
@@ -2212,10 +2206,10 @@ def run(req, extra=b""):
     if op == "recharge":
         from freefall import raixis_auth
 
-        # Do not accept a URL from the WebView. Use the Mac account page and
-        # its HTTPS Raixis host restriction for server-provided links.
-        profile = raixis_auth.fetch_account()
-        url = profile.get("recharge_url")
+        # Do not accept a URL from the WebView. Request a short-lived single-use
+        # handoff URL from Raixis (with silent fallback to the standard recharge page)
+        # and enforce the HTTPS Raixis host restriction before opening the browser.
+        url = raixis_auth.request_recharge_url()
         if not isinstance(url, str) or not re.fullmatch(
             r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*raixis\.com(?:\:443)?(?:/[^\s\\]*)?", url, re.I | re.ASCII
         ):
@@ -2266,6 +2260,8 @@ def run(req, extra=b""):
             raise
         except (OSError, ValueError, RuntimeError):
             raise Failure("声纹操作失败。录入时请单独连续说话至少 4 秒，并检查本机模型。") from None
+    if op == "mic_profile":
+        return _mic_profile(req)
     if op == "voice_profile":
         try:
             action = req.get("action")
@@ -3005,6 +3001,68 @@ def fetch_feedback_qr(req, *, cache_path=None, fetcher=None):
     return dict(ok=True, source="bundled", dataUrl="")
 
 
+def _mic_uid(req):
+    uid = req.get("micProfile", "default")
+    if not isinstance(uid, str) or not re.fullmatch(r"default|[0-9a-f]{64}", uid):
+        raise Failure("麦克风标识无效，请重新选择设备。")
+    return uid
+
+
+def _mic_profile(req):
+    """Local capture only. Never forward samples to a provider or the runtime journal."""
+    from freefall.audio.mic_calibration import MicProfileStore, analyze_calibration
+
+    uid = _mic_uid(req)
+    store = MicProfileStore()
+    action = req.get("action")
+    if action == "set-mode":
+        mode = req.get("mode")
+        if mode not in ("auto", "quiet", "nearfield"):
+            raise Failure("请选择有效的收音灵敏度。")
+        store.set_mode(uid, mode)
+    elif action == "delete":
+        store.delete_profile(uid)
+    elif action == "calibrate":
+        from freefall.audio.silero import SileroDetector
+        from freefall.live.base import resample_pcm16
+
+        raw = req.get("pcm")
+        if not isinstance(raw, str) or len(raw) != 13 * 48000 * 4 // 3:
+            raise Failure("录音不完整，请重新校准。")
+        try:
+            pcm = base64.b64decode(raw, validate=True)
+            if len(pcm) != 13 * 48000:
+                raise ValueError
+        except ValueError:
+            raise Failure("校准录音无效，请重试。") from None
+        speech = pcm[3 * 48000 :]
+        try:
+            vad = SileroDetector(require_firered=True)
+            if not vad.available or vad.backend != "firered":
+                raise Failure("语音检测模型未就绪，请先准备模型。")
+            analysis = analyze_calibration(
+                resample_pcm16(pcm[: 3 * 48000], 24000, 16000),
+                resample_pcm16(speech, 24000, 16000),
+                vad=vad,
+            )
+        except ValueError:
+            raise Failure("有效人声不足，请靠近麦克风自然朗读。") from None
+        except RuntimeError:
+            raise Failure("语音检测失败，请检查本机语音模型。") from None
+        store.save_calibration(uid, "", analysis)
+        if req.get("updateSpeaker") is True:
+            # Only use already installed models. Updating a template never opts the user in.
+            if not _windows_voice_models_ready():
+                raise Failure("麦克风已校准。请先下载声纹模型，再更新个人声纹。")
+            try:
+                _enroll_voice_profile(speech, enabled=_voice_profile_status()["enabled"])
+            except Failure as exc:
+                raise Failure(f"麦克风已校准，声纹未更新。{exc}") from None
+    elif action != "status":
+        raise Failure("未知麦克风设置操作。")
+    return store.status_payload(uid)
+
+
 def _voice_profile_store():
     from freefall.audio.speaker_profile import DpapiProfileBackend, SpeakerProfileStore
 
@@ -3223,12 +3281,9 @@ if __name__ == "__main__":
             private_row(
                 dict(
                     event="route",
-                    speech=route
-                    if route in ("local", "local-live", "whisper-local", "raixis", "raixis-live")
-                    else None,
+                    speech=route if route in ("local", "whisper-local", "raixis", "raixis-live") else None,
                     model=model
-                    if route in ("local", "local-live")
-                    and model in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b")
+                    if route == "local" and model in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b")
                     else None,
                 )
             )

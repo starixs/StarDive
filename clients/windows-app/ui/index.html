@@ -2,11 +2,23 @@
 <html lang="zh-CN"><head><meta charset="utf-8"><title>StarDive</title>
 <link rel="stylesheet" href="style.css"><script defer src="app.js"></script></head>
 <body id="settings">
-<aside><h2><img src="mark.png" alt="">设置</h2>
-<nav><button data-page="0">通用与快捷键</button><button data-page="1">模型与语音</button><button data-page="2">隐私与安全</button><button data-page="3">高级与关于</button><button data-page="4">任务记录</button></nav>
-<footer>桌面服务<p id="service">待命</p><button id="open">打开指令框</button><button id="sideQuit" class="regular sideQuit">退出 StarDive</button></footer></aside>
-<main><header><h1></h1><button id="stop">连按两次 <kbd>Esc</kbd> 停止任务并关麦</button></header>
-<div id="tabs"></div>
+<aside>
+<h2><img src="mark.png" alt="">设置</h2>
+<nav aria-label="设置分类">
+<button data-page="0">通用与快捷键</button>
+<button data-page="1">模型与语音</button>
+<button data-page="2">隐私与安全</button>
+<button data-page="3">高级与关于</button>
+</nav>
+<footer>
+<span id="serviceLabel">桌面服务</span>
+<p id="service" role="status">待命</p>
+<button id="sideFeedback" type="button">反馈与报障…</button>
+<button id="sideQuit" type="button">退出 StarDive</button>
+</footer>
+</aside>
+<main><header><h1></h1><button id="stop" title="立即停止任务并关麦">1 秒内连按两次 <kbd>Esc</kbd> <span>即可暂停聆听并停止任务</span></button></header>
+<div id="tabs" role="group" aria-label="设置分页"></div>
 <div id="voiceWarning" role="status" hidden><span>当前声纹不可用，请重新录制。</span><button id="repairVoice">重新录制</button></div>
 <article>
 <section>
@@ -45,7 +57,7 @@
 </section>
 <section hidden>
 <h3>唤起与输入</h3><div class="prefCard">
-<label>打开指令框<kbd>Ctrl + Shift + Space</kbd></label>
+<div class="shortcutCommand"><button id="open" type="button" class="regular">打开指令框</button><kbd>Ctrl + Shift + Space</kbd></div>
 <label>连续语音开关<button id="voiceShortcutCap" class="shortcutCapBtn" type="button" title="点击修改快捷键">左 Shift + Z</button></label>
 <p id="voiceShortcutNote" class="shortcutNote" role="status" hidden></p>
 </div><h3>结束本轮</h3><div class="prefCard">
@@ -105,47 +117,88 @@
 </div></div>
 <button class="row" data-jump="3">语音设置<span>选择对话方式　〉</span></button>
 </section>
-<section hidden>
-<h3>语音输入</h3>
-<div class="prefCard">
+<section id="voicePreferences" hidden>
+<div class="voiceGroup">
+<h3 data-symbol="mic">声音输入</h3>
+<div class="voiceCard">
 <p id="journalNotice" hidden>本机诊断版记录转写、操作与回复的时间，不保存对话正文、录音或截图。</p>
 <label>麦克风<select id="micDevice"><option value="">系统默认</option></select></label>
 <p id="micHint" role="status"></p>
-<label id="speechService">语音服务<select id="speech"><option value="local">本机识别</option><option value="whisper-local">本机 Whisper 服务</option><option value="raixis">星图锐识 · 云端转写</option></select></label>
-<label id="speechModeRow">交互方式<select id="speechMode"><option value="single">单次录音</option><option value="live">连续语音</option></select></label>
-<div id="localAsr" hidden>
-<label>本地语音模型<select id="asrModel"><option value="sensevoice:small">SenseVoice Small · 内置</option><option value="qwen3-asr:0.6b">千问 Qwen3-ASR 0.6B</option><option value="qwen3-asr:1.7b">千问 Qwen3-ASR 1.7B</option></select></label>
-<p id="asrStatus" role="status"></p>
-<button id="asrInstall" hidden>下载模型</button>
+<label>静默自动暂停<select id="idlePause"><option value="0">关闭</option><option value="1">1 分钟</option><option value="3">3 分钟</option><option value="5">5 分钟</option><option value="10">10 分钟</option></select></label>
+<p id="idlePauseHint">持续聆听期间连续静默达到该时长后自动暂停并关麦；正在执行中的任务将继续完成。</p>
 </div>
-<label id="languageRow"><span id="languageLabel">口语语言</span><select id="speechLanguage"><option value="">自动检测</option><option value="zh">普通话</option><option value="yue">粤语</option><option value="en">英语</option><option value="ja">日语</option><option value="ko">韩语</option></select></label>
-<p id="speechHint"></p>
 </div>
-<div id="personalVoice" class="prefCard">
-<div class="sectionHead"><h3>个人声纹（可选）</h3><span id="voiceBadge" class="badge muted">未录制 · 已关闭</span></div>
+<div class="voiceGroup" id="micCalibration">
+<h3 data-symbol="wave">收音灵敏度与校准</h3>
+<div class="voiceCard">
+<div class="micInfo"><span id="micNameCurrent">系统默认</span><span id="micBadge" class="badge muted">状态未知</span></div>
+<p id="micDiagnosis"></p>
+<div class="segments" id="micMode" role="group" aria-label="灵敏度" hidden>
+<button type="button" data-mode="quiet">安静独处</button>
+<button type="button" data-mode="auto">自动</button>
+<button type="button" data-mode="nearfield">近场抗扰</button>
+</div>
+<label id="micSyncRow" hidden><span>校准时同步更新个人声纹（不自动开启）<small>使用同一段朗读。</small></span><input id="micSync" type="checkbox"></label>
+<div class="actions">
+<button type="button" id="micCalibrate" class="regular" disabled>校准当前麦克风</button>
+<button type="button" id="micClear" class="regular" hidden>清除校准</button>
+<button type="button" id="micCancel" class="regular" hidden>取消</button>
+</div>
+<p id="micGuide">先保持环境原样 3 秒，再自然朗读 10 秒。</p>
+<p id="micResult" role="status"></p>
+</div>
+</div>
+<details id="personalVoice" class="voiceCard">
+<summary>个人声纹（可选）<span id="voiceBadge" class="badge muted">未启用</span></summary>
+<div class="voiceStack">
+<p>默认关闭。开启后，连续语音仅响应你的声音，减少旁人交谈和电视外放的干扰。声纹模板仅在本机加密保存，录入音频不上传。</p>
 <label>仅响应我的声音<input id="ownerOnly" type="checkbox"></label>
-<p>单次录音和连续语音共用声纹。录音不上传，声纹仅在本机加密保存。</p>
 <div class="actions">
 <button id="voiceRecord" type="button">录制声纹（10 秒）</button>
 <button id="voiceCancel" type="button" class="regular" hidden>取消</button>
 <button id="voiceDelete" type="button" class="regular" hidden>删除声纹</button>
 </div>
-<p id="voiceMessage" role="status"></p><button id="voiceRetry" class="regular" hidden>刷新声纹状态</button>
+<p id="voiceMessage" role="status"></p><button id="voiceRetry" class="regular" hidden>刷新状态</button>
 </div>
-<div id="gatewayVoice" hidden>
-<h3>连续语音</h3><div class="prefCard">
+</details>
+<div class="voiceGroup" id="speechService" hidden>
+<h3 data-symbol="wave">语音转文字</h3>
+<div class="voiceCard">
+<label id="languageRow">口语语言<select id="speechLanguage"><option value="">自动检测</option><option value="zh">普通话</option><option value="yue">粤语</option><option value="en">英语</option><option value="ja">日语</option><option value="ko">韩语</option></select></label>
+<label><span>使用本机 Whisper 服务<small>音频仅留本机，同时关闭连续语音。</small></span><input type="checkbox" id="voiceLocal"></label>
+<p id="whisperHint"></p>
+</div>
+</div>
+<div class="voiceGroup" id="gatewayVoice" hidden>
+<h3 data-symbol="live">连续语音</h3>
+<div class="voiceCard">
+<label id="liveChoice">使用连续语音<input id="useLive" type="checkbox"></label>
+<div id="liveKindRow" class="micInfo"><span>实时语音模型</span><span id="liveKind" class="badge"></span></div>
+<p id="speechHint"></p>
+<div id="liveOptions" class="voiceStack">
 <label>说话人校验<select id="speaker"><option value="session">仅本次通话</option><option value="saved">使用个人声纹</option><option value="off">关闭校验</option></select></label>
 <p id="speakerHint"></p>
-<label>静默自动暂停<select id="idlePause"><option value="0">关闭</option><option value="1">1 分钟</option><option value="3">3 分钟</option><option value="5">5 分钟</option><option value="10">10 分钟</option></select></label>
-<p id="idlePauseHint">静默超时后自动关麦，任务继续执行。点击小岛上的麦克风即可恢复。</p>
-</div><p id="liveDisclosure"></p>
+<button id="sessionModel" type="button" class="regular" hidden>下载声纹模型（约 68 MB）</button>
+<p id="liveDisclosure"></p>
 </div>
-<div id="voiceOutputSection">
-<h3>语音输出</h3><div class="prefCard">
+</div>
+</div>
+<div class="voiceGroup" id="localAsr" hidden>
+<h3 data-symbol="text">转写模型</h3>
+<div class="voiceCard">
+<label>识别方式<select id="speech"></select></label>
+<p id="transcriptionNote"></p>
+<div id="speechModels" class="voiceStack"></div>
+<p id="asrStatus" role="status"></p>
+</div>
+</div>
+<div class="voiceGroup" id="voiceOutputSection" hidden>
+<h3 data-symbol="speaker">朗读回复</h3>
+<div class="voiceCard">
 <label>朗读回复<input id="read" type="checkbox" aria-describedby="replyHint"></label>
 <div class="replyRow">
 <label for="voiceName">声音</label>
-<select id="voiceName"><option value="">系统默认</option></select>
+<select id="voiceName"><option value="">默认</option></select>
 <button class="regular" id="previewVoice" type="button">试听</button>
 </div>
 <div class="replyRow">
@@ -226,7 +279,7 @@
 <div id="updateProgressWrap" class="progressRow" hidden><progress id="updateProgress" max="100" value="0"></progress><span id="updateProgressText">0%</span></div>
 <p id="updateNote" role="status"></p>
 </div>
-<h3>用户反馈</h3>
+<h3 id="feedbackHeading" tabindex="-1">反馈与报障</h3>
 <div id="officialFeedbackCard" class="feedbackQrCard">
 <button class="feedbackQrBox" id="feedbackQrBox" type="button" aria-label="放大查看 StarDive 反馈群微信二维码"><img id="feedbackQrImg" src="wechat-feedback-qr.png" alt="StarDive 反馈群微信二维码"></button>
 <div class="feedbackQrBody">
@@ -264,9 +317,10 @@
 <h3>首次设置</h3><div class="prefCard">
 <label>设置向导<button class="regular" id="openOnboarding" type="button">重新打开</button></label>
 <p>可重新查看登录、个人声纹和共享范围设置。</p></div>
-<button class="regular" id="quit">退出 StarDive</button>
+<button class="regular" data-jump="7" id="showHistory">任务记录</button>
 </section>
 <section hidden>
+<button type="button" id="historyBack" class="linkBtn" data-jump="6">返回关于</button>
 <div class="historyBar">
 <input id="historySearch" type="text" placeholder="搜索任务标题、结果或共享目标" aria-label="搜索任务">
 <button class="regular" id="historyRefresh" type="button">刷新</button>

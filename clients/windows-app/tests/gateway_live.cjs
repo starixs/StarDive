@@ -5,7 +5,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try{
   for(const [isOfficial,provider,speech] of [[true,"raixis","seed"],[true,"ark","raixis-live"],
-      [true,"raixis","raixis-live"],[true,"ark","seed"],[false,"raixis","local-live"]]){
+      [true,"raixis","raixis-live"],[true,"ark","seed"],[false,"raixis","raixis-live"]]){
    const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
    const errors=[];
    page.on("pageerror",e=>errors.push(e.message));
@@ -78,7 +78,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
    await checkShape([5,5,535,75]);
    assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),16);
-   if(speech==="local-live"){
+   if(!isOfficial){
     await page.evaluate(()=>window.holdMic=true);
     await page.click("#mic",{timeout:4000});
     await page.waitForFunction(()=>!!window.grantMic);
@@ -87,7 +87,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
     assert.equal(await page.isEnabled("#mic"),true);
     assert.equal(await page.evaluate(()=>localStorage.state),"待命");
    }
-   if(provider==="raixis"&&speech==="raixis-live"){
+   if(isOfficial&&provider==="raixis"&&speech==="raixis-live"){
     await page.evaluate(()=>{window.missingMic=true;window.req=null;});
     await page.click("#mic",{timeout:4000});
     await page.waitForFunction(()=>document.querySelector("#caption").title.includes("系统默认"));
@@ -106,15 +106,14 @@ const path=require("node:path"),assert=require("node:assert/strict");
     assert.equal(await page.evaluate(()=>islandActive),true);
     assert.equal(await page.evaluate(()=>"micDevice" in req),false);
     assert.equal(await page.evaluate(()=>req.speechLanguage),isOfficial?"":"zh");
-    assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis",(!isOfficial&&speech==="local-live")?speech:"raixis-live",1]);
-    if(!isOfficial&&speech==="local-live")assert.equal(await page.evaluate(()=>req.asrModel),"qwen3-asr:1.7b");
+    assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis","raixis-live",1]);
     assert.deepEqual(await signal(),['""',"none"]);
     await page.mouse.move(0,0);
     await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);
     await page.waitForFunction(first=>getComputedStyle(document.querySelector(".orbit"),"::before").transform!==first,
       await angle(),{timeout:1500});
     await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));
-    if(speech==="local-live"){
+    if(!isOfficial){
      // Grant the cancelled permission while its replacement is listening.
      await page.evaluate(()=>{
       const late=new AudioContext().createMediaStreamDestination().stream;
@@ -292,7 +291,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
   });
   assert.deepEqual(sequence,["dismiss-ink","stop","dismiss-ink","dismiss-ink","stop"]);
    assert.deepEqual(errors,[]);
-   console.log("PASS",provider,speech,"->",speech==="local-live"?speech:"raixis-live");
+   console.log("PASS",provider,speech,"->","raixis-live");
    await page.close();
   }
   // [C-7] Dedicated native-mic regression: ambient rms=0.02 noise must NOT infinitely extend

@@ -444,6 +444,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._feedback = _ActionFeedback()
         self._encoder = ViewEncoder()
         self._pending_bytes = 0
+        self.windows_filter = None
         self._wake = WakeBuffer() if self.backend.name == RAIXIS_REALTIME else None
         self.hosted = HostedTasks(self) if self._wake else None
         self.confirmation = None
@@ -656,6 +657,9 @@ class SeedRealtimeAgent(LiveAgent):
     def pause_audio(self) -> bool:
         if not super().pause_audio():
             return False
+        if self.windows_filter is not None:
+            self._generation += 1
+            self._wake.reset()
         self._pending_bytes = 0
         discard = getattr(self.backend, "discard_input_audio", None)
         if callable(discard):
@@ -666,6 +670,8 @@ class SeedRealtimeAgent(LiveAgent):
         return True
 
     async def close(self, *, keep_task: bool = False) -> None:
+        if self.windows_filter is not None:
+            self.windows_filter.speaker.end_call()
         if self.hosted:
             self.hosted.clear()
         try:
@@ -835,7 +841,14 @@ class SeedRealtimeAgent(LiveAgent):
                 active = False
             if generation != self._generation:
                 partial.clear()
+                if self.windows_filter is not None:
+                    self.windows_filter.reset()
                 generation = self._generation
+            if self.windows_filter is not None:
+                chunk = await self.windows_filter.feed(chunk)
+                if self.closed or self._audio_paused or generation != self._generation:
+                    self.windows_filter.reset()
+                    continue
             partial.extend(chunk)
             while len(partial) >= PACKET:
                 packet = bytes(partial[:PACKET])

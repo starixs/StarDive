@@ -811,6 +811,18 @@ impl<T: Transport> Client<T> {
             .send_binary(media::encode(MediaKind::AudioIn, self.now(), seq, pcm))
     }
 
+    /// Finish a recording without authorizing a task. The user can change scope during ASR.
+    pub fn request_transcript(&mut self, model: String) -> Result<(), String> {
+        self.send(
+            ev::INPUT_AUDIO_END,
+            &brain::InputAudioEnd {
+                pointer: None,
+                discard: None,
+                transcribe_only: Some(model),
+            },
+        )
+    }
+
     /// Send `memory.set` to synchronize or revoke user memory in the resident brain.
     ///
     /// Mirrors macOS `ClientSession.setMemory(_:enabled:clear:)`:

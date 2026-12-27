@@ -167,6 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.dismissPermissionGuide = { [weak guide] in guide?.dismiss() }
         state.quitApp = { NSApp.terminate(nil) }
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
+        state.activateAfterRaixisSignIn = { [weak self] in self?.bringSignInWindowToFront() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         registerShortcuts()
         shortcutActivationObserver = NotificationCenter.default.addObserver(
@@ -238,6 +239,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windows["onboarding"]?.close()
         windows["onboarding"] = nil
         show("onboarding", resumePermissions: resumePermissions)
+    }
+
+    /// Returns focus to StarDive after browser OAuth sign-in completes.
+    func bringSignInWindowToFront() {
+        let tracked = ["onboarding", "settings", "feedback"].compactMap { windows[$0] }
+        if let front = NSApp.orderedWindows.first(where: { w in w.isVisible && tracked.contains(where: { $0 === w }) }) {
+            front.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if let mini = tracked.first(where: { $0.isMiniaturized }) {
+            mini.deminiaturize(nil)
+            mini.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if let w = NSApp.orderedWindows.first(where: { $0.canBecomeKey && $0.isVisible && $0.level == .normal })
+            ?? NSApp.windows.first(where: { $0.canBecomeKey && $0.isMiniaturized && $0.level == .normal }) {
+            if w.isMiniaturized { w.deminiaturize(nil) }
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if !state.onboarded {
+            show("onboarding")
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     /// Reopening from Dock or Spotlight may activate us before the delegate

@@ -132,7 +132,6 @@ class ArkConversation:
         self._pending_phrases = 0
         self._check_lock = asyncio.Lock()
         self.captioner = None
-        self.local_asr = None
         self._preview = None
         self._caption_seq = 0
         self._preview_samples = 0
@@ -314,17 +313,6 @@ class ArkConversation:
         )
 
     async def _recognize(self, pcm):
-        # All final audio paths, including interruptions and pending confirmations,
-        # must honor the same route. Never upload audio after a local failure.
-        if self.local_asr is not None:
-            timeline_mark("local_asr_request")
-            try:
-                text = await self.local_asr.transcribe(pcm, self.rate)
-            except (Exception, asyncio.CancelledError):
-                timeline_mark("local_asr_failed")
-                raise
-            timeline_mark("local_asr_completed")
-            return text
         return await recognize(self.backend, pcm, self.rate)
 
     async def _listen_for_decision(self, key, pcm, decision):
@@ -679,6 +667,8 @@ class ArkConversation:
 
     async def close(self, *, keep_task: bool = False):
         self.closed = True
+        if temporary := getattr(self.microphone, "session_speaker", None):
+            temporary.close()
         if keep_task:
             self.detached_job = True
             if self.job is not None and self.s.job is self.job and not self.job.done():

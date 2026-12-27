@@ -187,9 +187,11 @@
       "type": "object", "additionalProperties": false,
       "properties": {
         "pointer": {"$ref": "#/$defs/ClientState/properties/pointer"},
-        "discard": {"const": true, "description": "Drop only the current recording without transcription or a decision."}
+        "discard": {"const": true, "description": "Drop only the current recording without transcription or a decision."},
+        "transcribe_only": {"enum": ["sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b", "whisper-local", "raixis"], "description": "Owner-only Windows recording. Return the transcript without dispatching a task."}
       },
-      "examples": [{}, {"discard": true}, {"pointer": {"x": -10, "y": 32}}]
+      "if": {"required": ["transcribe_only"]}, "then": {"maxProperties": 1},
+      "examples": [{}, {"discard": true}, {"pointer": {"x": -10, "y": 32}}, {"transcribe_only": "sensevoice:small"}]
     },
     "InputTextAppend": {
       "x-events": ["input.text.append"], "x-direction": "client-to-brain", "x-swift": "InputTextAppend",
@@ -682,6 +684,7 @@
       "properties": {
         "role": {"enum": ["user", "agent"]}, "text": {"type": "string"}, "final": {"type": "boolean"},
         "confirm_id": {"type": "string", "minLength": 1},
+        "recording_seq": {"type": "integer", "minimum": 0, "maximum": 4294967295},
         "audio_seq": {"type": "integer", "minimum": 0, "maximum": 4294967295},
         "kind": {"enum": ["question"], "description": "Optional semantic marker indicating a disambiguation question awaiting user speech or click."},
         "options": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "description": "Optional concise clickable choices for a disambiguation question."},
@@ -689,6 +692,14 @@
         "acting": {"type": "boolean", "description": "Optional marker on a final user transcript emitted while the same turn is already dispatching desktop actions."}
       },
       "allOf": [
+        {
+          "if": {"required": ["recording_seq"]},
+          "then": {
+            "required": ["final", "acting"],
+            "properties": {"role": {"const": "user"}, "final": {"const": true}, "acting": {"const": false}},
+            "not": {"anyOf": [{"required": ["confirm_id"]}, {"required": ["audio_seq"]}]}
+          }
+        },
         {
           "if": {"anyOf": [{"required": ["confirm_id"]}, {"required": ["audio_seq"]}]},
           "then": {
@@ -708,6 +719,7 @@
                    {"role": "agent", "text": "要操作哪个页面？", "final": true, "kind": "question", "options": ["微信", "浏览器"]},
                    {"role": "user", "text": "打开黄金矿工", "final": true, "after_reply": true},
                    {"role": "user", "text": "打开浏览器", "final": true, "acting": true},
+                   {"role": "user", "text": "打开浏览器", "final": true, "acting": false, "recording_seq": 42},
                    {"role": "user", "text": "允许本次", "final": true, "confirm_id": "0004", "audio_seq": 73}]
     },
     "LiveActivity": {

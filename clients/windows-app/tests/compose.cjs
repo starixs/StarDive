@@ -221,7 +221,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   }
   const sample=island({...p,speech:"local"},async()=>{
     return sample.tasks.at(-1)?.op==="voice"?{text:"样例"}:{text:"任务完成"};
-  },true,media);
+  },false,media);
   const click=()=>sample.ids.mic.onclick({isTrusted:true});
   const first=click();
   await click();
@@ -258,12 +258,14 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   await click();
   await started[1].stopped;
   assert.deepEqual(sample.tasks.map(t=>t.op),["voice","task"]);
+  assert.equal(sample.tasks[0].speech,"local");
+  assert.equal(sample.tasks[0].asrModel,"sensevoice:small");
   assert.equal(sample.tasks[1].text,"样例");
   assert.equal(sample.ids.prompt.hidden,true,"voice dictation executes directly without pausing in the text editor");
   console.log("PASS pending microphone cancellation, stale permission result and direct voice execution");
 
-  // voice-toggle shortcut in non-Raixis single-shot mode uses single recording (start + stop -> voice -> task), never live.
-  {
+  // Both the shortcut and the island keep local preferences on single-shot ASR.
+  for(const [provider,speech] of [["ollama","local"],["raixis","local"],["raixis","local-live"],["raixis","whisper-local"]]){
     const startedRec=[];
     const toggleMedia={
       navigator:{mediaDevices:{getUserMedia:async()=>microphone()}},
@@ -273,18 +275,19 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       },
       Blob,btoa,OfflineAudioContext:class{async decodeAudioData(){return {getChannelData:()=>Float32Array.of(.5)};}}
     };
-    const oss=island({...p,provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"},async()=>{
+    const oss=island({...p,provider,ollamaModel:"qwen3-vl:4b-instruct",speech},async()=>{
       return oss.tasks.at(-1)?.op==="voice"?{text:"单次快捷键指令"}:{text:"完成"};
     },false,toggleMedia);
     await oss.events["voice-toggle"]();
     assert.equal(startedRec.length,1,"first voice-toggle must start single-shot MediaRecorder");
-    assert.equal(oss.tasks.length,0,"must not invoke live op on non-Raixis single-shot mode");
+    assert.equal(oss.tasks.length,0,"local transcription must not invoke Live");
     await oss.events["voice-toggle"]();
     await startedRec[0].stopped;
     assert.deepEqual(oss.tasks.map(t=>t.op),["voice","task"]);
+    assert.equal(oss.tasks[0].speech,speech==="local-live"?"local":speech);
     assert.equal(oss.tasks[1].text,"单次快捷键指令");
   }
-  console.log("PASS voice-toggle single-shot recording for non-Raixis providers");
+  console.log("PASS local voice-toggle stays single-shot, including legacy local-live");
   for(const [title,reply] of [
     ["回复",()=>Promise.resolve({text:"任务结束"})],
     ["待核对",()=>Promise.reject("已尝试提交，未核实新增消息。")]

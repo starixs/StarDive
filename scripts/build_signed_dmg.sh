@@ -47,6 +47,9 @@ if [ "$NO_NOTARIZE" = 1 ]; then
   echo "==> Preflight (Developer ID signature only, team $EXPECTED_TEAM)"
   "$HOST_PY" "$ROOT/scripts/dmg_brain.py" preflight --expected-team "$EXPECTED_TEAM" --skip-notary
 else
+  # Staple an offline notarization ticket onto StarDive.app itself (in addition
+  # to the outer DMG) so extracted/updated installs verify cleanly offline.
+  export FREEFALL_DOUBLE_NOTARIZE="${FREEFALL_DOUBLE_NOTARIZE:-1}"
   if [ -z "${FREEFALL_NOTARY_PROFILE:-}" ] && [ -z "${APPLE_KEYCHAIN_PROFILE:-}" ] \
      && [ -z "${FREEFALL_NOTARY_KEY:-}" ] && [ -z "${APPLE_API_KEY:-}" ]; then
     export FREEFALL_NOTARY_PROFILE="$DEFAULT_PROFILE"
@@ -59,6 +62,8 @@ fi
 
 if [ "$NO_NOTARIZE" = 1 ]; then
   "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM" --expected-edition official --allow-unnotarized
+elif [ "${FREEFALL_DOUBLE_NOTARIZE:-1}" = 1 ]; then
+  "$ROOT/scripts/check_dmg.sh" --require-signed --require-app-stapled --expected-team "$EXPECTED_TEAM" --expected-edition official
 else
   "$ROOT/scripts/check_dmg.sh" --require-signed --expected-team "$EXPECTED_TEAM" --expected-edition official
 fi
