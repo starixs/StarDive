@@ -1776,9 +1776,7 @@ class WireSink(Executor):
         )
         if handoff:
             item["confirm_handoff"] = True
-        ack_timeout = command_ack_timeout_s(
-            cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None
-        )
+        ack_timeout = command_ack_timeout_s(cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None)
         reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
         if handoff and reply and reply.get("ok") is False and reply.get("error") == "local_ax_guard_confirm":
             reply = await _local_review(s, item, reply, frame, step, self.stopping)

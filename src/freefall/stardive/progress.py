@@ -529,8 +529,7 @@ class TaskProgress:
             not had_failure
             and bool(statuses)
             and all(
-                s in ("stale_target", "stale_context", "skipped_roi_mutated")
-                or s.startswith("skipped_roi_mutated(")
+                s in ("stale_target", "stale_context", "skipped_roi_mutated") or s.startswith("skipped_roi_mutated(")
                 for s in statuses
             )
         )

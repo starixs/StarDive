@@ -4,7 +4,6 @@ import asyncio
 import time
 from types import SimpleNamespace as NS
 
-from PIL import Image
 
 import brain_host
 from freefall.commands import parse_line
@@ -506,9 +505,7 @@ def test_fast_lane_unconfirmed_scroll_locks_normalized_key_across_resolutions(mo
             parts = ws.commands[0]["line"].split()
             dx, dy = int(parts[3]), int(parts[4])
             f2 = _push_frame(s, 2, 1280, 800, _jpeg(1280, 800, (50, 50, 50)))
-            rcpt, ctrl = await agent._dispatch_dsl(
-                parse_dsl_line(f"scroll 500 500 {dx} {dy}"), f2, time.monotonic()
-            )
+            rcpt, ctrl = await agent._dispatch_dsl(parse_dsl_line(f"scroll 500 500 {dx} {dy}"), f2, time.monotonic())
             assert (rcpt, ctrl) == ("effect_unknown", "failed")
         finally:
             await agent.close()
