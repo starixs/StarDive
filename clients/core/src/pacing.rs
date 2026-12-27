@@ -285,7 +285,7 @@ impl FramePacer {
         let hit_action = self.action_boundary.is_some_and(|b| b.satisfied(captured));
         let hit_change = changed && self.change_boundary.is_some_and(|b| b.satisfied(captured));
         if hit_action || hit_change {
-            self.clear_satisfied_boundaries(captured);
+            self.clear_satisfied_change_boundary(captured);
             self.has_pending = false;
             self.pending_captured = None;
             return Decision::SendNow;
@@ -298,7 +298,7 @@ impl FramePacer {
 
         if changed {
             if pace_elapsed >= self.min_interval {
-                self.clear_satisfied_boundaries(captured);
+                self.clear_satisfied_change_boundary(captured);
                 self.has_pending = false;
                 self.pending_captured = None;
                 return Decision::SendNow;
@@ -313,7 +313,7 @@ impl FramePacer {
         }
 
         if sent_elapsed >= self.heartbeat && pace_elapsed >= self.min_interval {
-            self.clear_satisfied_boundaries(captured);
+            self.clear_satisfied_change_boundary(captured);
             self.has_pending = false;
             self.pending_captured = None;
             return Decision::SendNow;
@@ -341,7 +341,7 @@ impl FramePacer {
         if self.has_pending {
             if pace_elapsed >= self.min_interval {
                 let cap = later(self.pending_captured, last_captured);
-                self.clear_satisfied_boundaries(cap);
+                self.clear_satisfied_change_boundary(cap);
                 self.has_pending = false;
                 self.pending_captured = None;
                 return Decision::SendNow;
@@ -355,11 +355,12 @@ impl FramePacer {
 
         // 2) Post-action boundary satisfied by an unchanged idle window once
         //    its capture timestamp (or bounded post-action fallback) confirms
-        //    no visual change occurred after the action.
+        //    no visual change occurred after the action. Leave `action_boundary`
+        //    armed until `note_sent` confirms the actually sent frame timestamp.
         if let Some(b) = self.action_boundary
             && b.satisfied(last_captured)
         {
-            self.clear_satisfied_boundaries(last_captured);
+            self.clear_satisfied_change_boundary(last_captured);
             return Decision::SendNow;
         }
 
@@ -426,13 +427,17 @@ impl FramePacer {
         self.last_attempt = None;
     }
 
+    fn clear_satisfied_change_boundary(&mut self, captured: Option<Instant>) {
+        if self.change_boundary.is_some_and(|b| b.satisfied(captured)) {
+            self.change_boundary = None;
+        }
+    }
+
     fn clear_satisfied_boundaries(&mut self, captured: Option<Instant>) {
         if self.action_boundary.is_some_and(|b| b.satisfied(captured)) {
             self.action_boundary = None;
         }
-        if self.change_boundary.is_some_and(|b| b.satisfied(captured)) {
-            self.change_boundary = None;
-        }
+        self.clear_satisfied_change_boundary(captured);
     }
 }
 
@@ -621,6 +626,45 @@ mod tests {
 
         // Only a delivered frame strictly after `posted` clears it.
         pacer.note_sent(t0 + Duration::from_millis(100), Some(t0 + Duration::from_millis(98)));
+        assert!(!pacer.has_action_boundary());
+    }
+
+    #[test]
+    fn on_sample_and_on_idle_keep_action_boundary_armed_until_note_sent_confirms_post_action_frame() {
+        let mut pacer = FramePacer::new(Duration::from_millis(250), Duration::from_secs(1));
+        let t0 = Instant::now();
+        pacer.note_sent(t0, Some(t0));
+
+        // 1) on_sample returns SendNow, but the actual grab returns None or a stale frame:
+        //    action_boundary must remain armed until note_sent confirms captured > posted.
+        let posted = t0 + Duration::from_millis(40);
+        assert!(!pacer.note_boundary(Some(posted), true));
+        assert_eq!(
+            pacer.on_sample(
+                false,
+                t0 + Duration::from_millis(60),
+                Some(t0 + Duration::from_millis(55)),
+                false
+            ),
+            Decision::SendNow
+        );
+        assert!(pacer.has_action_boundary());
+        pacer.note_sent(t0 + Duration::from_millis(65), None);
+        assert!(pacer.has_action_boundary());
+        pacer.note_sent(t0 + Duration::from_millis(70), Some(t0 + Duration::from_millis(35)));
+        assert!(pacer.has_action_boundary());
+
+        // 2) on_idle returns SendNow for idle confirmation, yet grab returns a late pre-action frame:
+        //    action_boundary still remains armed until a strictly post-action frame is sent.
+        assert_eq!(
+            pacer.on_idle(t0 + Duration::from_millis(130), Some(t0 + Duration::from_millis(130))),
+            Decision::SendNow
+        );
+        assert!(pacer.has_action_boundary());
+        pacer.note_sent(t0 + Duration::from_millis(135), Some(t0 + Duration::from_millis(38)));
+        assert!(pacer.has_action_boundary());
+
+        pacer.note_sent(t0 + Duration::from_millis(160), Some(t0 + Duration::from_millis(155)));
         assert!(!pacer.has_action_boundary());
     }
 

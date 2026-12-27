@@ -551,6 +551,7 @@ pub fn run_with_output(
                             let decision = pacer.on_idle(now, confirmed_idle.or(captured_at));
                             if decision == PaceDecision::SendNow {
                                 pacer.note_attempt(now);
+                                let prev_cap = c.last_frame_captured_at();
                                 let sent = if confirmed_idle.is_some() {
                                     c.capture_idle_confirm()?
                                 } else {
@@ -563,8 +564,9 @@ pub fn run_with_output(
                                     return Err("desktop capture refused".into());
                                 }
                                 let done = Instant::now();
-                                pacer.note_sent(done, c.last_frame_captured_at());
-                                if !pacer.has_action_boundary() {
+                                let sent_cap = c.last_frame_captured_at();
+                                pacer.note_sent(done, sent_cap);
+                                if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
                                     action_armed_at = None;
                                 }
                                 last = done;
@@ -1024,6 +1026,7 @@ fn wait_for_task_with_live<T: Transport>(
                         .map(|_| wall_now);
                     if pacer.on_idle(wall_now, confirmed_idle.or(captured_at)) == PaceDecision::SendNow {
                         pacer.note_attempt(wall_now);
+                        let prev_cap = c.last_frame_captured_at();
                         let res = if confirmed_idle.is_some() {
                             c.capture_idle_confirm()
                         } else {
@@ -1037,8 +1040,9 @@ fn wait_for_task_with_live<T: Transport>(
                             return Err("desktop capture refused".into());
                         }
                         let done = Instant::now();
-                        pacer.note_sent(done, c.last_frame_captured_at());
-                        if !pacer.has_action_boundary() {
+                        let sent_cap = c.last_frame_captured_at();
+                        pacer.note_sent(done, sent_cap);
+                        if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
                             action_armed_at = None;
                         }
                         last_frame = elapsed();

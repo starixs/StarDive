@@ -499,35 +499,44 @@ impl Stream {
         let needs_recreate = content.Width != self.size.Width || content.Height != self.size.Height;
         match eval {
             Ok(summary) => {
-                if summary.changed || self.last.is_none() {
-                    let img = d3d.read(&texture, content);
-                    let _ = f.Close();
-                    if needs_recreate {
-                        self.pool
-                            .Recreate(&d3d.winrt, FORMAT, 2, content)
-                            .map_err(err("recreate"))?;
-                        self.size = content;
+                match frame::gpu_monitor_cache_action(
+                    summary.changed,
+                    self.last.is_some(),
+                    self.dirty,
+                    summary.max_delta,
+                ) {
+                    frame::GpuMonitorCacheAction::Readback { next_dirty } => {
+                        let img = d3d.read(&texture, content);
+                        let _ = f.Close();
+                        if needs_recreate {
+                            self.pool
+                                .Recreate(&d3d.winrt, FORMAT, 2, content)
+                                .map_err(err("recreate"))?;
+                            self.size = content;
+                        }
+                        self.last = Some(CachedFrame::new(img?, captured_at, Some(summary.clone())));
+                        self.dirty = next_dirty;
                     }
-                    self.last = Some(CachedFrame::new(img?, captured_at, Some(summary.clone())));
-                    self.dirty = true;
-                } else {
-                    // Static frame: 0 bytes of 8.3 MiB full-frame readback!
-                    // Advance cached capture instant when GPU confirmed identical pixels
-                    // on a newer WGC frame so a follow-up capture reports the verified
-                    // post-action timestamp rather than an older pre-action timestamp.
-                    if let (Some(cached), Some(fresh_at)) = (self.last.as_mut(), captured_at) {
-                        cached.captured_at = Some(cached.captured_at.map_or(fresh_at, |prev| prev.max(fresh_at)));
+                    frame::GpuMonitorCacheAction::ReuseCached { advance_timestamp } => {
+                        // Static frame: 0 bytes of 8.3 MiB full-frame readback!
+                        // Advance cached capture instant only when GPU confirmed bit-exact pixels
+                        // (`max_delta == 0`) on a clean cache so a follow-up capture never stamps
+                        // stale pixels with a newer timestamp.
+                        if advance_timestamp && let (Some(cached), Some(fresh_at)) = (self.last.as_mut(), captured_at) {
+                            cached.captured_at = Some(cached.captured_at.map_or(fresh_at, |prev| prev.max(fresh_at)));
+                        }
+                        let _ = f.Close();
+                        if needs_recreate {
+                            self.pool
+                                .Recreate(&d3d.winrt, FORMAT, 2, content)
+                                .map_err(err("recreate"))?;
+                            self.size = content;
+                        }
+                        self.dirty = false;
                     }
-                    let _ = f.Close();
-                    if needs_recreate {
-                        self.pool
-                            .Recreate(&d3d.winrt, FORMAT, 2, content)
-                            .map_err(err("recreate"))?;
-                        self.size = content;
-                    }
-                    self.dirty = false;
                 }
-                Ok(Some((summary, captured_at)))
+                let reported_cap = self.last.as_ref().and_then(|c| c.captured_at);
+                Ok(Some((summary, reported_cap)))
             }
             Err(gpu_err) => {
                 // Read back CPU BGRA before releasing the WGC frame so caller can

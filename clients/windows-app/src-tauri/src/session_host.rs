@@ -2825,14 +2825,16 @@ fn step_frame_pacer(
                     .map(|_| now);
                 if pacer.on_idle(now, confirmed_idle.or(captured_at)) == PaceDecision::SendNow {
                     pacer.note_attempt(now);
+                    let prev_cap = client.last_frame_captured_at();
                     let _ = if confirmed_idle.is_some() {
                         client.capture_idle_confirm()?
                     } else {
                         client.capture_once()?
                     };
                     let done = Instant::now();
-                    pacer.note_sent(done, client.last_frame_captured_at());
-                    if !pacer.has_action_boundary() {
+                    let sent_cap = client.last_frame_captured_at();
+                    pacer.note_sent(done, sent_cap);
+                    if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
                         *action_armed_at = None;
                     }
                 }
