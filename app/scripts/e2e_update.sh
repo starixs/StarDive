@@ -113,7 +113,8 @@ T1=$(date +%s)
 out=$(upd install --confirm download,restart) || die "install failed: $out"
 echo "$out" | sed 's/^/     /'
 [ "$(version "$APP")" = 0.3.0 ] || die "installed app is $(version "$APP")"
-[ "$(version "$PROFILE/StarDive-previous.app")" = 0.2.0 ] || die "previous app not kept"
+[ "$(version "$PROFILE/StarDive-previous.backup")" = 0.2.0 ] || die "previous app backup not kept"
+[ ! -e "$PROFILE/StarDive-previous.app" ] || die "legacy .app backup should not be created"
 [ "$(ls -A "$APPS")" = StarDive.app ] || die "left over next to the app: $(ls -A "$APPS")"
 /usr/bin/codesign --verify --strict "$APP" || die "installed app signature broken"
 [ "$("$APP/Contents/MacOS/StarDive")" = "stub 0.3.0" ] || die "installed app does not run"

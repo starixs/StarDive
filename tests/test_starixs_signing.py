@@ -177,3 +177,20 @@ def test_dmg_brain_cn_mirrors_and_make_targets():
     ):
         out = subprocess.run(["make", "-n", target], cwd=ROOT, capture_output=True, text=True, check=True).stdout
         assert expected in out, (target, out)
+
+
+def test_release_and_signed_dmg_staple_app_bundle():
+    build_dmg = (ROOT / "scripts" / "build_dmg.sh").read_text(encoding="utf-8")
+    assert 'DOUBLE_NOTARIZE="${FREEFALL_DOUBLE_NOTARIZE:-1}"' in build_dmg
+    assert 'xcrun stapler staple "$APP"' in build_dmg
+    assert 'xcrun stapler validate "$APP"' in build_dmg
+
+    build_signed = (ROOT / "scripts" / "build_signed_dmg.sh").read_text(encoding="utf-8")
+    assert 'FREEFALL_DOUBLE_NOTARIZE="${FREEFALL_DOUBLE_NOTARIZE:-1}"' in build_signed
+    assert "--require-app-stapled" in build_signed
+
+    # release.yml invokes scripts/build_dmg.sh directly and must not disable app stapling.
+    wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "run: scripts/build_dmg.sh" in wf
+    assert "FREEFALL_DOUBLE_NOTARIZE: 0" not in wf
+    assert 'FREEFALL_DOUBLE_NOTARIZE: "0"' not in wf

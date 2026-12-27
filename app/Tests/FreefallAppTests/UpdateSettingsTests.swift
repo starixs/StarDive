@@ -404,3 +404,58 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
     let busyAbout = ImageRenderer(content: settings.about.frame(width: 560).environment(\.onboardingStatic, true))
     #expect(busyAbout.cgImage != nil)
 }
+
+@MainActor
+@Test func updateRelaunchRegistersBundleAndColdOpensNewInstance() throws {
+    let args = UpdateController.relaunchArguments(pid: 4242, appPath: "/Applications/StarDive.app")
+    #expect(args.count == 5)
+    #expect(args[0] == "-c")
+    #expect(args[1].contains("/usr/bin/open -n \"$2\""))
+    #expect(args[3] == "4242")
+    #expect(args[4] == "/Applications/StarDive.app")
+
+    let suite = "com.starixs.StarDive.update-relaunch-register-tests"
+    guard let store = UserDefaults(suiteName: suite) else { return }
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    let appURL = URL(fileURLWithPath: "/Applications/StarDive.app")
+    let u = UpdateController(state: AppState(store: store), appURL: appURL, current: "0.0.27")
+    var events: [String] = []
+    u.bundleRegistrar = { url in events.append("register:\(url.path)") }
+    u.relauncher = { events.append("relaunch") }
+    u.relaunch()
+    #expect(events == ["register:/Applications/StarDive.app", "relaunch"])
+}
+
+@MainActor
+@Test func moveToApplicationsReplacesExistingBundleDirectlyWithoutExtraCopies() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("ff-install-replace-\(UUID().uuidString.prefix(8))")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let apps = root.appendingPathComponent("Applications")
+    let dmgV1 = root.appendingPathComponent("v1/StarDive.app")
+    let dmgV2 = root.appendingPathComponent("v2/StarDive.app")
+    let target = apps.appendingPathComponent("StarDive.app")
+
+    func makeBundle(at url: URL, version: String) throws {
+        try FileManager.default.createDirectory(at: url.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        let plist: [String: Any] = ["CFBundleIdentifier": "com.starixs.StarDive",
+                                    "CFBundleShortVersionString": version,
+                                    "CFBundleExecutable": "StarDive",
+                                    "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: url.appendingPathComponent("Contents/Info.plist"))
+    }
+    try makeBundle(at: dmgV1, version: "0.0.26")
+    try makeBundle(at: dmgV2, version: "0.0.27")
+
+    // Fresh install
+    try AppInstallLifecycle.installStagedBundle(from: dmgV1, to: target)
+    #expect(UpdateInstaller.bundleInfo(target).version == "0.0.26")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+
+    // Replace existing directly without trashing or leaving sibling backup bundles
+    try AppInstallLifecycle.installStagedBundle(from: dmgV2, to: target)
+    #expect(UpdateInstaller.bundleInfo(target).version == "0.0.27")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+}

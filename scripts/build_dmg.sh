@@ -98,7 +98,10 @@ notarize() (  # file
   xcrun notarytool submit "$1" $NOTARY_ARGS --wait --timeout 30m
 )
 
-DOUBLE_NOTARIZE="${FREEFALL_DOUBLE_NOTARIZE:-0}"
+# Default to notarizing and stapling StarDive.app itself (in addition to the
+# outer DMG) so extracted/updated bundles carry an offline notarization ticket.
+# Set FREEFALL_DOUBLE_NOTARIZE=0 to skip the inner app notarization pass.
+DOUBLE_NOTARIZE="${FREEFALL_DOUBLE_NOTARIZE:-1}"
 if [ "$MODE" = notarize ] && [ "$DOUBLE_NOTARIZE" = 1 ]; then
   step "Notarize and staple the app"
   ZIP="$WORK/StarDive-notarize.zip"
@@ -106,6 +109,7 @@ if [ "$MODE" = notarize ] && [ "$DOUBLE_NOTARIZE" = 1 ]; then
   ditto -c -k --keepParent "$APP" "$ZIP"
   notarize "$ZIP"
   xcrun stapler staple "$APP"
+  xcrun stapler validate "$APP"
   rm -f "$ZIP"
 fi
 
