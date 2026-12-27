@@ -38,6 +38,7 @@ _STANDALONE_VERBS_ZH = (
     "进入",
     "双击",
     "单击",
+    "右击",
     "点击",
     "点一下",
     "点开",
@@ -51,6 +52,10 @@ _STANDALONE_VERBS_ZH = (
     "展示",
     "演示",
     "标注",
+    "圈出",
+    "框选",
+    "画圈",
+    "画箭头",
     "教我",
     "输入",
     "打字",
@@ -64,22 +69,38 @@ _STANDALONE_VERBS_ZH = (
     "按",
     "滚动",
     "滑动",
+    "拖动",
+    "拖拽",
     "选择",
+    "选中",
     "勾选",
     "新建",
     "创建",
+    "启动",
     "关闭",
+    "关掉",
+    "展开",
+    "收起",
+    "返回",
     "刷新",
+    "撤销",
     "复制",
     "粘贴",
+    "剪切",
+    "导出",
+    "保存",
+    "删除",
+    "删掉",
+    "提交",
 )
 # Longest first, without regex backtracking: "点击" alone must not fall back
 # to verb "点" with target "击" (same for 点开, 按下, 切换到).
 _ZH_VERBS_BY_LENGTH = tuple(sorted(_STANDALONE_VERBS_ZH, key=len, reverse=True))
 _ZH_VERBS_PATTERN = "|".join(_STANDALONE_VERBS_ZH)
 _STANDALONE_VERBS_EN = (
-    r"(?:please\s+)?(?:open|double[- ]click|click|show|find|search for|"
-    r"type|enter|write|input|send|reply|press|scroll|select|create|close|copy|paste)\s+"
+    r"(?:please\s+)?(?:open|double[- ]click|right[- ]click|click|drag|launch|show|find|search for|"
+    r"type|enter|write|input|send|reply|press|scroll|select|switch\s+to|fill(?:\s+in)?|"
+    r"save|delete|export|refresh|create|close|copy|paste)\s+"
 )
 
 
