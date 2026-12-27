@@ -19,6 +19,8 @@ DESTRUCTIVE = [
     "註銷帳號",
     "作廢發票",
     "永久清除搜索记录",
+    "清空全部內容",
+    "清空所有資料",
     "重置所有设置",
     "重置密码",
 ]
@@ -27,6 +29,9 @@ SAFE = [
     "搜索季度报表",
     "查看历史记录",
     "清空搜索",
+    "清空搜尋",
+    "清空篩選",
+    "清空過濾",
     "清除搜索",
     "清除筛选",
     "清除缓存",
@@ -113,6 +118,9 @@ def test_permanent_clear_of_search_history_still_asks_for_approval():
         "清除篩選",
         "清除過濾",
         "清除快取",
+        "清空搜尋",
+        "清空篩選",
+        "清空過濾",
     ],
 )
 def test_safe_compound_controls_stay_safe_in_click_dialog_and_task_paths(text):

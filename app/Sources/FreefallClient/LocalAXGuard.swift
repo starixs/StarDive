@@ -196,7 +196,7 @@ public final class LocalAXGuard {
 
     private static let safeCompoundExclusions: [String: [String]] = [
         "支付": ["支付设置", "支付方式", "支付记录", "支付宝", "支付寶"],
-        "清空": ["清空搜索", "清空筛选", "清空过滤"],
+        "清空": ["清空搜索", "清空搜尋", "清空筛选", "清空篩選", "清空过滤", "清空過濾"],
         "清除": ["清除搜索", "清除搜尋", "清除筛选", "清除篩選", "清除过滤", "清除過濾", "清除格式", "清除缓存", "清除快取"],
         "重置": ["重置筛选", "重置篩選", "重置过滤", "重置過濾", "重置搜索", "重置搜尋", "重置缩放", "重置縮放", "重置视图", "重置視圖", "重置排序"],
         "payment": ["payment details", "payment method", "payment methods", "payment settings", "payment history", "payment info"],
