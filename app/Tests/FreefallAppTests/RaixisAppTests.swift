@@ -24,7 +24,9 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     let (state, store) = raixisTestState(suite: "com.starixs.StarDive.raixis-signin")
     defer { store.removePersistentDomain(forName: "com.starixs.StarDive.raixis-signin") }
     var applied = 0
+    var activated = 0
     state.applyBrainSettings = { applied += 1 }
+    state.activateAfterRaixisSignIn = { activated += 1 }
     var capturedArgs: [String] = []
     var finish: ((Int32?, Data, Data, Bool) -> Void)?
     state.runRaixisCLI = { args, _, done in
@@ -36,6 +38,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     state.signInRaixis()
     #expect(state.raixisStatus == .signingIn)
     #expect(capturedArgs == ["login", "--json"])
+    #expect(activated == 0)
 
     let payload = """
     {"ok": true, "authenticated": true, "email": "dev@example.com", "display_name": "Dev", "credits": 88, "credit_debt": 0, "recharge_url": "https://www.raixis.com/recharge?tab=credits&from=stardive"}
@@ -43,6 +46,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     finish?(0, Data(payload.utf8), Data(), false)
 
     #expect(state.raixisStatus.isSignedIn)
+    #expect(activated == 1)
     #expect(state.provider == RaixisAccount.providerName)
     #expect(state.model == RaixisAccount.defaultModel)
     #expect(state.providerSpec == "raixis:doubao-seed-2-2-turbo")
@@ -62,6 +66,8 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     let (state, store) = raixisTestState(suite: "com.starixs.StarDive.raixis-cancel")
     defer { store.removePersistentDomain(forName: "com.starixs.StarDive.raixis-cancel") }
     var cancelled = false
+    var activated = 0
+    state.activateAfterRaixisSignIn = { activated += 1 }
     var finish: ((Int32?, Data, Data, Bool) -> Void)?
     state.runRaixisCLI = { _, _, done in
         finish = done
@@ -77,6 +83,18 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     // Late callback from cancelled subprocess must be ignored.
     finish?(3, Data(#"{"ok": false, "authenticated": false, "error": "canceled"}"#.utf8), Data(), false)
     #expect(state.raixisStatus == .signedOut)
+    #expect(activated == 0)
+
+    // Timeout and failure must not steal focus back to StarDive.
+    state.signInRaixis()
+    finish?(nil, Data(), Data(), true)
+    #expect(!state.raixisStatus.isSignedIn)
+    #expect(activated == 0)
+
+    state.signInRaixis()
+    finish?(3, Data(#"{"ok": false, "authenticated": false, "error": "denied"}"#.utf8), Data(), false)
+    #expect(!state.raixisStatus.isSignedIn)
+    #expect(activated == 0)
 
     // Calling cancelRaixisSignIn when idle must NOT invalidate an in-flight refresh.
     var refreshDone: ((Int32?, Data, Data, Bool) -> Void)?

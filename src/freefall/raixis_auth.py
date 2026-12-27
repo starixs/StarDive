@@ -60,6 +60,11 @@ from freefall.config import (
     split_spec,
 )
 from freefall.edition import is_official_build as is_official_build
+from freefall.raixis_callback_page import (
+    CALLBACK_CSP,
+    CallbackKind,
+    render_callback_page,
+)
 from freefall.redact import error_text, redact_provider_text
 
 _log = logging.getLogger(__name__)
@@ -152,35 +157,12 @@ _SHARING_RETRY_S = (0.001, 0.004, 0.016, 0.032, 0.064)
 _WIN32_LOCK_TIMEOUT_S = 25.0
 _REFRESH_LOCK = threading.Lock()
 
-_HTML_OK = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Signed in to StarDive</h1>"
-    "<p>You can close this tab and return to StarDive.</p></body></html>"
-)
-_HTML_ALREADY = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Sign-in already completed</h1>"
-    "<p>You can close this tab and return to StarDive.</p></body></html>"
-)
-_HTML_BAD_STATE = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Invalid sign-in request</h1>"
-    "<p>State verification failed. Please start sign-in again from StarDive.</p></body></html>"
-)
-_HTML_MISSING_CODE = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Missing authorization code</h1>"
-    "<p>Please start sign-in again from StarDive.</p></body></html>"
-)
-_HTML_DENIED = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Sign-in canceled</h1>"
-    "<p>Authorization was canceled or denied. You can close this tab.</p></body></html>"
-)
-_HTML_NOT_FOUND = (
-    "<!doctype html><html><head><meta charset='utf-8'><title>StarDive</title></head>"
-    "<body><h1>Not found</h1></body></html>"
-)
+_HTML_OK = render_callback_page("ok")
+_HTML_ALREADY = render_callback_page("already")
+_HTML_BAD_STATE = render_callback_page("bad_state")
+_HTML_MISSING_CODE = render_callback_page("missing_code")
+_HTML_DENIED = render_callback_page("denied")
+_HTML_NOT_FOUND = render_callback_page("not_found")
 
 
 class RaixisAuthError(RuntimeError):
@@ -1664,7 +1646,7 @@ def login_via_browser(
                 self.send_header("Content-Length", str(len(encoded)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("Content-Security-Policy", "default-src 'none'")
+                self.send_header("Content-Security-Policy", CALLBACK_CSP)
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -1673,15 +1655,19 @@ def login_via_browser(
             except OSError:
                 return
 
+        def _send_page(self, status: int, kind: CallbackKind) -> None:
+            accept_language = self.headers.get("Accept-Language") if self.headers else None
+            self._send_html(status, render_callback_page(kind, accept_language=accept_language))
+
         def do_GET(self) -> None:  # noqa: N802
             parts = urlsplit(self.path)
             if parts.path != "/callback":
-                self._send_html(404, _HTML_NOT_FOUND)
+                self._send_page(404, "not_found")
                 return
             params = parse_qs(parts.query, keep_blank_values=False)
             got_state = (params.get("state") or [""])[0]
             if not got_state or not hmac.compare_digest(got_state, expected_state):
-                self._send_html(400, _HTML_BAD_STATE)
+                self._send_page(400, "bad_state")
                 return
             if params.get("error"):
                 won = False
@@ -1691,14 +1677,14 @@ def login_via_browser(
                         result["denied"] = True
                         won = True
                 try:
-                    self._send_html(400, _HTML_DENIED if won else _HTML_ALREADY)
+                    self._send_page(400, "denied" if won else "already")
                 finally:
                     if won:
                         done.set()
                 return
             got_code = (params.get("code") or [""])[0].strip()
             if not got_code:
-                self._send_html(400, _HTML_MISSING_CODE)
+                self._send_page(400, "missing_code")
                 return
             won = False
             with lock:
@@ -1707,7 +1693,7 @@ def login_via_browser(
                     result["code"] = got_code
                     won = True
             try:
-                self._send_html(200, _HTML_OK if won else _HTML_ALREADY)
+                self._send_page(200, "ok" if won else "already")
             finally:
                 if won:
                     done.set()

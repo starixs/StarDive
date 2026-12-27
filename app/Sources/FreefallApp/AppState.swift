@@ -1489,6 +1489,8 @@ final class AppState: ObservableObject {
         arguments, timeout, done in
         AppState.runBrainTool(arguments: arguments, timeout: timeout, done: done)
     }
+    /// Brings StarDive back to the front once browser sign-in succeeds; wired by AppDelegate.
+    var activateAfterRaixisSignIn: () -> Void = {}
     /// Runs `stardive feedback --stdin --json` with a UTF-8 JSON payload on stdin; replaced in tests.
     lazy var runRaixisFeedbackCLI: ([String], Data, TimeInterval, @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void = {
         arguments, stdin, timeout, done in
@@ -4431,6 +4433,9 @@ final class AppState: ObservableObject {
                 if self.onboarded && self.disclosureAccepted && !self.quietSessions
                     && self.session == nil && !self.brainIsRunning() {
                     self.connect()
+                }
+                if self.testRun == nil {
+                    self.activateAfterRaixisSignIn()
                 }
                 return
             }
