@@ -21,6 +21,7 @@ import re
 import sys
 import time
 from collections import OrderedDict, deque
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import Any, Awaitable, Callable
@@ -382,6 +383,7 @@ class LiveAgent:
         # cancel them, or the promised "ended" note never goes out. Closing
         # Live cancels them, and with them the delegated job.
         self.delegates: set[asyncio.Task] = set()
+        self._bg_tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
         # Answers to finished calls by id (the newest 64): a call the
@@ -491,13 +493,25 @@ class LiveAgent:
         self._paused_notified = False
         return True
 
+    def _track_bg_task(self, task: asyncio.Task) -> asyncio.Task:
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                with suppress(Exception):
+                    t.exception()
+
+        task.add_done_callback(_done)
+        return task
+
     def _maybe_retire_paused(self) -> None:
         if not self._audio_paused or self.closed or self._retiring or self.is_running_task():
             return
         self._retiring = True
         retire = getattr(self.s, "retire_paused_live", None)
         if callable(retire):
-            asyncio.create_task(retire(self))
+            self._track_bg_task(asyncio.create_task(retire(self)))
 
     async def close(self, *, keep_task: bool = False) -> None:
         if keep_task:
@@ -513,14 +527,18 @@ class LiveAgent:
         pending = self.cancel_tools()
         # Stop both media pumps before waiting on any delegated operation.
         # A provider disconnect may initiate shutdown from the event task itself.
-        others = [t for t in self.loops if t is not asyncio.current_task()]
+        current = asyncio.current_task()
+        others = [t for t in self.loops if t is not current]
         for t in others:
+            t.cancel()
+        bg = [t for t in list(self._bg_tasks) if t is not current and not t.done()]
+        for t in bg:
             t.cancel()
         if not keep_task and job is not None and not job.done() and job is self.s.job and self.s.live in (None, self):
             await self.s.stop(notify=False)
         if getattr(self.backend, "wait_for_delegate", False) is True:
             await asyncio.gather(*pending, return_exceptions=True)
-        await asyncio.gather(*others, return_exceptions=True)
+        await asyncio.gather(*others, *bg, return_exceptions=True)
         await self.backend.close()
 
     def cancel_tools(self) -> list[asyncio.Task]:

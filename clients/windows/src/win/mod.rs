@@ -473,22 +473,29 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
 
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
+/// Reads `STARDIVE_DISPLAY` only as a CLI fallback.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
-    backends_with_overlay(target, background, None, None)
+    let capture = capture::WinCapture::new(target)?;
+    let exclude_capture = std::env::var("STARDIVE_OVERLAY_VISIBLE").as_deref() != Ok("1");
+    Ok(Backends {
+        capture: Box::new(capture),
+        ax: Box::new(ax::WinAx::new(background)?),
+        input: Box::new(input::WinInput::default()),
+        probe: Box::new(probe::WinProbe),
+        overlay: Some(Box::new(overlay::WinOverlay::new(exclude_capture))),
+    })
 }
 
 /// Like [`backends`], optionally sharing an existing process-wide
-/// [`overlay::NativeOverlayService`] (e.g. Tauri's single DirectComposition overlay).
+/// [`overlay::NativeOverlayService`] (e.g. Tauri's single DirectComposition overlay)
+/// and configuring an explicit display specification without touching `STARDIVE_DISPLAY`.
 pub fn backends_with_overlay(
     target: Option<TargetBinding>,
     background: bool,
     shared_overlay: Option<overlay::NativeOverlayService>,
     display_key: Option<&str>,
 ) -> Result<Backends, String> {
-    let mut capture = capture::WinCapture::new(target)?;
-    if let Some(key) = display_key {
-        capture.bind_display(key)?;
-    }
+    let capture = capture::WinCapture::new_with_display(target, display_key)?;
     let exclude_capture = std::env::var("STARDIVE_OVERLAY_VISIBLE").as_deref() != Ok("1");
     let win_overlay = match shared_overlay {
         Some(service) => overlay::WinOverlay::from_service(service),
@@ -497,7 +504,7 @@ pub fn backends_with_overlay(
     Ok(Backends {
         capture: Box::new(capture),
         ax: Box::new(ax::WinAx::new(background)?),
-        input: Box::new(input::WinInput::default()),
+        input: Box::new(input::WinInput::with_display(display_key.map(str::to_owned))),
         probe: Box::new(probe::WinProbe),
         overlay: Some(Box::new(win_overlay)),
     })

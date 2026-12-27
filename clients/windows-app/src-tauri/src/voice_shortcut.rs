@@ -13,16 +13,19 @@
 
 use std::sync::{
     Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc::{self, Sender},
 };
+use std::thread::JoinHandle;
 
 pub use freefall_windows::voice_shortcut::{HookAction, PendingShortcutConfig, ShortcutBinding, ShortcutMatcher};
 use windows::Win32::{
     Foundation::{LPARAM, LRESULT, WPARAM},
+    System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, MSG,
-        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-        WM_SYSKEYUP,
+        PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     },
 };
 
@@ -45,6 +48,25 @@ static HOOK_STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
 /// Stages `set_binding` / `set_suspended` calls arriving before `start()` installs
 /// `HOOK_STATE` so startup IPC races never drop user-configured shortcuts.
 static PENDING_CONFIG: PendingShortcutConfig = PendingShortcutConfig::new();
+static HOOK_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static HOOK_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+fn try_handle_hook_key<F>(lock: &Mutex<HookState>, vk: u32, is_down: bool, injected: bool, query_async: F) -> HookAction
+where
+    F: Fn(u32) -> Option<bool>,
+{
+    // Never block inside a Win32 WH_KEYBOARD_LL callback: blocking causes Windows
+    // to silently uninstall the hook after LowLevelHooksTimeout (~300 ms).
+    let Ok(mut st) = lock.try_lock() else {
+        return HookAction::PassThrough;
+    };
+    let action = st.matcher.handle_with_async_state(vk, is_down, injected, query_async);
+    if action == HookAction::TriggerAndSwallow {
+        let _ = st.tx.send(());
+    }
+    action
+}
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
@@ -54,20 +76,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         if is_down || is_up {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             let injected = (kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0)) != 0;
-            if let Some(lock) = HOOK_STATE.get()
-                && let Ok(mut st) = lock.lock()
-            {
-                match st
-                    .matcher
-                    .handle_with_async_state(kb.vkCode, is_down, injected, |vk| Some(async_key_down(vk)))
-                {
-                    HookAction::TriggerAndSwallow => {
-                        let _ = st.tx.send(());
-                        return LRESULT(1);
-                    }
-                    HookAction::Swallow => {
-                        return LRESULT(1);
-                    }
+            if let Some(lock) = HOOK_STATE.get() {
+                match try_handle_hook_key(lock, kb.vkCode, is_down, injected, |vk| Some(async_key_down(vk))) {
+                    HookAction::TriggerAndSwallow | HookAction::Swallow => return LRESULT(1),
                     HookAction::PassThrough => {}
                 }
             }
@@ -119,42 +130,81 @@ where
     if !installed {
         return;
     }
+    HOOK_SHUTDOWN.store(false, Ordering::Release);
 
     std::thread::Builder::new()
         .name("stardive-voice-shortcut-dispatch".into())
         .spawn(move || {
             while rx.recv().is_ok() {
+                if HOOK_SHUTDOWN.load(Ordering::Acquire) {
+                    break;
+                }
                 on_trigger();
             }
         })
         .expect("spawn stardive-voice-shortcut-dispatch");
 
-    std::thread::Builder::new()
+    let hook_handle = std::thread::Builder::new()
         .name("stardive-voice-shortcut-hook".into())
         .spawn(move || unsafe {
+            if HOOK_SHUTDOWN.load(Ordering::Acquire) {
+                return;
+            }
+            // Force thread message queue creation before publishing our thread ID
+            // so `shutdown()`'s `PostThreadMessageW(WM_QUIT)` is never dropped.
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let tid = GetCurrentThreadId();
             let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) else {
                 return;
             };
-            let mut msg = MSG::default();
-            loop {
-                let ret = GetMessageW(&mut msg, None, 0, 0);
-                if ret.0 <= 0 {
-                    if ret.0 < 0 {
-                        crate::log_bridge_error(
-                            "voice_shortcut_getmessage",
-                            None,
-                            std::io::Error::last_os_error().raw_os_error(),
-                            None,
-                        );
+            HOOK_THREAD_ID.store(tid, Ordering::Release);
+            if !HOOK_SHUTDOWN.load(Ordering::Acquire) {
+                loop {
+                    let ret = GetMessageW(&mut msg, None, 0, 0);
+                    if ret.0 <= 0 {
+                        if ret.0 < 0 {
+                            crate::log_bridge_error(
+                                "voice_shortcut_getmessage",
+                                None,
+                                std::io::Error::last_os_error().raw_os_error(),
+                                None,
+                            );
+                        }
+                        break;
                     }
-                    break;
+                    if HOOK_SHUTDOWN.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
             }
+            HOOK_THREAD_ID.store(0, Ordering::Release);
             let _ = UnhookWindowsHookEx(hook);
         })
         .expect("spawn stardive-voice-shortcut-hook");
+
+    if let Ok(mut slot) = HOOK_THREAD.lock() {
+        *slot = Some(hook_handle);
+    }
+}
+
+/// Signal the low-level hook thread to quit and unhook cleanly on app exit.
+pub fn shutdown() {
+    HOOK_SHUTDOWN.store(true, Ordering::Release);
+    let tid = HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
+    if tid != 0 {
+        // SAFETY: sends WM_QUIT only to our own hook message-loop thread.
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    if let Ok(mut slot) = HOOK_THREAD.lock()
+        && let Some(handle) = slot.take()
+    {
+        let _ = handle.join();
+    }
 }
 
 #[cfg(test)]
@@ -164,6 +214,19 @@ mod tests {
 
     const VK_Z: u32 = b'Z' as u32;
     const VK_V: u32 = b'V' as u32;
+
+    #[test]
+    fn ll_hook_passes_through_without_blocking_when_state_mutex_is_contended() {
+        let (tx, rx) = mpsc::channel::<()>();
+        let lock = Mutex::new(HookState {
+            matcher: ShortcutMatcher::default(),
+            tx,
+        });
+        let _held = lock.lock().unwrap();
+        let action = try_handle_hook_key(&lock, VK_Z, true, false, |vk| Some(vk == VK_LSHIFT));
+        assert_eq!(action, HookAction::PassThrough);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn parse_validates_and_normalizes_bindings_and_blocks_reserved_combos() {

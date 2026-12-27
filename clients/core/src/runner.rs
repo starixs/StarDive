@@ -432,7 +432,7 @@ pub fn run_with_output(
                 if let Some(due) = pacer.next_due_in(now) {
                     timeout = timeout.min(due);
                 }
-                let count = c.results.len();
+                let count = c.results_total();
                 let ev = c.pump(timeout)?;
                 if c.stopped() {
                     break;
@@ -444,7 +444,7 @@ pub fn run_with_output(
                     if pacer.note_boundary(Some(posted), true) {
                         flush_now = true;
                     }
-                } else if count != c.results.len() {
+                } else if count != c.results_total() {
                     // Non-mutating result or fallback boundary
                     let posted = now;
                     action_armed_at = Some(posted);
@@ -483,7 +483,7 @@ pub fn run_with_output(
                         .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?
                     {
                         SampleResult::Unsupported => {
-                            if count != c.results.len() || last.elapsed() >= Duration::from_millis(300) {
+                            if count != c.results_total() || last.elapsed() >= Duration::from_millis(300) {
                                 let sent = c.capture_once()?;
                                 if c.stopped() {
                                     break;
@@ -836,7 +836,7 @@ fn wait_for_task_with_live<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        let before = c.results.len();
+        let before = c.results_total();
         let wall_now = Instant::now();
         let mut timeout = if pacing_supported == Some(true) {
             let mut t = remaining.min(LOCAL_SAMPLE_INTERVAL);
@@ -876,8 +876,10 @@ fn wait_for_task_with_live<T: Transport>(
                 flush_now = true;
             }
         }
+        let added_results = c.results_total().saturating_sub(before).min(c.results.len());
+        let recent_start = c.results.len() - added_results;
         if observe_input
-            && c.results[before..].iter().any(|result| {
+            && c.results[recent_start..].iter().any(|result| {
                 result.ok
                     && result
                         .observed

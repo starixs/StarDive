@@ -35,11 +35,30 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetPhysicalCursorPos, WindowFromPhysicalPoint};
 
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+enum DisplayFilter {
+    /// CLI fallback: resolve from `STARDIVE_DISPLAY` environment variable.
+    #[default]
+    FromEnv,
+    /// Embedded desktop host: explicit monitor specification (never mutates process env).
+    Explicit(Option<String>),
+}
+
+impl DisplayFilter {
+    fn resolve(&self) -> Option<String> {
+        match self {
+            Self::FromEnv => std::env::var("STARDIVE_DISPLAY").ok(),
+            Self::Explicit(spec) => spec.clone(),
+        }
+    }
+}
+
 /// Holds what the agent holds down in drive mode, so the modifier guard
 /// skips it and `release_all` lets go of it.
 #[derive(Default)]
 pub struct WinInput {
     desktop: bool,
+    display_filter: DisplayFilter,
     held: Held,
     landing: landing::Probe,
     receiver: Option<super::receiver::Proof>,
@@ -107,13 +126,13 @@ pub(super) fn post_raw(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Resul
     Ok(at)
 }
 
-pub(super) fn in_scope(h: HWND) -> bool {
-    scoped(h, None)
+pub(super) fn in_scope_for(h: HWND, display_spec: Option<&str>) -> bool {
+    scoped_for(h, None, display_spec)
 }
 
 // For clicks check the actual pixel. MonitorFromWindow only identifies the
 // largest intersection, which can be on the other side of a monitor seam.
-pub(super) fn scoped(h: HWND, point: Option<POINT>) -> bool {
+pub(super) fn scoped_for(h: HWND, point: Option<POINT>, display_spec: Option<&str>) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindowVisible};
     // SAFETY: read-only window queries. A destroyed window fails closed.
     let root = unsafe { GetAncestor(h, GA_ROOT) };
@@ -126,10 +145,19 @@ pub(super) fn scoped(h: HWND, point: Option<POINT>) -> bool {
     {
         return false;
     }
-    on_selected_display(root, point)
+    on_selected_display_for(root, point, display_spec)
 }
 
 pub(super) fn selected_monitor(root: HWND, point: Option<POINT>) -> Option<(isize, [i32; 4])> {
+    let spec = std::env::var("STARDIVE_DISPLAY").ok();
+    selected_monitor_for(root, point, spec.as_deref())
+}
+
+pub(super) fn selected_monitor_for(
+    root: HWND,
+    point: Option<POINT>,
+    display_spec: Option<&str>,
+) -> Option<(isize, [i32; 4])> {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     };
@@ -153,12 +181,15 @@ pub(super) fn selected_monitor(root: HWND, point: Option<POINT>) -> Option<(isiz
     }
     let r = info.rcMonitor;
     let monitor = (actual.0 as isize, [r.left, r.top, r.right, r.bottom]);
-    let spec = std::env::var("STARDIVE_DISPLAY").ok();
-    winlist::monitor_matches_spec(monitor, spec.as_deref()).then_some(monitor)
+    winlist::monitor_matches_spec(monitor, display_spec).then_some(monitor)
 }
 
-pub(super) fn on_selected_display(root: HWND, point: Option<POINT>) -> bool {
-    std::env::var_os("STARDIVE_DISPLAY").is_none() || selected_monitor(root, point).is_some()
+pub(super) fn on_selected_display_for(root: HWND, point: Option<POINT>, display_spec: Option<&str>) -> bool {
+    display_spec.is_none() || selected_monitor_for(root, point, display_spec).is_some()
+}
+
+pub(super) fn scoped(h: HWND, point: Option<POINT>) -> bool {
+    scoped_for(h, point, DisplayFilter::FromEnv.resolve().as_deref())
 }
 
 // Keep the sender in physical pixels all the way to PostMessageW. Windows
@@ -309,14 +340,16 @@ fn background(
     events: &[PlannedEvent],
     target: TargetBinding,
     clicked: Option<isize>,
+    display_spec: Option<&str>,
 ) -> Result<(&'static str, Option<Instant>), String> {
-    background_with_guard(events, target, clicked, None)
+    background_with_guard(events, target, clicked, display_spec, None)
 }
 
 fn background_with_guard(
     events: &[PlannedEvent],
     target: TargetBinding,
     clicked: Option<isize>,
+    display_spec: Option<&str>,
     before_dispatch: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<(&'static str, Option<Instant>), String> {
     // An optional, restrictive allow-list for local fixture runs. It cannot
@@ -346,7 +379,7 @@ fn background_with_guard(
         let base_matches = || {
             (unsafe { WindowFromPoint(point) } == receiver)
                 && owned_by(receiver, target)
-                && clicked.is_none_or(|id| receiver.0 as isize == id && scoped(receiver, Some(point)))
+                && clicked.is_none_or(|id| receiver.0 as isize == id && scoped_for(receiver, Some(point), display_spec))
         };
         if !base_matches() {
             return Err("off_target_window".into());
@@ -362,7 +395,7 @@ fn background_with_guard(
     }
     let mut focus = clicked.map(probe::hwnd);
     if let Some(h) = focus
-        && (!owned_by(h, target) || !in_scope(h))
+        && (!owned_by(h, target) || !in_scope_for(h, display_spec))
     {
         return Err("off_target_window".into());
     }
@@ -392,7 +425,9 @@ fn background_with_guard(
                 };
                 // SAFETY: plain queries; the result is checked before use.
                 let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) || clicked.is_some_and(|id| h.0 as isize != id || !scoped(h, Some(screen))) {
+                if !owned_by(h, target)
+                    || clicked.is_some_and(|id| h.0 as isize != id || !scoped_for(h, Some(screen), display_spec))
+                {
                     return Err("off_target_window".into());
                 }
                 let lp = message_point(h, screen, true)?;
@@ -401,7 +436,7 @@ fn background_with_guard(
                     // SAFETY: re-confirm the exact receiver right before PostMessageW.
                     if unsafe { WindowFromPoint(screen) } != h
                         || !owned_by(h, target)
-                        || (clicked.is_some() && !scoped(h, Some(screen)))
+                        || (clicked.is_some() && !scoped_for(h, Some(screen), display_spec))
                     {
                         return Err("off_target_window".into());
                     }
@@ -416,7 +451,9 @@ fn background_with_guard(
                 };
                 // SAFETY: as above.
                 let h = unsafe { WindowFromPoint(screen) };
-                if !owned_by(h, target) || clicked.is_some_and(|id| h.0 as isize != id || !scoped(h, Some(screen))) {
+                if !owned_by(h, target)
+                    || clicked.is_some_and(|id| h.0 as isize != id || !scoped_for(h, Some(screen), display_spec))
+                {
                     return Err("off_target_window".into());
                 }
                 posted_at = Some(post(
@@ -432,7 +469,7 @@ fn background_with_guard(
                     Some(h) => h,
                     None => *focus.insert(focus_window(target)?),
                 };
-                if !owned_by(h, target) || (clicked.is_some() && !in_scope(h)) {
+                if !owned_by(h, target) || (clicked.is_some() && !in_scope_for(h, display_spec)) {
                     return Err("off_target_window".into());
                 }
                 // SAFETY: a pure mapping call.
@@ -451,7 +488,7 @@ fn background_with_guard(
                     Some(h) => h,
                     None => *focus.insert(focus_window(target)?),
                 };
-                if !owned_by(h, target) || (clicked.is_some() && !in_scope(h)) {
+                if !owned_by(h, target) || (clicked.is_some() && !in_scope_for(h, display_spec)) {
                     return Err("off_target_window".into());
                 }
                 posted_at = post_background_chord(h, target, mods, &steps)?;
@@ -461,7 +498,7 @@ fn background_with_guard(
                     Some(h) => h,
                     None => *focus.insert(focus_window(target)?),
                 };
-                if !owned_by(h, target) || (clicked.is_some() && !in_scope(h)) {
+                if !owned_by(h, target) || (clicked.is_some() && !in_scope_for(h, display_spec)) {
                     return Err("off_target_window".into());
                 }
                 posted_at = Some(post(target, h, background::WM_CHAR, unit as usize, 1)?);
@@ -643,10 +680,10 @@ fn physical_cursor() -> Result<POINT, String> {
     Ok(point)
 }
 
-fn hit_at(point: POINT, target: Option<TargetBinding>) -> Result<HWND, String> {
+fn hit_at(point: POINT, target: Option<TargetBinding>, display_spec: Option<&str>) -> Result<HWND, String> {
     // SAFETY: the hit handle is queried, never retained as authority.
     let h = unsafe { WindowFromPhysicalPoint(point) };
-    if h.0.is_null() || !target.map_or_else(|| scoped(h, Some(point)), |t| owned_by(h, t)) {
+    if h.0.is_null() || !target.map_or_else(|| scoped_for(h, Some(point), display_spec), |t| owned_by(h, t)) {
         return Err("off_target_window: hit".into());
     }
     Ok(h)
@@ -701,7 +738,7 @@ fn guarded_send(
     start + post(&records[start..])
 }
 
-fn glide(events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<(), String> {
+fn glide(events: &[PlannedEvent], target: Option<TargetBinding>, display_spec: Option<&str>) -> Result<(), String> {
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
     let [PlannedEvent::MouseMove { x, y }, rest @ ..] = events else {
@@ -736,7 +773,10 @@ fn glide(events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<(), S
             MonitorFromPoint(dest, MONITOR_DEFAULTTONULL),
         )
     };
-    if hit.0.is_null() || display.0.is_null() || !target.map_or_else(|| scoped(hit, Some(dest)), |t| owned_by(hit, t)) {
+    if hit.0.is_null()
+        || display.0.is_null()
+        || !target.map_or_else(|| scoped_for(hit, Some(dest), display_spec), |t| owned_by(hit, t))
+    {
         return Err("off_target_window".into());
     }
     let belongs = |h| target.map_or_else(|| probe::pid_of(h) == probe::pid_of(hit), |t| owned_by(h, t));
@@ -793,7 +833,7 @@ fn glide(events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<(), S
         freefall_client_core::timing::mark("glide_end");
     }
     guard()?;
-    if !target.map_or_else(|| scoped(hit, Some(dest)), |t| owned_by(hit, t)) {
+    if !target.map_or_else(|| scoped_for(hit, Some(dest), display_spec), |t| owned_by(hit, t)) {
         return Err("off_target_window".into());
     }
     Ok(())
@@ -807,7 +847,24 @@ impl WinInput {
         }
     }
 
+    pub fn with_display(display: Option<String>) -> Self {
+        Self {
+            display_filter: DisplayFilter::Explicit(display),
+            ..Self::default()
+        }
+    }
+
+    pub fn desktop_with_display(display: Option<String>) -> Self {
+        Self {
+            desktop: true,
+            display_filter: DisplayFilter::Explicit(display),
+            ..Self::default()
+        }
+    }
+
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+        let display_spec = self.display_filter.resolve();
+        let spec = display_spec.as_deref();
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
@@ -826,11 +883,11 @@ impl WinInput {
                         y: y.floor() as i32,
                     }
                 }
-                PlannedEvent::MouseDown { .. } if down.is_none() => down = Some((at, hit_at(at, target)?)),
+                PlannedEvent::MouseDown { .. } if down.is_none() => down = Some((at, hit_at(at, target, spec)?)),
                 _ => {}
             }
         }
-        if target.is_some() || std::env::var_os("STARDIVE_DISPLAY").is_some() {
+        if target.is_some() || spec.is_some() {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
             // SAFETY: plain foreground query.
@@ -842,6 +899,7 @@ impl WinInput {
                         y: y.floor() as i32,
                     },
                     target,
+                    spec,
                 )
                 .is_ok()
             };
@@ -849,7 +907,7 @@ impl WinInput {
                 events,
                 (cursor.x as f64, cursor.y as f64),
                 &on_target,
-                target.map_or_else(|| in_scope(front), |t| owned_by(front, t)),
+                target.map_or_else(|| in_scope_for(front, spec), |t| owned_by(front, t)),
             )?;
         }
         #[cfg(test)]
@@ -858,7 +916,7 @@ impl WinInput {
         }
         let inspect = down.filter(|_| {
             target.is_none()
-                && std::env::var_os("STARDIVE_DISPLAY").is_some()
+                && spec.is_some()
                 && matches!(
                     events,
                     [
@@ -873,7 +931,7 @@ impl WinInput {
             return Err("element_disabled".into());
         }
         if self.held.is_empty() {
-            glide(events, target)?;
+            glide(events, target, spec)?;
         }
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_batch(front_layout);
@@ -886,8 +944,12 @@ impl WinInput {
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target =
-            |w: isize| target.map_or_else(|| in_scope(HWND(w as *mut _)), |t| owned_by(HWND(w as *mut _), t));
+        let on_target = |w: isize| {
+            target.map_or_else(
+                || in_scope_for(HWND(w as *mut _), spec),
+                |t| owned_by(HWND(w as *mut _), t),
+            )
+        };
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
         let mut refused = None;
         let delayed = std::cell::Cell::new(false);
@@ -898,7 +960,7 @@ impl WinInput {
                 if monitor::motion_epoch() != Some(epoch) || screen_and_layout().0 != screen {
                     return Err("input: interrupted".into());
                 }
-                if hit_at(point, target)? != expected {
+                if hit_at(point, target, spec)? != expected {
                     return Err("off_target_window: changed".into());
                 }
                 let actual = physical_cursor()?;
@@ -937,7 +999,7 @@ impl WinInput {
         if let Some((point, h)) = inspect {
             // A focus readback is evidence about focus only. The new frame is
             // still required to verify any effect. Keep observed.via unchanged.
-            let signal = if control.is_some() && hit_at(point, target) == Ok(h) {
+            let signal = if control.is_some() && hit_at(point, target, spec) == Ok(h) {
                 if self.landing.at(point, probe::pid_of(h)) == Some(landing::State::Focused) {
                     "uia_focus"
                 } else {
@@ -975,7 +1037,8 @@ impl Input for WinInput {
         self.posted_at = None;
         self.private_frames.reset();
         // Like guarded_click, hit-test the real receiver and keep its dispatch time.
-        let (via, posted_at) = background(events, target, None)?;
+        let display_spec = self.display_filter.resolve();
+        let (via, posted_at) = background(events, target, None, display_spec.as_deref())?;
         self.posted_at = posted_at;
         Ok(via)
     }
@@ -990,7 +1053,14 @@ impl Input for WinInput {
         self.posted_at = None;
         let verified = self.private_frames.verify(events, target, source, latest)?;
         let recheck = || verified.recheck();
-        let (via, posted_at) = background_with_guard(events, target, Some(verified.receiver_id()), Some(&recheck))?;
+        let display_spec = self.display_filter.resolve();
+        let (via, posted_at) = background_with_guard(
+            events,
+            target,
+            Some(verified.receiver_id()),
+            display_spec.as_deref(),
+            Some(&recheck),
+        )?;
         self.posted_at = posted_at;
         Ok(via)
     }
@@ -1003,7 +1073,8 @@ impl Input for WinInput {
         self.posted_at = None;
         self.private_frames.reset();
         self.activated = None;
-        self.activated = super::launch::activate(name, self.supports_open_app())?;
+        let display_spec = self.display_filter.resolve();
+        self.activated = super::launch::activate(name, self.supports_open_app(), display_spec.as_deref())?;
         Ok(())
     }
 
@@ -1030,7 +1101,8 @@ impl Input for WinInput {
             return Err("stale_target".into());
         }
         let id = proof.verify(target).ok_or("focus_unverified")?;
-        let (via, posted_at) = background(events, target, Some(id))?;
+        let display_spec = self.display_filter.resolve();
+        let (via, posted_at) = background(events, target, Some(id), display_spec.as_deref())?;
         self.posted_at = posted_at;
         Ok(via)
     }
@@ -1057,9 +1129,10 @@ impl Input for WinInput {
         self.private_frames.reset();
         match mode {
             Mode::Background => {
-                if std::env::var_os("STARDIVE_DISPLAY").is_none() {
+                let display_spec = self.display_filter.resolve();
+                let Some(spec) = display_spec.as_deref() else {
                     return Err("no_target_app".into());
-                }
+                };
                 let previous = self.clicked.take();
                 let mut at: Option<(f64, f64)> = None;
                 let mut first_point: Option<(f64, f64, bool)> = None;
@@ -1090,7 +1163,7 @@ impl Input for WinInput {
                         };
                         // SAFETY: hit test only. background rechecks scope and owner before posting.
                         let h = unsafe { WindowFromPoint(point) };
-                        if !scoped(h, Some(point)) {
+                        if !scoped_for(h, Some(point), Some(spec)) {
                             return Err("off_target_window".into());
                         }
                         let (pid, owner_hwnd) = probe::owner_of(h);
@@ -1106,7 +1179,7 @@ impl Input for WinInput {
                         (b, id, false)
                     }
                 };
-                let (result, posted_at) = background(events, binding, Some(id))?;
+                let (result, posted_at) = background(events, binding, Some(id), Some(spec))?;
                 self.posted_at = posted_at;
                 if !is_wheel {
                     self.clicked = Some((binding, id));

@@ -10,11 +10,12 @@ import os
 import re
 import struct
 import sys
+import threading
 import time
 import unicodedata
 import uuid
 from collections import deque
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from io import BytesIO
@@ -564,14 +565,20 @@ class Session:
         self._qwen_text_scope = None
         self._skydive_text_epoch = 0
         self._live_writes: set[asyncio.Task[None]] = set()
+        self._bg_tasks: set[asyncio.Task] = set()
         self._last_seed_metrics = None
         # A mode change on the control connection can stop a Doubao turn
         # while the app is already requesting a new one over its WebSocket.
         self._mode_change = asyncio.Lock()
+        self._mode_change_owner: asyncio.Task | None = None
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
+        self._live_gen = 0
         self._skydive_start = None
+        self._fastbrain_purge_lock = asyncio.Lock()
+        self._fastbrain_purge_thread_lock = threading.Lock()
+        self._fastbrain_purge_gen = 0
         # Set from session.create: the app the client aims input at, if any.
         self.target_app = None
         # What the client's frames show: "screen" (the whole display, the
@@ -921,14 +928,39 @@ class Session:
         except Exception as exc:
             log(f"provider warm-up skipped: {type(exc).__name__}")
 
+    def _track_bg_task(self, task: asyncio.Task) -> asyncio.Task:
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                with suppress(Exception):
+                    t.exception()
+
+        task.add_done_callback(_done)
+        return task
+
+    @asynccontextmanager
+    async def _hold_mode_change(self):
+        current = asyncio.current_task()
+        if self._mode_change.locked() and self._mode_change_owner is current:
+            yield
+            return
+        async with self._mode_change:
+            self._mode_change_owner = current
+            try:
+                yield
+            finally:
+                self._mode_change_owner = None
+
     def media(self, msg):
         """Synchronous ingress for in-process callers. The socket uses receive()."""
-        if pending := self._ingest_media(msg):
-            ts, seq, payload = pending
+        if pending := self._ingest_media(msg, defer_heavy=False):
+            _, ts, seq, payload = pending
             self._accept_frame(ts, seq, payload, *_jpeg_size(payload))
 
-    def _ingest_media(self, msg) -> tuple[float, int, bytes] | None:
-        """Handle audio, linked displays and heartbeats inline. Return only new JPEGs."""
+    def _ingest_media(self, msg, *, defer_heavy: bool = False):
+        """Handle audio, linked displays and heartbeats. When `defer_heavy=True`, return heavy CPU work for offloading."""
         kind, ts, seq = HEADER.unpack_from(msg)
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
@@ -937,39 +969,43 @@ class Session:
             if kind != 4:
                 raise ValueError("expected a negotiated display segment")
             if self.frames_held or self._closed or self.stopping or self.guard_tripped():
-                return
-            frame = self.display_inbox.receive(payload, seq, ts, self.clock.now(), self._frame_generation)
+                return None
+            inbox = self.display_inbox
+            if defer_heavy:
+                assembled = inbox.assemble(payload, seq, ts, self.clock.now())
+                if assembled is None:
+                    return None
+                source, partial = assembled
+                return ("display", inbox, source, partial, self._frame_generation, inbox._clear_epoch)
+            frame = inbox.receive(payload, seq, ts, self.clock.now(), self._frame_generation)
             if frame is not None:
-                prev = self.ring.newest()
-                frame.changed = prev is None or frame.jpeg != prev.jpeg
-                self.ring.push(frame, seq=seq)
-                active_live = self.live or getattr(self, "_qwen_text_agent", None)
-                if hasattr(active_live, "record_frame"):
-                    active_live.record_frame(frame)
-            return
+                self._commit_display_foreground(frame, seq)
+            return None
         if kind == 2 and self.live is not None:
             if getattr(self.live, "audio_paused", False):
-                return
+                return None
             if isinstance(self.live, ArkConversation):
                 self.live.feed_audio(payload, seq)
-                return
+                return None
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
             if isinstance(self.live, SeedRealtimeAgent):
                 self.live.note_microphone(seq, payload)
+            if defer_heavy and hasattr(self.live, "feed_audio_packet_async"):
+                return ("audio_duplex", self.live, payload, seq, ts)
             if hasattr(self.live, "feed_audio_packet"):
                 self.live.feed_audio_packet(payload, seq, ts)
             else:
                 self.live.feed_audio(payload)
-            return
+            return None
         if kind == 2:
             if len(payload) % 2:
                 self.drop_audio()
                 raise ValueError("invalid PCM16")
             if self.audio_overflow:
-                return  # past the cap: dropped until input.audio.end, which says so
+                return None  # past the cap: dropped until input.audio.end, which says so
             if not payload:
-                return
+                return None
             now = self.clock.now()
             self._expire_stalled_talk(now)
             if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
@@ -977,11 +1013,11 @@ class Session:
                 # this recording is transcribed or sent anywhere.
                 self.drop_audio()
                 self.audio_overflow = True
-                return
+                return None
             self._last_talk_pcm = now
             self.audio.extend(payload)
             self.feed_early(payload)
-            return
+            return None
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
@@ -989,8 +1025,19 @@ class Session:
         payload = bytes(payload)
         previous = self._validated_jpeg
         if previous is None or payload != previous[0]:
-            return ts, seq, payload
+            return ("jpeg", ts, seq, payload)
         self._accept_frame(ts, seq, *previous)
+        return None
+
+    def _commit_display_foreground(self, frame: Frame, seq: int) -> None:
+        if self.ring.newest() is not None and seq <= self.ring.seq:
+            return
+        prev = self.ring.newest()
+        frame.changed = prev is None or frame.jpeg != prev.jpeg
+        self.ring.push(frame, seq=seq)
+        active_live = self.live or getattr(self, "_qwen_text_agent", None)
+        if hasattr(active_live, "record_frame"):
+            active_live.record_frame(frame)
 
     def _accept_frame(self, ts, seq, payload, w, h):
         if self.frame_guard is not None and not self.frame_guard(payload):
@@ -1297,15 +1344,39 @@ class Session:
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
-            if pending := self._ingest_media(msg):
-                ts, seq, payload = pending
-                scope = self._observe_epoch, self._frame_generation
-                w, h = await asyncio.to_thread(_jpeg_size, payload)
-                # Stop or a capture hold can invalidate the frame during validation.
-                if self._closed or scope != (self._observe_epoch, self._frame_generation):
-                    return
-                if self.ring.newest() is None or seq > self.ring.seq:
-                    self._accept_frame(ts, seq, payload, w, h)
+            if pending := self._ingest_media(msg, defer_heavy=True):
+                kind = pending[0]
+                if kind == "jpeg":
+                    _, ts, seq, payload = pending
+                    scope = self._observe_epoch, self._frame_generation
+                    w, h = await asyncio.to_thread(_jpeg_size, payload)
+                    # Stop or a capture hold can invalidate the frame during validation.
+                    if self._closed or scope != (self._observe_epoch, self._frame_generation):
+                        return
+                    if self.ring.newest() is None or seq > self.ring.seq:
+                        self._accept_frame(ts, seq, payload, w, h)
+                elif kind == "display":
+                    _, inbox, source, partial, generation, clear_epoch = pending
+                    scope = self._observe_epoch, self._frame_generation
+                    frame = await asyncio.to_thread(inbox._verify_and_decode, partial, source, generation)
+                    if (
+                        self._closed
+                        or self.stopping
+                        or self.frames_held
+                        or self.guard_tripped()
+                        or self.display_inbox is not inbox
+                        or inbox._clear_epoch != clear_epoch
+                        or scope != (self._observe_epoch, self._frame_generation)
+                    ):
+                        return
+                    committed = inbox.commit_frame(frame, source, partial.source_seq, partial.seq, self.clock.now())
+                    if committed is not None:
+                        self._commit_display_foreground(committed, partial.seq)
+                elif kind == "audio_duplex":
+                    _, live, payload, seq, ts = pending
+                    if self._closed or self.live is not live or getattr(live, "audio_paused", False):
+                        return
+                    await live.feed_audio_packet_async(payload, seq, ts)
             return
         event = json.loads(msg)
         d = event["data"]
@@ -2054,9 +2125,9 @@ class Session:
     def _purge_managed_fastbrain_db(self) -> None:
         """Purge the managed fast-brain SQLite store for an authenticated local owner.
 
-        Performs fast row deletion immediately so all 4 tables read 0 rows at once,
-        then offloads slow VACUUM + WAL truncation to a worker thread whenever an
-        event loop is running so audio/frame/Esc latency stays unaffected.
+        Serializes open + `purge_scope` + `VACUUM` off the event loop whenever a
+        loop is running so audio/frame/Esc latency stays unaffected and overlapping
+        clear requests cannot clobber `_pending_fastbrain_purge`.
         """
         if not self.owner:
             return
@@ -2070,52 +2141,53 @@ class Session:
             self._pending_fastbrain_purge = False
             return
         import sqlite3
-        from ..skydive.context import ColdMemoryStore
-        from ..skydive.memory_policy import _unlink_corrupt_sqlite_files
+        from freefall.skydive.context import ColdMemoryStore
+        from freefall.skydive.memory_policy import _unlink_corrupt_sqlite_files
 
-        def _vacuum_disk() -> None:
-            st = ColdMemoryStore(db_path, encrypt=False)
-            try:
-                st._checkpoint_and_vacuum(force=True, raise_on_error=True)
-            finally:
-                st.close()
+        self._fastbrain_purge_gen += 1
+        gen = self._fastbrain_purge_gen
 
-        try:
-            store = ColdMemoryStore(db_path, encrypt=False)
-            try:
-                store.purge_scope("", vacuum=False)
-            finally:
-                store.close()
-        except sqlite3.DatabaseError as exc:
-            _unlink_corrupt_sqlite_files(db_path)
-            self._pending_fastbrain_purge = False
-            log(f"memory.clear unlinked corrupt fastbrain store: {type(exc).__name__}: {exc}")
-            return
-        except Exception as exc:
-            self._pending_fastbrain_purge = True
-            log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
-            return
+        def _purge_and_vacuum_sync() -> None:
+            with self._fastbrain_purge_thread_lock:
+                if not db_path.exists() or db_path.is_symlink():
+                    return
+                try:
+                    store = ColdMemoryStore(db_path, encrypt=False)
+                    try:
+                        store.purge_scope("", vacuum=False)
+                        store._checkpoint_and_vacuum(force=True, raise_on_error=True)
+                    finally:
+                        store.close()
+                except sqlite3.DatabaseError as exc:
+                    _unlink_corrupt_sqlite_files(db_path)
+                    log(f"memory.clear unlinked corrupt fastbrain store: {type(exc).__name__}: {exc}")
 
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             try:
-                _vacuum_disk()
+                _purge_and_vacuum_sync()
                 self._pending_fastbrain_purge = False
             except Exception as exc:
                 self._pending_fastbrain_purge = True
-                log(f"memory.clear managed fastbrain vacuum failed: {type(exc).__name__}: {exc}")
+                log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
             return
 
-        async def _bg_vacuum() -> None:
-            try:
-                await asyncio.to_thread(_vacuum_disk)
-                self._pending_fastbrain_purge = False
-            except Exception as exc:
-                self._pending_fastbrain_purge = True
-                log(f"memory.clear managed fastbrain vacuum failed: {type(exc).__name__}: {exc}")
+        self._pending_fastbrain_purge = True
 
-        task = loop.create_task(_bg_vacuum(), name="fastbrain-db-vacuum")
+        async def _bg_purge() -> None:
+            async with self._fastbrain_purge_lock:
+                try:
+                    await asyncio.to_thread(_purge_and_vacuum_sync)
+                except Exception as exc:
+                    if self._fastbrain_purge_gen == gen:
+                        self._pending_fastbrain_purge = True
+                    log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
+                    return
+                if self._fastbrain_purge_gen == gen:
+                    self._pending_fastbrain_purge = False
+
+        task = loop.create_task(_bg_purge(), name="fastbrain-db-purge")
         self._live_writes.add(task)
         task.add_done_callback(self._live_writes.discard)
 
@@ -2183,7 +2255,7 @@ class Session:
         if not safe_title or "[redacted" in safe_title:
             return
         if self.desktop_memory is not None and outcome == "done":
-            self._record_desktop_memory(safe_title)
+            await self._record_desktop_memory(safe_title)
         self._fastbrain_task_seq += 1
         task_id = f"fb_{self._fastbrain_task_seq}"
         await self.emit("task.updated", task_id=task_id, state="active", title=safe_title, origin="user")
@@ -2200,16 +2272,23 @@ class Session:
         # A newly enabled Windows store can still be empty on the first voice turn.
         return bool(self.memory) or self.desktop_memory is not None
 
-    def _record_desktop_memory(self, title: str) -> None:
-        if self.desktop_memory is None:
+    async def _record_desktop_memory(self, title: str) -> None:
+        dm = self.desktop_memory
+        if dm is None:
             return
+
+        def _write() -> str:
+            dm.record(title)
+            return dm.context()
+
         try:
-            self.desktop_memory.record(title)
+            ctx = await asyncio.to_thread(_write)
         except (OSError, ValueError):
             if self.desktop is not None:
                 self.desktop.send("status", label="本机记忆写入失败")
         else:
-            self.memory = self.desktop_memory.context()
+            if self.desktop_memory is dm:
+                self.memory = ctx
 
     def mark_user_task(self, task):
         self.user_tasks.add(task.id)
@@ -3151,7 +3230,7 @@ class Session:
             self.remember(t, outcome)
             if self.desktop_memory is not None:
                 if result.status == "done" and t.id in self.user_tasks:
-                    self._record_desktop_memory(t.title)
+                    await self._record_desktop_memory(t.title)
                 self.desktop.save_context(self)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
@@ -3460,7 +3539,7 @@ class Session:
             self.remember(t, outcome)
             if self.desktop_memory is not None:
                 if status == "done" and t.id in self.user_tasks:
-                    self._record_desktop_memory(t.title)
+                    await self._record_desktop_memory(t.title)
                 self.desktop.save_context(self)
         self.tasks.done(t.id)
         self.current = None
@@ -3536,8 +3615,9 @@ class Session:
         # Finish the mode change, including the previous off acknowledgement,
         # before counting a new attempt. Release the lock before connecting.
         resuming_paused = False
-        async with self._mode_change:
-            if self.guard_tripped():
+        expected_gen = 0
+        async with self._hold_mode_change():
+            if self._closed or self.guard_tripped():
                 return
             if self.live is not None:
                 if not getattr(self.live, "audio_paused", False):
@@ -3554,6 +3634,8 @@ class Session:
             else:
                 await self._close_qwen_text_agent()
                 self.live_starts += 1
+                self._live_gen += 1
+                expected_gen = self._live_gen
                 self._skydive_start = None
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
@@ -3616,8 +3698,8 @@ class Session:
                 raise LiveStartError("Seed-Realtime is off while voice stays on this Mac")
             raise ValueError("live mode is off while voice stays on this Mac")
         if resuming_paused:
-            async with self._mode_change:
-                if self.guard_tripped():
+            async with self._hold_mode_change():
+                if self._closed or self.guard_tripped():
                     return
                 if self.live is not None:
                     if not getattr(self.live, "audio_paused", False):
@@ -3644,6 +3726,8 @@ class Session:
                     await self.live_stop(notify=False)
                 await self._close_qwen_text_agent()
                 self.live_starts += 1
+                self._live_gen += 1
+                expected_gen = self._live_gen
                 self._skydive_start = None
         # The chosen model first, then the same company's fallbacks (a model
         # out of quota or not served yet). A client other than the app gets a
@@ -3663,16 +3747,20 @@ class Session:
                     continue
             candidates.append(alt)
         first_reason = ""
+        agent = None
         for n, candidate in enumerate(candidates):
             backend = None
+            candidate_agent = None
             try:
+                if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
+                    return
                 cand_vendor = split_spec(candidate)[0]
                 if skydive:
-                    from ..live.qwen_direct import QwenDirectLiveAgent
+                    from freefall.live.qwen_direct import QwenDirectLiveAgent
 
                     if self._live_writes:
                         await self._drain_retiring_writes()
-                    if self._skydive_start != opening:
+                    if self._skydive_start != opening or self._live_gen != expected_gen:
                         return
                     if self._closed or self.guard_tripped():
                         await self.live_stop()
@@ -3681,24 +3769,29 @@ class Session:
                     speaker_lock = None
                     resolved_plat = resolve_platform(self.platform)
                     if self.owner and resolved_plat == "macos":
-                        from ..live.speaker_lock import SpeakerExecutionLock
+                        from pathlib import Path
+
+                        from freefall.audio.mic_calibration import AudioEvalLog, MicProfileStore
+                        from freefall.live.speaker_lock import SpeakerExecutionLock
 
                         try:
                             loaded = await asyncio.to_thread(_mac_speaker_encoder, self.mac_speaker_store)
                         except Exception:
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
-                        if self._skydive_start != opening:
+                        if self._skydive_start != opening or self._live_gen != expected_gen:
                             return
                         if loaded:
                             profile, encoder = loaded
                             speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
-                        from pathlib import Path
-
-                        from ..audio.mic_calibration import AudioEvalLog, MicProfileStore
-
                         root = Path(self.cfg.data_dir).expanduser()
-                        settings, mic = MicProfileStore(root).resolve_gate_profile()
-                        gate = self._make_macos_audio_gate(settings)
+
+                        def _load_macos_gate(store_root=root):
+                            settings_, mic_ = MicProfileStore(store_root).resolve_gate_profile()
+                            return settings_, mic_, self._make_macos_audio_gate(settings_)
+
+                        settings, mic, gate = await asyncio.to_thread(_load_macos_gate)
+                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                            return
                         meta = dict(
                             mic_uid=mic.mic_uid,
                             device_name=mic.device_name,
@@ -3735,7 +3828,7 @@ class Session:
                                 type(exc).__name__,
                             )
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
-                        if self._skydive_start != opening:
+                        if self._skydive_start != opening or self._live_gen != expected_gen:
                             return
                         if loaded:
                             profile, encoder = loaded
@@ -3743,8 +3836,14 @@ class Session:
                         else:
                             speaker_lock = SpeakerExecutionLock(self.voice_session_id, None)
                         root = Path(self.cfg.data_dir).expanduser()
-                        settings, mic = MicProfileStore(root).resolve_gate_profile()
-                        gate = self._make_windows_audio_gate(settings)
+
+                        def _load_windows_gate(store_root=root):
+                            settings_, mic_ = MicProfileStore(store_root).resolve_gate_profile()
+                            return settings_, mic_, self._make_windows_audio_gate(settings_)
+
+                        settings, mic, gate = await asyncio.to_thread(_load_windows_gate)
+                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                            return
                         meta = dict(
                             mic_uid=mic.mic_uid,
                             device_name=mic.device_name,
@@ -3762,7 +3861,7 @@ class Session:
                             eou_default_silence_ms=450,
                             eou_speculate_without_probe=True,
                         )
-                    agent = QwenDirectLiveAgent(
+                    candidate_agent = QwenDirectLiveAgent(
                         self,
                         candidate,
                         speak=False,
@@ -3773,8 +3872,8 @@ class Session:
                     )
                     ready = False
                     try:
-                        await agent.start()
-                        if self._skydive_start != opening:
+                        await candidate_agent.start()
+                        if self._skydive_start != opening or self._live_gen != expected_gen:
                             return
                         if self._closed or self.guard_tripped():
                             await self.live_stop()
@@ -3782,8 +3881,9 @@ class Session:
                         ready = True
                     finally:
                         # Own resources until publication, even on cancellation.
-                        if not ready and not agent._closed:
-                            await agent.close()
+                        if not ready and not candidate_agent._closed:
+                            await candidate_agent.close()
+                    agent = candidate_agent
                     break
                 if cand_vendor in ("ark", "raixis"):
                     verified = False
@@ -3795,7 +3895,9 @@ class Session:
                                 vendor="raixis",
                             )
                         verified = True
-                    agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
+                    if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
+                        return
+                    candidate_agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
                     if self.owner and resolve_platform(self.platform) == "windows" and self.desktop is None:
                         try:
                             loaded = await asyncio.to_thread(
@@ -3808,23 +3910,28 @@ class Session:
                                 type(exc).__name__,
                             )
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
+                        if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
+                            with suppress(Exception):
+                                await candidate_agent.close()
+                            return
                         if loaded:
                             from freefall.audio.speaker_profile import WindowsVoiceFilter
 
                             profile, encoder = loaded
-                            agent.microphone = WindowsVoiceFilter(profile=profile, encoder=encoder)
+                            candidate_agent.microphone = WindowsVoiceFilter(profile=profile, encoder=encoder)
                     if (
                         cand_vendor == "raixis"
                         and (self.desktop or (self.owner and resolve_platform(self.platform) == "windows"))
                         and os.environ.get("STARDIVE_LIVE") == "1"
                     ):
-                        agent.vad.guard_quiet_onsets = True
+                        candidate_agent.vad.guard_quiet_onsets = True
                         if "STARDIVE_WINDOWS_ASR" in os.environ:
-                            from .windows_ui import take_asr
+                            from freefall.server.windows_ui import take_asr
 
-                            agent.local_asr = take_asr(
+                            candidate_agent.local_asr = take_asr(
                                 os.environ["STARDIVE_WINDOWS_ASR"], os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
                             )
+                    agent = candidate_agent
                     break
                 if cand_vendor in ("seed-realtime", "raixis-realtime"):
                     if candidate == RAIXIS_REALTIME and self.desktop and not self.owner:
@@ -3838,9 +3945,11 @@ class Session:
                 if candidate == RAIXIS_REALTIME and self.platform == "windows":
                     # Prepare the planner's HTTP pool before accepting a continuous
                     # stream of PCM. Windows can block during cold TLS setup.
-                    from .windows_ui import prepare_planner
+                    from freefall.server.windows_ui import prepare_planner
 
                     await prepare_planner(cfg)
+                if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
+                    return
                 options = {"session_id": self.voice_session_id} if candidate == RAIXIS_REALTIME else {}
                 backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms, **options)
                 grounder = None
@@ -3852,7 +3961,7 @@ class Session:
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
                 if candidate in REALTIME_SPECS and self.owner and "seed.jev" in self.capabilities:
-                    from ..decide.jev import JevDecider, RaixisJevDecider
+                    from freefall.decide.jev import JevDecider, RaixisJevDecider
 
                     if raixis_auth.is_official_build() or os.environ.get("FREEFALL_JEV_GATEWAY") == "raixis":
                         grounder = decider = RaixisJevDecider()
@@ -3863,10 +3972,17 @@ class Session:
                 elements = self.elements if self.target_app and not self.local else None
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent_type = SeedRealtimeAgent if candidate in REALTIME_SPECS else LiveAgent
-                agent = agent_type(self, backend, resolver, decider, speak=speak)
-                await agent.start()
+                candidate_agent = agent_type(self, backend, resolver, decider, speak=speak)
+                await candidate_agent.start()
+                agent = candidate_agent
                 break
             except asyncio.CancelledError:
+                if candidate_agent is not None:
+                    with suppress(Exception):
+                        await candidate_agent.close()
+                elif backend is not None:
+                    with suppress(Exception):
+                        await backend.close()
                 if self._skydive_start == opening:
                     await self.live_stop()
                 raise
@@ -3874,9 +3990,17 @@ class Session:
                 if skydive:
                     # A cold stop already acknowledged this attempt. Its late
                     # failure must not end a replacement using the same provider.
-                    if self._skydive_start != opening:
+                    if self._skydive_start != opening or self._live_gen != expected_gen:
                         return
                     self._skydive_start = None
+                elif self._closed or self._live_gen != expected_gen:
+                    if candidate_agent is not None:
+                        with suppress(Exception):
+                            await candidate_agent.close()
+                    elif backend is not None:
+                        with suppress(Exception):
+                            await backend.close()
+                    return
                 # Say why (no key, a dead proxy) instead of a bare "cannot start".
                 # redact() scrubs URL credentials and the proxy passwords in use.
                 detail = (
@@ -3889,7 +4013,10 @@ class Session:
                     reason = f"Add {exc.account} in Settings > Models > API keys, then try Live again."
                 first_reason = first_reason or reason
                 print(f"Live startup failed ({redact(candidate)}): {reason}", file=sys.stderr, flush=True)
-                if backend is not None:
+                if candidate_agent is not None:
+                    with suppress(Exception):
+                        await candidate_agent.close()
+                elif backend is not None:
                     with suppress(Exception):  # keep the original startup error
                         await backend.close()
                 if not isinstance(exc, (MissingLiveKey, LiveStartError)) and n + 1 < len(candidates):
@@ -3897,12 +4024,25 @@ class Session:
                 name = redact(spec)
                 await self.emit("live.state", on=False, provider=name, error=first_reason)
                 raise LiveStartError(first_reason) from None
+        if agent is None:
+            return
         if n and backend is not None:
             log(f"Live: {redact(spec)} did not connect; using {backend.name} (same company)")
-        if skydive:
-            self._skydive_start = None
-        self._skydive_text_epoch = 0
-        self.live = agent
+        discard_agent = None
+        async with self._hold_mode_change():
+            if self._closed or self.guard_tripped() or self.live is not None or self._live_gen != expected_gen:
+                if skydive and self._skydive_start == opening:
+                    self._skydive_start = None
+                discard_agent = agent
+            else:
+                if skydive:
+                    self._skydive_start = None
+                self._skydive_text_epoch = 0
+                self.live = agent
+        if discard_agent is not None:
+            with suppress(Exception):
+                await discard_agent.close()
+            return
         try:
             self.drop_audio()
             self.audio_overflow = False
@@ -3915,10 +4055,10 @@ class Session:
                 **({"replay_id": agent.replay.episode_id} if record_replay and getattr(agent, "replay", None) else {}),
             )
             # Listening tells clients to drop pending commands and release held input.
-            if (not skydive or self.live is agent) and not self.turn_busy():
+            if self.live is agent and not self.turn_busy():
                 await self.label("Listening")
         except BaseException:
-            if skydive and self.live is agent:
+            if self.live is agent:
                 await self.live_stop()
             raise
 
@@ -3939,20 +4079,22 @@ class Session:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 return
-            loop.create_task(
-                self.emit(
-                    "live.state",
-                    on=False,
-                    audio_on=False,
-                    task_active=False,
-                    provider=detached.provider,
+            self._track_bg_task(
+                loop.create_task(
+                    self.emit(
+                        "live.state",
+                        on=False,
+                        audio_on=False,
+                        task_active=False,
+                        provider=detached.provider,
+                    )
                 )
             )
 
         job.add_done_callback(_on_done)
 
     async def retire_paused_live(self, agent) -> None:
-        async with self._mode_change:
+        async with self._hold_mode_change():
             if self.live is agent and getattr(agent, "audio_paused", False) and not agent.is_running_task():
                 provider = agent.backend.name
                 has_pending_options = bool(getattr(agent, "_pending_ask_options", None))
@@ -3971,38 +4113,51 @@ class Session:
                         notify_idle(self)
 
     async def live_stop(self, notify=True, *, disconnected=False, keep_task=False, explicit=False):
-        from ..live.qwen_direct import QwenDirectLiveAgent
+        from freefall.live.qwen_direct import QwenDirectLiveAgent
 
-        if (
-            keep_task
-            and notify
-            and not disconnected
-            and not self._closed
-            and not self.guard_tripped()
-            and self.live is not None
-        ):
-            pause_fn = getattr(self.live, "pause_audio", None)
-            if callable(pause_fn) and pause_fn():
-                self.live._paused_notified = True
-                await self.emit(
-                    "live.state",
-                    on=False,
-                    audio_on=False,
-                    task_active=True,
-                    provider=self.live.backend.name,
-                )
-                return
-        opening, self._skydive_start = self._skydive_start, None
-        agent, self.live = self.live, None
-        if isinstance(agent, QwenDirectLiveAgent):
-            # Turning off the mic does not reset the client's epoch floor. A
-            # subsequent typed turn must also supersede late live packets.
-            self._skydive_text_epoch = max(self._skydive_text_epoch, agent._interrupt_seq + 1)
-        self.click_history = None
-        self.private_table_span = None
+        # Serialize state detachment and generation advancement under `_hold_mode_change`,
+        # then release the lock before awaiting slow `agent.close()` so a concurrent
+        # restart after a provider disconnect cannot deadlock on the old close.
+        # (Callers like `set_mode` that already hold `_hold_mode_change` keep holding it.)
+        pause_emit_provider = None
+        async with self._hold_mode_change():
+            if (
+                keep_task
+                and notify
+                and not disconnected
+                and not self._closed
+                and not self.guard_tripped()
+                and self.live is not None
+            ):
+                pause_fn = getattr(self.live, "pause_audio", None)
+                if callable(pause_fn) and pause_fn():
+                    self.live._paused_notified = True
+                    pause_emit_provider = self.live.backend.name
+            if pause_emit_provider is None:
+                self._live_gen += 1
+                opening, self._skydive_start = self._skydive_start, None
+                agent, self.live = self.live, None
+                if isinstance(agent, QwenDirectLiveAgent):
+                    # Turning off the mic does not reset the client's epoch floor. A
+                    # subsequent typed turn must also supersede late live packets.
+                    self._skydive_text_epoch = max(self._skydive_text_epoch, agent._interrupt_seq + 1)
+                self.click_history = None
+                self.private_table_span = None
+                starts = self.live_starts
+                detached = None
+                if agent is None and not keep_task and self._detached_voice_job is not None:
+                    detached, self._detached_voice_job = self._detached_voice_job, None
+        if pause_emit_provider is not None:
+            await self.emit(
+                "live.state",
+                on=False,
+                audio_on=False,
+                task_active=True,
+                provider=pause_emit_provider,
+            )
+            return
         if agent is None:
-            if not keep_task and self._detached_voice_job is not None:
-                detached, self._detached_voice_job = self._detached_voice_job, None
+            if detached is not None:
                 if detached.job is self.job and not detached.job.done():
                     await self.stop(notify=False)
                 if notify and not self._closed:
@@ -4033,7 +4188,6 @@ class Session:
             if disconnected:
                 agent.end_reason = "disconnected"
             self._last_seed_metrics = agent.diagnostics()
-        starts = self.live_starts
         delegated = getattr(agent, "_delegated_job", None)
         try:
             # A stopped stream can still be saving the previous conversation.
@@ -4427,6 +4581,12 @@ class Session:
         if guard_task is not None and not guard_task.done() and guard_task is not asyncio.current_task():
             guard_task.cancel()
             await asyncio.gather(guard_task, return_exceptions=True)
+        current_task = asyncio.current_task()
+        bg_tasks = [t for t in list(self._bg_tasks) if t is not current_task and not t.done()]
+        for bg in bg_tasks:
+            bg.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
         for fut in list(self.pending.values()):
             if not fut.done():
                 fut.cancel()
@@ -4583,7 +4743,7 @@ class Session:
                     raise ValueError("unknown task: not started in this app session")
                 return self.describe_mcp(t)
             case "set_mode":
-                async with self._mode_change:
+                async with self._hold_mode_change():
                     mode = self.validate_mode(args["mode"])
                     self.idle()
                     if mode != self.mode and isinstance(self.live, (ArkConversation, SeedRealtimeAgent)):

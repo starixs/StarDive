@@ -1316,7 +1316,7 @@ class WireSink(Executor):
             copy_mapping = {k: frame.meta[k] for k in _COPY_MAPPING if k in frame.meta}
             # The picture is cut from the frame the model looked at, so it is
             # exactly what it asked for and nothing the client did not send.
-            image = crop_png(frame, cmd.args)
+            image = await asyncio.to_thread(crop_png, frame, cmd.args)
             if image is None:
                 return ExecResult(cmd, error="bad_command: nothing to copy in that region")
             item["image"] = image

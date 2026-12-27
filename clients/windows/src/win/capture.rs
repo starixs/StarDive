@@ -779,6 +779,17 @@ pub struct WinCapture {
 
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
+        let env_display = if target.is_none() && std::env::var("STARDIVE_DESKTOP_UI").as_deref() == Ok("1") {
+            std::env::var("STARDIVE_DISPLAY").ok()
+        } else {
+            None
+        };
+        Self::new_with_display(target, env_display.as_deref())
+    }
+
+    /// Construct capture with an explicit display spec (`None` disables display pinning
+    /// without consulting `STARDIVE_DISPLAY`, avoiding process-wide env mutation in embedded hosts).
+    pub fn new_with_display(target: Option<TargetBinding>, display: Option<&str>) -> Result<WinCapture, String> {
         pin_capture_dll()?;
         let mut session = 0u32;
         // SAFETY: a plain out-parameter call on this process's own id.
@@ -796,11 +807,8 @@ impl WinCapture {
         if monitors.is_empty() {
             return Err("capture: no monitor".into());
         }
-        let pinned = if target.is_none() && std::env::var("STARDIVE_DESKTOP_UI").as_deref() == Ok("1") {
-            std::env::var("STARDIVE_DISPLAY")
-                .ok()
-                .map(|s| pin_display(&monitors, &s))
-                .transpose()?
+        let pinned = if target.is_none() {
+            display.map(|s| pin_display(&monitors, s)).transpose()?
         } else {
             None
         };
@@ -830,7 +838,7 @@ impl WinCapture {
     }
 
     /// Bind an embedded desktop session to the monitor selected by the user.
-    pub(super) fn bind_display(&mut self, spec: &str) -> Result<(), String> {
+    pub fn bind_display(&mut self, spec: &str) -> Result<(), String> {
         self.pinned = Some(pin_display(&self.monitors, spec)?);
         Ok(())
     }

@@ -37,6 +37,7 @@ public final class BrainProcess {
     /// interrupt an in-flight `start()` polling wait immediately instead of blocking 25s+.
     private let cancelLock = NSLock()
     private var _cancelling = false
+    private var probeWakers: [UUID: () -> Void] = [:]
     var cancelling: Bool {
         get { cancelLock.withLock { _cancelling } }
         set { cancelLock.withLock { _cancelling = newValue } }
@@ -46,7 +47,40 @@ public final class BrainProcess {
     /// URL; they differ when another program held it (public #1048).
     private var owner: (token: String, host: String, port: Int, requested: Int)?
     /// Is the program on host:port a StarDive brain? Replaced in tests.
-    public var isFreefallBrain: (String, Int) -> Bool = { BrainProcess.probe(host: $0, port: $1) }
+    public lazy var isFreefallBrain: (String, Int) -> Bool = { [weak self] host, port in
+        guard let self, !self.cancelling else { return false }
+        return BrainProcess.probe(host: host, port: port, registerCancel: { wake in
+            guard let id = self.registerProbeWaker(wake) else { return nil }
+            return { self.unregisterProbeWaker(id) }
+        })
+    }
+
+    private func registerProbeWaker(_ wake: @escaping () -> Void) -> UUID? {
+        cancelLock.withLock {
+            if _cancelling { return nil }
+            let id = UUID()
+            probeWakers[id] = wake
+            return id
+        }
+    }
+
+    private func unregisterProbeWaker(_ id: UUID) {
+        cancelLock.withLock {
+            probeWakers.removeValue(forKey: id)
+        }
+    }
+
+    private func cancelAllProbes() {
+        let wakers = cancelLock.withLock { () -> [() -> Void] in
+            _cancelling = true
+            let list = Array(probeWakers.values)
+            probeWakers.removeAll()
+            return list
+        }
+        for wake in wakers {
+            wake()
+        }
+    }
     /// How many ports after the brain URL's port are tried when another
     /// program holds it (8766 to 8775 for the default 8765).
     public static let fallbackPorts = 10
@@ -155,9 +189,16 @@ public final class BrainProcess {
     }
 
     /// True when something accepts TCP connections on host:port (IPv4 and IPv6).
-    /// Uses `O_NONBLOCK` + `poll` with a 200 ms cap so stalled sockets never freeze exit.
-    public static func listening(host: String, port: Int, timeoutMs: Int32 = 200) -> Bool {
+    /// Uses `O_NONBLOCK` + `poll` with a 200 ms cap and optional cancellation slices
+    /// so stalled sockets never freeze exit.
+    public static func listening(
+        host: String,
+        port: Int,
+        timeoutMs: Int32 = 200,
+        isCancelled: (() -> Bool)? = nil
+    ) -> Bool {
         guard (1...65535).contains(port) else { return false }
+        if isCancelled?() == true { return false }
         let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
         guard !cleanHost.isEmpty else { return false }
         var hints = addrinfo()
@@ -170,6 +211,7 @@ public final class BrainProcess {
         var cur: UnsafeMutablePointer<addrinfo>? = head
         let capMs = max(1, timeoutMs)
         while let info = cur {
+            if isCancelled?() == true { return false }
             let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
             if fd >= 0 {
                 defer { close(fd) }
@@ -181,11 +223,14 @@ public final class BrainProcess {
                 if errno == EINPROGRESS {
                     let deadline = DispatchTime.now().uptimeNanoseconds &+ UInt64(capMs) * 1_000_000
                     while true {
+                        if isCancelled?() == true { return false }
                         let now = DispatchTime.now().uptimeNanoseconds
                         if now >= deadline { break }
                         let remMs = Int32(min(UInt64(Int32.max), (deadline - now + 999_999) / 1_000_000))
+                        let sliceMs = isCancelled == nil ? max(1, remMs) : max(1, min(remMs, 25))
                         var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                        let pr = poll(&pfd, 1, max(1, remMs))
+                        let pr = poll(&pfd, 1, sliceMs)
+                        if pr == 0 { continue }
                         if pr < 0 && errno == EINTR { continue }
                         if pr > 0 && (pfd.revents & Int16(POLLOUT)) != 0 {
                             var soError: Int32 = 0
@@ -243,22 +288,48 @@ public final class BrainProcess {
                 stopNow(reason: "url_port_changed")
             }
             // Our brain for this URL, on its port or the one it moved to.
-            if running, let port = listeningPort, Self.listening(host: ep.host, port: port) {
+            if running, let port = listeningPort,
+               Self.listening(host: ep.host, port: port, isCancelled: { self.cancelling })
+            {
                 DispatchQueue.main.async { done(.started) }
                 return
             }
+            if cancelling {
+                logger.log(.brain, "brain ensure aborted before probe due to shutdown")
+                DispatchQueue.main.async { done(.failed("Brain start cancelled")) }
+                return
+            }
             var port = ep.port
-            if Self.listening(host: ep.host, port: ep.port) {
+            if Self.listening(host: ep.host, port: ep.port, isCancelled: { self.cancelling }) {
+                if cancelling {
+                    logger.log(.brain, "brain ensure aborted before brain probe due to shutdown")
+                    DispatchQueue.main.async { done(.failed("Brain start cancelled")) }
+                    return
+                }
                 if isFreefallBrain(ep.host, ep.port) {
                     // A StarDive brain someone else runs: never given our keys.
                     logger.log(.brain, "detected external StarDive brain on port=\(ep.port); skipping managed launch")
                     DispatchQueue.main.async { done(.alreadyRunning) }
                     return
                 }
+                if cancelling {
+                    logger.log(.brain, "brain ensure aborted during probe due to shutdown")
+                    DispatchQueue.main.async { done(.failed("Brain start cancelled")) }
+                    return
+                }
                 // Another program holds the port (Docker Desktop, public #1048):
                 // never used as the brain. Ours starts on the next free port.
-                let next = Self.nextFreePort(after: ep.port, count: Self.fallbackPorts) {
-                    !Self.listening(host: ep.host, port: $0)
+                let next = Self.nextFreePort(
+                    after: ep.port,
+                    count: Self.fallbackPorts,
+                    isCancelled: { self.cancelling }
+                ) {
+                    !Self.listening(host: ep.host, port: $0, isCancelled: { self.cancelling })
+                }
+                if cancelling {
+                    logger.log(.brain, "brain ensure aborted during port scan due to shutdown")
+                    DispatchQueue.main.async { done(.failed("Brain start cancelled")) }
+                    return
                 }
                 guard let next else {
                     logger.log(.brain, level: .error, "brain port migration failed: ports \(ep.port)...\(ep.port + Self.fallbackPorts) occupied")
@@ -269,16 +340,34 @@ public final class BrainProcess {
                 logger.log(.brain, level: .warning, "port \(ep.port) occupied by non-StarDive process; migrating brain to port \(next)")
                 port = next
             }
+            if cancelling {
+                logger.log(.brain, "brain ensure aborted before start due to shutdown")
+                DispatchQueue.main.async { done(.failed("Brain start cancelled")) }
+                return
+            }
             let outcome = start(host: ep.host, port: port, requested: ep.port, providerSpec: providerSpec,
                                 arguments: arguments, environment: environment, keys: current ?? keys())
             DispatchQueue.main.async { done(outcome) }
         }
     }
 
-    /// The first port after `port` (up to `count` of them) that `isFree` accepts.
-    static func nextFreePort(after port: Int, count: Int, isFree: (Int) -> Bool) -> Int? {
+    /// The first port after `port` (up to `count` of them) that `isFree` accepts,
+    /// stopping early if `isCancelled` becomes true.
+    static func nextFreePort(
+        after port: Int,
+        count: Int,
+        isCancelled: (() -> Bool)? = nil,
+        isFree: (Int) -> Bool
+    ) -> Int? {
         guard port < 65535, count > 0 else { return nil }
-        return (port + 1...min(port + count, 65535)).first(where: isFree)
+        for candidate in (port + 1)...min(port + count, 65535) {
+            if isCancelled?() == true { return nil }
+            if isFree(candidate) {
+                if isCancelled?() == true { return nil }
+                return candidate
+            }
+        }
+        return nil
     }
 
     /// A StarDive brain upgrades a WebSocket on any path and closes one on a
@@ -288,6 +377,17 @@ public final class BrainProcess {
     /// server or any other program, without a session, keys or a frame.
     /// Never through a proxy; `timeout` caps the whole check.
     public static func probe(host: String, port: Int, timeout: TimeInterval = 1) -> Bool {
+        probe(host: host, port: port, timeout: timeout, registerCancel: nil)
+    }
+
+    /// Cancellable variant of `probe(host:port:timeout:)` whose semaphore can be
+    /// woken immediately by `stop()`.
+    static func probe(
+        host: String,
+        port: Int,
+        timeout: TimeInterval = 1,
+        registerCancel: ((@escaping () -> Void) -> (() -> Void)?)?
+    ) -> Bool {
         let h = host.contains(":") ? "[\(host)]" : host
         guard let url = URL(string: "ws://\(h):\(port)/v1/freefall-probe") else { return false }
         let config = URLSessionConfiguration.ephemeral
@@ -298,12 +398,32 @@ public final class BrainProcess {
         let task = session.webSocketTask(with: url)
         let lock = NSLock()
         var answer = false
+        var signalled = false
         let finished = DispatchSemaphore(value: 0)
+        let signalOnce: () -> Void = {
+            let shouldSignal = lock.withLock { () -> Bool in
+                if signalled { return false }
+                signalled = true
+                return true
+            }
+            if shouldSignal { finished.signal() }
+        }
+        var unregister: (() -> Void)?
+        if let registerCancel {
+            guard let unreg = registerCancel({
+                task.cancel()
+                signalOnce()
+            }) else {
+                return false
+            }
+            unregister = unreg
+        }
+        defer { unregister?() }
         task.receive { _ in
             let reason = task.closeReason.map { String(decoding: $0, as: UTF8.self) }
             let isBrain = task.closeCode.rawValue == 1008 && reason == "expected /v1/session"
             lock.withLock { answer = isBrain }
-            finished.signal()
+            signalOnce()
         }
         task.resume()
         _ = finished.wait(timeout: .now() + timeout)
@@ -366,7 +486,7 @@ public final class BrainProcess {
                 stopNow(reason: "cancelled_during_start")
                 return .failed("Brain start cancelled")
             }
-            if Self.listening(host: host, port: port) {
+            if Self.listening(host: host, port: port, isCancelled: { self.cancelling }) {
                 logger.log(.brain, "local brain ready pid=\(p.processIdentifier) port=\(port)")
                 return .started
             }
@@ -438,13 +558,16 @@ public final class BrainProcess {
     }
 
     /// Stop the brain we started (no-op for a brain someone else runs).
-    /// Sets `cancelling = true` before syncing on `queue` so an in-flight `start()`
-    /// polling loop exits promptly instead of stalling shutdown for 25s+.
+    /// Sets `cancelling = true` and wakes any in-flight `probe()` semaphore before
+    /// syncing on `queue` so shutdown never stalls on slow probes or port scans.
     public func stop() {
-        cancelling = true
+        cancelAllProbes()
         queue.sync {
             stopNow(reason: "app_stop")
-            cancelling = false
+            cancelLock.withLock {
+                _cancelling = false
+                probeWakers.removeAll()
+            }
         }
     }
 }

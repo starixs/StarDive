@@ -12,6 +12,8 @@ function sessionOptions({voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpda
 }
 const DEFAULT_IDLE_PAUSE_MINUTES=5;
 const IDLE_PAUSE_OPTIONS=[0,1,3,5,10];
+const IDLE_SPEECH_RMS_THRESHOLD=0.08;
+const IDLE_SPEECH_CONSECUTIVE_FRAMES=5;
 function normalizeIdlePauseMinutes(value){
   const n=Number(value);
   return IDLE_PAUSE_OPTIONS.includes(n)?n:DEFAULT_IDLE_PAUSE_MINUTES;
@@ -2230,7 +2232,7 @@ function island(){
     let submitted=false;
     let reply="";
     let mut_native = { active: false, unlisten: null };
-    let ctx, mic, signal, processor, connected=false, muted=false, pausedByIdleSilence=false, idlePauseTimer=null, togglingMic=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
+    let ctx, mic, signal, processor, connected=false, muted=false, pausedByIdleSilence=false, idlePauseTimer=null, idleDeadlineAt=0, sustainedVoiceFrames=0, togglingMic=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
     function idleResumeSubtitle(){
       const sc=prefs().voiceShortcut;
@@ -2240,19 +2242,36 @@ function island(){
       if(idlePauseTimer!==null){clearTimeout(idlePauseTimer);idlePauseTimer=null;}
     }
     function scheduleIdlePause(forceReset=false){
-      if(forceReset)clearIdlePauseTimer();
+      if(forceReset){clearIdlePauseTimer();idleDeadlineAt=0;}
       const mins=normalizeIdlePauseMinutes(prefs().idlePauseMinutes);
       if(!current()||!connected||muted||call.planning||call.working||call.hearing||mins<=0){
         clearIdlePauseTimer();
+        if(mins<=0||!connected||muted)idleDeadlineAt=0;
         return;
       }
       if(!forceReset&&idlePauseTimer!==null)return;
+      const now=Date.now();
+      const budgetMs=mins*60*1000;
+      const delayMs=(!forceReset&&idleDeadlineAt>now)?Math.min(budgetMs,idleDeadlineAt-now):budgetMs;
+      idleDeadlineAt=now+delayMs;
       idlePauseTimer=setTimeout(()=>{
         idlePauseTimer=null;
+        idleDeadlineAt=0;
         if(current()&&connected&&!muted&&!call.planning&&!call.working&&!call.hearing){
           toggleMute({byIdleSilence:true});
         }
-      },mins*60*1000);
+      },delayMs);
+    }
+    function noteMicLevel(rms){
+      if(Number.isFinite(rms)&&rms>=IDLE_SPEECH_RMS_THRESHOLD){
+        sustainedVoiceFrames++;
+        if(sustainedVoiceFrames>=IDLE_SPEECH_CONSECUTIVE_FRAMES){
+          sustainedVoiceFrames=0;
+          scheduleIdlePause(true);
+        }
+      }else{
+        sustainedVoiceFrames=0;
+      }
     }
     function syncMicButton(){
       if(live!==call)return;
@@ -2263,6 +2282,7 @@ function island(){
       }
     }
     function stopMicCapture(){
+      sustainedVoiceFrames=0;
       mut_native.unlisten?.();mut_native.unlisten=null;
       if(mut_native.active){mut_native.active=false;Promise.resolve(invoke("native_mic_stop",{stream:id})).catch(()=>{});}
       if(processor){processor.onaudioprocess=null;processor.disconnect();processor=null;}
@@ -2306,9 +2326,8 @@ function island(){
         mut_native.unlisten=await listen("native-mic",({payload:ev})=>{
           if(!current()||ev?.stream!==id)return;
           if(ev.kind==="level"&&connected&&!muted){
-            const speaking=ev.rms>=0.015;
             voiceSignal("listening");
-            if(speaking)scheduleIdlePause(true);
+            noteMicLevel(ev.rms);
           }else if(ev.kind==="error"){
             if(current()&&!muted)panel("stop");
           }
@@ -2340,7 +2359,7 @@ function island(){
         const samples=e.inputBuffer.getChannelData(0);
         let energy=0;
         for(let i=0;i<samples.length;i++)energy+=samples[i]*samples[i];
-        if(samples.length&&Math.sqrt(energy/samples.length)>=0.015)scheduleIdlePause(true);
+        if(samples.length)noteMicLevel(Math.sqrt(energy/samples.length));
         for(const sample of samples){
           frame[filled++]=Math.max(-32768,Math.min(32767,Math.round(sample*32768)));
           if(filled<frame.length)continue;
@@ -2516,7 +2535,7 @@ function island(){
           say("已识别 · 可继续说",m.text,"transcript_visible");
         }else if(m.stage==="ignored"){
           live.hearing=false;live.partial="";
-          scheduleIdlePause(true);
+          scheduleIdlePause(false);
           if(live.before)say(...live.before);
           live.before=null;
         }
@@ -2700,7 +2719,7 @@ function island(){
   }
   const currentEvent=m=>generation!==cancelledGeneration&&(!m?.journalId||m.journalId===journalId);
   listen("progress",({payload:m})=>{
-    if(!busy||!currentEvent(m))return;
+    if((!busy&&!m?.idleUi)||!currentEvent(m))return;
     const verbs={open:"打开应用",click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动",wait:"等待画面更新",do:"执行操作",done:"核对结果"};
     if(live?.connected&&m.event==="step"){
       clearChoices();
@@ -2709,6 +2728,10 @@ function island(){
       const tail=live.muted?"麦克风已关":"可插话";
       const status=[verb==="wait"?"等待中 · "+tail:verb==="done"?"正在核对结果":"执行中 · "+tail,verbs[verb]||m.verb||"正在核对画面"];
       if(live.hearing)live.before=status;else say(...status,"action_visible");
+      return;
+    }
+    if(m.event==="error"){
+      say("未完成",m.text||"操作未完成","failure_visible");
       return;
     }
     say(m.event==="answer"?"回复":"正在处理",m.text||verbs[m.verb]||m.verb||"正在观察",

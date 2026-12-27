@@ -970,6 +970,7 @@ class QwenDirectLiveAgent:
         self._idle_timer: asyncio.Task[None] | None = None
         self._revoke_close_task: asyncio.Task[None] | None = None
         self._revoke_tasks: set[asyncio.Task[Any]] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._clicked_field: str | WindowsField | None = None
         self._unconfirmed = ""
         self._unknown_lines: set[str] = set()
@@ -1292,11 +1293,23 @@ class QwenDirectLiveAgent:
             if self._write_worker is not None:
                 await asyncio.shield(self._write_worker)
 
+    def _track_bg_task(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                with suppress(Exception):
+                    t.exception()
+
+        task.add_done_callback(_done)
+        return task
+
     def discard_audio(self) -> None:
         """Drop buffered microphone audio and release barge-in hold without cancelling a running task."""
         self._discard_pending_audio(cancel_in_flight=not (self.is_running_task() or self._busy))
         if self.duplex:
-            self.duplex.gate.reset()
+            self.duplex.reset_gate()
             self.duplex.reset_candidate("cancelled", include_finishing=True)
         self._pcm16_buf.clear()
         self._speech_authority = None
@@ -1327,6 +1340,11 @@ class QwenDirectLiveAgent:
         if self._worker is not None and not self._worker.done():
             self._queue.put_nowait(("shutdown", None))
             stopping.append(self._worker)
+        current = asyncio.current_task()
+        for bg in list(self._bg_tasks):
+            if bg is not current and not bg.done():
+                bg.cancel()
+                stopping.append(bg)
         try:
             if stopping:
                 await asyncio.gather(*stopping, return_exceptions=True)
@@ -1733,6 +1751,37 @@ class QwenDirectLiveAgent:
     def feed_audio(self, payload: bytes, seq: int | None = None) -> None:
         self.feed_audio_packet(payload, seq, None)
 
+    async def feed_audio_packet_async(self, payload: bytes, seq: int | None, client_ts: float | None) -> None:
+        """Async WS ingress: runs 50 Hz duplex AudioGate/VAD inference off the event loop."""
+        if self._closed or self._audio_paused or not payload:
+            return
+        if self.duplex:
+            self._pcm16_buf.extend(payload)
+            if self.flywheel is not None:
+                resampled_packets: list[bytes] = []
+                while len(self._pcm16_buf) >= 960:
+                    packet_24k = bytes(self._pcm16_buf[:960])
+                    del self._pcm16_buf[:960]
+                    resampled_packets.append(resample_pcm16(packet_24k, self.rate, SAMPLE_RATE))
+                if resampled_packets:
+                    self.flywheel.record_audio(
+                        time.monotonic(),
+                        b"".join(resampled_packets),
+                        seq=seq,
+                        client_ts=client_ts,
+                    )
+                    for packet_16k in resampled_packets:
+                        await self.duplex.feed_async(packet_16k, seq, client_ts)
+                return
+            packets: list[bytes] = []
+            while len(self._pcm16_buf) >= 960:
+                packets.append(bytes(self._pcm16_buf[:960]))
+                del self._pcm16_buf[:960]
+            for packet in packets:
+                await self.duplex.feed_async(packet, seq, client_ts)
+            return
+        self.feed_audio_packet(payload, seq, client_ts)
+
     def feed_audio_packet(self, payload: bytes, seq: int | None, client_ts: float | None) -> None:
         if self._closed or self._audio_paused or not payload:
             return
@@ -2076,7 +2125,7 @@ class QwenDirectLiveAgent:
             return False
         self._audio_paused = True
         if self.duplex:
-            self.duplex.gate.reset()
+            self.duplex.reset_gate()
             self.duplex.reset_candidate("cancelled", include_finishing=True)
         # Preserve an already-queued utterance or text turn if `_loop` has not
         # dequeued it yet, and never cancel an in-flight prestream send on an
@@ -2120,7 +2169,7 @@ class QwenDirectLiveAgent:
         self._retiring = True
         retire = getattr(self.s, "retire_paused_live", None)
         if callable(retire):
-            asyncio.create_task(retire(self))
+            self._track_bg_task(asyncio.create_task(retire(self)))
         return True
 
     def cancel_tools(self) -> list[asyncio.Task]:
@@ -4627,9 +4676,12 @@ class QwenDirectLiveAgent:
                 self._ink_payload = ""
                 self._ink_preview = None
                 self._streaming_ink_active = False
+                keep_live = bool(is_steering_barge and self.duplex and self.duplex.keep_live_connection)
+                if self.duplex:
+                    self.duplex.keep_live_connection = False
                 if self._cancel_event.is_set() and isinstance(self.adapter, QwenRealtimeAdapter):
-                    if is_steering_barge and self.duplex and self.duplex.keep_live_connection:
-                        self.duplex.keep_live_connection = False
+                    if keep_live:
+                        pass
                     elif (is_steering_barge or preserve_takeover_goal) and not revoked_mid_turn and not self._closed:
                         await self.adapter.retire_socket(abort=True, preserve_goal=True)
                     elif self._interrupt_reason != "memory_revoked" or self.adapter._ws is turn_ws:

@@ -2,6 +2,7 @@
 
 import base64
 import asyncio
+from collections import deque
 import json
 import math
 import os
@@ -88,6 +89,50 @@ _ROUTED_COMPANIES = {
 }
 MODES = {"drive": "前台控制", "background": "后台操作"}
 send_lock = threading.Lock()
+_EMIT_MAX_PENDING = 2048
+_EMIT_COND = threading.Condition()
+_EMIT_PENDING: deque[tuple[str, str, object]] = deque()
+_EMIT_IN_FLIGHT = False
+_EMIT_THREAD: threading.Thread | None = None
+
+
+def _emit_worker():
+    global _EMIT_IN_FLIGHT
+    while True:
+        with _EMIT_COND:
+            while not _EMIT_PENDING:
+                _EMIT_COND.wait()
+            _event, line, stream = _EMIT_PENDING.popleft()
+            _EMIT_IN_FLIGHT = True
+        try:
+            with send_lock:
+                print(line, file=stream, flush=True)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with _EMIT_COND:
+                _EMIT_IN_FLIGHT = False
+                if not _EMIT_PENDING:
+                    _EMIT_COND.notify_all()
+
+
+def _ensure_emit_worker_locked():
+    global _EMIT_THREAD
+    if _EMIT_THREAD is None or not _EMIT_THREAD.is_alive():
+        _EMIT_THREAD = threading.Thread(target=_emit_worker, name="stardive-bridge-stdout", daemon=True)
+        _EMIT_THREAD.start()
+
+
+def flush_emit(timeout=5.0):
+    """Wait until all queued stdout JSON lines have been flushed before os._exit()."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _EMIT_COND:
+        while _EMIT_PENDING or _EMIT_IN_FLIGHT:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _EMIT_COND.wait(remaining)
+    return True
 
 
 class Failure(Exception):
@@ -185,8 +230,22 @@ def _open_client_log(max_bytes=CLIENT_LOG_MAX_BYTES, backups=CLIENT_LOG_BACKUPS)
 
 
 def emit(event, **fields):
-    with send_lock:
-        print(json.dumps(dict(event=event, **fields), ensure_ascii=True), flush=True)
+    line = json.dumps(dict(event=event, **fields), ensure_ascii=True)
+    stream = sys.stdout
+    with _EMIT_COND:
+        if len(_EMIT_PENDING) >= _EMIT_MAX_PENDING:
+            # Drop oldest non-terminal entry so control/result/failure lines never stall the reader.
+            dropped = False
+            for idx, (ev, _, _) in enumerate(_EMIT_PENDING):
+                if ev not in ("result", "failure", "draw"):
+                    del _EMIT_PENDING[idx]
+                    dropped = True
+                    break
+            if not dropped:
+                _EMIT_PENDING.popleft()
+        _EMIT_PENDING.append((event, line, stream))
+        _ensure_emit_worker_locked()
+        _EMIT_COND.notify()
 
 
 def private_row(row):
@@ -279,6 +338,7 @@ def watch_voice(timeout, extra):
                 return
             pending.extend(chunk)
         emit("failure", text="语音转写超时，请重试。")
+        flush_emit(timeout=1.5)
     finally:
         os._exit(2)
 
@@ -1107,6 +1167,7 @@ class Task:
         self.needs_input = False
         self.question_options = []
         self.trace_lock = threading.Lock()
+        self._trace_write_seq = 0
         self.timeline = None
         self.first_pcm = True
         self.partial_received = False
@@ -1129,23 +1190,39 @@ class Task:
             if self.timeline is not None:
                 self.timeline.add(phase, legacy=self.trace[-120:])
                 return
-            try:
-                dest = Path.home() / ".stardive" / "desktop-last.json"
-                dest.parent.mkdir(exist_ok=True)
-                tmp = dest.with_suffix(".tmp")
-                tmp.write_text(json.dumps(self.trace[-120:]), encoding="ascii")
-                # A Windows log viewer can briefly deny rename. Keep the
-                # last receipt visible even if it was reading planner_done.
-                for delay in (0, 0.015, 0.04, 0.08, 0.16):
-                    if delay:
-                        time.sleep(delay)
-                    try:
-                        tmp.replace(dest)
-                        break
-                    except PermissionError:
-                        continue
-            except OSError:
-                pass
+            self._trace_write_seq += 1
+            write_seq = self._trace_write_seq
+            snapshot = list(self.trace[-120:])
+        # Perform temp-file write and retry sleeps outside `self.trace_lock` so
+        # concurrent stdin/event threads never block behind Windows file-rename retries.
+        tmp = None
+        replaced = False
+        try:
+            dest = Path.home() / ".stardive" / "desktop-last.json"
+            dest.parent.mkdir(exist_ok=True)
+            tmp = dest.with_name(f"{dest.name}.{threading.get_ident()}.{write_seq}.tmp")
+            tmp.write_text(json.dumps(snapshot), encoding="ascii")
+            # A Windows log viewer can briefly deny rename. Keep the
+            # last receipt visible even if it was reading planner_done.
+            for delay in (0, 0.015, 0.04, 0.08, 0.16):
+                if delay:
+                    time.sleep(delay)
+                if self._trace_write_seq != write_seq:
+                    return
+                try:
+                    tmp.replace(dest)
+                    replaced = True
+                    break
+                except PermissionError:
+                    continue
+        except OSError:
+            pass
+        finally:
+            if tmp is not None and not replaced:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def finish(self, output, code, expired=False):
         for line in output.splitlines():
@@ -3099,5 +3176,7 @@ if __name__ == "__main__":
             emit("failure", text=f"语音服务异常（{detail}），请重试。")
         else:
             emit("failure", text="本机操作失败，请检查运行环境和权限。")
+    # Drain queued stdout lines (especially the terminal result/failure) before os._exit(0).
+    flush_emit()
     # A daemon may be blocked in stdin.readline at interpreter shutdown.
     os._exit(0)
