@@ -264,3 +264,186 @@ def test_context_drops_stale_live_actions_and_failures_across_finished_or_new_go
     ctx2.record_user_intent("打开记事本", source="voice", force_new_goal=True)
     assert list(ctx2._live_actions) == []
     store2.close()
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["click 500 500", "press ArrowLeft", 'type "sum"', "scroll 500 500 0 -120"],
+)
+def test_windows_direct_ws_drive_survives_pixel_blink_and_scaled_inspect(monkeypatch, line):
+    """Owner-proof Windows direct-WS Drive sessions delegate pixel/ROI checks to native Gate 3."""
+    from freefall.server.dispatch import WireGate
+
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = Client("success").session
+        s.platform, s.owner, s.owner_proof, s.desktop = "windows", True, "a" * 64, None
+        s.mode = "drive"
+        s.cfg.provider = "raixis:test"
+        s.brain = partial(s.brain, model=NoModel())
+        s.live = QwenDirectLiveAgent(s, RAIXIS_SKYDIVE)
+        s.request = AsyncMock(return_value={"ok": True, "observed": {"via": "hid-events"}})
+
+        # WireGate remains non-direct on Windows while direct-WS Drive is enabled.
+        assert s.direct_live_client is False
+        assert s.windows_direct_ws_drive_client is True
+        b = s.brain(planning=False, live_step=1)
+        assert isinstance(b.gate, WireGate) and b.gate.direct is False
+
+        # 1. Same-resolution pixel blink (caret / clock / island animation) must not reject.
+        source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=1, display=1, scale=1.0))))
+        s.ring.push(Frame(jpeg(8), 1920, 1080, s.clock.now()))
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=2, display=1, scale=1.0))))
+        step = LiveStep(source, "drive")
+        await s.live_act([line], step=step)
+        assert step.sent is True
+        s.request.assert_awaited_once()
+        item = s.request.await_args.kwargs["cmds"][0]
+        assert item["seq"] == item["frame_seq"] == source.seq
+
+        # 2. Cross-resolution frame.inspect (2048x1152) -> cruise (1920x1080) on same surface
+        # must also dispatch with source.seq so Windows Gate 3 validates scaled ROI.
+        s.request.reset_mock()
+        inspect_src = s.ring.push(Frame(jpeg(None), 2048, 1152, s.clock.now()))
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=3, display=1, scale=1.0))))
+        s.ring.push(Frame(jpeg(8), 1920, 1080, s.clock.now()))
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=4, display=1, scale=1.0))))
+        step2 = LiveStep(inspect_src, "drive")
+        await s.live_act([line], step=step2)
+        assert step2.sent is True
+        s.request.assert_awaited_once()
+        item2 = s.request.await_args.kwargs["cmds"][0]
+        assert item2["seq"] == item2["frame_seq"] == inspect_src.seq
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["no_owner_proof", "background", "private_capture", "display_changed", "held"])
+def test_windows_direct_ws_drive_fails_closed_on_security_boundaries(monkeypatch, case):
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = Client("success").session
+        s.platform, s.owner, s.desktop = "windows", True, None
+        s.owner_proof = None if case == "no_owner_proof" else "a" * 64
+        s.mode = "background" if case == "background" else "drive"
+        if case == "private_capture":
+            s.target_app = "Excel"
+            s.capture_mode = "app"
+        s.cfg.provider = "raixis:test"
+        s.brain = partial(s.brain, model=NoModel())
+        s.live = QwenDirectLiveAgent(s, RAIXIS_SKYDIVE)
+        s.request = AsyncMock(return_value={"ok": True, "observed": {"via": "hid-events"}})
+
+        if case in ("no_owner_proof", "background", "private_capture"):
+            assert s.windows_direct_ws_drive_client is False
+        else:
+            assert s.windows_direct_ws_drive_client is True
+
+        source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=1, display=1, scale=1.0))))
+        if case == "held":
+            s.note_frames_held("paused")
+        next_display = 2 if case == "display_changed" else 1
+        s.ring.push(Frame(jpeg(8), 1920, 1080, s.clock.now()))
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=2, display=next_display, scale=1.0))))
+
+        step = LiveStep(source, s.mode)
+        await s.live_act(["click 500 500"], step=step)
+        assert step.sent is False
+        s.request.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_windows_gate3_stale_target_zero_delivery_sets_not_executed_for_replan(monkeypatch):
+    """Gate 3 `stale_target` with zero-delivery receipt marks `step.not_executed` so fastbrain replans."""
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = Client("success").session
+        s.platform, s.owner, s.owner_proof, s.desktop = "windows", True, "a" * 64, None
+        s.mode = "drive"
+        s.cfg.provider = "raixis:test"
+        s.brain = partial(s.brain, model=NoModel())
+        agent = QwenDirectLiveAgent(s, RAIXIS_SKYDIVE)
+        s.live = agent
+        s.request = AsyncMock(
+            return_value={
+                "ok": False,
+                "error": "stale_target",
+                "observed": {"via": "none", "posted": "0"},
+            }
+        )
+
+        source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=1, display=1, scale=1.0))))
+        # Push a newer frame so replan wait_for resolves immediately.
+        s.ring.push(Frame(jpeg(8), 1920, 1080, s.clock.now()))
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=2, display=1, scale=1.0))))
+
+        # 1. Dispatch layer marks step.not_executed = True on zero-delivery stale_target.
+        step = LiveStep(source, "drive")
+        await s.live_act(["click 500 500"], step=step)
+        assert step.sent is True
+        assert step.not_executed is True
+        assert step.error == "stale_target"
+
+        # 2. QwenDirectLiveAgent enters `observe` to replan instead of failing the task
+        # and does not lock the line into `_unknown_lines`.
+        import time
+        from freefall.skydive.dsl import ActionCommand
+
+        agent.enable_roi_guard = False
+        cmd = ActionCommand("click", {"x": 500, "y": 500})
+        reason, status = await agent._dispatch_dsl(
+            cmd,
+            source,
+            time.monotonic(),
+            generation=0,
+        )
+        assert (reason, status) == ("stale_target", "observe")
+        assert agent._unknown_lines == set()
+        assert agent._unknown_norm_keys == set()
+
+        # 3. With confirm_token, client stale_target still fails closed as confirm_target_changed.
+        reason_cfm, status_cfm = await agent._dispatch_dsl(
+            cmd,
+            source,
+            time.monotonic(),
+            generation=0,
+            confirm_token="a" * 64,
+        )
+        assert (reason_cfm, status_cfm) == ("confirm_target_changed", "failed")
+
+    asyncio.run(run())
+
+
+def test_computer_input_nack_before_qwen_text_agent_advances_server_text_epoch(monkeypatch):
+    """Receiving `computer.input.nack` before `_qwen_text_agent` exists still advances `_skydive_text_epoch`."""
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = Client("success").session
+        s.platform, s.owner, s.owner_proof, s.desktop = "windows", True, "a" * 64, None
+        s.mode = "drive"
+        assert s.live is None
+        assert s._qwen_text_agent is None
+        assert s._skydive_text_epoch == 0
+
+        await s.receive(
+            json.dumps(
+                dict(
+                    type="computer.input.nack",
+                    id="n1",
+                    session=s.id,
+                    ts=1.0,
+                    data=dict(scope="escape", cmd_ids=[], released=[]),
+                )
+            )
+        )
+        assert s._skydive_text_epoch == 1
+
+    asyncio.run(run())

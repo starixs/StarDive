@@ -56,18 +56,42 @@ $commands+=foreach($d in ($items | Where-Object PSIsContainer | Sort-Object {$_.
  'RMDir "$INSTDIR\'+$d.FullName.Substring($stage.Length+1).Replace('$','$$')+'"'
 }
 [IO.File]::WriteAllLines("$manifestDir\files.nsh",[string[]]$commands,[Text.UTF8Encoding]::new($true))
-# Only move paths owned by this payload. Keep unrelated files in place.
-$payload=@('Uninstall.exe')+@($files | ForEach-Object {$_.FullName.Substring($stage.Length+1).Replace('$','$$')})
-$save=@()
-$restore=@()
-$discard=@()
+# Move brain\ as a whole directory on upgrade so removed files from prior versions never linger,
+# and only move top-level paths owned by this payload (leaving unrelated user files untouched).
+$nonBrainFiles=@($files | Where-Object {
+ -not $_.FullName.Substring($stage.Length+1).StartsWith('brain\',[StringComparison]::OrdinalIgnoreCase)
+})
+$payload=@('Uninstall.exe')+@($nonBrainFiles | ForEach-Object {$_.FullName.Substring($stage.Length+1).Replace('$','$$')})
+$save=@(
+ '${If} ${FileExists} "$INSTDIR\brain\*.*"',
+ '  Rename "$INSTDIR\brain" "$INSTDIR\.stardive-rollback\brain-prev"',
+ '  IfErrors restore',
+ '${EndIf}'
+)
+$restore=@(
+ '${If} ${FileExists} "$INSTDIR\.stardive-rollback\brain-prev\*.*"',
+ '  ${If} ${FileExists} "$INSTDIR\brain\*.*"',
+ '    RMDir /r "$INSTDIR\brain"',
+ '  ${EndIf}',
+ '  Rename "$INSTDIR\.stardive-rollback\brain-prev" "$INSTDIR\brain"',
+ '${EndIf}'
+)
+$discard=@(
+ '${If} ${FileExists} "$INSTDIR\.stardive-rollback\brain-prev\*.*"',
+ '  RMDir /r "$INSTDIR\.stardive-rollback\brain-prev"',
+ '${EndIf}'
+)
+$rollbackManifest=@('# StarDive rollback backup manifest (backup_entry<TAB>relative_path)',"brain-prev`tbrain")
 for($i=0;$i -lt $payload.Length;$i++){
- $path='$INSTDIR\'+$payload[$i]
+ $relPath=$payload[$i]
+ $path='$INSTDIR\'+$relPath
  $backup='$INSTDIR\.stardive-rollback\'+$i
- $save+=@(('IfFileExists "'+$path+'" 0 +3'),('Rename "'+$path+'" "'+$backup+'"'),'IfErrors restore')
- $restore+=@(('IfFileExists "'+$backup+'" 0 +3'),('Delete "'+$path+'"'),('Rename "'+$backup+'" "'+$path+'"'))
+ $rollbackManifest+=("$i`t"+$relPath.Replace('$$','$'))
+ $save+=@(('${If} ${FileExists} "'+$path+'"'),('  Rename "'+$path+'" "'+$backup+'"'),'  IfErrors restore','${EndIf}')
+ $restore+=@(('${If} ${FileExists} "'+$backup+'"'),('  Delete "'+$path+'"'),('  Rename "'+$backup+'" "'+$path+'"'),'${EndIf}')
  $discard+=('Delete "'+$backup+'"')
 }
+[IO.File]::WriteAllLines("$manifestDir\rollback-manifest.txt",[string[]]$rollbackManifest,[Text.UTF8Encoding]::new($false))
 foreach($part in 'save','restore','discard'){
  [IO.File]::WriteAllLines("$manifestDir\$part.nsh",[string[]](Get-Variable -Name $part -ValueOnly),[Text.UTF8Encoding]::new($true))
 }
@@ -80,6 +104,7 @@ if($CaptionStage){
  foreach($part in 'save','restore','discard','files'){
   Remove-Item -LiteralPath "$manifestDir\$part.nsh"
  }
+ Remove-Item -LiteralPath "$manifestDir\rollback-manifest.txt"
  [IO.Directory]::Delete($manifestDir)
 }
 $checksum | Format-List

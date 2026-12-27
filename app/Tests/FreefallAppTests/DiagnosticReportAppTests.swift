@@ -81,3 +81,34 @@ private func reportState(logDir: URL) -> (AppState, CapturePasteboard) {
     #expect(text.contains(step2))
     #expect(!text.contains("Dana"))
 }
+
+@MainActor @Test func copyAReportRedactsDecodedRaixisSessionTokens() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("report-raixis-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (s, board) = reportState(logDir: dir)
+    let prodJSON = #"{"access_token":"raixis_prod_access_secret_999","refresh_token":"raixis_prod_refresh_secret_888"}"#
+    let testJSON = #"{"access_token":"raixis_test_access_secret_777","refresh_token":"raixis_test_refresh_secret_666"}"#
+    let prodB64 = Data(prodJSON.utf8).base64EncodedString()
+    let testB64 = Data(testJSON.utf8).base64EncodedString()
+    s.brainKeys = { _ in
+        [
+            "RAIXIS_SESSION": prodB64,
+            "RAIXIS_TEST_SESSION": testB64,
+        ]
+    }
+    try """
+        brain listening on ws://127.0.0.1:8765
+        RuntimeError: prod token raixis_prod_access_secret_999 and refresh raixis_prod_refresh_secret_888
+        RuntimeError: test token raixis_test_access_secret_777 and refresh raixis_test_refresh_secret_666
+        """.write(to: s.brain.logURL, atomically: true, encoding: .utf8)
+
+    s.copyReport()
+    let text = try #require(board.text)
+    #expect(!text.contains("raixis_prod_access_secret_999"))
+    #expect(!text.contains("raixis_prod_refresh_secret_888"))
+    #expect(!text.contains("raixis_test_access_secret_777"))
+    #expect(!text.contains("raixis_test_refresh_secret_666"))
+    #expect(!text.contains(prodB64))
+    #expect(!text.contains(testB64))
+}

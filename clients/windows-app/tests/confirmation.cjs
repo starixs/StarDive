@@ -73,10 +73,12 @@ const path=require("node:path"),assert=require("node:assert/strict");
     await showCard("late",5000);
     assert.equal(await page.isVisible("#confirmBar"),false);
     const stoppedId=await page.evaluate(()=>{
+      localStorage.removeItem("raixisBalanceRefresh");
       finishTask({text:"已停止"});
       return taskId;
     });
     await page.waitForFunction(()=>!document.querySelector("#keyboard").disabled);
+    assert.ok(await page.evaluate(()=>Boolean(localStorage.getItem("raixisBalanceRefresh"))),"submitTask should trigger raixisBalanceRefresh");
     await page.evaluate(()=>handlers.input());
     await page.fill("#prompt","重启后的模拟任务");
     await page.press("#prompt","Enter");

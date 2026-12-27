@@ -20,11 +20,10 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -51,7 +50,7 @@ use windows::Win32::Security::Cryptography::{
 
 use crate::brain_manager::{BrainFingerprint, BrainManager, BrainRuntimePaths};
 use crate::confirmation::{self, Card};
-use crate::{desktop_enum, island, journal};
+use crate::{desktop_enum, island, journal, storage};
 
 const RAIXIS_SEED: &str = "raixis:doubao-seed-2-2-turbo";
 const RAIXIS_QWEN_LIVE: &str = "raixis-realtime:qwen3.8-omni-flash-realtime";
@@ -61,16 +60,15 @@ const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
 const LIVE_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
 const TASK_TIMEOUT: Duration = Duration::from_secs(150);
+const IDLE_UI_INITIAL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_UI_QUIET_SETTLE: Duration = Duration::from_millis(600);
 const ACTION_IDLE_CONFIRM: Duration = Duration::from_millis(80);
-const HISTORY_LIMIT: usize = 60;
+const HISTORY_LIMIT: usize = 200;
 const MEMORY_ENTRY_LIMIT: usize = 12;
-const MAX_DPAPI_MEMORY_BYTES: u64 = 256 * 1024;
-const MAX_TASK_HISTORY_BYTES: u64 = 512 * 1024;
 const MAX_SPEAKER_PROFILE_BYTES: u64 = 64 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const WINDOWS_SPEAKER_PROFILE_FILE: &str = "speaker-eres2netv2-v1.bin";
-
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+pub const RAIXIS_PROFILE_TTL: Duration = Duration::from_secs(60);
 
 /// Fail-closed hard defense ensuring `local-live` (on-device offline transcription)
 /// can NEVER enter `SessionHost::execute_live` and stream raw audio to the cloud.
@@ -125,27 +123,83 @@ pub(crate) fn validate_speaker_mode(req: &Value, service_home: &Path) -> Result<
     Ok(speaker.to_string())
 }
 
+fn parse_amount(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()).unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+pub fn is_auth_or_billing_error(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    trimmed.contains("401")
+        || trimmed.contains("402")
+        || trimmed.contains("积分")
+        || trimmed.contains("欠费")
+        || trimmed.contains("登录已过期")
+        || trimmed.contains("重新登录")
+}
+
+fn mark_raixis_profile_stale(profile: &Arc<Mutex<Option<RaixisProfile>>>) {
+    if let Ok(mut guard) = profile.lock()
+        && let Some(p) = guard.as_mut()
+    {
+        p.stale = true;
+    }
+}
+
 /// Cached Raixis account status synced from `whoami` / `login` / `logout`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RaixisProfile {
     pub signed: bool,
+    pub funnel_key: String,
     pub expired: bool,
     pub realtime: bool,
     pub qwen_realtime: bool,
-    pub credits: i64,
-    pub debt: i64,
+    pub credits: f64,
+    pub debt: f64,
+    pub fetched_at: Instant,
+    pub stale: bool,
+}
+
+impl Default for RaixisProfile {
+    fn default() -> Self {
+        Self {
+            signed: false,
+            funnel_key: String::new(),
+            expired: false,
+            realtime: false,
+            qwen_realtime: false,
+            credits: 0.0,
+            debt: 0.0,
+            fetched_at: Instant::now(),
+            stale: false,
+        }
+    }
 }
 
 impl RaixisProfile {
     pub fn from_bridge_value(v: &Value) -> Self {
         Self {
             signed: v["signed"].as_bool().unwrap_or(false),
+            funnel_key: v["funnelKey"].as_str().unwrap_or_default().to_owned(),
             expired: v["expired"].as_bool().unwrap_or(false),
             realtime: v["realtime"].as_bool().unwrap_or(false),
             qwen_realtime: v["qwenRealtime"].as_bool().unwrap_or(false),
-            credits: v["credits"].as_i64().unwrap_or(0),
-            debt: v["debt"].as_i64().unwrap_or(0),
+            credits: parse_amount(&v["credits"]),
+            debt: parse_amount(&v["debt"]),
+            fetched_at: Instant::now(),
+            stale: false,
         }
+    }
+
+    pub fn is_stale(&self, ttl: Duration) -> bool {
+        self.stale || self.fetched_at.elapsed() >= ttl
+    }
+
+    pub fn needs_refresh(&self, ttl: Duration) -> bool {
+        !self.signed || self.debt > 0.0 || self.credits <= 0.0 || self.is_stale(ttl)
     }
 
     pub fn validate_for_run(&self) -> Result<(), String> {
@@ -156,7 +210,7 @@ impl RaixisProfile {
                 "请先登录锐识账号".into()
             });
         }
-        if self.debt > 0 || self.credits <= 0 {
+        if self.debt > 0.0 || self.credits <= 0.0 {
             return Err("锐识积分不足或存在欠费，请检查账号。".into());
         }
         Ok(())
@@ -203,6 +257,7 @@ struct Run {
     monitor: Mutex<Option<Monitor>>,
     sender: Mutex<Option<PrioritizedSender>>,
     wake: mpsc::Sender<Instant>,
+    is_idle_ui: bool,
 }
 
 impl Run {
@@ -249,9 +304,14 @@ impl Run {
     }
 
     fn bind(self: &Arc<Self>, session: &mut PersistentSession) -> Result<(), String> {
+        let interrupts_on_input = session.key.mode == Mode::Drive;
         let client = &mut session.client;
         client.final_gate().bind_run(self.input.token.clone());
-        freefall_windows::win::monitor::attach_final_gate(client.final_gate(), client.started_at());
+        freefall_windows::win::monitor::attach_final_gate(
+            client.final_gate(),
+            client.started_at(),
+            interrupts_on_input,
+        );
         let weak = Arc::downgrade(self);
         client.set_user_monitor(Box::new(move || {
             weak.upgrade()
@@ -313,6 +373,7 @@ fn prepare_cleanup(
 /// Keep the next run out until the previous release thread has finished.
 pub(super) struct Reservation {
     active: Active,
+    active_cleared: Arc<Condvar>,
     run: Arc<Run>,
     cleanup: Option<JoinHandle<()>>,
 }
@@ -341,6 +402,7 @@ impl Drop for Reservation {
             let _ = handle.join();
         }
         self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.active_cleared.notify_all();
     }
 }
 
@@ -373,9 +435,11 @@ enum HostCmd {
         approved: bool,
     },
     UiAction {
+        app: AppHandle,
         action: freefall_client_core::protocol::UiAction,
     },
     AnswerInsert {
+        app: AppHandle,
         text: String,
     },
     MemorySync {
@@ -404,6 +468,7 @@ struct PersistentSession {
     sender: PrioritizedSender,
     provider: String,
     provider_spec: String,
+    scope_description: String,
     created: SessionCreated,
 }
 
@@ -415,6 +480,7 @@ pub struct SessionHost {
     worker_done: Arc<(Mutex<bool>, Condvar)>,
     shutdown_flag: Arc<AtomicBool>,
     active: Active,
+    active_cleared: Arc<Condvar>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -425,6 +491,8 @@ impl SessionHost {
     pub fn new(official: bool, overlay: NativeOverlayService) -> Self {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let active = Active::default();
+        let active_cleared = Arc::new(Condvar::new());
         let live_audio = Arc::new(Mutex::new(None));
         let voice_player = Arc::new(NativeVoicePlayer::new());
         let voice_enabled = Arc::new(AtomicBool::new(true));
@@ -433,6 +501,8 @@ impl SessionHost {
         let (tx, rx) = mpsc::channel::<HostCmd>();
         let shutdown_w = Arc::clone(&shutdown_flag);
         let done_w = Arc::clone(&worker_done);
+        let active_w = Arc::clone(&active);
+        let cleared_w = Arc::clone(&active_cleared);
         let live_w = Arc::clone(&live_audio);
         let vp_w = Arc::clone(&voice_player);
         let ve_w = Arc::clone(&voice_enabled);
@@ -441,7 +511,9 @@ impl SessionHost {
         let handle = thread::Builder::new()
             .name("stardive-session-host".into())
             .spawn(move || {
-                run_session_worker(official, overlay, rx, shutdown_w, live_w, vp_w, ve_w, prof_w);
+                run_session_worker(
+                    official, overlay, rx, shutdown_w, active_w, cleared_w, live_w, vp_w, ve_w, prof_w,
+                );
                 let (lock, cv) = &*done_w;
                 if let Ok(mut done) = lock.lock() {
                     *done = true;
@@ -456,7 +528,8 @@ impl SessionHost {
             worker: Mutex::new(Some(handle)),
             worker_done,
             shutdown_flag,
-            active: Active::default(),
+            active,
+            active_cleared,
             live_audio,
             voice_player,
             voice_enabled,
@@ -482,12 +555,33 @@ impl SessionHost {
         }
     }
 
+    pub fn invalidate_raixis_profile(&self) {
+        mark_raixis_profile_stale(&self.raixis_profile);
+    }
+
     pub fn cached_raixis_profile(&self) -> Option<RaixisProfile> {
         self.raixis_profile.lock().ok().and_then(|g| g.clone())
     }
 
     pub(super) fn reserve(&self, app: AppHandle) -> Result<Reservation, String> {
         let mut active = self.active.lock().map_err(|_| "会话状态异常")?;
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return Err("本机桌面会话已关闭。".into());
+        }
+        // A new explicit user task/live request seamlessly preempts an idle A2UI
+        // turn and waits briefly for its OS monitor to tear down cleanly.
+        if let Some(existing) = active.as_ref()
+            && existing.is_idle_ui
+        {
+            existing.interrupt();
+            let (guard, _) = self
+                .active_cleared
+                .wait_timeout_while(active, Duration::from_secs(2), |slot| {
+                    slot.as_ref().is_some_and(|r| r.is_idle_ui)
+                })
+                .map_err(|_| "会话状态异常")?;
+            active = guard;
+        }
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err("本机桌面会话已关闭。".into());
         }
@@ -501,6 +595,7 @@ impl SessionHost {
             monitor: Mutex::new(None),
             sender: Mutex::new(None),
             wake,
+            is_idle_ui: false,
         });
         let r = run.clone();
         let voice = self.voice_player.clone();
@@ -520,6 +615,7 @@ impl SessionHost {
         *active = Some(run.clone());
         Ok(Reservation {
             active: self.active.clone(),
+            active_cleared: self.active_cleared.clone(),
             run,
             cleanup: Some(cleanup),
         })
@@ -600,13 +696,17 @@ impl SessionHost {
     }
 
     /// Submit a structured `ui.action` emitted from an island or pinned micro-surface.
-    pub fn send_ui_action(&self, action: freefall_client_core::protocol::UiAction) -> Result<(), String> {
-        self.send_cmd(HostCmd::UiAction { action })
+    pub fn send_ui_action(
+        &self,
+        app: AppHandle,
+        action: freefall_client_core::protocol::UiAction,
+    ) -> Result<(), String> {
+        self.send_cmd(HostCmd::UiAction { app, action })
     }
 
     /// Submit an `answer.insert` request from a KeyValue micro-surface row.
-    pub fn send_answer_insert(&self, text: String) -> Result<(), String> {
-        self.send_cmd(HostCmd::AnswerInsert { text })
+    pub fn send_answer_insert(&self, app: AppHandle, text: String) -> Result<(), String> {
+        self.send_cmd(HostCmd::AnswerInsert { app, text })
     }
 
     /// Synchronize memory state (`memory.set`) with the resident Brain immediately.
@@ -672,12 +772,439 @@ impl Drop for SessionHost {
 // Dedicated session worker thread
 // ---------------------------------------------------------------------------
 
+fn ui_surface_targets(op: &str, lifecycle: &str, placement: &str) -> &'static [&'static str] {
+    if op == "patch_data" {
+        &["island", "pinned"]
+    } else if lifecycle == "pinned" || placement == "corner_pill" {
+        &["pinned"]
+    } else {
+        &["island"]
+    }
+}
+
+fn emit_ui_surface(app: &AppHandle, surface: &freefall_client_core::protocol::UiSurface) {
+    for &target in ui_surface_targets(&surface.op, &surface.lifecycle, &surface.placement) {
+        let _ = app.emit_to(target, "ui_surface", surface);
+    }
+}
+
+enum IdleUiRequest {
+    Action(freefall_client_core::protocol::UiAction),
+    AnswerInsert(String),
+}
+
+struct IdleTurnTracker {
+    started: Instant,
+    last_activity: Instant,
+    saw_activity: bool,
+    busy_seen: bool,
+    task_active: bool,
+}
+
+impl IdleTurnTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            last_activity: now,
+            saw_activity: false,
+            busy_seen: false,
+            task_active: false,
+        }
+    }
+
+    fn note_activity(&mut self, now: Instant) {
+        self.saw_activity = true;
+        self.last_activity = now;
+    }
+
+    fn reset_for_followup(&mut self, now: Instant) {
+        self.started = now;
+        self.last_activity = now;
+        self.saw_activity = false;
+        self.busy_seen = false;
+        self.task_active = false;
+    }
+
+    /// Update state from one incoming `BrainEvent`. Returns `true` when the turn is complete.
+    fn on_event(&mut self, event: &BrainEvent, now: Instant) -> bool {
+        match event {
+            BrainEvent::TaskUpdated(t) => {
+                self.note_activity(now);
+                match t.state.as_str() {
+                    "active" => {
+                        self.task_active = true;
+                        self.busy_seen = true;
+                        false
+                    }
+                    "done" | "stopped" => {
+                        self.task_active = false;
+                        !self.busy_seen
+                    }
+                    _ => false,
+                }
+            }
+            BrainEvent::Label(l) => {
+                self.note_activity(now);
+                if matches!(l.label.as_str(), "Listening" | "Paused") {
+                    self.busy_seen && !self.task_active
+                } else {
+                    self.busy_seen = true;
+                    false
+                }
+            }
+            BrainEvent::Error(_) => {
+                self.note_activity(now);
+                !self.task_active
+            }
+            BrainEvent::Say(_)
+            | BrainEvent::UiSurface(_)
+            | BrainEvent::UiSurfaceClose(_)
+            | BrainEvent::ConfirmRequest(_) => {
+                self.note_activity(now);
+                false
+            }
+            BrainEvent::LiveTranscript(tr) if tr.role == Speaker::Agent && tr.is_final == Some(true) => {
+                self.note_activity(now);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn timed_out(&self, now: Instant, has_pending_confirm: bool) -> bool {
+        if now.saturating_duration_since(self.started) >= TASK_TIMEOUT {
+            return true;
+        }
+        if has_pending_confirm {
+            return false;
+        }
+        if !self.saw_activity {
+            return now.saturating_duration_since(self.started) >= IDLE_UI_INITIAL_ACK_TIMEOUT;
+        }
+        if !self.busy_seen && !self.task_active {
+            return now.saturating_duration_since(self.last_activity) >= IDLE_UI_QUIET_SETTLE;
+        }
+        false
+    }
+}
+
+fn reserve_idle_ui(
+    active: &Active,
+    active_cleared: &Arc<Condvar>,
+    shutdown_flag: &AtomicBool,
+    voice_player: &Arc<NativeVoicePlayer>,
+    app: &AppHandle,
+    background: bool,
+) -> Result<Reservation, String> {
+    let mut slot = active.lock().map_err(|_| "会话状态异常".to_string())?;
+    if shutdown_flag.load(Ordering::Acquire) {
+        return Err("本机桌面会话已关闭。".into());
+    }
+    if slot.is_some() {
+        return Err("已有正在执行的任务。".into());
+    }
+    let (wake, rx) = mpsc::channel();
+    let run = Arc::new(Run {
+        desktop: Default::default(),
+        input: InputRun::default(),
+        monitor: Mutex::new(None),
+        sender: Mutex::new(None),
+        wake,
+        is_idle_ui: true,
+    });
+    let r = run.clone();
+    let voice = voice_player.clone();
+    let input = run.input.clone();
+    let app_cancel = app.clone();
+    let cleanup = prepare_cleanup(
+        rx,
+        input.token.clone(),
+        move || input.release(),
+        move || {
+            if let Some(sender) = r.sender.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                sender.interrupt();
+            }
+            voice.flush();
+            super::cancel_local(&app_cancel, r.desktop_reason());
+        },
+    )?;
+    *slot = Some(run.clone());
+    drop(slot);
+    let reservation = Reservation {
+        active: active.clone(),
+        active_cleared: active_cleared.clone(),
+        run,
+        cleanup: Some(cleanup),
+    };
+    reservation.monitor(background)?;
+    Ok(reservation)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_idle_ui_turn(
+    run: &Arc<Run>,
+    slot: &mut Option<PersistentSession>,
+    app: &AppHandle,
+    request: IdleUiRequest,
+    rx: &mpsc::Receiver<HostCmd>,
+    shutdown_flag: &AtomicBool,
+    pending_cmd: &mut Option<HostCmd>,
+) -> Result<Value, String> {
+    let Some(session) = slot.as_mut() else {
+        return Err("当前没有活动会话。".into());
+    };
+    session.client.reset_stopped_for_new_run();
+    run.bind(session)?;
+    if let Err(err) = session.client.capture_once() {
+        *slot = None;
+        return Err(format!("无法继续捕获所选范围：{err}"));
+    }
+    if session.client.stopped() {
+        return Err("已连续按两次 Esc 停止。".into());
+    }
+    run.check()?;
+    let send_res = match request {
+        IdleUiRequest::Action(action) => session.client.send_ui_action(&action),
+        IdleUiRequest::AnswerInsert(text) => session.client.send_answer_insert(&text),
+    };
+    if let Err(err) = send_res {
+        *slot = None;
+        return Err(format!("本机执行连接中断：{err}"));
+    }
+
+    let started = Instant::now();
+    let mut tracker = IdleTurnTracker::new(started);
+    let mut pacer = FramePacer::default();
+    pacer.note_sent(started, session.client.last_frame_captured_at());
+    let mut last_sample = started;
+    let mut action_armed_at: Option<Instant> = None;
+    let mut pending_confirm: Option<Card> = None;
+    let mut drop_session = false;
+    let scope_desc = session.scope_description.clone();
+    let provider_name = session.provider.clone();
+
+    let outcome: Result<(), String> = loop {
+        run.check()?;
+        if shutdown_flag.load(Ordering::Acquire) {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = session.client.send_user_stop();
+            drop_session = true;
+            break Err("已停止。".into());
+        }
+        if tracker.timed_out(Instant::now(), pending_confirm.is_some()) {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            break Ok(());
+        }
+
+        let mut decision = None;
+        let mut stop_err: Option<String> = None;
+        let mut preempted = false;
+        loop {
+            run.check()?;
+            match rx.try_recv() {
+                Ok(cmd @ (HostCmd::RunTask { .. } | HostCmd::RunLive { .. })) => {
+                    *pending_cmd = Some(cmd);
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    let _ = session.client.send_user_stop();
+                    preempted = true;
+                    break;
+                }
+                Ok(HostCmd::DismissInk { latest }) => {
+                    let _ = if latest {
+                        session.client.dismiss_latest()
+                    } else {
+                        session.client.dismiss_ink()
+                    };
+                }
+                Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
+                    if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
+                        decision.get_or_insert((confirm_id, approved));
+                    }
+                }
+                Ok(HostCmd::MemorySync {
+                    text: m,
+                    enabled,
+                    clear,
+                }) => {
+                    let _ = session.client.send_memory_set(&m, enabled, clear);
+                }
+                Ok(HostCmd::UiAction { action, .. }) => {
+                    if let Err(err) = session.client.send_ui_action(&action) {
+                        drop_session = true;
+                        stop_err = Some(format!("本机执行连接中断：{err}"));
+                        break;
+                    }
+                    tracker.reset_for_followup(Instant::now());
+                }
+                Ok(HostCmd::AnswerInsert { text: insert_text, .. }) => {
+                    if let Err(err) = session.client.send_answer_insert(&insert_text) {
+                        drop_session = true;
+                        stop_err = Some(format!("本机执行连接中断：{err}"));
+                        break;
+                    }
+                    tracker.reset_for_followup(Instant::now());
+                }
+                Ok(HostCmd::Disconnect) => {
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    let _ = session.client.send_user_stop();
+                    drop_session = true;
+                    stop_err = Some("已停止。".into());
+                    break;
+                }
+                Ok(HostCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
+                    shutdown_flag.store(true, Ordering::Release);
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    let _ = session.client.send_user_stop();
+                    drop_session = true;
+                    stop_err = Some("已停止。".into());
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(_) => {}
+            }
+        }
+        if preempted {
+            break Ok(());
+        }
+        if let Some(err) = stop_err {
+            break Err(err);
+        }
+
+        if let Err(err) = session.client.poll_user() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            drop_session = true;
+            break Err(format!("键鼠安全监控异常：{err}"));
+        }
+        if session.client.stopped() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = app.emit_to("island", "ui_surface_escape", json!({}));
+            let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
+            break Err("已连续按两次 Esc 停止。".into());
+        }
+        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision) {
+            drop_session = true;
+            break Err(format!("确认回传失败：{err}"));
+        }
+
+        let now = Instant::now();
+        let mut wait = LOCAL_SAMPLE_INTERVAL
+            .saturating_sub(now.saturating_duration_since(last_sample))
+            .min(Duration::from_millis(25));
+        if let Some(due) = pacer.next_due_in(now) {
+            wait = wait.min(due);
+        }
+        if let Some(card) = &pending_confirm {
+            wait = wait.min(card.deadline.saturating_duration_since(now));
+        }
+
+        let prev_results = session.client.results_total();
+        let ev = match session.client.pump(wait) {
+            Ok(ev) => ev,
+            Err(err) => {
+                drop_session = true;
+                break Err(format!("本机执行连接中断：{err}"));
+            }
+        };
+        if session.client.stopped() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = app.emit_to("island", "ui_surface_escape", json!({}));
+            let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
+            break Err("已连续按两次 Esc 停止。".into());
+        }
+        if session.client.results_total() != prev_results {
+            tracker.note_activity(Instant::now());
+        }
+
+        if let Some(ref event) = ev {
+            if confirmation::invalidates_card(event) {
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            }
+            match event {
+                BrainEvent::UiSurface(surface) => {
+                    emit_ui_surface(app, surface);
+                }
+                BrainEvent::UiSurfaceClose(close) => {
+                    let _ = app.emit_to("island", "ui_surface_close", close);
+                    let _ = app.emit_to("pinned", "ui_surface_close", close);
+                }
+                BrainEvent::Say(s) => {
+                    let is_q = s.kind.as_deref() == Some("question");
+                    let options = if is_q {
+                        clean_options(s.options.as_deref())
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = app.emit(
+                        "progress",
+                        json!({"idleUi": true, "event": "answer", "text": s.text, "question": is_q, "options": options}),
+                    );
+                }
+                BrainEvent::LiveTranscript(tr) if tr.role == Speaker::Agent && tr.is_final == Some(true) => {
+                    if !tr.text.trim().is_empty() {
+                        let _ = app.emit("progress", json!({"idleUi": true, "event": "answer", "text": tr.text}));
+                    }
+                }
+                BrainEvent::ConfirmRequest(r) => {
+                    begin_island_confirm(
+                        app,
+                        &mut session.client,
+                        &mut pending_confirm,
+                        &Value::Null,
+                        &scope_desc,
+                        r,
+                        confirmation::LIVE_LIMIT,
+                    );
+                }
+                BrainEvent::Error(e) => {
+                    let msg = friendly_problem(&e.message, &provider_name);
+                    let _ = app.emit("progress", json!({"idleUi": true, "event": "error", "text": msg}));
+                }
+                BrainEvent::Label(l) => {
+                    let _ = app.emit(
+                        "progress",
+                        json!({"idleUi": true, "event": "status", "text": label_cn(&l.label)}),
+                    );
+                }
+                _ => {}
+            }
+            if tracker.on_event(event, Instant::now()) {
+                break Ok(());
+            }
+        }
+
+        if let Err(err) = step_frame_pacer(
+            &mut session.client,
+            &mut pacer,
+            &mut last_sample,
+            &mut action_armed_at,
+            prev_results,
+            ev.as_ref(),
+        ) {
+            drop_session = true;
+            break Err(format!("画面捕获中断：{err}"));
+        }
+    };
+
+    if let Some(ref mut s) = *slot {
+        fail_closed_confirm(app, &mut s.client, &mut pending_confirm);
+        let _ = s.client.release_input();
+    } else if let Some(card) = pending_confirm.take() {
+        dismiss_card(app, &card, false);
+    }
+    if drop_session {
+        *slot = None;
+    }
+    outcome.map(|()| json!({"ok": true}))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_session_worker(
     official: bool,
     overlay: NativeOverlayService,
     rx: mpsc::Receiver<HostCmd>,
     shutdown_flag: Arc<AtomicBool>,
+    active: Active,
+    active_cleared: Arc<Condvar>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -686,6 +1213,7 @@ fn run_session_worker(
     let _com = freefall_windows::win::init().ok();
 
     let mut session: Option<PersistentSession> = None;
+    let mut pending_cmd: Option<HostCmd> = None;
 
     loop {
         if shutdown_flag.load(Ordering::Acquire) {
@@ -693,19 +1221,19 @@ fn run_session_worker(
                 *g = None;
             }
             session.take();
-            // SAFETY: worker thread owns `STARDIVE_DISPLAY` lifetime for embedded sessions.
-            unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
             break;
         }
-        match rx.recv_timeout(Duration::from_millis(120)) {
+        let next = match pending_cmd.take() {
+            Some(cmd) => Ok(cmd),
+            None => rx.recv_timeout(Duration::from_millis(120)),
+        };
+        match next {
             Ok(HostCmd::Shutdown) => {
                 shutdown_flag.store(true, Ordering::Release);
                 if let Ok(mut g) = live_audio.lock() {
                     *g = None;
                 }
                 session.take();
-                // SAFETY: worker thread owns `STARDIVE_DISPLAY` lifetime for embedded sessions.
-                unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
                 break;
             }
             Ok(HostCmd::Disconnect) => {
@@ -717,7 +1245,6 @@ fn run_session_worker(
                     *g = None;
                 }
                 session.take();
-                unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
             }
             Ok(HostCmd::DismissInk { latest }) => {
                 if let Some(s) = &mut session {
@@ -735,18 +1262,104 @@ fn run_session_worker(
                     session = None;
                 }
             }
-            Ok(HostCmd::UiAction { action }) => {
-                if let Some(ref mut s) = session
-                    && s.client.send_ui_action(&action).is_err()
-                {
+            Ok(HostCmd::UiAction { app, action }) => {
+                let connected = session
+                    .as_ref()
+                    .filter(|s| !s.sender.is_closed() && s.sender.fatal_error().is_none())
+                    .map(|s| s.key.mode == Mode::Background);
+                let Some(background) = connected else {
                     session = None;
+                    crate::log_bridge_note("WARNING", "idle_ui_action_no_session", None, None, None);
+                    let _ = app.emit(
+                        "progress",
+                        json!({"idleUi": true, "event": "error", "text": "当前没有活动会话，请先发起一次任务。"}),
+                    );
+                    continue;
+                };
+                match reserve_idle_ui(
+                    &active,
+                    &active_cleared,
+                    &shutdown_flag,
+                    &voice_player,
+                    &app,
+                    background,
+                ) {
+                    Ok(reservation) => {
+                        let res = reservation.run.input.scoped(|| {
+                            execute_idle_ui_turn(
+                                &reservation.run,
+                                &mut session,
+                                &app,
+                                IdleUiRequest::Action(action),
+                                &rx,
+                                &shutdown_flag,
+                                &mut pending_cmd,
+                            )
+                        });
+                        let res = reservation.run.finish(&mut session, res);
+                        if let Some(ref mut s) = session {
+                            s.client.stop_capture();
+                        }
+                        overlay.clear();
+                        if let Err(err) = res {
+                            crate::log_bridge_note("WARNING", "idle_ui_action_failed", None, None, None);
+                            let _ = app.emit("progress", json!({"idleUi": true, "event": "error", "text": err}));
+                        }
+                        drop(reservation);
+                    }
+                    Err(_) => {
+                        crate::log_bridge_note("WARNING", "idle_ui_action_reserve_failed", None, None, None);
+                    }
                 }
             }
-            Ok(HostCmd::AnswerInsert { text }) => {
-                if let Some(ref mut s) = session
-                    && s.client.send_answer_insert(&text).is_err()
-                {
+            Ok(HostCmd::AnswerInsert { app, text }) => {
+                let connected = session
+                    .as_ref()
+                    .filter(|s| !s.sender.is_closed() && s.sender.fatal_error().is_none())
+                    .map(|s| s.key.mode == Mode::Background);
+                let Some(background) = connected else {
                     session = None;
+                    crate::log_bridge_note("WARNING", "idle_answer_insert_no_session", None, None, None);
+                    let _ = app.emit(
+                        "progress",
+                        json!({"idleUi": true, "event": "error", "text": "当前没有活动会话，请先发起一次任务。"}),
+                    );
+                    continue;
+                };
+                match reserve_idle_ui(
+                    &active,
+                    &active_cleared,
+                    &shutdown_flag,
+                    &voice_player,
+                    &app,
+                    background,
+                ) {
+                    Ok(reservation) => {
+                        let res = reservation.run.input.scoped(|| {
+                            execute_idle_ui_turn(
+                                &reservation.run,
+                                &mut session,
+                                &app,
+                                IdleUiRequest::AnswerInsert(text),
+                                &rx,
+                                &shutdown_flag,
+                                &mut pending_cmd,
+                            )
+                        });
+                        let res = reservation.run.finish(&mut session, res);
+                        if let Some(ref mut s) = session {
+                            s.client.stop_capture();
+                        }
+                        overlay.clear();
+                        if let Err(err) = res {
+                            crate::log_bridge_note("WARNING", "idle_answer_insert_failed", None, None, None);
+                            let _ = app.emit("progress", json!({"idleUi": true, "event": "error", "text": err}));
+                        }
+                        drop(reservation);
+                    }
+                    Err(_) => {
+                        crate::log_bridge_note("WARNING", "idle_answer_insert_reserve_failed", None, None, None);
+                    }
                 }
             }
             Ok(HostCmd::LiveAudio { .. }) | Ok(HostCmd::LiveText { .. }) | Ok(HostCmd::ConfirmDecision { .. }) => {
@@ -794,13 +1407,21 @@ fn run_session_worker(
                     ),
                 };
                 if let Ok(paths) = BrainRuntimePaths::discover_desktop() {
-                    record_task_history(&paths.service_home, &req, status_str, &result_str, started);
+                    if let Err(message) =
+                        record_task_history(&paths.service_home, &req, status_str, &result_str, started)
+                    {
+                        let _ = app.emit_to("main", "storage-warning", message);
+                    }
+                }
+                if req["provider"].as_str().unwrap_or("raixis") == "raixis"
+                    || res.as_ref().is_err_and(|e| is_auth_or_billing_error(e))
+                {
+                    mark_raixis_profile_stale(&raixis_profile);
                 }
                 let _ = app.emit_to("main", "memory-changed", ());
                 let _ = reply.send(res);
                 if shutdown_flag.load(Ordering::Acquire) {
                     session.take();
-                    unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
                     break;
                 }
             }
@@ -831,11 +1452,11 @@ fn run_session_worker(
                 }
                 app.state::<NativeAudioService>().interrupt();
                 voice_player.flush();
+                mark_raixis_profile_stale(&raixis_profile);
                 let _ = app.emit_to("main", "memory-changed", ());
                 let _ = reply.send(res);
                 if shutdown_flag.load(Ordering::Acquire) {
                     session.take();
-                    unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
                     break;
                 }
             }
@@ -854,7 +1475,6 @@ fn run_session_worker(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 session.take();
-                unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
                 break;
             }
         }
@@ -969,14 +1589,9 @@ fn ensure_connected_session<'a>(
         .as_ref()
         .is_some_and(|s| s.key == desired_key && !s.sender.is_closed() && s.sender.fatal_error().is_none());
 
-    // Keep the input guard on the same monitor as capture for the entire session.
+    // Pass the selected display explicitly to WinCapture/WinInput instead of
+    // mutating process-wide `STARDIVE_DISPLAY` (avoids UB and child env pollution).
     let display_key = scope.scope_tag.strip_prefix("screen:");
-    if let Some(disp_key) = display_key {
-        // SAFETY: only the single session-host worker mutates `STARDIVE_DISPLAY`.
-        unsafe { std::env::set_var("STARDIVE_DISPLAY", disp_key) };
-    } else {
-        unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
-    }
 
     if !reusable {
         *slot = None;
@@ -989,7 +1604,9 @@ fn ensure_connected_session<'a>(
         )?;
 
         if mode == Mode::Drive && scope.private.is_none() {
-            backends.input = Box::new(freefall_windows::win::input::WinInput::desktop());
+            backends.input = Box::new(freefall_windows::win::input::WinInput::desktop_with_display(
+                display_key.map(str::to_owned),
+            ));
             freefall_windows::win::catalog::prewarm_async();
         }
 
@@ -1037,6 +1654,7 @@ fn ensure_connected_session<'a>(
             sender,
             provider: service.provider.clone(),
             provider_spec: service.spec.clone(),
+            scope_description: scope.description.clone(),
             created,
         });
     }
@@ -1112,9 +1730,24 @@ fn execute_task(
         json!({"journalId": req["journalId"], "event": "status", "text": format!("正在处理 · {}", scope.description)}),
     );
 
-    if let Err(err) = session.client.capture_once() {
-        *slot = None;
-        return Err(format!("无法继续捕获所选范围：{err}"));
+    let report = |stage| {
+        crate::funnel::report(
+            app,
+            profile.as_ref(),
+            &service.provider,
+            stage,
+            req["mode"].as_str().unwrap_or("drive"),
+        );
+    };
+    report(crate::funnel::Stage::Share);
+    // Windows grants access per capture target. Do not infer permission from the scope picker.
+    match session.client.capture_once() {
+        Ok(true) => report(crate::funnel::Stage::Permissions),
+        Ok(false) => {}
+        Err(err) => {
+            *slot = None;
+            return Err(format!("无法继续捕获所选范围：{err}"));
+        }
     }
     if session.client.stopped() {
         return Err("已连续按两次 Esc 停止。".into());
@@ -1132,6 +1765,7 @@ fn execute_task(
         *slot = None;
         return Err(format!("本机执行连接中断：{err}"));
     }
+    report(crate::funnel::Stage::Command);
 
     let started = Instant::now();
     let mut pacer = FramePacer::default();
@@ -1188,10 +1822,10 @@ fn execute_task(
                 }) => {
                     let _ = session.client.send_memory_set(&m, enabled, clear);
                 }
-                Ok(HostCmd::UiAction { action }) => {
+                Ok(HostCmd::UiAction { action, .. }) => {
                     let _ = session.client.send_ui_action(&action);
                 }
-                Ok(HostCmd::AnswerInsert { text: insert_text }) => {
+                Ok(HostCmd::AnswerInsert { text: insert_text, .. }) => {
                     let _ = session.client.send_answer_insert(&insert_text);
                 }
                 Ok(HostCmd::Disconnect) => {
@@ -1232,14 +1866,17 @@ fn execute_task(
 
         // Process Stop and physical takeover before acting on a queued click.
         if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision) {
-            let _ = session.client.release_input();
-            *slot = None;
-            return Err(format!("确认回传失败：{err}"));
+            drop_session = true;
+            break Err(format!("确认回传失败：{err}"));
         }
         let now = Instant::now();
-        let mut wait = LOCAL_SAMPLE_INTERVAL
-            .saturating_sub(now.saturating_duration_since(last_sample))
-            .min(Duration::from_millis(25));
+        let mut wait = if session.client.has_pending_inspect() {
+            Duration::ZERO
+        } else {
+            LOCAL_SAMPLE_INTERVAL
+                .saturating_sub(now.saturating_duration_since(last_sample))
+                .min(Duration::from_millis(25))
+        };
         if let Some(due) = pacer.next_due_in(now) {
             wait = wait.min(due);
         }
@@ -1247,7 +1884,7 @@ fn execute_task(
         if let Some(card) = &pending_confirm {
             wait = wait.min(card.deadline.saturating_duration_since(now));
         }
-        let prev_results = session.client.results.len();
+        let prev_results = session.client.results_total();
         let ev = match session.client.pump(wait) {
             Ok(ev) => ev,
             Err(err) => {
@@ -1268,12 +1905,7 @@ fn execute_task(
             }
             match event {
                 BrainEvent::UiSurface(surface) => {
-                    let target = if surface.lifecycle == "pinned" || surface.placement == "corner_pill" {
-                        "pinned"
-                    } else {
-                        "island"
-                    };
-                    let _ = app.emit_to(target, "ui_surface", surface);
+                    emit_ui_surface(app, surface);
                 }
                 BrainEvent::UiSurfaceClose(close) => {
                     let _ = app.emit_to("island", "ui_surface_close", close);
@@ -1319,8 +1951,20 @@ fn execute_task(
                     );
                 }
                 BrainEvent::Error(e) => {
+                    if is_auth_or_billing_error(&e.message)
+                        || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
+                    {
+                        mark_raixis_profile_stale(raixis_profile);
+                    }
                     last_error = Some(friendly_problem(&e.message, &service.provider));
-                    if task_state.is_none() && (e.code == "missing_key" || (live_text && e.code == "task")) {
+                    if task_state.is_none()
+                        && (e.code == "missing_key"
+                            || (live_text
+                                && matches!(
+                                    e.code.as_str(),
+                                    "task" | "insufficient_credits" | "auth_expired" | "live_error"
+                                )))
+                    {
                         break Err(last_error.clone().unwrap());
                     }
                 }
@@ -1422,12 +2066,17 @@ fn execute_task(
     // Record completed user task into local DPAPI memory so Settings UI stays in sync.
     if let Ok(paths) = BrainRuntimePaths::discover_desktop()
         && matches!(service.provider.as_str(), "raixis" | "ark")
-        && let Ok(mut mem) = load_dpapi_memory(&paths.service_home, &service.provider)
-        && mem.record_task(&text)
     {
-        let _ = save_dpapi_memory(&paths.service_home, &service.provider, &mem);
-        if let Some(ref mut s) = *slot {
-            let _ = s.client.send_memory_set(&mem.format_context(), Some(mem.enabled), None);
+        match record_memory(&paths.service_home, &service.provider, &text) {
+            Ok(Some(mem)) => {
+                if let Some(ref mut s) = *slot {
+                    let _ = s.client.send_memory_set(&mem.format_context(), Some(mem.enabled), None);
+                }
+            }
+            Err(message) => {
+                let _ = app.emit_to("main", "storage-warning", message);
+            }
+            Ok(None) => {}
         }
     }
 
@@ -1519,9 +2168,24 @@ fn execute_live(
         voice_enabled,
     )?;
 
-    if let Err(err) = session.client.capture_once() {
-        *slot = None;
-        return Err(format!("无法继续捕获所选范围：{err}"));
+    let report = |stage| {
+        crate::funnel::report(
+            app,
+            profile.as_ref(),
+            &service.provider,
+            stage,
+            req["mode"].as_str().unwrap_or("drive"),
+        );
+    };
+    report(crate::funnel::Stage::Share);
+    // Windows grants access per capture target. Do not infer permission from the scope picker.
+    match session.client.capture_once() {
+        Ok(true) => report(crate::funnel::Stage::Permissions),
+        Ok(false) => {}
+        Err(err) => {
+            *slot = None;
+            return Err(format!("无法继续捕获所选范围：{err}"));
+        }
     }
     crate::log_bridge_note("INFO", "live_capture_ok", Some("live"), None, None);
     if session.client.stopped() {
@@ -1678,6 +2342,7 @@ fn execute_live(
                         *slot = None;
                         return Err(format!("实时文本发送失败：{err}"));
                     }
+                    report(crate::funnel::Stage::Command);
                 }
                 Ok(HostCmd::DismissInk { latest }) => {
                     let _ = if latest {
@@ -1698,10 +2363,10 @@ fn execute_live(
                 }) => {
                     let _ = session.client.send_memory_set(&m, enabled, clear);
                 }
-                Ok(HostCmd::UiAction { action }) => {
+                Ok(HostCmd::UiAction { action, .. }) => {
                     let _ = session.client.send_ui_action(&action);
                 }
-                Ok(HostCmd::AnswerInsert { text: insert_text }) => {
+                Ok(HostCmd::AnswerInsert { text: insert_text, .. }) => {
                     let _ = session.client.send_answer_insert(&insert_text);
                 }
                 Ok(HostCmd::Disconnect) => {
@@ -1755,9 +2420,13 @@ fn execute_live(
             return Err(format!("确认回传失败：{err}"));
         }
         let now = Instant::now();
-        let mut wait = LOCAL_SAMPLE_INTERVAL
-            .saturating_sub(now.saturating_duration_since(last_sample))
-            .min(Duration::from_millis(20));
+        let mut wait = if session.client.has_pending_inspect() {
+            Duration::ZERO
+        } else {
+            LOCAL_SAMPLE_INTERVAL
+                .saturating_sub(now.saturating_duration_since(last_sample))
+                .min(Duration::from_millis(20))
+        };
         if let Some(due) = pacer.next_due_in(now) {
             wait = wait.min(due);
         }
@@ -1765,7 +2434,7 @@ fn execute_live(
         if let Some(card) = &pending_confirm {
             wait = wait.min(card.deadline.saturating_duration_since(now));
         }
-        let prev_results = session.client.results.len();
+        let prev_results = session.client.results_total();
         let ev = match session.client.pump(wait) {
             Ok(ev) => ev,
             Err(err) => {
@@ -1795,12 +2464,7 @@ fn execute_live(
             }
             match event {
                 BrainEvent::UiSurface(surface) => {
-                    let target = if surface.lifecycle == "pinned" || surface.placement == "corner_pill" {
-                        "pinned"
-                    } else {
-                        "island"
-                    };
-                    let _ = app.emit_to(target, "ui_surface", surface);
+                    emit_ui_surface(app, surface);
                 }
                 BrainEvent::UiSurfaceClose(close) => {
                     let _ = app.emit_to("island", "ui_surface_close", close);
@@ -1845,6 +2509,9 @@ fn execute_live(
                         );
                         if !live_on {
                             if let Some(err) = st.error.as_deref().filter(|e| !e.is_empty()) {
+                                if is_auth_or_billing_error(err) {
+                                    mark_raixis_profile_stale(raixis_profile);
+                                }
                                 end_error = Some(friendly_problem(err, "raixis"));
                             } else if muted {
                                 ended_muted = true;
@@ -1871,6 +2538,10 @@ fn execute_live(
                         Speaker::Agent => "agent",
                     };
                     let is_final = tr.is_final == Some(true);
+                    if crate::funnel::final_voice(bridge.active.load(Ordering::Acquire), role, is_final, tr.after_reply)
+                    {
+                        report(crate::funnel::Stage::Command);
+                    }
                     let is_question = role == "agent" && tr.kind.as_deref() == Some("question");
                     let options = if is_question {
                         clean_options(tr.options.as_deref())
@@ -1902,6 +2573,9 @@ fn execute_live(
                     let _ = app.emit_to("island", "live", payload);
                 }
                 BrainEvent::LiveActivity(act) => {
+                    if crate::funnel::voice_end(act.who.as_deref(), act.active, act.manual_input) {
+                        report(crate::funnel::Stage::Command);
+                    }
                     if act.interrupted == Some(true) {
                         let _ = app.emit_to("island", "live", json!({"stream": stream_id, "kind": "interrupted"}));
                     } else if act.who.as_deref() == Some("user") && act.active == Some(false) {
@@ -1909,6 +2583,9 @@ fn execute_live(
                     }
                 }
                 BrainEvent::TaskUpdated(t) => {
+                    if let Some(stage) = crate::funnel::Stage::user_task(&t.state, t.origin.as_deref()) {
+                        report(stage);
+                    }
                     task_active = t.state == "active";
                     let _ = app.emit_to(
                         "island",
@@ -1965,6 +2642,11 @@ fn execute_live(
                     );
                 }
                 BrainEvent::Error(e) => {
+                    if is_auth_or_billing_error(&e.message)
+                        || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
+                    {
+                        mark_raixis_profile_stale(raixis_profile);
+                    }
                     let msg = friendly_problem(&e.message, "raixis");
                     let _ = app.emit_to(
                         "island",
@@ -2040,7 +2722,7 @@ fn step_frame_pacer(
         if pacer.note_boundary(Some(posted), true) {
             flush_now = true;
         }
-    } else if prev_results != client.results.len() {
+    } else if prev_results != client.results_total() {
         *action_armed_at = Some(now);
         if pacer.note_boundary(Some(now), true) {
             flush_now = true;
@@ -2050,6 +2732,19 @@ fn step_frame_pacer(
         && pacer.note_boundary(None, false)
     {
         flush_now = true;
+    }
+
+    if let Some(max_edge) = client.take_pending_inspect() {
+        pacer.note_attempt(now);
+        if client.capture_inspect(max_edge)? {
+            let done = Instant::now();
+            pacer.note_sent(done, client.last_frame_captured_at());
+            if !pacer.has_action_boundary() {
+                *action_armed_at = None;
+            }
+            *last_sample = done;
+            return Ok(());
+        }
     }
 
     if flush_now {
@@ -2614,119 +3309,114 @@ fn clean_memory_text(text: &str, limit: usize) -> String {
     words.join(" ").chars().take(limit).collect()
 }
 
-fn unique_temp_path(dir: &Path, stem: &str) -> PathBuf {
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".{stem}-{}-{seq}.tmp", std::process::id()))
+fn memory_path(home: &Path, provider: &str) -> PathBuf {
+    home.join(".stardive").join(format!("memory-{provider}.bin"))
 }
 
-fn atomic_write_file_no_symlink(dir: &Path, path: &Path, stem: &str, bytes: &[u8]) -> Result<(), String> {
-    if dir.parent().is_some_and(is_symlink_or_reparse) || is_symlink_or_reparse(dir) || is_symlink_or_reparse(path) {
-        return Err("目标路径包含符号链接，已拒绝写入".into());
-    }
-    fs::create_dir_all(dir).map_err(|_| "无法创建数据目录".to_string())?;
-    if dir.parent().is_some_and(is_symlink_or_reparse) || is_symlink_or_reparse(dir) || is_symlink_or_reparse(path) {
-        return Err("目标路径包含符号链接，已拒绝写入".into());
-    }
-    let tmp = unique_temp_path(dir, stem);
-    if is_symlink_or_reparse(&tmp) {
-        return Err("临时路径异常".into());
-    }
-    let write_res = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.flush()
-        });
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
-        return Err("无法写入临时文件".into());
-    }
-    if is_symlink_or_reparse(path) {
-        let _ = fs::remove_file(&tmp);
-        return Err("目标路径包含符号链接，已拒绝替换".into());
-    }
-    if fs::rename(&tmp, path).is_err() {
-        if is_symlink_or_reparse(path) {
-            let _ = fs::remove_file(&tmp);
-            return Err("目标路径包含符号链接，已拒绝替换".into());
-        }
-        let _ = fs::remove_file(path);
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return Err("无法替换目标文件".into());
-        }
-    }
-    Ok(())
-}
-
-fn load_dpapi_memory(service_home: &Path, provider: &str) -> Result<LocalMemory, String> {
-    let dir = service_home.join(".stardive");
-    let path = dir.join(format!("memory-{provider}.bin"));
-    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
-        return Err("记忆目录或文件异常".into());
-    }
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LocalMemory::default()),
-        Err(_) => return Err("无法读取本机记忆".into()),
-    };
-    if !meta.is_file() || meta.len() > MAX_DPAPI_MEMORY_BYTES {
-        return Err("本机记忆文件异常或超出大小上限".into());
-    }
-    let bytes = fs::read(&path).map_err(|_| "无法读取本机记忆".to_string())?;
-    let mut raw = dpapi_unprotect(&bytes)?;
-    let tag = format!("stardive-memory-{provider}-v1\0");
+fn decode_memory(bytes: &[u8], tag: &str) -> Result<Value, String> {
+    let mut raw = dpapi_unprotect(bytes)?;
     let parsed = raw
         .strip_prefix(tag.as_bytes())
         .ok_or_else(|| "记忆校验标记不符".to_string())
         .and_then(|body| serde_json::from_slice::<Value>(body).map_err(|_| "记忆格式异常".to_string()));
     zeroize_bytes(&mut raw);
-    let val = parsed?;
-    let to_vec = |arr: &Value| -> Vec<String> {
-        arr.as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .take(MEMORY_ENTRY_LIMIT)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    Ok(LocalMemory {
-        enabled: val["enabled"].as_bool().unwrap_or(true),
-        tasks: to_vec(&val["tasks"]),
-        preferences: to_vec(&val["preferences"]),
-    })
+    parsed
 }
 
-fn save_dpapi_memory(service_home: &Path, provider: &str, mem: &LocalMemory) -> Result<(), String> {
-    let dir = service_home.join(".stardive");
-    let path = dir.join(format!("memory-{provider}.bin"));
-    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
-        return Err("记忆目录或文件异常".into());
-    }
-    if mem.enabled && mem.tasks.is_empty() && mem.preferences.is_empty() {
-        let _ = fs::remove_file(&path);
-        return Ok(());
-    }
-    let mut payload = format!("stardive-memory-{provider}-v1\0").into_bytes();
-    let mut json_bytes = serde_json::to_vec(&json!({
-        "enabled": mem.enabled,
-        "tasks": mem.tasks,
-        "preferences": mem.preferences,
-    }))
-    .map_err(|_| "无法序列化记忆".to_string())?;
-    payload.extend_from_slice(&json_bytes);
-    zeroize_bytes(&mut json_bytes);
-    let encrypted = dpapi_protect(&payload);
+fn encode_memory(data: &Value, tag: &str) -> Result<Vec<u8>, String> {
+    let mut payload = tag.as_bytes().to_vec();
+    let result = serde_json::to_writer(&mut payload, data)
+        .map_err(|_| "无法序列化记忆".to_string())
+        .and_then(|_| dpapi_protect(&payload));
     zeroize_bytes(&mut payload);
-    let encrypted = encrypted?;
-    if encrypted.len() as u64 > MAX_DPAPI_MEMORY_BYTES {
-        return Err("本机记忆超出大小上限".into());
+    result
+}
+
+fn memory_entries(value: &Value) -> Result<Vec<String>, String> {
+    value
+        .as_array()
+        .filter(|a| a.len() <= MEMORY_ENTRY_LIMIT)
+        .ok_or("记忆列表异常")?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|t| !t.is_empty() && t.chars().count() <= 200)
+                .map(str::to_owned)
+                .ok_or_else(|| "记忆内容异常".to_owned())
+        })
+        .collect()
+}
+
+fn load_dpapi_memory(home: &Path, provider: &str) -> Result<LocalMemory, String> {
+    memory_transaction(home, provider, None).map(|(mem, _)| mem)
+}
+
+fn record_memory(home: &Path, provider: &str, text: &str) -> Result<Option<LocalMemory>, String> {
+    memory_transaction(home, provider, Some(text)).map(|(mem, changed)| changed.then_some(mem))
+}
+
+// Use the same provider-scoped encrypted delta, privacy epoch and committed
+// retry id as windows_memory.py. Never replay an old snapshot over settings.
+fn memory_transaction(home: &Path, provider: &str, text: Option<&str>) -> Result<(LocalMemory, bool), String> {
+    let path = memory_path(home, provider);
+    let (_guard, raw) = storage::lock(&path).map_err(|_| "无法锁定本机记忆")?;
+    let tag = format!("stardive-memory-{provider}-v1\0");
+    let mut data = match &raw {
+        None => json!({"enabled":true,"tasks":[],"preferences":[]}),
+        Some(bytes) => decode_memory(bytes, &tag)?,
+    };
+    let mut mem = LocalMemory {
+        enabled: data["enabled"].as_bool().ok_or("记忆开关异常")?,
+        tasks: memory_entries(&data["tasks"])?,
+        preferences: memory_entries(&data["preferences"])?,
+    };
+    if !mem.enabled {
+        return Ok((mem, false));
     }
-    atomic_write_file_no_symlink(&dir, &path, &format!("memory-{provider}"), &encrypted)
+    let pending = path.with_extension("pending.bin");
+    let retry_tag = format!("stardive-memory-{provider}-pending-v1\0");
+    let previous = storage::read(&pending).map_err(|_| "无法读取暂存记忆")?;
+    let mut retry_tasks = Vec::new();
+    let mut retry_prefs = Vec::new();
+    let mut replay = false;
+    if let Some(bytes) = &previous {
+        let delta = decode_memory(bytes, &retry_tag)?;
+        let id = delta["id"].as_str().ok_or("暂存记忆标记异常")?;
+        if delta["epoch"] == data["_storageEpoch"] && data["_appliedRetry"] != id {
+            retry_tasks = memory_entries(&delta["tasks"])?;
+            retry_prefs = memory_entries(&delta["preferences"])?;
+            for task in retry_tasks.iter().rev() {
+                push_recent(&mut mem.tasks, task.clone());
+            }
+            for pref in retry_prefs.iter().rev() {
+                push_recent(&mut mem.preferences, pref.clone());
+            }
+            data["_appliedRetry"] = json!(id);
+            replay = true;
+        }
+    }
+    let added = text.is_some_and(|title| mem.record_task(title));
+    if added || replay {
+        data["tasks"] = json!(mem.tasks);
+        data["preferences"] = json!(mem.preferences);
+        let encrypted = encode_memory(&data, &tag)?;
+        if storage::replace(&path, &encrypted, raw.as_deref()).is_err() {
+            if added {
+                push_recent(&mut retry_tasks, mem.tasks[0].clone());
+                let id = windows::core::GUID::new().map_err(|_| "无法生成暂存编号")?;
+                let delta = json!({"id":format!("{id:?}"),"tasks":retry_tasks,
+                    "preferences":retry_prefs,"epoch":data["_storageEpoch"]});
+                let bytes = encode_memory(&delta, &retry_tag)?;
+                storage::replace(&pending, &bytes, previous.as_deref())
+                    .map_err(|_| "本机记忆未保存，请检查存储权限。")?;
+            }
+            return Err("本机记忆已加密暂存，恢复访问后将重试。".into());
+        }
+    }
+    if previous.is_some() && storage::read(&pending).is_ok_and(|current| current == previous) {
+        let _ = fs::remove_file(pending);
+    }
+    Ok((mem, added || replay))
 }
 
 // ---------------------------------------------------------------------------
@@ -2903,15 +3593,22 @@ fn fail_closed_confirm(app: &AppHandle, client: &mut Client<PrioritizedWsTranspo
     }
 }
 
-fn record_task_history(service_home: &Path, req: &Value, status: &str, result: &str, started: SystemTime) {
+fn record_task_history(
+    service_home: &Path,
+    req: &Value,
+    status: &str,
+    result: &str,
+    started: SystemTime,
+) -> Result<(), String> {
     let title = req["text"].as_str().unwrap_or("").trim();
     if title.is_empty() {
-        return;
+        return Ok(());
     }
     let started_ms = started.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     let duration_ms = started.elapsed().unwrap_or_default().as_millis() as u64;
+    let id = format!("{:?}", windows::core::GUID::new().map_err(|_| "无法生成任务记录编号")?);
     let entry = json!({
-        "id": format!("{started_ms}-{}", std::process::id()),
+        "id": id,
         "title": title.chars().take(200).collect::<String>(),
         "status": status,
         "mode": req["mode"].as_str().unwrap_or("drive"),
@@ -2922,24 +3619,95 @@ fn record_task_history(service_home: &Path, req: &Value, status: &str, result: &
         "durationMs": duration_ms,
     });
     let dir = service_home.join(".stardive");
+    if append_history(&dir, &entry).is_err() {
+        let files = pending_history(&dir).map_err(|_| "无法读取暂存目录")?;
+        let seq = files
+            .last()
+            .and_then(|name| name.strip_prefix(".task-pending-v2-"))
+            .and_then(|rest| rest.split('-').next()?.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_add(1);
+        let pending = dir.join(format!(".task-pending-v2-{seq:020}-{id}.json"));
+        storage::replace(
+            &pending,
+            &serde_json::to_vec(&entry).map_err(|_| "无法编码任务记录")?,
+            None,
+        )
+        .map_err(|_| "任务记录未保存，请检查存储权限。")?;
+        return Err("任务记录已暂存，恢复访问后刷新任务记录即可合并。".into());
+    }
+    Ok(())
+}
+
+fn pending_history(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut files = Vec::new();
+    for file in fs::read_dir(dir)? {
+        let name = file?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(".task-pending-") && name.ends_with(".json") {
+            files.push(name.to_owned());
+        }
+    }
+    files.sort_by(|a, b| {
+        a.starts_with(".task-pending-v2-")
+            .cmp(&b.starts_with(".task-pending-v2-"))
+            .then(a.cmp(b))
+    });
+    Ok(files)
+}
+
+fn append_history(dir: &Path, entry: &Value) -> std::io::Result<()> {
+    use std::io::ErrorKind::InvalidData;
     let path = dir.join("task-history.json");
-    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
-        return;
-    }
-    let mut items: Vec<Value> = match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_TASK_HISTORY_BYTES => fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default(),
-        _ => Vec::new(),
+    let (_guard, snapshot) = storage::lock(&path)?;
+    let mut items: Vec<Value> = match &snapshot {
+        None => Vec::new(),
+        Some(bytes) => serde_json::from_slice(bytes)?,
     };
-    items.insert(0, entry);
-    items.truncate(HISTORY_LIMIT);
-    if let Ok(bytes) = serde_json::to_vec_pretty(&items)
-        && bytes.len() as u64 <= MAX_TASK_HISTORY_BYTES
-    {
-        let _ = atomic_write_file_no_symlink(&dir, &path, "task-history", &bytes);
+    let valid = |item: &Value| {
+        item["id"].is_string()
+            && item["title"].is_string()
+            && (item.get("startedAt").is_none() || item["startedAt"].is_u64())
+    };
+    if !items.iter().all(valid) {
+        return Err(InvalidData.into());
     }
+    let mut pending = Vec::new();
+    for name in pending_history(dir)? {
+        let file = dir.join(&name);
+        let raw = storage::read(&file)?.ok_or(InvalidData)?;
+        let mut item: Value = serde_json::from_slice(&raw)?;
+        if !valid(&item) {
+            return Err(InvalidData.into());
+        }
+        let alternate = format!(
+            "{}~{}",
+            item["id"].as_str().ok_or(InvalidData)?,
+            name.trim_end_matches(".json")
+        );
+        if items
+            .iter()
+            .any(|old| old["id"] == alternate || (old["id"] == item["id"] && old != &item))
+        {
+            item["id"] = json!(alternate);
+        }
+        match items.iter().find(|old| old["id"] == item["id"]) {
+            None => items.insert(0, item),
+            Some(old) if old == &item => {}
+            Some(_) => return Err(InvalidData.into()),
+        }
+        pending.push((file, raw));
+    }
+    // Newest first in commit order. System time can move backwards.
+    items.insert(0, entry.clone());
+    items.truncate(HISTORY_LIMIT);
+    storage::replace(&path, &serde_json::to_vec_pretty(&items)?, snapshot.as_deref())?;
+    for (file, raw) in pending {
+        if storage::read(&file).is_ok_and(|current| current.as_ref() == Some(&raw)) {
+            let _ = fs::remove_file(file);
+        }
+    }
+    Ok(())
 }
 
 fn clean_options(raw: Option<&[String]>) -> Vec<String> {
@@ -3002,10 +3770,11 @@ mod tests {
         (
             Arc::new(Run {
                 desktop: Default::default(),
-            input: InputRun::default(),
+                input: InputRun::default(),
                 monitor: Mutex::new(None),
                 sender: Mutex::new(None),
                 wake,
+                is_idle_ui: false,
             }),
             rx,
         )
@@ -3059,6 +3828,7 @@ mod tests {
             worker_done: Default::default(),
             shutdown_flag: Default::default(),
             active: Active::default(),
+            active_cleared: Arc::new(Condvar::new()),
             live_audio: Default::default(),
             voice_player: Arc::new(NativeVoicePlayer::new()),
             voice_enabled: Default::default(),
@@ -3359,15 +4129,158 @@ mod tests {
         assert!(dpapi_unprotect(&[]).is_err());
         let protected_empty = dpapi_protect(&[]).unwrap();
         assert!(dpapi_unprotect(&protected_empty).unwrap().is_empty());
+    }
 
-        // Oversized memory file is rejected cleanly.
-        let temp = std::env::temp_dir().join(format!("stardive-sh-mem-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&temp);
-        fs::create_dir_all(temp.join(".stardive")).unwrap();
-        let huge = vec![0u8; MAX_DPAPI_MEMORY_BYTES as usize + 16];
-        fs::write(temp.join(".stardive").join("memory-ark.bin"), huge).unwrap();
-        assert!(load_dpapi_memory(&temp, "ark").is_err());
-        let _ = fs::remove_dir_all(&temp);
+    #[test]
+    #[ignore = "run with STARDIVE_TEST_PYTHON and PYTHONPATH=src for Windows bridge interop"]
+    fn windows_storage_python_interop() {
+        let home = std::env::temp_dir().join(format!("interop-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+        let python = std::env::var_os("STARDIVE_TEST_PYTHON").expect("project Python");
+        let run = |script: &str| {
+            let status = std::process::Command::new(&python)
+                .args(["-B", "-c", script])
+                .env("USERPROFILE", &home)
+                .env("HOME", &home)
+                .arg(&home)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        record_memory(&home, "ark", "native").unwrap();
+        let path = memory_path(&home, "ark");
+        let guard = storage::lock(&path).unwrap();
+        run(r#"
+import sys
+from pathlib import Path
+from freefall.server.windows_memory import Memory
+assert Path.home() == Path(sys.argv[1])
+try:
+    Memory("ark")
+except TimeoutError:
+    pass
+else:
+    raise AssertionError("Python acquired a Rust-held file lock")
+"#);
+        drop(guard);
+        run(r#"
+import sys
+from pathlib import Path
+from freefall.server.windows_memory import Memory
+assert Path.home() == Path(sys.argv[1])
+store = Memory("ark")
+assert store.tasks == ["native"]
+store.update(dict(action="add", text="python"))
+"#);
+        record_memory(&home, "ark", "next").unwrap();
+        let saved = load_dpapi_memory(&home, "ark").unwrap();
+        assert_eq!(saved.tasks, ["next", "native"]);
+        assert_eq!(saved.preferences, ["python"]);
+        let old = fs::read(&path).unwrap();
+        let tag = "stardive-memory-ark-v1\0";
+        let mut data = decode_memory(&old, tag).unwrap();
+        data["future"] = json!({"keep": [1, "ok"]});
+        storage::replace(&path, &encode_memory(&data, tag).unwrap(), Some(&old)).unwrap();
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(fs::File::options().read(true), 1)
+            .open(&path)
+            .unwrap();
+        assert!(record_memory(&home, "ark", "rust retry").is_err());
+        drop(held);
+        run(r#"
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from freefall.server.windows_memory import Memory, storage
+assert Path.home() == Path(sys.argv[1])
+store = Memory("ark")
+assert store.tasks == ["rust retry", "next", "native"]
+with patch.object(storage, "_publish", side_effect=PermissionError):
+    try:
+        store.record("python retry")
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("expected write failure")
+"#);
+        let saved = load_dpapi_memory(&home, "ark").unwrap();
+        assert_eq!(saved.tasks, ["python retry", "rust retry", "next", "native"]);
+        let data = decode_memory(&fs::read(&path).unwrap(), tag).unwrap();
+        assert_eq!(data["future"], json!({"keep": [1, "ok"]}));
+        assert!(!path.with_extension("pending.bin").exists());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn history_keeps_rewound_and_colliding_entries_and_rejects_stale_writes() {
+        let home = std::env::temp_dir().join(format!("history-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+        let dir = home.join(".stardive");
+        let history = dir.join("task-history.json");
+        let old: Vec<_> = (1..=200)
+            .map(|i| json!({"id":i.to_string(),"title":"old","startedAt":i}))
+            .collect();
+        let bytes = serde_json::to_vec(&old).unwrap();
+        storage::replace(&history, &bytes, None).unwrap();
+        assert!(storage::replace(&history, b"[]", None).is_err());
+        assert!(storage::replace(&history, b"[]", Some(b"stale")).is_err());
+        assert_eq!(fs::read(&history).unwrap(), bytes);
+        let pending = dir.join(".task-pending-1.json");
+        let delta = br#"{"id":"1","title":"different","startedAt":0}"#;
+        storage::replace(&pending, delta, None).unwrap();
+        let new = json!({"id":"new","title":"today","startedAt":0});
+        append_history(&dir, &new).unwrap();
+        let items: Vec<Value> = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+        assert_eq!(items.len(), 200);
+        assert_eq!(items[0], new);
+        assert_eq!(items[1]["title"], "different");
+        assert_ne!(items[1]["id"], "1");
+        assert_eq!(items[2..], old[..198]);
+        // Simulate interruption after replace, before removing the pending entry.
+        storage::replace(&pending, delta, None).unwrap();
+        append_history(&dir, &json!({"id":"next","title":"next"})).unwrap();
+        let items: Vec<Value> = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+        assert_eq!(items.iter().filter(|item| item["title"] == "different").count(), 1);
+        assert!(!pending.exists());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn private_storage_round_trip_and_failed_replacement() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = std::env::temp_dir().join(format!("storage-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+        let dir = home.join(".stardive");
+        record_memory(&home, "ark", "first").unwrap();
+        let path = memory_path(&home, "ark");
+        let old = fs::read(&path).unwrap();
+        let hold = fs::File::options().read(true).share_mode(1).open(&path).unwrap();
+        assert!(record_memory(&home, "ark", "second").is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+        drop(hold);
+        assert_eq!(load_dpapi_memory(&home, "ark").unwrap().tasks, ["second", "first"]);
+        let corrupt = dpapi_protect(b"stardive-memory-ark-v1\0{}").unwrap();
+        fs::write(&path, &corrupt).unwrap();
+        assert!(record_memory(&home, "ark", "third").is_err());
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+        let history = dir.join("task-history.json");
+        let old: Vec<_> = (0..50)
+            .map(|i| json!({"id":i.to_string(),"title":"old","startedAt":i}))
+            .collect();
+        let bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&history, &bytes).unwrap();
+        let hold = fs::File::options().read(true).share_mode(0).open(&history).unwrap();
+        let record = || record_task_history(&home, &json!({"text":"new"}), "done", "ok", SystemTime::now());
+        assert!(record().is_err());
+        drop(hold);
+        assert_eq!(fs::read(&history).unwrap(), bytes);
+        record().unwrap();
+        let items: Vec<Value> = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+        assert_eq!(items.len(), 52);
+        assert!(old.iter().all(|item| items.contains(item)));
+        fs::write(&history, b"{}").unwrap();
+        assert!(record().is_err());
+        assert_eq!(fs::read(&history).unwrap(), b"{}");
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -3410,6 +4323,113 @@ mod tests {
 
         // Without an ack, drain returns false so caller drops the stale session.
         assert!(!drain_live_stop_ack(&mut client, Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn ui_surface_patch_data_routes_to_both_island_and_pinned() {
+        assert_eq!(
+            ui_surface_targets("patch_data", "ephemeral", "island_card"),
+            &["island", "pinned"]
+        );
+        assert_eq!(
+            ui_surface_targets("patch_data", "pinned", "corner_pill"),
+            &["island", "pinned"]
+        );
+        assert_eq!(ui_surface_targets("render", "pinned", "island_card"), &["pinned"]);
+        assert_eq!(ui_surface_targets("render", "ephemeral", "corner_pill"), &["pinned"]);
+        assert_eq!(ui_surface_targets("render", "ephemeral", "island_card"), &["island"]);
+    }
+
+    #[test]
+    fn idle_ui_turn_tracker_tracks_task_lifecycle_and_settle_timeouts() {
+        use freefall_client_core::protocol::{LabelUpdated, Say, TaskUpdated};
+
+        let t0 = Instant::now();
+        let mut tracker = IdleTurnTracker::new(t0);
+        assert!(!tracker.timed_out(t0 + Duration::from_secs(2), false));
+        assert!(tracker.timed_out(t0 + IDLE_UI_INITIAL_ACK_TIMEOUT, false));
+
+        // Direct answer without active task settles after quiet window.
+        let say = BrainEvent::Say(Say {
+            text: "已更新".into(),
+            kind: None,
+            options: None,
+        });
+        assert!(!tracker.on_event(&say, t0 + Duration::from_millis(100)));
+        assert!(!tracker.timed_out(t0 + Duration::from_millis(400), false));
+        assert!(tracker.timed_out(t0 + Duration::from_millis(100) + IDLE_UI_QUIET_SETTLE, false));
+
+        // Active task waits until done + Listening label.
+        let mut task_tracker = IdleTurnTracker::new(t0);
+        let active = BrainEvent::TaskUpdated(TaskUpdated {
+            task_id: json!(1),
+            title: "t".into(),
+            state: "active".into(),
+            origin: Some("user".into()),
+        });
+        assert!(!task_tracker.on_event(&active, t0 + Duration::from_millis(50)));
+        assert!(!task_tracker.timed_out(t0 + Duration::from_secs(10), false));
+        let done = BrainEvent::TaskUpdated(TaskUpdated {
+            task_id: json!(1),
+            title: "t".into(),
+            state: "done".into(),
+            origin: Some("user".into()),
+        });
+        assert!(!task_tracker.on_event(&done, t0 + Duration::from_secs(2)));
+        let listening = BrainEvent::Label(LabelUpdated {
+            label: "Listening".into(),
+            detail: None,
+            nack_id: None,
+        });
+        assert!(task_tracker.on_event(&listening, t0 + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn raixis_profile_parses_fractional_and_string_amounts_and_tracks_staleness() {
+        let frac = RaixisProfile::from_bridge_value(&json!({
+            "signed": true,
+            "realtime": true,
+            "qwenRealtime": true,
+            "credits": 0.5,
+            "debt": 0
+        }));
+        assert!((frac.credits - 0.5).abs() < 1e-9);
+        assert_eq!(frac.debt, 0.0);
+        assert!(frac.validate_for_run().is_ok());
+        assert!(!frac.is_stale(Duration::from_secs(60)));
+        assert!(!frac.needs_refresh(Duration::from_secs(60)));
+        assert!(frac.is_stale(Duration::ZERO));
+        assert!(frac.needs_refresh(Duration::ZERO));
+
+        let frac_debt = RaixisProfile::from_bridge_value(&json!({
+            "signed": true,
+            "credits": "88.9",
+            "debt": "0.25"
+        }));
+        assert!((frac_debt.credits - 88.9).abs() < 1e-9);
+        assert!((frac_debt.debt - 0.25).abs() < 1e-9);
+        assert!(frac_debt.validate_for_run().is_err());
+        assert!(frac_debt.needs_refresh(Duration::from_secs(60)));
+
+        let bad_str = RaixisProfile::from_bridge_value(&json!({
+            "signed": true,
+            "credits": "not-a-number",
+            "debt": null
+        }));
+        assert_eq!(bad_str.credits, 0.0);
+        assert!(bad_str.validate_for_run().is_err());
+        assert!(bad_str.needs_refresh(Duration::from_secs(60)));
+
+        let slot = Arc::new(Mutex::new(Some(frac)));
+        mark_raixis_profile_stale(&slot);
+        let invalidated = slot.lock().unwrap().clone().unwrap();
+        assert!(invalidated.is_stale(Duration::from_secs(60)));
+        assert!(invalidated.needs_refresh(Duration::from_secs(60)));
+
+        assert!(is_auth_or_billing_error("HTTP 402"));
+        assert!(is_auth_or_billing_error("锐识积分不足，请充值后恢复监听。"));
+        assert!(is_auth_or_billing_error("锐识登录已过期，请重新登录。"));
+        assert!(!is_auth_or_billing_error("网络超时，请重试。"));
     }
 }
 

@@ -83,6 +83,8 @@ class LazyTransport:
         self._idle: asyncio.Task | None = None
         self._closed = False
         self._lock = asyncio.Lock()
+        self._clear_done: asyncio.Event | None = None
+        self._clear_epoch: int = -1
 
     def _check(self, t: _Turn):
         if self._turn is not t or self._closed or t.key[0] <= self._cancelled:
@@ -137,6 +139,7 @@ class LazyTransport:
         return (
             not self._closed
             and not self._lock.locked()
+            and self._clear_done is None
             and self._turn is None
             and self._warmup is None
             and self._adapter._ws is None
@@ -240,9 +243,16 @@ class LazyTransport:
                     await asyncio.gather(waiter, return_exceptions=True)
                 raise
 
+    async def _wait_clear_done(self, epoch: int) -> None:
+        while (clear_done := self._clear_done) is not None:
+            if self._closed or epoch <= self._cancelled:
+                return
+            await clear_done.wait()
+
     async def send(self, epoch: int, utterance_id: int, sample_start: int, pcm16: bytes):
         if not pcm16 or len(pcm16) % 2 or sample_start < 0:
             raise ValueError("invalid PCM interval")
+        await self._wait_clear_done(epoch)
         key = (epoch, utterance_id)
         detached_ws = None
         need_retire_turn: _Turn | None = None
@@ -411,6 +421,7 @@ class LazyTransport:
         user_text: str = "",
         on_delta: Callable[[str], Awaitable[None] | None] | None = None,
     ) -> TurnTelemetry:
+        await self._wait_clear_done(epoch)
         key = (epoch, utterance_id)
         async with self._lock:
             t = self._turn
@@ -486,6 +497,7 @@ class LazyTransport:
         t = None
         retire = False
         detached_ws = None
+        clear_done: asyncio.Event | None = None
         async with self._lock:
             cand = self._turn
             if not cand or cand.key[0] > epoch:
@@ -502,13 +514,23 @@ class LazyTransport:
                 t.task.cancel("clear_audio")
             else:
                 t.preserve_socket = True
+                clear_done = asyncio.Event()
+                self._clear_done = clear_done
+                self._clear_epoch = epoch
                 t.task.cancel("clear_audio")
+        if clear_done is not None:
+            try:
                 await asyncio.gather(t.task, return_exceptions=True)
                 current = getattr(self._adapter, "_ws", None)
-                if self._turn_owns_socket(t, current):
+                if self._turn_owns_socket(t, current) and self._clear_done is clear_done:
                     await self._adapter.clear_live_audio()
-                    self._arm_idle(t.key)
-                return
+                    if not self._closed and self._turn is None and self._last == t.key:
+                        self._arm_idle(t.key)
+            finally:
+                if self._clear_done is clear_done:
+                    self._clear_done = None
+                clear_done.set()
+            return
         if detached_ws is not None:
             await ws_close_bounded(detached_ws, timeout_s=WS_CLOSE_TIMEOUT_S)
         elif retire:
@@ -518,32 +540,44 @@ class LazyTransport:
     async def cancel(self, epoch: int, reason: str):
         self.mark_cancelled(epoch)
         t = None
+        warmup = None
         detached_ws = None
         need_retire = False
         async with self._lock:
+            if self._clear_done is not None and self._clear_epoch <= epoch:
+                stale_clear, self._clear_done = self._clear_done, None
+                stale_clear.set()
             cand = self._turn
             if cand and cand.key[0] > epoch:
                 return
             if self._warmup and self._warmup.epoch <= epoch:
                 warmup, self._warmup = self._warmup, None
                 warmup.task.cancel(reason)
-                await asyncio.gather(warmup.task, return_exceptions=True)
-                # We took ownership from _warmed, possibly after open already finished.
-                if not cand and not self._closed and getattr(self._adapter, "_ws", None) is not None:
-                    self._arm_idle(self._last)
-            if not cand:
-                return
-            _log.info("lazy_transport_cancel epoch=%s key=%s reason=%s", epoch, cand.key, reason)
-            self._turn = None
-            t = cand
-            current = getattr(self._adapter, "_ws", None)
-            if self._turn_owns_socket(t, current):
-                if hasattr(self._adapter, "detach_socket"):
-                    detached_ws = self._adapter.detach_socket(abort=True, preserve_goal=True)
-                else:
-                    need_retire = True
-            t.task.cancel(reason)
-        # Close old socket and wait for pump teardown OUTSIDE self._lock so new epochs never block.
+            if cand:
+                _log.info("lazy_transport_cancel epoch=%s key=%s reason=%s", epoch, cand.key, reason)
+                self._turn = None
+                t = cand
+                current = getattr(self._adapter, "_ws", None)
+                if self._turn_owns_socket(t, current):
+                    if hasattr(self._adapter, "detach_socket"):
+                        detached_ws = self._adapter.detach_socket(abort=True, preserve_goal=True)
+                    else:
+                        need_retire = True
+                t.task.cancel(reason)
+        # Wait for warmup/pump teardown and socket close OUTSIDE self._lock so new epochs never block.
+        if warmup is not None:
+            await asyncio.gather(warmup.task, return_exceptions=True)
+            # We took ownership from _warmed, possibly after open already finished.
+            if (
+                t is None
+                and not self._closed
+                and self._turn is None
+                and self._warmup is None
+                and getattr(self._adapter, "_ws", None) is not None
+            ):
+                self._arm_idle(self._last)
+        if t is None:
+            return
         if detached_ws is not None:
             await ws_close_bounded(detached_ws, timeout_s=WS_CLOSE_TIMEOUT_S)
         elif need_retire:

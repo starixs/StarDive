@@ -214,4 +214,18 @@ import Testing
         #expect(VoiceprintWaveMath.freeze(lastHeights: captured) == captured)
         #expect(VoiceprintWaveMath.freeze(lastHeights: []) == VoiceprintWaveMath.pausedHeights)
     }
+
+    @Test func insufficientCredits402GetsDedicatedShortTitleAndRechargeGuidance() {
+        let http402 = CompanionNotice.error(code: "task", message: "Model call failed (raixis:doubao-seed-2-2-turbo): Raixis HTTP 402 payment required")
+        #expect(http402.short == tr("锐识积分不足", "Insufficient Raixis credits"))
+        #expect(http402.full.contains(tr("充值", "Top up")))
+
+        let byCode = CompanionNotice.error(code: "insufficient_credits", message: "insufficient_credits")
+        #expect(byCode.short == tr("锐识积分不足", "Insufficient Raixis credits"))
+        #expect(byCode.full.contains(tr("充值", "Top up")))
+
+        let zhAlready = CompanionNotice.error(code: "insufficient_credits", message: "锐识积分不足，请充值后恢复监听。")
+        #expect(zhAlready.full.contains("充值"))
+        #expect(zhAlready.full.components(separatedBy: "充值").count == 2)
+    }
 }

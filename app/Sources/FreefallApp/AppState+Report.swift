@@ -47,11 +47,57 @@ extension AppState {
             finalReviewStats: finalReviewStats)
     }
 
+    private static let raixisSessionAccounts = ["RAIXIS_SESSION", "RAIXIS_TEST_SESSION"]
+
+    /// Decodes a stored Raixis session payload (base64 JSON, raw JSON, or hex UTF-8 JSON)
+    /// and extracts its `access_token` and `refresh_token` for diagnostic log redaction.
+    static func extractRaixisSessionTokens(from raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        var candidates: [Data] = [Data(trimmed.utf8)]
+        if let decoded = Data(base64Encoded: trimmed) {
+            candidates.append(decoded)
+        }
+        if trimmed.count.isMultiple(of: 2), trimmed.allSatisfy(\.isHexDigit) {
+            var bytes = Data(capacity: trimmed.count / 2)
+            var idx = trimmed.startIndex
+            while idx < trimmed.endIndex {
+                let next = trimmed.index(idx, offsetBy: 2)
+                if let byte = UInt8(trimmed[idx..<next], radix: 16) {
+                    bytes.append(byte)
+                }
+                idx = next
+            }
+            if bytes.count == trimmed.count / 2 {
+                candidates.append(bytes)
+            }
+        }
+        for data in candidates {
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            var tokens: [String] = []
+            for key in ["access_token", "refresh_token"] {
+                if let val = obj[key] as? String {
+                    let clean = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { tokens.append(clean) }
+                }
+            }
+            if !tokens.isEmpty { return tokens }
+        }
+        return []
+    }
+
     /// The report text. Saved keys and runtime owner tokens are read only to
     /// remove them from it: every saved key, not only the current brain's,
     /// since brain.1-3.log may come from a brain that used another provider.
     func diagnosticReport() -> String {
-        var secrets = Array(brainKeys(BrainLaunch.everyKeyAccount(stored: savedKeyAccounts())).values)
+        let accounts = BrainLaunch.everyKeyAccount(stored: savedKeyAccounts() + Self.raixisSessionAccounts)
+        let stored = brainKeys(accounts)
+        var secrets = Array(stored.values)
+        for account in Self.raixisSessionAccounts {
+            if let raw = stored[account] {
+                secrets.append(contentsOf: Self.extractRaixisSessionTokens(from: raw))
+            }
+        }
         if let token = brain.currentOwnerToken, !token.isEmpty {
             secrets.append(token)
         }

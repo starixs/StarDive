@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
+import uuid
 from pathlib import Path
 
 from freefall.raixis_auth import _windows_session_bytes
+
+from . import windows_storage as storage
 
 _LIMIT = 12
 _SENSITIVE = re.compile(
@@ -54,61 +55,124 @@ def _recent(items, text):
     return [text, *(t for t in items if t.casefold() != text.casefold())][:_LIMIT]
 
 
+def _decode(raw, tag):
+    if not raw:
+        raise ValueError("empty memory")
+    plain = _windows_session_bytes(raw, protect=False)
+    if not plain.startswith(tag):
+        raise ValueError("invalid memory tag")
+    data = json.loads(plain[len(tag) :])
+    if not isinstance(data, dict):
+        raise ValueError("invalid memory format")
+    for key in ("tasks", "preferences"):
+        entries = data.get(key)
+        if (
+            not isinstance(entries, list)
+            or len(entries) > _LIMIT
+            or not all(isinstance(t, str) and 0 < len(t) <= 200 for t in entries)
+        ):
+            raise ValueError("invalid memory entries")
+    return data
+
+
+def _encode(data, tag):
+    return _windows_session_bytes(tag + json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), protect=True)
+
+
 class Memory:
-    def __init__(self, provider):
+    def __init__(self, provider, *, recover=True):
         if provider not in ("ark", "raixis"):
             raise ValueError("invalid memory provider")
         self.path = Path.home() / ".stardive" / f"memory-{provider}.bin"
         self.tag = f"stardive-memory-{provider}-v1\0".encode()
-        self.enabled = True
-        self.tasks = []
-        self.preferences = []
-        if (
-            self.path.parent.is_symlink()
-            or getattr(self.path.parent, "is_junction", lambda: False)()
-            or self.path.is_symlink()
-        ):
-            raise OSError("invalid memory location")
-        if not self.path.exists():
-            return
-        if self.path.stat().st_size > 65536:
-            raise ValueError("invalid memory size")
-        raw = _windows_session_bytes(self.path.read_bytes(), protect=False)
-        if not raw.startswith(self.tag):
-            raise ValueError("invalid memory tag")
-        data = json.loads(raw[len(self.tag) :])
-        for key in ("tasks", "preferences"):
-            entries = data.get(key)
+        self.pending = self.path.with_suffix(".pending.bin")
+        self.retry_tag = f"stardive-memory-{provider}-pending-v1\0".encode()
+        with storage.locked(self.path) as raw:
+            self._reload(raw)
+            if recover:
+                self._recover()
+
+    def _reload(self, raw):
+        self._raw = raw
+        self._data = _decode(raw, self.tag) if raw is not None else dict(enabled=True, tasks=[], preferences=[])
+        if not isinstance(self._data.get("enabled"), bool):
+            raise ValueError("invalid memory format")
+        self.enabled = self._data["enabled"]
+        self.tasks = self._data["tasks"].copy()
+        self.preferences = self._data["preferences"].copy()
+
+    def _retry(self):
+        raw = storage.read_existing(self.pending)
+        if raw is not None:
+            pending = _decode(raw, self.retry_tag)
+            if not isinstance(pending.get("id"), str):
+                raise ValueError("invalid retry id")
             if (
-                not isinstance(entries, list)
-                or len(entries) > _LIMIT
-                or not all(isinstance(t, str) and 0 < len(t) <= 200 for t in entries)
+                self.enabled
+                and pending.get("epoch") == self._data.get("_storageEpoch")
+                and pending["id"] != self._data.get("_appliedRetry")
             ):
-                raise ValueError("invalid memory entries")
-        self.enabled = data.get("enabled") is True
-        self.tasks, self.preferences = data["tasks"], data["preferences"]
+                return raw, pending
+        return raw, None
+
+    def _stage(self, task, pref):
+        # Only cleaned additions may be replayed, never a settings snapshot.
+        raw, pending = self._retry()
+        pending = pending or dict(tasks=[], preferences=[], epoch=self._data.get("_storageEpoch"))
+        pending["id"] = uuid.uuid4().hex
+        if task:
+            pending["tasks"] = _recent(pending["tasks"], task)
+        if pref:
+            pending["preferences"] = _recent(pending["preferences"], pref)
+        storage.replace(self.pending, _encode(pending, self.retry_tag), raw)
+
+    def _recover(self):
+        raw, pending = self._retry()
+        if pending:
+            for task in reversed(pending["tasks"]):
+                self.tasks = _recent(self.tasks, task)
+            for pref in reversed(pending["preferences"]):
+                self.preferences = _recent(self.preferences, pref)
+            self._save(_appliedRetry=pending["id"])
+        if raw is not None:
+            self._discard(raw)
+
+    def _discard(self, raw):
+        try:
+            if storage.read_existing(self.pending) == raw:
+                self.pending.unlink(missing_ok=True)
+        except OSError:
+            pass  # committed id / epoch prevents replay even if cleanup fails
 
     def snapshot(self):
         return dict(enabled=self.enabled, tasks=self.tasks, preferences=self.preferences)
 
-    def save(self):
-        # Absence means enabled. Keep an explicit opt-out even after clearing every entry.
-        if self.enabled and not self.preferences and not self.tasks:
-            self.path.unlink(missing_ok=True)
-            return
-        payload = self.tag + json.dumps(self.snapshot(), ensure_ascii=False).encode()
-        encrypted = _windows_session_bytes(payload, protect=True)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        f = tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False)
-        tmp = Path(f.name)
-        try:
-            with f:
-                f.write(encrypted)
-            os.replace(tmp, self.path)
-        finally:
-            tmp.unlink(missing_ok=True)
+    def _save(self, **fields):
+        data = {**self._data, **self.snapshot(), **fields}
+        raw = _encode(data, self.tag)
+        storage.replace(self.path, raw, self._raw)
+        self._raw = raw
+        self._data = data
 
     def update(self, req):
+        with storage.locked(self.path) as raw:
+            self._reload(raw)
+            reset = req.get("action") == "clear" or (req.get("action") == "toggle" and req.get("enabled") is False)
+            if not reset:
+                self._recover()
+            try:
+                result = self._update(req, reset)
+            except Exception:
+                self._reload(self._raw)
+                raise
+            if reset:
+                try:
+                    self.pending.unlink(missing_ok=True)
+                except OSError:
+                    pass  # reset epoch was durably recorded first
+            return result
+
+    def _update(self, req, reset):
         action, text = req.get("action"), req.get("text")
         if action == "read":
             return self.snapshot()
@@ -137,16 +201,32 @@ class Memory:
             self.preferences.clear()
         else:
             raise ValueError("invalid memory change")
-        self.save()
+        try:
+            self._save(**({"_storageEpoch": uuid.uuid4().hex} if reset else {}))
+        except OSError:
+            if action == "add" and self.enabled:
+                self._stage("", value)
+            raise
         return self.snapshot()
 
     def record(self, title):
-        if not self.enabled or not (task := clean(title)):
+        if not (task := clean(title)):
             return
-        self.tasks = _recent(self.tasks, task)
-        if value := clean(preference(title)):
-            self.preferences = _recent(self.preferences, value)
-        self.save()
+        with storage.locked(self.path) as raw:
+            self._reload(raw)
+            if not self.enabled:
+                return
+            pref = clean(preference(title))
+            try:
+                self._recover()
+                self.tasks = _recent(self.tasks, task)
+                if pref:
+                    self.preferences = _recent(self.preferences, pref)
+                self._save()
+            except OSError:
+                self._reload(self._raw)
+                self._stage(task, pref)
+                raise
 
     def context(self):
         if not self.enabled:
