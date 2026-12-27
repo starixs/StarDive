@@ -61,6 +61,11 @@ from ..stardive.audio import (
     is_filler_transcript,
 )
 from ..server.action_approval import sensitive_intent as is_sensitive_intent
+from ..stardive.action_barrier import (
+    PostActionBarrier,
+    ReplayLockState,
+    resolve_wire_frame_ts,
+)
 from ..stardive.arbiter import matches_option
 from freefall.stardive.context import (
     CHECKPOINT_VFS_PATH,
@@ -991,9 +996,7 @@ class QwenDirectLiveAgent:
         self._revoke_tasks: set[asyncio.Task[Any]] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._clicked_field: str | WindowsField | None = None
-        self._unconfirmed = ""
-        self._unknown_lines: set[str] = set()
-        self._unknown_norm_keys: set[str] = set()
+        self._replay_lock = ReplayLockState()
         self._pending_tile_meta: OrderedDict[int, bool] = OrderedDict()
         self._last_reported_goal: tuple[int, str] | None = None
         self._pending_ask_options: list[str] = []
@@ -1901,7 +1904,8 @@ class QwenDirectLiveAgent:
         if blocked is None:
             try:
                 recognizer = local_speech.LocalTranscription(local_speech.BUNDLED_DEFAULT)
-                text = await recognizer.transcribe(payload[0], SAMPLE_RATE)
+                async with asyncio.timeout(5.0):
+                    text = await recognizer.transcribe(payload[0], SAMPLE_RATE)
             except Exception:
                 # Unavailable recognition is not an empty utterance. Keep the
                 # original PCM and use the normal realtime interruption path.
@@ -2427,12 +2431,17 @@ class QwenDirectLiveAgent:
                 self.duplex.mailbox.clear_all()
             await self._ask_confirmation(summary, text_input=text_input)
         elif step.sent and not getattr(step, "not_executed", False) and not acknowledged:
-            # Dispatched with unknown or rejected outcome: preserve exact anti-replay state.
+            # Dispatched with unknown or rejected outcome: preserve exact anti-replay state
+            # across both pixel line and resolution-independent normalized coordinates.
             for line, cmd in zip(planned.lines, planned.commands):
                 if cmd.verb in MUTATING:
                     key = line.casefold() if cmd.verb == "open" else line
-                    self._unknown_lines.add(key)
-                    self._unconfirmed = f"{cmd.verb}->{step.error or 'effect_unknown'}"
+                    norm_key = _replay_norm_key(_line_to_action_command(line, cmd, raw_frame))
+                    self._replay_lock.lock(
+                        key,
+                        norm_key,
+                        unconfirmed=f"{cmd.verb}->{step.error or 'effect_unknown'}",
+                    )
             self.stats["last_error"] = step.error or "effect_unknown"
             await self._emit_reply(_failure_reply_message(step.error or "effect_unknown"), text_input=text_input)
         elif not step.sent or getattr(step, "not_executed", False):
@@ -2892,19 +2901,38 @@ class QwenDirectLiveAgent:
         timeout_s: float | None = None,
         *,
         authority: _TurnAuthority | None = None,
+        barrier: PostActionBarrier | None = None,
     ) -> Frame | None:
         turn_authority = self._capture_authority() if authority is None else authority
         self._no_frame_reason = ""
         timeout = self.heartbeat_s if timeout_s is None else timeout_s
-        deadline = asyncio.get_running_loop().time() + timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        fresh_wait_deadline: float | None = None
         while True:
             if reason := self._turn_block_reason(turn_authority):
                 self._no_frame_reason = reason
                 return None
             frame = self.s.ring.newest() or self._latest_frame
             if frame is not None and self.s.frame_hold(frame) is None:
+                if barrier is not None and barrier.needs_fresh_wait(frame):
+                    now = loop.time()
+                    if fresh_wait_deadline is None:
+                        fresh_wait_deadline = min(deadline, now + min(self.heartbeat_s, 0.25))
+                    wait_rem = fresh_wait_deadline - now
+                    if wait_rem > 0:
+                        post = await self.s.ring.wait_for(
+                            lambda f: (
+                                self._turn_block_reason(turn_authority) is not None
+                                or (self.s.frame_hold(f) is None and barrier.is_post_action(f))
+                            ),
+                            min(wait_rem, 0.05),
+                        )
+                        if post is not None and self._turn_block_reason(turn_authority) is None:
+                            return post
+                        continue
                 return frame
-            remaining = deadline - asyncio.get_running_loop().time()
+            remaining = deadline - loop.time()
             if remaining <= 0:
                 self._no_frame_reason = "frame_held" if self.s.frame_hold() is not None else "no_frame"
                 return None
@@ -2923,12 +2951,7 @@ class QwenDirectLiveAgent:
 
     @staticmethod
     def _frame_wire_ts(frame: Frame, fallback_ts: float) -> float | None:
-        # Compare before converting: even isfinite() first coerces a large
-        # integer to a float. Never substitute a server-clock timestamp.
-        client_ts = frame.meta.get("client_ts")
-        if type(client_ts) is not int and type(client_ts) is not float:
-            return None
-        return float(client_ts) if 0 <= client_ts <= sys.float_info.max else None
+        return resolve_wire_frame_ts(frame)
 
     async def _draw_overlay(
         self, cmd: ActionCommand, frame: Frame, *, preview: bool = False, frame_ts: float | None = None
@@ -3070,10 +3093,24 @@ class QwenDirectLiveAgent:
                 self._streaming_ink_active = False
                 await self.s.emit("ink.draw", shape="clear", params={})
 
+    @property
+    def _unconfirmed(self) -> str:
+        return self._replay_lock.unconfirmed
+
+    @_unconfirmed.setter
+    def _unconfirmed(self, value: str) -> None:
+        self._replay_lock.unconfirmed = value
+
+    @property
+    def _unknown_lines(self) -> set[str]:
+        return self._replay_lock._lines
+
+    @property
+    def _unknown_norm_keys(self) -> set[str]:
+        return self._replay_lock._norm_keys
+
     def _reset_replay_state(self) -> None:
-        self._unknown_lines.clear()
-        self._unknown_norm_keys.clear()
-        self._unconfirmed = ""
+        self._replay_lock.reset()
 
     async def _run_utterance(
         self,
@@ -3400,6 +3437,7 @@ class QwenDirectLiveAgent:
         if not sensitive_intent and self.context.active_primary_goal_text:
             sensitive_intent = is_sensitive_intent(self.context.active_primary_goal_text)
         progress = TaskProgress(stall_limit=self.stall_limit)
+        barrier = PostActionBarrier()
         initial_frame = self.s.ring.newest() or self._latest_frame
         if initial_frame is not None:
             progress.seed_initial_state(
@@ -3467,6 +3505,7 @@ class QwenDirectLiveAgent:
                             progress=progress,
                             generation=_turn_write_gen(),
                             confirm_token=approved_item.token,
+                            barrier=barrier,
                         )
                         dispatched_ok = ctrl in ("observe", "continue") and rcpt in (
                             "ok",
@@ -3589,7 +3628,7 @@ class QwenDirectLiveAgent:
                 if self.duplex and pending_pcm:
                     await self.duplex.prepare_preview()
                     pending_prestreamed = bool(self.duplex.active and self.duplex.active.sent)
-                raw_frame = await self._get_latest_frame(authority=turn_authority)
+                raw_frame = await self._get_latest_frame(authority=turn_authority, barrier=barrier)
                 if raw_frame is None:
                     reason = getattr(self, "_no_frame_reason", "") or (
                         "frame_held" if self.s.frame_hold() is not None else "no_frame"
@@ -3759,13 +3798,15 @@ class QwenDirectLiveAgent:
                             hint += "用户指着某处并请你点击时，用 click 和该处坐标。"
                         hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
                     crop_hint = _ROI_CROP_HINT if step_crop_box is not None else ""
+                stale_frame_note = "" if audio_only_confirm_step else barrier.stale_frame_warning(raw_frame)
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,
                     cursor_norm=cursor_norm,
-                    sei_note="\n".join(filter(None, (hint, crop_hint, review))),
+                    sei_note="\n".join(filter(None, (hint, crop_hint, stale_frame_note, review))),
                     receipt=last_receipt,
                     recalled_frame=recalled_frame,
+                    frame_tag="" if audio_only_confirm_step else barrier.step_tag(raw_frame),
                 )
                 step_recalled = recalled_frame
                 recalled_frame = None
@@ -3944,6 +3985,7 @@ class QwenDirectLiveAgent:
                                     progress=progress,
                                     generation=_turn_write_gen(),
                                     confirm_token=approved_item.token,
+                                    barrier=barrier,
                                 )
                             else:
                                 rcpt, control = "ignored", "continue"
@@ -3989,6 +4031,7 @@ class QwenDirectLiveAgent:
                                     text_input=text_input,
                                     progress=progress,
                                     generation=_turn_write_gen(),
+                                    barrier=barrier,
                                 )
                         if control == "authority_blocked":
                             blocked_reason = rcpt
@@ -4018,6 +4061,11 @@ class QwenDirectLiveAgent:
                             input_hint = _CHECK_TYPING if cmd.verb == "type" else _no_visual_change_hint(cmd)
                             if cmd.verb == "type":
                                 unverified_typing = True
+                        elif control == "observe" and rcpt == "target_not_frontmost":
+                            input_hint = (
+                                "先前打开的目标应用当前已不在前台，未发送操作。"
+                                "如需继续操作该应用请先输出 open 重新切回前台，或核对当前前台窗口。"
+                            )
                         elif control == "observe" and cmd.verb == "click":
                             if rcpt in ("stale_target", "stale_context") or rcpt.startswith("skipped_roi_mutated"):
                                 input_hint = (
@@ -4959,6 +5007,7 @@ class QwenDirectLiveAgent:
         progress: TaskProgress | None = None,
         generation: int | None = None,
         confirm_token: str | None = None,
+        barrier: PostActionBarrier | None = None,
     ) -> tuple[str, str]:
         is_click = cmd.verb in ("click", "double_click", "right_click")
         if not is_click:
@@ -5080,8 +5129,10 @@ class QwenDirectLiveAgent:
                 self.stats["readonly_blocks"] += 1
             return ro_decision.receipt, ro_decision.control
 
-        if cmd.verb == "open" and not self._target_valid():
+        if cmd.verb == "open" and not self._can_open():
             return "open_unavailable", "failed"
+        if cmd.verb != "open" and self._opened and not self._target_valid():
+            return "target_not_frontmost", "observe"
 
         # Only continuous animation at the reobserved target can proceed to native final review.
         if confirm_token is None and self.enable_roi_guard and is_click:
@@ -5128,10 +5179,12 @@ class QwenDirectLiveAgent:
                 confirm_token=confirm_token,
             )
             if authority is not None or cmd.verb == "open" or self._opened:
-                check_open = cmd.verb == "open" or bool(self._opened)
+                check_open = cmd.verb == "open"
+                check_focus = cmd.verb != "open" and bool(self._opened)
                 step.target_valid = lambda: (
                     (authority is None or self._turn_block_reason(authority) is None)
-                    and (not check_open or self._target_valid())
+                    and (not check_open or self._can_open())
+                    and (not check_focus or self._target_valid())
                 )
             if self.flywheel is not None:
                 step.trace = lambda kind, **fields: self._trace(kind, step=self.context.step_count, **fields)
@@ -5141,17 +5194,16 @@ class QwenDirectLiveAgent:
             self._last_action_pixel_changed = False
             key = line.casefold() if parsed.verb == "open" else line
             norm_key = _replay_norm_key(cmd)
-            if confirm_token is None and (
-                key in self._unknown_lines or (norm_key is not None and norm_key in self._unknown_norm_keys)
-            ):
+            if confirm_token is None and self._replay_lock.is_locked(key, norm_key):
                 return "effect_unknown", "failed"
             if (
                 parsed.verb == "open"
                 and confirm_token is None
                 and self._opened
                 and self._opened[0].casefold() == parsed.args["text"].casefold()
+                and self._target_valid()
             ):
-                # The existing target was checked above. No need to launch it again.
+                # The existing target is still in front. No need to launch it again.
                 return "already_open_foreground", "observe"
             pointer_before = self._physical_pointer_norm(raw_frame)
             verified_local_pixel_diff = False
@@ -5175,10 +5227,7 @@ class QwenDirectLiveAgent:
                         and parsed.verb in MUTATING
                         and (step.acknowledged_at is None or parsed.verb == "open" or confirm_token is not None)
                     ):
-                        self._unknown_lines.add(key)
-                        if norm_key is not None:
-                            self._unknown_norm_keys.add(norm_key)
-                        self._unconfirmed = f"{cmd.verb}->effect_unknown"
+                        self._replay_lock.lock(key, norm_key, unconfirmed=f"{cmd.verb}->effect_unknown")
                 acknowledged_at = step.acknowledged_at
                 if acknowledged_at is None:
                     if not step.sent and authority is not None and (reason := self._turn_block_reason(authority)):
@@ -5217,11 +5266,11 @@ class QwenDirectLiveAgent:
                         # Only replan a proven zero-delivery refusal, and only on a newer valid frame.
                         fresh = await self.s.ring.wait_for(
                             lambda f: f.seq > raw_frame.seq and self.s.frame_hold(f) is None,
-                            min(self.heartbeat_s, 0.5),
+                            min(self.heartbeat_s, 1.2),
                         )
                         if fresh is None:
                             return step.error, "failed"
-                        self._unconfirmed = ""
+                        self._replay_lock.clear_unconfirmed()
                         return step.error, "observe"
                     return step.error, "failed"
                 if parsed.verb not in MUTATING:
@@ -5236,6 +5285,26 @@ class QwenDirectLiveAgent:
                     name, bundle = step.opened
                     self._opened = (name or parsed.args["text"], bundle)
                     self._opened_windows_fg = None
+
+                def record_barrier(observed_frame: Frame | None) -> None:
+                    if barrier is None:
+                        return
+                    click_pt = (
+                        (int(cmd.args["x"]), int(cmd.args["y"]))
+                        if cmd.verb in ("click", "double_click", "right_click")
+                        and "x" in cmd.args
+                        and "y" in cmd.args
+                        else None
+                    )
+                    barrier.record_dispatched(
+                        source_seq=raw_frame.seq,
+                        acknowledged_at=acknowledged_at,
+                        client_at=step.client_at,
+                        verb=parsed.verb,
+                        click_norm=click_pt,
+                        frame_size=(raw_frame.width, raw_frame.height),
+                        observed_frame=observed_frame,
+                    )
 
                 def is_proven_post_action_frame(f: Frame) -> bool:
                     captured = f.meta.get("captured")
@@ -5504,8 +5573,10 @@ class QwenDirectLiveAgent:
                             )
                             if post_open is not None:
                                 if confirm_token is None:
-                                    self._unknown_lines.discard(key)
-                                self._unconfirmed = ""
+                                    self._replay_lock.unlock(key, norm_key, clear_unconfirmed=True)
+                                else:
+                                    self._replay_lock.clear_unconfirmed()
+                                record_barrier(post_open)
                                 if self.flywheel is not None:
                                     self.flywheel.record_image(
                                         "evidence", self.context.step_count, post_open.seq, post_open.jpeg
@@ -5541,7 +5612,11 @@ class QwenDirectLiveAgent:
                     ):
                         return "effect_unknown", "failed"
                     self._clicked_field = step.text_target
-                    self._unconfirmed = ""
+                    if confirm_token is not None and post_frame is not None:
+                        self._replay_lock.unlock(key, norm_key, clear_unconfirmed=True)
+                    else:
+                        self._replay_lock.clear_unconfirmed()
+                    record_barrier(post_frame)
                     if post_frame is None:
                         self._trace("receipt", step=self.context.step_count, status="dispatched")
                     else:
@@ -5553,10 +5628,12 @@ class QwenDirectLiveAgent:
                             "receipt", step=self.context.step_count, status="dispatched", evidence_seq=post_frame.seq
                         )
                     return "dispatched_no_visual_change", "observe"
-                if parsed.verb == "open" and confirm_token is None:
-                    self._unknown_lines.discard(key)
+                if parsed.verb == "open" or confirm_token is not None:
+                    self._replay_lock.unlock(key, norm_key, clear_unconfirmed=True)
+                else:
+                    self._replay_lock.clear_unconfirmed()
+                record_barrier(changed)
                 self._clicked_field = step.text_target
-                self._unconfirmed = ""
                 if self.flywheel is not None:
                     self.flywheel.record_image("evidence", self.context.step_count, changed.seq, changed.jpeg)
                 self._last_action_pixel_changed = verified_local_pixel_diff

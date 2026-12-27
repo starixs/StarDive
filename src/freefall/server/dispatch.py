@@ -29,7 +29,8 @@ from ..brain.completion import (
     spoken_folder,
 )
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys, opens_by_double_click
-from ..capture.ring import shows_after
+from ..capture.ring import META_GRACE_S, shows_after
+from ..stardive.action_barrier import command_ack_timeout_s
 from ..types import Frame
 from ..clock import ActionTiming
 from ..commands import (
@@ -381,7 +382,8 @@ async def _local_review(s, item, reply, frame, step, stopping):
     retry = dict(item, seq=latest.seq, frame_seq=latest.seq, confirm_token=token)
     retry.pop("confirm_handoff")
     retry.pop("frame_ts", None)  # client uses its own monotonic captured time for this sequence
-    result = await s.request(s.cmd_id, "computer.commands", 30, cmds=[retry])
+    retry_verb = str(retry.get("line", "")).split(" ", 1)[0]
+    result = await s.request(s.cmd_id, "computer.commands", command_ack_timeout_s(retry_verb), cmds=[retry])
     if result and result.get("ok") is False and result.get("error") == "local_ax_guard_confirm":
         return refused
     return result
@@ -1774,7 +1776,10 @@ class WireSink(Executor):
         )
         if handoff:
             item["confirm_handoff"] = True
-        reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        ack_timeout = command_ack_timeout_s(
+            cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None
+        )
+        reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
         if handoff and reply and reply.get("ok") is False and reply.get("error") == "local_ax_guard_confirm":
             reply = await _local_review(s, item, reply, frame, step, self.stopping)
         if step and step.record_command:
@@ -2132,7 +2137,17 @@ def _after_input(s, executor, frame, marker):
     if frame.seq <= marker or s.frame_hold(frame) is not None:
         return False
     clock = getattr(executor, "last_input_clock", None)
-    return clock is None or shows_after(frame, *clock)
+    if clock is None:
+        return True
+    acked, client_t = clock
+    if (
+        client_t is not None
+        and "captured" not in frame.meta
+        and not frame.meta.get("meta_received")
+        and frame.t <= acked + META_GRACE_S
+    ):
+        return False
+    return shows_after(frame, acked, client_t)
 
 
 def _click_then_observe(task: str) -> bool:
