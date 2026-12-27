@@ -192,7 +192,10 @@ public struct CompanionNotice: Equatable, Sendable {
         let named = ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "agent_acting", "acting_lock",
                      "audio", "audio_busy", "audio_empty", "capture_start"]
 
-        if !SeedLanguage.chinese && msg.count <= limit && !msg.isEmpty {
+        // A missing account message can arrive as the event code itself.
+        let bareAccountCode = (code == "insufficient_credits" || code == "auth_expired")
+            && (msg.isEmpty || lower == code)
+        if !SeedLanguage.chinese && !bareAccountCode && msg.count <= limit && !msg.isEmpty {
             return CompanionNotice(short: msg, full: withNextStep(msg, code: code))
         }
         if SeedLanguage.chinese && !msg.isEmpty && msg.range(of: "[一-鿿]", options: .regularExpression) != nil && msg.count <= limit {
@@ -227,6 +230,13 @@ public struct CompanionNotice: Equatable, Sendable {
             short = tr("锐识登录已过期", "Raixis session expired")
         default:
             short = model?.short ?? tr("执行未成功", "That did not work")
+        }
+
+        if bareAccountCode {
+            let step = code == "insufficient_credits"
+                ? creditsStep
+                : tr("请重新登录锐识后重试。", "Sign in to Raixis again and try again.")
+            return CompanionNotice(short: short, full: short + (SeedLanguage.chinese ? "。" : ". ") + step)
         }
 
         if SeedLanguage.chinese {

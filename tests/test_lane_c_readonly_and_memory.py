@@ -377,12 +377,48 @@ def test_hosted_mid_session_upgrade_carries_active_ram_goal_and_has_zero_write_w
     asyncio.run(run())
 
 
+def test_locked_managed_store_is_not_deleted_on_clear_or_reopen(tmp_path, monkeypatch):
+    from freefall.skydive import memory_policy
+    from freefall.skydive.context import ColdMemoryStore
+
+    path = tmp_path / memory_policy.MANAGED_DB_FILENAME
+    store = ColdMemoryStore(path, encrypt=False)
+    store.upsert_task("scope/t1", "existing", "active")
+    store.close()
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    async def run():
+        s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
+        s.owner = True
+        with monkeypatch.context() as mp:
+            mp.setattr(ColdMemoryStore, "purge_scope", locked)
+            s.set_memory("", clear=True)
+            await asyncio.gather(*list(s._live_writes))
+        assert s._pending_fastbrain_purge
+        assert _table_counts(path)["tasks"] == 1
+        with monkeypatch.context() as mp:
+            mp.setattr(memory_policy, "ColdMemoryStore", locked)
+            with pytest.raises(sqlite3.OperationalError):
+                memory_policy.open_managed_cold_store(path, encrypt=False)
+        assert _table_counts(path)["tasks"] == 1
+        s.set_memory("", clear=True)
+        await asyncio.gather(*list(s._live_writes))
+        assert not s._pending_fastbrain_purge
+        assert _table_counts(path)["tasks"] == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("immediate", [False, True], ids=["after-purge", "during-purge"])
 def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with_memory_off_and_reenable_works(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, immediate
 ):
     """Revocation must wipe disk 4 tables symmetrically (even from `:memory:` session), and re-enabling resumes cleanly."""
     monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-revoke-key-32byte!")
     disk_path = tmp_path / "fastbrain-memory.sqlite"
+    platform = "windows" if immediate else "macos"
 
     async def run():
         # Session 1: persist encrypted data to all 4 tables.
@@ -390,7 +426,7 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
         s1 = ws1.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws1)
         s1.owner = True
         s1.memory = "old memory"
-        s1.platform = "macos"
+        s1.platform = platform
         f1 = _frame(seq=1, t=10.0)
         agent1 = s1.live = _new_hosted_agent(s1)
         await agent1.start()
@@ -411,20 +447,28 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
         s2 = ws2.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws2)
         s2.owner = True
         s2.memory = ""
-        s2.platform = "macos"
+        s2.platform = platform
         agent2 = s2.live = _new_hosted_agent(s2)
         await agent2.start()
         try:
             assert agent2._managed_disk_db is False
             s2.set_memory("")
-            # Disk 4 tables MUST be completely empty after revocation!
-            assert _table_counts(disk_path) == {"tasks": 0, "files": 0, "history_items": 0, "history_blobs": 0}
-
-            # Re-enable memory mid-session -> must resume encrypted disk persistence cleanly.
-            s2.set_memory("新记忆偏好")
+            assert s2._pending_fastbrain_purge
+            if immediate:
+                # Re-enable before the background purge finishes -> stays on :memory: until purge completes.
+                s2.set_memory("新记忆偏好")
+                assert agent2.context.store.path == ":memory:"
+                agent2.context.queue_goal("新会话任务", "active")
+            await asyncio.gather(*list(s2._live_writes))
+            assert not s2._pending_fastbrain_purge
+            if not immediate:
+                # Disk 4 tables MUST be completely empty after revocation!
+                assert _table_counts(disk_path) == {"tasks": 0, "files": 0, "history_items": 0, "history_blobs": 0}
+                # Re-enable memory mid-session -> must resume encrypted disk persistence cleanly.
+                s2.set_memory("新记忆偏好")
+                agent2.context.queue_goal("新会话任务", "active")
             assert agent2._managed_disk_db is True
             scaled2 = scale_frame(f1.jpeg, frame_ts=20.0, seq=2, tier="cruise")
-            agent2.context.queue_goal("新会话任务", "active")
             rec2 = agent2.context.start_turn(user_text="新会话任务", frame=scaled2)
             agent2.context.queue_turn(rec2, "click 200 200", "ok")
             await agent2.context.writes.join()
@@ -442,7 +486,7 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
         s3 = ws3.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws3)
         s3.owner = True
         s3.memory = "新记忆偏好"
-        s3.platform = "macos"
+        s3.platform = platform
         agent3 = s3.live = _new_hosted_agent(s3)
         try:
             assert agent3.context.active_primary_goal_text == "新会话任务"
