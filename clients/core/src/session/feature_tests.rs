@@ -858,3 +858,103 @@ fn drive_mode_tracks_agent_busy_only_while_queued_or_holding_input() {
         "clearing queue must reset agent_busy to false"
     );
 }
+
+#[test]
+fn capture_once_preserves_stale_and_unavailable_timestamps_while_idle_confirm_advances() {
+    struct TimedMonitorCap {
+        reported: Rc<RefCell<crate::backend::FrameCaptureTime>>,
+        idle_flags: Rc<RefCell<Vec<bool>>>,
+    }
+    impl crate::backend::Capture for TimedMonitorCap {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            vec![DisplayInfo {
+                id: 1,
+                width_pt: 1920.0,
+                height_pt: 1080.0,
+                scale: 1.0,
+                origin: [0.0, 0.0],
+            }]
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            (display == 1).then_some([0.0, 0.0, 1920.0, 1080.0])
+        }
+        fn windows(&self) -> Vec<privacy::WindowInfo> {
+            vec![]
+        }
+        fn grab(&mut self, _: u32, _: &privacy::CapturePlan) -> Result<Frame, String> {
+            Ok(Frame {
+                jpeg: fakes::FIXTURE_JPEG.to_vec(),
+                width: 1920,
+                height: 1080,
+                owner: None,
+            })
+        }
+        fn grab_with_options(
+            &mut self,
+            _: u32,
+            _: &privacy::CapturePlan,
+            opts: crate::backend::GrabOptions,
+        ) -> Result<(Frame, crate::backend::FrameCaptureTime), String> {
+            self.idle_flags.borrow_mut().push(opts.idle_confirm);
+            let time = if opts.idle_confirm {
+                crate::backend::FrameCaptureTime::Unsupported
+            } else {
+                *self.reported.borrow()
+            };
+            Ok((
+                Frame {
+                    jpeg: fakes::FIXTURE_JPEG.to_vec(),
+                    width: 1920,
+                    height: 1080,
+                    owner: None,
+                },
+                time,
+            ))
+        }
+    }
+
+    fn drain_last_meta(peer: &mut crate::transport::MemTransport) -> Value {
+        let mut last = None;
+        while let Some(inc) = peer.recv(Duration::ZERO).unwrap() {
+            if let Incoming::Text(t) = inc {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == ev::FRAME_META {
+                    last = Some(v["data"].clone());
+                }
+            }
+        }
+        last.expect("expected frame.meta")
+    }
+
+    let (tx, mut peer) = mem_pair();
+    let (mut b, _) = fakes::backends(None);
+    let started = Instant::now() - Duration::from_secs(2);
+    let stale = started + Duration::from_millis(250);
+    let reported = Rc::new(RefCell::new(crate::backend::FrameCaptureTime::Known(stale)));
+    let idle_flags = Rc::new(RefCell::new(Vec::new()));
+    b.capture = Box::new(TimedMonitorCap {
+        reported: Rc::clone(&reported),
+        idle_flags: Rc::clone(&idle_flags),
+    });
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Drive;
+    let mut c = Client::new(cfg, tx, b);
+    c.started = started;
+
+    // 1) Normal capture returns stale WGC timestamp without forging grab_started.
+    assert!(c.capture_once().unwrap());
+    assert_eq!(c.last_frame_captured_at(), Some(stale));
+    assert!((drain_last_meta(&mut peer)["captured"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+
+    // 2) Unavailable timestamp produces meta.captured == 0.0 and last_frame_captured_at() == None.
+    *reported.borrow_mut() = crate::backend::FrameCaptureTime::Unavailable;
+    assert!(c.capture_once().unwrap());
+    assert_eq!(c.last_frame_captured_at(), None);
+    assert_eq!(drain_last_meta(&mut peer)["captured"].as_f64().unwrap(), 0.0);
+
+    // 3) Explicit idle confirmation advances to grab_started (> stale).
+    assert!(c.capture_idle_confirm().unwrap());
+    assert!(c.last_frame_captured_at().is_some_and(|at| at > stale));
+    assert!(drain_last_meta(&mut peer)["captured"].as_f64().unwrap() >= 1.9);
+    assert_eq!(*idle_flags.borrow(), vec![false, false, true]);
+}

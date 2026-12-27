@@ -512,6 +512,12 @@ impl Stream {
                     self.dirty = true;
                 } else {
                     // Static frame: 0 bytes of 8.3 MiB full-frame readback!
+                    // Advance cached capture instant when GPU confirmed identical pixels
+                    // on a newer WGC frame so a follow-up capture reports the verified
+                    // post-action timestamp rather than an older pre-action timestamp.
+                    if let (Some(cached), Some(fresh_at)) = (self.last.as_mut(), captured_at) {
+                        cached.captured_at = Some(cached.captured_at.map_or(fresh_at, |prev| prev.max(fresh_at)));
+                    }
                     let _ = f.Close();
                     if needs_recreate {
                         self.pool
@@ -893,7 +899,7 @@ impl WinCapture {
         display: u32,
         plan_region: [f64; 4],
         upper_bound: Instant,
-    ) -> Result<(Bgra, Arc<TileDiffSummary>), String> {
+    ) -> Result<(Bgra, Arc<TileDiffSummary>, Option<Instant>, bool), String> {
         let m = *self
             .monitors
             .get(display.wrapping_sub(1) as usize)
@@ -916,6 +922,7 @@ impl WinCapture {
                 .get_mut(&key)
                 .unwrap()
                 .latest_monitor(d3d, gpu_slot, full_monitor, upper_bound)?;
+        let captured_at = cached.captured_at;
         let img_w = cached.image.width;
         let img_h = cached.image.height;
         if !same_extent(m.rect, img_w, img_h) {
@@ -935,11 +942,12 @@ impl WinCapture {
             self.last_tile = Some(prev.as_unchanged());
             self.gpu_tile_fresh = true;
         }
-        cached.monitor_view(
+        let (img, tiles) = cached.monitor_view(
             [m.rect[0] as f64, m.rect[1] as f64],
             plan_region,
             (!self.gpu_tile_fresh).then_some(&mut self.cpu_tile),
-        )
+        )?;
+        Ok((img, tiles, captured_at, received_fresh))
     }
 
     fn window_frame(
@@ -1165,11 +1173,12 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        self.grab_checked(display, plan, false, None).map(|(frame, _)| frame)
+        self.grab_checked(display, plan, false, None, false)
+            .map(|(frame, _)| frame)
     }
 
     fn grab_with_time(&mut self, display: u32, plan: &CapturePlan) -> Result<(Frame, FrameCaptureTime), String> {
-        self.grab_checked(display, plan, true, None)
+        self.grab_checked(display, plan, true, None, false)
     }
 
     fn supports_frame_inspect(&self) -> bool {
@@ -1182,7 +1191,7 @@ impl Capture for WinCapture {
         plan: &CapturePlan,
         opts: GrabOptions,
     ) -> Result<(Frame, FrameCaptureTime), String> {
-        self.grab_checked(display, plan, opts.timed, opts.inspect_max_edge)
+        self.grab_checked(display, plan, opts.timed, opts.inspect_max_edge, opts.idle_confirm)
     }
 
     fn has_pending_frame(&mut self) -> bool {
@@ -1499,9 +1508,11 @@ impl WinCapture {
         plan: &CapturePlan,
         timed: bool,
         inspect_max_edge: Option<u32>,
+        idle_confirm: bool,
     ) -> Result<(Frame, FrameCaptureTime), String> {
         super::desktop_guard::require()?;
-        let (frame, mut captured_at, pending) = self.grab_planned(display, plan, Instant::now(), inspect_max_edge)?;
+        let (frame, mut captured_at, pending) =
+            self.grab_planned(display, plan, Instant::now(), inspect_max_edge, idle_confirm)?;
         check_display(display, &self.monitors, &monitors())?;
         if let Some(pending) = pending {
             let hwnd = pending.hwnd;
@@ -1535,14 +1546,16 @@ impl WinCapture {
         plan: &CapturePlan,
         grab_started: Instant,
         inspect_max_edge: Option<u32>,
+        idle_confirm: bool,
     ) -> Result<(Frame, FrameCaptureTime, Option<PendingRecheck>), String> {
         let dpi = self.display_dpi(display);
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
-            let (img, tiles) = self.monitor_stream(display, plan.region, grab_started)?;
+            let (img, tiles, captured_at, received_fresh) = self.monitor_stream(display, plan.region, grab_started)?;
+            let capture_time = frame::monitor_capture_time(captured_at, received_fresh, idle_confirm);
             return Ok((
                 self.encode(img, plan.region, dpi, None, Some(tiles), inspect_max_edge)?,
-                FrameCaptureTime::Unsupported,
+                capture_time,
                 None,
             ));
         };

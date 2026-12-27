@@ -181,6 +181,23 @@ pub fn wgc_resolve_lead(
     wgc_recheck_capture_instant(bound, later, ticks, freq, rel)
 }
 
+/// Resolve the full-screen monitor capture timestamp.
+/// Normally returns the WGC frame's real capture instant (`Known` or `Unavailable`)
+/// so a cached pre-action frame never masquerades as captured at `grab_started`.
+/// Only an explicit post-action idle confirmation with zero new OS frames
+/// (`idle_confirm && !received_fresh`) reports `Unsupported` so the caller may
+/// stamp `grab_started` as the verified static-screen instant.
+pub fn monitor_capture_time(
+    captured_at: Option<Instant>,
+    received_fresh: bool,
+    idle_confirm: bool,
+) -> FrameCaptureTime {
+    if idle_confirm && !received_fresh {
+        return FrameCaptureTime::Unsupported;
+    }
+    captured_at.map_or(FrameCaptureTime::Unavailable, FrameCaptureTime::Known)
+}
+
 /// Resolve the single-window capture timestamp for a private grab.
 /// Non-single-window plans report `Unsupported`; a single-window plan needs
 /// exactly one captured window with a known timestamp, otherwise `Unavailable`.
@@ -1094,5 +1111,27 @@ mod tests {
         assert_eq!(resolve_max_edge(3840, 2160, 192, Some("1280")), 1280);
         assert_eq!(resolve_max_edge(3840, 2160, 192, Some("99999")), 1920);
         assert_eq!(resolve_max_edge(3840, 2160, 192, None), 1920);
+    }
+
+    #[test]
+    fn monitor_capture_time_preserves_wgc_timestamp_unless_idle_confirmed() {
+        let t = Instant::now();
+        // Normal capture (cached or fresh) always reports real WGC timestamp.
+        assert_eq!(monitor_capture_time(Some(t), false, false), FrameCaptureTime::Known(t));
+        assert_eq!(monitor_capture_time(Some(t), true, false), FrameCaptureTime::Known(t));
+        assert_eq!(monitor_capture_time(None, false, false), FrameCaptureTime::Unavailable);
+        assert_eq!(monitor_capture_time(None, true, false), FrameCaptureTime::Unavailable);
+
+        // Idle confirmation with zero new frames permits stamping grab_started.
+        assert_eq!(
+            monitor_capture_time(Some(t), false, true),
+            FrameCaptureTime::Unsupported
+        );
+        assert_eq!(monitor_capture_time(None, false, true), FrameCaptureTime::Unsupported);
+
+        // If a fresh WGC frame arrived during idle confirm, keep its real timestamp
+        // (it may still have been captured before the action).
+        assert_eq!(monitor_capture_time(Some(t), true, true), FrameCaptureTime::Known(t));
+        assert_eq!(monitor_capture_time(None, true, true), FrameCaptureTime::Unavailable);
     }
 }

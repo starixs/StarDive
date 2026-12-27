@@ -2785,7 +2785,9 @@ fn step_frame_pacer(
         let _ = client.capture_once()?;
         let done = Instant::now();
         pacer.note_sent(done, client.last_frame_captured_at());
-        *action_armed_at = None;
+        if !pacer.has_action_boundary() {
+            *action_armed_at = None;
+        }
         *last_sample = done;
         return Ok(());
     }
@@ -2807,12 +2809,11 @@ fn step_frame_pacer(
             SampleResult::Sampled {
                 changed, captured_at, ..
             } => {
-                let effective = captured_at.or(Some(now));
-                if pacer.on_sample(changed, now, effective, false) == PaceDecision::SendNow {
+                if pacer.on_sample(changed, now, captured_at, false) == PaceDecision::SendNow {
                     pacer.note_attempt(now);
                     let _ = client.capture_once()?;
                     let done = Instant::now();
-                    pacer.note_sent(done, client.last_frame_captured_at().or(effective));
+                    pacer.note_sent(done, client.last_frame_captured_at());
                     if !pacer.has_action_boundary() {
                         *action_armed_at = None;
                     }
@@ -2824,9 +2825,13 @@ fn step_frame_pacer(
                     .map(|_| now);
                 if pacer.on_idle(now, confirmed_idle.or(captured_at)) == PaceDecision::SendNow {
                     pacer.note_attempt(now);
-                    let _ = client.capture_once()?;
+                    let _ = if confirmed_idle.is_some() {
+                        client.capture_idle_confirm()?
+                    } else {
+                        client.capture_once()?
+                    };
                     let done = Instant::now();
-                    pacer.note_sent(done, client.last_frame_captured_at().or(confirmed_idle));
+                    pacer.note_sent(done, client.last_frame_captured_at());
                     if !pacer.has_action_boundary() {
                         *action_armed_at = None;
                     }
