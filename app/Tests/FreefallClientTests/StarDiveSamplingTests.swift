@@ -1592,4 +1592,127 @@ import Testing
         #expect(box.frames.last?.changedRect == [])
         #expect(!c.queue.sync { c.hasActionFallback })
     }
+
+    @MainActor
+    @Test(arguments: ["stale_target", "stale_context"])
+    func zeroDeliveryRefusalArmsFreshSnapshotEvenOnStaticScreen(errorCode: String) async throws {
+        var config = SessionConfig()
+        config.captureEnabled = false
+        config.inputTap = false
+        let session = ClientSession(config: config)
+        defer { session.close() }
+        let box = TraceBox()
+        var now = 0.0
+        var snapshotCalls = 0
+        let staticPB = try Self.buffer(fill: Self.grayBGRA(130))
+        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 10.0, stardive: false, clockNow: { now }, box: box)
+        c.actionQuietDelay = 0.01
+        c.snapshot = { _, done in
+            snapshotCalls += 1
+            done(staticPB)
+        }
+        session.capturer = c
+        session.startLive(provider: LiveProviders.qwenDirect)
+        session.handle(Envelope(type: EventType.liveState, ts: 0, data: [
+            "on": true, "provider": .string(LiveProviders.qwenDirect),
+        ]))
+        c.queue.sync {
+            c.process(staticPB, status: .complete, displayTime: nil, captured: 0.0)
+        }
+        #expect(box.frames.count == 1)
+
+        let refusedAt = session.clock.now()
+        now = refusedAt + 0.05
+        let cmd = WireCommand(cmdID: "refused", line: "click 10 10", frameSeq: 1, mode: "drive")
+        session.inFlight = cmd
+        session.finish(cmd, ExecOutcome(ok: false, error: errorCode, via: "none"))
+
+        await box.waitForCount(2)
+        let fresh = try #require(box.frames.last)
+        #expect(snapshotCalls == 1)
+        #expect(try #require(fresh.captured) > refusedAt)
+        #expect(fresh.changedRect == [])
+        #expect(!c.queue.sync { c.hasActionFallback })
+    }
+
+    @MainActor
+    @Test func pausedTypedDirectReviewActionTriggersPostActionSnapshotOutsideStarDiveSampling() async throws {
+        var config = SessionConfig()
+        config.captureEnabled = false
+        config.inputTap = false
+        let session = ClientSession(config: config)
+        defer { session.close() }
+        let box = TraceBox()
+        var now = 0.20
+        var snapshotCalls = 0
+        let staticPB = try Self.buffer(fill: Self.grayBGRA(110), stardive: false)
+        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 10.0, stardive: false, clockNow: { now }, box: box)
+        c.actionQuietDelay = 0.01
+        c.snapshot = { _, done in
+            snapshotCalls += 1
+            done(staticPB)
+        }
+        session.capturer = c
+        #expect(!c.stardiveSampling)
+        c.queue.sync {
+            c.process(staticPB, status: .complete, displayTime: nil, captured: 0.20)
+        }
+        #expect(box.frames.count == 1)
+
+        now = 0.45
+        let cmd = WireCommand(cmdID: "typed-1", line: "click 10 10", frameSeq: 1, mode: "drive", epoch: 1)
+        session.inFlight = cmd
+        session.finish(cmd, ExecOutcome(ok: true, via: "ax", postedAt: 0.30))
+
+        await box.waitForCount(2)
+        let post = try #require(box.frames.last)
+        #expect(snapshotCalls == 1)
+        #expect(try #require(post.captured) > 0.30)
+        #expect(post.changedRect == [])
+        #expect(!c.queue.sync { c.hasActionFallback })
+    }
+
+    @MainActor
+    @Test func pausedTypedTakeoverAfterObservedEpochTriggersFreshSnapshotOnStaticScreen() async throws {
+        var config = SessionConfig()
+        config.mode = .drive
+        config.recordInputOnly = true
+        config.captureEnabled = false
+        config.inputTap = false
+        let session = ClientSession(config: config)
+        defer { session.close() }
+        let box = TraceBox()
+        var now = 0.0
+        var snapshotCalls = 0
+        let staticPB = try Self.buffer(fill: Self.grayBGRA(140), stardive: false)
+        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 10.0, stardive: false, clockNow: { now }, box: box)
+        c.actionQuietDelay = 0.01
+        c.snapshot = { _, done in
+            snapshotCalls += 1
+            done(staticPB)
+        }
+        session.capturer = c
+        #expect(!c.stardiveSampling)
+        c.queue.sync {
+            c.process(staticPB, status: .complete, displayTime: nil, captured: 0.0)
+        }
+        #expect(box.frames.count == 1)
+
+        // Observe epoch 1 via a paused typed direct-review command, then interrupt while working.
+        session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+        session.handle(Envelope(type: EventType.commands, ts: 0.1, data: [
+            "epoch": 1,
+            "cmds": [["cmd_id": "typed-wait", "line": "wait 2000", "mode": "drive"]]
+        ]))
+        let beforeInterrupt = session.clock.now()
+        now = beforeInterrupt + 0.05
+        session.userInput(.interrupt)
+
+        await box.waitForCount(2)
+        let post = try #require(box.frames.last)
+        #expect(snapshotCalls == 1)
+        #expect(try #require(post.captured) > beforeInterrupt)
+        #expect(post.changedRect == [])
+        #expect(!c.queue.sync { c.hasActionFallback })
+    }
 }

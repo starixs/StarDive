@@ -181,6 +181,51 @@ pub fn wgc_resolve_lead(
     wgc_recheck_capture_instant(bound, later, ticks, freq, rel)
 }
 
+/// Action to take on a fresh full-monitor GPU tile evaluation in `try_poll_fresh_gpu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuMonitorCacheAction {
+    /// Read back the texture into `self.last` and set `self.dirty = next_dirty`.
+    Readback { next_dirty: bool },
+    /// Skip the 8.3 MiB readback; advance `cached.captured_at` only when `advance_timestamp` is true.
+    ReuseCached { advance_timestamp: bool },
+}
+
+/// Decide whether a GPU-evaluated WGC monitor frame must be read back into the
+/// CPU cache or can safely reuse `self.last`.
+///
+/// When `dirty` is true (`self.last` holds an uncommitted changed frame B that
+/// differs from the committed GPU baseline A), a subsequent frame matching A
+/// (`!changed`) must still be read back to replace stale pixels B and clear
+/// `dirty`; otherwise B's pixels would be stamped with A's newer timestamp.
+/// On a clean static cache, only bit-exact frames (`max_delta == 0`) may
+/// advance `cached.captured_at` without a readback.
+pub fn gpu_monitor_cache_action(changed: bool, has_last: bool, dirty: bool, max_delta: u8) -> GpuMonitorCacheAction {
+    if changed || !has_last || dirty {
+        GpuMonitorCacheAction::Readback { next_dirty: changed }
+    } else {
+        GpuMonitorCacheAction::ReuseCached {
+            advance_timestamp: max_delta == 0,
+        }
+    }
+}
+
+/// Resolve the full-screen monitor capture timestamp.
+/// Normally returns the WGC frame's real capture instant (`Known` or `Unavailable`)
+/// so a cached pre-action frame never masquerades as captured at `grab_started`.
+/// Only an explicit post-action idle confirmation with zero new OS frames
+/// (`idle_confirm && !received_fresh`) reports `Unsupported` so the caller may
+/// stamp `grab_started` as the verified static-screen instant.
+pub fn monitor_capture_time(
+    captured_at: Option<Instant>,
+    received_fresh: bool,
+    idle_confirm: bool,
+) -> FrameCaptureTime {
+    if idle_confirm && !received_fresh {
+        return FrameCaptureTime::Unsupported;
+    }
+    captured_at.map_or(FrameCaptureTime::Unavailable, FrameCaptureTime::Known)
+}
+
 /// Resolve the single-window capture timestamp for a private grab.
 /// Non-single-window plans report `Unsupported`; a single-window plan needs
 /// exactly one captured window with a known timestamp, otherwise `Unavailable`.
@@ -1094,5 +1139,60 @@ mod tests {
         assert_eq!(resolve_max_edge(3840, 2160, 192, Some("1280")), 1280);
         assert_eq!(resolve_max_edge(3840, 2160, 192, Some("99999")), 1920);
         assert_eq!(resolve_max_edge(3840, 2160, 192, None), 1920);
+    }
+
+    #[test]
+    fn monitor_capture_time_preserves_wgc_timestamp_unless_idle_confirmed() {
+        let t = Instant::now();
+        // Normal capture (cached or fresh) always reports real WGC timestamp.
+        assert_eq!(monitor_capture_time(Some(t), false, false), FrameCaptureTime::Known(t));
+        assert_eq!(monitor_capture_time(Some(t), true, false), FrameCaptureTime::Known(t));
+        assert_eq!(monitor_capture_time(None, false, false), FrameCaptureTime::Unavailable);
+        assert_eq!(monitor_capture_time(None, true, false), FrameCaptureTime::Unavailable);
+
+        // Idle confirmation with zero new frames permits stamping grab_started.
+        assert_eq!(
+            monitor_capture_time(Some(t), false, true),
+            FrameCaptureTime::Unsupported
+        );
+        assert_eq!(monitor_capture_time(None, false, true), FrameCaptureTime::Unsupported);
+
+        // If a fresh WGC frame arrived during idle confirm, keep its real timestamp
+        // (it may still have been captured before the action).
+        assert_eq!(monitor_capture_time(Some(t), true, true), FrameCaptureTime::Known(t));
+        assert_eq!(monitor_capture_time(None, true, true), FrameCaptureTime::Unavailable);
+    }
+
+    #[test]
+    fn gpu_monitor_cache_action_guards_dirty_revert_and_subthreshold_drift() {
+        // A -> B during cooldown: read back B and mark cache dirty.
+        assert_eq!(
+            gpu_monitor_cache_action(true, true, false, 64),
+            GpuMonitorCacheAction::Readback { next_dirty: true }
+        );
+        // B -> A2 revert while dirty: must read back A2 to replace stale B and clear dirty.
+        assert_eq!(
+            gpu_monitor_cache_action(false, true, true, 0),
+            GpuMonitorCacheAction::Readback { next_dirty: false }
+        );
+        // Clean static frame with exact zero pixel diff: reuse cache and advance timestamp.
+        assert_eq!(
+            gpu_monitor_cache_action(false, true, false, 0),
+            GpuMonitorCacheAction::ReuseCached {
+                advance_timestamp: true
+            }
+        );
+        // Clean frame with sub-threshold drift (max_delta > 0): reuse cache without advancing timestamp.
+        assert_eq!(
+            gpu_monitor_cache_action(false, true, false, 5),
+            GpuMonitorCacheAction::ReuseCached {
+                advance_timestamp: false
+            }
+        );
+        // Empty cache always reads back.
+        assert_eq!(
+            gpu_monitor_cache_action(false, false, false, 0),
+            GpuMonitorCacheAction::Readback { next_dirty: false }
+        );
     }
 }

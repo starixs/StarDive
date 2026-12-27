@@ -2504,6 +2504,7 @@ final class AppState: ObservableObject {
         configureLiveCapabilities(&cfg)
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
+        cfg.takeoverCooldownSeconds = 0.45
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
         cfg.speakLive = liveVoice

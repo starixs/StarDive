@@ -29,7 +29,8 @@ from ..brain.completion import (
     spoken_folder,
 )
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys, opens_by_double_click
-from ..capture.ring import shows_after
+from ..capture.ring import META_GRACE_S, shows_after
+from ..stardive.action_barrier import command_ack_timeout_s
 from ..types import Frame
 from ..clock import ActionTiming
 from ..commands import (
@@ -381,7 +382,8 @@ async def _local_review(s, item, reply, frame, step, stopping):
     retry = dict(item, seq=latest.seq, frame_seq=latest.seq, confirm_token=token)
     retry.pop("confirm_handoff")
     retry.pop("frame_ts", None)  # client uses its own monotonic captured time for this sequence
-    result = await s.request(s.cmd_id, "computer.commands", 30, cmds=[retry])
+    retry_verb = str(retry.get("line", "")).split(" ", 1)[0]
+    result = await s.request(s.cmd_id, "computer.commands", command_ack_timeout_s(retry_verb), cmds=[retry])
     if result and result.get("ok") is False and result.get("error") == "local_ax_guard_confirm":
         return refused
     return result
@@ -1087,6 +1089,7 @@ class LiveStep:
     not_executed: bool = False
     acknowledged_at: float | None = None
     client_at: float | None = None
+    posted_client_at: float | None = None
     readback_at: float | None = None
     error: str = "not_dispatched"
     trace: Callable[..., None] | None = None
@@ -1774,7 +1777,8 @@ class WireSink(Executor):
         )
         if handoff:
             item["confirm_handoff"] = True
-        reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        ack_timeout = command_ack_timeout_s(cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None)
+        reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
         if handoff and reply and reply.get("ok") is False and reply.get("error") == "local_ax_guard_confirm":
             reply = await _local_review(s, item, reply, frame, step, self.stopping)
         if step and step.record_command:
@@ -1989,6 +1993,7 @@ class WireSink(Executor):
             ):
                 step.clipboard_verified = True
             step.acknowledged_at = s.clock.now()
+            step.posted_client_at = client_t
             step.client_at = step.text_target.ready_at if isinstance(step.text_target, WindowsField) else client_t
             step.error = ""
         if cmd.verb in MUTATING:
@@ -2132,7 +2137,53 @@ def _after_input(s, executor, frame, marker):
     if frame.seq <= marker or s.frame_hold(frame) is not None:
         return False
     clock = getattr(executor, "last_input_clock", None)
-    return clock is None or shows_after(frame, *clock)
+    if clock is None:
+        return True
+    acked, client_t = clock
+    if not shows_after(frame, acked, client_t):
+        return False
+    if client_t is not None and "captured" not in frame.meta and not frame.meta.get("meta_received"):
+        now_fn = getattr(getattr(s, "clock", None), "now", None)
+        if callable(now_fn) and now_fn() < frame.t + META_GRACE_S:
+            return False
+    return True
+
+
+async def _wait_after_input(s, executor, marker, timeout, extra=None):
+    loop = asyncio.get_running_loop()
+    seen: dict[int, float] = {}
+    timers: dict[int, asyncio.TimerHandle] = {}
+
+    def wake(key: int) -> None:
+        timers.pop(key, None)
+        s.ring.notify()
+
+    def ready(f: Frame) -> bool:
+        if f.seq <= marker or s.frame_hold(f) is not None:
+            return False
+        if extra is not None and not extra(f):
+            return False
+        clock = getattr(executor, "last_input_clock", None)
+        if clock is None:
+            return True
+        acked, client_t = clock
+        if not shows_after(f, acked, client_t):
+            return False
+        if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
+            return True
+        now = loop.time()
+        end = seen.setdefault(id(f), now) + META_GRACE_S
+        if now >= end:
+            return True
+        if id(f) not in timers:
+            timers[id(f)] = loop.call_at(end, wake, id(f))
+        return False
+
+    try:
+        return await s.ring.wait_for(ready, timeout)
+    finally:
+        for h in timers.values():
+            h.cancel()
 
 
 def _click_then_observe(task: str) -> bool:
@@ -2904,7 +2955,7 @@ class SessionBrain(Brain):
                 return 0, True
             self._readback_turns += 1
             s = self.executor.s
-            if not await s.ring.wait_for(lambda f: _after_input(s, self.executor, f, marker), 5):
+            if not await _wait_after_input(s, self.executor, marker, 5):
                 self.killswitch.trigger("no fresh frame")
                 return 0, True
         result = await super()._turn(turn)
@@ -2922,7 +2973,7 @@ class SessionBrain(Brain):
                 return "unknown"
             if attempt:
                 timeline_mark("goal_recheck")
-            frame = await s.ring.wait_for(lambda f, after=marker: _after_input(s, sink, f, after), 1 if attempt else 5)
+            frame = await _wait_after_input(s, sink, marker, 1 if attempt else 5)
             if frame is None or self._stopping() or s.frame_hold(frame) is not None:
                 return "unknown"
             timeline_mark("goal_fresh")
@@ -3026,8 +3077,8 @@ class SessionBrain(Brain):
                 result.status, result.error = "unverified", "未能核实控件操作。"
             else:
                 s = self.executor.s
-                fresh = await s.ring.wait_for(
-                    lambda f: _after_input(s, self.executor, f, source.seq) and f.jpeg != source.jpeg, 1.5
+                fresh = await _wait_after_input(
+                    s, self.executor, source.seq, 1.5, extra=lambda f: f.jpeg != source.jpeg
                 )
                 score = await self._early_done() if fresh and not self._stopping() else None
                 if score is not None and score >= 0.9 and not self._stopping():
@@ -3041,8 +3092,8 @@ class SessionBrain(Brain):
             s = self.executor.s
             # Observe only after a receipt. Never replay a click to collect evidence.
             timeline_mark("goal_review_start")
-            frame = await s.ring.wait_for(
-                lambda f: _after_input(s, self.executor, f, self._observe_seq) and f.jpeg != before.jpeg, 5
+            frame = await _wait_after_input(
+                s, self.executor, self._observe_seq, 5, extra=lambda f: f.jpeg != before.jpeg
             )
             outcome = await self._visual_outcome(frame, before=before) if frame else "unknown"
             if outcome == "unknown" and frame and not self._stopping() and not self._frames_held_now():
@@ -3122,7 +3173,7 @@ class SessionBrain(Brain):
         # The local decider's neutral score is not evidence for the rest of a
         # compound workflow. Review only the final frame with the same planner.
         s = self.executor.s
-        frame = await s.ring.wait_for(lambda f: _after_input(s, self.executor, f, self.executor.last_input_seq), 5)
+        frame = await _wait_after_input(s, self.executor, self.executor.last_input_seq, 5)
         outcome = await self._visual_outcome(s.ring.newest()) if frame else "unknown"
         timeline_mark("goal_" + outcome)
         if outcome == "confirmed":
@@ -3191,7 +3242,7 @@ class SessionBrain(Brain):
             # Acknowledged input is not proof that a screen became available afterwards.
             marker = self.executor.last_input_seq
             timeline_mark("post_frame_start")
-            fresh = await s.ring.wait_for(lambda f: _after_input(s, self.executor, f, marker), 5)
+            fresh = await _wait_after_input(s, self.executor, marker, 5)
             timeline_mark("post_frame_ready" if fresh is not None else "post_frame_missing")
             s.desktop.send("post_frame", fresh=fresh is not None)
             if fresh is None:

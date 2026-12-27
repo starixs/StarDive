@@ -62,6 +62,7 @@ class ClickZoneState:
     anchor_luma: bytes | None = None
     anchor_hash: str = ""
     prompted: bool = False
+    first_hit_charged: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -527,7 +528,10 @@ class TaskProgress:
         replan = (
             not had_failure
             and bool(statuses)
-            and all(s in ("stale_target", "stale_context") or s.startswith("skipped_roi_mutated(") for s in statuses)
+            and all(
+                s in ("stale_target", "stale_context", "skipped_roi_mutated") or s.startswith("skipped_roi_mutated(")
+                for s in statuses
+            )
         )
         if replan or is_pure_observe or (norm_verbs and all(v in _PURE_OBSERVE_VERBS for v in norm_verbs)):
             self.observe_steps += 1
@@ -651,8 +655,16 @@ class TaskProgress:
                 self.stall_reason = "scroll_no_progress"
             elif no_progress and zone is not None and zone.hits >= 2:
                 # observe_click already requested a full-screen inspection for this button.
+                # Refund only hit #1's +1.0 from this same zone on hit #2 (preserving any
+                # unrelated prior stall debt), and resume charging once hits exceed a
+                # legitimate multi-click sequence so dead buttons cannot spin forever.
                 self.stall_reason = "same_zone_click"
-                self.stall_score = 0.0
+                if zone.hits == 2:
+                    self.stall_score = max(0.0, self.stall_score - zone.first_hit_charged)
+                    zone.first_hit_charged = 0.0
+                elif zone.hits >= 12:
+                    stall_delta = 1.0
+                    self.stall_score += stall_delta
             elif (
                 no_progress
                 and background_animation
@@ -665,6 +677,8 @@ class TaskProgress:
                 stall_delta = 1.0
                 self.stall_score += stall_delta
                 self.stall_reason = "no_progress"
+                if zone is not None and zone.hits == 1:
+                    zone.first_hit_charged = stall_delta
             else:
                 if small_local_change and self._record_small_click_and_check_cycle(click_points):
                     stall_delta = 2.0
@@ -865,6 +879,7 @@ class TaskProgress:
                 # region is live; reset its streak instead of escalating to same-zone stall.
                 zone.hits = 1
                 zone.failed_hits = 0
+                zone.first_hit_charged = 0.0
                 zone.last_reason = receipt or ""
                 zone.anchor_jpeg = anchor_jpeg
                 zone.anchor_hash = hashlib.sha256(frame_jpeg).hexdigest()[:16]
