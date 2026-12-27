@@ -54,12 +54,16 @@ REQUESTS = (
     "删除临时文件",
     "删掉旧文件",
     "提交表单",
+    "导出失败记录",
+    "删除失败的文件",
     # English requests for the same verbs.
     "right-click Save",
     "drag the slider",
     "launch Safari",
     "switch to Finder",
     "fill the form",
+    "fill in the form",
+    "please fill in the form",
     "save the file",
     "delete the temp file",
     "export the list",
@@ -116,6 +120,13 @@ FRAGMENTS = (
     "我拖动了一个窗口",
     "这个按钮拖动没反应",
     "right-click it",
+    "fill in",
+    "please fill in",
+    "右击哪个",
+    "右击桌面没反应",
+    "导出报告失败",
+    "save failed",
+    "right-click doesn't work",
 )
 
 

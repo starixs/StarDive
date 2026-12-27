@@ -97,10 +97,53 @@ _STANDALONE_VERBS_ZH = (
 # to verb "点" with target "击" (same for 点开, 按下, 切换到).
 _ZH_VERBS_BY_LENGTH = tuple(sorted(_STANDALONE_VERBS_ZH, key=len, reverse=True))
 _ZH_VERBS_PATTERN = "|".join(_STANDALONE_VERBS_ZH)
+# Multiword verbs are kept as whole entries so "fill in" alone has no target
+# instead of capturing "in" as the target (same for "switch to", "search for").
 _STANDALONE_VERBS_EN = (
-    r"(?:please\s+)?(?:open|double[- ]click|right[- ]click|click|drag|launch|show|find|search for|"
-    r"type|enter|write|input|send|reply|press|scroll|select|switch\s+to|fill(?:\s+in)?|"
-    r"save|delete|export|refresh|create|close|copy|paste)\s+"
+    "open",
+    "double-click",
+    "double click",
+    "right-click",
+    "right click",
+    "click",
+    "drag",
+    "launch",
+    "show",
+    "find",
+    "search for",
+    "type",
+    "enter",
+    "write",
+    "input",
+    "send",
+    "reply",
+    "press",
+    "scroll",
+    "select",
+    "switch to",
+    "fill in",
+    "fill",
+    "save",
+    "delete",
+    "export",
+    "refresh",
+    "create",
+    "close",
+    "copy",
+    "paste",
+)
+_EN_VERBS_BY_LENGTH = tuple(sorted(_STANDALONE_VERBS_EN, key=len, reverse=True))
+_EN_TARGET_PARTICLES = frozenset({"in", "on", "to", "at", "for", "into", "up", "down", "off", "out", "over"})
+# A question without punctuation ("右击哪个") is still a question, not a target.
+_QUESTION_TARGET = re.compile(
+    r"^(?:哪(?:个|些|里|儿|边|位|种|一个|一些|一边)?|什么|啥|谁|怎么|怎样|如何|为什么|为何|多少|几|第几(?:个)?)"
+    r"(?:的|啊|呀|呢|吧|嘛)?$"
+)
+# A report that the last action failed is feedback, not a new instruction.
+_FAILURE_REPORT = re.compile(
+    r"(?:没反应|没成功|没效果|没生效|没作用|不好用|不能用|不行|失败|报错|出错|卡住|卡死|崩溃|挂了|坏了|"
+    r"\b(?:failed|doesn't work|didn't work|not working|no response|won't work))$",
+    re.I,
 )
 
 
@@ -110,7 +153,7 @@ def standalone_request(text: str, *, scoped=False) -> bool:
     if re.search(
         r"[？?]|(?:吗|么|呢|了吗|没有|没|了)$|(?:刚才|上次|之前|重试|再试|继续|同样|还是|一次|它|这个|那个|上一个|下一个)",
         words,
-    ):
+    ) or _FAILURE_REPORT.search(words):
         return False
     if scoped:
         # An explicit location may precede the same standalone action. This
@@ -126,16 +169,25 @@ def standalone_request(text: str, *, scoped=False) -> bool:
             r"\1",
             words,
         )
-    prefix = re.match(r"(?:(?:请|帮我|麻烦|你|再|然后|现在|接着|，|,|\s)*)", words)
+    prefix = re.match(r"(?:(?:请|帮我|麻烦|你|再|然后|现在|接着|please|，|,|\s)*)", words, re.I)
     after = words[prefix.end() :]
     zh_target = next((after[len(v) :] for v in _ZH_VERBS_BY_LENGTH if after.startswith(v)), None)
     if zh_target is not None:
         target = zh_target.strip().lower()
     else:
-        match = re.fullmatch(rf"{_STANDALONE_VERBS_EN}(.+)", after, re.I)
-        if not match:
+        rest = None
+        lowered = after.lower()
+        for verb in _EN_VERBS_BY_LENGTH:
+            if lowered.startswith(verb):
+                tail = after[len(verb) :]
+                if tail == "" or tail[0].isspace():
+                    rest = tail
+                    break
+        if rest is None:
             return False
-        target = match[1].strip().lower()
+        target = rest.strip().lower()
+    if target in _EN_TARGET_PARTICLES or _QUESTION_TARGET.match(target):
+        return False
     return target not in {"", "了", "一下", "文件夹", "它", "it", "this", "that", "again"} and not re.search(
         r"\b(it|that|this|again|same|previous)\b", target
     )
