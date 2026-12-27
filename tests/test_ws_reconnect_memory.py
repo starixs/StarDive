@@ -9,11 +9,11 @@ from unittest.mock import AsyncMock
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter, _snapshot_memory_key
-from freefall.skydive.audio import CHUNK_BYTES
-from freefall.skydive.context import ColdMemoryStore, CompactionPolicy, ContextManager, workspace_scope_key
-from test_skydive_ws_window import _Peer, _Turn, _created, _frame, _step
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter, _snapshot_memory_key
+from freefall.stardive.audio import CHUNK_BYTES
+from freefall.stardive.context import ColdMemoryStore, CompactionPolicy, ContextManager, workspace_scope_key
+from test_stardive_ws_window import _Peer, _Turn, _created, _frame, _step
 
 _AUDIO = b"\x01\x00" * (CHUNK_BYTES // 2)
 
@@ -463,7 +463,7 @@ def test_new_voice_turn_mentioning_old_option_in_new_request_clears_stale_goal(m
 def test_clear_primary_goal_deletes_persisted_voice_goal_before_rehydration():
     """Clearing primary_goal removes the SQLite voice_goal row so reload never resurrects the stale task."""
     from freefall.live.qwen_direct import _LiveContext
-    from freefall.skydive.context import ColdMemoryStore
+    from freefall.stardive.context import ColdMemoryStore
 
     store = ColdMemoryStore()
     store.path = "offline"

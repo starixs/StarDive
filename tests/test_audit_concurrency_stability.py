@@ -25,14 +25,14 @@ from freefall.server import dispatch
 from freefall.server.display_stream import CAPABILITY as DISPLAY_SEGMENTS
 from freefall.server.display_stream import FOREGROUND, SEGMENT
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters.base import TurnTelemetry
-from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-from freefall.skydive.audio_gate import AudioGate
-from freefall.skydive.context import ColdMemoryStore, ContextManager
-from freefall.skydive.lazy_transport import LazyTransport
-from freefall.skydive.memory_policy import MANAGED_DB_FILENAME
-from freefall.skydive.runtime import ExecReceipt, SkydiveRuntime
-from freefall.skydive.vision import ScaledFrame
+from freefall.stardive.adapters.base import TurnTelemetry
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.audio_gate import AudioGate
+from freefall.stardive.context import ColdMemoryStore, ContextManager
+from freefall.stardive.lazy_transport import LazyTransport
+from freefall.stardive.memory_policy import MANAGED_DB_FILENAME
+from freefall.stardive.runtime import ExecReceipt, StarDiveRuntime
+from freefall.stardive.vision import ScaledFrame
 from freefall.types import Frame
 
 
@@ -516,8 +516,8 @@ def test_p7_duplex_reset_draining_disconnect_probe_and_bg_tasks():
     asyncio.run(run())
 
 
-def test_p8_desktop_memory_and_skydive_runtime_off_thread_and_flush_on_error():
-    """[P-8] _record_desktop_memory runs off-thread; SkydiveRuntime.run_episode offloads finish_turn and flushes on error."""
+def test_p8_desktop_memory_and_stardive_runtime_off_thread_and_flush_on_error():
+    """[P-8] _record_desktop_memory runs off-thread; StarDiveRuntime.run_episode offloads finish_turn and flushes on error."""
 
     async def run():
         main_tid = threading.get_ident()
@@ -541,7 +541,7 @@ def test_p8_desktop_memory_and_skydive_runtime_off_thread_and_flush_on_error():
         assert s.memory == "tasks: 打开日历"
         await s.close()
 
-        # SkydiveRuntime: finish_turn off-thread + flush_writes guaranteed on exception.
+        # StarDiveRuntime: finish_turn off-thread + flush_writes guaranteed on exception.
         finish_threads: list[int] = []
         finish_done = False
 
@@ -600,7 +600,7 @@ def test_p8_desktop_memory_and_skydive_runtime_off_thread_and_flush_on_error():
             def on_stream_event(self, event):
                 return None
 
-        rt = SkydiveRuntime(
+        rt = StarDiveRuntime(
             _FakeAdapter(),
             _FailingSecondStepEnv(),
             context=_SpyContext(),

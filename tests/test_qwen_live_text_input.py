@@ -12,11 +12,11 @@ import pytest
 from PIL import Image
 
 from freefall import raixis_auth as auth
-from freefall.config import RAIXIS_SEED, RAIXIS_SKYDIVE, Config
+from freefall.config import RAIXIS_SEED, RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters import qwen_realtime as wire
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.adapters import qwen_realtime as wire
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
 
 
 def _jpeg(w: int = 1280, h: int = 800, color=(235, 235, 235)) -> bytes:
@@ -324,7 +324,7 @@ def test_typed_command_exceptions_and_official_boundary(monkeypatch):
         monkeypatch.setattr(auth, "_http_client", lambda *a, **kw: httpx.Client(transport=httpx.MockTransport(account)))
         monkeypatch.setattr(wire, "hosted_connect", fake_hosted_connect, raising=False)
 
-        await _send(s3, "input.text.append", text="检查界面", live_provider=RAIXIS_SKYDIVE)
+        await _send(s3, "input.text.append", text="检查界面", live_provider=RAIXIS_STARDIVE)
         assert s3.job is not None
         await s3.job
 
@@ -449,7 +449,7 @@ def test_windows_hosted_qwen_text_click_survives_ambient_pixel_change(monkeypatc
         adapter = _PixelDriftAdapter(["click 500 500\n", "done 已点击目标按钮\n"])
         orig_init = QwenDirectLiveAgent.__init__
 
-        def _patched_init(self, session, spec=RAIXIS_SKYDIVE, **kw):
+        def _patched_init(self, session, spec=RAIXIS_STARDIVE, **kw):
             orig_init(self, session, spec, **kw)
             self.adapter = adapter
 
@@ -461,7 +461,7 @@ def test_windows_hosted_qwen_text_click_survives_ambient_pixel_change(monkeypatc
         assert s.live is None
         assert s.click_history is None
 
-        await _send(s, "input.text.append", text="点击中间按钮", live_provider=RAIXIS_SKYDIVE)
+        await _send(s, "input.text.append", text="点击中间按钮", live_provider=RAIXIS_STARDIVE)
         assert s.job is not None
         await s.job
 

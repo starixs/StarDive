@@ -13,8 +13,8 @@ from websockets.frames import Close
 from freefall import raixis_auth as auth
 from freefall.live import qianwen
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.skydive.adapters import qwen_realtime as wire
-from freefall.skydive.adapters.base import TurnTelemetry
+from freefall.stardive.adapters import qwen_realtime as wire
+from freefall.stardive.adapters.base import TurnTelemetry
 from test_qwen_live_control import Client
 
 
@@ -202,7 +202,7 @@ def test_refusal_status_recognizes_401_403_credit_and_debt(code, expected_status
 
 
 def test_hosted_text_input_emits_error_event_instead_of_say_on_hosted_and_telemetry_refusal():
-    from freefall.config import RAIXIS_SKYDIVE
+    from freefall.config import RAIXIS_STARDIVE
 
     class RecordingClient(Client):
         def __init__(self):
@@ -216,7 +216,7 @@ def test_hosted_text_input_emits_error_event_instead_of_say_on_hosted_and_teleme
 
     class RefusingAdapter:
         arch = "realtime_ws"
-        name = RAIXIS_SKYDIVE
+        name = RAIXIS_STARDIVE
 
         def __init__(self, *, exc=None, tel_error=""):
             self._exc = exc
@@ -240,7 +240,7 @@ def test_hosted_text_input_emits_error_event_instead_of_say_on_hosted_and_teleme
                 yield ""
 
     def make_hosted_agent(client: RecordingClient, stub: RefusingAdapter) -> QwenDirectLiveAgent:
-        agent = QwenDirectLiveAgent(client.session, RAIXIS_SKYDIVE, db_path=":memory:")
+        agent = QwenDirectLiveAgent(client.session, RAIXIS_STARDIVE, db_path=":memory:")
         agent.adapter = stub
         if agent.duplex is not None:
             agent.duplex.native_stream = False

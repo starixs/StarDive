@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure
+from freefall.stardive.eou import EOUController, EOUState, evaluate_semantic_closure
 
 
 def frame(c, pcm=b"", ms=20, epoch=1):

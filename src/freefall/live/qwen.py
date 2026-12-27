@@ -70,7 +70,7 @@ class QwenOmniBackend(OpenAIRealtimeBackend):
         )
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
-        from ..skydive.vision import REALTIME_MAX_IMAGE_BYTES, scale_frame
+        from ..stardive.vision import REALTIME_MAX_IMAGE_BYTES, scale_frame
 
         if len(frame.jpeg) > REALTIME_MAX_IMAGE_BYTES:
             scaled = scale_frame(

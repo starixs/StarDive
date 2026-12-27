@@ -21,8 +21,8 @@ from freefall.live.qwen_duplex import Speech
 from freefall.server import session
 from freefall.server.dispatch import LiveStep, _approval_mismatch, _copy_view_changed
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, compute_tile_dimensions, scale_frame
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.vision import REALTIME_MAX_IMAGE_BYTES, compute_tile_dimensions, scale_frame
 from freefall.types import Frame
 
 

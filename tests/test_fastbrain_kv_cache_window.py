@@ -8,10 +8,10 @@ import pytest
 
 from freefall.app_notes import AppNotes
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.context import CompactionPolicy, ContextManager
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.context import CompactionPolicy, ContextManager
 from test_qwen_live_control import Client
-from test_skydive_ws_window import _AUDIO, _Peer, _Turn, _created, _frame, _step
+from test_stardive_ws_window import _AUDIO, _Peer, _Turn, _created, _frame, _step
 
 
 def _audio(events):

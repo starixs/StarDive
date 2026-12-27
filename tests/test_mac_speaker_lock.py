@@ -27,7 +27,7 @@ EXPECTED = dict(expected_model_sha256=MODEL_SHA256)
 
 @pytest.fixture(autouse=True)
 def _clear_speaker_threshold_env(monkeypatch):
-    monkeypatch.delenv("SKYDIVE_SPEAKER_THRESHOLD", raising=False)
+    monkeypatch.delenv("STARDIVE_SPEAKER_THRESHOLD", raising=False)
 
 
 def test_manifest_and_install(tmp_path, monkeypatch):
@@ -283,7 +283,7 @@ def test_short_discount_applies_only_at_final(score, first, final):
     ],
 )
 def test_threshold_overrides(monkeypatch, frames, score, settings, decision):
-    monkeypatch.setenv("SKYDIVE_SPEAKER_THRESHOLD", "0.60")
+    monkeypatch.setenv("STARDIVE_SPEAKER_THRESHOLD", "0.60")
     lock = make_lock(lambda _: embedding_at(score), **settings)
     lock.begin_utterance(*KEY)
     assert asyncio.run(lock.feed_16k(*KEY, FRAME * frames, voiced=True, final=True)) == decision
@@ -441,9 +441,9 @@ def test_revoke_in_flight(event):
 
 
 def test_env_threshold_below_default_defer_floor_never_crashes(monkeypatch):
-    """SKYDIVE_SPEAKER_THRESHOLD in [0.25, 0.30) must not crash lock init (on or off)."""
+    """STARDIVE_SPEAKER_THRESHOLD in [0.25, 0.30) must not crash lock init (on or off)."""
     for raw in ("0.25", "0.28", "0.29"):
-        monkeypatch.setenv("SKYDIVE_SPEAKER_THRESHOLD", raw)
+        monkeypatch.setenv("STARDIVE_SPEAKER_THRESHOLD", raw)
         disabled = SpeakerExecutionLock("s", None, encoder=SpeakerEncoder(extractor=lambda _: OWNER))
         assert disabled.state.status == "disabled"
         enabled = make_lock(lambda _: embedding_at(0.285))

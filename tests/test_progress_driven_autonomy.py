@@ -10,7 +10,7 @@ Covers:
 6. `Brain.run` early A->B->A oscillation circuit breaker when `max_turns` is configured high (e.g. 40).
 7. Fast-brain (`QwenDirectLiveAgent`) typed-text & live-voice handoff of `"帮我玩到2048"` to `merge_2048`
    (strictly preserving ADR 0001 text-only Raixis confirmation and `single_window=True` local execution).
-8. `SkydiveRuntime` opt-in `stall_limit` early halt.
+8. `StarDiveRuntime` opt-in `stall_limit` early halt.
 """
 
 from __future__ import annotations
@@ -31,18 +31,18 @@ from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.providers.raixis import RaixisProvider
 from freefall.server import strategy
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.dsl import ActionCommand
-from freefall.skydive.progress import TaskProgress
-from freefall.skydive.runtime import ExecReceipt, SkydiveRuntime
-from freefall.skydive.vision import ScaledFrame
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.dsl import ActionCommand
+from freefall.stardive.progress import TaskProgress
+from freefall.stardive.runtime import ExecReceipt, StarDiveRuntime
+from freefall.stardive.vision import ScaledFrame
 from freefall.strategies.merge import MERGE
 from freefall.types import Frame
 from test_brain import _live
 from test_merge_board import sample as sample_2048
 from test_routines import App
-from test_skydive_wire_observer import CREATED, UPDATED, Socket
+from test_stardive_wire_observer import CREATED, UPDATED, Socket
 
 
 def _distinct_jpeg(page_idx: int, w: int = 640, h: int = 400) -> bytes:
@@ -692,11 +692,11 @@ def test_fastbrain_2048_non_raixis_provider_does_not_bypass_adr_boundary(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 8. SkydiveRuntime opt-in stall_limit halts loop early
+# 8. StarDiveRuntime opt-in stall_limit halts loop early
 # ---------------------------------------------------------------------------
 
 
-def test_skydive_runtime_opt_in_stall_limit_halts_empty_loop():
+def test_stardive_runtime_opt_in_stall_limit_halts_empty_loop():
     static_jpg = _distinct_jpeg(0)
 
     class _StaticEnv:
@@ -727,7 +727,7 @@ def test_skydive_runtime_opt_in_stall_limit_halts_empty_loop():
 
     async def run():
         adapter = _ScriptedAdapter(["wait 0\n"] * 20)
-        rt = SkydiveRuntime(adapter, _StaticEnv(), max_steps=20, stall_limit=4.0, settle_delay_s=0.0)
+        rt = StarDiveRuntime(adapter, _StaticEnv(), max_steps=20, stall_limit=4.0, settle_delay_s=0.0)
         ep = await rt.run_episode(user_text="等待加载完成")
         assert ep.final_status == "stuck"
         assert len(ep.steps) == 4

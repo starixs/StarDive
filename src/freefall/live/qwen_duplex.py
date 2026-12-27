@@ -17,20 +17,20 @@ from typing import TYPE_CHECKING, Literal
 from freefall.audio import local_speech
 from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.redact import error_text, redact_provider_text
-from freefall.skydive.adapters.qwen_realtime import (
+from freefall.stardive.adapters.qwen_realtime import (
     HostedError,
     QwenRealtimeAdapter,
     direct_error,
     hosted_error,
     is_fatal_hosted_error,
 )
-from freefall.skydive.arbiter import BargeInArbiter
-from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
-from freefall.skydive.context import is_checkpoint_resume_phrase
-from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure
-from freefall.skydive.lazy_transport import LazyTransport
-from freefall.skydive.mailbox import IntentMailbox, QueuedIntent
-from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, passthrough_jpeg, scale_frame
+from freefall.stardive.arbiter import BargeInArbiter
+from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
+from freefall.stardive.context import is_checkpoint_resume_phrase
+from freefall.stardive.eou import EOUController, EOUState, evaluate_semantic_closure
+from freefall.stardive.lazy_transport import LazyTransport
+from freefall.stardive.mailbox import IntentMailbox, QueuedIntent
+from freefall.stardive.vision import REALTIME_MAX_IMAGE_BYTES, passthrough_jpeg, scale_frame
 from freefall.types import Frame
 
 if TYPE_CHECKING:

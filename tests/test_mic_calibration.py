@@ -26,7 +26,7 @@ from freefall.audio.mic_calibration import (  # noqa: E402
 )
 from freefall.audio.silero import SileroDetector  # noqa: E402
 from freefall.config import Config  # noqa: E402
-from freefall.skydive.audio_gate import AudioGate  # noqa: E402
+from freefall.stardive.audio_gate import AudioGate  # noqa: E402
 from test_fastbrain_audio_gate import tone, gate  # noqa: E402
 from test_fastbrain_full_duplex_e2e import Client, live, _Peer, _Turn, until, SILENCE  # noqa: E402
 
@@ -142,7 +142,7 @@ def test_profile_priority_and_recovery(tmp_path, monkeypatch):
 
 
 def test_local_vad_and_pair():
-    if not os.getenv("SKYDIVE_FIRERED_VAD_DIR"):
+    if not os.getenv("STARDIVE_FIRERED_VAD_DIR"):
         pytest.skip("optional local weights")
 
     def vad():
@@ -241,7 +241,7 @@ def test_eval(monkeypatch, tmp_path):
 
 def test_cli(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.delenv("SKYDIVE_FIRERED_VAD_DIR", raising=False)
+    monkeypatch.delenv("STARDIVE_FIRERED_VAD_DIR", raising=False)
     monkeypatch.setattr(speaker_embedding, "models_ready", lambda _: True)
     monkeypatch.setattr(
         speaker_embedding.SpeakerEncoder,

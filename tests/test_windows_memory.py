@@ -131,14 +131,14 @@ def test_two_windows_jobs_keep_results_private_and_expire(store, monkeypatch):
 
 
 def test_resident_ws_session_keeps_multiturn_context_and_cascades_memory_clear(tmp_path, monkeypatch):
-    """Persistent Windows WS session retains multi-turn history + VoiceContext + Skydive 4-table
+    """Persistent Windows WS session retains multi-turn history + VoiceContext + StarDive 4-table
     cold/hot store naturally inside the resident Brain and cascade-clears all layers on memory.set('')."""
     import sqlite3
 
     from freefall.config import ARK_SEED, Config
     from freefall.live.qwen_direct import QwenDirectLiveAgent
     from freefall.server.session import Session
-    from freefall.skydive.context import TurnRecord
+    from freefall.stardive.context import TurnRecord
     from test_qwen_direct_session import _StubAdapter
 
     as_brain_host(monkeypatch, "windows")
@@ -205,7 +205,7 @@ def test_resident_ws_session_keeps_multiturn_context_and_cascades_memory_clear(t
             assert any("reply-108" in hint for hint in b.private_hints)
             assert s.voice_context.turns
 
-            db_path = tmp_path / "fastbrain-memory.sqlite"
+            db_path = tmp_path / "stardive-memory.sqlite"
             assert db_path.exists()
             with sqlite3.connect(db_path) as conn:
                 before_total = sum(
@@ -215,7 +215,7 @@ def test_resident_ws_session_keeps_multiturn_context_and_cascades_memory_clear(t
             assert before_total > 0
 
             # Sending memory.set("") cascade-clears short-term history, VoiceContext,
-            # and all 4 Skydive cold/hot tables in the resident Brain.
+            # and all 4 StarDive cold/hot tables in the resident Brain.
             await s.receive(json.dumps({"type": "memory.set", "data": {"text": ""}}))
             await agent.context.writes.join()
 

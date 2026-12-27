@@ -17,7 +17,7 @@ from freefall.live.seed_agent import SeedRealtimeAgent
 from freefall.live.seed_realtime import SeedRealtimeBackend
 from freefall.server import windows_ui
 from freefall.server.session import Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
 from freefall.types import Frame
 
 

@@ -23,7 +23,7 @@ from websockets.exceptions import ConnectionClosed
 
 from ..config import Config
 from ..providers.base import ProviderError
-from ..skydive.vision import REALTIME_MAX_IMAGE_BYTES
+from ..stardive.vision import REALTIME_MAX_IMAGE_BYTES
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, MissingLiveKey, resample_pcm16
 from .openai import usage_from

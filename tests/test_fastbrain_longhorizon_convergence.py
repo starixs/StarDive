@@ -19,13 +19,13 @@ from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.audio.speaker_embedding import MODEL_SHA256, SpeakerEncoder
 from freefall.audio.speaker_profile import MacSpeakerProfileStore, MemoryProfileBackend
 from freefall.server.session import Session
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.audio_gate import AudioGate
-from freefall.skydive.context import ColdMemoryStore
-from freefall.skydive.pointer_trail import HumanPointerTrail
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.audio_gate import AudioGate
+from freefall.stardive.context import ColdMemoryStore
+from freefall.stardive.pointer_trail import HumanPointerTrail
 from freefall.types import Frame
 from test_qwen_live_control import Client
-from test_skydive_ws_window import _Peer, _Turn
+from test_stardive_ws_window import _Peer, _Turn
 
 
 def _tone(level: int) -> bytes:
@@ -237,8 +237,8 @@ def test_consecutive_2048_inspect_request_accepts_next_2048_frame():
 def test_native_pure_audio_goal_survives_ws_reconnect_without_asr(monkeypatch):
     """Pure-audio voice task must natively replay pinned PCM on WS reconnect without ASR, and wipe on revoke."""
     import base64
-    from freefall.skydive.context import ContextManager
-    from freefall.skydive.vision import scale_frame
+    from freefall.stardive.context import ContextManager
+    from freefall.stardive.vision import scale_frame
     from test_qwen_direct_session import _jpeg
 
     async def run():
@@ -294,7 +294,7 @@ def test_native_pure_audio_goal_survives_ws_reconnect_without_asr(monkeypatch):
 
 def test_model_note_sensitive_intent_and_display_topology_readonly_without_asr():
     """Pure-audio turns infer sensitive_intent from model notes and display_readonly from display topology."""
-    from freefall.skydive.dsl import ActionCommand
+    from freefall.stardive.dsl import ActionCommand
 
     async def run():
         client = Client("success")
@@ -702,7 +702,7 @@ def test_input_takeover_pauses_goal_for_resume_while_escape_hard_cancels(monkeyp
 
 def test_line_boundary_notes_compaction_preserves_head_tail_without_cache_churn(tmp_path):
     """Existing ContextManager notes/compaction trim cleanly on line boundaries with static separator and zero prompt bloat."""
-    from freefall.skydive.context import DEFAULT_SYSTEM_PROMPT, ContextManager
+    from freefall.stardive.context import DEFAULT_SYSTEM_PROMPT, ContextManager
 
     # Frozen system prompt must stay clean (no injected bookkeeping syntax that degrades Prefix Cache or TTFA).
     assert "[plan]" not in DEFAULT_SYSTEM_PROMPT and "[todo]" not in DEFAULT_SYSTEM_PROMPT
@@ -849,7 +849,7 @@ def test_duplex_spoken_continue_resumes_paused_pure_voice_checkpoint_and_stop_ca
 
 def test_push_live_audio_chunks_large_bursts_to_avoid_4400_frame_overflow(monkeypatch):
     """Buffered voice bursts (e.g. post-speaker-lock drain or queued 5s turns) must chunk <= 6,400B per WS frame."""
-    from freefall.skydive.audio import CHUNK_BYTES
+    from freefall.stardive.audio import CHUNK_BYTES
 
     async def run():
         peer = _Peer([_Turn("done ok")])

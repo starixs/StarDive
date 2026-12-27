@@ -8,7 +8,7 @@ from freefall.audio import speaker_embedding as se
 from freefall.audio.silero import SileroDetector
 from freefall.config import Config
 from freefall.server.session import LiveStartError, Session
-from freefall.skydive.audio_gate import AudioGate
+from freefall.stardive.audio_gate import AudioGate
 
 
 class _FakeWS:
@@ -26,8 +26,8 @@ def test_firered_strict_no_degradation_forbids_silero_and_energy(tmp_path, monke
     only_silero = tmp_path / "only-silero"
     only_silero.mkdir()
     (only_silero / se.VAD).write_bytes(b"fake-silero")
-    monkeypatch.setenv("SKYDIVE_FIRERED_VAD_DIR", str(only_silero))
-    monkeypatch.setenv("SKYDIVE_SILERO_ONNX", str(only_silero / se.VAD))
+    monkeypatch.setenv("STARDIVE_FIRERED_VAD_DIR", str(only_silero))
+    monkeypatch.setenv("STARDIVE_SILERO_ONNX", str(only_silero / se.VAD))
     monkeypatch.setattr(se, "bundled_vad_dirs", lambda: [tmp_path / "no-bundled"])
     det = SileroDetector(require_firered=True)
     assert not det.available and det.backend == "unavailable" and "FireRed" in det.reason

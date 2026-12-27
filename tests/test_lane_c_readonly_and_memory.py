@@ -26,15 +26,15 @@ import jsonschema
 import pytest
 from PIL import Image
 
-from freefall.config import RAIXIS_SKYDIVE, Config
+from freefall.config import RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.dispatch import LiveStep
 from freefall.server.session import Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.dsl import ActionCommand, parse_dsl_line
-from freefall.skydive.memory_policy import ManagedMemoryPolicy, resolve_managed_memory_policy
-from freefall.skydive.readonly_guard import ReadonlyDecision, evaluate_readonly_dispatch
-from freefall.skydive.vision import scale_frame
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.dsl import ActionCommand, parse_dsl_line
+from freefall.stardive.memory_policy import ManagedMemoryPolicy, resolve_managed_memory_policy
+from freefall.stardive.readonly_guard import ReadonlyDecision, evaluate_readonly_dispatch
+from freefall.stardive.vision import scale_frame
 from freefall.types import Frame
 
 SPEC = json.loads(
@@ -238,7 +238,7 @@ def test_managed_memory_policy_is_symmetric_for_hosted_and_oss(tmp_path):
     assert isinstance(hosted_pol, ManagedMemoryPolicy)
     assert hosted_pol.use_disk is True
     assert hosted_pol.encrypt is True
-    assert hosted_pol.db_path == tmp_path / "fastbrain-memory.sqlite"
+    assert hosted_pol.db_path == tmp_path / "stardive-memory.sqlite"
 
     s.memory = ""
     off_pol = resolve_managed_memory_policy(s, explicit_db=None)
@@ -248,7 +248,7 @@ def test_managed_memory_policy_is_symmetric_for_hosted_and_oss(tmp_path):
 
 def _new_hosted_agent(session: Session) -> QwenDirectLiveAgent:
     session.voice_session_id = "offline-hosted-session"
-    agent = QwenDirectLiveAgent(session, spec=RAIXIS_SKYDIVE)
+    agent = QwenDirectLiveAgent(session, spec=RAIXIS_STARDIVE)
 
     # Keep hosted=True semantics intact while avoiding real network WS dial in offline tests.
     async def _noop_open(_prompt: str) -> None:
@@ -264,7 +264,7 @@ def _new_hosted_agent(session: Session) -> QwenDirectLiveAgent:
 
 def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes_after_restart(tmp_path, monkeypatch):
     """Official hosted edition toggling memory ON mid-session must match startup-on persistence & restart resume."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-test-secret-key-32b!")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-test-secret-key-32b!")
 
     async def run():
         ws1 = _RecordingWS()
@@ -284,7 +284,7 @@ def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes
         try:
             # Turn memory ON mid-session (via Session.set_memory, just like `memory.set` wire event).
             s1.set_memory("我偏好中文界面")
-            disk_path = tmp_path / "fastbrain-memory.sqlite"
+            disk_path = tmp_path / "stardive-memory.sqlite"
             assert agent1._managed_disk_db is True
             assert Path(agent1.context.store.path) == disk_path
             assert agent1.context.store._enc_key is not None
@@ -299,14 +299,14 @@ def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes
         finally:
             await agent1.close()
 
-        counts = _table_counts(tmp_path / "fastbrain-memory.sqlite")
+        counts = _table_counts(tmp_path / "stardive-memory.sqlite")
         assert counts["tasks"] >= 1
         assert counts["files"] >= 1
         assert counts["history_items"] >= 1
         assert counts["history_blobs"] >= 1
 
         # Verify ciphertext on disk (zero plaintext leak in raw SQLite bytes).
-        raw_db = (tmp_path / "fastbrain-memory.sqlite").read_bytes()
+        raw_db = (tmp_path / "stardive-memory.sqlite").read_bytes()
         assert b"SDENC1" in raw_db
         assert "整理季度财报给财务部".encode() not in raw_db
         assert "已定位到财务共享文件夹".encode() not in raw_db
@@ -332,7 +332,7 @@ def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes
 
 def test_hosted_mid_session_upgrade_carries_active_ram_goal_and_has_zero_write_worker_race(tmp_path, monkeypatch):
     """Upgrading `:memory:` -> disk while `_drain_writes` is running must flush active RAM goal with 0 DB errors."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-race-key-32bytes!!")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-race-key-32bytes!!")
 
     async def run():
         ws = _RecordingWS()
@@ -377,12 +377,48 @@ def test_hosted_mid_session_upgrade_carries_active_ram_goal_and_has_zero_write_w
     asyncio.run(run())
 
 
+def test_locked_managed_store_is_not_deleted_on_clear_or_reopen(tmp_path, monkeypatch):
+    from freefall.stardive import memory_policy
+    from freefall.stardive.context import ColdMemoryStore
+
+    path = tmp_path / memory_policy.MANAGED_DB_FILENAME
+    store = ColdMemoryStore(path, encrypt=False)
+    store.upsert_task("scope/t1", "existing", "active")
+    store.close()
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    async def run():
+        s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
+        s.owner = True
+        with monkeypatch.context() as mp:
+            mp.setattr(ColdMemoryStore, "purge_scope", locked)
+            s.set_memory("", clear=True)
+            await asyncio.gather(*list(s._live_writes))
+        assert s._pending_fastbrain_purge
+        assert _table_counts(path)["tasks"] == 1
+        with monkeypatch.context() as mp:
+            mp.setattr(memory_policy, "ColdMemoryStore", locked)
+            with pytest.raises(sqlite3.OperationalError):
+                memory_policy.open_managed_cold_store(path, encrypt=False)
+        assert _table_counts(path)["tasks"] == 1
+        s.set_memory("", clear=True)
+        await asyncio.gather(*list(s._live_writes))
+        assert not s._pending_fastbrain_purge
+        assert _table_counts(path)["tasks"] == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("immediate", [False, True], ids=["after-purge", "during-purge"])
 def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with_memory_off_and_reenable_works(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, immediate
 ):
     """Revocation must wipe disk 4 tables symmetrically (even from `:memory:` session), and re-enabling resumes cleanly."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-revoke-key-32byte!")
-    disk_path = tmp_path / "fastbrain-memory.sqlite"
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-revoke-key-32byte!")
+    disk_path = tmp_path / "stardive-memory.sqlite"
+    platform = "windows" if immediate else "macos"
 
     async def run():
         # Session 1: persist encrypted data to all 4 tables.
@@ -390,7 +426,7 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
         s1 = ws1.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws1)
         s1.owner = True
         s1.memory = "old memory"
-        s1.platform = "macos"
+        s1.platform = platform
         f1 = _frame(seq=1, t=10.0)
         agent1 = s1.live = _new_hosted_agent(s1)
         await agent1.start()
@@ -411,20 +447,28 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
         s2 = ws2.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws2)
         s2.owner = True
         s2.memory = ""
-        s2.platform = "macos"
+        s2.platform = platform
         agent2 = s2.live = _new_hosted_agent(s2)
         await agent2.start()
         try:
             assert agent2._managed_disk_db is False
             s2.set_memory("")
-            # Disk 4 tables MUST be completely empty after revocation!
-            assert _table_counts(disk_path) == {"tasks": 0, "files": 0, "history_items": 0, "history_blobs": 0}
-
-            # Re-enable memory mid-session -> must resume encrypted disk persistence cleanly.
-            s2.set_memory("新记忆偏好")
+            assert s2._pending_fastbrain_purge
+            if immediate:
+                # Re-enable before the background purge finishes -> stays on :memory: until purge completes.
+                s2.set_memory("新记忆偏好")
+                assert agent2.context.store.path == ":memory:"
+                agent2.context.queue_goal("新会话任务", "active")
+            await asyncio.gather(*list(s2._live_writes))
+            assert not s2._pending_fastbrain_purge
+            if not immediate:
+                # Disk 4 tables MUST be completely empty after revocation!
+                assert _table_counts(disk_path) == {"tasks": 0, "files": 0, "history_items": 0, "history_blobs": 0}
+                # Re-enable memory mid-session -> must resume encrypted disk persistence cleanly.
+                s2.set_memory("新记忆偏好")
+                agent2.context.queue_goal("新会话任务", "active")
             assert agent2._managed_disk_db is True
             scaled2 = scale_frame(f1.jpeg, frame_ts=20.0, seq=2, tier="cruise")
-            agent2.context.queue_goal("新会话任务", "active")
             rec2 = agent2.context.start_turn(user_text="新会话任务", frame=scaled2)
             agent2.context.queue_turn(rec2, "click 200 200", "ok")
             await agent2.context.writes.join()
@@ -442,7 +486,7 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
         s3 = ws3.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws3)
         s3.owner = True
         s3.memory = "新记忆偏好"
-        s3.platform = "macos"
+        s3.platform = platform
         agent3 = s3.live = _new_hosted_agent(s3)
         try:
             assert agent3.context.active_primary_goal_text == "新会话任务"
@@ -454,8 +498,8 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
 
 def test_hosted_start_on_revoke_vacuums_and_same_session_reenable_persists(tmp_path, monkeypatch):
     """Starting with memory ON, revoking mid-session must VACUUM disk & same-session re-enable must resume writing."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-vac-key-32bytes!!")
-    disk_path = tmp_path / "fastbrain-memory.sqlite"
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-vac-key-32bytes!!")
+    disk_path = tmp_path / "stardive-memory.sqlite"
 
     async def run():
         ws = _RecordingWS()
@@ -512,7 +556,7 @@ def test_hosted_start_on_revoke_vacuums_and_same_session_reenable_persists(tmp_p
 def test_retiring_disk_writer_keeps_the_loop_available_until_close_finishes(tmp_path, monkeypatch, cancel):
     import threading
 
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "q" * 32)
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "q" * 32)
 
     async def run():
         ws = _RecordingWS()
@@ -561,7 +605,7 @@ def test_retiring_disk_writer_keeps_the_loop_available_until_close_finishes(tmp_
         assert writer.done() and not s._live_writes
         assert writer.cancelled() is cancel
         assert len(calls) == 1
-        assert _table_counts(tmp_path / "fastbrain-memory.sqlite")["tasks"] == 1
+        assert _table_counts(tmp_path / "stardive-memory.sqlite")["tasks"] == 1
 
     asyncio.run(run())
 
@@ -583,7 +627,7 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
         {
             "HOME": str(tmp_path),
             "USERPROFILE": str(tmp_path),
-            "SKYDIVE_MEMORY_KEY": "lane-c-jitter-bench-key-32bytes!",
+            "STARDIVE_MEMORY_KEY": "lane-c-jitter-bench-key-32bytes!",
             "JITTER_API_KEY": key,
             "https_proxy": f"http://fixture:{password}@127.0.0.1:9",
         },
@@ -661,7 +705,7 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
         assert callbacks == len(frames) + 2 * writes
         assert agent.stats["write_failures"] == 0
         assert writes >= len(frames)
-        counts = _table_counts(tmp_path / "fastbrain-memory.sqlite")
+        counts = _table_counts(tmp_path / "stardive-memory.sqlite")
         assert counts["history_items"] >= 25
         assert counts["history_blobs"] >= 25
         assert enqueue_max_ms < 2.0, f"synchronous enqueue step blocked event loop: {enqueue_max_ms:.3f} ms"

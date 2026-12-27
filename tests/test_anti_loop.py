@@ -8,8 +8,8 @@ import json
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER, Session
-from freefall.skydive.dsl import ActionCommand
-from freefall.skydive.progress import TaskProgress
+from freefall.stardive.dsl import ActionCommand
+from freefall.stardive.progress import TaskProgress
 from test_qwen_direct_session import _StubAdapter, _jpeg
 from test_qwen_live_control import Client
 
