@@ -99,7 +99,7 @@ def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
 
 @pytest.mark.parametrize("phrase", ["确认", "取消", "不确认"])
 def test_local_voice_never_approves_on_server(phrase):
-    from freefall.skydive.adapters import qwen_realtime
+    from freefall.stardive.adapters import qwen_realtime
     from freefall.live.qwen_direct import QwenDirectLiveAgent
     from test_qwen_direct_session import _pcm24k_tone
     from test_qwen_live_control import Client, speech_gate

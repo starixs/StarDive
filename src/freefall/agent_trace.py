@@ -21,7 +21,7 @@ MAX_LINE_LEN = 400
 DEFAULT_LOG_LIMIT = 300
 DEFAULT_LINE_LIMIT = 400
 
-AGENTS = frozenset({"skydive", "planner", "seed"})
+AGENTS = frozenset({"stardive", "planner", "seed"})
 EVENTS = frozenset({"session_start", "step", "tool", "turn_end", "session_end", "speaker_rejected"})
 SPEAKER_REASONS = frozenset(
     {

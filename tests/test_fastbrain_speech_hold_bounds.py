@@ -11,7 +11,7 @@ pytest.importorskip("numpy")
 from test_fastbrain_full_duplex_e2e import SILENCE, BusyClient, live, until, uploaded  # noqa: E402
 from test_mac_speaker_lock import OTHER, OWNER, make_lock  # noqa: E402
 from test_qwen_live_control import Client  # noqa: E402
-from test_skydive_ws_window import _Peer, _Turn  # noqa: E402
+from test_stardive_ws_window import _Peer, _Turn  # noqa: E402
 
 
 class PausedReply(_Peer):

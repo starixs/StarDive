@@ -20,7 +20,7 @@ SPEAKER = "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx"
 
 
 def default_threshold() -> float:
-    raw = os.getenv("SKYDIVE_SPEAKER_THRESHOLD", "").strip()
+    raw = os.getenv("STARDIVE_SPEAKER_THRESHOLD", "").strip()
     if raw:
         try:
             val = float(raw)
@@ -102,7 +102,7 @@ def bundled_vad_dirs() -> list[Path]:
 
 def firered_dir(root: Path | None = None) -> Path | None:
     """Return the first directory containing verified FireRedVAD weights (`firered_vad.onnx` + `cmvn.json`)."""
-    override = os.getenv("SKYDIVE_FIRERED_VAD_DIR")
+    override = os.getenv("STARDIVE_FIRERED_VAD_DIR")
     candidates: list[Path] = []
     raw = [
         *([Path(override)] if override else []),

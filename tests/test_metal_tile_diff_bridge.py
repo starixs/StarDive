@@ -15,9 +15,9 @@ from PIL import Image
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER, Session
-from freefall.skydive.dsl import ActionCommand
-from freefall.skydive.progress import TaskProgress
-from freefall.skydive.vision import (
+from freefall.stardive.dsl import ActionCommand
+from freefall.stardive.progress import TaskProgress
+from freefall.stardive.vision import (
     TILE_GRID_LUMA_BYTES,
     TILE_GRID_RGB_BYTES,
     TileDiffDetector,
@@ -119,7 +119,7 @@ def test_qwen_direct_vision_tile_grid_runs_with_zero_pil_jpeg_decodes():
 
         try:
             forbid_vision_pil = SimpleNamespace(open=_forbid_pil, Resampling=Image.Resampling)
-            with patch("freefall.skydive.vision.Image", new=forbid_vision_pil):
+            with patch("freefall.stardive.vision.Image", new=forbid_vision_pil):
                 # 1. Baseline frame establishes silent baseline (0 wakes, 0 PIL decodes).
                 s.media(HEADER.pack(1, 1.0, 1) + jpg_a)
                 await s.receive(_meta_event(1, tile_grid=grid_base, tile_diff_ratio=1.0, tile_rgb_diff_ratio=1.0))

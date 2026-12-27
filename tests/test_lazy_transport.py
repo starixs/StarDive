@@ -5,11 +5,11 @@ import json
 import pytest
 
 from freefall.audio.silero import SileroDetector
-from freefall.skydive.audio_gate import AudioGate
-from freefall.skydive.adapters import qwen_realtime as wire
-from freefall.skydive.context import ContextManager
-from freefall.skydive.lazy_transport import LazyTransport
-from test_skydive_hosted import Socket
+from freefall.stardive.audio_gate import AudioGate
+from freefall.stardive.adapters import qwen_realtime as wire
+from freefall.stardive.context import ContextManager
+from freefall.stardive.lazy_transport import LazyTransport
+from test_stardive_hosted import Socket
 
 
 class Peer(Socket):

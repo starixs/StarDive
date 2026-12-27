@@ -18,7 +18,7 @@ from freefall.live.fake import FakeLiveBackend
 from freefall.live.resolve import Resolver
 from freefall.live.seed_agent import SeedRealtimeAgent
 from freefall.server.session import Session
-from freefall.skydive.dsl import parse_dsl_line
+from freefall.stardive.dsl import parse_dsl_line
 from freefall.ui_surface import (
     CAP_UI_PINNED,
     CAP_UI_SURFACE,
@@ -114,7 +114,7 @@ def test_invalid_components_are_rejected(bad_components):
         validate_surface_payload(payload, capabilities={CAP_UI_SURFACE, CAP_UI_PINNED})
 
 
-def test_skydive_dsl_parses_ui_verb():
+def test_stardive_dsl_parses_ui_verb():
     cmd = parse_dsl_line('ui {"preset":"countdown","duration_s":10,"label":"泡茶"}')
     assert cmd is not None
     assert cmd.verb == "ui"

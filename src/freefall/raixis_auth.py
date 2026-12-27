@@ -52,7 +52,7 @@ from freefall import __version__
 from freefall.config import (
     RAIXIS_API,
     RAIXIS_SEED,
-    RAIXIS_SKYDIVE,
+    RAIXIS_STARDIVE,
     RAIXIS_TEST,
     Config,
     ConfigError,
@@ -1811,7 +1811,7 @@ def is_raixis_stt(spec: object) -> bool:
 def is_raixis_live_provider(spec: object) -> bool:
     if not isinstance(spec, str):
         return False
-    return not spec.strip() or spec == RAIXIS_SKYDIVE or is_raixis_provider(spec)
+    return not spec.strip() or spec == RAIXIS_STARDIVE or is_raixis_provider(spec)
 
 
 def is_raixis_grounder(spec: object) -> bool:

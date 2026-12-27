@@ -44,7 +44,7 @@ from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
 from ..commands import Command, PIXELS
 from .. import raixis_auth
-from ..config import RAIXIS_REALTIME, RAIXIS_SEED, RAIXIS_SKYDIVE, REALTIME_SPECS, is_ark_live_spec, split_spec
+from ..config import RAIXIS_REALTIME, RAIXIS_SEED, RAIXIS_STARDIVE, REALTIME_SPECS, is_ark_live_spec, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -575,7 +575,7 @@ class Session:
         self._detached_voice_job = None
         self._qwen_text_agent = None
         self._qwen_text_scope = None
-        self._skydive_text_epoch = 0
+        self._stardive_text_epoch = 0
         self._live_writes: set[asyncio.Task[None]] = set()
         self._bg_tasks: set[asyncio.Task] = set()
         self._last_seed_metrics = None
@@ -587,7 +587,7 @@ class Session:
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
         self._live_gen = 0
-        self._skydive_start = None
+        self._stardive_start = None
         self._fastbrain_purge_lock = asyncio.Lock()
         self._fastbrain_purge_thread_lock = threading.Lock()
         self._fastbrain_purge_gen = 0
@@ -669,7 +669,7 @@ class Session:
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.active_surfaces: dict[str, ActiveSurfaceRecord] = {}
         self._surface_epoch = 0
-        from ..skydive.pointer_trail import HumanPointerTrail
+        from ..stardive.pointer_trail import HumanPointerTrail
 
         self.pointer_trail = HumanPointerTrail()
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
@@ -1419,7 +1419,7 @@ class Session:
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
                         if "tile_grid" in d:
-                            from ..skydive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
+                            from ..stardive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
 
                             raw_grid = decode_tile_grid_rgb(d["tile_grid"])
                             if raw_grid is not None:
@@ -1436,7 +1436,7 @@ class Session:
                                 f.meta[ratio_key] = float(val)
                         validated_tiles = None
                         if "diff_tiles" in d:
-                            from ..skydive.vision import validate_diff_tiles
+                            from ..stardive.vision import validate_diff_tiles
 
                             validated_tiles = validate_diff_tiles(d["diff_tiles"])
                             if validated_tiles is not None:
@@ -1487,7 +1487,7 @@ class Session:
                             and self.capture_mode == "screen"
                             and not self.private_capture
                             and (
-                                getattr(active_live, "spec", None) == RAIXIS_SKYDIVE
+                                getattr(active_live, "spec", None) == RAIXIS_STARDIVE
                                 or isinstance(self.live, ArkConversation)
                                 or (
                                     isinstance(self.live, SeedRealtimeAgent)
@@ -1665,10 +1665,10 @@ class Session:
                     # even when a stop arrives before `_qwen_text_agent` is created or
                     # after an earlier agent has been closed.
                     if active_live is None:
-                        self._skydive_text_epoch += 1
+                        self._stardive_text_epoch += 1
                     else:
-                        self._skydive_text_epoch = max(
-                            self._skydive_text_epoch, int(getattr(active_live, "_interrupt_seq", 0))
+                        self._stardive_text_epoch = max(
+                            self._stardive_text_epoch, int(getattr(active_live, "_interrupt_seq", 0))
                         )
                 if scope == "escape":
                     await self.invalidate_surfaces_on_interrupt(reason="escape")
@@ -1702,7 +1702,7 @@ class Session:
                 except LiveStartError:
                     if self.live is None and (
                         self.cfg.provider.startswith("bailian:")
-                        or (d.get("provider") or self.cfg.live_provider) in (*REALTIME_SPECS, RAIXIS_SKYDIVE)
+                        or (d.get("provider") or self.cfg.live_provider) in (*REALTIME_SPECS, RAIXIS_STARDIVE)
                     ):
                         self.drop_audio()
             case "live.stop":
@@ -2268,8 +2268,8 @@ class Session:
             self._pending_fastbrain_purge = False
             return
         import sqlite3
-        from freefall.skydive.context import ColdMemoryStore
-        from freefall.skydive.memory_policy import _unlink_corrupt_sqlite_files
+        from freefall.stardive.context import ColdMemoryStore
+        from freefall.stardive.memory_policy import _unlink_corrupt_sqlite_files
 
         self._fastbrain_purge_gen += 1
         gen = self._fastbrain_purge_gen
@@ -2374,7 +2374,7 @@ class Session:
 
     async def record_fastbrain_task(self, title: str, *, outcome: str = "done") -> None:
         """Write back a completed user-initiated fast-brain task to client Memory without mutating TaskStore."""
-        from ..skydive.context import contains_sensitive_secret, redact_memory_text
+        from ..stardive.context import contains_sensitive_secret, redact_memory_text
 
         if not isinstance(title, str) or not title.strip() or contains_sensitive_secret(title):
             return
@@ -2478,14 +2478,14 @@ class Session:
         spec = requested if requested is not None else self.cfg.live_provider
         if not spec:
             return None
-        is_qwen_live = spec == RAIXIS_SKYDIVE or split_spec(spec)[0] == "qwen-direct"
+        is_qwen_live = spec == RAIXIS_STARDIVE or split_spec(spec)[0] == "qwen-direct"
         if not is_qwen_live:
             return None
-        if raixis_auth.is_official_build() and spec != RAIXIS_SKYDIVE:
+        if raixis_auth.is_official_build() and spec != RAIXIS_STARDIVE:
             raise ValueError(raixis_auth.RAIXIS_ONLY_ERROR)
         if requested is not None and not self.owner:
             spec = egress.check("live provider", requested, self.cfg)
-        if spec == RAIXIS_SKYDIVE:
+        if spec == RAIXIS_STARDIVE:
             if not (
                 self.owner and raixis_auth.is_raixis_provider(self.cfg.provider) and is_ark_live_spec(self.cfg.provider)
             ):
@@ -2511,7 +2511,7 @@ class Session:
         agent, self._qwen_text_agent = self._qwen_text_agent, None
         self._qwen_text_scope = None
         if agent is not None:
-            self._skydive_text_epoch = max(self._skydive_text_epoch, int(getattr(agent, "_interrupt_seq", 0)))
+            self._stardive_text_epoch = max(self._stardive_text_epoch, int(getattr(agent, "_interrupt_seq", 0)))
             if self.live is None:
                 self.click_history = None
             self._track_retiring_live(agent)
@@ -2520,7 +2520,7 @@ class Session:
     async def start_qwen_text(self, text: str, spec: str, *, pointer=None):
         """Run a typed instruction on QwenDirectLiveAgent without opening the microphone."""
         from ..live.qwen_direct import QwenDirectLiveAgent
-        from ..skydive.adapters.qwen_realtime import hosted_error
+        from ..stardive.adapters.qwen_realtime import hosted_error
 
         cleaned = text.strip()
         if not cleaned:
@@ -2546,7 +2546,7 @@ class Session:
                 spec,
                 speak=False,
                 stream_audio_live=False,
-                initial_epoch=self._skydive_text_epoch,
+                initial_epoch=self._stardive_text_epoch,
             )
             self._qwen_text_scope = scope
         agent = self._qwen_text_agent
@@ -2557,7 +2557,7 @@ class Session:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                msg = hosted_error(exc).strip() if spec == RAIXIS_SKYDIVE else redact(str(exc))
+                msg = hosted_error(exc).strip() if spec == RAIXIS_STARDIVE else redact(str(exc))
                 if not msg:
                     msg = "发送指令失败，请稍后重试。"
                 await self.emit("error", code="task", message=msg)
@@ -3172,7 +3172,7 @@ class Session:
         if isinstance(provider, RaixisProvider):
             return provider
         active_live = self.live or self._qwen_text_agent
-        if active_live is not None and getattr(active_live, "spec", "") == RAIXIS_SKYDIVE:
+        if active_live is not None and getattr(active_live, "spec", "") == RAIXIS_STARDIVE:
             try:
                 hosted = get_provider(RAIXIS_SEED, self.cfg)
             except Exception:
@@ -3690,7 +3690,7 @@ class Session:
     def _make_macos_audio_gate(self, settings):
         """Construct macOS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
         from freefall.audio.silero import SileroDetector
-        from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
+        from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 
         detector = SileroDetector(require_firered=True)
         if not detector.available or detector.backend != "firered":
@@ -3714,7 +3714,7 @@ class Session:
     def _make_windows_audio_gate(self, settings):
         """Construct Windows WS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
         from freefall.audio.silero import SileroDetector
-        from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
+        from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 
         detector = SileroDetector(require_firered=True)
         if not detector.available or detector.backend != "firered":
@@ -3763,7 +3763,7 @@ class Session:
                 self.live_starts += 1
                 self._live_gen += 1
                 expected_gen = self._live_gen
-                self._skydive_start = None
+                self._stardive_start = None
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
             raise ValueError("invalid live provider")
@@ -3780,7 +3780,7 @@ class Session:
             raise LiveStartError(reason)
         if not spec or (
             raixis_auth.is_official_build()
-            and spec not in (RAIXIS_REALTIME, RAIXIS_SKYDIVE)
+            and spec not in (RAIXIS_REALTIME, RAIXIS_STARDIVE)
             and not raixis_auth.is_raixis_provider(spec)
         ):
             error = raixis_auth.RAIXIS_ONLY_ERROR if spec else "Choose a live provider before starting live voice."
@@ -3795,7 +3795,7 @@ class Session:
                 log(f"refused live.start: {exc}")
                 await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
                 raise LiveStartError(str(exc)) from None
-        if spec == RAIXIS_SKYDIVE and not (
+        if spec == RAIXIS_STARDIVE and not (
             self.owner and raixis_auth.is_raixis_provider(cfg.provider) and is_ark_live_spec(cfg.provider)
         ):
             reason = "请在本机 StarDive 中登录锐识账号后开启实时语音。"
@@ -3819,7 +3819,7 @@ class Session:
                 provider=spec,
                 error=f"{why}: Live mode would stream your voice to its model",
             )
-            if spec == RAIXIS_SKYDIVE:
+            if spec == RAIXIS_STARDIVE:
                 raise LiveStartError("Live voice is off while audio stays on this Mac")
             if spec in REALTIME_SPECS:
                 raise LiveStartError("Seed-Realtime is off while voice stays on this Mac")
@@ -3855,18 +3855,18 @@ class Session:
                 self.live_starts += 1
                 self._live_gen += 1
                 expected_gen = self._live_gen
-                self._skydive_start = None
+                self._stardive_start = None
         # The chosen model first, then the same company's fallbacks (a model
         # out of quota or not served yet). A client other than the app gets a
         # fallback only when the brain's config allows it too.
-        skydive = spec == RAIXIS_SKYDIVE or split_spec(spec)[0] == "qwen-direct"
+        stardive = spec == RAIXIS_STARDIVE or split_spec(spec)[0] == "qwen-direct"
         opening = (self.live_starts, spec)
-        if skydive:
+        if stardive:
             if self._closed:
                 return
-            self._skydive_start = opening
+            self._stardive_start = opening
         candidates = [spec]
-        for alt in () if skydive else fallbacks(spec):
+        for alt in () if stardive else fallbacks(spec):
             if not self.owner:
                 try:
                     egress.check("live provider", alt, cfg)
@@ -3882,12 +3882,12 @@ class Session:
                 if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
                     return
                 cand_vendor = split_spec(candidate)[0]
-                if skydive:
+                if stardive:
                     from freefall.live.qwen_direct import QwenDirectLiveAgent
 
                     if self._live_writes:
                         await self._drain_retiring_writes()
-                    if self._skydive_start != opening or self._live_gen != expected_gen:
+                    if self._stardive_start != opening or self._live_gen != expected_gen:
                         return
                     if self._closed or self.guard_tripped():
                         await self.live_stop()
@@ -3905,7 +3905,7 @@ class Session:
                             loaded = await asyncio.to_thread(_mac_speaker_encoder, self.mac_speaker_store)
                         except Exception:
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
-                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         if loaded:
                             profile, encoder = loaded
@@ -3917,7 +3917,7 @@ class Session:
                             return settings_, mic_, self._make_macos_audio_gate(settings_)
 
                         settings, mic, gate = await asyncio.to_thread(_load_macos_gate)
-                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
                             mic_uid=mic.mic_uid,
@@ -3950,12 +3950,12 @@ class Session:
                             )
                         except Exception as exc:
                             _log.warning(
-                                "session_windows_speaker_init_failed session_id=%s path=skydive exc_type=%s",
+                                "session_windows_speaker_init_failed session_id=%s path=stardive exc_type=%s",
                                 self.id,
                                 type(exc).__name__,
                             )
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
-                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         if loaded:
                             profile, encoder = loaded
@@ -3969,7 +3969,7 @@ class Session:
                             return settings_, mic_, self._make_windows_audio_gate(settings_)
 
                         settings, mic, gate = await asyncio.to_thread(_load_windows_gate)
-                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
                             mic_uid=mic.mic_uid,
@@ -4000,7 +4000,7 @@ class Session:
                     ready = False
                     try:
                         await candidate_agent.start()
-                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         if self._closed or self.guard_tripped():
                             await self.live_stop()
@@ -4110,16 +4110,16 @@ class Session:
                 elif backend is not None:
                     with suppress(Exception):
                         await backend.close()
-                if self._skydive_start == opening:
+                if self._stardive_start == opening:
                     await self.live_stop()
                 raise
             except Exception as exc:
-                if skydive:
+                if stardive:
                     # A cold stop already acknowledged this attempt. Its late
                     # failure must not end a replacement using the same provider.
-                    if self._skydive_start != opening or self._live_gen != expected_gen:
+                    if self._stardive_start != opening or self._live_gen != expected_gen:
                         return
-                    self._skydive_start = None
+                    self._stardive_start = None
                 elif self._closed or self._live_gen != expected_gen:
                     if candidate_agent is not None:
                         with suppress(Exception):
@@ -4132,7 +4132,7 @@ class Session:
                 # redact() scrubs URL credentials and the proxy passwords in use.
                 detail = (
                     str(exc)
-                    if candidate == RAIXIS_SKYDIVE and isinstance(exc, ProviderError)
+                    if candidate == RAIXIS_STARDIVE and isinstance(exc, ProviderError)
                     else f"{type(exc).__name__}: {exc}"
                 )
                 reason = " ".join(redact(detail).split())[:300]
@@ -4158,13 +4158,13 @@ class Session:
         discard_agent = None
         async with self._hold_mode_change():
             if self._closed or self.guard_tripped() or self.live is not None or self._live_gen != expected_gen:
-                if skydive and self._skydive_start == opening:
-                    self._skydive_start = None
+                if stardive and self._stardive_start == opening:
+                    self._stardive_start = None
                 discard_agent = agent
             else:
-                if skydive:
-                    self._skydive_start = None
-                self._skydive_text_epoch = 0
+                if stardive:
+                    self._stardive_start = None
+                self._stardive_text_epoch = 0
                 self.live = agent
         if discard_agent is not None:
             with suppress(Exception):
@@ -4262,12 +4262,12 @@ class Session:
                     pause_emit_provider = self.live.backend.name
             if pause_emit_provider is None:
                 self._live_gen += 1
-                opening, self._skydive_start = self._skydive_start, None
+                opening, self._stardive_start = self._stardive_start, None
                 agent, self.live = self.live, None
                 if isinstance(agent, QwenDirectLiveAgent):
                     # Turning off the mic does not reset the client's epoch floor. A
                     # subsequent typed turn must also supersede late live packets.
-                    self._skydive_text_epoch = max(self._skydive_text_epoch, agent._interrupt_seq + 1)
+                    self._stardive_text_epoch = max(self._stardive_text_epoch, agent._interrupt_seq + 1)
                 self.click_history = None
                 self.private_table_span = None
                 starts = self.live_starts

@@ -93,7 +93,7 @@ class SileroDetector:
             from .speaker_embedding import VAD, bundled_vad_dirs, default_speaker_models_root, model_dir
 
             directory = model_dir(default_speaker_models_root())
-            override = os.getenv("SKYDIVE_FIRERED_VAD_DIR")
+            override = os.getenv("STARDIVE_FIRERED_VAD_DIR")
             raw_candidates = [
                 *([Path(override)] if override else []),
                 *bundled_vad_dirs(),
@@ -114,7 +114,7 @@ class SileroDetector:
                 self.reason = ", ".join(errors) or "FireRedVAD unavailable"
                 return
             paths = [directory / VAD, Path.home() / ".local/share/stardive" / VAD]
-            if override := os.getenv("SKYDIVE_SILERO_ONNX"):
+            if override := os.getenv("STARDIVE_SILERO_ONNX"):
                 paths.insert(0, Path(override))
         elif require_firered:
             from .firered_vad import FireRedVAD

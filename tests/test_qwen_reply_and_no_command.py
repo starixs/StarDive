@@ -13,8 +13,8 @@ from PIL import Image
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
 from freefall.types import Frame
 
 

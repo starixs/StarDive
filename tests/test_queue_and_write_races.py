@@ -12,12 +12,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from freefall.config import RAIXIS_SKYDIVE, Config
+from freefall.config import RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server import windows_ui
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-from freefall.skydive.context import ColdMemoryStore
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.context import ColdMemoryStore
 from brain_host import as_brain_host
 from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 from test_seed_control import desktop
@@ -214,7 +214,7 @@ def test_start_qwen_text_rechecks_idle_after_closing_previous_agent():
 
 def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tmp_path, monkeypatch):
     """P0 #6: Upgrading `:memory:` -> managed disk while writes are queued must not fail on closed DB."""
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: b"U" * 32)
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: b"U" * 32)
 
     async def run():
         holder: list[Session | None] = [None]
@@ -279,7 +279,7 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
 
 def test_recall_handles_sqlite_lock_gracefully_and_disk_store_sets_busy_timeout(tmp_path, monkeypatch):
     """P1 #7: Disk store configures busy_timeout, and recall() degrades cleanly under EXCLUSIVE lock."""
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: b"B" * 32)
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: b"B" * 32)
     db_path = tmp_path / "locked.sqlite"
 
     async def run():
@@ -314,7 +314,7 @@ def test_recall_handles_sqlite_lock_gracefully_and_disk_store_sets_busy_timeout(
 
 def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(tmp_path, monkeypatch):
     """P1 #8: revoke_memory cancels in-flight turn cleanly and detaches only the old WS."""
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: b"R" * 32)
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: b"R" * 32)
 
     class FakeWS:
         def __init__(self, name: str):
@@ -406,7 +406,7 @@ def test_windows_ui_ignores_pcm_when_audio_paused_and_serializes_live_text(monke
         monkeypatch.setattr(windows_ui, "_enabled", True)
         windows_ui.attach(s2)
         monkeypatch.setattr(windows_ui, "send", lambda *a, **k: None)
-        windows_ui._paused_live_spec = RAIXIS_SKYDIVE
+        windows_ui._paused_live_spec = RAIXIS_STARDIVE
         windows_ui._windows_muted_with_task = True
 
         resume_started = asyncio.Event()
@@ -808,7 +808,7 @@ def test_windows_bridge_state_on_false_task_active_true_does_not_close_stdin(mon
                 "on": False,
                 "audio_on": False,
                 "task_active": True,
-                "provider": RAIXIS_SKYDIVE,
+                "provider": RAIXIS_STARDIVE,
             }
         ).encode("utf-8")
         + b"\n"

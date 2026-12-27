@@ -7,12 +7,12 @@ import pytest
 
 import brain_host
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.skydive.dsl import parse_dsl_line
-from freefall.skydive.progress import TaskProgress
+from freefall.stardive.dsl import parse_dsl_line
+from freefall.stardive.progress import TaskProgress
 from test_qwen_direct_session import _StubAdapter
 from test_qwen_live_control import Client
 from test_realtime_inspect_roi import _RecordingRealtimeAdapter
-from test_skydive_gate_convergence import _FakeMacWS, _jpeg, _make_mac_session, _push_frame, _ScriptedAdapter
+from test_stardive_gate_convergence import _FakeMacWS, _jpeg, _make_mac_session, _push_frame, _ScriptedAdapter
 
 
 @pytest.fixture(autouse=True)

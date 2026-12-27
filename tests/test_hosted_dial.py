@@ -8,8 +8,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import InvalidStatus
 
 from freefall import raixis_auth as auth
-from freefall.skydive.adapters import qwen_realtime as wire
-from test_skydive_hosted import MODEL, Socket
+from freefall.stardive.adapters import qwen_realtime as wire
+from test_stardive_hosted import MODEL, Socket
 
 
 @pytest.fixture
@@ -130,7 +130,7 @@ def test_direct_401_does_not_refresh(dial, monkeypatch):
 
 @pytest.mark.parametrize("stage", ["handshake", "turn"])
 def test_event_refusal(dial, monkeypatch, stage):
-    from freefall.skydive.context import ContextManager
+    from freefall.stardive.context import ContextManager
 
     class Rejected(Socket):
         async def recv(self):

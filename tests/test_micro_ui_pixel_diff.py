@@ -14,9 +14,9 @@ import brain_host
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER, Session
-from freefall.skydive.dsl import ActionCommand
-from freefall.skydive.progress import TaskProgress
-from freefall.skydive.vision import PixelDiffTracker, validate_diff_tiles
+from freefall.stardive.dsl import ActionCommand
+from freefall.stardive.progress import TaskProgress
+from freefall.stardive.vision import PixelDiffTracker, validate_diff_tiles
 from freefall.types import Frame
 from test_qwen_direct_session import _StubAdapter
 

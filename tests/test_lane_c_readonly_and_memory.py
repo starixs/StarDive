@@ -26,15 +26,15 @@ import jsonschema
 import pytest
 from PIL import Image
 
-from freefall.config import RAIXIS_SKYDIVE, Config
+from freefall.config import RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.dispatch import LiveStep
 from freefall.server.session import Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.dsl import ActionCommand, parse_dsl_line
-from freefall.skydive.memory_policy import ManagedMemoryPolicy, resolve_managed_memory_policy
-from freefall.skydive.readonly_guard import ReadonlyDecision, evaluate_readonly_dispatch
-from freefall.skydive.vision import scale_frame
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.dsl import ActionCommand, parse_dsl_line
+from freefall.stardive.memory_policy import ManagedMemoryPolicy, resolve_managed_memory_policy
+from freefall.stardive.readonly_guard import ReadonlyDecision, evaluate_readonly_dispatch
+from freefall.stardive.vision import scale_frame
 from freefall.types import Frame
 
 SPEC = json.loads(
@@ -248,7 +248,7 @@ def test_managed_memory_policy_is_symmetric_for_hosted_and_oss(tmp_path):
 
 def _new_hosted_agent(session: Session) -> QwenDirectLiveAgent:
     session.voice_session_id = "offline-hosted-session"
-    agent = QwenDirectLiveAgent(session, spec=RAIXIS_SKYDIVE)
+    agent = QwenDirectLiveAgent(session, spec=RAIXIS_STARDIVE)
 
     # Keep hosted=True semantics intact while avoiding real network WS dial in offline tests.
     async def _noop_open(_prompt: str) -> None:
@@ -264,7 +264,7 @@ def _new_hosted_agent(session: Session) -> QwenDirectLiveAgent:
 
 def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes_after_restart(tmp_path, monkeypatch):
     """Official hosted edition toggling memory ON mid-session must match startup-on persistence & restart resume."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-test-secret-key-32b!")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-test-secret-key-32b!")
 
     async def run():
         ws1 = _RecordingWS()
@@ -332,7 +332,7 @@ def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes
 
 def test_hosted_mid_session_upgrade_carries_active_ram_goal_and_has_zero_write_worker_race(tmp_path, monkeypatch):
     """Upgrading `:memory:` -> disk while `_drain_writes` is running must flush active RAM goal with 0 DB errors."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-race-key-32bytes!!")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-race-key-32bytes!!")
 
     async def run():
         ws = _RecordingWS()
@@ -381,7 +381,7 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
     tmp_path, monkeypatch
 ):
     """Revocation must wipe disk 4 tables symmetrically (even from `:memory:` session), and re-enabling resumes cleanly."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-revoke-key-32byte!")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-revoke-key-32byte!")
     disk_path = tmp_path / "fastbrain-memory.sqlite"
 
     async def run():
@@ -454,7 +454,7 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
 
 def test_hosted_start_on_revoke_vacuums_and_same_session_reenable_persists(tmp_path, monkeypatch):
     """Starting with memory ON, revoking mid-session must VACUUM disk & same-session re-enable must resume writing."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-vac-key-32bytes!!")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-vac-key-32bytes!!")
     disk_path = tmp_path / "fastbrain-memory.sqlite"
 
     async def run():
@@ -512,7 +512,7 @@ def test_hosted_start_on_revoke_vacuums_and_same_session_reenable_persists(tmp_p
 def test_retiring_disk_writer_keeps_the_loop_available_until_close_finishes(tmp_path, monkeypatch, cancel):
     import threading
 
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "q" * 32)
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "q" * 32)
 
     async def run():
         ws = _RecordingWS()
@@ -583,7 +583,7 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
         {
             "HOME": str(tmp_path),
             "USERPROFILE": str(tmp_path),
-            "SKYDIVE_MEMORY_KEY": "lane-c-jitter-bench-key-32bytes!",
+            "STARDIVE_MEMORY_KEY": "lane-c-jitter-bench-key-32bytes!",
             "JITTER_API_KEY": key,
             "https_proxy": f"http://fixture:{password}@127.0.0.1:9",
         },

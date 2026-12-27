@@ -25,10 +25,10 @@ from PIL import Image
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.audio import VADUtterance
-from freefall.skydive.fast_lane import FastLanePlan, match_fast_lane, plan_fast_lane
-from freefall.skydive.pointer_trail import (
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.audio import VADUtterance
+from freefall.stardive.fast_lane import FastLanePlan, match_fast_lane, plan_fast_lane
+from freefall.stardive.pointer_trail import (
     AI_POINTER_SUPPRESS_RADIUS_PT,
     HUMAN_POINTER_WINDOW_S,
     HumanPointerTrail,

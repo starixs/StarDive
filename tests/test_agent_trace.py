@@ -20,7 +20,7 @@ from freefall.agent_trace import (
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
 
 
 def _jpeg(w: int = 1280, h: int = 800, color=(230, 230, 230)) -> bytes:
@@ -118,7 +118,7 @@ class _InspectFakeWS:
 def test_format_and_sanitize_enforce_strict_allowlist():
     line = format_agent_trace(
         ts="2026-12-25T06:35:12Z",
-        agent="skydive",
+        agent="stardive",
         sid="a1b2c3d4",
         turn=2,
         step=5,
@@ -148,16 +148,16 @@ def test_format_and_sanitize_enforce_strict_allowlist():
 
     # Tampered/untrusted lines must be rejected by sanitize_agent_trace_line.
     rejected = [
-        'agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step note="private text"',
-        "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step unknown=123",
-        "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step model=https://evil.example/v1",
-        "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step model=/var/private/secret",
-        "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step model=sk-proj-1234567890abcdef",
-        "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step verbs=click,pay_dana",
-        "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step err=DanaPasswordRejected",
-        "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step turn=notanint",
-        "agent.trace ts=2026-12-25T06:35:12Z agent=skydive ev=step agent=skydive",
-        "agent.trace ts=2026-12-25T06:35:12Z agent=skydive",
+        'agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step note="private text"',
+        "agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step unknown=123",
+        "agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step model=https://evil.example/v1",
+        "agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step model=/var/private/secret",
+        "agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step model=sk-proj-1234567890abcdef",
+        "agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step verbs=click,pay_dana",
+        "agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step err=DanaPasswordRejected",
+        "agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step turn=notanint",
+        "agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step agent=stardive",
+        "agent.trace ts=2026-12-25T06:35:12Z agent=stardive",
     ]
     for bad in rejected:
         assert sanitize_agent_trace_line(bad) is None, bad
@@ -343,7 +343,7 @@ def test_windows_diagnostic_report_includes_sanitized_service_traces(monkeypatch
     log_dir.mkdir(parents=True)
     valid_trace = format_agent_trace(
         ts="2026-12-25T06:40:00Z",
-        agent="skydive",
+        agent="stardive",
         sid="deadbeef",
         turn=1,
         step=2,
@@ -370,7 +370,7 @@ def test_windows_diagnostic_report_includes_sanitized_service_traces(monkeypatch
                 "brain listening on ws://127.0.0.1:8765/v1/session",
                 "private line with Dana and " + secret,
                 valid_trace,
-                'agent.trace ts=2026-12-25T06:40:01Z agent=skydive ev=step note="leaked"',
+                'agent.trace ts=2026-12-25T06:40:01Z agent=stardive ev=step note="leaked"',
                 f"ERROR provider refused key {secret}",
                 "task 3 done: Paid Dana 999 dollars",
             ]
@@ -450,7 +450,7 @@ def test_planner_brain_emits_sanitized_per_turn_and_end_traces():
 def test_agent_trace_preserves_ws_code_and_speaker_rejected_fields():
     err_line = format_agent_trace(
         ts="2026-12-26T05:00:00Z",
-        agent="skydive",
+        agent="stardive",
         sid="abcd1234",
         turn=1,
         step=1,
@@ -468,7 +468,7 @@ def test_agent_trace_preserves_ws_code_and_speaker_rejected_fields():
 
     spk_line = format_agent_trace(
         ts="2026-12-26T05:00:01Z",
-        agent="skydive",
+        agent="stardive",
         sid="abcd1234",
         ev="speaker_rejected",
         **{"in": "voice"},
@@ -485,9 +485,9 @@ def test_agent_trace_preserves_ws_code_and_speaker_rejected_fields():
     assert kept == [err_line, spk_line] and left == 0
 
     for bad in (
-        "agent.trace ts=2026-12-26T05:00:00Z agent=skydive ev=step code=abc",
-        "agent.trace ts=2026-12-26T05:00:00Z agent=skydive ev=speaker_rejected speaker_reason=secret",
-        "agent.trace ts=2026-12-26T05:00:00Z agent=skydive ev=speaker_rejected speaker_similarity=1.500",
+        "agent.trace ts=2026-12-26T05:00:00Z agent=stardive ev=step code=abc",
+        "agent.trace ts=2026-12-26T05:00:00Z agent=stardive ev=speaker_rejected speaker_reason=secret",
+        "agent.trace ts=2026-12-26T05:00:00Z agent=stardive ev=speaker_rejected speaker_similarity=1.500",
     ):
         assert sanitize_agent_trace_line(bad) is None, bad
 

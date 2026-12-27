@@ -35,14 +35,14 @@ from ..config import (
     LIVE_DEFAULT_MAX_TOKENS,
     LIVE_DEFAULT_MILESTONE_INTERVAL,
     LIVE_DEFAULT_STALL_LIMIT,
-    RAIXIS_SKYDIVE,
+    RAIXIS_STARDIVE,
     Config,
     split_spec,
 )
 from ..providers.base import ProviderError
 from freefall.redact import batch_redactor, error_text, redact_provider_text
-from ..skydive.adapters.base import ModelSessionAdapter
-from freefall.skydive.adapters.qwen_realtime import (
+from ..stardive.adapters.base import ModelSessionAdapter
+from freefall.stardive.adapters.qwen_realtime import (
     HostedError,
     QwenRealtimeAdapter,
     direct_error,
@@ -52,7 +52,7 @@ from freefall.skydive.adapters.qwen_realtime import (
     hosted_error_event_code,
     realtime_error_message,
 )
-from ..skydive.audio import (
+from ..stardive.audio import (
     CHUNK_BYTES,
     SAMPLE_RATE,
     SpectralSileroVAD,
@@ -61,8 +61,8 @@ from ..skydive.audio import (
     is_filler_transcript,
 )
 from ..server.action_approval import sensitive_intent as is_sensitive_intent
-from ..skydive.arbiter import matches_option
-from freefall.skydive.context import (
+from ..stardive.arbiter import matches_option
+from freefall.stardive.context import (
     CHECKPOINT_VFS_PATH,
     DEFAULT_SYSTEM_PROMPT,
     ColdMemoryStore,
@@ -79,7 +79,7 @@ from freefall.skydive.context import (
     sanitize_memory_text,
     workspace_scope_key,
 )
-from ..skydive.dsl import (
+from ..stardive.dsl import (
     OVERLAY_VERBS,
     ActionCommand,
     DSLStreamParser,
@@ -90,26 +90,26 @@ from ..skydive.dsl import (
     plain_reply,
     resolve_overlay_color,
 )
-from ..skydive.fast_lane import match_fast_lane, plan_fast_lane
-from ..skydive.flywheel import FlywheelRecorder
-from ..skydive.intent import is_readonly_intent
-from ..skydive.memory_policy import (
+from ..stardive.fast_lane import match_fast_lane, plan_fast_lane
+from ..stardive.flywheel import FlywheelRecorder
+from ..stardive.intent import is_readonly_intent
+from ..stardive.memory_policy import (
     open_managed_cold_store,
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
-from ..skydive.pointer_trail import HumanPointerTrail
-from ..skydive.private_replay import PrivateReplay
-from ..skydive.progress import TaskProgress
+from ..stardive.pointer_trail import HumanPointerTrail
+from ..stardive.private_replay import PrivateReplay
+from ..stardive.progress import TaskProgress
 from freefall.ui_surface import (
     CAP_UI_SURFACE,
     SurfaceValidationError,
     normalize_ui_tool_args,
     validate_surface_payload,
 )
-from ..skydive.readonly_guard import evaluate_readonly_dispatch
-from ..skydive.roi_guard import check_frame_roi_mutation
-from ..skydive.vision import (
+from ..stardive.readonly_guard import evaluate_readonly_dispatch
+from ..stardive.roi_guard import check_frame_roi_mutation
+from ..stardive.vision import (
     CRUISE_TOKEN_BUDGET,
     INSPECT_CAPTURE_MAX_EDGE,
     INSPECT_REALTIME_TOKEN_BUDGET,
@@ -131,7 +131,7 @@ from ..skydive.vision import (
 )
 from ..types import Frame
 from ..audio.mic_calibration import AudioEvalLog
-from ..skydive.audio_gate import AudioGate
+from ..stardive.audio_gate import AudioGate
 from .qwen_duplex import QwenDuplex
 from .speaker_lock import SpeakerExecutionLock
 from .agent import offers_open, windows_desktop_open
@@ -338,7 +338,7 @@ def dsl_to_stardive_line(
     origin_x: int = 0,
     origin_y: int = 0,
 ) -> str | None:
-    """Translate a normalized 0-1000 Skydive DSL command into a StarDive line command."""
+    """Translate a normalized 0-1000 StarDive DSL command into a line command."""
     v = cmd.verb
 
     def px(x_norm: int) -> int:
@@ -756,11 +756,11 @@ class QwenDirectLiveAgent:
 
     Architectural boundary:
     - Live WebSocket sessions (`session.py`) mount `QwenDirectLiveAgent` for the
-      Qwen/Skydive path while leaving Doubao `SeedRealtimeAgent` untouched.
+      Qwen/StarDive path while leaving Doubao `SeedRealtimeAgent` untouched.
     - All core runtime primitives (`ContextManager`/`ColdMemoryStore` 4-table
       SQLite WAL, `DSLStreamParser`, `FlywheelRecorder`, `TileDiffDetector`,
       `SpectralSileroVAD`, `QwenRealtimeAdapter`) are shared directly from
-      `freefall.skydive`; `SkydiveRuntime` remains the standalone/eval runner.
+      `freefall.stardive`; `StarDiveRuntime` remains the standalone/eval runner.
     """
 
     rate = 24_000  # StarDive clients stream 24 kHz mono PCM16
@@ -837,7 +837,7 @@ class QwenDirectLiveAgent:
 
         _, model = split_spec(spec)
         self.model = model or DEFAULT_MODEL
-        hosted = spec == RAIXIS_SKYDIVE
+        hosted = spec == RAIXIS_STARDIVE
         if not hosted and raixis_auth.is_official_build():
             raise ProviderError(raixis_auth.RAIXIS_ONLY_ERROR)
         self.adapter: ModelSessionAdapter
@@ -885,7 +885,7 @@ class QwenDirectLiveAgent:
         # A hosted session never inherits developer capture or storage settings.
         self._hosted = hosted
         self._explicit_db = (
-            db_path if db_path is not None else (None if hosted else os.environ.get("STARDIVE_SKYDIVE_DB"))
+            db_path if db_path is not None else (None if hosted else os.environ.get("STARDIVE_MEMORY_DB"))
         )
         self._explicit_scope_key = scope_key
         self._encrypt_memory_flag = encrypt_memory
@@ -1401,7 +1401,7 @@ class QwenDirectLiveAgent:
         if self._closed:
             raise asyncio.CancelledError("agent closed")
         if self._vision_executor is None:
-            self._vision_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="skydive-vision")
+            self._vision_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stardive-vision")
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._vision_executor, partial(fn, *args, **kwargs))
 
@@ -1431,7 +1431,7 @@ class QwenDirectLiveAgent:
 
     def _emit_diag_trace(self, **fields: Any) -> None:
         with suppress(Exception):
-            emit_agent_trace(agent="skydive", sid=self._trace_sid, **fields)
+            emit_agent_trace(agent="stardive", sid=self._trace_sid, **fields)
 
     async def _drain_writes(self) -> None:
         """One store operation in flight per session, including during shutdown."""
@@ -4313,11 +4313,11 @@ class QwenDirectLiveAgent:
                     )
                     if self.replay:
                         self.replay.detail("interruption", reason=type(exc).__name__)
-                    hosted_fatal_status = fatal_hosted_status(exc) if self.spec == RAIXIS_SKYDIVE else None
-                    is_hosted_error = self.spec == RAIXIS_SKYDIVE and (
+                    hosted_fatal_status = fatal_hosted_status(exc) if self.spec == RAIXIS_STARDIVE else None
+                    is_hosted_error = self.spec == RAIXIS_STARDIVE and (
                         isinstance(exc, HostedError) or hosted_fatal_status is not None
                     )
-                    if self.spec == RAIXIS_SKYDIVE:
+                    if self.spec == RAIXIS_STARDIVE:
                         hosted_msg = hosted_error(exc)
                         message = (
                             hosted_msg
@@ -4463,7 +4463,7 @@ class QwenDirectLiveAgent:
                     )
                     fatal_tel_status = fatal_telemetry_status(tel.error) if self._hosted else None
                     if control != "failed":
-                        err_msg = realtime_error_message(tel.error, hosted=(self.spec == RAIXIS_SKYDIVE))
+                        err_msg = realtime_error_message(tel.error, hosted=(self.spec == RAIXIS_STARDIVE))
                         if can_save_ckpt:
                             self._checkpoint_paused = True
                             self._pending_ask_options = ["继续"]

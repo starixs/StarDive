@@ -28,11 +28,11 @@ from freefall.audio.speaker_profile import (  # noqa: E402
     cleanup_legacy_windows_profiles,
     has_legacy_windows_profile,
 )
-from freefall.config import Config, RAIXIS_SEED, RAIXIS_SKYDIVE  # noqa: E402
+from freefall.config import Config, RAIXIS_SEED, RAIXIS_STARDIVE  # noqa: E402
 from freefall.live.speaker_lock import SpeakerExecutionLock  # noqa: E402
 from freefall.server import session as session_mod  # noqa: E402
-from freefall.skydive.audio_gate import AudioGate  # noqa: E402
-from freefall.skydive.eou import EOUController, EOUState, evaluate_semantic_closure  # noqa: E402
+from freefall.stardive.audio_gate import AudioGate  # noqa: E402
+from freefall.stardive.eou import EOUController, EOUState, evaluate_semantic_closure  # noqa: E402
 
 OWNER, OTHER = np.eye(emb.DIM, dtype=np.float32)[:2]
 ROOT = Path(__file__).resolve().parents[1]
@@ -163,7 +163,7 @@ def test_windows_speaker_encoder_hot_reloads_dpapi_changes(tmp_path, monkeypatch
 
 def test_windows_voice_filter_strict_vad_and_owner_check(tmp_path, monkeypatch):
     # 1. Missing FireRedVAD fails closed (zero degradation).
-    monkeypatch.setenv("SKYDIVE_FIRERED_VAD_DIR", str(tmp_path / "missing"))
+    monkeypatch.setenv("STARDIVE_FIRERED_VAD_DIR", str(tmp_path / "missing"))
     monkeypatch.setattr(emb, "bundled_vad_dirs", lambda: [tmp_path / "no-bundled"])
     pcm24k = b"\x00\x20" * 24000  # 1 second @ 24 kHz
     with pytest.raises(SpeakerProfileError, match="FireRedVAD"):
@@ -269,7 +269,7 @@ def test_windows_ws_eou_speculation_respects_speaker_lock(monkeypatch, tmp_path)
             return None
 
     async def run():
-        cfg = Config(provider=RAIXIS_SEED, live_provider=RAIXIS_SKYDIVE, decider="local", stt="none")
+        cfg = Config(provider=RAIXIS_SEED, live_provider=RAIXIS_STARDIVE, decider="local", stt="none")
         cfg.data_dir = str(tmp_path)
         s = session_mod.Session(cfg, _FakeWS())
         s.owner = True
@@ -281,7 +281,7 @@ def test_windows_ws_eou_speculation_respects_speaker_lock(monkeypatch, tmp_path)
         s.windows_speaker_store = store
 
         peer = Peer()
-        monkeypatch.setattr("freefall.skydive.adapters.qwen_realtime.ws_connect", AsyncMock(return_value=peer))
+        monkeypatch.setattr("freefall.stardive.adapters.qwen_realtime.ws_connect", AsyncMock(return_value=peer))
         monkeypatch.setattr(
             session_mod.Session,
             "_make_windows_audio_gate",
@@ -291,7 +291,7 @@ def test_windows_ws_eou_speculation_respects_speaker_lock(monkeypatch, tmp_path)
                 allow_fallback=False,
             ),
         )
-        await s.live_start(RAIXIS_SKYDIVE, speak=False)
+        await s.live_start(RAIXIS_STARDIVE, speak=False)
         try:
             duplex = s.live.duplex
             assert duplex.eou_default_silence_ms == 450

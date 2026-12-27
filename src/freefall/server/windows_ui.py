@@ -291,11 +291,11 @@ async def _submit_live_text(session, text: str) -> None:
     live = getattr(session, "live", None)
     if live is not None and hasattr(live, "submit_text") and live.submit_text(text):
         return
-    from ..config import RAIXIS_SKYDIVE
+    from ..config import RAIXIS_STARDIVE
 
     spec = _paused_live_spec
     try:
-        if spec and (spec == RAIXIS_SKYDIVE or spec.startswith("qwen-direct:")):
+        if spec and (spec == RAIXIS_STARDIVE or spec.startswith("qwen-direct:")):
             job = await session.start_qwen_text(text, spec)
             if _windows_muted_with_task:
                 _watch_detached_job(session, job)

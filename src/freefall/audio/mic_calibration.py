@@ -17,7 +17,7 @@ from pathlib import Path
 from statistics import median
 from typing import Literal, get_args
 
-from freefall.skydive.audio import pcm_rms, pcm_zcr
+from freefall.stardive.audio import pcm_rms, pcm_zcr
 
 SensitivityMode = Literal["quiet", "auto", "nearfield"]
 IsolationGrade = Literal["high_nearfield", "moderate", "farfield_overlap"]

@@ -23,10 +23,10 @@ from freefall.live.qwen_direct import (
 )
 from freefall.server.dispatch import _copy_view_changed
 from freefall.server.session import Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.dsl import ActionCommand, parse_dsl_line
-from freefall.skydive.progress import TaskProgress
-from freefall.skydive.vision import TileDiffDetector, remap_dsl_command_from_crop
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.dsl import ActionCommand, parse_dsl_line
+from freefall.stardive.progress import TaskProgress
+from freefall.stardive.vision import TileDiffDetector, remap_dsl_command_from_crop
 from freefall.types import Frame
 
 HEADER = struct.Struct(">BdI")

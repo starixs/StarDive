@@ -7,9 +7,9 @@ import asyncio
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import Session
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.context import ColdMemoryStore
-from freefall.skydive.memory_policy import MANAGED_DB_FILENAME, upgrade_context_to_managed_disk
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.context import ColdMemoryStore
+from freefall.stardive.memory_policy import MANAGED_DB_FILENAME, upgrade_context_to_managed_disk
 
 
 class _FakeWS:
