@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import os
 import Testing
 @testable import FreefallClient
 import FreefallCore
@@ -244,9 +245,13 @@ import FreefallCore
         }
         let out = ex.execute(click, mapping: map, directPixels: true)
         #expect(out.ok && out.via == "ax-press" && presses == 1 && poster.log.isEmpty)
+        #expect(out.observed == ["pid": String(target.pid), "ax_code": "0", "ax_result": "success"])
         result = .cannotComplete
         let uncertain = ex.execute(click, mapping: map, directPixels: true)
         #expect(!uncertain.ok && presses == 2 && poster.log.isEmpty)
+        #expect(uncertain.error == "press_unverified" && uncertain.via == "ax-press")
+        #expect(uncertain.observed == ["pid": String(target.pid), "ax_code": String(result.rawValue),
+                                       "ax_result": "cannot_complete"])
         pid -= 1
         #expect(ex.execute(click, mapping: map, directPixels: true).error == "stale_target")
         pid = target.pid
@@ -259,13 +264,75 @@ import FreefallCore
         #expect(presses == 2 && poster.log.isEmpty)
         enabled = true
         result = .actionUnsupported
-        #expect(ex.execute(click, mapping: map, directPixels: true).via == "pid-events")
+        let fallback = ex.execute(click, mapping: map, directPixels: true)
+        #expect(fallback.via == "pid-events" && fallback.observed == ["pid": String(target.pid)])
         #expect(presses == 3 && poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
         #expect(poster.log.allSatisfy { $0.1 == .process(target.pid) })
         poster.clear()
         ex.pixelHit = { _, _ in alive = false; return nil }
         #expect(ex.execute(click, mapping: map, directPixels: true).error == "stale_target")
         #expect(poster.log.isEmpty)
+    }
+
+    @Test func coordinatePressEffectBeforeErrorIsNeverReplayedAndTimingExcludesSummary() throws {
+        let nanos = OSAllocatedUnfairLock(initialState: UInt64(2_000_000_000))
+        let clock = SessionClock(startNanos: 0, uptimeNanos: { nanos.withLock { $0 } })
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster, clock: clock)
+        ex.lastPID = 123456
+        var logs: [String] = []
+        ex.logAXPress = { logs.append($0) }
+        var effects = 0
+        var summaries = 0
+        let target = Executor.AXClickCandidate(
+            pid: 123456, role: "AXButton",
+            frame: { CGRect(x: 100, y: 60, width: 80, height: 40) },
+            enabled: { true }, canPress: { true },
+            summary: {
+                summaries += 1
+                nanos.withLock { $0 += 40_000_000 }
+                return ["title": "synthetic label", "ax_code": "0", "ax_result": "success"]
+            },
+            press: {
+                effects += 1
+                nanos.withLock { $0 += 7_000_000 }
+                return .cannotComplete
+            })
+        let attempt = ex.resolveAXClick([target], planned: [], cursor: CGPoint(x: 120, y: 80))
+        let out = try #require(attempt)
+        let code = String(AXError.cannotComplete.rawValue)
+        #expect(!out.ok && out.error == "press_unverified" && out.postedAt == 2)
+        #expect(out.observedJSON == .object(["via": .string("ax-press"), "title": .string("synthetic label"),
+                                           "ax_code": .string(code), "ax_result": .string("cannot_complete")]))
+        #expect(logs == ["ax_press source=coordinate ax_code=\(code) duration_us=7000"])
+        #expect(effects == 1 && summaries == 1 && poster.log.isEmpty)
+    }
+
+    @Test func numberedPressRetainsFailureCodeWithoutReadingSummaryOrFallingBack() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        var presses = 0
+        var summaries = 0
+        for (result, label) in [(AXError.cannotComplete, "cannot_complete"), (.actionUnsupported, "unsupported"),
+                                (.invalidUIElement, "invalid_element"), (.apiDisabled, "api_disabled"), (.failure, "failure")] {
+            let out = ex.pressNumberedElement(at: .zero, press: {
+                presses += 1
+                return result
+            }, summary: {
+                summaries += 1
+                return ["role": "AXButton"]
+            })
+            #expect(!out.ok && out.error == "press_unverified" && out.postedAt != nil)
+            #expect(out.observedJSON == .object(["via": .string("ax-press"), "ax_code": .string(String(result.rawValue)),
+                                               "ax_result": .string(label)]))
+        }
+        #expect(presses == 5 && summaries == 0 && poster.log.isEmpty)
+        let ok = ex.pressNumberedElement(at: .zero, press: { .success }, summary: {
+            summaries += 1
+            return ["role": "AXButton"]
+        })
+        #expect(ok.ok && summaries == 1 && ok.via == "ax-press")
+        #expect(ok.observed == ["ax_code": "0", "ax_result": "success", "role": "AXButton"])
     }
 
     @Test func pixelHitClimbsPassiveLeafToEnclosingButtonOnly() {

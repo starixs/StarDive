@@ -1782,7 +1782,9 @@ class WireSink(Executor):
         trace = getattr(self, "voice_trace", None)
         if trace:
             trace("dispatch", verb=cmd.verb)
+        traced_at = None
         if step and step.trace:
+            traced_at = s.clock.now()
             step.trace("dispatch", frame_seq=item["frame_seq"], serial=s.serial)
         if step and step.record_command:
             step.record_command(item, None)
@@ -1806,7 +1808,15 @@ class WireSink(Executor):
             step.record_confirmation(item, reply)
         if step and step.trace:
             status = "unknown" if not reply else "dispatched" if reply.get("ok") is True else "failed"
-            step.trace("ack", status=status)
+            # The result can arrive before the waiting coroutine resumes. A
+            # failed receipt is useful for diagnostics, never a successful ACK.
+            fields = {}
+            observed = (reply or {}).get("observed")
+            if isinstance(observed, dict) and observed.get("via") == "ax-press":
+                fields.update(via="ax-press", **input_diagnostics(observed))
+                if isinstance(reply, CommandReceipt) and traced_at is not None:
+                    fields["receipt_ms"] = round((reply.received_at - traced_at) * 1000, 3)
+            step.trace("ack", status=status, **fields)
         if trace:
             trace("no_ack" if not reply else "ack" if reply.get("ok") is True else "rejected", verb=cmd.verb)
         timeline_mark(

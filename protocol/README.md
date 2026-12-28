@@ -76,6 +76,16 @@ through UI Automation and reports `ax_result: "insertion_verified"`
 only after reading the expected value back from the same field.
 Reject an invalid or expired reference without posting keystrokes.
 
+For a macOS click or element press completed through AXPress, the existing
+`observed` diagnostics can include `via` = `ax-press`, `ax_code` (signed
+decimal AXError string) and `ax_result` (a fixed label such as
+`cannot_complete`). Older clients can omit these two diagnostic fields.
+The client's `at` marks the call, not the later reply or a read-back.
+In particular, `-25204` can follow an action that already took effect.
+Keep the failed receipt separate from successful dispatch history.
+An unsupported coordinate press that falls back to events reports the
+final channel. No timeouts or client capabilities change.
+
 For a plain arrow key that requires a single window, the brain must first
 check for `input.single_window` in this session's capabilities. Only a Mac
 client capturing one app in Background mode advertises it. Set

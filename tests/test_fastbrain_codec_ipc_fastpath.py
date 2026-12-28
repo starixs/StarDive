@@ -608,3 +608,40 @@ def test_copy_view_accepts_static_aligned_cruise_after_inspect(meta, hi_size, cr
     )
     assert _copy_view_changed(hi, cruise_static) is False
     assert _copy_view_changed(hi, cruise_changed) is True
+
+
+@pytest.mark.parametrize("ok,code,label", [(False, "-25204", "cannot_complete"), (True, "0", "success")])
+def test_ax_press_trace_uses_arrival_time_even_for_negative_receipts(mac, monkeypatch, ok, code, label):
+    now = 0.0
+    monkeypatch.setattr(mac.clock, "now", lambda: now)
+    mac.media(packet(1))
+    mac.ring.newest().meta.update(meta_received=True, windows=1, scale=2)
+    events = []
+    step = LiveStep(mac.ring.newest(), mac.mode, trace=lambda kind, **fields: events.append((kind, fields)))
+
+    async def reply(raw):
+        nonlocal now
+        msg = json.loads(raw)
+        if msg["type"] == "computer.commands":
+            (cmd,) = msg["data"]["cmds"]
+            now = 0.101
+            observed = {"via": "ax-press", "ax_code": code, "ax_result": label, "title": "private", "pid": "12"}
+            result = {"cmd_id": cmd["cmd_id"], "ok": ok, "at": 1.5, "observed": observed}
+            if not ok:
+                result["error"] = "press_unverified"
+            await mac.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
+            now = 0.250
+
+    mac.ws.send.side_effect = reply
+    asyncio.run(mac.live_act(["click 120 100"], step=step))
+    assert [fields for kind, fields in events if kind == "ack"] == [
+        {
+            "status": "dispatched" if ok else "failed",
+            "via": "ax-press",
+            "ax_code": int(code),
+            "ax_result": label,
+            "receipt_ms": 101.0,
+        }
+    ]
+    assert step.acknowledged_at == (0.101 if ok else None)
+    assert len(mac.action_times) == int(ok)

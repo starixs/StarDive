@@ -202,29 +202,9 @@ extension Executor {
         let time = clock.now()
         guard !cancelled else { return refuse("stale_target", "row_changed", via: "ax-value") }
         let result = perform()
-        let label: String
-        switch result {
-        case .success: label = "success"
-        case .cannotComplete: label = "cannot_complete"
-        case .actionUnsupported: label = "unsupported"
-        case .invalidUIElement: label = "invalid_element"
-        case .apiDisabled: label = "api_disabled"
-        case .failure: label = "failure"
-        case .illegalArgument: label = "illegal_argument"
-        case .invalidUIElementObserver: label = "invalid_observer"
-        case .attributeUnsupported: label = "attribute_unsupported"
-        case .notificationUnsupported: label = "notification_unsupported"
-        case .notImplemented: label = "not_implemented"
-        case .notificationAlreadyRegistered: label = "notification_already_registered"
-        case .notificationNotRegistered: label = "notification_not_registered"
-        case .noValue: label = "no_value"
-        case .parameterizedAttributeUnsupported: label = "parameterized_attribute_unsupported"
-        case .notEnoughPrecision: label = "not_enough_precision"
-        @unknown default: label = "other"
-        }
         diagnostics["front"] = front ? "1" : "0"
         diagnostics["menu_state"] = "enabled"
-        diagnostics["ax_result"] = label
+        diagnostics["ax_result"] = result.pressResultLabel
         diagnostics["ax_code"] = String(result.rawValue)
         diagnostics["ax_action"] = "AXPressMenu"
         // Even an AX success needs fresh evidence in the original window.

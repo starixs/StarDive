@@ -4,6 +4,31 @@ import Carbon
 import Foundation
 import FreefallCore
 
+extension AXError {
+    /// The closed vocabulary accepted by the server's input diagnostics.
+    var pressResultLabel: String {
+        switch self {
+        case .success: return "success"
+        case .cannotComplete: return "cannot_complete"
+        case .actionUnsupported: return "unsupported"
+        case .invalidUIElement: return "invalid_element"
+        case .apiDisabled: return "api_disabled"
+        case .failure: return "failure"
+        case .illegalArgument: return "illegal_argument"
+        case .invalidUIElementObserver: return "invalid_observer"
+        case .attributeUnsupported: return "attribute_unsupported"
+        case .notificationUnsupported: return "notification_unsupported"
+        case .notImplemented: return "not_implemented"
+        case .notificationAlreadyRegistered: return "notification_already_registered"
+        case .notificationNotRegistered: return "notification_not_registered"
+        case .noValue: return "no_value"
+        case .parameterizedAttributeUnsupported: return "parameterized_attribute_unsupported"
+        case .notEnoughPrecision: return "not_enough_precision"
+        @unknown default: return "other"
+        }
+    }
+}
+
 /// What happened when one command ran.
 public struct ExecOutcome: Sendable {
     public var ok: Bool
@@ -117,6 +142,7 @@ public final class Executor {
     }
     /// Background mode tries AX before events. Off = always CGEventPostToPid.
     public var preferAX = true
+    var logAXPress: ((String) -> Void)?
     /// OS events actually posted (not planned), for proofs and tests.
     private var _postedCount = 0
     public private(set) var postedCount: Int {
@@ -427,6 +453,7 @@ public final class Executor {
         self.poster = resolvedPoster
         self.clock = clock
         let isLivePoster = resolvedPoster is CGEventPoster
+        if isLivePoster { logAXPress = { ClientLogs.log(.input, $0) } }
         let secureCheck: () -> Bool = isLivePoster ? { IsSecureEventInputEnabled() } : { false }
         self.frontmostBundleID = isLivePoster ? { Apps.frontmost?.bundleIdentifier } : { nil }
         self.isSecureInputEnabled = secureCheck
@@ -1286,6 +1313,44 @@ public final class Executor {
         return Executor.resolvePixelHitChain(pid: pid, point: point, chain: chain)
     }
 
+    private enum AXPressSource: String {
+        case pixel, coordinate, element
+    }
+
+    private struct AXPressAttempt {
+        let result: AXError
+        let postedAt: Double
+
+        func outcome(observed: [String: String], planned: [OSEvent] = [], cursor: CGPoint?) -> ExecOutcome {
+            var fields = observed
+            fields["ax_code"] = String(result.rawValue)
+            fields["ax_result"] = result.pressResultLabel
+            return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
+                               via: "ax-press", postedAt: postedAt, observed: fields,
+                               planned: planned, cursor: cursor)
+        }
+    }
+
+    /// Call once, immediately after the caller's final target check. Keep AX discovery and
+    /// any subsequent summary reads outside the native call's local timing interval.
+    private func performAXPress(_ source: AXPressSource, _ press: () -> AXError) -> AXPressAttempt {
+        let postedAt = clock.now()
+        let result = press()
+        // Keep the normal click path free of per-click log writes.
+        if result != .success, let logAXPress {
+            let elapsedUS = Int((clock.ms(since: postedAt) * 1000).rounded())
+            logAXPress("ax_press source=\(source.rawValue) ax_code=\(result.rawValue) duration_us=\(elapsedUS)")
+        }
+        return AXPressAttempt(result: result, postedAt: postedAt)
+    }
+
+    /// Numbered elements have no fallback after invoking AX, even on unsupported.
+    /// Only a successful press previously read a summary. Preserve that IPC boundary.
+    func pressNumberedElement(at center: CGPoint?, press: () -> AXError, summary: () -> [String: String]) -> ExecOutcome {
+        let attempt = performAXPress(.element, press)
+        return attempt.outcome(observed: attempt.result == .success ? summary() : [:], cursor: center)
+    }
+
     /// A live frame identifies an exact point. Never walk up to an ancestor
     /// or replace caret placement with field focus. Only nil permits fallback.
     private func axPixelClick(_ hit: PixelHit?, at point: CGPoint, target: ProcessIdentity, planned: [OSEvent]) -> ExecOutcome? {
@@ -1298,12 +1363,9 @@ public final class Executor {
         if let veto = activePreDispatchCheck?() {
             return ExecOutcome(ok: false, error: veto, via: "none", planned: planned, cursor: point)
         }
-        let t = clock.now()
-        let result = press()
-        if result == .actionUnsupported { return nil }
-        return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
-                           via: "ax-press", postedAt: t, observed: ["pid": String(target.pid)],
-                           planned: planned, cursor: point)
+        let attempt = performAXPress(.pixel, press)
+        if attempt.result == .actionUnsupported { return nil }
+        return attempt.outcome(observed: ["pid": String(target.pid)], planned: planned, cursor: point)
     }
 
     /// Passive leaf content inside a button/link/menu item whose hit may safely
@@ -1360,12 +1422,9 @@ public final class Executor {
                 if let veto = activePreDispatchCheck?() {
                     return ExecOutcome(ok: false, error: veto, via: "none", planned: planned, cursor: cursor)
                 }
-                let t = clock.now()
-                let result = n.press()
-                if result == .actionUnsupported { return nil }
-                return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
-                                   via: "ax-press", postedAt: t, observed: n.summary(),
-                                   planned: planned, cursor: cursor)
+                let attempt = performAXPress(.coordinate, n.press)
+                if attempt.result == .actionUnsupported { return nil }
+                return attempt.outcome(observed: n.summary(), planned: planned, cursor: cursor)
             }
             guard Self.passiveLeafRoles.contains(n.role) else { break }
         }
@@ -1992,10 +2051,9 @@ public final class Executor {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             } else if node.actions.contains(kAXPressAction) {
                 guard isCurrent(), !cancelled else { return fail("stale_target") }
-                guard node.perform(kAXPressAction) else {
-                    return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t, cursor: center)
-                }
-                return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
+                return pressNumberedElement(at: center, press: {
+                    AXUIElementPerformAction(node.element, kAXPressAction as CFString)
+                }, summary: { node.summary })
             }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
         case .focusElement:
