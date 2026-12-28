@@ -424,3 +424,37 @@ def test_manual_preview_predating_explicit_recall_is_discarded(monkeypatch):
             await a.close()
 
     asyncio.run(run())
+
+
+def test_text_resume_keeps_voice_floor_and_blocks_ancient_sqlite_leak(monkeypatch):
+    """Typing '继续' after an active voice task must keep voice_floor so ancient pre-task failures/compacted lines do not flood in."""
+
+    async def run():
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(manual_replies=["done 已继续完成\n"])
+        async with _native_live(monkeypatch, [peer], client=client) as (a, _, _, _):
+            # Seed pre-task stale history (step 75) and an active voice task starting after floor=929.
+            a.context._step_counter = 75
+            a.context.remember_failure("click", "click 450 18", "post_permission_denied", x_norm=450, y_norm=18)
+            a.context._compacted_summary = "ge\n- step 8: act=none | receipt=\n- step 75: act=click 450 18 | receipt=post_permission_denied"
+            a.context._step_counter = 929
+            a.context.begin_voice(continuing=False)
+            assert a.context.voice_floor == 929
+            a.context._step_counter = 930
+            a.context.record_user_intent("用计算器算 78+56-45", step_id=930)
+            a.context.remember_action("click 401 363", "dispatched_check_new_frame")
+            a._checkpoint_paused = True
+
+            await a._run_utterance(None, "继续", text_input=True)
+            assert a.context.voice_floor == 929
+            wire_dump = json.dumps(peer.sent, ensure_ascii=False)
+            assert "post_permission_denied" not in wire_dump
+            assert "450 18" not in wire_dump
+            assert "- step 8:" not in wire_dump
+            snap = a.context.live_snapshot(include_compacted=True, include_goal=True)
+            assert "post_permission_denied" not in snap
+            assert "450 18" not in snap
+            assert "- step 8:" not in snap
+            assert "[step 930] click 401 363" in snap
+
+    asyncio.run(run())

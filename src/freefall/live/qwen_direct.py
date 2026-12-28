@@ -3951,8 +3951,24 @@ class QwenDirectLiveAgent:
             if callable(update_prompt):
                 await update_prompt(base_prompt)
         if text_input:
-            self.context.voice_floor = None
-            self.context.retire_previous_items = False
+            if self.context.voice_floor is not None:
+                if references_history(user_note):
+                    self.context.voice_floor = None
+                    self.context.retire_previous_items = False
+                elif (
+                    is_checkpoint_resume_phrase(user_note)
+                    or self._checkpoint_paused
+                    or self._takeover_paused
+                    or self._pending_ask_options
+                ):
+                    # Preserve current task floor on text resume ("继续") so ancient SQLite history never floods in.
+                    self.context.retire_previous_items = False
+                else:
+                    # Brand-new unrelated text task: advance floor to isolate it from earlier tasks.
+                    self.context.voice_floor = self.context.step_count
+                    self.context.retire_previous_items = True
+            else:
+                self.context.retire_previous_items = False
             self._voice_question = ""
             display_request = self._display_route(user_note)
             display_readonly = bool(display_request is not None and display_request.read_only)
