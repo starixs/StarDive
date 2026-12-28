@@ -249,17 +249,26 @@ fn every_brain_example_parses() {
     let req_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 2048}});
     assert_eq!(
         BrainEvent::parse(&req_env.to_string()).unwrap(),
-        BrainEvent::FrameRequest(FrameRequest { max_edge: 2048, region: None })
+        BrainEvent::FrameRequest(FrameRequest {
+            max_edge: 2048,
+            region: None
+        })
     );
     let roi_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 1280, "region": [120, 380, 560, 340]}});
     assert_eq!(
         BrainEvent::parse(&roi_env.to_string()).unwrap(),
-        BrainEvent::FrameRequest(FrameRequest { max_edge: 1280, region: Some([120, 380, 560, 340]) })
+        BrainEvent::FrameRequest(FrameRequest {
+            max_edge: 1280,
+            region: Some([120, 380, 560, 340])
+        })
     );
     let fwd_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 2048, "reason": "small_text"}});
     assert_eq!(
         BrainEvent::parse(&fwd_env.to_string()).unwrap(),
-        BrainEvent::FrameRequest(FrameRequest { max_edge: 2048, region: None })
+        BrainEvent::FrameRequest(FrameRequest {
+            max_edge: 2048,
+            region: None
+        })
     );
     let bad_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {}});
     assert!(BrainEvent::parse(&bad_env.to_string()).is_err());

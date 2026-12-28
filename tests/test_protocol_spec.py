@@ -632,7 +632,16 @@ def test_frame_inspect_region_request_and_crop_region_meta_validate():
 
     req_valid = envelope("frame.request", {"max_edge": 1280, "region": [120, 380, 560, 340]})
     assert not errors(req_valid), errors(req_valid)
-    for bad_region in ([-1, 0, 100, 100], [0, 0, 1001, 100], [0, 0, 100], [0, 0, 100, 100, 1], [0.5, 0, 100, 100]):
+    for bad_region in (
+        [-1, 0, 100, 100],
+        [0, 0, 1001, 100],
+        [0, 0, 0, 0],
+        [100, 100, 0, 200],
+        [1000, 0, 100, 100],
+        [0, 0, 100],
+        [0, 0, 100, 100, 1],
+        [0.5, 0, 100, 100],
+    ):
         assert errors(envelope("frame.request", {"max_edge": 1280, "region": bad_region})), bad_region
 
     meta_valid = envelope(
@@ -640,5 +649,13 @@ def test_frame_inspect_region_request_and_crop_region_meta_validate():
         {"seq": 19, "width": 992, "height": 640, "display": 1, "scale": 2, "crop_region": [121.0, 383.5, 589.5, 325.9]},
     )
     assert not errors(meta_valid), errors(meta_valid)
-    for bad_crop in ([-0.1, 0, 100, 100], [0, 0, 1000.5, 100], [0, 0, 100], [0, 0, 100, 100, 1]):
+    for bad_crop in (
+        [-0.1, 0, 100, 100],
+        [0, 0, 1000.5, 100],
+        [0, 0, 0, 0],
+        [1000, 0, 100, 100],
+        [100, 100, 0, 50],
+        [0, 0, 100],
+        [0, 0, 100, 100, 1],
+    ):
         assert errors(envelope("media.frame.meta", {"seq": 19, "crop_region": bad_crop})), bad_crop

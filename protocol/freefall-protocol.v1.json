@@ -393,8 +393,14 @@
           "type": "array",
           "minItems": 4,
           "maxItems": 4,
+          "prefixItems": [
+            {"type": "number", "minimum": 0, "exclusiveMaximum": 1000},
+            {"type": "number", "minimum": 0, "exclusiveMaximum": 1000},
+            {"type": "number", "exclusiveMinimum": 0, "maximum": 1000},
+            {"type": "number", "exclusiveMinimum": 0, "maximum": 1000}
+          ],
           "items": {"type": "number", "minimum": 0, "maximum": 1000},
-          "description": "Exact [x, y, w, h] sub-region on the 0..1000 normalized grid of the shared display or target app actually captured for an on-demand native ROI frame (frame.inspect.region). Authoritative source of truth for remapping crop-local coordinates back to full-surface coordinates; omitted on full-surface frames."
+          "description": "Exact [x, y, w, h] sub-region on the 0..1000 normalized grid of the shared display or target app actually captured for an on-demand native ROI frame (frame.inspect.region). Authoritative source of truth for remapping crop-local coordinates back to full-surface coordinates (x+w and y+h clamp within 1000, tolerating floating-point rounding); omitted on full-surface frames."
         }
       },
       "examples": [{"seq": 17, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": []}, {"seq": 18, "width": 1280, "height": 800, "display": 1, "scale": 2, "changed_rect": [], "captured": 12.483, "mapping_floor": 3, "tile_grid": "AAAA", "tile_diff_ratio": 0.03125, "tile_rgb_diff_ratio": 0.046875, "diff_tiles": [[34, 142, 210, 14, 36]], "diff_tile_overflow": false}, {"seq": 19, "width": 992, "height": 640, "display": 1, "scale": 2, "crop_region": [121.0, 383.5, 589.5, 325.9]}]
@@ -764,8 +770,14 @@
           "type": "array",
           "minItems": 4,
           "maxItems": 4,
+          "prefixItems": [
+            {"type": "integer", "minimum": 0, "maximum": 999},
+            {"type": "integer", "minimum": 0, "maximum": 999},
+            {"type": "integer", "minimum": 1, "maximum": 1000},
+            {"type": "integer", "minimum": 1, "maximum": 1000}
+          ],
           "items": {"type": "integer", "minimum": 0, "maximum": 1000},
-          "description": "Optional [x, y, w, h] sub-region on the 0..1000 normalized grid of the shared display or target app for native physical-pixel ROI capture."
+          "description": "Optional [x, y, w, h] sub-region on the 0..1000 normalized grid of the shared display or target app for native physical-pixel ROI capture (clients clamp x+w and y+h to 1000 and never widen beyond the shared surface)."
         }
       },
       "examples": [{"max_edge": 2048}, {"max_edge": 1280, "region": [120, 380, 560, 340]}]
