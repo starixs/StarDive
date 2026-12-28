@@ -546,6 +546,8 @@ def test_language_follows_the_user(monkeypatch):
 def test_dmg_brain_stages_bundled_speech_model(files, monkeypatch, tmp_path):
     import sys
 
+    from freefall.audio import speaker_embedding
+
     root = Path(__file__).parents[1]
     sys.path.insert(0, str(root / "scripts"))
     try:
@@ -562,6 +564,17 @@ def test_dmg_brain_stages_bundled_speech_model(files, monkeypatch, tmp_path):
     for name, content in files.items():
         (seed / name).write_bytes(content)
 
+    # FireRed is staged independently of the speech catalog. Use the same
+    # checksum and copy path as the installer without depending on host models.
+    vad = speaker_embedding
+    vad_files = {vad.FIRERED: b"offline-test-vad", vad.CMVN: b"{}"}
+    vad_seed = cache / "models" / vad.BUNDLED_FIRERED_DIR
+    vad_seed.mkdir()
+    for name, content in vad_files.items():
+        (vad_seed / name).write_bytes(content)
+        monkeypatch.setitem(vad.MODELS, name, (hashlib.sha256(content).hexdigest(), vad.MODELS[name][1]))
+    monkeypatch.setattr(vad, "model_urls", lambda name: pytest.fail(f"unexpected download of {name}"))
+
     brain = tmp_path / "StarDive.app" / "Contents" / "Resources" / "brain"
     brain.mkdir(parents=True)
     report = tmp_path / "models.json"
@@ -572,3 +585,10 @@ def test_dmg_brain_stages_bundled_speech_model(files, monkeypatch, tmp_path):
     assert len(speech_rows) == 1
     dest = brain / "models" / bundled_model.folder
     assert all((dest / name).read_bytes() == content for name, content in files.items())
+    (vad_row,) = [row for row in rows if row["spec"] == "firered-vad:v1"]
+    assert vad_row["folder"] == vad.BUNDLED_FIRERED_DIR
+    assert vad_row["files"] == [
+        {"name": name, "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+        for name, content in vad_files.items()
+    ]
+    assert all((brain / "models" / vad_row["folder"] / name).read_bytes() == data for name, data in vad_files.items())

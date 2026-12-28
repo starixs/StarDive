@@ -6143,8 +6143,12 @@ class QwenDirectLiveAgent:
                 step_no_visual_change = bool(executed) and (
                     any("->dispatched_no_visual_change" in entry for entry in executed) and not step_pixel_changed
                 )
+                # Only a crop or a future native inspection can reuse this
+                # focus. Discard unusable hints without decoding two JPEGs on
+                # the event loop after a full-screen action.
                 step_hard_reset = (
-                    verdict.is_cycle
+                    (not step_crop_active and not self._can_native_roi())
+                    or verdict.is_cycle
                     or bool(verdict.watchdog_hint)
                     or progress._pending_inspect is not None
                     or (last_action is not None and last_action.verb == "open")
