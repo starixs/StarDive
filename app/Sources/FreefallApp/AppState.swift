@@ -1264,6 +1264,7 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var showGuide: () -> Void = {}
     var showFeedback: (UserFeedback.Context) -> Void = { _ in }
     @Published var feedbackContext = UserFeedback.Context(source: .menuBar)
     @Published var feedbackSubmitting = false
@@ -2139,12 +2140,13 @@ final class AppState: ObservableObject {
         connect()
     }
 
-    func acceptDisclosure() {
+    func acceptDisclosure(connectIfNeeded: Bool = true) {
         let wanted = needsDisclosure  // something tried to connect before
         let liveWanted = wantsLive
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
+        guard connectIfNeeded else { return }
         if !firstLook && demo != .running {
             reportActivationFunnel("share_selected", mode: mode.rawValue)
         }

@@ -41,7 +41,7 @@
 
 账号页可以在浏览器登录、取消登录、刷新积分和打开充值页面。官方版显示欠费或积分不足时，从浏览器切回设置窗口会自动查询余额，也可以在提示旁点击「刷新余额」。欠费清零且可用积分大于 0 后，提示自动消失。网络异常时保留上次余额，可稍后重试。
 
-检查更新时图形版核对独立的 Windows EXE 签名清单，后台热更新仍使用公共更新源。
+检查更新时图形版仅核对独立的 Windows EXE 签名清单（`stardive/windows/`），不跨通道拉取主线后台热更新源。
 锐识在起音时暂停派发，核对有效转写后才中断原任务。用户停止和键鼠接管保持独立。
 
 「模型与语音 → 语音 → 个人声纹」由单次录音与连续语音统一共用，默认关闭。首次使用前先校验本机模型，仅在缺失或校验失败时提示下载。点击「下载模型」后显示实际下载量与进度，校验通过后再点击「开始录制」开启麦克风。再次录制直接复用已校验的模型。声纹模型 `ERes2NetV2`（68.1 MB）保存到用户目录的 `models/speaker-eres2netv2-v1`，校验值在 `src/freefall/audio/speaker_embedding.py`；流式人声检测由安装包内置的 `FireRedVAD`（`brain/models/firered-vad/`）在本地运行，零降级。
@@ -134,7 +134,7 @@ $out = 'dist/StarDive-Windows'
 
 脚本默认构建未签名的自编译版，`-Profile release` 只决定优化级别。官方发布流程在构建前设置 `$env:STARDIVE_EDITION = 'official'`，将版本写入桌面程序和内置 Python 服务。运行时不能通过环境变量切换版本。
 
-脚本从 `pyproject.toml` 读取版本。未指定 `-Brain` 时，优先使用 `clients/windows/packaging/out/stage/brain` 下已有的内嵌 Python 运行时，缺失时自动准备。构建会下载并校验缺少的说话人和人声检测模型。也可用 `-SpeakerModels` 指定包含模型和许可证的目录。
+脚本默认从 `clients/windows-app/src-tauri/Cargo.toml` 读取 Windows 桌面版本号（可通过 `-Version` 覆盖）。未指定 `-Brain` 时，优先使用 `clients/windows/packaging/out/stage/brain` 下已有的内嵌 Python 运行时，缺失时自动准备。构建会下载并校验缺少的说话人和人声检测模型。也可用 `-SpeakerModels` 指定包含模型和许可证的目录。
 
 构建完成后，在同一 PowerShell 窗口运行离线检查。
 

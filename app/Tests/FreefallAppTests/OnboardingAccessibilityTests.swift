@@ -89,15 +89,17 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
 
 /// What each screen must give VoiceOver, controls and text.
 let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
-    .agent: ["第 1 步，共 2 步，模型与接入方式", "接入方式，自有密钥或本地模型", "接入方式，锐识账号（可选）", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
-    .share: ["第 2 步，共 2 步，权限与共享范围", "StarDive 会把所选画面", "共享: 整个屏幕", "共享: 仅一个应用",
-             "\(ControlPermission.chineseName())，已授权", "屏幕录制，未授权", "麦克风，未授权", "返回", "同意并完成"],
+    .agent: ["第 1 步，共 3 步，模型与接入方式", "接入方式，自有密钥或本地模型", "接入方式，锐识账号（可选）", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
+    .share: ["第 2 步，共 3 步，权限与共享范围", "StarDive 会把所选画面", "共享: 整个屏幕", "共享: 仅一个应用",
+             "\(ControlPermission.chineseName())，已授权", "屏幕录制，未授权", "麦克风，未授权", "返回", "同意并继续"],
+    .practice: ["第 3 步，共 3 步，使用指南", "不说话或离开", "先别碰鼠标", "常用快捷键", "返回", "开始使用"],
 ] : [
-    .agent: ["Step 1 of 2: Model & connection", "Connection: API key or local model", "Connection: Raixis account (optional)", "Signed in on this Mac", "Use ChatGPT", "Check again",
+    .agent: ["Step 1 of 3: Model & connection", "Connection: API key or local model", "Connection: Raixis account (optional)", "Signed in on this Mac", "Use ChatGPT", "Check again",
              "Configure manually", "Use offline demo model", "Continue"],
-    .share: ["Step 2 of 2: Permissions & sharing", "StarDive sends your screen",
+    .share: ["Step 2 of 3: Permissions & sharing", "StarDive sends your screen",
              "Share: Whole screen", "Share: Private mode: one app", "\(ControlPermission.name()): allowed",
-             "Screen Recording: not allowed yet", "Microphone: not allowed yet", "Back", "Agree and finish"],
+             "Screen Recording: not allowed yet", "Microphone: not allowed yet", "Back", "Agree and continue"],
+    .practice: ["Step 3 of 3: Quick guide", "Mute", "Hands off the mouse", "Essential shortcuts", "Back", "Start using StarDive"],
 ]
 
 @MainActor
@@ -138,7 +140,8 @@ let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
         let entries = await spoken(step, state)
         let labels = entries.map(\.label)
         #expect(entries.contains { $0.control }, "\(step.name): no controls")
-        for want in expectedLabels[step == .agent ? .agent : .share] ?? [] {
+        let expectedKey: OnboardingStep = step == .agent ? .agent : (step == .practice ? .practice : .share)
+        for want in expectedLabels[expectedKey] ?? [] {
             #expect(labels.contains { $0.contains(want) }, "\(step.name): nothing labelled \"\(want)\"")
         }
         for e in entries {
@@ -227,7 +230,14 @@ let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
     view.primary()
     #expect(!state.disclosureAccepted && !state.onboarded && finished == 0)
     state.keyIsSaved = { _ in true }
-    view.primary()
+    let afterShare = view.primary()
+    #expect(state.disclosureAccepted && !state.onboarded && finished == 0)
+    #expect(afterShare.step == .practice && !afterShare.finished)
+    let guideView = OnboardingView(state: state, flow: afterShare, previewGrants: [false, false, false]) {
+        finished += 1
+    }
+    let afterGuide = guideView.primary()
+    #expect(afterGuide.finished)
     #expect(state.disclosureAccepted && state.onboarded && finished == 1)
     #expect(state.onboardingResumeStep == nil)
     #expect(state.session == nil && !state.brain.running)
