@@ -187,6 +187,9 @@ class ReplayLockState:
         self._lines: set[str] = set()
         self._norm_keys: set[str] = set()
         self._unconfirmed: str = ""
+        # This stops other writes too, including commands with different
+        # coordinates or verbs. Observation cannot resolve a lost press.
+        self.writes_blocked = False
 
     @property
     def unconfirmed(self) -> str:
@@ -221,6 +224,7 @@ class ReplayLockState:
         self._lines.clear()
         self._norm_keys.clear()
         self._unconfirmed = ""
+        self.writes_blocked = False
 
 
 _MAX_TRACE_MS = 999_999_999

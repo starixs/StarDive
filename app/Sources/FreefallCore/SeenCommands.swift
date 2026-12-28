@@ -1,31 +1,66 @@
 import Foundation
 
-/// The command ids this client has taken in this session, so a command the
-/// brain's message delivers again (a resent envelope after a reconnect, the
-/// same batch twice) never runs a second time. Ids restart with each session
-/// (`c_000000000001` again), so the set is cleared when a session starts.
-/// Bounded: the oldest ids are forgotten first.
+/// Session-local command IDs. Outstanding work cannot age out before its
+/// receipt. Traffic on the ordinary FIFO cannot evict an uncertain press.
 public struct SeenCommands: Sendable {
     public let capacity: Int
-    private var ids = Set<String>()
-    private var order: [String] = []
+    private var pending = Set<String>()
+    private var completed = History()
+    private var uncertain = History()
     public private(set) var repeats = 0
 
     public init(capacity: Int = 512) { self.capacity = max(1, capacity) }
 
-    /// True the first time an id is seen; false for a repeat.
-    public mutating func take(_ id: String) -> Bool {
-        guard ids.insert(id).inserted else {
-            repeats += 1
-            return false
+    /// O(1) eviction even while draining a long cancelled batch.
+    private struct History: Sendable {
+        var ids = Set<String>()
+        var order: [String] = []
+        var oldest = 0
+
+        mutating func insert(_ id: String, capacity: Int) {
+            guard ids.insert(id).inserted else { return }
+            if order.count == capacity {
+                ids.remove(order[oldest])
+                order[oldest] = id
+                oldest = (oldest + 1) % capacity
+            } else {
+                order.append(id)
+            }
         }
-        order.append(id)
-        if order.count > capacity { ids.remove(order.removeFirst()) }
+    }
+
+    /// Use for commands whose disposition is known at admission.
+    public mutating func take(_ id: String) -> Bool {
+        guard reserve(id) else { return false }
+        finish(id)
         return true
     }
 
+    /// Keep one ID per queued or executing command until finish or halt.
+    public mutating func reserve(_ id: String) -> Bool {
+        guard !completed.ids.contains(id), !uncertain.ids.contains(id), pending.insert(id).inserted else {
+            repeats += 1
+            return false
+        }
+        return true
+    }
+
+    public mutating func finish(_ id: String, uncertainPress: Bool = false) {
+        pending.remove(id)
+        if pending.isEmpty && pending.capacity > capacity { pending.removeAll() }
+        if uncertainPress {
+            uncertain.insert(id, capacity: capacity)
+        } else {
+            completed.insert(id, capacity: capacity)
+        }
+    }
+
+    public func isUncertainPress(_ id: String) -> Bool { uncertain.ids.contains(id) }
+
+    /// IDs restart at one only on a new session, never on input takeover.
     public mutating func reset() {
-        ids.removeAll()
-        order.removeAll()
+        pending.removeAll()
+        completed = History()
+        uncertain = History()
     }
 }

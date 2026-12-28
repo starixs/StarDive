@@ -517,6 +517,8 @@ def _failure_reply_message(rcpt: str) -> str:
         return "操作前目标画面发生变化，未执行该动作，已停止。"
     if code == "no_ack":
         return "未收到客户端执行回执，无法核实动作是否生效，为防误操作已停止。"
+    if code == "press_unverified":
+        return "这一步可能已经执行，结果尚未确认，已停止后续操作。"
     if code == "open_unavailable":
         return "当前模式或共享范围不支持直接打开该应用，已停止。"
     if code in ("off_target_window", "off_target_app", "no_target_app"):
@@ -2934,6 +2936,13 @@ class QwenDirectLiveAgent:
         planned = plan_fast_lane(intent, frame=raw_frame, pointer_px=pointer_px, match_ms=match_ms)
         if planned is None:
             return False
+        replay = self._replay_lock
+        if replay.writes_blocked:
+            if prestreamed_audio:
+                await self._retire_prestreamed_audio("effect_unknown")
+            self.stats["last_error"] = "effect_unknown"
+            await self._emit_reply(_failure_reply_message("press_unverified"), text_input=text_input)
+            return True
 
         # Reuse the main-path multi-display readonly topology guard: block any write action
         # targeting a read-only secondary display before dispatching to the client.
@@ -2983,6 +2992,7 @@ class QwenDirectLiveAgent:
             self.s.mode,
             frame_ts=wire_ts,
             epoch=self._interrupt_seq,
+            press_guard=replay,
             readonly_mode=True if (effective_readonly or any(dec.wire_readonly_mode for dec in ro_decisions)) else None,
             sensitive_intent=True if (not effective_readonly and is_sensitive_intent(cleaned)) else None,
             confirm_handoff=True if self.s.direct_live_client else None,
@@ -3021,7 +3031,7 @@ class QwenDirectLiveAgent:
                     if cmd.verb in MUTATING:
                         key = line.casefold() if cmd.verb == "open" else line
                         norm_key = _replay_norm_key(_line_to_action_command(line, cmd, raw_frame))
-                        self._replay_lock.lock(
+                        replay.lock(
                             key,
                             norm_key,
                             unconfirmed=f"{cmd.verb}->{step.error or 'effect_unknown'}",
@@ -3821,7 +3831,10 @@ class QwenDirectLiveAgent:
         return self._replay_lock._norm_keys
 
     def _reset_replay_state(self) -> None:
-        self._replay_lock.reset()
+        # A cancelled command can unwind after the next user request starts.
+        # Its finally block must only seal the outgoing request.
+        self._replay_lock.writes_blocked = True
+        self._replay_lock = ReplayLockState()
 
     async def _run_utterance(
         self,
@@ -7267,6 +7280,10 @@ class QwenDirectLiveAgent:
         if not isinstance(parsed, Command):
             return "invalid_line", "failed"
 
+        replay = self._replay_lock
+        if replay.writes_blocked and (parsed.verb in MUTATING or parsed.verb == "move"):
+            return "effect_unknown", "failed"
+
         mode = self.s.mode
         # Enforce display read-only from ground-truth display topology even in pure-audio turns
         # where no user transcript text is available.
@@ -7329,6 +7346,7 @@ class QwenDirectLiveAgent:
                 after_click=self._clicked_field if parsed.verb == "type" else None,
                 frame_ts=wire_ts,
                 epoch=self._interrupt_seq,
+                press_guard=replay,
                 readonly_mode=ro_decision.wire_readonly_mode,
                 sensitive_intent=True if sensitive_intent and not readonly else None,
                 confirm_handoff=True if (confirm_token is None and self.s.direct_live_client) else None,
@@ -7395,7 +7413,7 @@ class QwenDirectLiveAgent:
                         and parsed.verb in MUTATING
                         and (step.acknowledged_at is None or parsed.verb == "open" or confirm_token is not None)
                     ):
-                        self._replay_lock.lock(key, norm_key, unconfirmed=f"{cmd.verb}->effect_unknown")
+                        replay.lock(key, norm_key, unconfirmed=f"{cmd.verb}->effect_unknown")
                 acknowledged_at = step.acknowledged_at
                 if acknowledged_at is None:
                     if not step.sent and authority is not None and (reason := self._turn_block_reason(authority)):

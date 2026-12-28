@@ -1219,6 +1219,8 @@ class Brain:
 
     @staticmethod
     def _command_not_dispatched(res: ExecResult, refocus_error: str | None) -> bool:
+        if res.press_uncertain:
+            return False
         if refocus_error:
             return True
         err = res.error
@@ -1751,6 +1753,8 @@ class Brain:
         if res.error:
             self._turn_had_error = True
             timing.extra["error"] = res.error
+            if res.press_uncertain:
+                timing.extra["press_uncertain"] = True
             self._not_run(cmd)
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)  # not on screen: its kept slot is free

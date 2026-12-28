@@ -10,7 +10,7 @@ from collections import deque
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from . import spoken_decision
 from .. import __version__, draw
@@ -192,7 +192,7 @@ class _ActionFeedback:
 
     @property
     def withhold(self) -> bool:
-        return bool(self.pending) or self.notified or self.suppressed
+        return bool(self.pending) or self.wait_for_user or self.notified or self.suppressed
 
     def unconfirmed(self, result: dict | None) -> str:
         # A missing receipt or a failed line can leave a partial draft or an
@@ -216,6 +216,7 @@ class SeedAction:
     agent: SeedRealtimeAgent
     sent: SentView
     reply: str
+    mark_press_uncertain: Callable[[], None]
     needs_confirmation: bool = False
     verified_through: Frame | None = None
     base_frame: Frame | None = None
@@ -1459,7 +1460,10 @@ class SeedRealtimeAgent(LiveAgent):
                 continuation=bool(ev.args.get("continuation")),
                 latest=self._views[-1].view.seq if self._views else None,
             )
-            self._superseded = False
+            # A legacy response can start before the correction's ASR final.
+            # Keep the interrupted request fenced until that final arrives.
+            if not self._feedback.wait_for_user:
+                self._superseded = False
             if inbox := getattr(self.s, "display_inbox", None):
                 self._response_displays = inbox.live_snapshot()
             job = self._delegated_job
@@ -1512,6 +1516,18 @@ class SeedRealtimeAgent(LiveAgent):
                 inbox.live_request = inbox.route(text)
             if ev.final and is_stop(text):
                 await self.takeover("spoken_stop")
+            elif (
+                ev.final
+                and self._superseded
+                and self._feedback.wait_for_user
+                and self.backend.response_id
+                and not self.backend.reply_predates_speech()
+                and _CORRECTION.match(text.strip())
+            ):
+                # The new response already started. Its completed correction
+                # now authorizes it, just as from_speech does in direct mode.
+                self._feedback = _ActionFeedback()
+                self._superseded = False
             elif (
                 not self.hosted
                 and not self._superseded
@@ -1614,6 +1630,9 @@ class SeedRealtimeAgent(LiveAgent):
             self._feedback.pending.remove(ev.call_id)
             if result.get("ok") is not True or effect == "unknown" or result.get("needs_replan"):
                 await self._report_unconfirmed(result)
+        elif ev.name == "task" and ev.args.get("op") == "delegate" and self._feedback.wait_for_user:
+            # A delegated planner's press has no act/run_code reply of its own.
+            await self._report_unconfirmed()
         if self.hosted and ev.name == SUBMIT.name:
             from ..server.session import log
 
@@ -1646,6 +1665,21 @@ class SeedRealtimeAgent(LiveAgent):
                 }.get(outcome, "本次请求未提交，请核对当前任务。")
                 await self.s.emit("error", code="voice_task", message=message)
         await super()._reply(ev, result)
+
+    @property
+    def _input_block_reason(self) -> str | None:
+        return _WAIT_FOR_USER if self._feedback.wait_for_user else None
+
+    def press_uncertain_callback(self) -> Callable[[], None]:
+        # Delegated planners and per-line copies of SeedAction must block
+        # the originating request before they release the acting turn.
+        feedback = self._feedback
+
+        def mark() -> None:
+            if self.s.live is self and not self.closed and self._feedback is feedback:
+                feedback.wait_for_user = True
+
+        return mark
 
     async def tool_act(self, *, view=None, commands=None, line=None, lines=None):
         return await self._command(False, view, commands, line, lines)
@@ -1789,7 +1823,14 @@ class SeedRealtimeAgent(LiveAgent):
             ]
             if None in batch:
                 return {"ok": False, "done": [], "error": "invalid_grid_or_outside_shared_pixels"}
-        action = SeedAction(self, sent, reply, pixel_target=pixel_target, from_grid=commands is not None)
+        action = SeedAction(
+            self,
+            sent,
+            reply,
+            self.press_uncertain_callback(),
+            pixel_target=pixel_target,
+            from_grid=commands is not None,
+        )
         # Keep only original numeric clicks. Different grid points can round to the same pixel.
         if commands is not None and not drawing and self.probe.store:
             for step, raw in enumerate(commands, 1):
@@ -1867,9 +1908,6 @@ class SeedRealtimeAgent(LiveAgent):
         return None
 
     async def _resolve_line(self, line):
-        # Checked under act_lock, including calls already queued at failure.
-        if self._feedback.wait_for_user:
-            return None, _WAIT_FOR_USER
         action = current_action.get()
         if not action or not action.valid():
             return None, "stale_view"

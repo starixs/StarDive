@@ -2953,6 +2953,7 @@ class Session:
         *,
         display_hint=None,
         voice_turn=None,
+        on_uncertain_press=None,
     ):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
@@ -3074,7 +3075,13 @@ class Session:
                 validate_voice()
                 self.control_question = None
                 started = self.start_instant(
-                    text, intent, target_mode, decider, user=user or voice_turn is not None, pointer=pointer
+                    text,
+                    intent,
+                    target_mode,
+                    decider,
+                    user=user or voice_turn is not None,
+                    pointer=pointer,
+                    on_uncertain_press=on_uncertain_press,
                 )
                 if hosted and (user or voice_turn is not None):
                     if user:
@@ -3089,6 +3096,8 @@ class Session:
         self.mode = target_mode
         try:
             b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None)
+            if on_uncertain_press is not None:
+                b.executor.on_uncertain_press = on_uncertain_press
         except Exception:
             self.mode = previous
             raise
@@ -3735,7 +3744,9 @@ class Session:
         "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
     }
 
-    def start_instant(self, text, intent, mode=None, decider=None, user=False, *, pointer=None):
+    def start_instant(
+        self, text, intent, mode=None, decider=None, user=False, *, pointer=None, on_uncertain_press=None
+    ):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
         self.mode = mode or self.mode
         t = self.tasks.add(text, activate=True)
@@ -3746,7 +3757,9 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        self.job = asyncio.create_task(self.run_instant(t, intent, decider, pointer=pointer))
+        self.job = asyncio.create_task(
+            self.run_instant(t, intent, decider, pointer=pointer, on_uncertain_press=on_uncertain_press)
+        )
         return self.describe(t)
 
     async def pointer_px(self, frame, p):
@@ -3774,7 +3787,7 @@ class Session:
                 raise instant.InstantError("Invalid window position. Please try again.")
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays)
 
-    async def run_instant(self, t, intent, decider=None, *, pointer=None):
+    async def run_instant(self, t, intent, decider=None, *, pointer=None, on_uncertain_press=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
         b = None
@@ -3788,6 +3801,8 @@ class Session:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
+                if on_uncertain_press is not None:
+                    b.executor.on_uncertain_press = on_uncertain_press
                 if trace:
                     b.executor.voice_trace = trace
                     trace("planning")
@@ -4810,6 +4825,8 @@ class Session:
                     line_action = replace(action)
                     brain.executor.live_action = line_action
                     brain.gate.confirm = partial(line_action.confirm, brain.gate.ask)
+                elif step is None and (bind := getattr(self.live, "press_uncertain_callback", None)):
+                    brain.executor.on_uncertain_press = bind()
                 if step is not None:
                     return await brain.raw(lines, frame=step.source)
                 return await brain.raw(lines)

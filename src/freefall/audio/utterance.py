@@ -43,6 +43,12 @@ def clean_transcript(text: str) -> str:
     return " ".join(words.split())
 
 
+def has_request_words(transcript: str) -> bool:
+    """A backchannel alone cannot authorize more input after an uncertain action."""
+    words = _norm(clean_transcript(transcript)).split()
+    return any(not re.fullmatch(r"(?:[嗯呃啊哦唔哈哎]+|u+h+|u+m+|h+m+)", word) for word in words)
+
+
 def _norm(text: str) -> str:
     """Lower case, no punctuation except ' and -, no combining marks (Arabic
     short vowels, decomposed accents), single spaces."""

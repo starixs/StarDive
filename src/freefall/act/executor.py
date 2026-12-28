@@ -41,6 +41,8 @@ class ExecResult:
     opened_app: str | None = None
     # What an `open` opened, as the client reports it: app | folder | url | draft.
     opened_kind: str | None = None
+    # A Mac press may already have taken effect. Never recover by replaying it.
+    press_uncertain: bool = False
 
 
 class Executor:

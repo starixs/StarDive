@@ -8,7 +8,6 @@ import io
 import json
 import logging
 import os
-import re
 import ssl
 import time
 from collections import OrderedDict, deque
@@ -23,7 +22,7 @@ from PIL import Image
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from freefall.audio.utterance import clean_transcript
+from freefall.audio.utterance import clean_transcript, has_request_words
 from freefall.audio.vad import EnergyVAD
 from freefall.capture.gate import draft
 from freefall.config import SEED_REALTIME, ws_proxy
@@ -185,8 +184,7 @@ class _Replies:
                 return False
             if not self.remember("item", _id(event, "item_id")):
                 return False
-            words = clean_transcript(text)
-            if not words or re.fullmatch(r"[嗯呃唔，。！、\s]+", words):
+            if not has_request_words(text):
                 if self.require_input:
                     self.early.clear()
                     return False
@@ -864,11 +862,7 @@ class SeedRealtimeBackend:
         ):
             return "accept"
         text = event.get("transcript") or event.get("text")
-        if (
-            not isinstance(text, str)
-            or not (words := clean_transcript(text))
-            or re.fullmatch(r"[嗯呃唔，。！、\s]+", words)
-        ):
+        if not isinstance(text, str) or not (words := clean_transcript(text)) or not has_request_words(words):
             return "accept"
         if ("item", event.get("item_id")) in r.seen or ("asr", event.get("event_id")) in r.seen:
             return "accept"

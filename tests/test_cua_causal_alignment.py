@@ -583,11 +583,12 @@ def test_wire_sink_and_local_review_pass_tiered_ack_timeouts(monkeypatch):
             return None
 
         s.request = fake_request
-        sink = WireSink(s)
         for idx, (line, expected_timeout) in enumerate(
             [("click 320 200", 8.0), ('open "Safari"', 15.0), ("wait 10000", 15.0)],
             start=1,
         ):
+            # Independent requests: a missing click receipt seals its own run.
+            sink = WireSink(s)
             recorded.clear()
             s.cmd_id = f"c_{idx}"
             cmd = parse_line(line, width=640, height=400)

@@ -30,7 +30,7 @@ from ..brain.completion import (
 )
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys, opens_by_double_click
 from ..capture.ring import META_GRACE_S, shows_after
-from ..stardive.action_barrier import command_ack_timeout_s
+from ..stardive.action_barrier import ReplayLockState, command_ack_timeout_s
 from ..types import Frame
 from ..clock import ActionTiming
 from ..commands import (
@@ -1097,6 +1097,8 @@ class LiveStep:
     clipboard_verified: bool = False
     sent: bool = False
     not_executed: bool = False
+    press_uncertain: bool = False
+    press_guard: ReplayLockState | None = None
     acknowledged_at: float | None = None
     client_at: float | None = None
     posted_client_at: float | None = None
@@ -1156,6 +1158,8 @@ class LiveStep:
         windows_open=False,
         windows_drive_input=False,
     ):
+        if self.press_guard and self.press_guard.writes_blocked:
+            return False
         if self.target_valid and not self.target_valid():
             return False
         if self.mode != session.mode or session.stopping or session.frame_hold(self.source) is not None:
@@ -1215,6 +1219,44 @@ class CommandReceipt(dict):
         self.received_at = received_at
 
 
+def _may_press(cmd, item, session) -> bool:
+    """Match the client's ordinary AXPress routes, including field fallback."""
+    if cmd.verb in ("el_type", "el_focus"):
+        if session.mode != "background" or item.get("ax_only"):
+            return False
+    elif cmd.verb != "el_press" and not is_single_left_click(cmd):
+        return False
+    return "open_folder" not in item and resolve_platform(getattr(session, "platform", None)) == "macos"
+
+
+def _uncertain_press_receipt(reply) -> bool:
+    """Only for Mac click/element press after entering the request.
+
+    A CGEvent count of zero says nothing about an AX call. Preserve legacy
+    success receipts without diagnostics, but never trust contradictory ones.
+    """
+    if not reply:
+        return True
+    observed = reply.get("observed")
+    facts = observed if isinstance(observed, dict) else {}
+    if facts.get("ax_action") == "AXPressMenu":
+        return False  # Directory navigation owns its separate verify-only flow.
+    if facts.get("via") == "ax-press":
+        return (
+            reply.get("ok") is not True
+            or bool(reply.get("error"))
+            or facts.get("ax_code", "0") != "0"
+            or facts.get("ax_result", "success") != "success"
+        )
+    # Older clients may lack diagnostics. Do not reinterpret a keyboard,
+    # folder, or explicitly different channel's refusal as an AXPress.
+    return facts.get("via") in (None, "none") and (
+        error_code(reply.get("error")) == "press_unverified"
+        or "ax_code" in facts
+        or facts.get("ax_result") == "cannot_complete"
+    )
+
+
 class WireSink(Executor):
     def __init__(self, session, scripted=False):
         super().__init__(RecordingBackend(), session.clock)
@@ -1233,6 +1275,8 @@ class WireSink(Executor):
         self.stopping = lambda: False
         self.releasing = lambda: False
         self.live_action = None
+        self.press_uncertain = False
+        self.on_uncertain_press: Callable[[], None] | None = None
         self.live_step: LiveStep | None = None
         self.strategy_guard = None
         self.display_read_only = False
@@ -1278,12 +1322,27 @@ class WireSink(Executor):
             step.error = error_code(result.error)
         return result
 
+    def _stop_after_press(self, step, action):
+        # Record before unwinding a cancelled waiter or giving another tool
+        # the acting turn. A fresh request owns a different sink.
+        self.press_uncertain = True
+        if step is not None:
+            step.press_uncertain = True
+            if step.press_guard is not None:
+                step.press_guard.writes_blocked = True
+        if action is not None:
+            action.mark_press_uncertain()
+        elif self.on_uncertain_press is not None:
+            self.on_uncertain_press()
+
     async def _execute(self, cmd, frame):
         s = self.s
         # Only a Background field write can use the proof. Even a refused line expires it.
         check_field = cmd.verb == "el_type" and s.mode == "background" and bool(s.target_app)
         retry = self._type_retry if check_field else None
         self._type_retry = None
+        if self.press_uncertain and (cmd.verb in MUTATING or cmd.verb == "move") and not self.releasing():
+            return ExecResult(cmd, error="effect_unknown", press_uncertain=True)
         linked = self.display_request is not None
         if linked and not _plain_reply(cmd):
             self.only_replies = False
@@ -1798,7 +1857,20 @@ class WireSink(Executor):
         if handoff:
             item["confirm_handoff"] = True
         ack_timeout = command_ack_timeout_s(cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None)
-        reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
+        press = _may_press(cmd, item, s)
+        try:
+            reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
+        except (CancelledError, Exception):
+            if press:
+                self._stop_after_press(step, action)
+            raise
+        if press and _uncertain_press_receipt(reply):
+            self._stop_after_press(step, action)
+            if reply and not (reply.get("ok") is False and reply.get("error") == "press_unverified"):
+                # Do not let a mismatched preflight code mint a new approval,
+                # turn this into a recoverable refusal or count a success.
+                rejected = dict(reply, ok=False, error="press_unverified")
+                reply = CommandReceipt(rejected, reply.received_at) if isinstance(reply, CommandReceipt) else rejected
         if handoff and reply and reply.get("ok") is False and reply.get("error") == "local_ax_guard_confirm":
             reply = await _local_review(s, item, reply, frame, step, self.stopping)
         if step and step.record_command:
@@ -1854,7 +1926,9 @@ class WireSink(Executor):
                         in ("readonly_mode", "stale_context", "local_ax_guard_cancelled", "local_ax_guard_timeout")
                     )
                 ):
-                    step.not_executed = True
+                    # A contradictory via=none or zero event count cannot
+                    # override evidence that an AX call was attempted.
+                    step.not_executed = not step.press_uncertain
             if _windows_desktop(s):
                 category = str(error).partition(":")[0]
                 known = {
@@ -1904,7 +1978,7 @@ class WireSink(Executor):
                 return _expired_approval(s, cmd, "client")
             if typed_table and item.get("ax_only") and isinstance(error, str) and error.startswith(AX_FOCUS_FAILED):
                 self._type_retry = (s.target_app, frame.seq, typed_table)
-            return ExecResult(cmd, error=error, posted_client_t=client_t)
+            return ExecResult(cmd, error=error, posted_client_t=client_t, press_uncertain=self.press_uncertain)
         if linked and cmd.verb == "say":
             # Do not expose even the first line before the desktop receipt.
             if self.stopping() or s.stopping or s._closed:

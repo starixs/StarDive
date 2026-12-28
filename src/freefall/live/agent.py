@@ -29,7 +29,7 @@ from typing import Any, Awaitable, Callable
 from PIL import Image, ImageChops
 
 from .. import draw
-from ..audio.utterance import is_stop
+from ..audio.utterance import has_request_words, is_stop
 from ..capture.gate import draft
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
@@ -337,6 +337,8 @@ def act_failed(status: str) -> bool:
 
 
 class LiveAgent:
+    _press_uncertain_at: int | None = None
+
     def __init__(
         self,
         session,
@@ -378,6 +380,8 @@ class LiveAgent:
         self._ref_seq = 0
         self._delegated_job: asyncio.Task | None = None
         self._last_action: str | None = None
+        self._speech_starts = 0
+        self._last_request = 0
         self.tasks: set[asyncio.Task] = set()
         # Watchers of delegated tasks, kept out of `tasks`: a stop must not
         # cancel them, or the promised "ended" note never goes out. Closing
@@ -768,6 +772,10 @@ class LiveAgent:
                     task.cancel()
         elif ev.kind == "transcript_in":
             self.user_text = (ev.text if ev.final or ev.replace else self.user_text + ev.text)[-TRANSCRIPT_CHARS:]
+            if ev.final and has_request_words(ev.text) and not is_stop(ev.text):
+                self._last_request = self._speech_starts
+                if self._press_uncertain_at is not None and self._last_request > self._press_uncertain_at:
+                    self._press_uncertain_at = None
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text, final=ev.final)
             if ev.final and self.duplex and is_stop(ev.text):
@@ -786,6 +794,7 @@ class LiveAgent:
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
+                self._speech_starts += 1
                 self.user_text = ""
                 self._last_action = None
                 if self.duplex:
@@ -856,6 +865,12 @@ class LiveAgent:
         await s.stop()
 
     # ------------------------------------------------------------------- tools
+    @property
+    def _input_block_reason(self) -> str | None:
+        if self._press_uncertain_at is not None:
+            return "The last press is unconfirmed. Wait for a new user request. Do not retry."
+        return None
+
     def _tool_handler(self, name: str):
         return {
             "act": self.tool_act,
@@ -1050,6 +1065,22 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
+    def press_uncertain_callback(self) -> Callable[[], None]:
+        """Bind this dispatch to its speech boundary before awaiting the client.
+
+        A late transcript of the same utterance, a VAD start alone and model
+        continuations must not authorize another input. Seed owns its own
+        request feedback and uses SeedAction instead.
+        """
+        started = self._speech_starts
+
+        def mark() -> None:
+            if self.s.live is self and not self.closed and self._last_request <= started:
+                self.denials += 1  # Invalidate queued calls even if speech resumes before they get the lock.
+                self._press_uncertain_at = started
+
+        return mark
+
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
@@ -1084,6 +1115,8 @@ class LiveAgent:
                     }
                 try:
                     for line in batch:
+                        if reason := self._input_block_reason:
+                            return {"ok": False, "done": done, "error": reason}
                         resolved, err = await self._resolve_line(line.strip())
                         if isinstance(err, Ambiguous):
                             return self._clarify(err, done=done)
@@ -1181,11 +1214,13 @@ class LiveAgent:
     async def tool_task(self, op: str = "status", text: str = "") -> dict:
         s = self.s
         if op == "delegate":
+            if reason := self._input_block_reason:
+                return {"ok": False, "error": reason}
             if not text.strip():
                 return {"ok": False, "error": "delegate needs text"}
             try:
                 # The live model wrote this text: never a user task for memory.
-                t = await s.start(text, user=False)
+                t = await s.start(text, user=False, on_uncertain_press=self.press_uncertain_callback())
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
             if getattr(self.backend, "wait_for_delegate", False) is True:

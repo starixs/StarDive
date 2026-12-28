@@ -2158,18 +2158,17 @@ public final class ClientSession {
                     }
                     return
                 }
-                // A command delivered again never runs twice; the brain
-                // already has (or will get) the first run's result.
+                // A redelivered envelope may outlive the ordinary FIFO.
+                // An unresolved press anywhere in it invalidates the whole
+                // replay, including any earlier commands that aged out.
+                let replay = prepared.contains { seenCmds.isUncertainPress($0.cmd_id) }
                 let fresh = prepared.filter { cmd in
-                    if seenCmds.take(cmd.cmd_id) { return true }
+                    if seenCmds.reserve(cmd.cmd_id) { return true }
                     events.log("cmd \(cmd.cmd_id): delivered again, not run")
                     return false
                 }
-                if liveBlocked {
-                    let refused = ExecOutcome(ok: false, error: "stale_target", via: "none")
-                    if !fresh.isEmpty {
-                        send(EventType.commandResults, CommandResults(results: fresh.map { commandResult($0, refused) }))
-                    }
+                if liveBlocked || replay {
+                    if !fresh.isEmpty { refuseQueued(fresh) }
                     return
                 }
                 queue += fresh
@@ -3700,17 +3699,37 @@ public final class ClientSession {
         CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error, observed: out.observedJSON)
     }
 
+    private func refuseQueued(_ commands: [WireCommand]) {
+        let stale = ExecOutcome(ok: false, error: "stale_target", via: "none")
+        let results = commands.map { command in
+            seenCmds.finish(command.cmd_id)
+            return commandResult(command, stale)
+        }
+        send(EventType.commandResults, CommandResults(results: results))
+    }
+
     func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
         inFlight = nil
-        // A failed close invalidates every queued action that assumes the
-        // next window is now active, including a second close.
-        if !out.ok, !queue.isEmpty, needsDirectReview(cmd) || out.error == "effect_unknown"
+        // Directory menu presses have a separate navigation verification flow.
+        let uncertainPress = !out.ok && out.via == "ax-press" && out.observed["ax_action"] != "AXPressMenu"
+        seenCmds.finish(cmd.cmd_id, uncertainPress: uncertainPress)
+        if uncertainPress {
+            pendingConfirmApproval = nil
+            // A wire release belongs to the discarded suffix. Release only
+            // what this executor held, before any subsequent input can run.
+            let release = executor.takeHeldForRelease()
+            if !release.names.isEmpty {
+                work.async { [executor] in executor.postRelease(release) }
+            }
+        }
+        // A failed close or an unresolved AX press can change the recipient
+        // of every queued action, even outside the direct live path.
+        if !out.ok, !queue.isEmpty, uncertainPress || needsDirectReview(cmd) || out.error == "effect_unknown"
             || CommandParser.parse(cmd.line)?.command.flatMap({ executor.closeChord($0) }) != nil {
             let skipped = queue
             queue.removeAll()
-            let stale = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            send(EventType.commandResults, CommandResults(results: skipped.map { commandResult($0, stale) }))
+            refuseQueued(skipped)
         }
         busy = !queue.isEmpty
         reports.finished(cmd.cmd_id, at: clock.now())
@@ -4085,6 +4104,19 @@ public final class ClientSession {
         if scope == nil { overlay?.drawing.store.endDrawingRun() }
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
+        // The worker may already be inside AXPress when the user stops.
+        // Its late result is fenced by generation, so retain its ID here.
+        if let current = inFlight {
+            let mayHavePressed: Bool
+            switch CommandParser.parse(current.line)?.command {
+            case .click(_, _, .left, 1)?, .pressElement?: mayHavePressed = current.open_folder == nil
+            // A field can use a click at its centre when AX focus fails.
+            case .focusElement?, .typeElement?: mayHavePressed = current.mode == "background"
+            default: mayHavePressed = false
+            }
+            seenCmds.finish(current.cmd_id, uncertainPress: mayHavePressed)
+        }
+        for cmd in queue { seenCmds.finish(cmd.cmd_id) }
         queue.removeAll()
         waitingForDisplay = nil
         insertPending = false
