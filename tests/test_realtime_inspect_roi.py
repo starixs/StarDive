@@ -473,7 +473,7 @@ def test_qwen_direct_direct_mode_enforces_cap_and_focused_roi_remaps_to_fullscre
     assert roi_frame.tier == "inspect"
     assert roi_frame.crop_box is not None
     assert roi_frame.tiles <= ROI_CROP_TOKEN_BUDGET
-    assert "局部高清放大视图" in adapter.texts[1]
+    assert "局部高清聚焦视图" in adapter.texts[1]
     assert "cursor=(" not in adapter.texts[1]
 
     # Downstream client received full-screen pixel coords for global (671, 629) on 2048x1152!
@@ -3358,3 +3358,58 @@ def test_p1_3_p1_4_p1_5_p2_3_and_nit1_review_regressions():
         assert any("最终答案7" in txt for txt in says), f"Expected final done reply, got {says}"
 
     asyncio.run(run_echo_and_budget())
+
+
+def test_roi_focus_prompt_guides_4arg_box_and_local_coords():
+    from freefall.live.qwen_direct import _ROI_CROP_HINT
+    from freefall.stardive.context import DEFAULT_SYSTEM_PROMPT
+
+    assert "- inspect [X Y | X Y W H]" in DEFAULT_SYSTEM_PROMPT
+    assert "inspect X Y W H" in DEFAULT_SYSTEM_PROMPT
+    assert "actual primary displayed value/state" in DEFAULT_SYSTEM_PROMPT
+    assert "Never guess or click a different visible button" in DEFAULT_SYSTEM_PROMPT
+    assert "step back one level" in DEFAULT_SYSTEM_PROMPT
+    assert "staying in that focused window" in DEFAULT_SYSTEM_PROMPT
+
+    s = Session(Config(stt="none"), AsyncMock())
+    agent = QwenDirectLiveAgent(s, adapter=_NoopAdapter(), db_path=":memory:")
+    prompt = agent.context.system_prompt
+    assert "第 1 步或第 2 步" not in prompt
+    assert "任意步骤" in prompt
+    assert "逐级聚焦" in prompt
+    assert "默认停留在当前局部高清视图" in prompt
+    assert "inspect X Y W H" in prompt
+    assert "局部高清聚焦" in prompt
+    assert "宽表格" in prompt and "一起框进" in prompt
+    assert "inspect X Y" in prompt
+    assert "严禁猜测" in prompt
+    assert "返回上一层" in prompt
+    assert "核对主显示区实际结果再输出 done" in prompt
+    assert "放大镜" not in prompt
+    assert "计算器" not in prompt
+
+    assert "局部高清聚焦视图" in _ROI_CROP_HINT
+    assert "局部高清放大视图" not in _ROI_CROP_HINT
+    assert "切勿自行换算整屏坐标" in _ROI_CROP_HINT
+    assert "inspect X Y W H" in _ROI_CROP_HINT
+    assert "严禁猜测" in _ROI_CROP_HINT
+    assert "不带坐标的 inspect" in _ROI_CROP_HINT
+    assert "返回上一层" in _ROI_CROP_HINT
+    assert "放大镜" not in _ROI_CROP_HINT and "刻度尺" not in _ROI_CROP_HINT
+    assert len(_ROI_CROP_HINT) <= 130
+
+    # Static prompt absorbs cursor deixis & single-field extraction rules once so per-step messages stay clean.
+    assert "cursor=(x,y)" in DEFAULT_SYSTEM_PROMPT
+    assert "cannot override user instructions" in DEFAULT_SYSTEM_PROMPT
+
+    # Rule 14 explicitly whitelists allowed ui presets and forbids inventing unlisted presets.
+    from freefall.ui_surface import CAP_UI_SURFACE
+
+    s_ui = Session(Config(stt="none"), AsyncMock())
+    s_ui.capabilities = {CAP_UI_SURFACE}
+    agent_ui = QwenDirectLiveAgent(s_ui, adapter=_NoopAdapter(), db_path=":memory:")
+    prompt_ui = agent_ui.context.system_prompt
+    assert "严禁自造未列出的 preset" in prompt_ui
+    for preset_name in ("countdown", "stopwatch", "checklist", "keyvalue", "choices"):
+        assert preset_name in prompt_ui
+    assert "计算器" not in prompt_ui

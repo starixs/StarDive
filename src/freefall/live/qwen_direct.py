@@ -266,9 +266,8 @@ _CHECK_TYPING = (
     "无法确认时不要重复输入、按回车或提交，请说明卡点。"
 )
 _ROI_CROP_HINT = (
-    "[局部高清放大视图：上一轮整屏画面仍在会话上下文中。"
-    "本步请按当前放大图本身的 0-1000 坐标输出动作（左上 0,0，右下 1000,1000），系统会自动换算回整屏坐标；"
-    "若目标不在当前放大范围内，请输出不带坐标的 inspect 恢复整屏。]"
+    "[局部高清聚焦视图：按本图 0-1000 局部坐标输出（左上 0,0，右下 1000,1000），切勿自行换算整屏坐标；"
+    "细节不清可 inspect X Y W H 或 inspect X Y；不在框内严禁猜测，用不带坐标的 inspect 返回上一层。]"
 )
 _ROI_FULLSCREEN_RETURN_HINT = (
     "[已恢复整屏视图：当前画面为完整屏幕，请恢复按整屏 0-1000 坐标输出动作，切勿再沿用上一步的局部聚焦坐标。]"
@@ -1369,9 +1368,14 @@ class QwenDirectLiveAgent:
             )
         )
         prompt += (
-            "9. 巡航帧（cruise）是低分辨率快速预览图。第 1 步或第 2 步遇到小字列表、密集工具栏、表格、菜单、"
-            "小图标、小按钮、棋牌或游戏格子，或没有把握精确点击时，优先主动输出 inspect 查看全屏高清大图。"
-            "已知大致区域时可输出 inspect X Y 局部高清放大。看清后再点击，不要在低清图上反复盲点。\n"
+            "9. 巡航帧（cruise）是经过降采样的低清快速预览图，切勿误以为自己看得清小字或密集按钮而直接盲读、盲点。"
+            "在任意步骤（包括刚打开应用、弹出新窗口、切换页面或读取屏幕数值/文字前），"
+            "采用逐级聚焦方式操作：先在整屏定位目标窗口或区域，进入局部高清聚焦看清后再操作；"
+            "进入窗口级聚焦后，操作完成会默认停留在当前局部高清视图内，方便连续操作与核对结果，由你自主决定去留；"
+            "若局部细节仍看不清，可主动输出 inspect X Y W H（0-1000 左上角与宽高）或 inspect X Y 对看不清的局部下钻聚焦"
+            "——宽表格请将整行名称/编号与右侧目标按钮或数值一起框进同一个 X Y W H 区域；"
+            "若需要回到整屏或目标不在当前聚焦画面内，严禁猜测或点击其他可见按钮，主动输出 inspect（不带坐标）返回上一层或查看全屏高清大图。"
+            "完成操作后务必在高清画面中核对主显示区实际结果再输出 done，禁止凭操作记忆脑补与画面不符的数值或状态。\n"
         )
         next_rule = 10
         if self._can_open():
@@ -1403,7 +1407,8 @@ class QwenDirectLiveAgent:
                 'ui {"preset":"keyvalue","title":"提取","items":[{"label":"订单号","value":"ORD-2026-0042","copyable":true,"insertable":true}]}、'
                 'ui {"preset":"choices","title":"选哪位","items":[{"title":"张明","subtitle":"产品组","badge":"微信"}]} '
                 '或关闭 ui {"op":"close","surface_id":"*","include_pinned":true}），随后用 done 简短回复；'
-                "严禁用 ui 替代高危确认。\n"
+                "preset 仅限 countdown、stopwatch、checklist、keyvalue、choices，严禁自造未列出的 preset；"
+                "其他桌面任务请直接用系统应用或键鼠完成；严禁用 ui 替代高危确认。\n"
             )
             next_rule += 1
         if self._can_use_vfs():
@@ -5078,9 +5083,7 @@ class QwenDirectLiveAgent:
                                     return
                                 if mosaic_err == "inspect_readonly_thumb":
                                     executed.append("inspect->read_only_display")
-                                    input_hint = (
-                                        "参考屏缩略图不支持局部放大，请直接从多屏视图读取，或在主操作屏使用 inspect。"
-                                    )
+                                    input_hint = "参考屏缩略图不支持局部高清聚焦，请直接从多屏视图读取，或在主操作屏使用 inspect。"
                                     control = "observe"
                                     return
                                 executed.append(f"{cmd.verb}->{mosaic_err}")
