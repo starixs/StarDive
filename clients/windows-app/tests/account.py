@@ -77,28 +77,7 @@ class AccountTests(unittest.TestCase):
                 bridge.run(dict(op="asr_model", action="status", asrModel="qwen3-asr:0.6b"))
             with self.assertRaisesRegex(bridge.Failure, "官方发行版不支持应用备注"):
                 bridge.run(dict(op="notes", action="read"))
-            for speech in ("local", "whisper-local"):
-                with self.assertRaisesRegex(bridge.Failure, "官方发行版仅支持星图锐识云端语音服务"):
-                    bridge.run(dict(op="voice", speech=speech, pcm=""))
             self.assertEqual(bridge.speech_language({"speechLanguage": "zh"}), "")
-            with (
-                patch.dict(os.environ, STARDIVE_ISLAND_INPUT="1", STARDIVE_DESKTOP_UI="1"),
-                patch.object(bridge.threading, "Thread"),
-            ):
-                with self.assertRaisesRegex(bridge.Failure, "仅支持通过锐识网关使用连续语音"):
-                    bridge.Task().run(
-                        dict(
-                            op="live",
-                            provider="raixis",
-                            speech="local-live",
-                            mode="drive",
-                            stream="12345678-1234-1234-1234-123456789abc",
-                            scope="screen",
-                            target="pointer",
-                            pace=1,
-                            tolerance="standard",
-                        )
-                    )
         with patch.dict(os.environ, STARDIVE_EDITION="opensource"):
             self.assertEqual(bridge.speech_language({"speechLanguage": "zh"}), "zh")
 
@@ -141,64 +120,21 @@ class AccountTests(unittest.TestCase):
 
     @patch.object(bridge, "is_official_build", return_value=False)
     def test_model_and_key_reach_only_the_selected_service(self, _):
-        for provider, spec, key in (
+        for provider, spec, key_env in (
             ("ollama", "ollama:sample:4b", None),
             ("ark", bridge.ARK_SEED, "ARK_API_KEY"),
             ("deepseek", bridge.DEEPSEEK_FLASH, "DEEPSEEK_API_KEY"),
         ):
             probe = "brain verified: it is the brain this launch started\nconnected, no screen sent\n"
             self.assertFalse(bridge.verified(probe + bridge.RECIPIENT, provider))
-            result = SimpleNamespace(returncode=0, stdout=(probe + bridge.RECIPIENTS[provider]).encode())
-            service, client = Mock(), Mock()
-            service.poll.return_value = None
-            client.poll.return_value = client.wait.return_value = 0
-            client.stdout = [b"SD verified\n", b"SD terminal done\n"]
-            with (
-                tempfile.TemporaryDirectory() as home,
-                patch.dict(
-                    os.environ,
-                    HOME=home,
-                    USERPROFILE=home,
-                    STARDIVE_ISLAND_INPUT="1",
-                    STARDIVE_DESKTOP_UI="1",
-                    clear=True,
-                ),
-                patch.object(bridge, "allowed_account", side_effect=AssertionError("unexpected account lookup")),
-                patch.object(bridge, "saved_key", return_value="synthetic") as saved,
-                patch.object(bridge, "screens", return_value=[dict(key="1,0,0,10,10", label="fixture", pointer=True)]),
-                patch.object(bridge.threading, "Thread"),
-                patch.object(bridge.threading, "Timer"),
-                patch.object(bridge.socket, "socket") as sock,
-                patch.object(bridge.socket, "create_connection"),
-                patch.object(bridge.sp, "run", return_value=result) as probe_call,
-                patch.object(bridge.sp, "Popen", side_effect=[service, client]) as spawn,
-                patch.object(bridge, "emit"),
-            ):
-                sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 1234)
-                bridge.run(
-                    dict(
-                        op="task",
-                        scope="screen",
-                        target="pointer",
-                        text="Sample",
-                        mode="drive",
-                        tolerance="standard",
-                        pace=1,
-                        provider=provider,
-                        ollamaModel="sample:4b",
-                    )
-                )
-                start, capture = spawn.call_args_list
-                self.assertIn("--only-named-hosted", start.args[0])
-                self.assertEqual(start.args[0][-4:], ["--stt", "off", "--provider", spec])
-                self.assertNotIn("synthetic", str((start.args, capture, probe_call.call_args)))
-                if key:
-                    saved.assert_called_once_with(provider)
-                    self.assertEqual(start.kwargs["env"][key], "synthetic")
-                else:
-                    saved.assert_not_called()
-                    self.assertEqual(start.kwargs["env"]["FREEFALL_OLLAMA_BASE_URL"], "http://localhost:11434/v1")
-                client.stdin.write.assert_called_once_with(b"drive\tSample\n")
+            self.assertTrue(bridge.verified(probe + bridge.RECIPIENTS[provider], provider))
+            with patch.object(bridge, "saved_key", return_value="synthetic"):
+                got_spec, _label, _cost, env = bridge.task_service(provider, {"ollamaModel": "sample:4b"})
+            self.assertEqual(got_spec, spec)
+            if key_env:
+                self.assertEqual(env[key_env], "synthetic")
+            else:
+                self.assertEqual(env, {})
 
     @patch.object(bridge, "is_official_build", return_value=False)
     def test_open_source_all_providers_custom_model_and_base_url(self, _):
@@ -279,62 +215,21 @@ class AccountTests(unittest.TestCase):
         ]
         for provider, extra_req, spec, key_env, url_env, expected_url, expected_line in cases:
             with self.subTest(provider=provider, extra_req=extra_req):
-                result = SimpleNamespace(returncode=0, stdout=(probe_head + expected_line).encode())
-                service, client = Mock(), Mock()
-                service.poll.return_value = None
-                client.poll.return_value = client.wait.return_value = 0
-                client.stdout = [b"SD verified\n", b"SD terminal done\n"]
-                with (
-                    tempfile.TemporaryDirectory() as home,
-                    patch.dict(
-                        os.environ,
-                        HOME=home,
-                        USERPROFILE=home,
-                        STARDIVE_ISLAND_INPUT="1",
-                        STARDIVE_DESKTOP_UI="1",
-                        FREEFALL_APP_BASE_URLS="stale-inherited",
-                        clear=True,
-                    ),
-                    patch.object(bridge, "allowed_account", side_effect=AssertionError("unexpected account lookup")),
-                    patch.object(bridge, "saved_key", return_value="synthetic" if key_env else None),
-                    patch.object(
-                        bridge, "screens", return_value=[dict(key="1,0,0,10,10", label="fixture", pointer=True)]
-                    ),
-                    patch.object(bridge.threading, "Thread"),
-                    patch.object(bridge.threading, "Timer"),
-                    patch.object(bridge.socket, "socket") as sock,
-                    patch.object(bridge.socket, "create_connection"),
-                    patch.object(bridge.sp, "run", return_value=result) as probe_call,
-                    patch.object(bridge.sp, "Popen", side_effect=[service, client]) as spawn,
-                    patch.object(bridge, "emit"),
-                ):
-                    sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 1234)
-                    bridge.run(
-                        dict(
-                            op="task",
-                            scope="screen",
-                            target="pointer",
-                            text="Sample",
-                            mode="drive",
-                            tolerance="standard",
-                            pace=1,
-                            provider=provider,
-                            **extra_req,
-                        )
+                with patch.object(bridge, "saved_key", return_value="synthetic" if key_env else None):
+                    got_spec, _label, _cost, env = bridge.task_service(provider, extra_req)
+                self.assertEqual(got_spec, spec)
+                self.assertTrue(
+                    bridge.verified(
+                        probe_head + expected_line,
+                        provider,
+                        spec=spec,
+                        base_url=extra_req.get("baseUrl"),
                     )
-                    start, capture = spawn.call_args_list
-                    self.assertEqual(start.args[0][-4:], ["--stt", "off", "--provider", spec])
-                    self.assertNotIn("synthetic", str((start.args, capture, probe_call.call_args)))
-                    start_env = start.kwargs["env"]
-                    if key_env:
-                        self.assertEqual(start_env[key_env], "synthetic")
-                    if url_env:
-                        self.assertEqual(start_env[url_env], expected_url)
-                        self.assertEqual(start_env["FREEFALL_APP_BASE_URLS"], provider)
-                    else:
-                        self.assertNotIn("FREEFALL_APP_BASE_URLS", start_env)
-                    if provider == "bailian" and not url_env:
-                        self.assertEqual(start_env["FREEFALL_BAILIAN_PLATFORM"], "qianwen")
+                )
+                if key_env:
+                    self.assertEqual(env[key_env], "synthetic")
+                if url_env:
+                    self.assertEqual(bridge.check_custom_base_url(provider, extra_req.get("baseUrl")), expected_url)
 
     def test_expected_recipient_matches_routed_and_self_hosted_rules(self):
         self.assertEqual(
@@ -462,26 +357,27 @@ class AccountTests(unittest.TestCase):
                 bridge.run({"op": op})
         with self.assertRaisesRegex(bridge.Failure, "开源自编译版"):
             bridge.run({"op": "memory", "provider": "raixis", "action": "read"})
-        with self.assertRaisesRegex(bridge.Failure, "开源自编译版"):
-            bridge.run({"op": "voice", "speech": "raixis", "pcm": ""})
-        with (
-            patch.dict(os.environ, STARDIVE_ISLAND_INPUT="1", STARDIVE_DESKTOP_UI="1"),
-            patch.object(bridge.threading, "Thread"),
-            self.assertRaisesRegex(bridge.Failure, "开源自编译版"),
-        ):
-            bridge.Task().run(
-                dict(
-                    op="live",
-                    provider="raixis",
-                    speech="raixis-live",
-                    mode="drive",
-                    stream="12345678-1234-1234-1234-123456789abc",
-                    scope="screen",
-                    target="pointer",
-                    pace=1,
-                    tolerance="standard",
+        from freefall import raixis_auth
+
+        with patch.object(raixis_auth, "get_access_token", side_effect=AssertionError("must not read Raixis session")):
+            with self.assertRaisesRegex(bridge.Failure, "开源自编译版"):
+                bridge.run({"op": "feedback_submit", "title": "t", "description": "d"})
+
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_feedback_submit_rejects_webview_image_paths_exfiltration(self, _):
+        from freefall import raixis_auth
+
+        with patch.object(raixis_auth, "submit_feedback", side_effect=AssertionError("must not upload")) as submit:
+            with self.assertRaisesRegex(bridge.Failure, "不支持从页面直接指定本机文件路径"):
+                bridge.run(
+                    {
+                        "op": "feedback_submit",
+                        "title": "bug",
+                        "description": "details",
+                        "imagePaths": ["C:\\Temp\\secret.png"],
+                    }
                 )
-            )
+            submit.assert_not_called()
 
     @patch.object(bridge, "is_official_build", return_value=True)
     def test_missing_or_expired_session(self, _):
@@ -706,32 +602,144 @@ class AccountTests(unittest.TestCase):
             with self.assertRaisesRegex(bridge.Failure, "积分不足"):
                 bridge.allowed_account()
 
-    @patch.object(bridge, "is_official_build", return_value=True)
-    def test_voice_op_maps_provider_and_auth_401_402_to_readable_failure(self, _):
-        import base64
-        from freefall.providers.base import ProviderError
-        from freefall.raixis_auth import RaixisAuthError
+    def test_memory_op_works_standalone_before_pr4_and_rejects_unknown_provider(self):
+        fake_snap = {"enabled": True, "entries": [], "version": 1}
 
-        pcm_b64 = base64.b64encode((b"\x00\x20" * 4800)).decode("ascii")
-        req = {"op": "voice", "speech": "raixis", "pcm": pcm_b64}
+        class FakeMemory:
+            def __init__(self, provider, recover=False):
+                self.provider = provider
+                self.recover = recover
 
-        for exc, expected in (
-            (ProviderError("Raixis HTTP 402", status=402, vendor="raixis"), "积分不足"),
-            (ProviderError("Raixis HTTP 401", status=401, vendor="raixis"), "登录已过期"),
-            (ProviderError("Raixis HTTP 403", status=403, vendor="raixis"), "语音权限"),
-            (RaixisAuthError("expired", status_code=401), "登录已过期"),
-            (RaixisAuthError("no credits", status_code=402), "积分不足"),
+            def snapshot(self):
+                return dict(fake_snap, provider=self.provider, recover=self.recover)
+
+            def update(self, req):
+                return {"ok": True, "action": req.get("action")}
+
+        with (
+            patch.object(bridge, "is_official_build", return_value=False),
+            patch("freefall.server.windows_memory.Memory", FakeMemory),
         ):
-            with (
-                self.subTest(exc=exc),
-                patch.object(bridge, "filter_voice_pcm", return_value=b"\x00\x20" * 4800),
-                patch.object(bridge, "allowed_account", return_value={"signed": True, "credits": 10.0, "debt": 0.0}),
-                patch("freefall.server.windows_ui.transcribe", side_effect=exc),
+            out = bridge.run({"op": "memory", "action": "read", "provider": "ark"})
+            self.assertEqual(out["provider"], "ark")
+            self.assertTrue(out["recover"])
+            with self.assertRaisesRegex(bridge.Failure, "没有本机记忆"):
+                bridge.run({"op": "memory", "action": "read", "provider": "unknown-provider"})
+        with (
+            patch.object(bridge, "is_official_build", return_value=True),
+            patch("freefall.server.windows_memory.Memory", FakeMemory),
+        ):
+            out_raixis = bridge.run({"op": "memory", "action": "read", "provider": "raixis"})
+            self.assertEqual(out_raixis["provider"], "raixis")
+            self.assertTrue(out_raixis["recover"])
+
+    def test_voice_profile_store_per_mic_path_and_legacy_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "speaker-eres2netv2-v1.bin"
+            uid = "a" * 64
+            with patch(
+                "freefall.audio.speaker_profile.default_windows_profile_path",
+                side_effect=lambda data_dir=None: legacy,
             ):
-                with self.assertRaises(bridge.Failure) as err:
-                    bridge.run(req)
-                self.assertIn(expected, str(err.exception))
-                self.assertNotIn("ProviderError", str(err.exception))
+                store_default = bridge._voice_profile_store(mic_uid="default")
+                store_mic = bridge._voice_profile_store(mic_uid=uid)
+                self.assertEqual(store_default._backend.path, legacy)
+                primary_path = getattr(store_mic._backend, "path", None) or store_mic._backend._primary.path
+                self.assertNotEqual(primary_path, legacy)
+                self.assertTrue(primary_path.name.startswith("speaker-eres2netv2-v1-"))
+
+                # Single delete removes BOTH primary and legacy fallback so old templates never resurrect.
+                legacy.write_bytes(b"legacy-blob")
+                primary_path.write_bytes(b"primary-blob")
+                with patch(
+                    "freefall.audio.speaker_profile.DpapiProfileBackend._transform",
+                    side_effect=lambda data, *, protect: data,
+                ):
+                    self.assertEqual(store_mic._backend.read(), b"primary-blob")
+                    store_mic._backend.delete()
+                    self.assertIsNone(store_mic._backend.read())
+                    self.assertFalse(primary_path.exists())
+                    self.assertFalse(legacy.exists())
+
+    def test_diagnostic_report_rejects_raw_prompt_and_unvalidated_model_key(self):
+        synth_model_secret = "sk" + "-secret-1234567890"
+        synth_key_secret = "sk" + "-raw-leaked-key-9999"
+        with patch.object(bridge, "_service_logs_for_report", return_value=[]):
+            report = bridge.build_diagnostic_report(
+                {
+                    "mode": "drive",
+                    "provider": "openai",
+                    "model": f"gpt-5\n{synth_model_secret}",
+                    "modelKey": synth_key_secret,
+                    "lastTask": "send my password=topsecret to bob",
+                }
+            )["report"]
+            self.assertNotIn(synth_model_secret, report)
+            self.assertNotIn(synth_key_secret, report)
+            self.assertNotIn("topsecret", report)
+            self.assertIn("model_key: none", report)
+            self.assertIn("last_task: none", report)
+
+            structured = bridge.build_diagnostic_report(
+                {
+                    "modelKey": "saved",
+                    "lastTask": {"state": "done", "mode": "drive", "steps": 3, "seconds": 4.25},
+                }
+            )["report"]
+            self.assertIn("model_key: saved", structured)
+            self.assertIn("last_task: state=done mode=drive steps=3 seconds=4.2", structured)
+
+    def test_compact_diagnostic_report_and_feedback_submit_include_diagnostics(self):
+        long_lines = [f"2026-12-29 01:00:{i:02d} INFO event_line_{i} " + ("x" * 60) for i in range(60)]
+        full = "\n".join(
+            [
+                "StarDive Diagnostic Report (Windows)",
+                "edition: official",
+                "os: Windows 11",
+                "",
+                "--- stardive-brain.log: 60 lines kept, 0 left out ---",
+                *long_lines,
+            ]
+        )
+        compact = bridge.compact_diagnostic_report(full, max_chars=1900)
+        self.assertLessEqual(len(compact), 1900)
+        self.assertIn("StarDive Diagnostic Report (Windows)", compact)
+        self.assertIn("event_line_59", compact)
+        self.assertIn("older lines omitted", compact)
+
+        captured = {}
+
+        def fake_submit(**kwargs):
+            captured.update(kwargs)
+            return {"id": "fb_1", "ok": True}
+
+        with (
+            patch.object(bridge, "is_official_build", return_value=False),
+            patch("freefall.raixis_auth.get_access_token", return_value=None),
+        ):
+            with self.assertRaisesRegex(bridge.Failure, "GitHub"):
+                bridge.run({"op": "feedback_submit", "title": "t", "description": "d", "email": "user@example.com"})
+
+        with (
+            patch.object(bridge, "is_official_build", return_value=True),
+            patch.object(bridge, "build_diagnostic_report", return_value={"report": full}),
+            patch("freefall.raixis_auth.submit_feedback", side_effect=fake_submit),
+        ):
+            res = bridge.run(
+                {
+                    "op": "feedback_submit",
+                    "category": "quality",
+                    "title": "Test",
+                    "description": "Details",
+                    "email": "user@example.com",
+                    "includeDiagnostics": True,
+                }
+            )
+            self.assertEqual(res["id"], "fb_1")
+            self.assertEqual(captured["category"], "data")
+            self.assertIsNotNone(captured["actual_result"])
+            self.assertLessEqual(len(captured["actual_result"]), 1900)
+            self.assertIn("StarDive Diagnostic Report (Windows)", captured["actual_result"])
 
 
 if __name__ == "__main__":

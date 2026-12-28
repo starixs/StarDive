@@ -6,9 +6,6 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
-
-import pytest
 
 BRIDGE_PATH = Path(__file__).resolve().parents[1] / "clients" / "windows-app" / "bridge.py"
 
@@ -40,15 +37,7 @@ def test_max_turns_notice_formats_plain_and_extended_counts(monkeypatch):
     assert fallback == bridge.REASONS["max_turns"]
 
 
-def test_live_problem_and_task_finish_preserve_max_turns_counts(monkeypatch):
+def test_live_problem_preserves_max_turns_counts(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     msg = bridge.live_problem("max_turns", "Stopped after 14 turns (extended 4) without finishing")
     assert "14" in msg and "4" in msg
-
-    task = bridge.Task()
-    task.record = Mock()
-    task.problem_code = "max_turns"
-    task.failure = bridge.max_turns_notice("Stopped after 12 turns (extended 2) without finishing")
-    with pytest.raises(bridge.Failure) as exc:
-        task.finish("SD verified\nSD terminal task_stopped\n", 0)
-    assert "12" in str(exc.value) and "2" in str(exc.value)

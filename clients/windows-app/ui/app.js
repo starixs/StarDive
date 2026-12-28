@@ -3232,8 +3232,11 @@ function island(){
       submitted=true;
       const answer=await request("task",taskReq);
       if(gen!==generation)return true;
+      if(answer?.stopped){say("已停止","可修改后再次提交");return false;}
       if(clearInput)input.value="";
       if(answer?.completed===true&&!answer.needs_input&&p.provider==="raixis")view?.completed();
+      const replyText=String(answer?.text||"").trim();
+      if(!replyText&&!answer?.needs_input){ready();return true;}
       const hasOptions=answer?.needs_input&&Array.isArray(answer?.options)&&answer.options.length>0;
       const shown=hasOptions&&showChoices(answer.options);
       say(shown?"请选择 · "+answer.text:answer.needs_input?"需要补充":"回复",answer.text,"answer_visible");

@@ -106,6 +106,8 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       assert.equal(await settings.locator("[data-provider]").count(),0);
       assert.equal(await settings.evaluate(()=>window.__TAURI__.core.invoke("request",{req:{op:"ark_status"}})
         .then(()=>false,()=>true)),true);
+      await settings.waitForSelector("#raixisPanel");
+      await settings.screenshot({path:path.join(evidence,"raixis.png")});
     }else{
       await click(settings,'[data-provider="ark"]');
       await settings.waitForFunction(()=>document.querySelector("#keyNote").textContent.includes("尚未保存"));
@@ -125,7 +127,7 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       assert.equal(await settings.isEnabled("#keyVerify"),true);
       assert.equal(await settings.inputValue("#providerKey"),"");
       assert.equal(await settings.evaluate(key=>JSON.stringify(localStorage).includes(key),fixture),false);
-      const file=path.join(profile,"StarDiveIslandTest007","Service",".stardive","ark_key.bin");
+      const file=path.join(profile,"StarDive","Service",".stardive","ark_key.bin");
       const encrypted=fs.readFileSync(file);
       assert.ok(!encrypted.includes(fixture));
       const provider=()=>island.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).provider);
@@ -149,11 +151,8 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       await settings.waitForFunction(()=>document.querySelector("#keyNote").textContent.includes("尚未保存"));
       assert.ok(fs.readFileSync(file).equals(encrypted));
       assert.equal(await provider(),"deepseek");
-      await click(settings,'[data-provider="raixis"]');
-      assert.equal(await provider(),"raixis");
+      assert.equal(await settings.locator('[data-provider="raixis"]').count(),0);
     }
-    await settings.waitForSelector("#raixisPanel");
-    await settings.screenshot({path:path.join(evidence,"raixis.png")});
     await click(settings,'nav button:first-child');
     console.log("PASS edition-specific providers, settings-only access and island sync");
     await click(settings,'button[data-mode="drive"]');

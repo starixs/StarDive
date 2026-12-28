@@ -19,7 +19,7 @@ async def probe(provider):
             ("_BASE_URL", "_API_KEY")
         ):
             del os.environ[key]
-    home = str(Path(os.environ["LOCALAPPDATA"]) / "StarDiveIslandTest007" / "Service")
+    home = str(Path(os.environ["LOCALAPPDATA"]) / "StarDive" / "Service")
     os.environ.update(HOME=home, USERPROFILE=home, STARDIVE_DESKTOP_UI="1", FREEFALL_EXIT_WITH_APP="1")
     import bridge
     from freefall.providers import get_provider

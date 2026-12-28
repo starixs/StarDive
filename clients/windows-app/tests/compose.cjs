@@ -76,7 +76,7 @@ for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","
       providerModels:customModel?{[provider]:customModel}:{},
       providerBaseUrls:customBaseUrl?{[provider]:customBaseUrl}:{}
     },
-    null,false
+    null,provider==="raixis"
   );
   ids.keyboard.onclick();
   ids.prompt.value="仅测试";

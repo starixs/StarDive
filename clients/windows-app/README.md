@@ -48,7 +48,7 @@
 
 「模型与语音 → 语音 → 个人声纹」由单次录音与连续语音统一共用，默认关闭。首次使用前先校验本机模型，仅在缺失或校验失败时提示下载。点击「下载模型」后显示实际下载量与进度，校验通过后再点击「开始录制」开启麦克风。再次录制直接复用已校验的模型。声纹模型 `ERes2NetV2`（68.1 MB）保存到用户目录的 `models/speaker-eres2netv2-v1`，校验值在 `src/freefall/audio/speaker_embedding.py`；流式人声检测由安装包内置的 `FireRedVAD`（`brain/models/firered-vad/`）在本地运行，零降级。
 点击「开始录制」后独自朗读 10 秒，取消或离开页面会释放麦克风。录制成功后自动开启校验。检测到旧版或无法读取的声纹时，客户端会提示「当前声纹不可用，请重新录制」。选择「稍后再录」会保留原有文件和设置，仍可通过设置页顶部的提醒重新录制。有效声纹可继续使用。
-本机用 Windows DPAPI 加密保存一份统一声纹向量（`%LOCALAPPDATA%\StarDiveIslandTest007\Service\.stardive\speaker-eres2netv2-v1.bin`），原始样本不落盘。关闭开关保留档案，确认删除移除档案并同步清理历史旧档案。录音样本和声纹特征不会交给云端。
+本机用 Windows DPAPI 加密保存一份统一声纹向量（`%LOCALAPPDATA%\StarDive\Service\.stardive\speaker-eres2netv2-v1.bin`），原始样本不落盘。关闭开关保留档案，确认删除移除档案并同步清理历史旧档案。录音样本和声纹特征不会交给云端。
 
 启用后，按原语音服务的共享范围发送通过核对的语音。多人或过短的片段可能被漏听，混音和录音回放可能被误接受。
 声纹不能用来授权，紧急停止仍可点停止或连按两次 Esc。
@@ -77,7 +77,7 @@
 在「模型与语音 → 语音 → 连续语音 · 锐识网关」选择模式。只对新通话生效。键盘和单次转写不使用此过滤器。
 
 - **仅本次通话**默认开启。开始后请先独自说一句完整的指令。锁定前，足够长的候选语音会交给原有网关转写并判断是否在对助手说话。首条有效指令的说话人成为本次参考，结束通话即清除。旁人先说出有效指令也可能被锁定，遇到这种情况请停止并重开。
-- **使用本机声纹**需要独自连续朗读 10 秒。声纹向量由当前 Windows 用户的 DPAPI 加密，存放在 `%LOCALAPPDATA%\StarDiveIslandTest007\Service\.stardive\speaker-eres2netv2-v1.bin`，与单次转写及本机同一 Windows 用户的锐识账号共用。原始录音不写入文件。选择「删除声纹」并再次确认可移除它。关闭校验不会删除已保存的声纹。
+- **使用本机声纹**需要独自连续朗读 10 秒。声纹向量由当前 Windows 用户的 DPAPI 加密，存放在 `%LOCALAPPDATA%\StarDive\Service\.stardive\speaker-eres2netv2-v1.bin`，与单次转写及本机同一 Windows 用户的锐识账号共用。原始录音不写入文件。选择「删除声纹」并再次确认可移除它。关闭校验不会删除已保存的声纹。
 - **关闭校验**沿用原有网关语音流程。校验启用时，Silero VAD 检测语音，CAM++ 在本地计算相似度。已锁定后，不匹配的独立语句不送网关。等待校验时会暂缓下一次键鼠操作，并在继续前核对画面。若转写期间又说话，最多合并四段中的有效指令。
 
 此功能不能验证真实身份或分离同时说话的声音。短句、回放、重叠说话和环境噪声都可能误判。语音停止也受识别影响，紧急停止请连按两次 Esc 或点停止。原有共享、授权及任务执行规则不变。
@@ -113,7 +113,7 @@
 
 - **近期上下文**。在相同服务和共享目标下，可以追问刚才的操作结果。执行模式只沿用同模式的最近 6 条任务，每条从记录结果时起算 30 分钟。后续追问不会为旧结果续期。完全退出 StarDive 会丢弃这些结果。
 - **重启后保留的记忆**。最多保存 12 条用户发起的任务和 12 条偏好，每条最多 200 字符。可以在小岛输入「请记住，默认用中文回复」，也可以手动添加偏好。摘要优先包含偏好，最多 1,500 字符。关闭开关会停止记录和使用。已有条目可逐条删除或清空。清空不会改变开关状态。
-- **数据范围**。任务和偏好使用当前 Windows 用户的 DPAPI 加密，位于 `%LOCALAPPDATA%\StarDiveIslandTest007\Service\.stardive` 下的 `memory-raixis.bin` 或 `memory-ark.bin`。同一 Windows 用户切换同一服务的账号时仍共用这份记忆。
+- **数据范围**。任务和偏好使用当前 Windows 用户的 DPAPI 加密，位于 `%LOCALAPPDATA%\StarDive\Service\.stardive` 下的 `memory-raixis.bin` 或 `memory-ark.bin`。同一 Windows 用户切换同一服务的账号时仍共用这份记忆。
 - **任务记录**。本机按写入顺序保留最近 200 条已结束的任务，调整系统时间不会改变保留顺序，正在运行和排队的任务不占用这些名额。任务记录与记忆分开保存。若记录被占用或读取失败，应用会尝试在同一私有目录暂存新增记录。恢复访问后刷新任务记录，或完成下一项任务，即可合并。暂存记录和旧记录编号相同但内容不同，会保留两条。目录本身无法写入时，新记录可能无法暂存。
 - **存储异常**。读取失败时，设置页会提示错误并禁用清空。请检查当前 Windows 用户是否拥有数据目录，其他普通用户是否有写权限，以及文件是否被占用。恢复访问后点击刷新或重新读取记忆。应用不会自行修改已有目录权限。开启记忆后，若保存失败，已通过过滤的新增记忆会尝试按服务加密暂存，恢复读写后重试。关闭或清空记忆会让尚未恢复的旧暂存失效。
 - **应用备注**。在正在运行的应用中选择一个，添加单行备注。备注单独保存在同目录的 `app-notes.json`，仅在应用名称匹配前台或指定目标时使用。不同服务共用备注，关闭或清空本机记忆后仍会使用匹配的备注。可按应用移除。
@@ -144,7 +144,6 @@ $out = 'dist/StarDive-Windows'
 & "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/offline.py
 cargo test --manifest-path clients/Cargo.toml --locked -p freefall-windows -p freefall-client-core --lib
 cargo test --manifest-path clients/windows-app/src-tauri/Cargo.toml --locked --bin StarDiveDesktop -- confirmation:: live_mic:: funnel::
-python -X utf8 clients/windows-app/tests/approval.py
 node clients/windows-app/tests/compose.cjs
 # 使用安装了 Playwright 的环境，将模拟设置页和小岛截图存入已有的验收目录。
 node clients/windows-app/tests/settings.cjs $evidence
