@@ -110,3 +110,77 @@ def is_readonly_intent(text: str | None) -> bool:
     return bool(
         excluded or _NO_TOUCH.search(cleaned) or _OBSERVATION.fullmatch(cleaned) or _READONLY_INTENT.search(cleaned)
     )
+
+
+# These references authorize fetching context, never an action or a confirmation.
+_HISTORY_REFERENCE = re.compile(
+    r"(?:(?:刚才|之前|上次|昨天|前天|上回).{0,8}(?:我让|你|任务|操作|那个|那份|那条|做过|打开过|说过)|"
+    r"(?:上一个|上一条|最近的?|历史)(?:任务|指令|请求)|再来一次|再做一遍|"
+    r"\b(?:previous (?:task|request)|last time|recent tasks?|do that again|you (?:did|said) earlier)\b)",
+    re.I,
+)
+
+
+def references_history(text: str) -> bool:
+    return bool(_HISTORY_REFERENCE.search(clean_transcript(text)))
+
+
+def references_previous_answer(text: str) -> bool:
+    """A local follow-up can use the last answer without loading saved tasks."""
+    return bool(
+        re.search(
+            r"^(?:那?它|那他|那她|再详细|再解释|再说一遍|接着说|继续说|具体一点|详细一点|展开说|"
+            r"换个说法|说得再|为什么呢|然后呢|tell me more|elaborate|say that again|what about (?:it|that))",
+            clean_transcript(text),
+            re.I,
+        )
+    )
+
+
+def voice_clarification(
+    text: str, *, open_target: str = "", weak_audio: bool = False, other_action: bool = False
+) -> str:
+    """Check the current utterance against a proposed action, without inferring a missing target."""
+    from .. import instant
+    from .eou import evaluate_semantic_closure
+
+    words = clean_transcript(text).strip()
+    if not words:
+        return "weak_audio" if weak_audio else ""
+    closure = evaluate_semantic_closure(words)
+    if closure.reason == "missing_object" and instant.match(words) is None:
+        return "missing_object"
+    if not (open_target or other_action) or references_history(words):
+        return ""
+
+    # Only compare single, explicit open requests. A multi-step request can
+    # legitimately involve several apps. Leave links and screen objects alone.
+    def normalized(name: str) -> str:
+        return "".join(name.casefold().removesuffix(".app").removesuffix(".exe").split())
+
+    command = instant.match(words)
+    # Native speech also names apps outside the local fast-lane vocabulary.
+    direct = re.fullmatch(r"(?:请|麻烦)?(?:帮我|给我)?(?:打开|启动|切换到|切到)\s*([\w+ -]{1,48})[。！!.]?", words)
+    if direct and not re.search(
+        r"然后|接着|再|并|以及|之后|里面|网页|文件|链接|聊天|对话|标签|窗口|这个|那个|这里|那里|搜索|点击|输入|发送|新建|创建|删除|下载|导出|第[一二三四五六七八九十\d]",
+        direct[1],
+    ):
+        requested = normalized(re.sub(r"(?:应用|软件|客户端|程序)$", "", direct[1]))
+    elif command is not None and command.kind == "open" and "://" not in command.text:
+        requested = normalized(command.text)
+    else:
+        return ""
+    if other_action:
+        return "extra_action"
+    proposed = normalized(open_target)
+    if not requested or requested == proposed:
+        return ""
+    # A category ("translation software", for example) may resolve to a
+    # localized application name. It supplies no comparable proper name.
+    if direct and direct[1].endswith(("软件", "应用", "程序")) and not requested.isascii() and proposed.isascii():
+        return ""
+    if requested.endswith(("浏览器", "browser")) and instant.is_browser(open_target):
+        # The OS can resolve localized browser names differently from ASR.
+        if requested in {"浏览器", "browser", "webbrowser"} or not requested.isascii():
+            return ""
+    return "target_conflict"

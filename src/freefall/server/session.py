@@ -2497,6 +2497,7 @@ class Session:
             MANAGED_DB_FILENAME,
             _PRE_STARDIVE_DB_FILENAME,
             _unlink_corrupt_sqlite_files,
+            clear_legacy_store,
             is_corrupt_sqlite_error,
         )
 
@@ -2516,8 +2517,7 @@ class Session:
 
         def _purge_and_vacuum_sync() -> None:
             with self._fastbrain_purge_thread_lock:
-                if stale_db_path.exists() and not stale_db_path.is_symlink():
-                    _unlink_corrupt_sqlite_files(stale_db_path)
+                clear_legacy_store(base_dir)
                 if not db_path.exists() or db_path.is_symlink():
                     return
                 try:
@@ -2583,7 +2583,9 @@ class Session:
         memory_enabled = bool(updated) if enabled is None else bool(enabled)
         changed = self.memory != updated
         enabled_changed = prev_enabled != memory_enabled
-        should_revoke = clear or not memory_enabled
+        # Legacy clients send only an empty text for clear. A switch always carries enabled.
+        purge = clear or (enabled is None and not updated)
+        should_revoke = purge or not memory_enabled
         if should_revoke:
             had_memory = bool(self.memory) or prev_enabled
             if had_memory or self.live is not None or self._qwen_text_agent is not None:
@@ -2592,28 +2594,16 @@ class Session:
             self._conversation_tasks.clear()
             self._history.clear()
             revoked_disk = False
-            if isinstance(self.live, SeedRealtimeAgent):
-                self.live.revoke_memory()
-            elif self.live is not None and hasattr(self.live, "revoke_memory"):
-                if getattr(self.live, "_managed_disk_db", False) and not getattr(
-                    self.live, "_writer_closing_store", False
-                ):
+            for agent in (self.live, self._qwen_text_agent, *self._retiring_live_agents):
+                if agent is None or not hasattr(agent, "revoke_memory"):
+                    continue
+                if not purge and hasattr(agent, "suspend_memory"):
+                    agent.suspend_memory()
+                    continue
+                if getattr(agent, "_managed_disk_db", False) and not getattr(agent, "_writer_closing_store", False):
                     revoked_disk = True
-                self.live.revoke_memory()
-            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
-                if getattr(self._qwen_text_agent, "_managed_disk_db", False) and not getattr(
-                    self._qwen_text_agent, "_writer_closing_store", False
-                ):
-                    revoked_disk = True
-                self._qwen_text_agent.revoke_memory()
-            for retiring in list(self._retiring_live_agents):
-                if hasattr(retiring, "revoke_memory"):
-                    if getattr(retiring, "_managed_disk_db", False) and not getattr(
-                        retiring, "_writer_closing_store", False
-                    ):
-                        revoked_disk = True
-                    retiring.revoke_memory()
-            if not revoked_disk:
+                agent.revoke_memory()
+            if purge and not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex
@@ -2637,7 +2627,7 @@ class Session:
         safe_title = redact_memory_text(title.strip(), limit=200).strip()
         if not safe_title or "[redacted" in safe_title:
             return
-        if self.desktop_memory is not None and outcome == "done":
+        if self.memory_on and self.desktop_memory is not None and outcome == "done":
             await self._record_desktop_memory(safe_title)
         self._fastbrain_task_seq += 1
         task_id = f"fb_{self._fastbrain_task_seq}"
@@ -2657,7 +2647,7 @@ class Session:
 
     async def _record_desktop_memory(self, title: str) -> None:
         dm = self.desktop_memory
-        if dm is None:
+        if dm is None or not self.memory_on:
             return
 
         def _write() -> str:
@@ -2670,7 +2660,7 @@ class Session:
             if self.desktop is not None:
                 self.desktop.send("status", label="本机记忆写入失败")
         else:
-            if self.desktop_memory is dm:
+            if self.desktop_memory is dm and self.memory_on:
                 self.memory = ctx
 
     def mark_user_task(self, task):
@@ -2687,11 +2677,18 @@ class Session:
         self._history = [h for h in self._history if h[1] == self.mode and now - h[0] <= HISTORY_TTL_S]
         return [(q, a, user) for _, _, q, a, user in self._history]
 
-    def live_context(self) -> str:
+    def live_preferences(self) -> str:
+        return self.live_context(include_recent=False)
+
+    def live_context(self, *, include_recent: bool = True) -> str:
         """User memory and current-app notes formatted as fenced untrusted context for Live models."""
         parts: list[str] = []
-        if self.memory:
-            parts.append(memory_hint(self.memory))
+        memory = self.memory
+        if not include_recent:
+            # MemoryStore.context sends preferences first, then one bounded task list.
+            memory = memory.partition("Recent tasks (newest first):")[0].strip()
+        if memory:
+            parts.append(memory_hint(memory))
         if self.app_notes and getattr(self.cfg, "data_dir", ""):
             front = self.state.get("frontmost_app")
             app_name = self.target_app or (front if isinstance(front, str) else None)

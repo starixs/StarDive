@@ -121,6 +121,8 @@ class NativeVoiceTurn:
     sent_cursor: tuple[Any, Any, tuple[int, int]] | None = None
     transcript: str = ""
     transcript_partial: str = ""
+    output_ids: set[str] = field(default_factory=set)
+    response_ready: asyncio.Event = field(default_factory=asyncio.Event)
     telemetry: TurnTelemetry | None = None
     error: BaseException | None = None
     audio_only_confirm: bool = False
@@ -575,6 +577,7 @@ class QwenNativeVadDuplex:
                 extra["speaker_similarity"] = round(float(spk.similarity), 3)
         payload = dict(
             c.metrics,
+            trace_sid=self.agent._trace_sid,
             utterance_id=int(c.key[1]),
             duration_ms=len(c.pcm_buf) // 32,
             voiced_ms=c.voiced_ms,
@@ -1086,6 +1089,11 @@ class QwenNativeVadDuplex:
                     _, _, (cx, cy) = cursor
                     extra_parts.append(f"cursor=({cx},{cy})")
 
+            if a._voice_question and not (c.steering or c.audio_only_confirm):
+                extra_parts.append(a._voice_question)
+            a.context.begin_voice(
+                continuing=bool(c.steering or paused_goal or a._pending_ask_options or c.audio_only_confirm)
+            )
             prep = await adapter.prepare_native_vad_turn(
                 a.context,
                 steering=c.steering,
@@ -1215,6 +1223,8 @@ class QwenNativeVadDuplex:
                 c.transcript = text
 
             def _on_delta(delta: str) -> None:
+                if c.transcript:
+                    c.response_ready.set()
                 if not c.enqueued:
                     c.stop_tx()
                     self._enqueue_for_execution(c)
@@ -1231,6 +1241,7 @@ class QwenNativeVadDuplex:
                 on_transcript_delta=_on_transcript_delta,
                 on_transcript_completed=_on_transcript_completed,
                 on_delta=_on_delta,
+                output_ids=c.output_ids,
             )
             c.telemetry = tel
 
@@ -1288,6 +1299,7 @@ class QwenNativeVadDuplex:
                 await a._emit_reply(message, text_input=False)
                 self.report_dial_failure(exc)
         finally:
+            c.response_ready.set()
             if eof_watchdog is not None and not eof_watchdog.done():
                 eof_watchdog.cancel()
                 with suppress(Exception):
@@ -1310,6 +1322,12 @@ class QwenNativeVadDuplex:
                 if c.session_task is not None and not c.session_task.done():
                     await asyncio.gather(c.session_task, return_exceptions=True)
                 return
+            # No separate ASR request or timeout. If the first token races a
+            # transcript, the existing reader buffers until response completion.
+            if c.session_task is not None and not c.audio_only_confirm and a._pending_confirm is None:
+                await c.response_ready.wait()
+                if c.cancel_event.is_set() or a._authority_block_reason(c.authority) or not c.authorized():
+                    return
             if c.steering:
                 a.context.steering = True
             await a._run_utterance(
@@ -1317,7 +1335,7 @@ class QwenNativeVadDuplex:
                 "",
                 interrupted=c.barge_in or c.steering,
                 authority=c.authority,
-                local_transcript=c.transcript or c.transcript_partial,
+                local_transcript=c.transcript,
                 audio_seq=c.seq,
                 speech_cursor=c.sent_cursor,
                 prestreamed_audio=True,
