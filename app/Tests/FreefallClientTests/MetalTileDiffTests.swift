@@ -212,6 +212,13 @@ import Testing
         // Visible quarter change must report ~25% tiles changed.
         let r3 = try #require(meta3.tile_diff_ratio)
         #expect(r3 >= 0.20 && r3 <= 0.30)
+        #expect(meta1.diff_tiles == [])
+        #expect(meta1.diff_tile_overflow == true)
+        #expect(meta2.diff_tiles == [])
+        #expect(meta2.diff_tile_overflow == false)
+        let d3 = try #require(meta3.diff_tiles)
+        #expect(d3.count == MetalTileDiffer.maxDiffTiles)
+        #expect(meta3.diff_tile_overflow == true)
 
         // Multi-display opt-out emits no tile_grid so DisplayStream metadata stays <= 2048 bytes.
         var segmentedOpts = CaptureOptions()
@@ -226,5 +233,167 @@ import Testing
         #expect(segmentedFrames[0].meta.tile_grid == nil)
         #expect(segmentedFrames[0].meta.tile_diff_ratio == nil)
         #expect(segmentedFrames[0].meta.tile_rgb_diff_ratio == nil)
+        #expect(segmentedFrames[0].meta.diff_tiles == nil)
+        #expect(segmentedFrames[0].meta.diff_tile_overflow == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func fineDiffTilesCatchSmallSubTileDigitOnBothMetalAndCPU(ioSurface: Bool) throws {
+        // 1088x704 has 34x22 = 748 px per 32x32 tile. A 4x5 = 20 px white stroke
+        // shifts the tile mean by only ~5.7 (< 12), washing out coarse tile ratios,
+        // yet lossless diff_tiles must catch it identically on Metal GPU and CPU.
+        let width = 1088
+        let height = 704
+        let tileCol = 10
+        let tileRow = 5
+        let tileIdx = tileRow * 32 + tileCol
+        let x0 = (tileCol * width) / 32 // 340
+        let y0 = (tileRow * height) / 32 // 110
+
+        let base = try Self.makePixelBuffer(width: width, height: height, ioSurface: ioSurface) { _, _ in (40, 40, 40) }
+        let withDigit = try Self.makePixelBuffer(width: width, height: height, ioSurface: ioSurface) { x, y in
+            if x >= x0 + 6 && x < x0 + 10 && y >= y0 + 4 && y < y0 + 9 {
+                return (255, 255, 255)
+            }
+            return (40, 40, 40)
+        }
+        let tinyNoise = try Self.makePixelBuffer(width: width, height: height, ioSurface: ioSurface) { x, y in
+            if (x == x0 + 6 || x == x0 + 7) && y == y0 + 4 {
+                return (255, 255, 255) // only 2 px (< fineTileMinPixels=4)
+            }
+            if x >= x0 + 10 && x < x0 + 20 && y >= y0 + 10 && y < y0 + 16 {
+                return (50, 50, 50) // delta 10 (< finePixelDeltaThreshold=12)
+            }
+            return (40, 40, 40)
+        }
+
+        let gpu = MetalTileDiffer()
+        let cpu = MetalTileDiffer(forceCPU: true)
+        let r0GPU = try #require(gpu.compute(base, width: width, height: height))
+        let r0CPU = try #require(cpu.compute(base, width: width, height: height))
+        #expect(r0GPU.diffTiles.isEmpty && r0GPU.diffTileOverflow == true)
+        #expect(r0CPU.diffTiles.isEmpty && r0CPU.diffTileOverflow == true)
+        gpu.commit(r0GPU)
+        cpu.commit(r0CPU)
+
+        // Sub-threshold noise must produce zero diff_tiles and nil changedRect.
+        let noiseGPU = try #require(gpu.compute(tinyNoise, width: width, height: height))
+        let noiseCPU = try #require(cpu.compute(tinyNoise, width: width, height: height))
+        #expect(noiseGPU.diffTiles.isEmpty && noiseGPU.diffTileOverflow == false && noiseGPU.changedRect == nil)
+        #expect(noiseCPU.diffTiles.isEmpty && noiseCPU.diffTileOverflow == false && noiseCPU.changedRect == nil)
+
+        // 4x5 digit stroke washes out coarse ratio (0.0) but emits exact [tileIdx, 20, 215, 4, 5].
+        let digitGPU = try #require(gpu.compute(withDigit, width: width, height: height))
+        let digitCPU = try #require(cpu.compute(withDigit, width: width, height: height))
+        #expect(digitGPU.lumaChangeRatio == 0.0 && digitGPU.rgbChangeRatio == 0.0)
+        #expect(digitCPU.lumaChangeRatio == 0.0 && digitCPU.rgbChangeRatio == 0.0)
+        #expect(digitGPU.diffTiles == [[tileIdx, 20, 215, 4, 5]])
+        #expect(digitCPU.diffTiles == [[tileIdx, 20, 215, 4, 5]])
+        #expect(digitGPU.diffTileOverflow == false && digitCPU.diffTileOverflow == false)
+        #expect(digitGPU.changedRect == [x0, y0, 34, 22])
+        #expect(digitCPU.changedRect == [x0, y0, 34, 22])
+    }
+
+    @Test func diffTilesRespectPrivacyMasksAndDeterministicOverflowSorting() throws {
+        let width = 640
+        let height = 320 // 20x10 px per tile
+        let base = try Self.makePixelBuffer(width: width, height: height, ioSurface: true) { _, _ in (60, 60, 60) }
+        // Mutate 40 tiles with distinct pixel counts to verify deterministic sorting and 32-entry cap.
+        let manyChanged = try Self.makePixelBuffer(width: width, height: height, ioSurface: true) { x, y in
+            let gx = (x * 32) / width
+            let gy = (y * 32) / height
+            let idx = gy * 32 + gx
+            if idx < 40 {
+                let lx = x - (gx * width) / 32
+                let ly = y - (gy * height) / 32
+                // Higher idx gets more changed pixels so descending sort puts idx 39 first.
+                let pxCount = 5 + idx
+                if ly * 20 + lx < pxCount {
+                    return (220, 60, 60)
+                }
+            }
+            return (60, 60, 60)
+        }
+        // Mutate only inside redacted tile 0 (0..20, 0..10).
+        let redactedOnly = try Self.makePixelBuffer(width: width, height: height, ioSurface: true) { x, y in
+            if x >= 2 && x < 12 && y >= 2 && y < 8 { return (240, 20, 20) }
+            return (60, 60, 60)
+        }
+
+        let redactRect = [TilePixelRect(x0: 0, y0: 0, x1: 20, y1: 10)]
+        for forceCPU in [false, true] {
+            let maskedDiffer = MetalTileDiffer(forceCPU: forceCPU)
+            let bMask = try #require(maskedDiffer.compute(base, width: width, height: height, redacted: redactRect))
+            maskedDiffer.commit(bMask)
+
+            let rMask = try #require(maskedDiffer.compute(redactedOnly, width: width, height: height, redacted: redactRect))
+            #expect(rMask.diffTiles.isEmpty)
+            #expect(rMask.diffTileOverflow == false)
+            #expect(rMask.changedRect == nil)
+
+            let manyDiffer = MetalTileDiffer(forceCPU: forceCPU)
+            let bMany = try #require(manyDiffer.compute(base, width: width, height: height))
+            manyDiffer.commit(bMany)
+
+            let rMany = try #require(manyDiffer.compute(manyChanged, width: width, height: height))
+            #expect(rMany.diffTiles.count == MetalTileDiffer.maxDiffTiles)
+            #expect(rMany.diffTileOverflow == true)
+            #expect(rMany.diffTiles.first?[0] == 39)
+            #expect(rMany.diffTiles.last?[0] == 8)
+            for i in 1..<rMany.diffTiles.count {
+                #expect(rMany.diffTiles[i - 1][1] >= rMany.diffTiles[i][1])
+            }
+        }
+    }
+
+    @Test func screenCapturerProcessUsesLosslessTileDiffWhenFrameGateMissesSmallStroke() throws {
+        // 1088x704: FrameGate samples 256x160 cell centers. Find a 3x3 patch that sits strictly
+        // between FrameGate sample points so FrameGate.diff returns nil, while MetalTileDiffer catches it.
+        let width = 1088
+        let height = 704
+        let sampledXs = Set((0..<FrameGate.cols).map { min(width - 1, ($0 * width + width / 2) / FrameGate.cols) })
+        let sampledYs = Set((0..<FrameGate.rows).map { min(height - 1, ($0 * height + height / 2) / FrameGate.rows) })
+        let foundX: Int? = (200..<(width - 20)).first { x in
+            guard !sampledXs.contains(x), !sampledXs.contains(x + 1), !sampledXs.contains(x + 2) else { return false }
+            return (x * 32) / width == ((x + 2) * 32) / width
+        }
+        let foundY: Int? = (200..<(height - 20)).first { y in
+            guard !sampledYs.contains(y), !sampledYs.contains(y + 1), !sampledYs.contains(y + 2) else { return false }
+            return (y * 32) / height == ((y + 2) * 32) / height
+        }
+        let gapX = try #require(foundX)
+        let gapY = try #require(foundY)
+
+        let pb1 = try Self.makePixelBuffer(width: width, height: height, ioSurface: true) { _, _ in (35, 35, 35) }
+        let pb2 = try Self.makePixelBuffer(width: width, height: height, ioSurface: true) { x, y in
+            if x >= gapX && x < gapX + 3 && y >= gapY && y < gapY + 3 {
+                return (255, 255, 255) // 9 px bright stroke strictly off FrameGate sample grid
+            }
+            return (35, 35, 35)
+        }
+
+        var frames: [CapturedFrame] = []
+        let capturer = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { frames.append($0) }
+        let area = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1088, heightPt: 704, scale: 1)
+        capturer.display = area
+        capturer.fullDisplay = area
+        capturer.secureFields = { _ in .mask([]) }
+        var fakeTime = 1.0
+        capturer.now = { fakeTime }
+
+        capturer.queue.sync {
+            capturer.process(pb1, status: .complete, displayTime: nil, captured: 1.0)
+            fakeTime = 1.1 // well under 1.0s heartbeat so frame 2 only emits if detected as changed
+            capturer.process(pb2, status: .complete, displayTime: nil, captured: 1.1)
+        }
+
+        #expect(frames.count == 2)
+        let second = try #require(frames.last)
+        let rect = try #require(second.changedRect)
+        #expect(!rect.isEmpty)
+        let tiles = try #require(second.meta.diff_tiles)
+        #expect(tiles.count == 1)
+        #expect(tiles[0][1] == 9)
+        #expect(second.meta.diff_tile_overflow == false)
     }
 }
