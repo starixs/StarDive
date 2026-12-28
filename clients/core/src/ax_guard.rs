@@ -630,6 +630,15 @@ fn strip_safe_compounds(text: &str, keyword: &str) -> String {
     if exclusions.is_empty() {
         return text.to_string();
     }
+    // 清空 exceptions clear a search box or filter; a label naming saved
+    // history (清空搜尋記錄 / 清空搜尋歷史) still deletes stored data.
+    if keyword == "清空"
+        && ["记录", "記錄", "历史", "歷史"]
+            .iter()
+            .any(|m| text.contains(*m))
+    {
+        return text.to_string();
+    }
     let mut out = text.to_string();
     for phrase in exclusions {
         out = out.replace(phrase, "");
@@ -935,12 +944,14 @@ mod tests {
             };
             assert_eq!(match_risk_keyword(&clear_search, false), None, "{title}");
         }
-        let clear_all = AxTargetSnapshot {
-            role: "Button".into(),
-            title: "清空全部內容".into(),
-            ..Default::default()
-        };
-        assert_eq!(match_risk_keyword(&clear_all, false), Some("清空"));
+        for title in ["清空搜索记录", "清空搜尋記錄", "清空搜尋歷史", "清空全部內容"] {
+            let clear_history = AxTargetSnapshot {
+                role: "Button".into(),
+                title: title.into(),
+                ..Default::default()
+            };
+            assert_eq!(match_risk_keyword(&clear_history, false), Some("清空"), "{title}");
+        }
     }
 
     #[test]

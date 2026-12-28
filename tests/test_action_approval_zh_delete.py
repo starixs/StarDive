@@ -19,6 +19,9 @@ DESTRUCTIVE = [
     "註銷帳號",
     "作廢發票",
     "永久清除搜索记录",
+    "清空搜索记录",
+    "清空搜尋記錄",
+    "清空搜尋歷史",
     "清空全部內容",
     "清空所有資料",
     "重置所有设置",
@@ -103,6 +106,25 @@ def test_permanent_clear_of_search_history_still_asks_for_approval():
 
     generic = [dict(role="AXButton", title="确定")]
     assert needs_approval(parse_line("click 20 30"), "Task: 帮我永久清除搜索记录", "", generic, set()) is True
+
+
+@pytest.mark.parametrize("text", ["清空搜索记录", "清空搜尋記錄", "清空搜尋歷史"])
+def test_clearing_saved_search_history_still_asks_for_approval(text):
+    assert sensitive(text) is True
+    assert sensitive_intent(f"请帮我{text}") is True
+    button = [dict(role="AXButton", title=text)]
+    assert sensitive_control(button[0]) is True
+    assert needs_approval(parse_line("click 20 30"), "Task: 整理文件", "", button, set()) is True
+
+    labelled = [dict(role="AXButton", label=text)]
+    assert sensitive_control(labelled[0]) is True
+    assert needs_approval(parse_line("click 20 30"), "Task: 整理文件", "", labelled, set()) is True
+
+    dialog = [dict(role="AXButton", title="确定", dialog=f"要{text}吗？")]
+    assert needs_approval(parse_line("click 20 30"), "Task: 整理文件", "", dialog, set()) is True
+
+    generic = [dict(role="AXButton", title="确定")]
+    assert needs_approval(parse_line("click 20 30"), f"Task: 帮我{text}", "", generic, set()) is True
 
 
 @pytest.mark.parametrize(
