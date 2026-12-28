@@ -156,6 +156,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var newestProvenCapture = -1.0
     private var deliveryFloor = -1.0
     private var lastEmitAttempt: Double = -1
+    private var lastLosslessProbeAt: Double = -1
     let ci = CIContext(options: [.cacheIntermediates: false])
     var display: DisplayGeometry
     /// Session-clock read for capture pacing and timestamps. Replaceable in tests.
@@ -397,7 +398,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async { [weak self] in
             guard let self else { return }
             if !enabled {
-                self.cancelPending(resetPacer: true)
+                self.cancelPending(resetPacer: true, clearInspect: false)
             } else {
                 self.pacer.endVerification()
                 self.pacer.minInterval = self.stardiveMinSendInterval
@@ -465,14 +466,15 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func cancelPending(resetPacer: Bool = false) {
+    private func cancelPending(resetPacer: Bool = false, clearInspect: Bool = true) {
         trailingTimer?.cancel()
         trailingTimer = nil
         trailing = nil
         if resetPacer {
             newestProvenCapture = -1
             deliveryFloor = -1
-            pendingInspect = nil
+            lastLosslessProbeAt = -1
+            if clearInspect { pendingInspect = nil }
             pacer.reset()
             cancelActionFallback()
         } else {
@@ -1439,8 +1441,19 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     if !self.stopped, !self.snapshotPending, !self.regionPending, self.movingTo == nil {
                         if let req = retryInspect, self.lastHold == nil {
                             self.requestSnapshot(.inspect(maxEdge: req.maxEdge, region: req.region))
+                            if self.snapshotPending {
+                                if retryAction, self.pacer.hasActionBoundary {
+                                    self.actionSnapshotQueued = true
+                                }
+                                if self.stardiveSampling, retryTrailing, self.trailing != nil {
+                                    self.trailing?.snapshotQueued = true
+                                }
+                            }
                         } else if retryAction, self.pacer.hasActionBoundary, self.lastHold == nil {
                             self.requestSnapshot(.actionBoundary)
+                            if self.snapshotPending, self.stardiveSampling, retryTrailing, self.trailing != nil {
+                                self.trailing?.snapshotQueued = true
+                            }
                         } else if self.stardiveSampling, retryTrailing, self.trailing != nil {
                             self.requestSnapshot(.trailing(bypassPace: retryBypass))
                         }
@@ -1678,10 +1691,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             // A snapshot may be the first image showing a real change. Compare
             // with the cruise baseline too, so a later revert cannot be lost.
             changed = gate.diff(grid, width: w, height: h)
+            let recentProbe = max(lastSent, max(lastEmitAttempt, lastLosslessProbeAt))
             let canProbeLosslessDiff = !stardiveSampling
                 || pacer.hasActionBoundary
-                || (now() - max(lastSent, lastEmitAttempt) >= stardiveMinSendInterval)
+                || (recentProbe < 0)
+                || (now() - recentProbe >= stardiveMinSendInterval)
             if changed == nil && canProbeLosslessDiff && lastHold == nil && options.emitTileGrid {
+                lastLosslessProbeAt = now()
                 if let probed = computeTileDiffIfAllowed(pb, width: w, height: h, area: area) {
                     precomputedTileDiff = probed.diff
                     precomputedFields = probed.fields
@@ -1844,14 +1860,17 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 var precomputed: TileDiffResult?
                 var fields: [CGRect]?
                 var rects: [[Int]]?
-                if changed == nil, let probed = computeTileDiffIfAllowed(pb, width: w, height: h, area: area) {
-                    precomputed = probed.diff
-                    fields = probed.fields
-                    rects = probed.rects
-                    if let rect = probed.diff.changedRect { changed = rect }
-                } else if changed == nil, lastHold != nil {
-                    lastEmitAttempt = currentTime
-                    return
+                let wasHeld = lastHold != nil
+                if changed == nil, !wasHeld, options.emitTileGrid {
+                    if let probed = computeTileDiffIfAllowed(pb, width: w, height: h, area: area) {
+                        precomputed = probed.diff
+                        fields = probed.fields
+                        rects = probed.rects
+                        if let rect = probed.diff.changedRect { changed = rect }
+                    } else if lastHold != nil {
+                        lastEmitAttempt = currentTime
+                        return
+                    }
                 }
                 emitCommitted(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured,
                               grid: grid, precomputedTileDiff: precomputed,
@@ -1878,14 +1897,17 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 var precomputed: TileDiffResult?
                 var fields: [CGRect]?
                 var rects: [[Int]]?
-                if changed == nil, let probed = computeTileDiffIfAllowed(pb, width: w, height: h, area: area) {
-                    precomputed = probed.diff
-                    fields = probed.fields
-                    rects = probed.rects
-                    if let rect = probed.diff.changedRect { changed = rect }
-                } else if changed == nil, lastHold != nil {
-                    lastEmitAttempt = currentTime
-                    return
+                let wasHeld = lastHold != nil
+                if changed == nil, !wasHeld, options.emitTileGrid {
+                    if let probed = computeTileDiffIfAllowed(pb, width: w, height: h, area: area) {
+                        precomputed = probed.diff
+                        fields = probed.fields
+                        rects = probed.rects
+                        if let rect = probed.diff.changedRect { changed = rect }
+                    } else if lastHold != nil {
+                        lastEmitAttempt = currentTime
+                        return
+                    }
                 }
                 if let changed {
                     pacer.noteSent(captured: captured, changedAt: currentTime)

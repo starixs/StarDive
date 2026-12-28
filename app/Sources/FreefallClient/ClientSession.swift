@@ -1956,9 +1956,9 @@ public final class ClientSession {
     /// `CGPreflightScreenCaptureAccess()` says it does not.
     public private(set) var lastScreenFrameAt: Date?
 
-    private var permissionFrames = PermissionFrameEvidence()
+    var permissionFrames = PermissionFrameEvidence()
 
-    private func noteScreenFrame(_ frame: CapturedFrame) {
+    func noteScreenFrame(_ frame: CapturedFrame) {
         let received = Date()
         noteScreenFrame(at: received)
         if frame.cropRegion == nil {
@@ -2233,7 +2233,8 @@ public final class ClientSession {
         case EventType.axQuery:
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
         case EventType.frameRequest:
-            if !stopped, !closed, framesHeld == nil, let req = try? env.payload(FrameRequest.self) {
+            if !stopped, !closed, framesHeld == nil, config.linkedDisplays == nil,
+               let req = try? env.payload(FrameRequest.self) {
                 capturer?.requestInspectSnapshot(maxEdge: req.max_edge, region: req.region)
             }
         case EventType.liveState:

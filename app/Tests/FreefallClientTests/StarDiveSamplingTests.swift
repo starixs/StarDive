@@ -2150,25 +2150,35 @@ import Testing
         let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
         let full = CapturedFrame(jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), seq: 1, ts: 1.0, width: 1088, height: 704,
                                  display: display, changedRect: nil)
+        session.permissionFrames.reset(at: 0.0)
         session.recordFrame(full)
+        session.noteScreenFrame(full)
         #expect(session.latest?.shotW == 1088 && session.latest?.shotH == 704)
 
         let roi = CapturedFrame(jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), seq: 2, ts: 1.2, width: 992, height: 640,
                                 display: display, changedRect: nil, cropRegion: [120.0, 380.0, 330.0, 326.0])
         session.recordFrameIfFullSurface(roi)
+        session.noteScreenFrame(roi)
         // Full-screen input mapping and history stay strictly anchored to the full-surface frame.
         #expect(session.latest?.shotW == 1088 && session.latest?.shotH == 704)
         #expect(session.frames[2] == nil)
         #expect(session.lastFrameSeq == 2)
-        // PermissionFrameEvidence stays tied to history.latest.seq so ROI frames never flicker permission UI to nil.
-        var perm = PermissionFrameEvidence()
-        perm.reset(at: 0.0)
-        perm.record(seq: 1, captured: 1.0, received: Date())
-        let recentAfterROI = perm.recent(now: 1.2, date: Date(), connected: true, capturing: true, stopped: false,
-                                         held: false, bound: true, frame: session.history.latest,
-                                         seq: session.history.latest?.seq ?? session.lastFrameSeq,
-                                         display: session.latest?.display.id, foreground: nil, linkedReady: false)
+        // Exercise ClientSession's real permissionFrames state: ROI frame must not overwrite seq 1,
+        // and lookup using history.latest.seq (1) succeeds whereas raw lastFrameSeq (2) would fail.
+        let recentAfterROI = session.permissionFrames.recent(
+            now: 1.2, date: Date(), connected: true, capturing: true, stopped: false,
+            held: false, bound: true, frame: session.history.latest,
+            seq: session.history.latest?.seq ?? session.lastFrameSeq,
+            display: session.latest?.display.id, foreground: nil, linkedReady: false
+        )
         #expect(recentAfterROI != nil)
+        let mismatchWithRawLastSeq = session.permissionFrames.recent(
+            now: 1.2, date: Date(), connected: true, capturing: true, stopped: false,
+            held: false, bound: true, frame: session.history.latest,
+            seq: session.lastFrameSeq,
+            display: session.latest?.display.id, foreground: nil, linkedReady: false
+        )
+        #expect(mismatchWithRawLastSeq == nil)
 
         // Linked multi-display sessions must NOT advertise frame.inspect.region.
         let ep1 = ScreenEndpoint(id: 1, rect: CGRect(x: 0, y: 0, width: 1512, height: 982), scale: 2)
@@ -2181,6 +2191,136 @@ import Testing
         let linkedSession = ClientSession(config: linkedConfig)
         defer { linkedSession.close() }
         #expect(!linkedSession.capabilities.contains("frame.inspect.region"))
+    }
+
+    @Test func queuedROIInspectPreservesDisplacedTrailingAndSamplingDisableKeepsInspect() throws {
+        // P1 #1 + P2 #4:
+        // - When a queued ROI `pendingInspect` wins the snapshot slot ahead of a queued `.trailing`
+        //   recapture, `.trailing` is re-armed and fires once the ROI snapshot finishes (no deadlock).
+        // - `setStarDiveSampling(false)` keeps an already-queued `pendingInspect` alive.
+        var clock = 1.0
+        var sent: [CapturedFrame] = []
+        var opts = CaptureOptions()
+        opts.maxFPS = 4
+        opts.maxEdge = 1280
+        opts.heartbeat = 1.0
+        opts.emitTileGrid = true
+        let c = ScreenCapturer(options: opts, clock: SessionClock(), onFrame: { sent.append($0) })
+        defer { c.stop() }
+        c.updateStreamConfiguration = { _, done in done(nil) }
+        c.now = { clock }
+        c.secureFields = { _ in .mask([]) }
+        let area = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 640, heightPt: 400, scale: 1)
+        c.queue.sync {
+            c.display = area
+            c.fullDisplay = area
+        }
+        c.setStarDiveSampling(true)
+        let cfg = c.queue.sync { c.configuration(for: area) }
+
+        var snapshotCallbacks: [(CVPixelBuffer?) -> Void] = []
+        c.snapshot = { _, done in snapshotCallbacks.append(done) }
+
+        // Emit frame 1 at t=1.0, then a changed frame inside cooldown at t=1.05 to arm `trailing`.
+        let pb1 = try Self.makeSolidPB(width: cfg.width, height: cfg.height, gray: 40)
+        let pb2 = try Self.makeSolidPB(width: cfg.width, height: cfg.height, gray: 200)
+        let roiPb = try Self.makeSolidPB(width: 640, height: 400, gray: 200)
+        c.queue.sync { c.process(pb1, status: .complete, displayTime: nil, captured: 1.0) }
+        #expect(sent.count == 1)
+        clock = 1.05
+        c.queue.sync { c.process(pb2, status: .complete, displayTime: nil, captured: 1.05) }
+        #expect(c.queue.sync { c.hasPending })
+
+        // Start ROI #1, then while it is in flight, queue ROI #2 and trigger trailing flush.
+        c.requestInspectSnapshot(maxEdge: 1280, region: [100, 100, 300, 300])
+        c.queue.sync {}
+        #expect(snapshotCallbacks.count == 1)
+
+        c.requestInspectSnapshot(maxEdge: 1280, region: [200, 200, 300, 300])
+        c.queue.sync { c.flushPending(bypassPace: true) }
+        c.queue.sync {}
+
+        // Finish ROI #1 -> dispatches ROI #2 AND preserves trailing retry.
+        clock = 1.30
+        snapshotCallbacks[0](roiPb)
+        c.queue.sync {}
+        #expect(snapshotCallbacks.count == 2)
+
+        // Finish ROI #2 -> displaced trailing retry fires immediately instead of deadlocking!
+        clock = 1.35
+        snapshotCallbacks[1](roiPb)
+        c.queue.sync {}
+        #expect(snapshotCallbacks.count == 3)
+        snapshotCallbacks[2](pb2)
+        c.queue.sync {}
+        #expect(c.queue.sync { !c.hasPending })
+        #expect(sent.filter { $0.cropRegion != nil }.count == 2)
+
+        // P2 #4: setStarDiveSampling(false) preserves a queued full-screen inspect snapshot.
+        c.requestInspectSnapshot(maxEdge: 1280)
+        c.queue.sync {}
+        let beforeDisable = snapshotCallbacks.count
+        c.requestInspectSnapshot(maxEdge: 2048)
+        c.setStarDiveSampling(false)
+        c.queue.sync {}
+        snapshotCallbacks[beforeDisable - 1](nil)
+        c.queue.sync {}
+        #expect(snapshotCallbacks.count == beforeDisable + 1)
+    }
+
+    @Test func heartbeatIfDueLiftsClearedHoldOnIdleActionBoundaryAndProbingIsThrottled() throws {
+        // P1 #2 + P2 #3:
+        // - When `lastHold != nil` and the password field closes, `heartbeatIfDue` on an `.idle`
+        //   actionBoundary must still run `maskFields`, lift the hold, and emit the frame.
+        // - Sub-threshold unchanged `.complete` frames throttle lossless probes to `stardiveMinSendInterval`.
+        var clock = 1.0
+        var sent: [CapturedFrame] = []
+        var probeCount = 0
+        var shouldHold = true
+        var opts = CaptureOptions()
+        opts.maxFPS = 4
+        opts.maxEdge = 1280
+        opts.heartbeat = 1.0
+        opts.emitTileGrid = true
+        let c = ScreenCapturer(options: opts, clock: SessionClock(), onFrame: { sent.append($0) })
+        defer { c.stop() }
+        c.updateStreamConfiguration = { _, done in done(nil) }
+        c.now = { clock }
+        c.secureFields = { _ in
+            probeCount += 1
+            return shouldHold ? .hold(.noBounds) : .mask([])
+        }
+        let area = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 640, heightPt: 400, scale: 1)
+        c.queue.sync {
+            c.display = area
+            c.fullDisplay = area
+        }
+        c.setStarDiveSampling(true)
+        let cfg = c.queue.sync { c.configuration(for: area) }
+
+        let pb = try Self.makeSolidPB(width: cfg.width, height: cfg.height, gray: 80)
+        // Frame 1 enters hold.
+        c.queue.sync { c.process(pb, status: .complete, displayTime: nil, captured: 1.0) }
+        #expect(sent.isEmpty)
+        #expect(c.queue.sync { c.lastHold != nil })
+
+        // Password field closes; action completes; unchanged `.idle` arrives -> MUST lift hold & emit!
+        shouldHold = false
+        clock = 2.05
+        c.noteStarDiveBoundary(after: 2.0, allowUnchanged: true)
+        c.queue.sync {}
+        c.queue.sync { c.heartbeatIfDue(pb, area: area, captured: 2.05) }
+        #expect(sent.count == 1)
+        #expect(c.queue.sync { c.lastHold == nil })
+
+        // P2 #3: 10 unchanged `.complete` frames at 30 Hz after 0.25s cooldown must probe at ~4 Hz (1-2 times), not 10!
+        let probesBefore = probeCount
+        for step in 0..<10 {
+            clock = 2.35 + Double(step) * 0.033
+            c.queue.sync { c.process(pb, status: .complete, displayTime: nil, captured: clock) }
+        }
+        let probesDelta = probeCount - probesBefore
+        #expect(probesDelta >= 1 && probesDelta <= 2, "Expected lossless probe throttled to ~4 Hz, got \(probesDelta) probes in 0.30s")
     }
 
     private static func makeSolidPB(width: Int, height: Int, gray: UInt8) throws -> CVPixelBuffer {
