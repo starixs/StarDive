@@ -844,6 +844,62 @@ def test_bump_version_monotonic_bundle_build_number_and_full_check(tmp_path):
     assert "README.md" in bump.check_versions(tmp_path)
 
 
+def test_windows_desktop_update_ignores_root_brain_hotfix_channel(tmp_path, monkeypatch):
+    # Even when a higher mainline hotfix exists in the root channel or a stale
+    # patch_version is cached locally, Windows desktop must only check the
+    # dedicated stardive/windows EXE channel using its own shell version.
+    patch_root = tmp_path / "patches"
+    overlay = patch_root / "versions" / "0.0.35.1" / "freefall"
+    overlay.mkdir(parents=True)
+    (overlay / "__init__.py").write_text('__version__ = "0.0.35.1"\n', encoding="utf-8")
+    (patch_root / "active.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "patch_version": "0.0.35.1",
+                "base_version": "0.0.30",
+                "deps_sha256": "a" * 64,
+                "path": "versions/0.0.35.1",
+                "failures": 0,
+                "healthy": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    asset = {"name": "StarDive-windows-x64.exe", "publisher": "Beijing Starixs Technology Co., Ltd"}
+    checked_calls: list[tuple[str, str, str]] = []
+
+    def fake_check(current_ver, plat, *, feed=None, **_):
+        checked_calls.append((current_ver, plat, feed.api_base if feed else ""))
+        return {"status": "available", "version": "0.0.31", "asset": asset}
+
+    def fail_if_hotfix_checked(*_, **__):
+        raise AssertionError("windows_desktop update check must not query root brain hotfix channel")
+
+    monkeypatch.setattr(update, "check", fake_check)
+    monkeypatch.setattr(hotfix, "check_hotfix", fail_if_hotfix_checked)
+    monkeypatch.setattr(
+        hotfix,
+        "read_bundled_runtime",
+        lambda _brain_dir=None: {"version": "0.0.30", "deps_sha256": "a" * 64},
+    )
+
+    out = update._pick_combined_update(
+        "0.0.35.1",
+        "windows-x64",
+        shell_version="0.0.30",
+        deps_sha256="a" * 64,
+        patch_root=patch_root,
+        windows_desktop=True,
+    )
+    assert out["status"] == "available"
+    assert out["kind"] == "installer"
+    assert out["version"] == "0.0.31"
+    assert out["current"] == "0.0.30"
+    assert checked_calls == [("0.0.30", "windows-x64", update.OFFICIAL_OSS_BASE + "/windows")]
+
+
 def test_packaging_ci_nsis_and_script_hardening_guards():
     # [X-3] + [X-6]: NSIS cleans both Run values, removes empty rollback dir, writes manifest.txt, replaces brain/ cleanly.
     nsi = (ROOT / "windows-ui/Setup.nsi").read_text(encoding="utf-8")

@@ -131,6 +131,10 @@ extension SettingsView {
                 if let note = state.shortcutNote { PreferenceHint(note, color: P.danger) }
             }
         }
+        Button(tr("查看使用指南…", "Open quick guide…")) {
+            state.showGuide()
+        }
+        .buttonStyle(SeedActionLink())
     }
 
     var captureNote: String {

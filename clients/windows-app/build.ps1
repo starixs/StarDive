@@ -19,8 +19,8 @@ $repo = (Resolve-Path "$PSScriptRoot/../..").Path
 if (Test-Path -LiteralPath $Output) { throw "Choose a fresh output directory: $Output" }
 
 if (-not $Version) {
-    $Version = (& $HostPython -I -c 'import pathlib, sys, tomllib; print(tomllib.loads((pathlib.Path(sys.argv[1]) / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])' $repo).Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $Version) { throw "Could not read version from pyproject.toml" }
+    $Version = (& $HostPython -I -c 'import pathlib, sys, tomllib; print(tomllib.loads((pathlib.Path(sys.argv[1]) / "clients" / "windows-app" / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])' $repo).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $Version) { throw "Could not read version from clients/windows-app/src-tauri/Cargo.toml" }
 }
 
 if ($CacheDir -and -not $PSBoundParameters.ContainsKey('SpeakerModels')) {
