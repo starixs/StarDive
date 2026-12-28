@@ -40,7 +40,7 @@ ABORT_MS = 200.0
 
 # Use CPU time to exclude waits for a shared runner. Keep the wall
 # samples from those same calls for clocks too coarse to time one call.
-def _single_times(check, text, runs, clock, wall, *, cpu_scale=1000):
+def _single_times(check, text, runs, clock, wall):
     best = best_wall = float("inf")
     longest = 0.0
     first = end = 0.0
@@ -55,7 +55,7 @@ def _single_times(check, text, runs, clock, wall, *, cpu_scale=1000):
         best_wall = min(best_wall, wall() - began)
         best = min(best, elapsed)
         longest = max(longest, elapsed)
-    return best * cpu_scale, best_wall * 1000, longest * cpu_scale, (end - first) * cpu_scale
+    return best * 1000, best_wall * 1000, longest * 1000, (end - first) * 1000
 
 
 def _ms(check, text: str, runs: int = 5, clock=time.process_time, *, limit_ms=None, wall=time.perf_counter) -> float:
@@ -97,6 +97,25 @@ def _over_limit(check, text, runs: int, limit_ms: float, *, wall=time.perf_count
 TRIES = (5, 15, 31)
 
 
+def _paired_minima(check, small, big, runs, cpu_ns, wall):
+    # Interleave sizes so changes in runner speed don't fall between two
+    # separate batches. Alternate the first size to balance ordering effects.
+    texts = (small, big)
+    cpu_best = [float("inf"), float("inf")]
+    wall_best = [float("inf"), float("inf")]
+    for i in range(runs):
+        for index in (0, 1) if i % 2 == 0 else (1, 0):
+            text = texts[index]
+            began = wall()
+            start = cpu_ns()
+            check(text)
+            elapsed = cpu_ns() - start
+            duration = wall() - began
+            cpu_best[index] = min(cpu_best[index], elapsed)
+            wall_best[index] = min(wall_best[index], duration)
+    return cpu_best[0], cpu_best[1], wall_best[0] * 1000, wall_best[1] * 1000
+
+
 def _grows(check, small, big, clock=None, wall=time.perf_counter):
     """The two timings when the bigger text grows faster than linear on every try."""
 
@@ -109,8 +128,7 @@ def _grows(check, small, big, clock=None, wall=time.perf_counter):
     num, den = MAX_RATIO.as_integer_ratio()
     last = None
     for runs in TRIES:
-        s, sw, _, _ = _single_times(check, small, runs, cpu_ns, wall, cpu_scale=1)
-        b, bw, _, _ = _single_times(check, big, runs, cpu_ns, wall, cpu_scale=1)
+        s, b, sw, bw = _paired_minima(check, small, big, runs, cpu_ns, wall)
         # Keep the CPU comparison in integer nanoseconds, including the half floor.
         # The original wall comparison independently guards those same calls.
         if s > 0 and b > floor_ns and 2 * b * den > num * max(2 * s, floor_ns):
@@ -348,6 +366,27 @@ def test_a_coarse_tick_cannot_average_a_sustained_overrun_below_the_limit():
     for offset in (0, 3_906, 7_812, 11_718):
         now_us = offset
         assert all(_ms(work, None, n, cpu, limit_ms=CAP_MS, wall=wall) > CAP_MS for n in TRIES)
+
+
+def test_growth_compares_both_sizes_across_a_change_in_runner_speed(monkeypatch):
+    # With a coarse CPU clock, wall time carries the comparison. A slowdown
+    # halfway through a batch must affect both sizes, not only the larger one.
+    monkeypatch.setattr(sys.modules[__name__], "TRIES", (5,))
+
+    def measure(large_us):
+        calls = elapsed_us = 0
+
+        def work(cost_us):
+            nonlocal calls, elapsed_us
+            elapsed_us += cost_us * (1 if calls < 5 else 2)
+            calls += 1
+
+        result = _grows(work, 750, large_us, clock=lambda: 0, wall=lambda: elapsed_us / 1_000_000)
+        assert calls == 10
+        return result
+
+    assert measure(1_500) is None
+    assert measure(3_000) is not None
 
 
 def test_growth_uses_the_same_clock_for_both_sizes():

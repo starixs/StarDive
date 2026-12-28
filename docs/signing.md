@@ -93,3 +93,11 @@ StarDive 内置更新器按以下顺序自动择优（支持 HTTP `Range` 断点
   .venv/bin/python scripts/sign_update_manifest.py sign --macos-dmg dist/StarDive-macOS.dmg --out-dir dist
   .venv/bin/python scripts/sign_update_manifest.py verify --dir dist
   ```
+
+## 5. Windows 桌面版独立发布（`vwindows-*`）
+
+Windows 与 macOS 独立编号。使用受保护的 `vwindows-X.Y.Z` 标签，重试时可使用 `vwindows-X.Y.Z-rN`。
+
+1. 在本机为 `StarDive-windows-x64.exe` 添加 Authenticode 签名和时间戳，确认发布者为 `Beijing Starixs Technology Co., Ltd`、文件版本为 `X.Y.Z.0`，独立记录 SHA-256。推送标签，在对应的 GitHub Release 草稿中上传安装包。
+2. 在该标签上手动运行 **Publish Windows desktop EXE**，填写 `sha256`。`asset_id` 留空时自动查找唯一的草稿和安装包，重试标签没有草稿时回查基础标签。正文依次采用 `release_notes`、`docs/release-notes/<草稿标签>.md`、非占位草稿正文、默认中文下载与校验说明。
+3. 经 `release` 环境审批后，工作流核对安装包，签发 Windows 更新清单，上传至阿里云 OSS 的 `stardive/windows/`。公网下载和验签通过后，工作流复核草稿和安装包，替换单行 `SHA256SUMS` 并公开正式版，保留主版本的 Latest 标记。发布链接见运行摘要。
