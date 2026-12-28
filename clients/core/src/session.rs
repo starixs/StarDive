@@ -344,6 +344,10 @@ pub struct Client<T: Transport> {
     pointer_serial: u64,
     /// Coalesced on-demand high-resolution inspect capture request (`frame.request`).
     pending_inspect_max_edge: Option<u32>,
+    /// Optional normalized `[x, y, w, h]` sub-region paired with `pending_inspect_max_edge`.
+    pending_inspect_region: Option<[u32; 4]>,
+    /// Region popped by `take_pending_inspect` for the immediate `capture_inspect` call.
+    active_inspect_region: Option<[u32; 4]>,
 }
 
 impl<T: Transport> Client<T> {
@@ -399,6 +403,8 @@ impl<T: Transport> Client<T> {
             voice_frames_received: 0,
             pointer_serial: 0,
             pending_inspect_max_edge: None,
+            pending_inspect_region: None,
+            active_inspect_region: None,
         }
     }
 
@@ -522,12 +528,19 @@ impl<T: Transport> Client<T> {
         self.queue.clear();
         self.wake = None;
         self.finished.clear();
-        self.pending_inspect_max_edge = None;
+        self.clear_pending_inspect();
         self.sync_agent_busy(false);
     }
 
-    /// Take any coalesced `frame.request(max_edge)` waiting for immediate capture.
+    fn clear_pending_inspect(&mut self) {
+        self.pending_inspect_max_edge = None;
+        self.pending_inspect_region = None;
+        self.active_inspect_region = None;
+    }
+
+    /// Take any coalesced `frame.request(max_edge[, region])` waiting for immediate capture.
     pub fn take_pending_inspect(&mut self) -> Option<u32> {
+        self.active_inspect_region = self.pending_inspect_region.take();
         self.pending_inspect_max_edge.take()
     }
 
@@ -687,6 +700,9 @@ impl<T: Transport> Client<T> {
         // exclusive with resolution-changing `frame.inspect`.
         if self.b.capture.supports_frame_inspect() && !advertise_private_click {
             capabilities.push("frame.inspect".into());
+            if self.b.capture.supports_frame_inspect_region() {
+                capabilities.push("frame.inspect.region".into());
+            }
         }
         if self.cfg.platform.as_deref() == Some("windows")
             && self.cfg.mode == Mode::Drive
@@ -957,7 +973,7 @@ impl<T: Transport> Client<T> {
             self.seed_live = false;
             self.hosted_qwen_text = false;
             self.raixis_qwen_live = false;
-            self.pending_inspect_max_edge = None;
+            self.clear_pending_inspect();
             self.reset_private_state();
         }
         let payload = brain::LiveStop {
@@ -1012,7 +1028,7 @@ impl<T: Transport> Client<T> {
 
     fn clear_observations(&mut self) {
         self.review = None;
-        self.pending_inspect_max_edge = None;
+        self.clear_pending_inspect();
         self.frames.clear();
         self.frame_times.clear();
         self.tables.clear();
@@ -1125,23 +1141,36 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        self.capture_once_with(None, false)
+        self.capture_once_with(None, None, false)
     }
 
     /// Capture and send one confirmed-unchanged post-action fallback frame
     /// after the idle confirmation window elapsed with zero new OS frames.
     pub fn capture_idle_confirm(&mut self) -> Result<bool, String> {
-        self.capture_once_with(None, true)
+        self.capture_once_with(None, None, true)
     }
 
     /// Capture and send one on-demand high-resolution inspect frame capped at up
-    /// to `max_edge` (`1280..=4096`) on its long edge. Never posts input and
-    /// never widens the sharing scope.
+    /// to `max_edge` (`1280..=4096`) on its long edge (or native ROI sub-region
+    /// queued by `take_pending_inspect`). Never posts input and never widens
+    /// the sharing scope.
     pub fn capture_inspect(&mut self, max_edge: u32) -> Result<bool, String> {
-        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), false)
+        let region = self.active_inspect_region.take();
+        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), region, false)
     }
 
-    fn capture_once_with(&mut self, inspect_max_edge: Option<u32>, idle_confirm: bool) -> Result<bool, String> {
+    /// Capture and send one on-demand native ROI sub-region inspect frame.
+    pub fn capture_inspect_region(&mut self, max_edge: u32, region: [u32; 4]) -> Result<bool, String> {
+        self.active_inspect_region = None;
+        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), Some(region), false)
+    }
+
+    fn capture_once_with(
+        &mut self,
+        inspect_max_edge: Option<u32>,
+        inspect_region: Option<[u32; 4]>,
+        idle_confirm: bool,
+    ) -> Result<bool, String> {
         if self.guard.tripped().is_some() || self.sharing_stopped()? {
             self.invalidate_private_frames();
             return Ok(false);
@@ -1188,6 +1217,7 @@ impl<T: Transport> Client<T> {
             "frame sequence overflow".to_string()
         })?;
         let observed_private = if self.private_click_active()
+            && inspect_region.is_none()
             && plan.windows == Some(1)
             && let Some(target) = self.binding()
             && let Some([keep]) = plan.keep.as_deref()
@@ -1212,16 +1242,18 @@ impl<T: Transport> Client<T> {
             }
             None
         };
-        let timed = self.private_click_active() && plan.windows == Some(1);
+        let timed = self.private_click_active() && plan.windows == Some(1) && inspect_region.is_none();
         let result = self.b.capture.grab_with_options(
             display,
             &plan,
             crate::backend::GrabOptions {
                 timed,
                 inspect_max_edge,
+                inspect_region,
                 idle_confirm,
             },
         );
+        let crop_region = self.b.capture.take_last_crop_region();
         let (frame, reported) = match result {
             Ok(frame) => frame,
             Err(err) if err == crate::backend::CAPTURE_FRAME_HELD => {
@@ -1259,6 +1291,34 @@ impl<T: Transport> Client<T> {
             return Err(err);
         }
         let private = plan.keep.is_some();
+        if crop_region.is_some() {
+            // On-demand native ROI capture is read-only visual evidence: emit
+            // authoritative `crop_region` without overwriting full-surface input
+            // mappings, tile-diff baselines, or post-action causal timestamps.
+            let meta = FrameMeta {
+                seq,
+                width: frame.width,
+                height: frame.height,
+                display,
+                scale: display_scale,
+                changed_rect: None,
+                region: private.then_some(plan.region),
+                windows: plan.windows,
+                captured: Some(captured),
+                mapping_floor: None,
+                tile_grid: None,
+                tile_diff_ratio: None,
+                tile_rgb_diff_ratio: None,
+                diff_tiles: None,
+                diff_tile_overflow: None,
+                crop_region,
+            };
+            if let Err(err) = self.send_frame_meta(&meta) {
+                self.invalidate_private_frames();
+                return Err(err);
+            }
+            return Ok(true);
+        }
         self.b.capture.record_sent_frame(seq);
         let tile = self.b.capture.last_tile_diff();
         let meta = FrameMeta {
@@ -1560,7 +1620,7 @@ impl<T: Transport> Client<T> {
                     // nothing stays held; the brain forgets its holds here too.
                     self.queue.clear();
                     self.wake = None;
-                    self.pending_inspect_max_edge = None;
+                    self.clear_pending_inspect();
                     self.release_input();
                     self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
@@ -1728,10 +1788,30 @@ impl<T: Transport> Client<T> {
                     && self.b.capture.supports_frame_inspect()
                     && (1280..=4096).contains(&req.max_edge)
                 {
-                    self.pending_inspect_max_edge = Some(
-                        self.pending_inspect_max_edge
-                            .map_or(req.max_edge, |prev| prev.max(req.max_edge)),
-                    );
+                    let valid_region = match req.region {
+                        None => Some(None),
+                        Some([rx, ry, rw, rh])
+                            if self.b.capture.supports_frame_inspect_region()
+                                && rx < 1000
+                                && ry < 1000
+                                && (1..=1000).contains(&rw)
+                                && (1..=1000).contains(&rh) =>
+                        {
+                            Some(Some([rx, ry, rw, rh]))
+                        }
+                        Some(_) => None,
+                    };
+                    if let Some(region) = valid_region {
+                        if region.is_some() {
+                            self.pending_inspect_max_edge = Some(req.max_edge);
+                            self.pending_inspect_region = region;
+                        } else {
+                            self.pending_inspect_max_edge = Some(
+                                self.pending_inspect_max_edge
+                                    .map_or(req.max_edge, |prev| prev.max(req.max_edge)),
+                            );
+                        }
+                    }
                 }
             }
             BrainEvent::LiveActivity(activity) => {
@@ -1753,7 +1833,7 @@ impl<T: Transport> Client<T> {
                     }
                     self.queue.clear();
                     self.wake = None;
-                    self.pending_inspect_max_edge = None;
+                    self.clear_pending_inspect();
                     self.release_input();
                     self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {

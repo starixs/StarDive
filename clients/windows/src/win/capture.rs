@@ -803,6 +803,8 @@ pub struct WinCapture {
     roi_frames: VecDeque<(u32, [f64; 4], Arc<Bgra>)>,
     /// 128-frame ring of `(seq, region, w, h, grid)` for long-window Gate 3 fallback.
     roi_grids: VecDeque<RoiGridEntry>,
+    /// Authoritative `0..1000` crop bounds of the last on-demand native ROI capture.
+    last_crop_region: Option<[f64; 4]>,
 }
 
 impl WinCapture {
@@ -863,6 +865,7 @@ impl WinCapture {
             last_encoded_bgra: None,
             roi_frames: VecDeque::with_capacity(ROI_FRAMES_KEEP),
             roi_grids: VecDeque::with_capacity(ROI_GRIDS_KEEP),
+            last_crop_region: None,
         })
     }
 
@@ -901,6 +904,7 @@ impl WinCapture {
         self.sent_tiles = SentTiles::default();
         self.roi_frames.clear();
         self.roi_grids.clear();
+        self.last_crop_region = None;
     }
 
     fn monitor_stream(
@@ -1038,6 +1042,40 @@ impl WinCapture {
             owner,
         })
     }
+
+    /// Crop native physical pixels directly from `img` for `frame.inspect.region`
+    /// with Z-order Funnel L1/L2 window awareness, single-pass WIC Q90 JPEG encode
+    /// without altering full-surface gate/tile state.
+    fn encode_roi(&mut self, img: Bgra, req: RoiEncodeRequest<'_>) -> Result<Frame, String> {
+        let (cropped, crop_region) = frame::crop_roi_with_windows(
+            &img,
+            req.surface_region,
+            req.dpi,
+            req.norm_region,
+            req.visible_windows,
+            req.preferred_pid,
+        )?;
+        let fitted = frame::fit(cropped, req.max_edge.clamp(1280, 4096));
+        let jpeg = self.jpeg.encode_with_quality(&fitted, super::jpeg::INSPECT_QUALITY)?;
+        let (width, height) = (fitted.width, fitted.height);
+        self.last_crop_region = Some(crop_region);
+        Ok(Frame {
+            jpeg,
+            width,
+            height,
+            owner: req.owner,
+        })
+    }
+}
+
+struct RoiEncodeRequest<'a> {
+    surface_region: [f64; 4],
+    dpi: u32,
+    owner: Option<TargetBinding>,
+    norm_region: [u32; 4],
+    max_edge: u32,
+    visible_windows: &'a [frame::VisibleWindow],
+    preferred_pid: Option<u32>,
 }
 
 fn check_roi_ring(
@@ -1182,16 +1220,24 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        self.grab_checked(display, plan, false, None, false)
+        self.grab_checked(display, plan, false, None, None, false)
             .map(|(frame, _)| frame)
     }
 
     fn grab_with_time(&mut self, display: u32, plan: &CapturePlan) -> Result<(Frame, FrameCaptureTime), String> {
-        self.grab_checked(display, plan, true, None, false)
+        self.grab_checked(display, plan, true, None, None, false)
     }
 
     fn supports_frame_inspect(&self) -> bool {
         true
+    }
+
+    fn supports_frame_inspect_region(&self) -> bool {
+        true
+    }
+
+    fn take_last_crop_region(&mut self) -> Option<[f64; 4]> {
+        self.last_crop_region.take()
     }
 
     fn grab_with_options(
@@ -1200,7 +1246,14 @@ impl Capture for WinCapture {
         plan: &CapturePlan,
         opts: GrabOptions,
     ) -> Result<(Frame, FrameCaptureTime), String> {
-        self.grab_checked(display, plan, opts.timed, opts.inspect_max_edge, opts.idle_confirm)
+        self.grab_checked(
+            display,
+            plan,
+            opts.timed,
+            opts.inspect_max_edge,
+            opts.inspect_region,
+            opts.idle_confirm,
+        )
     }
 
     fn has_pending_frame(&mut self) -> bool {
@@ -1455,6 +1508,7 @@ impl Capture for WinCapture {
         self.last_encoded_bgra = None;
         self.roi_frames.clear();
         self.roi_grids.clear();
+        self.last_crop_region = None;
     }
 
     fn supports_tile_grid(&self) -> bool {
@@ -1521,8 +1575,10 @@ impl WinCapture {
         plan: &CapturePlan,
         timed: bool,
         inspect_max_edge: Option<u32>,
+        inspect_region: Option<[u32; 4]>,
         idle_confirm: bool,
     ) -> Result<(Frame, FrameCaptureTime), String> {
+        self.last_crop_region = None;
         match super::desktop_guard::capture_verdict() {
             super::desktop_guard::CaptureVerdict::Allow => {}
             super::desktop_guard::CaptureVerdict::Hold => {
@@ -1530,8 +1586,14 @@ impl WinCapture {
             }
             super::desktop_guard::CaptureVerdict::Stop(reason) => return Err(reason.message().to_owned()),
         }
-        let (frame, mut captured_at, pending) =
-            self.grab_planned(display, plan, Instant::now(), inspect_max_edge, idle_confirm)?;
+        let (frame, mut captured_at, pending) = self.grab_planned(
+            display,
+            plan,
+            Instant::now(),
+            inspect_max_edge,
+            inspect_region,
+            idle_confirm,
+        )?;
         check_display(display, &self.monitors, &monitors())?;
         if let Some(pending) = pending {
             let hwnd = pending.hwnd;
@@ -1550,6 +1612,7 @@ impl WinCapture {
             if waited {
                 if !frame.owner.is_some_and(|target| owned_by(hwnd, target)) {
                     self.streams.remove(&hwnd);
+                    self.last_crop_region = None;
                     return Err("capture: a window changed owner".into());
                 }
                 check_display(display, &self.monitors, &monitors())?;
@@ -1558,9 +1621,13 @@ impl WinCapture {
         match super::desktop_guard::capture_verdict() {
             super::desktop_guard::CaptureVerdict::Allow => {}
             super::desktop_guard::CaptureVerdict::Hold => {
+                self.last_crop_region = None;
                 return Err(freefall_client_core::backend::CAPTURE_FRAME_HELD.into());
             }
-            super::desktop_guard::CaptureVerdict::Stop(reason) => return Err(reason.message().to_owned()),
+            super::desktop_guard::CaptureVerdict::Stop(reason) => {
+                self.last_crop_region = None;
+                return Err(reason.message().to_owned());
+            }
         }
         Ok((frame, captured_at))
     }
@@ -1571,6 +1638,7 @@ impl WinCapture {
         plan: &CapturePlan,
         grab_started: Instant,
         inspect_max_edge: Option<u32>,
+        inspect_region: Option<[u32; 4]>,
         idle_confirm: bool,
     ) -> Result<(Frame, FrameCaptureTime, Option<PendingRecheck>), String> {
         let dpi = self.display_dpi(display);
@@ -1578,11 +1646,37 @@ impl WinCapture {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, tiles, captured_at, received_fresh) = self.monitor_stream(display, plan.region, grab_started)?;
             let capture_time = frame::monitor_capture_time(captured_at, received_fresh, idle_confirm);
-            return Ok((
-                self.encode(img, plan.region, dpi, None, Some(tiles), inspect_max_edge)?,
-                capture_time,
-                None,
-            ));
+            let encoded = if let Some(norm_region) = inspect_region {
+                // SAFETY: plain read-only process ID query.
+                let self_pid = unsafe { GetCurrentProcessId() };
+                let visible_windows: Vec<frame::VisibleWindow> =
+                    winlist::visible_roi_windows(&probe::raw_windows(), self_pid, dpi)
+                        .into_iter()
+                        .map(|(pid, r)| frame::VisibleWindow {
+                            pid,
+                            x: r[0],
+                            y: r[1],
+                            w: r[2],
+                            h: r[3],
+                        })
+                        .collect();
+                let preferred_pid = probe::frontmost().map(|b| b.pid);
+                self.encode_roi(
+                    img,
+                    RoiEncodeRequest {
+                        surface_region: plan.region,
+                        dpi,
+                        owner: None,
+                        norm_region,
+                        max_edge: inspect_max_edge.unwrap_or(1280),
+                        visible_windows: &visible_windows,
+                        preferred_pid,
+                    },
+                )?
+            } else {
+                self.encode(img, plan.region, dpi, None, Some(tiles), inspect_max_edge)?
+            };
+            return Ok((encoded, capture_time, None));
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
@@ -1644,11 +1738,34 @@ impl WinCapture {
             })
             .collect();
         let img = frame::composite(plan.region, &layers);
-        Ok((
-            self.encode(img, plan.region, dpi, Some(target), None, inspect_max_edge)?,
-            single_window_time,
-            pending,
-        ))
+        let encoded = if let Some(norm_region) = inspect_region {
+            // Private mode: restrict ROI window framing strictly to the bound app's own captured windows.
+            let bound_windows: Vec<frame::VisibleWindow> = images
+                .iter()
+                .map(|(_, rect, _)| frame::VisibleWindow {
+                    pid: target.pid,
+                    x: rect[0],
+                    y: rect[1],
+                    w: rect[2],
+                    h: rect[3],
+                })
+                .collect();
+            self.encode_roi(
+                img,
+                RoiEncodeRequest {
+                    surface_region: plan.region,
+                    dpi,
+                    owner: Some(target),
+                    norm_region,
+                    max_edge: inspect_max_edge.unwrap_or(1280),
+                    visible_windows: &bound_windows,
+                    preferred_pid: Some(target.pid),
+                },
+            )?
+        } else {
+            self.encode(img, plan.region, dpi, Some(target), None, inspect_max_edge)?
+        };
+        Ok((encoded, single_window_time, pending))
     }
 }
 
