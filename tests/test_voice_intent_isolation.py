@@ -520,7 +520,7 @@ def test_voice_clarification_chinese_aliases_and_multistep():
     assert voice_clarification("打开计算器", open_target="Notes") == "target_conflict"
     assert voice_clarification("打开计算器", other_action=True) == "extra_action"
 
-    # Comma-less Chinese multi-step commands must not be treated as single-app opens.
+    # Comma-less Chinese multi-step commands (including ASCII app + Chinese task) must not be treated as single-app opens.
     for utterance, target in (
         ("打开计算器算16-9", "Calculator"),
         ("打开计算器算 78+56-45", "Calculator"),
@@ -528,9 +528,29 @@ def test_voice_clarification_chinese_aliases_and_multistep():
         ("打开Safari查天气", "Safari"),
         ("打开浏览器查天气", "Safari"),
         ("打开微信给张三发消息", "WeChat"),
+        ("打开Cursor写文档", "Cursor"),
+        ("打开Cursor看文档", "Cursor"),
+        ("打开Notion写笔记", "Notion"),
+        ("打开Obsidian写日记", "Obsidian"),
+        ("打开Figma画草图", "Figma"),
+        ("打开Docker启动容器", "Docker"),
+        ("打开Slack回复消息", "Slack"),
+        ("打开Spotify播放音乐", "Spotify"),
+        ("打开Cursor运行测试", "Cursor"),
+        ("打开Xcode编译项目", "Xcode"),
+        ("打开Postman测试接口", "Postman"),
+        ("打开QQ音乐听歌", "QQMusic"),
     ):
         assert voice_clarification(utterance, open_target=target) == "", utterance
         assert voice_clarification(utterance, other_action=True) == "", utterance
+    # Single open for QQ音乐 itself still matches QQMusic and rejects wrong apps.
+    assert voice_clarification("打开QQ音乐", open_target="QQMusic") == ""
+    assert voice_clarification("打开QQ音乐", open_target="Notes") == "target_conflict"
+
+
+class _AllowPermit:
+    def can_dispatch_action(self, *_args, **_kwargs) -> bool:
+        return True
 
 
 def test_duplex_preview_does_not_delete_step0_items_on_step1(monkeypatch):
@@ -549,9 +569,19 @@ def test_duplex_preview_does_not_delete_step0_items_on_step1(monkeypatch):
             a.context.begin_voice(continuing=False)
             a.context.retire_previous_items = False
 
+            orig_live_act = client.session.live_act
+
+            async def _act_and_push_frame(*args, **kwargs):
+                res = await orig_live_act(*args, **kwargs)
+                client.frame(2)
+                return res
+
+            monkeypatch.setattr(client.session, "live_act", _act_and_push_frame)
+
             duplex = QwenDuplex(a, None, None, None)
             duplex.native_stream = True
             speech = Speech(authority=a._capture_authority(), key=(1, "1"), onset=0.0, busy=False)
+            speech.permit = _AllowPermit()
             speech.frame = client.session.ring.newest()
             speech.sent = 640
             speech.preview = asyncio.create_task(asyncio.sleep(0, result=["click 500 500\n"]))
@@ -564,8 +594,11 @@ def test_duplex_preview_does_not_delete_step0_items_on_step1(monkeypatch):
                 authority=speech.authority,
                 local_transcript="点击按钮",
                 prestreamed_audio=True,
+                skip_fast_lane=True,
             )
 
+            assert a.stats["steps"] == 2
+            assert client.commands == ["click 320 200"]
             deleted_ids = {
                 ev.get("item_id")
                 for ev in peer.sent
@@ -740,22 +773,52 @@ def test_native_vad_revoked_authority_after_response_ready_drains_session_task(m
             barge_in=False,
             created_mono=0.0,
         )
+        turn.permit = _AllowPermit()
         turn.session_task = asyncio.create_task(_session())
 
         async def _revoke_mid_wait():
             await asyncio.sleep(0.01)
-            a._interrupt_seq += 1
+            a.s._frame_generation += 1
             turn.response_ready.set()
 
         revoker = asyncio.create_task(_revoke_mid_wait())
         try:
             await duplex.run(turn)
             await revoker
+            assert turn.response_ready.is_set()
             assert turn.cancel_event.is_set()
             assert drained is True
             assert turn.session_task.done()
         finally:
             await a.close()
+
+    asyncio.run(run())
+
+
+def test_text_continue_after_completed_goal_does_not_leak_ancient_sqlite_history(monkeypatch):
+    """Typing '继续' after a completed goal (active_primary_goal_text == '') must NOT reset voice_floor to None."""
+
+    async def run():
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(manual_replies=["done 好的\n"])
+        async with _native_live(monkeypatch, [peer], client=client) as (a, _, _, _):
+            a.context._step_counter = 75
+            a.context.remember_failure("click", "click 450 18", "post_permission_denied", x_norm=450, y_norm=18)
+            a.context._compacted_summary = (
+                "ge\n- step 8: act=none | receipt=\n- step 75: act=click 450 18 | receipt=post_permission_denied"
+            )
+            a.context._step_counter = 100
+            a.context.record_user_intent("打开计算器", step_id=100, persist=False)
+            a.context.set_primary_goal_status("done", persist=False)
+            a.context.voice_floor = 100
+            assert a.context.active_primary_goal_text == ""
+
+            await a._run_utterance(None, "继续", text_input=True)
+
+            assert a.context.voice_floor == 100
+            wire_dump = json.dumps(peer.sent, ensure_ascii=False)
+            assert "post_permission_denied" not in wire_dump
+            assert "450 18" not in wire_dump
 
     asyncio.run(run())
 

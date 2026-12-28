@@ -192,6 +192,8 @@ _APP_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
     ("zoom", "zoom.us", "zoom workplace"),
     ("idea", "intellij idea"),
     ("brave", "brave browser"),
+    ("qq音乐", "qqmusic", "qq music"),
+    ("qq", "tencent qq"),
 )
 
 
@@ -219,10 +221,11 @@ _MULTI_STEP_DIRECT_TARGET = re.compile(
     r"\d+\s*[+\-*/=]\s*\d+|"
     r"(?:去|帮|把|给)"
 )
-_INLINE_ZH_ACTION = re.compile(r"(?:算|查|写|看|找|发|填|改|做|问|读|搜|点|按|选|录|画|删|关|退)")
-_APP_NOUN_ENDING = re.compile(
-    r"(?:器|软件|应用|程序|工具|客户端|助手|客|录|本|历|件|达|端|乐|片|项|息|图|气|置|辑|览|令|书|钟|记|议|档|映|盘|站)$"
+_ASCII_APP_PLUS_ZH_TASK = re.compile(r"^[A-Za-z][A-Za-z0-9._+-]{2,}\s*[\u4e00-\u9fff]{2,}")
+_INLINE_ZH_ACTION = re.compile(
+    r"(?:算|查|写|看|找|发|填|改|做|问|读|搜|点|按|选|录|画|删|关|退|听|播|放|跑|运|编|测|回|启|停|整|导|转|译|截|清|刷|登)"
 )
+_APP_NOUN_ENDING = re.compile(r"(?:软件|应用|程序|工具|客户端|助手|浏览器)$")
 
 
 def _known_app_prefixes() -> tuple[str, ...]:
@@ -237,6 +240,9 @@ def _has_trailing_task_after_known_app(target: str) -> bool:
     norm = _normalize_app_name(stripped)
     if norm in _APP_CANONICAL:
         return False
+    stripped_browser = re.sub(r"(?:浏览器|browser)$", "", stripped, flags=re.I).strip()
+    if _ASCII_APP_PLUS_ZH_TASK.match(stripped_browser):
+        return True
     for prefix in _known_app_prefixes():
         if norm.startswith(prefix) and len(norm) > len(prefix):
             tail = norm[len(prefix) :]

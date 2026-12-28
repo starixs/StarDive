@@ -3955,21 +3955,26 @@ class QwenDirectLiveAgent:
             if self.context.voice_floor is not None:
                 goal = self.context.primary_goal
                 paused_active = bool(self._checkpoint_paused or self._takeover_paused)
+                has_active_goal = bool(self.context.active_primary_goal_text)
                 text_continues_task = bool(
                     (
                         is_checkpoint_resume_phrase(user_note)
-                        and (paused_active or (goal is not None and goal.step_id > self.context.voice_floor))
+                        and (
+                            paused_active
+                            or (has_active_goal and goal is not None and goal.step_id > self.context.voice_floor)
+                        )
                     )
                     or _matches_pending_option(user_note, self._pending_ask_options)
                     or (
                         paused_active
-                        and bool(self.context.active_primary_goal_text)
+                        and has_active_goal
                         and classify_utterance(user_note, has_active_goal=True) == "steering"
                     )
                 )
                 dormant_resume = bool(
                     is_checkpoint_resume_phrase(user_note)
                     and not paused_active
+                    and has_active_goal
                     and goal is not None
                     and goal.step_id <= self.context.voice_floor
                 )
