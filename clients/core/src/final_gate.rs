@@ -123,6 +123,8 @@ pub struct ActionReviewContext {
     pub captured_ts: Option<f64>,
     /// Turn/arbitration epoch from wire protocol (`WireCommand.epoch`).
     pub epoch: Option<u64>,
+    /// Gate 1: optional current monotonic timestamp on session clock for takeover cooldown.
+    pub now_ts: Option<f64>,
     /// Gate 2: read-only flag from protocol (`WireCommand.readonly_mode == Some(true)`).
     pub readonly_mode: bool,
     /// Gate 2: whether this command mutates OS state.
@@ -147,6 +149,7 @@ impl Default for ActionReviewContext {
             frame_ts: None,
             captured_ts: None,
             epoch: None,
+            now_ts: None,
             readonly_mode: false,
             is_mutating: true,
             target_valid: true,
@@ -163,8 +166,10 @@ impl Default for ActionReviewContext {
 struct State {
     run: Option<RunInterrupt>,
     last_interrupt_ts: f64,
+    last_physical_takeover_ts: Option<f64>,
     min_accepted_epoch: u64,
     highest_observed_epoch: Option<u64>,
+    takeover_cooldown_secs: f64,
     stats: FinalReviewStats,
 }
 
@@ -185,6 +190,49 @@ impl FinalReviewGate {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_takeover_cooldown(seconds: f64) -> Self {
+        let gate = Self::default();
+        gate.set_takeover_cooldown(seconds);
+        gate
+    }
+
+    fn sanitized_cooldown(seconds: f64) -> f64 {
+        if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            0.0
+        }
+    }
+
+    pub fn takeover_cooldown_secs(&self) -> f64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .takeover_cooldown_secs
+    }
+
+    pub fn set_takeover_cooldown(&self, seconds: f64) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .takeover_cooldown_secs = Self::sanitized_cooldown(seconds);
+    }
+
+    /// True while a mutating action should wait for physical user input to settle.
+    pub fn in_takeover_cooldown(&self, now_ts: f64) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        is_in_takeover_cooldown_locked(&st, now_ts)
+    }
+
+    /// Extend the physical takeover quiescent window while the user continues typing or clicking.
+    pub fn record_physical_activity(&self, ts: f64) {
+        if !ts.is_finite() || ts < 0.0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_physical_takeover_ts = Some(st.last_physical_takeover_ts.map_or(ts, |prev| prev.max(ts)));
     }
 
     pub fn bind_run(&self, run: RunInterrupt) {
@@ -254,9 +302,18 @@ impl FinalReviewGate {
     /// synchronously on the session clock. Safe to call directly from low-level hook
     /// callbacks before any cross-thread hop.
     pub fn record_interrupt(&self, ts: f64, advance_epoch: bool) -> (f64, u64) {
+        self.record_interrupt_with_takeover(ts, advance_epoch, false)
+    }
+
+    /// Record an interruption with explicit `physical_takeover` classification
+    /// (1:1 with macOS `FinalReviewGate.recordInterrupt(at:advanceEpoch:physicalTakeover:)`).
+    pub fn record_interrupt_with_takeover(&self, ts: f64, advance_epoch: bool, physical_takeover: bool) -> (f64, u64) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if ts.is_finite() && ts > st.last_interrupt_ts {
             st.last_interrupt_ts = ts;
+        }
+        if physical_takeover && ts.is_finite() && ts >= 0.0 {
+            st.last_physical_takeover_ts = Some(st.last_physical_takeover_ts.map_or(ts, |prev| prev.max(ts)));
         }
         if advance_epoch {
             let next_epoch = st.highest_observed_epoch.unwrap_or(0).saturating_add(1);
@@ -304,11 +361,22 @@ impl FinalReviewGate {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.stats.total_actions_evaluated += 1;
 
-        // Gate 1: Temporal & Epoch fence
+        // Gate 1: Temporal & Epoch fence (always validate and record epoch floor before cooldown veto)
         let g1 = evaluate_gate1_locked(&mut st, ctx.frame_ts, ctx.captured_ts, ctx.epoch, true);
         if !g1.is_allowed() {
             st.stats.vetoed_gate1_temporal_epoch += 1;
             return g1;
+        }
+        if ctx.is_mutating
+            && let Some(now_ts) = ctx.now_ts
+            && is_in_takeover_cooldown_locked(&st, now_ts)
+        {
+            st.stats.vetoed_gate1_temporal_epoch += 1;
+            return FinalReviewVerdict::Veto {
+                gate: FinalReviewVetoGate::Gate1TemporalEpoch,
+                error: "stale_context".into(),
+                detail: "takeover_cooldown",
+            };
         }
 
         // Gate 2: Read-only & Target Identity
@@ -387,6 +455,17 @@ impl FinalReviewGate {
         let deducted = credit.round().clamp(0.0, u64::MAX as f64) as u64;
         wait_ms.saturating_sub(deducted)
     }
+}
+
+fn is_in_takeover_cooldown_locked(st: &State, now_ts: f64) -> bool {
+    let cooldown = st.takeover_cooldown_secs;
+    let Some(last_physical) = st.last_physical_takeover_ts else {
+        return false;
+    };
+    if cooldown <= 0.0 || !now_ts.is_finite() || now_ts < last_physical {
+        return false;
+    }
+    (now_ts - last_physical) < cooldown
 }
 
 fn evaluate_gate1_locked(
@@ -578,5 +657,91 @@ mod tests {
         assert_eq!(s.vetoed_gate3_surface_mutation, 1);
         assert_eq!(s.vetoed_gate4_high_risk, 1);
         assert_eq!(s.wait_credits_applied, 1);
+    }
+
+    #[test]
+    fn physical_takeover_cooldown_matches_macos_pr699_without_bypassing_epoch_floor() {
+        let gate = FinalReviewGate::with_takeover_cooldown(0.45);
+
+        // Server-side voice interruption must NOT arm the physical takeover cooldown.
+        gate.record_interrupt_with_takeover(5.0, false, false);
+        assert!(!gate.in_takeover_cooldown(5.10));
+        let after_voice = gate.evaluate_action(&ActionReviewContext {
+            frame_ts: Some(5.05),
+            captured_ts: Some(5.05),
+            epoch: Some(3),
+            now_ts: Some(5.10),
+            is_mutating: true,
+            ..Default::default()
+        });
+        assert!(after_voice.is_allowed());
+
+        // Physical takeover arms cooldown.
+        gate.record_interrupt_with_takeover(10.0, false, true);
+
+        // Within cooldown, a fresh higher-epoch command is vetoed for cooldown,
+        // AND still raises min_accepted_epoch so an older epoch cannot execute later.
+        let during_cooldown = gate.evaluate_action(&ActionReviewContext {
+            frame_ts: Some(10.10),
+            captured_ts: Some(10.10),
+            epoch: Some(7),
+            now_ts: Some(10.20),
+            is_mutating: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            during_cooldown,
+            FinalReviewVerdict::Veto {
+                gate: FinalReviewVetoGate::Gate1TemporalEpoch,
+                error: "stale_context".into(),
+                detail: "takeover_cooldown",
+            }
+        );
+        assert_eq!(gate.min_accepted_epoch(), 7);
+        assert!(gate.in_takeover_cooldown(10.20));
+
+        // Read-only action during cooldown is still allowed when frame & epoch are valid.
+        let read_only = gate.evaluate_action(&ActionReviewContext {
+            frame_ts: Some(10.10),
+            captured_ts: Some(10.10),
+            epoch: Some(7),
+            now_ts: Some(10.20),
+            is_mutating: false,
+            ..Default::default()
+        });
+        assert!(read_only.is_allowed());
+
+        // Continued physical activity extends the quiescent cooldown window.
+        gate.record_physical_activity(10.30);
+        assert!(gate.in_takeover_cooldown(10.60));
+        assert!(!gate.in_takeover_cooldown(10.80));
+
+        // After cooldown elapses, superseded epoch 6 is STILL rejected while epoch 7 proceeds.
+        let stale_epoch = gate.evaluate_action(&ActionReviewContext {
+            frame_ts: Some(10.40),
+            captured_ts: Some(10.40),
+            epoch: Some(6),
+            now_ts: Some(10.80),
+            is_mutating: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            stale_epoch,
+            FinalReviewVerdict::Veto {
+                gate: FinalReviewVetoGate::Gate1TemporalEpoch,
+                error: "stale_context".into(),
+                detail: "epoch_superseded",
+            }
+        );
+
+        let fresh_after = gate.evaluate_action(&ActionReviewContext {
+            frame_ts: Some(10.40),
+            captured_ts: Some(10.40),
+            epoch: Some(7),
+            now_ts: Some(10.80),
+            is_mutating: true,
+            ..Default::default()
+        });
+        assert!(fresh_after.is_allowed());
     }
 }

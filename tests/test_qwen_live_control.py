@@ -100,7 +100,7 @@ def test_live_input_requires_ack_and_replans_on_latest_screen(outcome, tmp_path)
             assert not s.pending and not s.acting
             if outcome == "success":
                 assert client.commands == ["click 320 200", 'type "correct"']
-                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
+                assert client.answers == ["verified"]
             elif outcome == "frozen":
                 assert client.commands == ["click 320 200"] * 2
                 assert client.answers == ["ok"]
@@ -111,7 +111,7 @@ def test_live_input_requires_ack_and_replans_on_latest_screen(outcome, tmp_path)
             await agent.close()
         rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
         if outcome == "success":
-            assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["unknown"]
+            assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["done"]
         if outcome == "takeover":
             assert agent.stats["takeovers"] == 1
             assert [r["payload"]["scope"] for r in rows if r["kind"] == "takeover"] == ["input"]
@@ -2045,7 +2045,7 @@ def test_filler_keeps_the_pending_click_and_resumes_only_the_next_step(monkeypat
                 release.set()
                 await old
                 assert client.commands == ["click 320 200", 'type "next"']
-                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「ok」"]
+                assert client.answers == ["ok"]
                 assert agent.stats["turns"] == 1
         finally:
             release.set()

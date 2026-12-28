@@ -46,6 +46,8 @@ enum PermissionActions {
         case .accessibility:
             if !AXPermission.trusted, prompted.insert(.accessibility).inserted || forcePrompt {
                 _ = AXPermission.check(prompt: true)
+            } else if !CGEventPoster.canPost, prompted.insert(.accessibility).inserted || forcePrompt {
+                _ = CGRequestPostEventAccess()
             }
         case nil:
             break

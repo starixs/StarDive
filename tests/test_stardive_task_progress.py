@@ -67,7 +67,12 @@ def test_typing_receipt_is_not_field_readback(monkeypatch, reply):
     assert [i for i, text in enumerate(requests) if "核对目标输入框" in text] == [1]
     assert "prev_receipt: type->dispatched_check_new_frame" in requests[1]
     assert "不要重复输入" in requests[1]
-    assert client.answers == [
+    assert client.answers == (["下一句"] if reply == "done" else ["ok", "下一句"])
+
+    # Without any post-typing visual change, the unverified warning still fires.
+    frozen_client, frozen_requests = asyncio.run(exercise(monkeypatch, replies, outcome="frozen", utterances=2))
+    assert "prev_receipt: type->dispatched_no_visual_change" in frozen_requests[1]
+    assert frozen_client.answers == [
         "未能核实文字是否写入目标输入框。" + ("" if reply == "done" else "\n模型回复「ok」"),
         "下一句",
     ]
@@ -84,7 +89,9 @@ def test_repeated_type_is_dispatched_but_not_verified_by_a_changed_frame(monkeyp
     client, requests = asyncio.run(exercise(monkeypatch, replies))
     assert client.commands == ['type "7"'] * 2
     assert len(requests) == 4
-    assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「ok」"]
+    assert "prev_receipt: type->dispatched_check_new_frame" in requests[1]
+    assert "field_value_verified" not in "\n".join(requests)
+    assert client.answers == ["ok"]
 
 
 def test_new_utterance_can_request_the_same_text_again(monkeypatch):

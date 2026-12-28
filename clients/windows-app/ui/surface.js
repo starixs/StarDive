@@ -175,6 +175,7 @@
       try { globalThis.navigator?.clipboard?.writeText?.(text).catch?.(() => {}); } catch {}
     });
     const onChange = (opts && opts.onChange) || (() => {});
+    const onTick = opts?.onTick || onChange;
 
     let ephemeral = null;
     let pinned = [];
@@ -466,7 +467,7 @@
         if (item.cb) onAction(item.cb);
       }
       syncTickTimer();
-      if (dirty) onChange();
+      if (dirty) onTick();
     }
 
     function dispose(){
@@ -495,6 +496,16 @@
       return n;
     };
 
+    // A running timer must not replace a button between pointerdown and pointerup.
+    function bindTimer(update){
+      update();
+      opts?.timerUpdates?.push(update);
+    }
+
+    function setText(node, value){
+      if (node.textContent !== value) node.textContent = value;
+    }
+
     function renderNode(id){
       const node = entry.surface.nodes[id];
       if (!node) return el("span");
@@ -518,17 +529,25 @@
 
       if (node.type === "Countdown"){
         const cd = entry.countdowns[id];
-        const finished = Boolean(cd && cd.isFinished);
-        const paused = Boolean(cd && cd.isPaused);
-        const displaySec = finished ? 0 : Math.ceil(cd ? cd.remaining : 0);
-        const ratio = finished ? 1 : (cd && cd.total > 0 ? Math.max(0, Math.min(1, cd.remaining / cd.total)) : 0);
-        const wrap = el("div", `sf-countdown${finished ? " is-finished" : ""}${paused ? " is-paused" : ""}`);
+        const wrap = el("div", "sf-countdown");
         const head = el("div", "sf-countdown-head");
-        head.appendChild(el("span", "sf-clock", formatClock(displaySec)));
-        head.appendChild(el("span", "sf-label", finished ? "时间到" : (node.label || "倒计时")));
+        const clock = el("span", "sf-clock");
+        const label = el("span", "sf-label");
+        head.appendChild(clock);
+        head.appendChild(label);
         const track = el("div", "sf-progress-track");
         const fill = el("div", "sf-progress-fill");
-        fill.style.width = `${Math.round(ratio * 100)}%`;
+        bindTimer(() => {
+          const finished = cd.isFinished;
+          const remaining = finished ? 0 : Math.ceil(cd.remaining);
+          const ratio = finished ? 1 : Math.max(0, Math.min(1, cd.remaining / cd.total));
+          setText(clock, formatClock(remaining));
+          setText(label, finished ? "时间到" : (node.label || "倒计时"));
+          const classes = "sf-countdown" + (finished ? " is-finished" : "") + (cd.isPaused ? " is-paused" : "");
+          if (wrap.className !== classes) wrap.className = classes;
+          const width = Math.round(ratio * 100) + "%";
+          if (fill.style.width !== width) fill.style.width = width;
+        });
         track.appendChild(fill);
         wrap.appendChild(head);
         wrap.appendChild(track);
@@ -539,7 +558,9 @@
         const sw = entry.stopwatches[id];
         const paused = Boolean(sw && sw.isPaused);
         const wrap = el("div", `sf-stopwatch${paused ? " is-paused" : ""}`);
-        wrap.appendChild(el("span", "sf-clock", formatClock(sw ? sw.elapsed : 0)));
+        const clock = el("span", "sf-clock");
+        wrap.appendChild(clock);
+        bindTimer(() => setText(clock, formatClock(sw.elapsed)));
         wrap.appendChild(el("span", "sf-label", node.label || "计时"));
         return wrap;
       }
@@ -616,17 +637,17 @@
       }
 
       if (node.type === "Button"){
-        let label = node.label;
-        if (node.local_op && node.local_op.op === "toggle_pause"){
-          const cd = entry.countdowns[node.local_op.target];
-          const sw = entry.stopwatches[node.local_op.target];
-          if (cd) label = cd.isFinished ? "重来" : (cd.isPaused ? "继续" : label);
-          else if (sw) label = sw.isPaused ? "继续" : label;
-        }
-        if (compact && node.local_op && node.local_op.op === "dismiss") label = "×";
+        const label = compact && node.local_op?.op === "dismiss" ? "×" : node.label;
         const btn = el("button", `sf-btn sf-btn-${node.tone || "secondary"}${compact ? " sf-btn-compact" : ""}`, label);
         btn.type = "button";
         btn.title = node.label;
+        if (node.local_op?.op === "toggle_pause"){
+          const target = node.local_op.target;
+          const timer = entry.countdowns[target] || entry.stopwatches[target];
+          if (timer) bindTimer(() => {
+            setText(btn, timer.isFinished ? "重来" : (timer.isPaused ? "继续" : label));
+          });
+        }
         btn.onclick = () => {
           if (node.local_op) store.performLocalOp(entry.surface.surfaceId, node.local_op);
           else if (node.action) store.triggerAction(entry.surface.surfaceId, node.action);
@@ -637,8 +658,13 @@
       return el("span");
     }
 
-    const finished = Object.values(entry.countdowns).some(cd => cd.isFinished);
-    const card = el("div", `sf-card${compact ? " sf-card-pinned" : " sf-card-island"}${finished ? " is-finished" : ""}`);
+    const cardClass = compact ? "sf-card sf-card-pinned" : "sf-card sf-card-island";
+    const card = el("div", cardClass);
+    const timers = Object.values(entry.countdowns);
+    if (timers.length) bindTimer(() => {
+      const classes = cardClass + (timers.some(cd => cd.isFinished) ? " is-finished" : "");
+      if (card.className !== classes) card.className = classes;
+    });
     if (compact) card.setAttribute("data-tauri-drag-region", "");
     card.appendChild(renderNode(entry.surface.rootId));
     return card;
