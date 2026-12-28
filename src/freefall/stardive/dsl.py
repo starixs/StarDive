@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from ..act.keys import MODIFIERS, normalize_key, parse_combo
+from ..act.keys import parse_combo
 from ..commands import _SMART, _unquote
 from ..draw import Bad, _quoted
 from ..draw import tokens as _draw_tokens
@@ -468,10 +468,11 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
             combo = _parse_single_quoted(rest)
         else:
             raw_combo = rest.rstrip(".")
-            if " " in raw_combo and "+" not in raw_combo:
-                toks = raw_combo.split()
-                if 2 <= len(toks) <= 4 and all(normalize_key(t) in MODIFIERS for t in toks[:-1]):
-                    raw_combo = "+".join(toks)
+            # Same rule as instant.match: whitespace around "+" is not a
+            # separator ("cmd + +" is cmd and "+"), while any remaining
+            # whitespace still separates keys ("ctrl shift+t" -> "ctrl+shift+t").
+            raw_combo = re.sub(r"\s*\+\s*", "+", raw_combo)
+            raw_combo = "+".join(raw_combo.split())
             if verb_word[:1].isupper():
                 combo = raw_combo if parse_combo(raw_combo) is not None else ""
             else:
