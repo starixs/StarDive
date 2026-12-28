@@ -249,7 +249,7 @@ public enum DiagnosticReport {
         "local_ax_guard_confirm", "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed",
         "rejected", "blocked_readonly", "open_not_found",
         "open_unavailable", "open_needs_location", "draw_failed", "frame_held",
-        "no_frame", "cancelled", "authority_blocked", "denied", "error", "none", "other",
+        "no_frame", "cancelled", "authority_blocked", "post_permission_denied", "denied", "error", "none", "other",
     ]
 
     private static let agentTraceCaps: Set<String> = [

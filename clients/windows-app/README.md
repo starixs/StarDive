@@ -149,6 +149,8 @@ node clients/windows-app/tests/settings.cjs $evidence
 node clients/windows-app/tests/confirmation.cjs $evidence
 node clients/windows-app/tests/answer.cjs $evidence
 node clients/windows-app/tests/gateway_live.cjs
+node clients/windows-app/tests/surface.cjs
+node clients/windows-app/tests/pinned.cjs
 ```
 
 测试说话人校验时，另将 [sherpa-onnx 说话人模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)中 fangjun、leijun、liudehua 的 14 个测试 WAV 放到 `.scratch/voice-tests`。用便携包的 `brain/python/python.exe -I -B -X utf8` 分别运行 `clients/windows-app/tests/speaker_session.py` 和 `clients/windows-app/tests/speaker_pipe.py`。仅使用公开录音和临时配置，网关及任务为测试替身。录音不包含在便携包里。
