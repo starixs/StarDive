@@ -2276,7 +2276,7 @@ import Testing
         var clock = 1.0
         var sent: [CapturedFrame] = []
         var probeCount = 0
-        var shouldHold = true
+        var shouldHold = false
         var opts = CaptureOptions()
         opts.maxFPS = 4
         opts.maxEdge = 1280
@@ -2299,24 +2299,32 @@ import Testing
         let cfg = c.queue.sync { c.configuration(for: area) }
 
         let pb = try Self.makeSolidPB(width: cfg.width, height: cfg.height, gray: 80)
-        // Frame 1 enters hold.
+        // Frame 1 commits `pb` to `gate` so subsequent identical frames produce `changed == nil`.
         c.queue.sync { c.process(pb, status: .complete, displayTime: nil, captured: 1.0) }
-        #expect(sent.isEmpty)
+        #expect(sent.count == 1)
+        #expect(c.queue.sync { c.lastHold == nil })
+
+        // Frame 2 (heartbeat due at t=2.0) enters hold while keeping `pb` committed in `gate`.
+        shouldHold = true
+        clock = 2.0
+        c.queue.sync { c.process(pb, status: .complete, displayTime: nil, captured: 2.0) }
+        #expect(sent.count == 1)
         #expect(c.queue.sync { c.lastHold != nil })
 
-        // Password field closes; action completes; unchanged `.idle` arrives -> MUST lift hold & emit!
+        // Password field closes; action completes; unchanged `.idle` arrives (`changed == nil`, `wasHeld == true`) -> MUST lift hold & emit!
         shouldHold = false
-        clock = 2.05
-        c.noteStarDiveBoundary(after: 2.0, allowUnchanged: true)
+        clock = 2.15
+        c.noteStarDiveBoundary(after: 2.1, allowUnchanged: true)
         c.queue.sync {}
-        c.queue.sync { c.heartbeatIfDue(pb, area: area, captured: 2.05) }
-        #expect(sent.count == 1)
+        c.queue.sync { c.heartbeatIfDue(pb, area: area, captured: 2.15) }
+        #expect(sent.count == 2)
+        #expect(sent.last?.changedRect == [])
         #expect(c.queue.sync { c.lastHold == nil })
 
         // P2 #3: 10 unchanged `.complete` frames at 30 Hz after 0.25s cooldown must probe at ~4 Hz (1-2 times), not 10!
         let probesBefore = probeCount
         for step in 0..<10 {
-            clock = 2.35 + Double(step) * 0.033
+            clock = 2.45 + Double(step) * 0.033
             c.queue.sync { c.process(pb, status: .complete, displayTime: nil, captured: clock) }
         }
         let probesDelta = probeCount - probesBefore
