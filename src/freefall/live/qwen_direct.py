@@ -5227,9 +5227,14 @@ class QwenDirectLiveAgent:
                                 open_target=str(cmd.args["text"]) if cmd.verb == "open" else "",
                                 # Low speech share alone must not block purely informational replies.
                                 weak_audio=weak_audio and cmd.verb != "done",
+                                # "Open <name>" may name a screen item. A successful
+                                # app launch resolves that ambiguity and bounds the action.
                                 other_action=(
-                                    cmd.verb not in _SPEECH_SAFE_VERBS
-                                    and cmd.verb != "open"
+                                    (
+                                        self._opened is not None
+                                        and cmd.verb not in _SPEECH_SAFE_VERBS
+                                        and cmd.verb != "open"
+                                    )
                                     or cmd.verb in _VFS_VERBS
                                     or cmd.verb in {"load_history", "note", "ui"}
                                 ),

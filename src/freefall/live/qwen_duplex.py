@@ -1132,7 +1132,11 @@ class QwenDuplex:
         c.preview_consumed = False
         a.context.begin_voice(
             continuing=bool(
-                c.busy or c.steering or a._checkpoint_paused or a._takeover_paused or a._pending_ask_options
+                getattr(c, "busy", False)
+                or getattr(c, "steering", False)
+                or a._checkpoint_paused
+                or a._takeover_paused
+                or a._pending_ask_options
             )
         )
         a.context.previewing = True
