@@ -7,6 +7,7 @@ TCP on Windows, see ws_test_server) and the test plays the client.
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +24,9 @@ from freefall.types import Frame
 from test_server import ack, frame, send, until
 from ws_test_server import socket_dir, ws_connection
 from brain_host import as_brain_host
+
+ROOT = Path(__file__).resolve().parents[1]
+ELEMENTS_FIXTURE = ROOT / "clients" / "brain" / "lines" / "tests" / "fixtures" / "elements_cases.json"
 
 
 @pytest.fixture(autouse=True)
@@ -166,6 +170,13 @@ def test_table_is_truncated_only_when_a_visible_element_is_dropped():
         assert len(t) == MAX_ELEMENTS and t.truncated
     # The client's own flag still marks a short table truncated.
     assert parse_table(dict(payload(FIELD), truncated=True)).truncated
+
+
+def test_table_truncation_matches_shared_rust_fixture():
+    for case in json.loads(ELEMENTS_FIXTURE.read_text(encoding="utf-8"))["cases"]:
+        t = parse_table(case["data"])
+        assert len(t) == case["expect_count"], case["name"]
+        assert t.truncated is case["expect_truncated"], case["name"]
 
 
 def test_at_prefers_an_open_layer_then_the_smallest_control():

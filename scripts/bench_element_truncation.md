@@ -35,4 +35,16 @@ the unique match as `table_truncated`. The guard counts are identical on both
 revisions.
 
 The synthetic tables verify the cap boundary only; they do not estimate how
-often real accessibility trees exceed 150 elements.
+often real accessibility trees exceed 150 elements. The `ax.elements` protocol
+schema caps its input array at 150 elements, so a conforming desktop client
+cannot send the off-screen tail cases; they exercise `parse_table`'s own
+`MAX_WIRE_ELEMENTS` (300) compatibility path. `parse_table` is also called on
+uncapped `ax.query` reply elements by `controls.read_controls` (which rejects a
+truncated table) and `screen_directory.ScreenDirectory.prepare` (which requires
+exactly one visible row), not on a 150-row folder listing.
+
+`clients/brain/lines/tests/fixtures/elements_cases.json` holds the shared
+Python/Rust cases (exact cap, off-screen tail, visible row past the cap,
+off-screen then visible row, and an explicit `truncated` flag).
+`tests/test_elements.py` and the `elements.rs` unit tests both read it, so the
+two parsers stay aligned on when a table is reported truncated.
