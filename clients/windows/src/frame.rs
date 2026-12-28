@@ -329,7 +329,7 @@ fn bias_roi_axis(lo: &mut f64, hi: &mut f64, win_lo: f64, win_hi: f64, limit: f6
 /// normalized `crop_region` (`0.0..=1000.0`).
 ///
 /// Aligned 1:1 with macOS `ScreenCapturer.resolveROIPixelBounds`:
-/// - For Funnel L0 -> L1 window-discovery requests (`req_w >= 45% && req_h >= 45%`),
+/// - For Funnel L0 -> L1 window-discovery requests (both normalized spans at least 450),
 ///   resolves the topmost visible on-screen window in Z-order containing the focus
 ///   center (with 48-DIP edge-miss rescue onto a foreground compact window or
 ///   desktop near-miss). Non-fullscreen windows (`< 72%` area) are framed
@@ -408,8 +408,6 @@ pub fn resolve_roi_pixel_bounds(
     if !visible_windows.is_empty() {
         let center_x = (px1 + px2) / 2.0;
         let center_y = (py1 + py2) / 2.0;
-        let req_w = px2 - px1;
-        let req_h = py2 - py1;
         let scale_x = sw / surface_region[2];
         let scale_y = sh / surface_region[3];
         let dpi_scale = (dpi.max(96) as f64) / 96.0;
@@ -464,7 +462,8 @@ pub fn resolve_roi_pixel_bounds(
             dx.hypot(dy)
         };
 
-        let is_window_snap_request = req_w >= sw * 0.45 && req_h >= sh * 0.45;
+        // Window discovery uses the clipped normalized request before pixel rounding.
+        let is_window_snap_request = nx2 - nx1 >= 450.0 && ny2 - ny1 >= 450.0;
         if is_window_snap_request {
             let direct_idx = clipped
                 .iter()
@@ -1658,6 +1657,28 @@ mod tests {
             resolve_roi_pixel_bounds(1920, 1080, surface, 96, [200, 200, 500, 500], &[bg_full], Some(55)).unwrap();
         assert!((mw as i32 - 960).abs() <= 4);
         assert!((mh as i32 - 540).abs() <= 4);
+    }
+
+    #[test]
+    fn roi_window_snap_uses_normalized_size_before_pixel_rounding() {
+        let area = [0.0, 0.0, 1280.0, 800.0];
+        let win = VisibleWindow {
+            pid: 7,
+            x: 540.0,
+            y: 280.0,
+            w: 200.0,
+            h: 240.0,
+        };
+        for (y, height) in [(276, 448), (275, 449), (275, 450)] {
+            let region = [250, y, 500, height];
+            let (local, _) = resolve_roi_pixel_bounds(1280, 800, area, 96, region, &[], None).unwrap();
+            let (framed, _) = resolve_roi_pixel_bounds(1280, 800, area, 96, region, &[win], Some(7)).unwrap();
+            if height < 450 {
+                assert_eq!(framed, local);
+            } else {
+                assert!(framed[2] > local[2] && framed[3] > local[3]);
+            }
+        }
     }
 
     #[test]
