@@ -6143,7 +6143,10 @@ class QwenDirectLiveAgent:
                 step_no_visual_change = bool(executed) and (
                     any("->dispatched_no_visual_change" in entry for entry in executed) and not step_pixel_changed
                 )
-                step_hard_reset = (
+                need_hard_reset_check = (
+                    step_crop_active or last_roi_region is not None or last_mutating_point is not None
+                )
+                step_hard_reset = need_hard_reset_check and (
                     verdict.is_cycle
                     or bool(verdict.watchdog_hint)
                     or progress._pending_inspect is not None
@@ -6158,8 +6161,7 @@ class QwenDirectLiveAgent:
                                 (bool(after_frame.meta.get("meta_received")) or not raw_frame.meta.get("meta_received"))
                                 and not same_surface_geometry(raw_frame, after_frame)
                             )
-                            or self.diff_detector.frame_change_ratio(raw_frame, after_frame)
-                            >= _STICKY_ROI_LARGE_CHANGE_RATIO
+                            or self._has_large_screen_change(raw_frame, after_frame)
                         )
                     )
                 )
@@ -6457,6 +6459,72 @@ class QwenDirectLiveAgent:
             ):
                 changed = latest
         return True, fg_key, changed
+
+    def _has_large_screen_change(self, raw_frame: Frame, after_frame: Frame) -> bool:
+        """Return True when full-surface change reaches `_STICKY_ROI_LARGE_CHANGE_RATIO`.
+
+        When an unbroken contiguous chain of lossless client `diff_tiles` frames
+        covers `(raw_frame.seq, after_frame.seq]` on the same surface/dimensions
+        without overflow, the union of mutated tile indices mathematically upper-bounds
+        the true net changed-tile ratio with zero JPEG decoding and without invoking
+        the legacy `frame_change_ratio` fallback. Any gap, overflow, geometry/size
+        mismatch, or missing `diff_tiles` falls back to `frame_change_ratio`.
+        """
+        if raw_frame is after_frame or after_frame.seq <= raw_frame.seq:
+            return False
+        raw_tiles, _ = frame_diff_tiles(raw_frame)
+        if (
+            raw_tiles is not None
+            and raw_frame.meta.get("crop_region") is None
+            and after_frame.meta.get("crop_region") is None
+            and raw_frame.meta.get("display") == after_frame.meta.get("display")
+            and raw_frame.meta.get("region") == after_frame.meta.get("region")
+            and raw_frame.width == after_frame.width
+            and raw_frame.height == after_frame.height
+            and (after_frame.seq - raw_frame.seq) <= 32
+        ):
+            total_tiles = max(1, self.diff_detector.grid_cols * self.diff_detector.grid_rows)
+            by_seq: dict[int, Frame] = {}
+            for f in self.s.ring.latest(32):
+                if raw_frame.seq < f.seq <= after_frame.seq:
+                    by_seq[f.seq] = f
+            by_seq.setdefault(after_frame.seq, after_frame)
+            expected_seqs = range(raw_frame.seq + 1, after_frame.seq + 1)
+            if len(by_seq) == len(expected_seqs) and all(seq in by_seq for seq in expected_seqs):
+                changed_ids: set[int] = set()
+                chain_valid = True
+                for seq in expected_seqs:
+                    f = by_seq[seq]
+                    if (
+                        f.meta.get("crop_region") is not None
+                        or f.meta.get("display") != raw_frame.meta.get("display")
+                        or f.meta.get("region") != raw_frame.meta.get("region")
+                        or f.width != raw_frame.width
+                        or f.height != raw_frame.height
+                    ):
+                        chain_valid = False
+                        break
+                    ftiles, fover = frame_diff_tiles(f)
+                    if ftiles is None or fover:
+                        chain_valid = False
+                        break
+                    for entry in ftiles:
+                        if (
+                            isinstance(entry, (list, tuple))
+                            and len(entry) >= 1
+                            and isinstance(entry[0], int)
+                            and not isinstance(entry[0], bool)
+                            and 0 <= entry[0] < total_tiles
+                        ):
+                            changed_ids.add(entry[0])
+                        else:
+                            chain_valid = False
+                            break
+                    if not chain_valid:
+                        break
+                if chain_valid and (len(changed_ids) / total_tiles) < _STICKY_ROI_LARGE_CHANGE_RATIO:
+                    return False
+        return self.diff_detector.frame_change_ratio(raw_frame, after_frame) >= _STICKY_ROI_LARGE_CHANGE_RATIO
 
     def _can_native_roi(self) -> bool:
         return (

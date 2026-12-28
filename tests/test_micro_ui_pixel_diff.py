@@ -764,3 +764,57 @@ def test_e2e_small_click_cycle_triggers_inspect_and_halts_on_live_agent(monkeypa
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_large_screen_change_prefers_unbroken_diff_tiles_and_falls_back_on_overflow_or_gap(monkeypatch):
+    """`_has_large_screen_change` avoids legacy `frame_change_ratio` when an unbroken
+    non-overflow `diff_tiles` chain upper-bounds the changed ratio below 35%, while
+    falling back safely on `diff_tile_overflow=True` or sequence gaps."""
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        client = _TileDiffClient()
+        s = client.session
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), heartbeat_s=0.35)
+        j_base = _make_jpeg(_solid_img(320, 180, (240, 240, 240)))
+
+        fallback_calls = 0
+
+        def _count_fallback(*_a, **_kw):
+            nonlocal fallback_calls
+            fallback_calls += 1
+            return 0.50
+
+        monkeypatch.setattr(agent.diff_detector, "frame_change_ratio", _count_fallback)
+
+        await client.push_frame(j_base, ts=1.0, diff_tiles=[], diff_tile_overflow=True)
+        f1 = s.ring.newest()
+        await client.push_frame(j_base, ts=1.1, diff_tiles=[[10, 40, 180, 10, 10]], diff_tile_overflow=False)
+        await client.push_frame(j_base, ts=1.2, diff_tiles=[[20, 40, 180, 10, 10]], diff_tile_overflow=False)
+        f3 = s.ring.newest()
+        assert f1 is not None and f3 is not None
+
+        # 1) Unbroken non-overflow chain (2/1024 tiles < 35%) -> False with ZERO fallback call.
+        assert agent._has_large_screen_change(f1, f3) is False
+        assert fallback_calls == 0
+
+        # 2) Same frame / non-advancing seq -> False with ZERO fallback call.
+        assert agent._has_large_screen_change(f3, f3) is False
+        assert fallback_calls == 0
+
+        # 3) Overflow on any frame in the chain -> falls back so large screen flips still reset.
+        await client.push_frame(j_base, ts=1.3, diff_tiles=[], diff_tile_overflow=True)
+        f4 = s.ring.newest()
+        assert f4 is not None
+        assert agent._has_large_screen_change(f3, f4) is True
+        assert fallback_calls == 1
+
+        # 4) Sequence gap (e.g. skipped/dropped frame) -> falls back safely instead of under-counting.
+        await client.push_frame(j_base, ts=1.4, diff_tiles=[[30, 40, 180, 10, 10]], diff_tile_overflow=False)
+        f5 = s.ring.newest()
+        assert f5 is not None
+        f5.seq += 1
+        assert agent._has_large_screen_change(f4, f5) is True
+        assert fallback_calls == 2
+
+    asyncio.run(run())
