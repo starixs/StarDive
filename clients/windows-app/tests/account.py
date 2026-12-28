@@ -572,11 +572,11 @@ class AccountTests(unittest.TestCase):
         available = dict(status="available", version="2.0.0", asset=asset)
         with (
             patch.object(update, "check", return_value=available) as check,
-            patch.object(hotfix, "check_hotfix", return_value={"status": "up_to_date"}) as patches,
+            patch.object(hotfix, "check_hotfix", return_value={"status": "available", "version": "9.9.9.1"}) as patches,
         ):
             self.assertEqual(bridge.run({"op": "update_check"})["kind"], "installer")
             self.assertEqual(check.call_args.kwargs["feed"].api_base, update.OFFICIAL_OSS_BASE + "/windows")
-            self.assertIsNone(patches.call_args.kwargs["feed"])
+            patches.assert_not_called()
             check.side_effect = [update.UpdateError("offline", recoverable=True), available]
             self.assertEqual(bridge.run({"op": "update_check"})["version"], "2.0.0")
             self.assertEqual(check.call_args.kwargs["feed"].api_base, update.OFFICIAL_MIRROR_BASE + "/windows")
@@ -590,6 +590,8 @@ class AccountTests(unittest.TestCase):
                 check.return_value = dict(available, asset={**asset, **bad})
                 with self.assertRaisesRegex(bridge.Failure, "installer"):
                     bridge.run({"op": "update_check"})
+        with self.assertRaisesRegex(bridge.Failure, "完整安装包"):
+            bridge.run({"op": "update_apply"})
 
     def test_login_cancel_reaches_browser_wait(self):
         import io
