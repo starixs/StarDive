@@ -16,6 +16,7 @@ from typing import Any
 from .. import instant
 from ..commands import Command, parse_line
 from .intent import is_readonly_intent
+from .option_index import option_index
 from .vision import logical_to_norm
 
 # High-ambiguity phrases that must route to the cloud vision model rather than
@@ -45,39 +46,8 @@ def _matches_pending_option(text: str, options: Sequence[str]) -> bool:
         opt_low = str(opt).casefold()
         if low == opt_low or (len(cleaned) <= 24 and opt_low in low):
             return True
-    ordinal_map = {
-        "1": 1,
-        "一": 1,
-        "第一个": 1,
-        "第1个": 1,
-        "选第一个": 1,
-        "选第1个": 1,
-        "first": 1,
-        "2": 2,
-        "二": 2,
-        "第二个": 2,
-        "第2个": 2,
-        "选第二个": 2,
-        "选第2个": 2,
-        "second": 2,
-        "3": 3,
-        "三": 3,
-        "第三个": 3,
-        "第3个": 3,
-        "选第三个": 3,
-        "选第3个": 3,
-        "third": 3,
-        "4": 4,
-        "四": 4,
-        "第四个": 4,
-        "第4个": 4,
-        "选第四个": 4,
-        "选第4个": 4,
-        "fourth": 4,
-    }
-    stripped = low.strip("。！？,.!? ")
-    idx = ordinal_map.get(stripped)
-    return idx is not None and 1 <= idx <= len(options)
+    index = option_index(cleaned)
+    return index is not None and 1 <= index <= len(options)
 
 
 def match_fast_lane(

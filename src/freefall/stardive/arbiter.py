@@ -14,6 +14,7 @@ from freefall.stardive.context import classify_utterance
 from freefall.stardive.eou import is_abort_phrase
 from freefall.stardive.intent import _NEGATED_OR_HOWTO, _NO_TOUCH, _WAIT_FOR_USER, is_readonly_intent
 from freefall.stardive.mailbox import TemporalAnchor
+from freefall.stardive.option_index import option_index
 
 _log = logging.getLogger(__name__)
 ArbitrationBranch = Literal["abort", "steer", "follow_up", "absorb"]
@@ -57,15 +58,10 @@ _SLOTS = {
 
 
 def _matches_option(words: str, options: Sequence[str]) -> bool:
-    for i, option in enumerate(options, 1):
-        if words in (option.strip().casefold(), str(i)):
-            return True
-        if i <= 4:
-            han = "一二三四"[i - 1]
-            ordinal = ("first", "second", "third", "fourth")[i - 1]
-            if re.fullmatch(rf"选?第?[{han}{i}]个?|(?:the )?{ordinal}(?: one)?", words):
-                return True
-    return False
+    if any(words == option.strip().casefold() for option in options):
+        return True
+    index = option_index(words)
+    return index is not None and 1 <= index <= len(options)
 
 
 def matches_option(text: str, options: Sequence[str]) -> bool:
