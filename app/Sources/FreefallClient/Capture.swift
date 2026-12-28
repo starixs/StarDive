@@ -756,8 +756,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func resetSurfaceDiffState() {
-        // A queued ROI is relative to the previous surface. Keep ordinary full-frame requests.
-        if pendingInspect?.region != nil { pendingInspect = nil }
         gate.reset()
         lastSurfaceGrid = nil
         awaitingCruise = false

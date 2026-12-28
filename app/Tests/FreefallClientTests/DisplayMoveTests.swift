@@ -62,18 +62,18 @@ import Testing
 
     func drain(_ c: ScreenCapturer) { c.queue.sync {} }
 
-    @Test(arguments: ["old", "new", "full"])
-    func queuedRegionDoesNotFollowAnUnrelatedSurface(request: String) throws {
+    // Both old full-frame and regional requests belong to the old surface. A new
+    // request queued after the move must survive the earlier snapshot callback.
+    @Test(arguments: [false, true], [false, true])
+    func queuedInspectionStaysOnItsSurface(regional: Bool, afterMove: Bool) throws {
         let (c, box) = try capturer()
         defer { c.stop() }
         c.now = { 0.5 }
         var replies: [(CVPixelBuffer?) -> Void] = []
         c.snapshot = { _, done in replies.append(done) }
-        let region = [100, 100, 200, 200]
+        let region = regional ? [100, 100, 200, 200] : nil
         c.requestInspectSnapshot(maxEdge: 1280)
-        if request != "new" {
-            c.requestInspectSnapshot(maxEdge: 1280, region: request == "old" ? region : nil)
-        }
+        if !afterMove { c.requestInspectSnapshot(maxEdge: 1280, region: region) }
         drain(c)
         try #require(replies.count == 1)
 
@@ -85,13 +85,13 @@ import Testing
         try answer(box, ScreenCapturer.DisplayMove(full: Self.second, area: Self.second, filter: nil))
         drain(c)
         try #require(c.display == Self.second)
-        if request == "new" {
+        if afterMove {
             c.requestInspectSnapshot(maxEdge: 1280, region: region)
             drain(c)
         }
         replies[0](nil)
         drain(c)
-        #expect(replies.count == (request == "old" ? 1 : 2))
+        #expect(replies.count == (afterMove ? 2 : 1))
         #expect(box.frames.isEmpty)
     }
 
