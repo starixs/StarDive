@@ -27,7 +27,8 @@ struct OnboardingView: View {
          previewGrants: [Bool]? = nil, speechPreview: SpeechInstall? = nil, keyCheck: KeyCheckPhase = .idle,
          manualOpen: Bool? = nil, openedPanes: Set<String> = [], finish: @escaping () -> Void = {}) {
         self.state = state
-        _flow = State(initialValue: flow.step > .share ? .walked(to: .share) : flow)
+        let initial: OnboardingFlow = (flow.step == .permissions || flow.step == .voice) ? .walked(to: .share) : flow
+        _flow = State(initialValue: initial)
         _keyCheck = State(initialValue: keyCheck)
         _manualOpen = State(initialValue: manualOpen)
         _openedPanes = State(initialValue: openedPanes)
@@ -94,17 +95,26 @@ struct OnboardingView: View {
 
     // MARK: - Moves
 
-    func move(_ change: (inout OnboardingFlow) -> Bool) {
+    @discardableResult
+    func move(_ change: (inout OnboardingFlow) -> Bool) -> OnboardingFlow {
         var f = flow
-        guard change(&f) else { return }
-        if f.finished { complete(); return }
+        guard change(&f) else { return flow }
+        if f.finished {
+            complete()
+            return f
+        }
         withAnimation(pageAnimation) { flow = f }
+        return f
     }
 
-    func primary() {
-        guard primaryEnabled else { return }
-        if flow.step == .share { state.acceptDisclosure() }
-        move { $0.next(facts) }
+    @discardableResult
+    func primary() -> OnboardingFlow {
+        guard primaryEnabled else { return flow }
+        if flow.step == .share {
+            state.dismissPermissionGuide()
+            state.acceptDisclosure()
+        }
+        return move { $0.next(facts) }
     }
 
     func complete() {
@@ -119,8 +129,14 @@ struct OnboardingView: View {
     private var isOfficial: Bool { RaixisAccount.isRaixisOnly(edition: state.edition) }
 
     var primaryTitle: String {
-        if flow.step == .agent { return tr("继续", "Continue") }
-        return isOfficial ? tr("开始使用", "Start using StarDive") : tr("同意并完成", "Agree and finish")
+        switch flow.step {
+        case .agent:
+            return tr("继续", "Continue")
+        case .practice:
+            return tr("开始使用", "Start using StarDive")
+        default:
+            return isOfficial ? tr("继续", "Continue") : tr("同意并继续", "Agree and continue")
+        }
     }
 
     var modelReady: Bool {
@@ -138,8 +154,14 @@ struct OnboardingView: View {
     }
 
     var primaryHint: String {
-        flow.step == .agent ? tr("选择共享范围和系统权限。", "Choose permissions and sharing.")
-            : tr("确认共享内容和接收方，完成设置。", "Accept the sharing scope and recipients and close setup.")
+        switch flow.step {
+        case .agent:
+            return tr("选择共享范围和系统权限。", "Choose permissions and sharing.")
+        case .practice:
+            return tr("完成设置并开始使用 StarDive。", "Finish setup and start using StarDive.")
+        default:
+            return tr("确认共享内容和接收方，进入使用指南。", "Accept the sharing scope and recipients to view the quick guide.")
+        }
     }
 
     // MARK: - Layout
@@ -157,12 +179,14 @@ struct OnboardingView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .obLabel(pageHeading)
                     .accessibilityAddTraits(.isHeader)
-                    .padding(.top, 28)
-                    .padding(.bottom, 20)
+                    .padding(.top, flow.step == .practice ? 16 : 28)
+                    .padding(.bottom, flow.step == .practice ? 12 : 20)
                 scrolling {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: flow.step == .practice ? 11 : 20) {
                         if flow.step == .agent {
                             agentStep
+                        } else if flow.step == .practice {
+                            QuickGuideContent(snapshot: QuickGuide.build(state.quickGuideInput))
                         } else if isOfficial {
                             permissionsStep
                             shareStep
@@ -172,7 +196,7 @@ struct OnboardingView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, flow.step == .practice ? 8 : 16)
                 }
                 .id(flow.step)
                 .transition(pageTransition)
@@ -197,7 +221,7 @@ struct OnboardingView: View {
 
     var progressLabel: String {
         let heading = currentTab.titleForSetup(edition: state.edition)
-        return tr("第 \(currentTab.number) 步，共 2 步，\(heading)", "\(flow.position): \(heading)")
+        return tr("第 \(currentTab.number) 步，共 \(OnboardingFlow.tabCount) 步，\(heading)", "\(flow.position): \(heading)")
     }
 
     var footer: some View {
@@ -214,12 +238,12 @@ struct OnboardingView: View {
             if let note = footerNote {
                 Text(note).font(T.callout).foregroundStyle(P.ink2)
             }
-            let promotePrimary = flow.step == .agent || grantedCount == 3
+            let promotePrimary = flow.step == .agent || flow.step == .practice || grantedCount == 3
             if promotePrimary {
-                Button(action: primary) {
+                Button { primary() } label: {
                     HStack(spacing: 8) {
                         Text(primaryTitle)
-                        Image(systemName: flow.step == .share ? "checkmark" : "arrow.right")
+                        Image(systemName: flow.step == .practice ? "checkmark" : "arrow.right")
                             .font(.system(size: 12, weight: .semibold))
                     }
                 }
@@ -228,10 +252,10 @@ struct OnboardingView: View {
                 .disabled(!primaryEnabled)
                 .obControl(primaryTitle, hint: primaryHint + tr("也可以按回车键。", " Return also does this."))
             } else {
-                Button(action: primary) {
+                Button { primary() } label: {
                     HStack(spacing: 8) {
                         Text(primaryTitle)
-                        Image(systemName: "checkmark")
+                        Image(systemName: "arrow.right")
                             .font(.system(size: 12, weight: .semibold))
                     }
                 }
@@ -244,6 +268,9 @@ struct OnboardingView: View {
     }
 
     var footerNote: String? {
+        if flow.step == .practice {
+            return tr("随时可从菜单栏或小岛菜单重新查看", "Reopen anytime from the menu bar or island menu")
+        }
         if flow.step == .agent {
             if state.usesRaixis {
                 switch state.raixisStatus {
