@@ -6,6 +6,7 @@ import pytest
 
 from freefall.live.qwen_direct import _matches_pending_option as qwen_pending_option
 from freefall.stardive.arbiter import BargeInArbiter, matches_option
+from freefall.stardive.dsl import parse_ask_payload
 from freefall.stardive.fast_lane import _matches_pending_option as fast_lane_pending_option
 from freefall.stardive.option_index import option_index
 
@@ -53,6 +54,18 @@ TWELVE = [f"选项{i}" for i in range(1, 13)]
         ("12", 12),
         ("twelfth", 12),
         ("第12项", 12),
+        ("选第二项", 2),
+        ("选项2", 2),
+        ("2nd", 2),
+        ("the second one", 2),
+        ("选两项", None),
+        ("请选两个", None),
+        ("请选择3条", None),
+        ("选一条", None),
+        ("两个", None),
+        ("一个", None),
+        ("选一个", None),
+        ("3个", None),
         ("today fifth", None),
         ("第五个按钮", None),
         ("第一百五", None),
@@ -154,3 +167,48 @@ def test_arbiter_does_not_treat_sixth_reply_as_option() -> None:
         frame_ts=1,
     )
     assert decision.reason != "option"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["选两项", "请选两个", "请选择3条", "选一条", "一个", "选一个", "两个", "3个", "2项", "三项"],
+)
+def test_count_phrases_are_not_option_ordinals(text: str) -> None:
+    trio = ["交通", "住宿", "餐饮"]
+    assert option_index(text) is None
+    assert matches_option(text, trio) is False
+    assert fast_lane_pending_option(text, trio) is False
+    assert qwen_pending_option(text, trio) is False
+
+
+def test_three_option_ask_keeps_count_replies_out_of_option_steering() -> None:
+    question, options = parse_ask_payload("想保留哪些内容？ | 交通 | 住宿 | 餐饮")
+    assert question and options == ["交通", "住宿", "餐饮"]
+    for text in ("选两项", "请选两个", "请选择3条"):
+        decision = BargeInArbiter().decide(
+            text,
+            is_busy=True,
+            has_active_goal=True,
+            pending_ask_options=options,
+            epoch=3,
+            speech_ts=2,
+            frame_ts=1,
+        )
+        assert decision.branch == "follow_up" and decision.reason == "new_goal"
+        assert not decision.cancel_inflight_step
+        assert qwen_pending_option(text, options) is False
+        assert fast_lane_pending_option(text, options) is False
+    for text in ("选第二项", "选项2", "2", "2nd", "the second one"):
+        decision = BargeInArbiter().decide(
+            text,
+            is_busy=True,
+            has_active_goal=True,
+            pending_ask_options=options,
+            epoch=3,
+            speech_ts=2,
+            frame_ts=1,
+        )
+        assert decision.branch == "steer" and decision.reason == "option"
+        assert decision.cancel_inflight_step
+        assert qwen_pending_option(text, options) is True
+        assert fast_lane_pending_option(text, options) is True

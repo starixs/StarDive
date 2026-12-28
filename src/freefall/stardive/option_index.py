@@ -4,6 +4,9 @@ A disambiguation question can offer any number of choices. The reply may be a
 Chinese or Arabic ordinal ("第五个", "第5个", "5", "选项5", "选第五") or an
 English ordinal ("fifth", "the fifth one", "5th", "option 5"). The caller
 checks the returned index against the number of pending options.
+
+Chinese count phrases with a classifier ("选两项", "请选择3条") are not
+ordinals unless there is ordinal wording (第 before the numeral, or 选项).
 """
 
 from __future__ import annotations
@@ -11,10 +14,12 @@ from __future__ import annotations
 import re
 
 _ZH_OPTION = re.compile(
-    r"(?:请\s*)?(?:选(?:择)?|选项)?\s*"
-    r"(?:第\s*)?([0-9]{1,3}|[零〇一二两三四五六七八九十百千]+)"
-    r"(?:\s*(?:个|项|条|号))?(?:\s*选项)?"
+    r"(?:请\s*)?(?P<prefix>选(?:择)?|选项)?\s*"
+    r"(?:(?P<ordinal>第)\s*)?(?P<number>[0-9]{1,3}|[零〇一二两三四五六七八九十百千]+)"
+    r"(?:\s*(?P<measure>个|项|条|号))?(?:\s*(?P<suffix>选项))?"
 )
+# "选两项" / "请选择3条" count items; without 第 or 选项 they are not ordinals.
+_ZH_COUNT_MEASURES = frozenset({"个", "项", "条"})
 _EN_OPTION = re.compile(
     r"(?:the\s+)?(?:(?:option|number|choice)\s+|#)?"
     r"(?:(\d{1,3})(?:st|nd|rd|th)?|([a-z]+))(?:\s+one)?"
@@ -108,9 +113,15 @@ def option_index(text: str | None) -> int | None:
         return None
     match = _ZH_OPTION.fullmatch(words)
     if match is not None:
-        raw = match.group(1)
+        raw = match.group("number")
         number = int(raw) if raw.isdigit() else _zh_number(raw)
-        return number if number is not None and number > 0 else None
+        if number is None or number <= 0:
+            return None
+        if match.group("measure") in _ZH_COUNT_MEASURES and not (
+            match.group("ordinal") or match.group("prefix") == "选项" or match.group("suffix")
+        ):
+            return None
+        return number
     match = _EN_OPTION.fullmatch(words)
     if match is not None:
         if match.group(1) is not None:

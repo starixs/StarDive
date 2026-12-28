@@ -11,6 +11,7 @@ from freefall.stardive.fast_lane import _matches_pending_option as fast_lane_pen
 
 FIVE = ["保存", "另存为", "导出", "打印", "取消"]
 TWELVE = [f"选项{i}" for i in range(1, 13)]
+TRIO = ["交通", "住宿", "餐饮"]
 
 _ZH = "零一二三四五六七八九十"
 _EN = [
@@ -47,6 +48,7 @@ def forms(index: int) -> list[str]:
         f"第{index}个",
         f"选{zh}",
         f"选第{zh}个",
+        f"选第{zh}项",
         str(index),
         f"选项{index}",
         f"选项{zh}",
@@ -81,6 +83,18 @@ def guard_cases() -> list[tuple[list[str], str, bool]]:
         (FIVE, "", False),
         (FIVE, "随便", False),
         ([], "第一个", False),
+        (TRIO, "选两项", False),
+        (TRIO, "请选两个", False),
+        (FIVE, "选两项", False),
+        (FIVE, "请选两个", False),
+        (FIVE, "请选择3条", False),
+        (FIVE, "选一条", False),
+        (FIVE, "两个", False),
+        (FIVE, "一个", False),
+        (FIVE, "选一个", False),
+        (FIVE, "3个", False),
+        (FIVE, "2项", False),
+        (FIVE, "三项", False),
     ]
 
 
