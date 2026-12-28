@@ -274,7 +274,7 @@ FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp
 </td>
 <td align="center" width="66%" valign="middle">
   <p><strong>Contributors · 社区贡献者</strong> &nbsp; <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" valign="middle" /></a></p>
-  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9" alt="StarDive Contributors" width="100%" /></a><br /><br />
+  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9&v=0.0.29" alt="StarDive Contributors" width="100%" /></a><br /><br />
   <sub>感谢每一位提交代码、修复与建议的开发者 · <a href="https://github.com/starixs/StarDive/graphs/contributors">完整名单</a> · <a href="CONTRIBUTING.md">加入共建</a></sub>
 </td>
 </tr>

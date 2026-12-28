@@ -355,6 +355,24 @@ impl Activation {
     }
 }
 
+fn apply_transient_focus_policy(
+    kind: freefall_client_core::transient_focus::FocusOwnerKind,
+    base_wait: Duration,
+    deadline: &mut Instant,
+    extended_for_helper: &mut bool,
+) -> Result<(), &'static str> {
+    use freefall_client_core::transient_focus::{FocusOwnerKind, benign_helper_extension};
+    match kind {
+        FocusOwnerKind::SecurityPrompt => Err("focus_unverified"),
+        FocusOwnerKind::BenignHelper if !*extended_for_helper && !base_wait.is_zero() => {
+            *extended_for_helper = true;
+            *deadline += benign_helper_extension(base_wait);
+            Ok(())
+        }
+        FocusOwnerKind::BenignHelper | FocusOwnerKind::Application => Ok(()),
+    }
+}
+
 pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) -> Result<Option<Activation>, String> {
     if !desktop || display_spec.is_none() {
         return Err("off_target_window".into());
@@ -483,7 +501,9 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
             }
         }
     }
-    let until = Instant::now() + Duration::from_secs(if activated.is_some() { 6 } else { 3 });
+    let base_wait = Duration::from_secs(if activated.is_some() { 6 } else { 3 });
+    let mut until = Instant::now() + base_wait;
+    let mut extended_for_helper = false;
     let mut next_probe = Instant::now() + Duration::from_millis(300);
     let mut ambiguous = false;
     loop {
@@ -506,6 +526,16 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
                 display_spec: display_spec.map(str::to_owned),
             }));
         }
+        // 1:1 with macOS PR #699 Executor.waitFrontmost + TransientFocusPolicy:
+        // fail closed immediately on security prompts; grant one bounded extension
+        // (min(base_wait, 250ms)) when an IME / text-input helper briefly holds focus.
+        apply_transient_focus_policy(
+            super::desktop_guard::foreground_owner_kind(),
+            base_wait,
+            &mut until,
+            &mut extended_for_helper,
+        )
+        .map_err(str::to_owned)?;
         // A tray restore or launcher can produce a new HWND without taking focus.
         // Re-enumerate, never start a second instance or repeat an activation.
         if let App::Desktop(path) = &app
@@ -681,6 +711,44 @@ mod tests {
             assert!(!benign_shortcut_args(bad), "should reject: {bad}");
         }
     }
+    #[test]
+    fn transient_focus_policy_aborts_on_security_prompt_and_extends_once_for_benign_helper() {
+        use freefall_client_core::transient_focus::FocusOwnerKind;
+        let base_wait = Duration::from_secs(3);
+        let start = Instant::now();
+        let mut deadline = start + base_wait;
+        let mut extended = false;
+
+        // Ordinary app leaves deadline untouched.
+        assert_eq!(
+            apply_transient_focus_policy(FocusOwnerKind::Application, base_wait, &mut deadline, &mut extended),
+            Ok(())
+        );
+        assert_eq!(deadline, start + base_wait);
+        assert!(!extended);
+
+        // Benign helper extends once by min(base_wait, 250ms).
+        assert_eq!(
+            apply_transient_focus_policy(FocusOwnerKind::BenignHelper, base_wait, &mut deadline, &mut extended),
+            Ok(())
+        );
+        assert_eq!(deadline, start + base_wait + Duration::from_millis(250));
+        assert!(extended);
+
+        // Repeated helper samples never extend a second time.
+        assert_eq!(
+            apply_transient_focus_policy(FocusOwnerKind::BenignHelper, base_wait, &mut deadline, &mut extended),
+            Ok(())
+        );
+        assert_eq!(deadline, start + base_wait + Duration::from_millis(250));
+
+        // Security prompt aborts immediately.
+        assert_eq!(
+            apply_transient_focus_policy(FocusOwnerKind::SecurityPrompt, base_wait, &mut deadline, &mut extended),
+            Err("focus_unverified")
+        );
+    }
+
     #[test]
     #[ignore = "read-only catalog check on a Windows desktop"]
     fn catalog_only() {

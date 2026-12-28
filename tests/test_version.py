@@ -137,6 +137,40 @@ def test_bump_version_bundle_build_number_is_monotonic_and_check_passes(tmp_path
     assert "clients/windows-app/src-tauri/Cargo.lock" in problems
 
 
+def test_readme_contrib_rocks_cache_buster_tracks_release_version(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bump_version", ROOT / "scripts" / "bump_version.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    pattern = re.compile(
+        r"https://contrib\.rocks/image\?repo=starixs/StarDive[^\"'\s]*&v=(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)"
+    )
+    for name in ("README.md", "README.en.md"):
+        matches = pattern.findall((ROOT / name).read_text(encoding="utf-8"))
+        assert matches and all(v == VERSION or v.startswith(f"{VERSION}-") for v in matches), (name, matches)
+
+    base = (
+        "StarDive 0.1.0 ![Release](https://img.shields.io/badge/Release-v0.1.0-blue)\n"
+        '<img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9&v=0.0.29" />\n'
+    )
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "README.md").write_text(base, encoding="utf-8")
+    assert "README.md" in mod.check_versions(tmp_path)
+
+    bumped = mod._bump_doc_versions(base, "0.1.0")
+    assert "&v=0.1.0" in bumped and "&v=0.0.29" not in bumped
+    (tmp_path / "README.md").write_text(bumped, encoding="utf-8")
+    assert "README.md" not in mod.check_versions(tmp_path)
+
+    mid_release = bumped.replace("&v=0.1.0", "&v=0.1.0-2")
+    (tmp_path / "README.md").write_text(mid_release, encoding="utf-8")
+    assert "README.md" not in mod.check_versions(tmp_path)
+    assert "&v=0.1.1" in mod._bump_doc_versions(mid_release, "0.1.1")
+
+
 def test_release_workflow_guards_oss_publish_against_non_tag_dispatch():
     workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     assert "allow_non_tag_oss:" in workflow

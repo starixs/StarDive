@@ -3439,12 +3439,12 @@ class Brain:
         """Allow a client with a bound receipt to finish before speculative planning."""
         return False
 
-    async def _early_done(self) -> float | None:
+    async def _early_done(self, *, accept_frame: Callable[[Frame], bool] | None = None) -> float | None:
         """step_done about the whole task on the settled frame."""
         if self._frames_held_now():
             return None  # the newest frame may be stale; the turn waits for a fresh one
         frame = self.ring.newest()
-        if frame is None:
+        if frame is None or (accept_frame is not None and not accept_frame(frame)):
             return None
         if self._app_check():
             return 0.0
@@ -3455,17 +3455,39 @@ class Brain:
         state = await self._app_state(frame, wait_s=self._app_state_wait_s)
         if self._stopping() or self._frames_held_now():
             return None
-        answers = await self._decide(
-            [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
-            + ("\n" + NAVIGATION_CHECK if self._navigation else "")
-            + state,
-            images=[frame],
-        )
-        if not answers or answers[0].probability is None:
-            return None
-        self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
-        return answers[0].probability
+
+        async def _judge(target_frame: Frame, app_state: str) -> float | None:
+            answers = await self._decide(
+                [dq.step_done()],
+                text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
+                + ("\n" + NAVIGATION_CHECK if self._navigation else "")
+                + app_state,
+                images=[target_frame],
+            )
+            if not answers or answers[0].probability is None:
+                return None
+            self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
+            return answers[0].probability
+
+        p = await _judge(frame, state)
+        threshold = self.cfg.early_done_threshold
+        need = max(threshold if threshold is not None else self.cfg.done_threshold, self.cfg.done_threshold)
+        if (p is None or p < need) and not self._stopping() and not self._frames_held_now() and not self._app_check():
+            latest = self.ring.newest()
+            if (
+                latest is not None
+                and latest.seq > frame.seq
+                and latest.jpeg != frame.jpeg
+                and (accept_frame is None or accept_frame(latest))
+            ):
+                if self._observing:
+                    self._last_check_seq = latest.seq
+                latest_state = await self._app_state(latest, wait_s=self._app_state_wait_s)
+                if not self._stopping() and not self._frames_held_now() and not self._app_check():
+                    rechecked = await _judge(latest, latest_state)
+                    if rechecked is not None:
+                        p = rechecked
+        return p
 
     async def _verify_done(self, summary: str) -> float | None:
         # The caller settled: the done turn may have acted, judge the frame that shows it.
@@ -3482,20 +3504,39 @@ class Brain:
         frame = self.ring.newest()
         if frame is None:
             return None
-        answers = await self._decide(
-            [dq.step_done()],
-            text=(
-                f"Task: {self.task}\n{NAVIGATION_CHECK}\nUnverified planner report: {quote(summary)}"
-                if self._navigation
-                else f"Task: {self.task}\nExpected effect: {summary}"
+
+        async def _judge(target_frame: Frame) -> float | None:
+            app_state = await self._app_state(target_frame)
+            if self._stopping() or self._frames_held_now():
+                return None
+            answers = await self._decide(
+                [dq.step_done()],
+                text=(
+                    f"Task: {self.task}\n{NAVIGATION_CHECK}\nUnverified planner report: {quote(summary)}"
+                    if self._navigation
+                    else f"Task: {self.task}\nExpected effect: {summary}"
+                )
+                + app_state,
+                images=[target_frame],
             )
-            + await self._app_state(frame),
-            images=[frame],
-        )
-        if not answers or answers[0].probability is None:
-            return None
-        p = answers[0].probability
-        self.print(f"step_done p={p:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
+            if not answers or answers[0].probability is None:
+                return None
+            score = answers[0].probability
+            self.print(f"step_done p={score:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
+            return score
+
+        p = await _judge(frame)
+        if (
+            (p is None or p < self.cfg.done_threshold)
+            and not self._stopping()
+            and not self._frames_held_now()
+            and not self._app_check()
+        ):
+            latest = self.ring.newest()
+            if latest is not None and latest.seq > frame.seq and latest.jpeg != frame.jpeg:
+                rechecked = await _judge(latest)
+                if rechecked is not None:
+                    p = rechecked
         return p
 
     # -------------------------------------------------------------------- run

@@ -641,6 +641,10 @@ import Testing
         }
         #expect(capturer.framesSent == 3)
 
+        // Ending the action turn returns capture pacing from verification burst to cruise.
+        session.handle(Envelope(type: EventType.labelUpdated, ts: 0.125, data: ["label": "Listening"]))
+        capturer.queue.sync {}
+
         // Push-to-talk endAudio / text input / NACK boundaries also trigger immediate recapture.
         capturer.queue.sync {
             now = 0.13
