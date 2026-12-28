@@ -17,7 +17,13 @@ from freefall.stardive.adapters.ark_seed import ArkSeedAdapter
 from freefall.stardive.adapters.deepseek_vlm import DeepSeekVLMAdapter
 from freefall.stardive.adapters.qwen_omni import QwenOmniHttpAdapter
 from freefall.stardive.audio import pcm16_to_wav
-from freefall.stardive.context import ColdMemoryStore, CompactionPolicy, ContextManager
+from freefall.stardive.context import (
+    DEFAULT_SYSTEM_PROMPT,
+    ColdMemoryStore,
+    CompactionPolicy,
+    ContextManager,
+    estimate_messages_tokens,
+)
 from freefall.stardive.dsl import ActionCommand
 from freefall.stardive.runtime import ExecReceipt, StarDiveRuntime
 from freefall.stardive.vision import ScaledFrame, scale_frame
@@ -226,8 +232,11 @@ def test_qwen_omni_14_step_http_watermarks_prefix_cache_voice_goal_and_cold_reca
         adapter = QwenOmniHttpAdapter("offline")
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         store = ColdMemoryStore(tmp_path / "qwen_http.sqlite")
+        base_sys_tokens = estimate_messages_tokens([{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}])
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3650),
+            policy=CompactionPolicy(
+                max_hot_images=2, max_turns_before_compact=12, max_est_tokens=base_sys_tokens + 2295
+            ),
             store=store,
         )
         ctx.set_task("t-budget", "verify quarterly budget")
@@ -310,7 +319,9 @@ def test_deepseek_vlm_14_step_asr_goal_correction_real_usage_watermark_and_no_au
 
     async def run():
         payloads: list[dict[str, Any]] = []
-        billed_by_step = {2: 3900, 5: None}
+        base_sys_tokens = estimate_messages_tokens([{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}])
+        ds_watermark = base_sys_tokens + 2495
+        billed_by_step = {2: ds_watermark + 50, 5: None}
 
         def handler(req: httpx.Request) -> httpx.Response:
             payloads.append(json.loads(req.content.decode("utf-8")))
@@ -322,7 +333,7 @@ def test_deepseek_vlm_14_step_asr_goal_correction_real_usage_watermark_and_no_au
         adapter = DeepSeekVLMAdapter("offline", asr=_FakeASR(["open invoice sheet", "switch to archive folder"]))
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3850)
+            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=ds_watermark)
         )
         ctx.set_task("t-ds", "collect archive receipt")
         ctx.add_note("folder=Q4")

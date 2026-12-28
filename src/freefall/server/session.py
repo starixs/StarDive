@@ -1090,11 +1090,13 @@ class Session:
             self._talk_seq = seq
             self.feed_early(payload)
             return None
-        max_pending_seq = max(self._pending_meta_frames) if self._pending_meta_frames else 0
+        pending_meta = getattr(self, "_pending_meta_frames", None)
+        max_pending_seq = max(pending_meta) if pending_meta else 0
+        roi_ring = getattr(self, "roi_ring", None)
         if (
             kind != 1
             or (self.ring.newest() and seq <= self.ring.seq)
-            or (self.roi_ring.newest() and seq <= self.roi_ring.seq)
+            or (roi_ring is not None and roi_ring.newest() and seq <= roi_ring.seq)
             or (max_pending_seq and seq <= max_pending_seq)
         ):
             raise ValueError("invalid frame kind or sequence")
@@ -1635,7 +1637,8 @@ class Session:
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
-                staged = self._pending_meta_frames.pop(d["seq"], None)
+                pending_meta = getattr(self, "_pending_meta_frames", None)
+                staged = pending_meta.pop(d["seq"], None) if pending_meta is not None else None
                 has_crop_region = "crop_region" in d and d["crop_region"] is not None
                 crop_region = _validate_crop_region(d["crop_region"]) if has_crop_region else None
                 if has_crop_region and crop_region is None:

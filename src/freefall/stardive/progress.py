@@ -531,21 +531,22 @@ class TaskProgress:
         # Replanning a zero-delivery veto consumes the observation budget,
         # but it is not a model-initiated inspect loop.
         statuses = tuple(_receipt_status(r) for r in receipts)
+
+        def _is_replan_receipt(entry: str, status: str) -> bool:
+            if status in ("stale_target", "stale_context", "skipped_roi_mutated", "done_needs_hires_verify"):
+                return True
+            if status.startswith("skipped_roi_mutated("):
+                return True
+            if status == "scheduled_inspect":
+                # Exempt system-initiated pre_click_roi click intercepts, while
+                # keeping model-initiated `inspect->scheduled_inspect` counted.
+                return "->" in entry and entry.split("->", 1)[0].strip() in _CLICK_VERBS
+            return False
+
         replan = (
             not had_failure
             and bool(statuses)
-            and all(
-                s
-                in (
-                    "stale_target",
-                    "stale_context",
-                    "skipped_roi_mutated",
-                    "scheduled_inspect",
-                    "done_needs_hires_verify",
-                )
-                or s.startswith("skipped_roi_mutated(")
-                for s in statuses
-            )
+            and all(_is_replan_receipt(entry, status) for entry, status in zip(receipts, statuses))
         )
         if replan or is_pure_observe or (norm_verbs and all(v in _PURE_OBSERVE_VERBS for v in norm_verbs)):
             self.observe_steps += 1
