@@ -937,6 +937,8 @@ import Testing
         c.fullDisplay = SecureFieldMaskTests.area
         c.secureFields = { _ in .mask([]) }
         var windows: [(x: Double, y: Double, w: Double, h: Double)] = [(-230, 50, 40, 30)]
+        // At 1.02 the display poll must see the same geometry as the synthetic windows.
+        c.displays = { [SecureFieldMaskTests.area] }
         c.appWindows = { _ in windows }
         var snapCallbacks: [(CVPixelBuffer?) -> Void] = []
         c.snapshot = { _, done in snapCallbacks.append(done) }
@@ -955,7 +957,7 @@ import Testing
             now = 1.00
             c.quietTick()
         }
-        #expect(snapCallbacks.count == 1)
+        try #require(snapCallbacks.count == 1)
 
         // Newer complete frame arrives at 1.02 -> deferred recapture intent.
         windows = [(-230, 50, 40, 30)]
@@ -976,7 +978,7 @@ import Testing
         now = 1.05
         c.noteStarDiveBoundary()
         c.queue.sync {}
-        #expect(snapCallbacks.count == 2)
+        try #require(snapCallbacks.count == 2)
         snapCallbacks[1](try Self.buffer(fill: Self.grayBGRA(220)))
         await box.waitForCount(2)
         let last = try #require(box.frames.last)
@@ -1718,5 +1720,660 @@ import Testing
         #expect(try #require(post.captured) > beforeInterrupt)
         #expect(post.changedRect == [])
         #expect(!c.queue.sync { c.hasActionFallback })
+    }
+
+    // MARK: - Native ROI capture (frame.inspect.region)
+
+    @Test func resolveROISubrectComputesPixelAlignedBoundsAndClampsInsideSharedSurface() throws {
+        // MacBook Pro 3K Retina: 1512x982pt @2x = 3024x1964px, positioned on a secondary origin.
+        let retina = DisplayGeometry(id: 1, x: 100, y: 50, widthPt: 1512, heightPt: 982, scale: 2)
+        let roi = try #require(ScreenCapturer.resolveROISubrect(area: retina, normRegion: [120, 380, 330, 326]))
+        // Sub-area stays strictly inside `retina` and aligns to physical pixel boundaries.
+        #expect(roi.subArea.id == retina.id)
+        #expect(roi.subArea.scale == retina.scale)
+        #expect(roi.subArea.x >= retina.x && roi.subArea.y >= retina.y)
+        #expect(roi.subArea.x + roi.subArea.widthPt <= retina.x + retina.widthPt + 0.001)
+        #expect(roi.subArea.y + roi.subArea.heightPt <= retina.y + retina.heightPt + 0.001)
+        #expect(roi.cropRegion.count == 4)
+        #expect(abs(roi.cropRegion[0] - 120.0) <= 1.0)
+        #expect(abs(roi.cropRegion[1] - 380.0) <= 1.0)
+        #expect(abs(roi.cropRegion[2] - 330.0) <= 1.5)
+        #expect(abs(roi.cropRegion[3] - 326.0) <= 1.5)
+
+        // Corner/overshoot clamping never widens beyond the shared surface and enforces min size.
+        let corner = try #require(ScreenCapturer.resolveROISubrect(area: retina, normRegion: [995, 995, 50, 50]))
+        #expect(corner.subArea.x >= retina.x)
+        #expect(corner.subArea.y >= retina.y)
+        #expect(corner.subArea.x + corner.subArea.widthPt <= retina.x + retina.widthPt + 0.001)
+        #expect(corner.subArea.y + corner.subArea.heightPt <= retina.y + retina.heightPt + 0.001)
+        #expect(corner.subArea.widthPt * corner.subArea.scale >= 32)
+        #expect(corner.subArea.heightPt * corner.subArea.scale >= 32)
+        #expect(corner.cropRegion[0] + corner.cropRegion[2] <= 1000.001)
+        #expect(corner.cropRegion[1] + corner.cropRegion[3] <= 1000.001)
+
+        // Invalid shapes are rejected cleanly.
+        #expect(ScreenCapturer.resolveROISubrect(area: retina, normRegion: [100, 100, 0, 100]) == nil)
+        #expect(ScreenCapturer.resolveROISubrect(area: retina, normRegion: [100, 100, 200]) == nil)
+        #expect(ScreenCapturer.resolveROISubrect(area: retina, normRegion: [-1, 0, 100, 100]) == nil)
+    }
+
+    @Test func resolveROIPixelBoundsBiasesInsideContainingWindowWithoutShrinkingOrDroppingFocus() throws {
+        // 1470x956pt @2x = 2940x1912px Retina display.
+        let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1470, heightPt: 956, scale: 2)
+        // Compact utility window (232x322pt = 464x644px at top-left x=410pt, y=140pt -> px [820..1284, 280..924]).
+        let compactWin = (x: 410.0, y: 140.0, w: 232.0, h: 322.0)
+
+        // Click near bottom-right of compact window: norm center (~415, 450) -> px (1220, 860).
+        // Raw 342x342 norm region [244, 279, 342, 342] -> px [717..1723, 533..1188]:
+        // without window clamping, top display bar (y=280..533) is clipped off while y=924..1188 wastes wallpaper.
+        let clamped = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940,
+                fullHeight: 1912,
+                area: retina,
+                normRegion: [244, 279, 342, 342],
+                windowBounds: [compactWin]
+            )
+        )
+        let r = clamped.pixelRect
+        // Keeps exact ROI size (never shrinks) and pulls the entire compact window (including top display bar y=280) inside.
+        #expect(abs(r.width - 1006) <= 1.0)
+        #expect(abs(r.height - 655) <= 1.0)
+        #expect(r.minY <= 281.0 && r.maxY >= 924.0)
+        #expect(r.minX <= 820.0 && r.maxX >= 1284.0)
+        // Original click center (1220, 860) remains comfortably inside the clamped ROI.
+        #expect(r.contains(CGPoint(x: 1220, y: 860)))
+        // Authoritative cropRegion matches the actual shifted pixelRect exactly.
+        #expect(abs(clamped.cropRegion[1] - (r.minY / 1912.0) * 1000.0) < 0.01)
+        #expect(abs(clamped.cropRegion[3] - (r.height / 1912.0) * 1000.0) < 0.01)
+
+        // Full-screen maximized window: ROI already strictly inside -> zero shift.
+        let fullWin = (x: 0.0, y: 0.0, w: 1470.0, h: 956.0)
+        let raw = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940, fullHeight: 1912, area: retina, normRegion: [244, 279, 342, 342]
+            )
+        )
+        let insideFull = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940, fullHeight: 1912, area: retina, normRegion: [244, 279, 342, 342],
+                windowBounds: [fullWin]
+            )
+        )
+        #expect(insideFull.pixelRect == raw.pixelRect)
+
+        // Click outside any frontmost window (e.g. desktop wallpaper/Dock) -> zero shift.
+        let outsideWin = (x: 10.0, y: 10.0, w: 100.0, h: 100.0)
+        let unshifted = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940, fullHeight: 1912, area: retina, normRegion: [244, 279, 342, 342],
+                windowBounds: [outsideWin]
+            )
+        )
+        #expect(unshifted.pixelRect == raw.pixelRect)
+    }
+
+    @Test func nativeROISnapshotClampsToFrontmostCompactWindowAndReportsAuthoritativeCropRegion() async throws {
+        let box = TraceBox()
+        let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1470, heightPt: 956, scale: 2)
+        var opts = CaptureOptions()
+        opts.maxFPS = 4
+        opts.heartbeat = 10.0
+        opts.maxEdge = 1280
+        let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
+        c.updateStreamConfiguration = { _, done in done(nil) }
+        c.display = retina
+        c.fullDisplay = retina
+        c.secureFields = { _ in .mask([]) }
+        c.onScreenWindows = { [] }
+        c.frontmostAppPID = { 4242 }
+        // Compact window positioned in top-left quadrant: x=100..332pt, y=50..372pt -> px [200..664, 100..744].
+        c.appWindows = { pid in pid == 4242 ? [(x: 100.0, y: 50.0, w: 232.0, h: 322.0)] : [] }
+        c.snapshot = { cfg, done in
+            let pb = try? Self.makeQuadrantPB(width: cfg.width, height: cfg.height)
+            done(pb)
+        }
+        c.setStarDiveSampling(true)
+        c.queue.sync {}
+        defer { c.stop() }
+
+        // Request ROI centered near bottom of compact window (px y=700 -> norm y=366; raw ROI [10, 195, 342, 342] -> y=373..1027).
+        // Window-aware clamp must shift ROI upward so y=100..744 is fully framed (top-left quadrant luma ~230).
+        c.requestInspectSnapshot(maxEdge: 2048, region: [10, 195, 342, 342])
+        await box.waitForCount(1)
+        let frame = try #require(box.frames.first)
+        let crop = try #require(frame.cropRegion)
+        // Shifted upward well above raw y=195 (window top y=100px = norm 52.3).
+        #expect(crop[1] <= 55.0)
+        #expect(crop[1] + crop[3] >= 389.0)
+        let luma = MaskTests.luma(frame.jpeg)
+        #expect(luma.px[(luma.h / 2) * luma.w + (luma.w / 2)] > 215)
+    }
+
+    @Test func resolveROIPixelBoundsFunnelL1SnapsDeterministicallyToCompactWindowFromAnyClickPoint() throws {
+        // 1470x956pt @2x = 2940x1912px Retina display.
+        let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1470, heightPt: 956, scale: 2)
+        // Compact portrait window (230x408pt = 460x816px) floating IN FRONT OF a maximized background window.
+        let compactWin = ScreenCapturer.VisibleWindow(pid: 5042, x: 551, y: 137, w: 230, h: 408)
+        let bgMaximized = ScreenCapturer.VisibleWindow(pid: 9999, x: 0, y: 37, w: 1470, h: 853)
+        let zOrder = [compactWin, bgMaximized]
+
+        // Click #1 near top of compact window (norm center ~450, 200 -> 500x500 funnel L1 request).
+        let fromTop = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940, fullHeight: 1912, area: retina,
+                normRegion: [200, 0, 500, 500],
+                visibleWindows: zOrder, preferredPID: 9999
+            )
+        )
+        // Click #2 near bottom of compact window (norm center ~450, 520 -> 500x500 funnel L1 request).
+        let fromBottom = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940, fullHeight: 1912, area: retina,
+                normRegion: [200, 270, 500, 500],
+                visibleWindows: zOrder, preferredPID: 9999
+            )
+        )
+
+        // Deterministic coordinate stability: any click inside the same compact window produces the EXACT same ROI box!
+        #expect(fromTop.pixelRect == fromBottom.pixelRect)
+        #expect(fromTop.cropRegion == fromBottom.cropRegion)
+        let r = fromTop.pixelRect
+        // Entire window (x: 1102..1562, y: 274..1090) enclosed with uniform padding — zero top/bottom clipping!
+        #expect(r.minX <= 1102 - 12 && r.maxX >= 1562 + 12)
+        #expect(r.minY <= 274 - 12 && r.maxY >= 1090 + 12)
+        // Height hugs the complete padded window (~848px); width matches display aspect ratio (~1.54:1 -> ~1304px)
+        // so DashScope Realtime landscape video streams never center-crop/pillarbox a portrait window!
+        #expect(abs(r.height - 848) <= 4.0)
+        let screenAR = 2940.0 / 1912.0
+        #expect(abs((r.width / r.height) - screenAR) < 0.02)
+        #expect(r.width > r.height)
+    }
+
+    @Test func resolveROIPixelBoundsFunnelL1FramesMediumWindowAndKeepsLocalRegionOnMaximizedWindow() throws {
+        let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1470, heightPt: 956, scale: 2)
+        // Medium window (Settings-sized: 723x625pt = 1446x1250px, ~32% screen area < 72%).
+        let mediumWin = ScreenCapturer.VisibleWindow(pid: 8193, x: 350, y: 120, w: 723, h: 625)
+        let mediumRes = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940, fullHeight: 1912, area: retina,
+                normRegion: [220, 180, 500, 500],
+                visibleWindows: [mediumWin]
+            )
+        )
+        // Complete medium window (x: 700..2146, y: 240..1490) enclosed with padding.
+        #expect(mediumRes.pixelRect.minX <= 700 - 12 && mediumRes.pixelRect.maxX >= 2146 + 12)
+        #expect(mediumRes.pixelRect.minY <= 240 - 12 && mediumRes.pixelRect.maxY >= 1490 + 12)
+
+        // Maximized window (1470x853pt = 2940x1706px, ~89% screen area >= 72%): must NOT snap to full screen!
+        let maxWin = ScreenCapturer.VisibleWindow(pid: 5033, x: 0, y: 37, w: 1470, h: 853)
+        let maxRes = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940, fullHeight: 1912, area: retina,
+                normRegion: [250, 250, 500, 500],
+                visibleWindows: [maxWin]
+            )
+        )
+        #expect(abs(maxRes.pixelRect.width - 1470) <= 2.0)
+        #expect(abs(maxRes.pixelRect.height - 956) <= 2.0)
+    }
+
+    @Test(arguments: [449, 450])
+    func normalizedWindowSnapThresholdSurvivesPixelRounding(height: Int) throws {
+        let area = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 1)
+        let region = [250, 275, 500, height]
+        let local = try #require(ScreenCapturer.resolveROIPixelBounds(
+            fullWidth: 1280, fullHeight: 800, area: area, normRegion: region
+        ))
+        let rect = try #require(ScreenCapturer.resolveROIPixelBounds(
+            fullWidth: 1280, fullHeight: 800, area: area, normRegion: region,
+            windowBounds: [(x: 540, y: 280, w: 200, h: 240)]
+        )).pixelRect
+        if height == 449 {
+            #expect(rect.size == local.pixelRect.size)
+        } else {
+            #expect(rect.width > local.pixelRect.width && rect.height > local.pixelRect.height)
+        }
+    }
+
+    @Test func resolveROIPixelBoundsFunnelL2SubRegionNeverReExpandsToFullWindow() throws {
+        let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1470, heightPt: 956, scale: 2)
+        let mediumWin = ScreenCapturer.VisibleWindow(pid: 8193, x: 350, y: 120, w: 723, h: 625)
+        // L1 -> L2 deep sub-region inside Settings (220x240 norm = 647x459px, < 45% screen).
+        let l2 = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940, fullHeight: 1912, area: retina,
+                normRegion: [360, 260, 220, 240],
+                visibleWindows: [mediumWin]
+            )
+        )
+        #expect(abs(l2.pixelRect.width - 647) <= 2.0)
+        #expect(abs(l2.pixelRect.height - 459) <= 2.0)
+
+        // L1 -> L2 deep sub-region on bottom row of compact window (160x155 norm = 471x297px).
+        let compactWin = ScreenCapturer.VisibleWindow(pid: 5042, x: 551, y: 137, w: 230, h: 408)
+        let l2Compact = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940, fullHeight: 1912, area: retina,
+                normRegion: [370, 410, 160, 155],
+                visibleWindows: [compactWin]
+            )
+        )
+        #expect(abs(l2Compact.pixelRect.height - 297) <= 2.0)
+    }
+
+    @Test func resolveROIPixelBoundsFunnelL1EdgeRescueRespectsPreferredCompactWindowOnly() throws {
+        let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1470, heightPt: 956, scale: 2)
+        let compactWin = ScreenCapturer.VisibleWindow(pid: 5042, x: 551, y: 137, w: 230, h: 408)
+        let bgMaximized = ScreenCapturer.VisibleWindow(pid: 9999, x: 0, y: 37, w: 1470, h: 853)
+        // Rough click 20pt left of compact window's edge (x=531pt -> norm 361; y=340pt -> norm 356 -> region [111, 106, 500, 500]).
+        let rescued = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940, fullHeight: 1912, area: retina,
+                normRegion: [111, 106, 500, 500],
+                visibleWindows: [compactWin, bgMaximized],
+                preferredPID: 5042
+            )
+        )
+        // Compact window was preferred (frontmost/opened) -> edge-miss rescued to screen-aspect complete compact window (~1304x848).
+        #expect(abs(rescued.pixelRect.height - 848) <= 4.0)
+        #expect(rescued.pixelRect.width < 1400 && rescued.pixelRect.width > rescued.pixelRect.height)
+        #expect(rescued.pixelRect.minX <= 1102 - 12 && rescued.pixelRect.maxX >= 1562 + 12)
+        #expect(rescued.pixelRect.minY <= 274 - 12 && rescued.pixelRect.maxY >= 1090 + 12)
+
+        // When the background maximized app IS frontmost (preferredPID == 9999), do NOT hijack click onto inactive compact window.
+        let notHijacked = try #require(
+            ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 2940, fullHeight: 1912, area: retina,
+                normRegion: [111, 106, 500, 500],
+                visibleWindows: [compactWin, bgMaximized],
+                preferredPID: 9999
+            )
+        )
+        #expect(abs(notHijacked.pixelRect.width - 1470) <= 2.0)
+        #expect(abs(notHijacked.pixelRect.height - 956) <= 2.0)
+    }
+
+    @Test func nativeROISnapshotUsesOnScreenZOrderWindowsWhenTargetWindowIsNotFrontmost() async throws {
+        let box = TraceBox()
+        let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1470, heightPt: 956, scale: 2)
+        var opts = CaptureOptions()
+        opts.maxFPS = 4
+        opts.heartbeat = 10.0
+        opts.maxEdge = 1280
+        let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
+        c.updateStreamConfiguration = { _, done in done(nil) }
+        c.display = retina
+        c.fullDisplay = retina
+        c.secureFields = { _ in .mask([]) }
+        // Frontmost app is a background maximized app (PID 9999), NOT the visible compact window (PID 5042).
+        c.frontmostAppPID = { 9999 }
+        // Compact window at x=300..530pt (norm 204..360), y=50..458pt (norm 52..479); request [32, 116, 500, 500] centers at (282, 366).
+        c.onScreenWindows = {
+            [
+                ScreenCapturer.VisibleWindow(pid: 5042, x: 300, y: 50, w: 230, h: 408),
+                ScreenCapturer.VisibleWindow(pid: 9999, x: 0, y: 37, w: 1470, h: 853),
+            ]
+        }
+        c.snapshot = { cfg, done in
+            let pb = try? Self.makeQuadrantPB(width: cfg.width, height: cfg.height)
+            done(pb)
+        }
+        c.setStarDiveSampling(true)
+        c.queue.sync {}
+        defer { c.stop() }
+
+        c.requestInspectSnapshot(maxEdge: 2048, region: [32, 116, 500, 500])
+        await box.waitForCount(1)
+        let frame = try #require(box.frames.first)
+        let crop = try #require(frame.cropRegion)
+        // Snapped to the complete compact window (x: 600..1060px, y: 100..916px) in screen-matched landscape aspect (~1304x848)!
+        #expect(abs(Double(frame.height) - 848.0) <= 4.0)
+        #expect(abs((Double(frame.width) / Double(frame.height)) - (2940.0 / 1912.0)) < 0.02)
+        #expect(crop[0] <= (600.0 - 12.0) / 2940.0 * 1000.0 + 0.5)
+        #expect(crop[0] + crop[2] >= (1060.0 + 12.0) / 2940.0 * 1000.0 - 0.5)
+        #expect(crop[1] <= (100.0 - 12.0) / 1912.0 * 1000.0 + 0.5)
+        #expect(crop[1] + crop[3] >= (916.0 + 12.0) / 1912.0 * 1000.0 - 0.5)
+    }
+
+    @Test func nativeROISnapshotCapturesSourceRectPreservesSurfaceBaselineAndHonorsSecureFields() async throws {
+        let box = TraceBox()
+        var now = 1.0
+        let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
+        var opts = CaptureOptions()
+        opts.maxFPS = 4
+        opts.heartbeat = 10.0
+        opts.maxEdge = 1280
+        opts.emitTileGrid = true
+        let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
+        c.updateStreamConfiguration = { _, done in done(nil) }
+        c.display = retina
+        c.fullDisplay = retina
+        c.secureFields = { _ in .mask([]) }
+        c.onScreenWindows = { [] }
+        c.appWindows = { _ in [] }
+        c.setStarDiveSampling(true)
+        c.queue.sync {}
+        c.now = { now }
+        defer { c.stop() }
+
+        // Establish a full-screen cruise baseline first.
+        let (cw, ch) = Mapping.alignedFrameSize(widthPt: retina.widthPt, heightPt: retina.heightPt, scale: retina.scale)
+        let cruisePB = try Self.makeSolidPB(width: cw, height: ch, gray: 180)
+        c.queue.sync {
+            c.process(cruisePB, status: .complete, displayTime: nil, captured: now)
+        }
+        #expect(box.frames.count == 1)
+        let baselineLastSent = c.queue.sync { c.lastSent }
+
+        var capturedCfg: SCStreamConfiguration?
+        c.snapshot = { cfg, done in
+            capturedCfg = cfg
+            let pb = try? Self.makeQuadrantPB(width: cfg.width, height: cfg.height)
+            done(pb)
+        }
+
+        // 1) Request native 1:1 ROI sub-region in Top-Left quadrant ([50, 50, 330, 326] inside 3024x1964).
+        now = 1.4
+        c.requestInspectSnapshot(maxEdge: 2048, region: [50, 50, 330, 326])
+        await box.waitForCount(2)
+
+        let cfg = try #require(capturedCfg)
+        // Captures full shared surface at native physical resolution (immune to sourceRect scaling/offset quirks),
+        // then crops exact physical pixels on GPU.
+        #expect(cfg.width == 3024 && cfg.height == 1964)
+        #expect(cfg.sourceRect == .zero)
+        #expect(cfg.scalesToFit == true && cfg.preservesAspectRatio == false)
+        if #available(macOS 14.0, *) {
+            #expect(cfg.captureResolution == .best)
+        }
+        #expect(cfg.showsCursor == false)
+
+        let tlFrame = try #require(box.frames.last)
+        #expect(tlFrame.width >= 995 && tlFrame.width <= 1002)
+        #expect(tlFrame.height >= 638 && tlFrame.height <= 646)
+        #expect(tlFrame.display == retina)
+        #expect(tlFrame.cropped == false)
+        #expect(tlFrame.tileGrid == nil)
+        let tlCrop = try #require(tlFrame.cropRegion)
+        #expect(tlFrame.meta.crop_region == tlCrop)
+        #expect(abs(tlCrop[0] - 50.0) <= 1.0 && abs(tlCrop[1] - 50.0) <= 1.0)
+        // Top-Left quadrant was painted luma ~230 (proves zero Y-flip and zero coordinate drift).
+        let tlLuma = MaskTests.luma(tlFrame.jpeg)
+        #expect(tlLuma.px[(tlLuma.h / 2) * tlLuma.w + (tlLuma.w / 2)] > 215)
+        // ROI snapshot must NOT disturb full-screen pacing / causal baseline.
+        #expect(c.queue.sync { c.lastSent } == baselineLastSent)
+
+        // 2) Request Bottom-Right quadrant ([600, 600, 300, 300]) -> must decode Bottom-Right luma (~40).
+        now = 1.5
+        c.requestInspectSnapshot(maxEdge: 2048, region: [600, 600, 300, 300])
+        await box.waitForCount(3)
+        let brFrame = try #require(box.frames.last)
+        let brLuma = MaskTests.luma(brFrame.jpeg)
+        #expect(brLuma.px[(brLuma.h / 2) * brLuma.w + (brLuma.w / 2)] < 55)
+
+        // 3) SecureFieldMask.hold must drop the ROI snapshot completely (zero leaked pixels).
+        c.secureFields = { _ in .hold(.noBounds) }
+        now = 1.6
+        c.requestInspectSnapshot(maxEdge: 2048, region: [50, 50, 330, 326])
+        c.queue.sync {}
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(box.frames.count == 3)
+
+        // 4) SecureFieldMask.mask must black out secure field boxes inside the cropped sub-rect.
+        c.queue.sync { c.lastHold = nil }
+        let subOriginX = (tlCrop[0] / 1000.0) * retina.widthPt
+        let subOriginY = (tlCrop[1] / 1000.0) * retina.heightPt
+        let secureBox = CGRect(x: subOriginX + 100, y: subOriginY + 100, width: 80, height: 30)
+        c.secureFields = { _ in .mask([secureBox]) }
+        now = 1.8
+        c.requestInspectSnapshot(maxEdge: 2048, region: [50, 50, 330, 326])
+        await box.waitForCount(4)
+        let maskedFrame = try #require(box.frames.last)
+        let luma = MaskTests.luma(maskedFrame.jpeg)
+        // Inside masked box (~200..360px, ~200..260px) must be black; unmasked corner remains ~230.
+        #expect(luma.px[230 * luma.w + 260] < 16)
+        #expect(luma.px[10 * luma.w + 10] > 215)
+    }
+
+    @MainActor
+    @Test func clientSessionAdvertisesFrameInspectRegionAndKeepsInputMappingUntouchedOnROIFrames() throws {
+        var config = SessionConfig()
+        config.captureEnabled = true
+        config.linkedDisplays = nil
+        config.inputTap = false
+        let session = ClientSession(config: config)
+        defer { session.close() }
+        #expect(session.capabilities.contains("frame.inspect"))
+        #expect(session.capabilities.contains("frame.inspect.region"))
+
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
+        let full = CapturedFrame(jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), seq: 1, ts: 1.0, width: 1088, height: 704,
+                                 display: display, changedRect: nil)
+        session.permissionFrames.reset(at: 0.0)
+        session.recordFrame(full)
+        session.noteScreenFrame(full)
+        #expect(session.latest?.shotW == 1088 && session.latest?.shotH == 704)
+
+        let roi = CapturedFrame(jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), seq: 2, ts: 1.2, width: 992, height: 640,
+                                display: display, changedRect: nil, cropRegion: [120.0, 380.0, 330.0, 326.0])
+        session.recordFrameIfFullSurface(roi)
+        session.noteScreenFrame(roi)
+        // Full-screen input mapping and history stay strictly anchored to the full-surface frame.
+        #expect(session.latest?.shotW == 1088 && session.latest?.shotH == 704)
+        #expect(session.frames[2] == nil)
+        #expect(session.lastFrameSeq == 2)
+        // Exercise ClientSession's real permissionFrames state: ROI frame must not overwrite seq 1,
+        // and lookup using history.latest.seq (1) succeeds whereas raw lastFrameSeq (2) would fail.
+        let recentAfterROI = session.permissionFrames.recent(
+            now: 1.2, date: Date(), connected: true, capturing: true, stopped: false,
+            held: false, bound: true, frame: session.history.latest,
+            seq: session.history.latest?.seq ?? session.lastFrameSeq,
+            display: session.latest?.display.id, foreground: nil, linkedReady: false
+        )
+        #expect(recentAfterROI != nil)
+        let mismatchWithRawLastSeq = session.permissionFrames.recent(
+            now: 1.2, date: Date(), connected: true, capturing: true, stopped: false,
+            held: false, bound: true, frame: session.history.latest,
+            seq: session.lastFrameSeq,
+            display: session.latest?.display.id, foreground: nil, linkedReady: false
+        )
+        #expect(mismatchWithRawLastSeq == nil)
+
+        // Linked multi-display sessions must NOT advertise frame.inspect.region.
+        let ep1 = ScreenEndpoint(id: 1, rect: CGRect(x: 0, y: 0, width: 1512, height: 982), scale: 2)
+        let ep2 = ScreenEndpoint(id: 2, rect: CGRect(x: 1512, y: 0, width: 1920, height: 1080), scale: 2)
+        let layout = try #require(DisplayTopology([ep1, ep2], main: 1))
+        var linkedConfig = SessionConfig()
+        linkedConfig.captureEnabled = true
+        linkedConfig.linkedDisplays = LinkedDisplays(layout: layout, foreground: 1, references: [2])
+        linkedConfig.inputTap = false
+        let linkedSession = ClientSession(config: linkedConfig)
+        defer { linkedSession.close() }
+        #expect(!linkedSession.capabilities.contains("frame.inspect.region"))
+    }
+
+    @Test func queuedROIInspectPreservesDisplacedTrailingAndSamplingDisableKeepsInspect() throws {
+        // P1 #1 + P2 #4:
+        // - When a queued ROI `pendingInspect` wins the snapshot slot ahead of a queued `.trailing`
+        //   recapture, `.trailing` is re-armed and fires once the ROI snapshot finishes (no deadlock).
+        // - `setStarDiveSampling(false)` keeps an already-queued `pendingInspect` alive.
+        var clock = 1.0
+        var sent: [CapturedFrame] = []
+        var opts = CaptureOptions()
+        opts.maxFPS = 4
+        opts.maxEdge = 1280
+        opts.heartbeat = 1.0
+        opts.emitTileGrid = true
+        let c = ScreenCapturer(options: opts, clock: SessionClock(), onFrame: { sent.append($0) })
+        defer { c.stop() }
+        c.updateStreamConfiguration = { _, done in done(nil) }
+        c.now = { clock }
+        c.secureFields = { _ in .mask([]) }
+        let area = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 640, heightPt: 400, scale: 1)
+        c.queue.sync {
+            c.display = area
+            c.fullDisplay = area
+        }
+        c.setStarDiveSampling(true)
+        let cfg = c.queue.sync { c.configuration(for: area) }
+
+        var snapshotCallbacks: [(CVPixelBuffer?) -> Void] = []
+        c.snapshot = { _, done in snapshotCallbacks.append(done) }
+
+        // Emit frame 1 at t=1.0, then a changed frame inside cooldown at t=1.05 to arm `trailing`.
+        let pb1 = try Self.makeSolidPB(width: cfg.width, height: cfg.height, gray: 40)
+        let pb2 = try Self.makeSolidPB(width: cfg.width, height: cfg.height, gray: 200)
+        let roiPb = try Self.makeSolidPB(width: 640, height: 400, gray: 200)
+        c.queue.sync { c.process(pb1, status: .complete, displayTime: nil, captured: 1.0) }
+        #expect(sent.count == 1)
+        clock = 1.05
+        c.queue.sync { c.process(pb2, status: .complete, displayTime: nil, captured: 1.05) }
+        #expect(c.queue.sync { c.hasPending })
+
+        // Start ROI #1, then while it is in flight, queue ROI #2 and trigger trailing flush.
+        c.requestInspectSnapshot(maxEdge: 1280, region: [100, 100, 300, 300])
+        c.queue.sync {}
+        #expect(snapshotCallbacks.count == 1)
+
+        c.requestInspectSnapshot(maxEdge: 1280, region: [200, 200, 300, 300])
+        c.queue.sync { c.flushPending(bypassPace: true) }
+        c.queue.sync {}
+
+        // Finish ROI #1 -> dispatches ROI #2 AND preserves trailing retry.
+        clock = 1.30
+        snapshotCallbacks[0](roiPb)
+        c.queue.sync {}
+        #expect(snapshotCallbacks.count == 2)
+
+        // Finish ROI #2 -> displaced trailing retry fires immediately instead of deadlocking!
+        clock = 1.35
+        snapshotCallbacks[1](roiPb)
+        c.queue.sync {}
+        #expect(snapshotCallbacks.count == 3)
+        snapshotCallbacks[2](pb2)
+        c.queue.sync {}
+        #expect(c.queue.sync { !c.hasPending })
+        #expect(sent.filter { $0.cropRegion != nil }.count == 2)
+
+        // P2 #4: setStarDiveSampling(false) preserves a queued full-screen inspect snapshot.
+        c.requestInspectSnapshot(maxEdge: 1280)
+        c.queue.sync {}
+        let beforeDisable = snapshotCallbacks.count
+        c.requestInspectSnapshot(maxEdge: 2048)
+        c.setStarDiveSampling(false)
+        c.queue.sync {}
+        snapshotCallbacks[beforeDisable - 1](nil)
+        c.queue.sync {}
+        #expect(snapshotCallbacks.count == beforeDisable + 1)
+    }
+
+    @Test func heartbeatIfDueLiftsClearedHoldOnIdleActionBoundaryAndProbingIsThrottled() throws {
+        // P1 #2 + P2 #3:
+        // - When `lastHold != nil` and the password field closes, `heartbeatIfDue` on an `.idle`
+        //   actionBoundary must still run `maskFields`, lift the hold, and emit the frame.
+        // - Sub-threshold unchanged `.complete` frames throttle lossless probes to `stardiveMinSendInterval`.
+        var clock = 1.0
+        var sent: [CapturedFrame] = []
+        var probeCount = 0
+        var shouldHold = false
+        var opts = CaptureOptions()
+        opts.maxFPS = 4
+        opts.maxEdge = 1280
+        opts.heartbeat = 1.0
+        opts.emitTileGrid = true
+        let c = ScreenCapturer(options: opts, clock: SessionClock(), onFrame: { sent.append($0) })
+        defer { c.stop() }
+        c.updateStreamConfiguration = { _, done in done(nil) }
+        c.now = { clock }
+        c.secureFields = { _ in
+            probeCount += 1
+            return shouldHold ? .hold(.noBounds) : .mask([])
+        }
+        let area = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 640, heightPt: 400, scale: 1)
+        c.queue.sync {
+            c.display = area
+            c.fullDisplay = area
+        }
+        c.setStarDiveSampling(true)
+        let cfg = c.queue.sync { c.configuration(for: area) }
+
+        let pb = try Self.makeSolidPB(width: cfg.width, height: cfg.height, gray: 80)
+        // Frame 1 commits `pb` to `gate` so subsequent identical frames produce `changed == nil`.
+        c.queue.sync { c.process(pb, status: .complete, displayTime: nil, captured: 1.0) }
+        #expect(sent.count == 1)
+        #expect(c.queue.sync { c.lastHold == nil })
+
+        // Frame 2 (heartbeat due at t=2.0) enters hold while keeping `pb` committed in `gate`.
+        shouldHold = true
+        clock = 2.0
+        c.queue.sync { c.process(pb, status: .complete, displayTime: nil, captured: 2.0) }
+        #expect(sent.count == 1)
+        #expect(c.queue.sync { c.lastHold != nil })
+
+        // Password field closes; action completes; unchanged `.idle` arrives (`changed == nil`, `wasHeld == true`) -> MUST lift hold & emit!
+        shouldHold = false
+        clock = 2.15
+        c.noteStarDiveBoundary(after: 2.1, allowUnchanged: true)
+        c.queue.sync {}
+        c.queue.sync { c.heartbeatIfDue(pb, area: area, captured: 2.15) }
+        #expect(sent.count == 2)
+        #expect(sent.last?.changedRect == [])
+        #expect(c.queue.sync { c.lastHold == nil })
+
+        // P2 #3: 10 unchanged `.complete` frames at 30 Hz after 0.25s cooldown must probe at ~4 Hz (1-2 times), not 10!
+        let probesBefore = probeCount
+        for step in 0..<10 {
+            clock = 2.45 + Double(step) * 0.033
+            c.queue.sync { c.process(pb, status: .complete, displayTime: nil, captured: clock) }
+        }
+        let probesDelta = probeCount - probesBefore
+        #expect(probesDelta >= 1 && probesDelta <= 2, "Expected lossless probe throttled to ~4 Hz, got \(probesDelta) probes in 0.30s")
+    }
+
+    private static func makeSolidPB(width: Int, height: Int, gray: UInt8) throws -> CVPixelBuffer {
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &pb)
+        guard status == kCVReturnSuccess, let buf = pb else { throw NSError(domain: "PB", code: Int(status)) }
+        CVPixelBufferLockBaseAddress(buf, [])
+        defer { CVPixelBufferUnlockBaseAddress(buf, []) }
+        let base = CVPixelBufferGetBaseAddress(buf)!.assumingMemoryBound(to: UInt8.self)
+        let bpr = CVPixelBufferGetBytesPerRow(buf)
+        for y in 0..<height {
+            let row = base + y * bpr
+            for x in 0..<width {
+                row[x * 4] = gray
+                row[x * 4 + 1] = gray
+                row[x * 4 + 2] = gray
+                row[x * 4 + 3] = 255
+            }
+        }
+        return buf
+    }
+
+    /// Four-quadrant BGRA buffer (top-left=230, top-right=150, bottom-left=95, bottom-right=40)
+    /// to verify pixel-exact, unflipped ROI cropping.
+    private static func makeQuadrantPB(width: Int, height: Int) throws -> CVPixelBuffer {
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &pb)
+        guard status == kCVReturnSuccess, let buf = pb else { throw NSError(domain: "PB", code: Int(status)) }
+        CVPixelBufferLockBaseAddress(buf, [])
+        defer { CVPixelBufferUnlockBaseAddress(buf, []) }
+        let base = CVPixelBufferGetBaseAddress(buf)!.assumingMemoryBound(to: UInt8.self)
+        let bpr = CVPixelBufferGetBytesPerRow(buf)
+        let midX = width / 2
+        let midY = height / 2
+        for y in 0..<height {
+            let row = base + y * bpr
+            let isTop = y < midY
+            for x in 0..<width {
+                let gray: UInt8 = isTop ? (x < midX ? 230 : 150) : (x < midX ? 95 : 40)
+                row[x * 4] = gray
+                row[x * 4 + 1] = gray
+                row[x * 4 + 2] = gray
+                row[x * 4 + 3] = 255
+            }
+        }
+        return buf
     }
 }

@@ -387,7 +387,7 @@ extension SettingsView {
     var memorySection: some View {
         PreferenceGroup(tr("本机记忆", "Memory"), icon: "clock.arrow.circlepath") {
             PreferenceSwitch(tr("记住最近的任务和偏好", "Remember recent tasks and preferences"),
-                             tr("仅在任务完成后保存在本机", "Saved on this Mac after tasks complete"), $state.companion.memoryEnabled)
+                             tr("关闭后停止使用和记录，已保存的内容会保留。清空记忆才会删除。", "Turning this off stops using and saving memory. Saved data stays until you clear it."), $state.companion.memoryEnabled)
             ForEach(memoryContents.preferences) { entry in
                 PreferenceRow(tr("偏好", "Preference")) {
                     if editingMemoryID == entry.id {
@@ -454,7 +454,7 @@ extension SettingsView {
                 editingMemoryDraft = ""
                 memoryContents = state.memory.load()
                 memoryDraftError = nil
-            }.disabled(memoryContents.isEmpty && !state.companion.memoryEnabled)
+            }
         }.onAppear { if !preview { memoryContents = state.memory.load() } }
     }
 

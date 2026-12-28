@@ -474,6 +474,9 @@ class QwenDuplex:
                 extra["speaker_similarity"] = round(float(spk.similarity), 3)
         payload = dict(
             c.metrics,
+            trace_sid=self.agent._trace_sid,
+            eou_reason=c.eou.closure.reason,
+            target_silence_ms=c.eou.closure.target_silence_ms,
             utterance_id=int(c.key[1]),
             duration_ms=len(c.eou.pcm_buf) // 32,
             voiced_ms=c.eou.voiced_ms,
@@ -1117,6 +1120,7 @@ class QwenDuplex:
             or a.s.frame_hold(frame)
             or a._unconfirmed
             or a._inspect_next_turn
+            or a._voice_question
             or a._pending_confirm is not None
         ):
             return
@@ -1126,6 +1130,15 @@ class QwenDuplex:
         c.preview_submit_t = None
         c.preview_first_tok_t = None
         c.preview_consumed = False
+        a.context.begin_voice(
+            continuing=bool(
+                getattr(c, "busy", False)
+                or getattr(c, "steering", False)
+                or a._checkpoint_paused
+                or a._takeover_paused
+                or a._pending_ask_options
+            )
+        )
         a.context.previewing = True
         outputs = []
         epoch, pcm = self.wire_epoch, bytes(c.eou.pcm_buf)
@@ -1311,7 +1324,7 @@ class QwenDuplex:
                 self.current = None
             self.release(c)
 
-    async def prepare_preview(self):
+    async def prepare_preview(self, *, context_changed: bool = False):
         # Resolve speculation before binding the execution step to its frame.
         # stream() consumes the result (including any transport error) only
         # when the preview is still usable.
@@ -1319,11 +1332,11 @@ class QwenDuplex:
         if not c or not c.preview:
             return
         latest = self.agent.s.ring.newest()
-        if latest and c.frame.jpeg == latest.jpeg:
+        if not context_changed and latest and c.frame.jpeg == latest.jpeg:
             await asyncio.wait([c.preview])
             latest = self.agent.s.ring.newest()
-        if not latest or self.agent.s.frame_hold(latest) or c.frame.jpeg != latest.jpeg:
-            await self.retire("frame_changed")
+        if context_changed or not latest or self.agent.s.frame_hold(latest) or c.frame.jpeg != latest.jpeg:
+            await self.retire("context_changed" if context_changed else "frame_changed")
             c.preview = None
             c.preview_t0 = None
             c.preview_session_t = None
@@ -1358,6 +1371,7 @@ class QwenDuplex:
                 interrupted=c.busy or c.steering or c.rebound_ts is not None,
                 authority=c.authority,
                 local_transcript=c.transcript or "",
+                voiced_ms=c.eou.voiced_ms,
                 speech=c.replay_id,
                 audio_seq=c.seq,
                 speech_cursor=a._cursor_from_pointer(),
@@ -1384,6 +1398,7 @@ class QwenDuplex:
             return
         if c and pcm and c.preview:
             c.preview_consumed = True
+            a.context.retire_previous_items = False
             try:
                 outputs = await c.preview
                 for delta in (*c.released, *outputs):
