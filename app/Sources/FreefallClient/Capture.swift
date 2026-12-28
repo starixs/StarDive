@@ -755,6 +755,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func resetSurfaceDiffState() {
+        // A queued ROI is relative to the previous surface. Keep ordinary full-frame requests.
+        if pendingInspect?.region != nil { pendingInspect = nil }
         gate.reset()
         lastSurfaceGrid = nil
         awaitingCruise = false
@@ -1144,8 +1146,6 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if !allWindows.isEmpty {
             let centerX = (px1 + px2) / 2.0
             let centerY = (py1 + py2) / 2.0
-            let reqW = px2 - px1
-            let reqH = py2 - py1
             let scaleX = areaWPx / area.widthPt
             let scaleY = areaHPx / area.heightPt
             let totalArea = max(1.0, areaWPx * areaHPx)
@@ -1214,7 +1214,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 return hypot(dx, dy)
             }
 
-            let isWindowSnapRequest = (reqW >= areaWPx * 0.45) && (reqH >= areaHPx * 0.45)
+            // Compare before pixel rounding so a narrow request stays narrow.
+            let isWindowSnapRequest = nx2 - nx1 >= 450 && ny2 - ny1 >= 450
 
             if isWindowSnapRequest {
                 let directIdx = clipped.firstIndex {

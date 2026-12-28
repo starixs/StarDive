@@ -62,6 +62,39 @@ import Testing
 
     func drain(_ c: ScreenCapturer) { c.queue.sync {} }
 
+    @Test(arguments: ["old", "new", "full"])
+    func queuedRegionDoesNotFollowAnUnrelatedSurface(request: String) throws {
+        let (c, box) = try capturer()
+        defer { c.stop() }
+        c.now = { 0.5 }
+        var replies: [(CVPixelBuffer?) -> Void] = []
+        c.snapshot = { _, done in replies.append(done) }
+        let region = [100, 100, 200, 200]
+        c.requestInspectSnapshot(maxEdge: 1280)
+        if request != "new" {
+            c.requestInspectSnapshot(maxEdge: 1280, region: request == "old" ? region : nil)
+        }
+        drain(c)
+        try #require(replies.count == 1)
+
+        box.windows = [Self.onSecond]
+        c.queue.sync {
+            c.lastRegionCheck = -10
+            c.refreshRegionIfDue()
+        }
+        try answer(box, ScreenCapturer.DisplayMove(full: Self.second, area: Self.second, filter: nil))
+        drain(c)
+        try #require(c.display == Self.second)
+        if request == "new" {
+            c.requestInspectSnapshot(maxEdge: 1280, region: region)
+            drain(c)
+        }
+        replies[0](nil)
+        drain(c)
+        #expect(replies.count == (request == "old" ? 1 : 2))
+        #expect(box.frames.isEmpty)
+    }
+
     @Test func movingTheWindowRetargetsTheFilterAndNoOldDisplayFrameIsSent() throws {
         let (c, box) = try capturer()
         try frame(c)

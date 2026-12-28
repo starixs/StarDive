@@ -1918,6 +1918,24 @@ import Testing
         #expect(abs(maxRes.pixelRect.height - 956) <= 2.0)
     }
 
+    @Test(arguments: [449, 450])
+    func normalizedWindowSnapThresholdSurvivesPixelRounding(height: Int) throws {
+        let area = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 1)
+        let region = [250, 275, 500, height]
+        let local = try #require(ScreenCapturer.resolveROIPixelBounds(
+            fullWidth: 1280, fullHeight: 800, area: area, normRegion: region
+        ))
+        let rect = try #require(ScreenCapturer.resolveROIPixelBounds(
+            fullWidth: 1280, fullHeight: 800, area: area, normRegion: region,
+            windowBounds: [(x: 540, y: 280, w: 200, h: 240)]
+        )).pixelRect
+        if height == 449 {
+            #expect(rect.size == local.pixelRect.size)
+        } else {
+            #expect(rect.width > local.pixelRect.width && rect.height > local.pixelRect.height)
+        }
+    }
+
     @Test func resolveROIPixelBoundsFunnelL2SubRegionNeverReExpandsToFullWindow() throws {
         let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1470, heightPt: 956, scale: 2)
         let mediumWin = ScreenCapturer.VisibleWindow(pid: 8193, x: 350, y: 120, w: 723, h: 625)
