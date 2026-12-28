@@ -5,7 +5,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true,args:["--disable-background-networking"]});
  const failures=[];
  try{
-  for(const scenario of ["off","late","cleanup","cause","cancelStart","turn","finish","cancelEnd","network","restart","micFailure","cycles"]){
+  for(const scenario of ["off","progress","late","cleanup","cause","cancelStart","turn","finish","cancelEnd","network","restart","micFailure","cycles"]){
    const page=await browser.newPage({viewport:{width:540,height:82}});
    const errors=[];
    page.on("pageerror",e=>errors.push(e.name));
@@ -55,7 +55,27 @@ const path=require("node:path"),assert=require("node:assert/strict");
    const wait=()=>page.waitForFunction(()=>!!window.req);
    const ready=async()=>{await click();await wait();await page.evaluate(()=>liveEvent({kind:"state",on:true}));};
    try{
-    if(scenario==="cancelStart"){
+    if(scenario==="progress"){
+     await click();await wait();
+     const captions=await page.evaluate(()=>{
+      const note=()=>document.querySelector("#caption small").textContent;
+      const status={journalId:req.journalId,event:"status",text:"正在启动语音"};
+      const step={event:"step",verb:"wait"};
+      const report=payload=>{emit("progress",payload);return note();};
+      const starting=report(status);
+      liveEvent({kind:"state",on:true});
+      liveEvent({kind:"audio_paused",paused:true});
+      const paused=report(step);
+      liveEvent({kind:"state",on:false});
+      const ending=note();
+      return [starting,paused,ending,report(status),report(step),
+       report({journalId:req.journalId,event:"answer",text:"任务答复"}),
+       report({journalId:req.journalId,event:"error",text:"最终错误"})];
+     });
+     assert.deepEqual(captions,["正在启动语音","等待画面更新","正在结束本次共享",
+      "正在结束本次共享","正在结束本次共享","任务答复","最终错误"]);
+     await page.evaluate(()=>finish({}));
+    }else if(scenario==="cancelStart"){
      await click();await page.waitForFunction(()=>!!window.grant);
      await page.evaluate(()=>{emit("cancel");grant();});
     }else if(scenario==="micFailure"){

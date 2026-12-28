@@ -2816,7 +2816,9 @@ function island(){
         togglingMic=false;
       }
     }
-    const call={close,gateway,toggleMute,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
+    const call={close,gateway,toggleMute,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false,
+      get ending(){return ending;}
+    };
     function close(finished=false){
       // Permission and listener registration can resolve after Stop, even during a new call.
       clearIdlePauseTimer();
@@ -3113,6 +3115,8 @@ function island(){
   const currentEvent=m=>generation!==cancelledGeneration&&(!m?.journalId||m.journalId===journalId);
   listen("progress",({payload:m})=>{
     if((!busy&&!m?.idleUi)||!currentEvent(m))return;
+    // A session-wide off precedes the final receipt. A pause still accepts task progress.
+    if(live?.ending&&(m.event==="step"||m.event==="status"))return;
     const verbs={open:"打开应用",click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动",wait:"等待画面更新",do:"执行操作",done:"核对结果"};
     if(live?.connected&&m.event==="step"){
       clearChoices();
