@@ -430,8 +430,9 @@ def test_anti_pseudo_progress_slow_cycle_page_revisit_and_observe_separation(mon
 
     asyncio.run(run_obs_loop())
 
-    # C. Multi-command system intercepts (e.g. note + click->scheduled_inspect / done->done_needs_hires_verify)
-    #    and bare click `scheduled_inspect` stay exempt from pure_observe_loop, while model `inspect` still counts.
+    # D. Multi-command system intercepts (e.g. note + click->scheduled_inspect / done->done_needs_hires_verify)
+    #    and bare click `scheduled_inspect` stay exempt from pure_observe_loop, while model `inspect` still counts,
+    #    and already-delivered mutating prefix + trailing `skipped_roi_mutated` still evaluates as Case 4 action.
     p_sys = TaskProgress(stall_limit=4.5)
     p_sys.evaluate_step(verbs=["inspect"], receipts=["inspect->scheduled_inspect"], is_pure_observe=True)
     p_sys.evaluate_step(verbs=["inspect"], receipts=["inspect->scheduled_inspect"], is_pure_observe=True)
@@ -458,6 +459,15 @@ def test_anti_pseudo_progress_slow_cycle_page_revisit_and_observe_separation(mon
     assert p_sys.consecutive_obs == 1 and v_note_inspect.stall_delta == 0.0
     v_bare_inspect = p_sys.evaluate_step(verbs=["inspect"], receipts=["scheduled_inspect"], is_pure_observe=True)
     assert p_sys.consecutive_obs == 2 and v_bare_inspect.stall_delta == 0.0
+    # Delivered first click + trailing skipped_roi_mutated must evaluate through Case 4 (not zero-delivery replan):
+    v_partial = p_sys.evaluate_step(
+        verbs=["click", "click"],
+        receipts=["ok", "skipped_roi_mutated"],
+        before_jpeg=f0,
+        after_jpeg=f1,
+        is_pure_observe=False,
+    )
+    assert not v_partial.is_observe_only and v_partial.progressed is True
 
 
 # ---------------------------------------------------------------------------

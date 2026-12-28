@@ -532,6 +532,11 @@ class TaskProgress:
         # but it is not a model-initiated inspect loop.
         statuses = tuple(_receipt_status(r) for r in receipts)
 
+        def _entry_verb(idx: int, entry: str) -> str:
+            if "->" in entry:
+                return entry.split("->", 1)[0].strip()
+            return norm_verbs[idx] if idx < len(norm_verbs) else ""
+
         def _is_replan_receipt(idx: int, entry: str, status: str) -> bool:
             if status in ("stale_target", "stale_context", "skipped_roi_mutated", "done_needs_hires_verify"):
                 return True
@@ -540,23 +545,29 @@ class TaskProgress:
             if status == "scheduled_inspect":
                 # Exempt system-initiated pre_click_roi click intercepts, while
                 # keeping model-initiated `inspect->scheduled_inspect` counted.
-                verb = (
-                    entry.split("->", 1)[0].strip()
-                    if "->" in entry
-                    else (norm_verbs[idx] if idx < len(norm_verbs) else "")
-                )
-                return verb in _CLICK_VERBS
+                return _entry_verb(idx, entry) in _CLICK_VERBS
             return False
+
+        def _is_non_mutating_prefix(idx: int, entry: str, status: str) -> bool:
+            if _is_replan_receipt(idx, entry, status):
+                return True
+            verb = _entry_verb(idx, entry)
+            if verb in _PURE_OBSERVE_VERBS:
+                return False
+            return (
+                verb in _INTERNAL_VERBS
+                or verb in ("ui", "move", "clear")
+                or verb.startswith("draw_")
+                or status in ("note_in_session", "note_duplicate", "ui_ok", "ignored")
+            )
 
         replan = (
             not had_failure
             and bool(statuses)
-            and (
-                all(_is_replan_receipt(i, entry, status) for i, (entry, status) in enumerate(zip(receipts, statuses)))
-                or (
-                    _is_replan_receipt(len(receipts) - 1, receipts[-1], statuses[-1])
-                    and not any(v in _PURE_OBSERVE_VERBS for v in norm_verbs)
-                )
+            and _is_replan_receipt(len(receipts) - 1, receipts[-1], statuses[-1])
+            and all(
+                _is_non_mutating_prefix(i, entry, status)
+                for i, (entry, status) in enumerate(zip(receipts[:-1], statuses[:-1]))
             )
         )
         if replan or is_pure_observe or (norm_verbs and all(v in _PURE_OBSERVE_VERBS for v in norm_verbs)):
