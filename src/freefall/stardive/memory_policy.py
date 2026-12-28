@@ -36,6 +36,13 @@ def _unlink_corrupt_sqlite_files(disk_path: Path) -> None:
                 _while_shared(candidate.unlink)
 
 
+def clear_legacy_store(directory: Path) -> None:
+    """Only on explicit clear, remove the pre-rename database and its sidecars."""
+    legacy = directory / _PRE_STARDIVE_DB_FILENAME
+    if legacy.exists() and not legacy.is_symlink():
+        _unlink_corrupt_sqlite_files(legacy)
+
+
 def open_managed_cold_store(
     disk_path: Path,
     *,

@@ -205,7 +205,7 @@ public enum DiagnosticReport {
 
     private static let agentTraceEnumValues: [String: Set<String>] = [
         "agent": ["stardive", "planner", "seed"],
-        "ev": ["session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected"],
+        "ev": ["session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected", "voice_context"],
         "in": ["voice", "text", "wake", "routine", "other"],
         "mode": ["drive", "background", "other"],
         "capture": ["screen", "app", "other"],
@@ -222,6 +222,9 @@ public enum DiagnosticReport {
             "invalid_embedding", "borderline_deferred", "local_stop", "cancelled",
             "buffer_limit", "invalid_pcm", "other",
         ],
+        "context": ["independent", "continuation", "reference"],
+        "asr": ["final", "partial", "absent"],
+        "intent": ["missing_object", "target_conflict", "weak_audio", "extra_action"],
     ]
 
     private static let agentTraceIntKeys: Set<String> = [
@@ -231,7 +234,7 @@ public enum DiagnosticReport {
         "fseq", "cap_send_ms", "frame_age_ms", "prep_ms", "submit_tok_ms", "ttft_ms",
         "tok_ready_ms", "disp_ack_ms", "send_inj_ms", "cap_inj_ms", "dur_ms",
         "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",
-        "code", "voiced_ms",
+        "code", "voiced_ms", "utterance_id",
     ]
 
     private static let agentTraceVerbs: Set<String> = [

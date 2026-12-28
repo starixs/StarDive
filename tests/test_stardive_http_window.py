@@ -17,7 +17,13 @@ from freefall.stardive.adapters.ark_seed import ArkSeedAdapter
 from freefall.stardive.adapters.deepseek_vlm import DeepSeekVLMAdapter
 from freefall.stardive.adapters.qwen_omni import QwenOmniHttpAdapter
 from freefall.stardive.audio import pcm16_to_wav
-from freefall.stardive.context import ColdMemoryStore, CompactionPolicy, ContextManager
+from freefall.stardive.context import (
+    DEFAULT_SYSTEM_PROMPT,
+    ColdMemoryStore,
+    CompactionPolicy,
+    ContextManager,
+    estimate_messages_tokens,
+)
 from freefall.stardive.dsl import ActionCommand
 from freefall.stardive.runtime import ExecReceipt, StarDiveRuntime
 from freefall.stardive.vision import ScaledFrame, scale_frame
@@ -226,8 +232,11 @@ def test_qwen_omni_14_step_http_watermarks_prefix_cache_voice_goal_and_cold_reca
         adapter = QwenOmniHttpAdapter("offline")
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         store = ColdMemoryStore(tmp_path / "qwen_http.sqlite")
+        base_sys_tokens = estimate_messages_tokens([{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}])
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3650),
+            policy=CompactionPolicy(
+                max_hot_images=2, max_turns_before_compact=12, max_est_tokens=base_sys_tokens + 2295
+            ),
             store=store,
         )
         ctx.set_task("t-budget", "verify quarterly budget")
@@ -310,7 +319,9 @@ def test_deepseek_vlm_14_step_asr_goal_correction_real_usage_watermark_and_no_au
 
     async def run():
         payloads: list[dict[str, Any]] = []
-        billed_by_step = {2: 3900, 5: None}
+        base_sys_tokens = estimate_messages_tokens([{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}])
+        ds_watermark = base_sys_tokens + 2495
+        billed_by_step = {2: ds_watermark + 50, 5: None}
 
         def handler(req: httpx.Request) -> httpx.Response:
             payloads.append(json.loads(req.content.decode("utf-8")))
@@ -322,7 +333,7 @@ def test_deepseek_vlm_14_step_asr_goal_correction_real_usage_watermark_and_no_au
         adapter = DeepSeekVLMAdapter("offline", asr=_FakeASR(["open invoice sheet", "switch to archive folder"]))
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3850)
+            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=ds_watermark)
         )
         ctx.set_task("t-ds", "collect archive receipt")
         ctx.add_note("folder=Q4")
@@ -377,12 +388,14 @@ def test_deepseek_vlm_14_step_asr_goal_correction_real_usage_watermark_and_no_au
 def test_ark_seed_responses_chained_and_stateless_watermark_compaction(chained):
     async def run():
         payloads: list[dict[str, Any]] = []
+        base_sys_tokens = estimate_messages_tokens([{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}])
+        ark_watermark = base_sys_tokens + 2246
 
         def handler(req: httpx.Request) -> httpx.Response:
             payloads.append(json.loads(req.content.decode("utf-8")))
             step = len(payloads)
             # Step 2 returns real API usage above watermark to verify usage-triggered hard-cut.
-            billed = 3900 if step == 2 else 1500
+            billed = ark_watermark + 300 if step == 2 else 1500
             return httpx.Response(
                 200, text=_responses_sse(f"click {150 + step * 5} 250", resp_id=f"resp_{step}", input_tokens=billed)
             )
@@ -390,7 +403,7 @@ def test_ark_seed_responses_chained_and_stateless_watermark_compaction(chained):
         adapter = ArkSeedAdapter("offline", use_previous_response_id=chained)
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3600)
+            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=ark_watermark)
         )
         ctx.set_task("t-ark", "export summary")
         ctx.add_note("format=csv")
@@ -504,8 +517,11 @@ def test_attach_audio_in_stream_turn_preserves_prefix_and_goal(adapter_cls):
         kwargs = {"use_previous_response_id": False} if adapter_cls is ArkSeedAdapter else {}
         adapter = adapter_cls("offline", **kwargs)
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        base_sys_tokens = estimate_messages_tokens([{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}])
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3200)
+            policy=CompactionPolicy(
+                max_hot_images=2, max_turns_before_compact=12, max_est_tokens=base_sys_tokens + 1846
+            )
         )
         pcm = b"\x05\x00" * 16000
 
@@ -573,8 +589,12 @@ def test_runtime_13_step_http_episode_compaction_and_load_history(tmp_path):
         adapter = QwenOmniHttpAdapter("offline")
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         store = ColdMemoryStore(tmp_path / "runtime_http.sqlite")
+        base_sys_tokens = estimate_messages_tokens([{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}])
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3400), store=store
+            policy=CompactionPolicy(
+                max_hot_images=2, max_turns_before_compact=12, max_est_tokens=base_sys_tokens + 2046
+            ),
+            store=store,
         )
         env = _Env()
         rt = StarDiveRuntime(adapter, env, context=ctx, enable_roi_guard=False, max_steps=13, settle_delay_s=0)

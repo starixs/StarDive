@@ -57,6 +57,8 @@ import Testing
         let validCode = "agent.trace ts=2026-12-26T05:00:00Z agent=stardive sid=a1b2c3d4 turn=1 step=1 idx=0 ev=step in=voice mode=drive ctrl=failed rcpt=error err=ConnectionClosedError code=4400"
         let validPermDenied = "agent.trace ts=2026-12-28T03:00:00Z agent=stardive sid=a1b2c3d4 turn=1 step=1 idx=0 ev=step in=voice mode=drive ctrl=failed rcpt=post_permission_denied err=post_permission_denied"
         let validSpeaker = "agent.trace ts=2026-12-26T05:00:01Z agent=stardive sid=a1b2c3d4 ev=speaker_rejected in=voice mode=drive voiced_ms=600 speaker_reason=mismatch speaker_similarity=0.250"
+        let validVoiceContext = "agent.trace ts=2026-12-28T18:59:23Z agent=stardive sid=a1b2c3d4 turn=1 ev=voice_context context=independent asr=final utterance_id=1"
+        let validVoiceIntent = "agent.trace ts=2026-12-28T18:59:24Z agent=stardive sid=a1b2c3d4 turn=1 ev=voice_context intent=target_conflict"
         let validEnd = "agent.trace ts=2026-12-25T06:35:14Z agent=stardive sid=a1b2c3d4 turn=1 ev=turn_end in=voice mode=drive steps=2 outcome=done cruise=1 inspect=1 model_inspect=1 auto_inspect=0 hires_ok=1 hires_miss=0 verbs=inspect,click dur_ms=1200"
         let tampered = [
             "agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step note=\"Dana secret\"",
@@ -71,11 +73,13 @@ import Testing
             "agent.trace ts=2026-12-26T05:00:00Z agent=stardive ev=step code=abc",
             "agent.trace ts=2026-12-26T05:00:01Z agent=stardive ev=speaker_rejected speaker_reason=secret",
             "agent.trace ts=2026-12-26T05:00:01Z agent=stardive ev=speaker_rejected speaker_similarity=1.500",
+            "agent.trace ts=2026-12-28T18:59:23Z agent=stardive ev=voice_context context=secret_transcript",
+            "agent.trace ts=2026-12-28T18:59:23Z agent=stardive ev=voice_context utterance_id=secret",
             "agent.trace ts=2026-12-25T06:35:12Z agent=stardive",
         ]
-        let log = ([validStep, validTiming, validDowngraded, validCode, validPermDenied, validSpeaker] + tampered + [validEnd]).joined(separator: "\n")
+        let log = ([validStep, validTiming, validDowngraded, validCode, validPermDenied, validSpeaker, validVoiceContext, validVoiceIntent] + tampered + [validEnd]).joined(separator: "\n")
         let result = DiagnosticReport.safeLines(log, secrets: ["sk-proj-1234567890"])
-        #expect(result.lines == [validStep, validTiming, validDowngraded, validCode, validPermDenied, validSpeaker, validEnd])
+        #expect(result.lines == [validStep, validTiming, validDowngraded, validCode, validPermDenied, validSpeaker, validVoiceContext, validVoiceIntent, validEnd])
         #expect(result.left == tampered.count)
     }
 }

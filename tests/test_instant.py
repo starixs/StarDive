@@ -59,6 +59,16 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("press\tcmd+t", "press", dict(keys=("cmd", "t"))),
         ("press\u00a0cmd+t", "press", dict(keys=("cmd", "t"))),
         ("press command shift t", "press", dict(keys=("cmd", "shift", "t"))),
+        # "++" ends with a literal "+" key, the same combo keys.parse_combo reads.
+        ("press cmd++", "press", dict(keys=("cmd", "+"))),
+        ("press cmd + +", "press", dict(keys=("cmd", "+"))),
+        ("press shift++", "press", dict(keys=("shift", "+"))),
+        ("press ctrl\t+\t+", "press", dict(keys=("control", "+"))),
+        ("press cmd+plus", "press", dict(keys=("cmd", "+"))),
+        # Spaces around "+" are not key separators; other spaces still are.
+        ("press cmd + t", "press", dict(keys=("cmd", "t"))),
+        ("press ctrl shift+t", "press", dict(keys=("control", "shift", "t"))),
+        ("press command shift + plus", "press", dict(keys=("cmd", "shift", "+"))),
         ("press return", "press", dict(keys=("return",))),
         ("click", "click", dict(count=1, button="left")),
         ("double click", "click", dict(count=2)),
@@ -113,6 +123,49 @@ def test_grammar_matches(text, kind, extra):
         assert getattr(m, k) == v
 
 
+@pytest.mark.parametrize("combo", ["cmd++", "cmd + +", "shift++", "cmd+plus", "ctrl+t", "cmd + t", "ctrl + shift + t"])
+def test_press_chords_match_the_command_parser(combo):
+    m = instant.match(f"press {combo}")
+    direct = parse_line(f"press {combo}")
+    assert isinstance(direct, Command)
+    assert m == instant.Intent("press", keys=tuple(direct.args["keys"]))
+
+
+@pytest.mark.parametrize(
+    "combo, keys",
+    [
+        ("cmd + +", ("cmd", "+")),
+        ("command shift + plus", ("cmd", "shift", "+")),
+        ("ctrl shift+t", ("control", "shift", "t")),
+        ("shift + t", ("shift", "t")),
+        ("ctrl + shift + t", ("control", "shift", "t")),
+    ],
+)
+def test_press_chords_keep_mixed_space_and_plus_separators(combo, keys):
+    assert instant.match(f"press {combo}", platform="macos") == instant.Intent("press", keys=keys)
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows", "linux"])
+@pytest.mark.parametrize(
+    "combo, keys",
+    [
+        ("plus", ("+",)),
+        ("cmd++", ("cmd", "+")),
+        ("cmd + +", ("cmd", "+")),
+        ("ctrl shift+t", ("control", "shift", "t")),
+        ("command shift + plus", ("cmd", "shift", "+")),
+    ],
+)
+def test_press_plan_round_trips_through_match_and_parse_line(platform, combo, keys):
+    intent = instant.match(f"press {combo}", platform=platform)
+    assert intent == instant.Intent("press", keys=keys)
+    line = instant.plan(intent, 100, 100)[0]
+    direct = parse_line(line)
+    assert isinstance(direct, Command)
+    assert direct.args["keys"] == list(keys)
+    assert instant.match(line, platform=platform) == intent
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -141,6 +194,7 @@ def test_grammar_matches(text, kind, extra):
         "type a reply to Anna",
         "type thanks, see you then",
         "press the blue button",
+        "press cmd+",  # trailing separator, not a "+" key; same as parse_combo
         "scroll down and click buy",
         "scroll down 500",
         "click the Send button",

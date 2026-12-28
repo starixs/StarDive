@@ -408,8 +408,6 @@ pub fn resolve_roi_pixel_bounds(
     if !visible_windows.is_empty() {
         let center_x = (px1 + px2) / 2.0;
         let center_y = (py1 + py2) / 2.0;
-        let req_w = px2 - px1;
-        let req_h = py2 - py1;
         let scale_x = sw / surface_region[2];
         let scale_y = sh / surface_region[3];
         let dpi_scale = (dpi.max(96) as f64) / 96.0;
@@ -464,7 +462,8 @@ pub fn resolve_roi_pixel_bounds(
             dx.hypot(dy)
         };
 
-        let is_window_snap_request = req_w >= sw * 0.45 && req_h >= sh * 0.45;
+        // Compare before pixel rounding so a narrow request stays narrow.
+        let is_window_snap_request = (nx2 - nx1) >= 450.0 && (ny2 - ny1) >= 450.0;
         if is_window_snap_request {
             let direct_idx = clipped
                 .iter()
@@ -1680,5 +1679,55 @@ mod tests {
         assert!(lx as f64 >= win.x - 1.0 && (lx + lw) as f64 <= win.x + win.w + 1.0);
         assert!(ly as f64 >= win.y - 1.0 && (ly + lh) as f64 <= win.y + win.h + 1.0);
         assert!(crop[2] < 300.0 && crop[3] < 300.0);
+    }
+
+    #[test]
+    fn resolve_roi_normalized_window_snap_threshold_survives_pixel_rounding() {
+        // On 1920x1080, ry=5, rh=449 rounds outward to py1=floor(5.4)=5, py2=ceil(490.32)=491,
+        // so pixel height is 486 == 1080 * 0.45 even though normalized height is 449 < 450.
+        // Comparing in normalized units before pixel rounding keeps 449 narrow (no window snap)
+        // while 450 snaps cleanly to the compact window.
+        let surface = [0.0, 0.0, 1920.0, 1080.0];
+        let compact = VisibleWindow {
+            pid: 88,
+            x: 700.0,
+            y: 120.0,
+            w: 420.0,
+            h: 760.0,
+        };
+
+        let ([_, y_narrow, _, h_narrow], _) =
+            resolve_roi_pixel_bounds(1920, 1080, surface, 96, [200, 5, 500, 449], &[compact], Some(88)).unwrap();
+        assert!(
+            (h_narrow as i32 - 486).abs() <= 2,
+            "449 must stay narrow, got h={h_narrow}"
+        );
+        assert!(
+            ((y_narrow + h_narrow) as f64) < compact.y + compact.h - 100.0,
+            "449 must not snap to enclose the full compact window"
+        );
+
+        let ([x_snap, y_snap, w_snap, h_snap], _) =
+            resolve_roi_pixel_bounds(1920, 1080, surface, 96, [200, 5, 500, 450], &[compact], Some(88)).unwrap();
+        assert!(x_snap as f64 <= compact.x - 12.0);
+        assert!(y_snap as f64 <= compact.y - 12.0);
+        assert!((x_snap + w_snap) as f64 >= compact.x + compact.w + 12.0);
+        assert!((y_snap + h_snap) as f64 >= compact.y + compact.h + 12.0);
+
+        // Clamped right-edge overshoot (rx=551, rw=500 -> clamped width 449 < 450) also stays narrow,
+        // proving the threshold uses clamped `nx2 - nx1` rather than raw `rw`.
+        let right_compact = VisibleWindow {
+            pid: 89,
+            x: 1250.0,
+            y: 120.0,
+            w: 420.0,
+            h: 760.0,
+        };
+        let ([_, y_clamped, _, h_clamped], _) =
+            resolve_roi_pixel_bounds(1920, 1080, surface, 96, [551, 5, 500, 500], &[right_compact], Some(89)).unwrap();
+        assert!(
+            ((y_clamped + h_clamped) as f64) < right_compact.y + right_compact.h - 100.0,
+            "clamped width 449 must not snap full right window (y={y_clamped}, h={h_clamped})"
+        );
     }
 }
