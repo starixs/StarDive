@@ -1067,6 +1067,16 @@ def _bound_text_verified(observed: object, text: str) -> bool:
     return len(text) < 200 and not observed.get("truncated") and observed.get("value") == text
 
 
+def _drive_text_verified(observed: object) -> bool:
+    """Foreground drive `type` readback proof: content-free AX insertion confirmation only."""
+    return (
+        isinstance(observed, dict)
+        and observed.get("via") in ("hid-events", "pid-events")
+        and observed.get("ax_result") == "insertion_verified"
+        and observed.keys() <= {"via", "ax_result", "front", "posted"}
+    )
+
+
 @dataclass
 class LiveStep:
     """One model frame, one client dispatch. An ACK alone cannot verify the effect."""
@@ -1193,6 +1203,16 @@ class LiveStep:
                 )
             )
         )
+
+
+class CommandReceipt(dict):
+    """Keep the server arrival time local, separate from the client's clock and fields."""
+
+    __slots__ = ("received_at",)
+
+    def __init__(self, result: dict, received_at: float):
+        super().__init__(result)
+        self.received_at = received_at
 
 
 class WireSink(Executor):
@@ -1986,13 +2006,20 @@ class WireSink(Executor):
                 # Only a bound background type can carry after_click. Keep no field contents.
                 step.text_verified = _bound_text_verified(observed, cmd.args["text"])
             elif (
+                cmd.verb == "type"
+                and s.mode == "drive"
+                and s.direct_live_client
+                and resolve_platform(s.platform) == "macos"
+            ):
+                step.text_verified = _drive_text_verified(observed)
+            elif (
                 cmd.verb == "copy"
                 and isinstance(observed, dict)
                 and observed.get("via") == "clipboard"
                 and observed.get("copied") == "picture"
             ):
                 step.clipboard_verified = True
-            step.acknowledged_at = s.clock.now()
+            step.acknowledged_at = reply.received_at if isinstance(reply, CommandReceipt) else s.clock.now()
             step.posted_client_at = client_t
             step.client_at = step.text_target.ready_at if isinstance(step.text_target, WindowsField) else client_t
             step.error = ""
@@ -2023,6 +2050,8 @@ class WireSink(Executor):
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
         if native_open or (cmd.verb in MUTATING and _windows_readback(s)):
+            if native_open and isinstance(reply, CommandReceipt):
+                acked = reply.received_at
             self.last_input_clock = (acked, client_t)
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
@@ -3078,10 +3107,25 @@ class SessionBrain(Brain):
             else:
                 s = self.executor.s
                 fresh = await _wait_after_input(
-                    s, self.executor, source.seq, 1.5, extra=lambda f: f.jpeg != source.jpeg
+                    s, self.executor, source.seq, 3.0, extra=lambda f: f.jpeg != source.jpeg
                 )
-                score = await self._early_done() if fresh and not self._stopping() else None
-                if score is not None and score >= 0.9 and not self._stopping():
+
+                # The wait returns the first match, but both judgments read the newest frame.
+                def eligible(frame: Frame | None) -> bool:
+                    return (
+                        frame is not None
+                        and frame.jpeg != source.jpeg
+                        and _after_input(s, self.executor, frame, source.seq)
+                    )
+
+                score = await self._early_done(accept_frame=eligible) if fresh and not self._stopping() else None
+                if (
+                    score is not None
+                    and score >= 0.9
+                    and not self._stopping()
+                    and not self._frames_held_now()
+                    and eligible(s.ring.newest())
+                ):
                     result.status, result.verified_p = "done", score
                     result.summary = "已核实操作结果。"
                 else:

@@ -70,7 +70,10 @@ def test_ack_permits_another_model_decision_without_claiming_verification(comman
             if outcome == "frozen":
                 assert all("dispatched_no_visual_change" in t for t in adapter.turn_texts[1:])
             if command.startswith("type"):
-                assert "未能核实文字" in client.answers[-1]
+                if outcome == "frozen":
+                    assert "未能核实文字" in client.answers[-1]
+                else:
+                    assert client.answers[-1] == "ok"
         finally:
             await agent.close()
 
