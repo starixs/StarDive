@@ -256,6 +256,24 @@ def _point(value):
     return {"x": float(x), "y": float(y)}
 
 
+def _validate_crop_region(value) -> list[float] | None:
+    """Validate client-reported `media.frame.meta.crop_region` `[x, y, w, h]` in 0..1000."""
+    if not isinstance(value, list) or len(value) != 4:
+        return None
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in value):
+        return None
+    x, y, w, h = (float(v) for v in value)
+    if not (0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0 and 0.0 < w <= 1000.0 and 0.0 < h <= 1000.0):
+        return None
+    if x + w > 1000.0 + 1e-3 or y + h > 1000.0 + 1e-3:
+        return None
+    w = min(w, 1000.0 - x)
+    h = min(h, 1000.0 - y)
+    if w <= 0.0 or h <= 0.0:
+        return None
+    return [x, y, w, h]
+
+
 def log(line: str) -> None:
     """One line on stderr: the app keeps the brain's stderr as brain.log."""
     print(line, file=sys.stderr, flush=True)
@@ -538,6 +556,7 @@ class Session:
         self._conversation_tasks = {}
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
+        self.roi_ring = FrameRing(4)
         self.click_history = None
         self._validated_jpeg: tuple[bytes, int, int] | None = None
         # task_ids: the brain's counter, shared by every session (Hub), so an
@@ -1495,6 +1514,43 @@ class Session:
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
+                has_crop_region = "crop_region" in d and d["crop_region"] is not None
+                crop_region = _validate_crop_region(d["crop_region"]) if has_crop_region else None
+                if has_crop_region and crop_region is None:
+                    dropped = self.ring.pop_seq(d["seq"])
+                    if dropped is not None:
+                        prev = self.ring.newest()
+                        self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
+                        active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                        if hasattr(active_live, "discard_roi_frame"):
+                            active_live.discard_roi_frame(dropped)
+                    raise ValueError("invalid frame metadata")
+                if crop_region is not None:
+                    roi_frame = self.ring.pop_seq(d["seq"])
+                    if roi_frame is not None:
+                        roi_frame.meta.update(
+                            {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
+                        )
+                        cap = d.get("captured")
+                        ts = roi_frame.meta.get("client_ts")
+                        if (
+                            isinstance(cap, (int, float))
+                            and not isinstance(cap, bool)
+                            and math.isfinite(cap)
+                            and isinstance(ts, (int, float))
+                            and cap <= ts
+                        ):
+                            roi_frame.meta["captured"] = float(cap)
+                        roi_frame.meta["crop_region"] = crop_region
+                        roi_frame.meta["meta_received"] = True
+                        prev = self.ring.newest()
+                        self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
+                        active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                        if hasattr(active_live, "discard_roi_frame"):
+                            active_live.discard_roi_frame(roi_frame)
+                        self.roi_ring.push(roi_frame, seq=roi_frame.seq)
+                    self.ring.notify()
+                    return
                 from .windows_click import PRIVATE_CLICK_MAX_FRAMES
 
                 limit = (
@@ -3115,6 +3171,7 @@ class Session:
                 self._invalidate_observations()
             self.frames_held = None
             self.ring.notify()
+            self.roi_ring.notify()
             return
         if not isinstance(reason, str) or not reason or len(reason) > 200 or not reason.isprintable():
             raise ValueError("invalid frames_held")
@@ -3126,6 +3183,7 @@ class Session:
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
         self.ring.notify()
+        self.roi_ring.notify()
 
     def frame_hold(self, frame=None):
         """A hold includes recovery until a frame accepted after clear arrives.
