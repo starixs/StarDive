@@ -1091,7 +1091,10 @@ final class AppState: ObservableObject {
         listeningPaused = true
         pausedByIdleSilence = byIdleSilence
         if live || stopDraining {
-            let discardBeforeStop = live && (!hasActiveTask || !keepTask)
+            // Manual idle mute in StarDive omits discard so the brain can flush and
+            // gate-verify a just-spoken utterance before retiring the muted stream;
+            // silence timeout, hard stops, and non-StarDive streams still discard first.
+            let discardBeforeStop = live && (!keepTask || byIdleSilence || (!hasActiveTask && !usesStarDive))
             endLive(notify: true, keepTask: keepTask, discardAudioFirst: discardBeforeStop)
         }
     }
