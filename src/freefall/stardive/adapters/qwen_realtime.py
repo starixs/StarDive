@@ -66,7 +66,7 @@ class _WsTurn:
 _ROI_SNAPSHOT_COORD_VERB_RE = re.compile(
     r"\b(click|double_click|right_click|move|drag|scroll|inspect|copy|"
     r"draw_box|draw_circle|draw_arrow|draw_line|draw_label|callout|draw_ink)\b"
-    r"(?:\s+-?\d+){2,8}"
+    r"(?:\s*[\s,]\s*-?\d+){2,}"
 )
 _ROI_SNAPSHOT_TUPLE_RE = re.compile(r"\(\s*\d{1,4}\s*,\s*\d{1,4}\s*\)")
 
@@ -92,7 +92,15 @@ def _sanitize_snapshot_for_roi(snapshot: str) -> str:
             )
         ):
             in_coord_section = True
-            out_lines.append(line)
+            if ":" in line:
+                head, tail = line.split(":", 1)
+                new_tail = _ROI_SNAPSHOT_COORD_VERB_RE.sub(r"\1 [整屏坐标已省略]", tail)
+                new_tail = _ROI_SNAPSHOT_TUPLE_RE.sub("[整屏坐标已省略]", new_tail)
+                if new_tail != tail:
+                    scrubbed = True
+                out_lines.append(f"{head}:{new_tail}")
+            else:
+                out_lines.append(line)
             continue
         if line.startswith(
             (

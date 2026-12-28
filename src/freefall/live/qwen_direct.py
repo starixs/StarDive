@@ -330,6 +330,8 @@ def _is_roi_fullscreen_coord_echo(
     local_x = (gx - cx) / cw * 1000.0
     local_y = (gy - cy) / ch * 1000.0
     return math.hypot(rx - local_x, ry - local_y) >= 60.0
+
+
 _MAX_STICKY_ROI_STEPS = 24
 _MAX_STICKY_ROI_NO_CHANGE_STREAK = 2
 _STICKY_ROI_LARGE_CHANGE_RATIO = 0.35
@@ -1248,6 +1250,7 @@ class QwenDirectLiveAgent:
         self._replay_lock = ReplayLockState()
         self._pending_tile_meta: OrderedDict[int, bool] = OrderedDict()
         self._pending_roi_requests: int = 0
+        self._stale_roi_timeouts: int = 0
         self._pending_roi_deferred: OrderedDict[int, Frame] = OrderedDict()
         self._last_reported_goal: tuple[int, str] | None = None
         self._pending_ask_options: list[str] = []
@@ -2154,7 +2157,9 @@ class QwenDirectLiveAgent:
     def record_frame(self, frame: Frame) -> None:
         if self.s.frame_hold(frame) is not None or self._sharing_disabled():
             return
-        if self._pending_roi_requests > 0 and not frame.meta.get("meta_received"):
+        if (
+            self._pending_roi_requests > 0 or "frame.inspect.region" in getattr(self.s, "capabilities", ())
+        ) and not frame.meta.get("meta_received"):
             self._pending_roi_deferred[frame.seq] = frame
             self._pending_roi_deferred.move_to_end(frame.seq)
             while len(self._pending_roi_deferred) > 8:
@@ -4546,6 +4551,7 @@ class QwenDirectLiveAgent:
                                     await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                                 break
                         scaled = replace(scaled, crop_region=client_crop_region)
+                        step_requested_region = _freeze_crop_region(client_crop_region)
                         archive_frame = scaled
                     else:
                         step_mosaic, step_mosaic_versions = await self._build_linked_mosaic(
@@ -4692,6 +4698,9 @@ class QwenDirectLiveAgent:
                         if self.s.mode in ("drive", "background") and not readonly_intent:
                             hint += "用户指着某处并请你点击时，用 click 和该处坐标。"
                         hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
+                    if not step_crop_active:
+                        roi_origin_global_point = None
+                        roi_echo_retries = 0
                     if not step_crop_active or (step_roi_request is not None and not step_roi_request.sticky):
                         sticky_roi_steps = 0
                         sticky_roi_no_change_streak = 0
@@ -4709,12 +4718,14 @@ class QwenDirectLiveAgent:
                             _ROI_PRE_CLICK_CONFIRM_HINT,
                         )
                         or input_hint.startswith("[局部高清聚焦视图：")
+                        or (input_hint.startswith("[高清核验：") and "局部坐标" in input_hint)
                     ):
                         input_hint = (
                             ""
                             if (
                                 input_hint == _ROI_PRE_CLICK_CONFIRM_HINT
                                 or input_hint.startswith("[局部高清聚焦视图：")
+                                or (input_hint.startswith("[高清核验：") and "局部坐标" in input_hint)
                             )
                             else _NO_VISUAL_CHANGE_HINT
                         )
@@ -4736,7 +4747,8 @@ class QwenDirectLiveAgent:
                     prev_step_crop_active = step_crop_active
                 step_review = _strip_fullscreen_review_lines(review) if step_crop_active else review
                 mosaic_hint = self._mosaic_prompt_hint(step_mosaic)
-                stale_frame_note = "" if audio_only_confirm_step else barrier.stale_frame_warning(raw_frame)
+                observed_frame = native_roi_frame or raw_frame
+                stale_frame_note = "" if audio_only_confirm_step else barrier.stale_frame_warning(observed_frame)
                 # Realtime WS reads stream_kwargs['frame']=scaled directly; non-WS HTTP adapters
                 # read turn_rec.frame during stream_turn and get stripped back to archive_frame before archival.
                 turn_frame = archive_frame if (step_mosaic is not None and is_realtime_ws) else scaled
@@ -4747,7 +4759,7 @@ class QwenDirectLiveAgent:
                     sei_note="\n".join(filter(None, (hint, crop_hint, mosaic_hint, stale_frame_note, step_review))),
                     receipt=last_receipt,
                     recalled_frame=recalled_frame,
-                    frame_tag="" if audio_only_confirm_step else barrier.step_tag(raw_frame),
+                    frame_tag="" if audio_only_confirm_step else barrier.step_tag(observed_frame),
                 )
                 step_recalled = recalled_frame
                 recalled_frame = None
@@ -4904,6 +4916,14 @@ class QwenDirectLiveAgent:
                     except Exception:
                         _log.debug("stage_timing_emit_failed step=%s", step_id, exc_info=True)
 
+                step_has_verify_budget = (
+                    (index + 1) < (self.max_steps + self.max_observe_steps)
+                    and (observe_steps < self.max_observe_steps or (action_steps + 1) < self.max_steps)
+                    and (self.max_turn_seconds <= 0 or (time.monotonic() - turn_t0) < self.max_turn_seconds)
+                    and (self.max_turn_tokens <= 0 or turn_tokens < self.max_turn_tokens)
+                    and progress.stall_score < 3.5
+                )
+
                 async def consume(
                     events,
                     *,
@@ -4931,6 +4951,7 @@ class QwenDirectLiveAgent:
                     step_dispatch_clock=step_dispatch_clock,
                     step_native_turn=step_native_turn,
                     native_turn_no_frame=native_turn_no_frame,
+                    step_has_verify_budget=step_has_verify_budget,
                 ):
                     nonlocal \
                         control, \
@@ -4951,7 +4972,7 @@ class QwenDirectLiveAgent:
                     nonlocal turn_model_inspect, display_readonly, readonly_intent
                     nonlocal sensitive_intent, pending_confirm_for_turn
                     nonlocal roi_origin_global_point, roi_echo_retries
-                    nonlocal needs_hires_done_verify, done_hires_verify_used, last_mutating_point
+                    nonlocal needs_hires_done_verify, done_hires_verify_used, last_mutating_point, last_roi_region
                     for ev in events:
                         if control != "continue" or self._cancel_event.is_set():
                             return
@@ -5025,12 +5046,30 @@ class QwenDirectLiveAgent:
                             return
                         if step_crop_region is not None:
                             cmd = remap_dsl_command_from_crop_region(ev.command, step_crop_region, *step_crop_src_dim)
-                            roi_origin_global_point = None
-                            roi_echo_retries = 0
+                            if ev.command.verb in (
+                                "click",
+                                "double_click",
+                                "right_click",
+                                "drag",
+                                "move",
+                                "scroll",
+                                "inspect",
+                            ):
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
                         elif step_crop_box is not None:
                             cmd = remap_dsl_command_from_crop(ev.command, step_crop_box, *step_crop_src_dim)
-                            roi_origin_global_point = None
-                            roi_echo_retries = 0
+                            if ev.command.verb in (
+                                "click",
+                                "double_click",
+                                "right_click",
+                                "drag",
+                                "move",
+                                "scroll",
+                                "inspect",
+                            ):
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
                         else:
                             cmd = ev.command
                         if step_mosaic is not None:
@@ -5187,6 +5226,7 @@ class QwenDirectLiveAgent:
                                 and not done_hires_verify_used
                                 and self.stats["hires_miss"] == hires_miss_at_turn_start
                                 and not self.bypass_gate
+                                and step_has_verify_budget
                                 and self.s.mode in ("drive", "background")
                                 and not readonly_intent
                                 and not display_readonly
@@ -5206,6 +5246,8 @@ class QwenDirectLiveAgent:
                                 )
                             ):
                                 done_hires_verify_used = True
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
                                 next_tier = "inspect"
                                 next_inspect_src = "done_hires_verify"
                                 if self._can_native_roi() and (
@@ -5364,7 +5406,12 @@ class QwenDirectLiveAgent:
                                 needs_hires_done_verify = True
                                 done_hires_verify_used = False
                                 if "x" in cmd.args and "y" in cmd.args:
-                                    last_mutating_point = (int(cmd.args["x"]), int(cmd.args["y"]))
+                                    mx, my = int(cmd.args["x"]), int(cmd.args["y"])
+                                    last_mutating_point = (mx, my)
+                                    if last_roi_region is not None:
+                                        rx, ry, rw, rh = last_roi_region
+                                        if not (rx <= mx <= rx + rw and ry <= my <= ry + rh):
+                                            last_roi_region = None
                             if cmd.verb in ("click", "double_click", "right_click"):
                                 if "x" in cmd.args and "y" in cmd.args:
                                     step_click_points.append((int(cmd.args["x"]), int(cmd.args["y"])))
@@ -5433,6 +5480,8 @@ class QwenDirectLiveAgent:
                             next_tier = "inspect"
                             next_inspect_src = "model"
                             if all(k in cmd.args for k in ("x", "y", "w", "h")):
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
                                 bbox_arg = (
                                     int(cmd.args["x"]),
                                     int(cmd.args["y"]),
@@ -5476,9 +5525,11 @@ class QwenDirectLiveAgent:
                                         returning_to_parent=True,
                                     )
                                 else:
+                                    last_roi_region = None
                                     next_inspect_roi = None
                             else:
                                 viewport_stack.clear()
+                                last_roi_region = None
                                 next_inspect_roi = None
                         elif control == "failed":
                             self._unconfirmed = f"{cmd.verb}->{rcpt}"
@@ -6082,12 +6133,18 @@ class QwenDirectLiveAgent:
                     or (
                         after_frame is not None
                         and (
-                            not same_surface_geometry(raw_frame, after_frame)
+                            (
+                                (bool(after_frame.meta.get("meta_received")) or not raw_frame.meta.get("meta_received"))
+                                and not same_surface_geometry(raw_frame, after_frame)
+                            )
                             or self.diff_detector.frame_change_ratio(raw_frame, after_frame)
                             >= _STICKY_ROI_LARGE_CHANGE_RATIO
                         )
                     )
                 )
+                if step_hard_reset and not step_crop_active:
+                    last_roi_region = None
+                    last_mutating_point = None
                 if step_crop_active and control in ("continue", "observe") and next_tier != "inspect":
                     has_saved_parent = len(viewport_stack) >= 2 and viewport_stack[-1] is not None
                     if step_hard_reset:
@@ -6150,9 +6207,7 @@ class QwenDirectLiveAgent:
                             funnel_level=1,
                         )
                         sticky_roi_steps += 1
-                        sticky_roi_no_change_streak = (
-                            sticky_roi_no_change_streak + 1 if step_no_visual_change else 0
-                        )
+                        sticky_roi_no_change_streak = sticky_roi_no_change_streak + 1 if step_no_visual_change else 0
                         if not viewport_stack:
                             viewport_stack.append(None)
                     else:
@@ -6386,6 +6441,7 @@ class QwenDirectLiveAgent:
         return (
             "frame.inspect.region" in getattr(self.s, "capabilities", ())
             and getattr(self.s, "display_inbox", None) is None
+            and getattr(self.s, "frame_guard", None) is None
         )
 
     def _physical_surface_size(self, frame: Frame) -> tuple[int, int]:
@@ -6425,14 +6481,31 @@ class QwenDirectLiveAgent:
         cancel_task: asyncio.Task[bool] | None = None
         try:
             min_seq = max(prev_frame.seq, self.s.ring.seq, self.s.roi_ring.seq)
+            req_sent_at = self.s.clock.now()
+            rx, ry, rw, rh = region_norm
+
+            def _roi_region_plausible(crop: list[Any]) -> bool:
+                if self._stale_roi_timeouts <= 0:
+                    return True
+                cx, cy, cw, ch = float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])
+                tol = 100.0
+                return (
+                    (rx - tol) <= (cx + cw)
+                    and cx <= (rx + rw + tol)
+                    and (ry - tol) <= (cy + ch)
+                    and cy <= (ry + rh + tol)
+                )
+
             await self.s.emit("frame.request", max_edge=INSPECT_CAPTURE_MAX_EDGE, region=list(region_norm))
             wait_task = asyncio.create_task(
                 self.s.roi_ring.wait_for(
                     lambda f: (
                         f.seq > min_seq
+                        and f.t >= req_sent_at
                         and f.meta.get("meta_received") is True
                         and isinstance(f.meta.get("crop_region"), list)
                         and len(f.meta["crop_region"]) == 4
+                        and _roi_region_plausible(f.meta["crop_region"])
                     ),
                     INSPECT_FRAME_WAIT_S,
                 )
@@ -6456,9 +6529,11 @@ class QwenDirectLiveAgent:
                 return None, prev_frame
             roi_frame = wait_task.result()
             if roi_frame is None:
+                self._stale_roi_timeouts += 1
                 self._last_hires_status = "timeout"
                 self.stats["hires_miss"] += 1
                 return None, prev_frame
+            self._stale_roi_timeouts = 0
             if self.s.frame_hold(roi_frame) is not None:
                 self._last_hires_status = "blocked"
                 self.stats["hires_miss"] += 1

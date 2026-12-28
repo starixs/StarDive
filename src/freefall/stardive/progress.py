@@ -535,7 +535,15 @@ class TaskProgress:
             not had_failure
             and bool(statuses)
             and all(
-                s in ("stale_target", "stale_context", "skipped_roi_mutated") or s.startswith("skipped_roi_mutated(")
+                s
+                in (
+                    "stale_target",
+                    "stale_context",
+                    "skipped_roi_mutated",
+                    "scheduled_inspect",
+                    "done_needs_hires_verify",
+                )
+                or s.startswith("skipped_roi_mutated(")
                 for s in statuses
             )
         )
@@ -647,18 +655,21 @@ class TaskProgress:
             # establish progress when the client acknowledged delivery without an effect.
             background_animation = coarse_changed and no_visual_change
             changed = verified_pixel_change or (coarse_changed and not no_visual_change)
+            is_pure_click_step = bool(norm_verbs) and all(v in _CLICK_VERBS for v in norm_verbs)
             localized_area_change = _frame_stalled(
                 before_jpeg,
                 after_jpeg,
                 before_luma=before_luma,
                 after_luma=resolved_after_luma,
             )
-            small_local_change = bool(verified_pixel_change and (not coarse_changed or localized_area_change))
+            small_local_change = bool(
+                verified_pixel_change and (not coarse_changed or (localized_area_change and is_pure_click_step))
+            )
             fine_hash = _fine_frame_hash(after_jpeg)
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
             no_progress = not changed and not page_changed and not novel_note_written
             if (
-                (coarse_changed and not small_local_change)
+                (coarse_changed and not no_visual_change and not small_local_change)
                 or page_changed
                 or novel_note_written
                 or not any(v in _CLICK_VERBS for v in norm_verbs)

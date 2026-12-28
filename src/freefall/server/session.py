@@ -557,6 +557,7 @@ class Session:
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self.roi_ring = FrameRing(4)
+        self._pending_meta_frames: dict[int, tuple[float, int, bytes, int, int, float]] = {}
         self.click_history = None
         self._validated_jpeg: tuple[bytes, int, int] | None = None
         # task_ids: the brain's counter, shared by every session (Hub), so an
@@ -1089,7 +1090,13 @@ class Session:
             self._talk_seq = seq
             self.feed_early(payload)
             return None
-        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
+        max_pending_seq = max(self._pending_meta_frames) if self._pending_meta_frames else 0
+        if (
+            kind != 1
+            or (self.ring.newest() and seq <= self.ring.seq)
+            or (self.roi_ring.newest() and seq <= self.roi_ring.seq)
+            or (max_pending_seq and seq <= max_pending_seq)
+        ):
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
         # dimensions. The privacy mask and observation time can still change.
@@ -1112,7 +1119,106 @@ class Session:
         if hasattr(active_live, "record_frame"):
             active_live.record_frame(frame)
 
-    def _accept_frame(self, ts, seq, payload, w, h, *, received_at: float):
+    def _apply_fullscreen_meta_fields(self, f: Frame, d: dict) -> None:
+        f.meta.update({k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d})
+        if "tile_grid" in d:
+            from ..stardive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
+
+            raw_grid = decode_tile_grid_rgb(d["tile_grid"])
+            if raw_grid is not None:
+                f.meta["tile_grid_rgb"] = raw_grid
+                f.meta["tile_grid_luma"] = rgb_grid_to_luma(raw_grid)
+        for ratio_key in ("tile_diff_ratio", "tile_rgb_diff_ratio"):
+            val = d.get(ratio_key)
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+                and 0.0 <= float(val) <= 1.0
+            ):
+                f.meta[ratio_key] = float(val)
+        validated_tiles = None
+        if "diff_tiles" in d:
+            from ..stardive.vision import validate_diff_tiles
+
+            validated_tiles = validate_diff_tiles(d["diff_tiles"])
+            if validated_tiles is not None:
+                f.meta["diff_tiles"] = validated_tiles
+                if validated_tiles:
+                    f.changed = True
+        if type(d.get("diff_tile_overflow")) is bool:
+            f.meta["diff_tile_overflow"] = d["diff_tile_overflow"]
+            if d["diff_tile_overflow"]:
+                f.changed = True
+        if (
+            validated_tiles == []
+            and f.meta.get("diff_tile_overflow") is False
+            and not (f.meta.get("tile_diff_ratio", 0.0) > 0.0 or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0)
+        ):
+            # Client explicitly confirmed lossless zero change and adjacent
+            # tile ratios agree: ignore sub-threshold JPEG byte jitter.
+            f.changed = False
+        # When the pixels were captured (client clock). Only a
+        # real time at or before the frame's own `ts` counts:
+        # _settle trusts it to place the frame after an input.
+        cap = d.get("captured")
+        ts = f.meta.get("client_ts")
+        if (
+            isinstance(cap, (int, float))
+            and not isinstance(cap, bool)
+            and math.isfinite(cap)
+            and isinstance(ts, (int, float))
+            and cap <= ts
+        ):
+            f.meta["captured"] = float(cap)
+        f.meta["meta_received"] = True
+
+    def _finish_fullscreen_meta(self, f: Frame, d: dict) -> None:
+        # The JPEG comes first: until this arrives, _settle
+        # cannot tell whether the frame says when it was captured.
+        if self.desktop and f is self.ring.newest() and not self.private_capture:
+            floor = d.get("mapping_floor")
+            self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
+        active_live = self.live or getattr(self, "_qwen_text_agent", None)
+        if hasattr(active_live, "record_frame_meta"):
+            active_live.record_frame_meta(f)
+        if (
+            self.desktop
+            and self.platform == "windows"
+            and self.owner
+            and self.mode == "drive"
+            and self.capture_mode == "screen"
+            and not self.private_capture
+            and (
+                getattr(active_live, "spec", None) == RAIXIS_STARDIVE
+                or isinstance(self.live, ArkConversation)
+                or (isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None) is not None)
+            )
+            and self.cfg.provider.startswith("raixis:")
+            and f is self.ring.newest()
+            and getattr(self, "mapping_floor", None) is not None
+            and self.frame_hold(f) is None
+        ):
+            from .windows_click import ClickHistory
+            from .windows_ui import surface
+
+            if self.click_history is None:
+                self.click_history = ClickHistory()
+            self.click_history.record(f, surface(self, f)["region"])
+        else:
+            self.click_history = None
+
+    def _commit_fullscreen_frame(
+        self,
+        ts,
+        seq,
+        payload,
+        w,
+        h,
+        *,
+        received_at: float,
+        meta_event: dict | None = None,
+    ) -> Frame | None:
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -1129,7 +1235,7 @@ class Session:
                     self.guard_refresh = asyncio.get_running_loop().create_task(work)
                 except RuntimeError:
                     work.close()  # no event loop (unit tests)
-            return
+            return None
         if self.cfg.ring_size:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
@@ -1148,20 +1254,35 @@ class Session:
                     self.private_table_span = None
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
-        pushed = self.ring.push(
-            Frame(
-                payload,
-                w,
-                h,
-                received_at,
-                changed=not prev or prev.jpeg != payload,
-                meta=meta,
-            ),
-            seq=seq,
+        frame = Frame(
+            payload,
+            w,
+            h,
+            received_at,
+            changed=not prev or prev.jpeg != payload,
+            meta=meta,
         )
+        if meta_event is not None:
+            self._apply_fullscreen_meta_fields(frame, meta_event)
+        pushed = self.ring.push(frame, seq=seq)
         active_live = self.live or getattr(self, "_qwen_text_agent", None)
         if hasattr(active_live, "record_frame"):
             active_live.record_frame(pushed)
+        if meta_event is not None:
+            self._finish_fullscreen_meta(pushed, meta_event)
+        return pushed
+
+    def _accept_frame(self, ts, seq, payload, w, h, *, received_at: float):
+        if "frame.inspect.region" in self.capabilities and self.display_inbox is None:
+            # Stage binary JPEGs until their companion `media.frame.meta` reveals
+            # whether they are native ROI crops or full-surface frames. This keeps
+            # cropped ROI frames completely isolated from `self.ring`, `frame_guard`,
+            # `_validated_jpeg`, `pixel_diff`, `native_vad`, and `diff_detector`.
+            self._pending_meta_frames[seq] = (ts, seq, payload, w, h, received_at)
+            while len(self._pending_meta_frames) > 8:
+                self._pending_meta_frames.pop(next(iter(self._pending_meta_frames)))
+            return
+        self._commit_fullscreen_frame(ts, seq, payload, w, h, received_at=received_at)
 
     async def wait_for_frame_meta(self, frame):
         """Native clients send the JPEG first, then its mapping in a separate message."""
@@ -1514,19 +1635,35 @@ class Session:
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
+                staged = self._pending_meta_frames.pop(d["seq"], None)
                 has_crop_region = "crop_region" in d and d["crop_region"] is not None
                 crop_region = _validate_crop_region(d["crop_region"]) if has_crop_region else None
                 if has_crop_region and crop_region is None:
-                    dropped = self.ring.pop_seq(d["seq"])
-                    if dropped is not None:
-                        prev = self.ring.newest()
-                        self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
-                        active_live = self.live or getattr(self, "_qwen_text_agent", None)
-                        if hasattr(active_live, "discard_roi_frame"):
-                            active_live.discard_roi_frame(dropped)
+                    if staged is None:
+                        dropped = self.ring.pop_seq(d["seq"])
+                        if dropped is not None:
+                            prev = self.ring.newest()
+                            self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
+                            active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                            if hasattr(active_live, "discard_roi_frame"):
+                                active_live.discard_roi_frame(dropped)
                     raise ValueError("invalid frame metadata")
                 if crop_region is not None:
-                    roi_frame = self.ring.pop_seq(d["seq"])
+                    if staged is not None:
+                        s_ts, s_seq, s_payload, s_w, s_h, s_received_at = staged
+                        roi_meta = {"client_ts": s_ts, "display": self.display}
+                        if self._frame_generation:
+                            roi_meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
+                        roi_frame = Frame(s_payload, s_w, s_h, s_received_at, changed=True, meta=roi_meta)
+                        roi_frame.seq = s_seq
+                    else:
+                        roi_frame = self.ring.pop_seq(d["seq"])
+                        if roi_frame is not None:
+                            prev = self.ring.newest()
+                            self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
+                            active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                            if hasattr(active_live, "discard_roi_frame"):
+                                active_live.discard_roi_frame(roi_frame)
                     if roi_frame is not None:
                         roi_frame.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
@@ -1543,12 +1680,20 @@ class Session:
                             roi_frame.meta["captured"] = float(cap)
                         roi_frame.meta["crop_region"] = crop_region
                         roi_frame.meta["meta_received"] = True
-                        prev = self.ring.newest()
-                        self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
-                        active_live = self.live or getattr(self, "_qwen_text_agent", None)
-                        if hasattr(active_live, "discard_roi_frame"):
-                            active_live.discard_roi_frame(roi_frame)
                         self.roi_ring.push(roi_frame, seq=roi_frame.seq)
+                    self.ring.notify()
+                    return
+                if staged is not None:
+                    s_ts, s_seq, s_payload, s_w, s_h, s_received_at = staged
+                    self._commit_fullscreen_frame(
+                        s_ts,
+                        s_seq,
+                        s_payload,
+                        s_w,
+                        s_h,
+                        received_at=s_received_at,
+                        meta_event=d,
+                    )
                     self.ring.notify()
                     return
                 from .windows_click import PRIVATE_CLICK_MAX_FRAMES
@@ -1560,98 +1705,8 @@ class Session:
                 )
                 for f in self.ring.latest(limit):
                     if f.seq == d["seq"]:
-                        f.meta.update(
-                            {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
-                        )
-                        if "tile_grid" in d:
-                            from ..stardive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
-
-                            raw_grid = decode_tile_grid_rgb(d["tile_grid"])
-                            if raw_grid is not None:
-                                f.meta["tile_grid_rgb"] = raw_grid
-                                f.meta["tile_grid_luma"] = rgb_grid_to_luma(raw_grid)
-                        for ratio_key in ("tile_diff_ratio", "tile_rgb_diff_ratio"):
-                            val = d.get(ratio_key)
-                            if (
-                                isinstance(val, (int, float))
-                                and not isinstance(val, bool)
-                                and math.isfinite(val)
-                                and 0.0 <= float(val) <= 1.0
-                            ):
-                                f.meta[ratio_key] = float(val)
-                        validated_tiles = None
-                        if "diff_tiles" in d:
-                            from ..stardive.vision import validate_diff_tiles
-
-                            validated_tiles = validate_diff_tiles(d["diff_tiles"])
-                            if validated_tiles is not None:
-                                f.meta["diff_tiles"] = validated_tiles
-                                if validated_tiles:
-                                    f.changed = True
-                        if type(d.get("diff_tile_overflow")) is bool:
-                            f.meta["diff_tile_overflow"] = d["diff_tile_overflow"]
-                            if d["diff_tile_overflow"]:
-                                f.changed = True
-                        if (
-                            validated_tiles == []
-                            and f.meta.get("diff_tile_overflow") is False
-                            and not (
-                                f.meta.get("tile_diff_ratio", 0.0) > 0.0 or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0
-                            )
-                        ):
-                            # Client explicitly confirmed lossless zero change and adjacent
-                            # tile ratios agree: ignore sub-threshold JPEG byte jitter.
-                            f.changed = False
-                        # When the pixels were captured (client clock). Only a
-                        # real time at or before the frame's own `ts` counts:
-                        # _settle trusts it to place the frame after an input.
-                        cap = d.get("captured")
-                        ts = f.meta.get("client_ts")
-                        if (
-                            isinstance(cap, (int, float))
-                            and not isinstance(cap, bool)
-                            and math.isfinite(cap)
-                            and isinstance(ts, (int, float))
-                            and cap <= ts
-                        ):
-                            f.meta["captured"] = float(cap)
-                        # The JPEG comes first: until this arrives, _settle
-                        # cannot tell whether the frame says when it was captured.
-                        if self.desktop and f is self.ring.newest() and not self.private_capture:
-                            floor = d.get("mapping_floor")
-                            self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
-                        f.meta["meta_received"] = True
-                        active_live = self.live or getattr(self, "_qwen_text_agent", None)
-                        if hasattr(active_live, "record_frame_meta"):
-                            active_live.record_frame_meta(f)
-                        if (
-                            self.desktop
-                            and self.platform == "windows"
-                            and self.owner
-                            and self.mode == "drive"
-                            and self.capture_mode == "screen"
-                            and not self.private_capture
-                            and (
-                                getattr(active_live, "spec", None) == RAIXIS_STARDIVE
-                                or isinstance(self.live, ArkConversation)
-                                or (
-                                    isinstance(self.live, SeedRealtimeAgent)
-                                    and getattr(self.live, "hosted", None) is not None
-                                )
-                            )
-                            and self.cfg.provider.startswith("raixis:")
-                            and f is self.ring.newest()
-                            and getattr(self, "mapping_floor", None) is not None
-                            and self.frame_hold(f) is None
-                        ):
-                            from .windows_click import ClickHistory
-                            from .windows_ui import surface
-
-                            if self.click_history is None:
-                                self.click_history = ClickHistory()
-                            self.click_history.record(f, surface(self, f)["region"])
-                        else:
-                            self.click_history = None
+                        self._apply_fullscreen_meta_fields(f, d)
+                        self._finish_fullscreen_meta(f, d)
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()

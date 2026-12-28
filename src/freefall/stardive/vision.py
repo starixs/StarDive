@@ -1045,6 +1045,8 @@ def remap_dsl_command_from_crop_region(
     if verb == "inspect":
         if all(k in args for k in ("x", "y", "w", "h")):
             gx, gy = map_crop_region_norm_to_global_norm(args["x"], args["y"], crop_region)
+            gx = min(999, gx)
+            gy = min(999, gy)
             gw = max(1, min(1000 - gx, round(float(args["w"]) * cw / 1000.0)))
             gh = max(1, min(1000 - gy, round(float(args["h"]) * ch / 1000.0)))
             args["x"], args["y"], args["w"], args["h"] = gx, gy, gw, gh
@@ -1066,6 +1068,8 @@ def remap_dsl_command_from_crop_region(
     if verb in ("draw_box", "copy"):
         if all(k in args for k in ("x", "y", "w", "h")):
             gx, gy = map_crop_region_norm_to_global_norm(args["x"], args["y"], crop_region)
+            gx = min(999, gx)
+            gy = min(999, gy)
             gw = max(1, min(1000 - gx, round(float(args["w"]) * cw / 1000.0)))
             gh = max(1, min(1000 - gy, round(float(args["h"]) * ch / 1000.0)))
             args["x"], args["y"], args["w"], args["h"] = gx, gy, gw, gh

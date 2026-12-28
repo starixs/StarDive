@@ -2655,7 +2655,7 @@ def test_roi_context_hygiene_no_duplicate_hints_no_after_click_compact_cursor_an
                 "click 396 363\n",  # step 0 (cruise): intercepted -> L1 ROI
                 "click 396 363\n",  # step 1 (ROI): model echoes full-screen coords -> blocked by echo guard!
                 "click 376 517\n",  # step 2 (ROI retry): proper local coords -> remapped & dispatched!
-                "done 已完成\n",    # step 3 (cruise after click): must have NO _AFTER_CLICK A12 boilerplate!
+                "done 已完成\n",  # step 3 (cruise after click): must have NO _AFTER_CLICK A12 boilerplate!
             ],
         )
         agent = QwenDirectLiveAgent(
@@ -2973,3 +2973,388 @@ def test_small_window_6tile_progress_does_not_false_trigger_watchdog_oscillation
     assert getattr(agent.adapter, "max_hot_ws_turns", None) == 4
     assert getattr(agent.adapter, "prune_high_water", None) == 16
     asyncio.run(agent.close())
+
+
+def test_p1_1_staged_roi_frames_never_pollute_ring_or_live_and_frame_guard_disables_roi():
+    """PR #758 review P1-1:
+    - When `frame.inspect.region` is negotiated, binary JPEGs are staged until `media.frame.meta` arrives,
+      so late/in-flight ROI frames NEVER touch `s.ring`, `s._validated_jpeg`, `pixel_diff`, or `record_frame`.
+    - `_can_native_roi()` returns False when `s.frame_guard` is active.
+    """
+
+    class _NoopAdapter(QwenRealtimeAdapter):
+        def __init__(self) -> None:
+            super().__init__(api_key="test")
+            self._ws = object()
+
+    async def run():
+        s = Session(Config(stt="none"), AsyncMock())
+        s.capabilities.add("frame.inspect.region")
+        agent = QwenDirectLiveAgent(s, adapter=_NoopAdapter(), db_path=":memory:")
+        s.live = agent
+        assert agent._can_native_roi() is True
+
+        full_jpg = _jpeg_bytes(Image.new("RGB", (1280, 720), (30, 40, 50)), quality=85)
+        s.media(HEADER.pack(1, 1.0, 1) + full_jpg)
+        # Staged before media.frame.meta arrives:
+        assert s.ring.newest() is None
+        assert agent._latest_frame is None
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 1.0,
+                    "data": {"seq": 1, "width": 1280, "height": 720, "display": 1, "scale": 2},
+                }
+            )
+        )
+        assert s.ring.newest() is not None and s.ring.newest().seq == 1
+        assert agent._latest_frame is not None and agent._latest_frame.seq == 1
+        assert agent._pending_roi_requests == 0
+
+        # Simulate a late ROI arrival after hires_miss timeout (_pending_roi_requests == 0):
+        roi_jpg = _jpeg_bytes(Image.new("RGB", (992, 640), (200, 180, 160)), quality=90)
+        s.media(HEADER.pack(1, 1.1, 2) + roi_jpg)
+        # During the JPEG->meta async gap, full-screen ring and agent state are completely untouched:
+        assert s.ring.newest() is not None and s.ring.newest().seq == 1
+        assert agent._latest_frame is not None and agent._latest_frame.seq == 1
+        assert s._validated_jpeg == (full_jpg, 1280, 720)
+
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_2",
+                    "session": s.id,
+                    "ts": 1.1,
+                    "data": {
+                        "seq": 2,
+                        "width": 992,
+                        "height": 640,
+                        "display": 1,
+                        "scale": 2,
+                        "captured": 1.09,
+                        "crop_region": [200.0, 200.0, 400.0, 400.0],
+                    },
+                }
+            )
+        )
+        assert s.ring.newest() is not None and s.ring.newest().seq == 1
+        assert agent._latest_frame is not None and agent._latest_frame.seq == 1
+        assert s.roi_ring.newest() is not None and s.roi_ring.newest().seq == 2
+        assert s._validated_jpeg == (full_jpg, 1280, 720)
+
+        # FrameGuard disables native ROI so cropped sizes never trip guard:
+        s.frame_guard = object()
+        assert agent._can_native_roi() is False
+        await agent.close()
+
+    asyncio.run(run())
+
+
+def test_p1_2_non_click_small_local_oscillation_still_caught_and_bg_anim_preserves_trail():
+    """PR #758 review P1-2:
+    - Non-click `<8%` localized oscillation (e.g. toggling a small dialog via `key`) is still caught as a cycle.
+    - Background animation (`coarse_changed=True, no_visual_change=True`) does not clear `_small_click_trail`.
+    """
+    from freefall.stardive.progress import TaskProgress
+
+    def _grid(tiles: dict[int, int]) -> tuple[bytes, bytes]:
+        luma = bytearray([40] * 1024)
+        rgb = bytearray([40] * (1024 * 3))
+        for idx, val in tiles.items():
+            luma[idx] = val
+            rgb[idx * 3 : idx * 3 + 3] = bytes((val, val, val))
+        return bytes(luma), bytes(rgb)
+
+    prog = TaskProgress()
+    l_a, r_a = _grid({10: 40})
+    l_b, r_b = _grid({10: 220, 11: 220, 12: 220, 13: 220, 14: 220, 15: 220})  # 6 tiles (<8% of 1024)
+    prog.seed_initial_state(b"frame_a_0", frame_luma=l_a, frame_rgb=r_a)
+
+    # Step 1: key toggles A -> B (6 tiles changed, coarse_changed=True, <8%)
+    v1 = prog.evaluate_step(
+        verbs=["key"],
+        receipts=["key->dispatched_check_new_frame"],
+        before_jpeg=b"frame_a_0",
+        after_jpeg=b"frame_b_1",
+        before_luma=l_a,
+        after_luma=l_b,
+        before_rgb=r_a,
+        after_rgb=r_b,
+        verified_pixel_change=True,
+    )
+    assert v1.progressed and not v1.is_cycle
+
+    # Step 2: key toggles B -> A' (same tiles as A, different JPEG jitter bytes) -> MUST detect oscillation!
+    v2 = prog.evaluate_step(
+        verbs=["key"],
+        receipts=["key->dispatched_check_new_frame"],
+        before_jpeg=b"frame_b_1",
+        after_jpeg=b"frame_a_2_jitter",
+        before_luma=l_b,
+        after_luma=l_a,
+        before_rgb=r_b,
+        after_rgb=r_a,
+        verified_pixel_change=True,
+    )
+    assert v2.is_cycle, f"Expected non-click <8% oscillation to be detected as cycle, got {v2}"
+
+    # Background animation must NOT clear `_small_click_trail`:
+    prog2 = TaskProgress()
+    prog2.seed_initial_state(b"bg_0", frame_luma=l_a, frame_rgb=r_a)
+    prog2.evaluate_step(
+        verbs=["click"],
+        receipts=["click->dispatched_no_visual_change"],
+        before_jpeg=b"bg_0",
+        after_jpeg=b"bg_1",
+        before_luma=l_a,
+        after_luma=l_b,
+        before_rgb=r_a,
+        after_rgb=r_b,
+        verified_pixel_change=False,
+        click_points=[(300, 300)],
+        click_frame_size=(1024, 640),
+    )
+    assert len(prog2._small_click_trail) == 1
+
+
+def test_p1_3_p1_4_p1_5_p2_3_and_nit1_review_regressions():
+    """PR #758 review regressions:
+    - P1-5: `scheduled_inspect` / `done_needs_hires_verify` do not increment `consecutive_obs`.
+    - P1-5: `done_hires_verify` never swallows final `done` when turn has no remaining budget.
+    - P1-4: Leading `note` line on ROI step does NOT bypass `_is_roi_fullscreen_coord_echo`.
+    - P2-3: `_sanitize_snapshot_for_roi` scrubs comma coords, >4-point `draw_ink`, and header tails.
+    - Nit-1: `remap_dsl_command_from_crop_region` keeps `x+w <= 1000, y+h <= 1000` at crop right/bottom edge.
+    """
+    from freefall.stardive.adapters.qwen_realtime import _WsTurn, _sanitize_snapshot_for_roi
+    from freefall.stardive.dsl import parse_dsl_line
+    from freefall.stardive.progress import TaskProgress
+    from freefall.stardive.vision import remap_dsl_command_from_crop_region
+
+    # P1-5a: system intercepts do not accumulate pure_observe_loop:
+    prog = TaskProgress()
+    for rcpt in ("click->scheduled_inspect", "done->done_needs_hires_verify", "click->scheduled_inspect"):
+        v = prog.evaluate_step(verbs=["click"], receipts=[rcpt], is_pure_observe=True)
+        assert prog.consecutive_obs == 0 and v.stall_delta == 0.0 and not v.should_halt
+
+    # P2-3: comma-separated coords, >4-point draw_ink, and header inline coords are scrubbed:
+    raw_snap = (
+        "[MEMORY SNAPSHOT]\n"
+        "Current task (reference only): click 400 500\n"
+        "Prior actions and receipts (reference only):\n"
+        "[step 1] click 500, 500 -> ok\n"
+        "[step 2] draw_ink 10 20 30 40 50 60 70 80 90 100 -> ok\n"
+    )
+    sanitized = _sanitize_snapshot_for_roi(raw_snap)
+    assert "400 500" not in sanitized
+    assert "500, 500" not in sanitized
+    assert "90 100" not in sanitized
+
+    # Nit-1: edge clamping keeps x+w <= 1000 and y+h <= 1000:
+    box = parse_dsl_line("draw_box 1000 1000 200 200")
+    assert box is not None
+    remapped = remap_dsl_command_from_crop_region(box, (500.0, 500.0, 500.0, 500.0), 1920, 1080)
+    assert remapped.args["x"] <= 999 and remapped.args["y"] <= 999
+    assert remapped.args["x"] + remapped.args["w"] <= 1000
+    assert remapped.args["y"] + remapped.args["h"] <= 1000
+
+    # P1-4: leading `note` line on a cropped step must NOT disarm ROI fullscreen-coord echo guard:
+    class _EchoWS:
+        def __init__(self, holder: list[Session | None]):
+            self._holder = holder
+            self.cmds: list[str] = []
+
+        async def send(self, raw) -> None:
+            msg = json.loads(raw)
+            s = self._holder[0]
+            assert s is not None
+            if msg.get("type") == "frame.request":
+                loop = asyncio.get_running_loop()
+                seq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                reg = [float(v) for v in msg["data"]["region"]]
+                img = _jpeg_bytes(_noisy_rgb(992, 640, seed=90 + seq, scale=2), quality=90, subsampling=0)
+                meta = json.dumps(
+                    {
+                        "type": "media.frame.meta",
+                        "id": f"m_{seq}",
+                        "session": s.id,
+                        "ts": ts,
+                        "data": {
+                            "seq": seq,
+                            "width": 992,
+                            "height": 640,
+                            "display": 1,
+                            "scale": 2,
+                            "region": [0, 0, 1440, 900],
+                            "captured": ts,
+                            "crop_region": reg,
+                        },
+                    }
+                )
+                loop.call_soon(s.media, HEADER.pack(1, ts, seq) + img)
+                loop.call_soon(lambda: asyncio.create_task(s.receive(meta)))
+            elif msg.get("type") == "computer.commands":
+                loop = asyncio.get_running_loop()
+                for item in msg["data"]["cmds"]:
+                    self.cmds.append(item["line"])
+                    ack = json.dumps(
+                        {
+                            "type": "computer.command.results",
+                            "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                        }
+                    )
+                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(a)))
+
+    class _SeqAdapter(QwenRealtimeAdapter):
+        def __init__(self, replies: list[str]) -> None:
+            super().__init__(api_key="test")
+            self._ws = object()
+            self._replies = list(replies)
+            self.texts: list[str] = []
+
+        async def stream_turn(self, context, frame, user_text="", **kwargs):  # type: ignore[override]
+            self.texts.append(user_text)
+            self._ws_turn_items.append(_WsTurn(item_ids=[f"item_{len(self._ws_turn_items)}"]))
+            reply = self._replies.pop(0) if self._replies else "done ok\n"
+            for ln in reply.splitlines(keepends=True):
+                yield ln
+
+    async def run_echo_and_budget():
+        # Case A: P1-4 leading `note` does not bypass ROI echo guard:
+        holder: list[Session | None] = [None]
+        ws = _EchoWS(holder)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "x": 0, "y": 0, "width": 1440, "height": 900, "scale": 2}}
+        ad = _SeqAdapter(
+            [
+                "click 396 363\n",  # triggers pre_click_roi (origin=(396,363))
+                "note 先确认按钮\nclick 396 363\n",  # MUST still catch echo!
+                "done 确认完成\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=ad, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
+        s.live = agent
+        await agent.start()
+        base = _jpeg_bytes(_noisy_rgb(1024, 640, seed=11, scale=2), quality=85)
+        s.media(HEADER.pack(1, 0.1, 1) + base)
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {
+                        "seq": 1,
+                        "width": 1024,
+                        "height": 640,
+                        "display": 1,
+                        "scale": 2,
+                        "region": [0, 0, 1440, 900],
+                    },
+                }
+            )
+        )
+        await agent._run_utterance(None, "点一下按钮", text_input=True)
+        await agent.close()
+        assert ws.cmds == [], f"Echo click after note should have been intercepted, dispatched: {ws.cmds}"
+        assert any("与之前的整屏坐标一致" in t for t in ad.texts), ad.texts
+
+        # Case B: P1-5b done_hires_verify never swallows final `done` when budget is exhausted:
+        says: list[str] = []
+
+        class _BudgetWS:
+            def __init__(self, sess_holder: list[Session | None]):
+                self._h = sess_holder
+
+            async def send(self, raw) -> None:
+                msg = json.loads(raw)
+                s2 = self._h[0]
+                assert s2 is not None
+                if msg.get("type") == "say":
+                    says.append(str(msg["data"].get("text", "")))
+                elif msg.get("type") == "computer.commands":
+                    loop = asyncio.get_running_loop()
+                    for item in msg["data"]["cmds"]:
+                        t_now = s2.clock.now() + 0.01
+                        ack = json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
+                            }
+                        )
+                        loop.call_soon(lambda a=ack: asyncio.create_task(s2.receive(a)))
+                        seq2 = s2.ring.seq + 1
+                        img2 = _jpeg_bytes(_noisy_rgb(1024, 640, seed=50 + seq2, scale=2), quality=85)
+                        meta2 = json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{seq2}",
+                                "session": s2.id,
+                                "ts": t_now + 0.01,
+                                "data": {
+                                    "seq": seq2,
+                                    "width": 1024,
+                                    "height": 640,
+                                    "display": 1,
+                                    "scale": 2,
+                                    "captured": t_now + 0.01,
+                                    "region": [0, 0, 1440, 900],
+                                },
+                            }
+                        )
+                        loop.call_soon(s2.media, HEADER.pack(1, t_now + 0.01, seq2) + img2)
+                        loop.call_soon(lambda m=meta2: asyncio.create_task(s2.receive(m)))
+
+        h2: list[Session | None] = [None]
+        ws2 = _BudgetWS(h2)
+        s2 = Session(Config(stt="none"), ws2)
+        h2[0] = s2
+        s2.mode = "drive"
+        s2.capture_mode = "screen"
+        s2.capabilities.update({"frame.inspect"})
+        s2.displays = {1: {"id": 1, "x": 0, "y": 0, "width": 1440, "height": 900, "scale": 2}}
+        ad2 = _SeqAdapter(["key 1\n", "done 最终答案7\n"])
+        agent2 = QwenDirectLiveAgent(
+            s2,
+            adapter=ad2,
+            db_path=":memory:",
+            enable_roi_guard=False,
+            heartbeat_s=0.1,
+            max_steps=2,
+            max_observe_steps=0,
+        )
+        s2.live = agent2
+        await agent2.start()
+        s2.media(HEADER.pack(1, 0.1, 1) + base)
+        await s2.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s2.id,
+                    "ts": 0.1,
+                    "data": {
+                        "seq": 1,
+                        "width": 1024,
+                        "height": 640,
+                        "display": 1,
+                        "scale": 2,
+                        "region": [0, 0, 1440, 900],
+                    },
+                }
+            )
+        )
+        await agent2._run_utterance(None, "按1并告诉我结果", text_input=True)
+        await agent2.close()
+        assert any("最终答案7" in txt for txt in says), f"Expected final done reply, got {says}"
+
+    asyncio.run(run_echo_and_budget())
