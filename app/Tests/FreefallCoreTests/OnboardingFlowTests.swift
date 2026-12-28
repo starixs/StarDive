@@ -16,11 +16,14 @@ private func apply(_ f: inout OnboardingFlow, _ m: Move, _ facts: OnboardingFlow
     }
 }
 
-@Test func twoStepsWithSharingAndPermissionsTogether() {
-    #expect(OnboardingTab.allCases == [.agent, .permissions])
+@Test func threeStepsWithSharingPermissionsAndQuickGuide() {
+    #expect(OnboardingTab.allCases == [.agent, .permissions, .guide])
     #expect(OnboardingStep.allCases.filter(\.isGate) == [.share, .permissions])
-    #expect(OnboardingFlow().position == "Step 1 of 2")
-    #expect(OnboardingFlow.walked(to: .share).position == "Step 2 of 2")
+    #expect(OnboardingFlow().position == "Step 1 of 3")
+    #expect(OnboardingFlow.walked(to: .share).position == "Step 2 of 3")
+    #expect(OnboardingFlow.walked(to: .practice).position == "Step 3 of 3")
+    #expect(OnboardingStep.practice.tab == .guide)
+    #expect(OnboardingStep(key: "guide") == .practice)
     for s in OnboardingStep.allCases { #expect(OnboardingStep(key: s.key) == s) }
     #expect(OnboardingStep(key: "welcome") == nil)
 }
@@ -35,7 +38,10 @@ private func apply(_ f: inout OnboardingFlow, _ m: Move, _ facts: OnboardingFlow
     }
     #expect(f.step == .share)
     #expect(!f.maySend(noConsent))
+    #expect(apply(&f, .next, consent) && f.step == .practice && !f.finished)
+    #expect(!f.maySend(consent))
     #expect(apply(&f, .next, consent) && f.finished)
+    #expect(f.maySend(consent))
 }
 
 @Test func nothingCanBeSentBeforeConsentFromAnyPathOrStep() {
@@ -74,6 +80,9 @@ private func apply(_ f: inout OnboardingFlow, _ m: Move, _ facts: OnboardingFlow
     #expect(!f.canSkip)
     #expect(!apply(&f, .skip, consent) && !f.finished)
     #expect(!apply(&f, .next, noConsent))
+    #expect(apply(&f, .next, consent) && f.step == .practice && !f.finished)
+    #expect(!f.canSkip)
+    #expect(!apply(&f, .skip, consent) && !f.finished)
     #expect(apply(&f, .next, consent) && f.finished)
 }
 
@@ -86,6 +95,9 @@ private func apply(_ f: inout OnboardingFlow, _ m: Move, _ facts: OnboardingFlow
         #expect(f.step == .share && f.seen.contains(.permissions))
         #expect(!apply(&f, .next, missing))
         #expect(!f.maySend(accepted))
+        #expect(apply(&f, .next, accepted) && f.step == .practice && !f.finished)
+        #expect(!f.maySend(accepted))
+        #expect(!apply(&f, .next, missing))
         #expect(apply(&f, .next, accepted) && f.finished)
         #expect(f.maySend(accepted))
         #expect(!f.maySend(missing))
@@ -106,7 +118,9 @@ private func apply(_ f: inout OnboardingFlow, _ m: Move, _ facts: OnboardingFlow
 @Test func changingTheAgentAfterConsentBlocksSendingUntilAskedAgain() {
     var f = OnboardingFlow()
     #expect(!apply(&f, .back, consent))
-    #expect(apply(&f, .next, consent) && f.canFinish(consent))
+    #expect(apply(&f, .next, consent) && !f.canFinish(consent))
+    #expect(apply(&f, .next, consent) && f.step == .practice && f.canFinish(consent))
+    #expect(apply(&f, .back, consent) && f.step == .share)
     #expect(apply(&f, .back, consent) && f.step == .agent)
     #expect(!f.canFinish(consent))
     #expect(!f.canEnter(.practice, noConsent))
@@ -114,18 +128,32 @@ private func apply(_ f: inout OnboardingFlow, _ m: Move, _ facts: OnboardingFlow
     #expect(apply(&f, .skip, noConsent) && f.step == .share)
     #expect(!apply(&f, .next, noConsent))
     #expect(!f.maySend(noConsent))
+    #expect(apply(&f, .next, consent) && f.step == .practice && !f.finished)
     #expect(apply(&f, .next, consent) && f.finished)
     #expect(f.maySend(consent))
 }
 
 @Test func aRelaunchResumesWithoutAutomaticallyAcceptingOrFinishing() {
     for facts in [noConsent, consent, allowed] {
-        for key in ["permissions", "share", "voice", "practice"] {
+        for key in ["permissions", "share", "voice"] {
             let back = OnboardingFlow.resume(saved: key, facts)
             #expect(back.step == .share && back.step.tab == .permissions)
             #expect(back.seen == [.agent, .share, .permissions])
             #expect(!back.finished && !back.maySend(facts))
-            #expect(back.canFinish(facts) == facts.consentCovered)
+            #expect(!back.canFinish(facts))
+        }
+        for key in ["practice", "guide"] {
+            let back = OnboardingFlow.resume(saved: key, facts)
+            #expect(!back.finished && !back.maySend(facts))
+            if facts.consentCovered {
+                #expect(back.step == .practice && back.step.tab == .guide)
+                #expect(back.seen == [.agent, .share, .permissions, .practice])
+                #expect(back.canFinish(facts))
+            } else {
+                #expect(back.step == .share && back.step.tab == .permissions)
+                #expect(back.seen == [.agent, .share, .permissions])
+                #expect(!back.canFinish(facts))
+            }
         }
     }
     #expect(OnboardingFlow.resume(saved: nil, consent).step == .agent)

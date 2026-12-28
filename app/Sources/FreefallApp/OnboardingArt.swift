@@ -15,6 +15,8 @@ extension OnboardingTab {
                 : tr("模型与接入方式", "Model & connection")
         case .permissions:
             return tr("权限与共享范围", "Permissions & sharing")
+        case .guide:
+            return tr("使用指南", "Quick guide")
         }
     }
 
@@ -26,31 +28,43 @@ extension OnboardingTab {
                 : tr("模型", "Model")
         case .permissions:
             return tr("权限", "Permissions")
+        case .guide:
+            return tr("使用指南", "Quick guide")
         }
     }
 }
 
 extension OnboardingView {
     var setupToolbar: some View {
-        HStack(spacing: 12) {
+        let activeTab = currentTab
+        return HStack(spacing: 12) {
             SeedWordmark(size: 17)
             Spacer()
             HStack(spacing: 8) {
                 ForEach(OnboardingTab.allCases, id: \.self) { tab in
-                    if tab == .permissions {
+                    if tab != OnboardingTab.allCases.first {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(P.ink3)
                             .accessibilityHidden(true)
                     }
-                    let active = flow.step.tab == tab
+                    let active = activeTab == tab
+                    let done = tab.rawValue < activeTab.rawValue
                     let label = tab.shortLabel(edition: state.edition)
                     HStack(spacing: 6) {
-                        Text("\(tab.number)")
-                            .font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                            .frame(width: 18, height: 18)
-                            .foregroundStyle(active ? Color.white : P.ink2)
-                            .background(active ? P.brand : P.quiet, in: Circle())
+                        if done {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .frame(width: 18, height: 18)
+                                .foregroundStyle(P.success)
+                                .background(P.positive, in: Circle())
+                        } else {
+                            Text("\(tab.number)")
+                                .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                                .frame(width: 18, height: 18)
+                                .foregroundStyle(active ? Color.white : P.ink2)
+                                .background(active ? P.brand : P.quiet, in: Circle())
+                        }
                         Text(label)
                             .font(.system(size: 12.5, weight: active ? .semibold : .medium))
                             .foregroundStyle(active ? P.ink : P.ink2)
