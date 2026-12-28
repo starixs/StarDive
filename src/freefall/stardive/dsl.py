@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from ..act.keys import parse_combo
+from ..act.keys import MODIFIERS, normalize_key, parse_combo
 from ..commands import _SMART, _unquote
 from ..draw import Bad, _quoted
 from ..draw import tokens as _draw_tokens
@@ -468,11 +468,18 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
             combo = _parse_single_quoted(rest)
         else:
             raw_combo = rest.rstrip(".")
-            # Same rule as instant.match: whitespace around "+" is not a
-            # separator ("cmd + +" is cmd and "+"), while any remaining
-            # whitespace still separates keys ("ctrl shift+t" -> "ctrl+shift+t").
+            # Whitespace around "+" is not a separator ("cmd + +" is cmd and
+            # "+"), while any remaining whitespace still separates key groups
+            # ("ctrl shift+t" -> "ctrl+shift+t"). As on main, a whitespace
+            # boundary is only a chord separator when every earlier group
+            # names modifiers, so prose like "key a b" is not a key press.
             raw_combo = re.sub(r"\s*\+\s*", "+", raw_combo)
-            raw_combo = "+".join(raw_combo.split())
+            toks = raw_combo.split()
+            if len(toks) > 1 and (
+                2 <= len(toks) <= 4
+                and all(all(normalize_key(part) in MODIFIERS for part in tok.split("+")) for tok in toks[:-1])
+            ):
+                raw_combo = "+".join(toks)
             if verb_word[:1].isupper():
                 combo = raw_combo if parse_combo(raw_combo) is not None else ""
             else:

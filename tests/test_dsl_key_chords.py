@@ -22,6 +22,7 @@ from freefall.stardive.dsl import parse_dsl_line
         ("key cmd++", "cmd++", ["cmd", "+"]),
         ("key cmd c", "cmd+c", ["cmd", "c"]),
         ("key shift enter", "shift+enter", ["shift", "return"]),
+        ("key ctrl+alt shift+t", "ctrl+alt+shift+t", ["control", "option", "shift", "t"]),
     ],
 )
 def test_dsl_key_chords_round_trip_to_press_line(line: str, combo: str, keys: list[str]) -> None:
@@ -33,6 +34,29 @@ def test_dsl_key_chords_round_trip_to_press_line(line: str, combo: str, keys: li
     assert parsed is not None and parsed.verb == "press" and parsed.args["keys"] == keys
 
 
-@pytest.mark.parametrize("line", ["key cmd+", "key cmd +", "Key findings show improvement", "key cmd + + extra +"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "key cmd+",
+        "key cmd +",
+        "Key findings show improvement",
+        "key cmd + + extra +",
+        "key a b",
+        "key enter tab",
+        "key up down",
+        "Key a b",
+        "Key up down",
+    ],
+)
 def test_invalid_or_prose_key_lines_stay_rejected(line: str) -> None:
     assert parse_dsl_line(line) is None
+
+
+NON_MODIFIER_KEYS = ["a", "b", "enter", "tab", "space", "up", "down", "left", "right", "escape"]
+
+
+@pytest.mark.parametrize("first", NON_MODIFIER_KEYS)
+@pytest.mark.parametrize("second", NON_MODIFIER_KEYS)
+def test_whitespace_between_two_non_modifier_keys_stays_rejected(first: str, second: str) -> None:
+    assert parse_dsl_line(f"key {first} {second}") is None
+    assert parse_dsl_line(f"Key {first.title()} {second.title()}") is None

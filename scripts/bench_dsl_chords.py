@@ -20,6 +20,7 @@ def positive_cases() -> list[tuple[str, list[str]]]:
         ("key cmd c", ["cmd", "c"]),
         ("key cmd+c", ["cmd", "c"]),
         ("key cmd + c", ["cmd", "c"]),
+        ("key ctrl+alt shift+t", ["control", "option", "shift", "t"]),
         ("key shift + t", ["shift", "t"]),
         ("key shift enter", ["shift", "return"]),
         ("key cmd++", ["cmd", "+"]),
@@ -44,6 +45,10 @@ def guard_cases() -> list[str]:
         "key ctrl shift+",
         "Key findings show improvement",
         "key",
+        "key a b",
+        "key enter tab",
+        "Key up down",
+        "Key a b",
     ]
 
 
