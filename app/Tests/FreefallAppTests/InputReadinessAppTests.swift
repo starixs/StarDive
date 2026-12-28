@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import FreefallClient
 import FreefallCore
@@ -125,4 +126,36 @@ private func readinessState(_ p: InputReadiness.Permissions, mic: CountingMic = 
     s.quietSessions = true
     #expect(s.checkReadiness(for: .typed) == nil)
     #expect(recorded().count == 1)
+}
+
+@Test func accessibilityReadinessRequiresBothAXTrustAndPostEventAccess() {
+    // Certificate switches can leave AXIsProcessTrusted() == true while CGPreflightPostEventAccess() == false.
+    let stalePost = PermissionsModel.evaluate(
+        screenRecording: true,
+        axTrusted: true,
+        canPostEvents: false,
+        microphone: .authorized
+    )
+    #expect(stalePost.accessibility == false)
+    #expect(stalePost.screenRecording == true)
+    #expect(stalePost.microphone == .allowed)
+    #expect(PermissionsModel.isAllGranted(stalePost) == false)
+
+    let axDenied = PermissionsModel.evaluate(
+        screenRecording: true,
+        axTrusted: false,
+        canPostEvents: true,
+        microphone: .authorized
+    )
+    #expect(axDenied.accessibility == false)
+    #expect(PermissionsModel.isAllGranted(axDenied) == false)
+
+    let ready = PermissionsModel.evaluate(
+        screenRecording: true,
+        axTrusted: true,
+        canPostEvents: true,
+        microphone: .authorized
+    )
+    #expect(ready.accessibility == true)
+    #expect(PermissionsModel.isAllGranted(ready) == true)
 }

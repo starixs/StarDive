@@ -50,6 +50,10 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// Quiescent cooldown (seconds) after physical user takeover during which
+    /// mutating commands are vetoed as `stale_context`. 0 disables the window.
+    /// 1:1 with macOS `SessionConfig.takeoverCooldownSeconds` (PR #699).
+    pub takeover_cooldown_secs: f64,
     /// The token the launcher started the brain with. Set: `start` sends
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
@@ -70,6 +74,7 @@ impl ClientConfig {
             advertise_ui_pinned: false,
             pointer_visual: false,
             platform: platform_of(client_name).map(str::to_string),
+            takeover_cooldown_secs: 0.0,
             owner_token: None,
         }
     }
@@ -345,7 +350,7 @@ impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, mut b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
         let started = Instant::now();
-        let final_gate = Arc::new(FinalReviewGate::new());
+        let final_gate = Arc::new(FinalReviewGate::with_takeover_cooldown(cfg.takeover_cooldown_secs));
         if let Some(overlay) = b.overlay.as_mut() {
             overlay.attach_final_gate(Arc::clone(&final_gate), started, cfg.mode == Mode::Drive);
         }
@@ -1026,7 +1031,8 @@ impl<T: Transport> Client<T> {
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         self.sync_agent_busy(false);
         let at = self.now();
-        self.final_gate.record_interrupt(at, false);
+        let is_physical = matches!(scope, NackScope::UserInput | NackScope::Escape);
+        self.final_gate.record_interrupt_with_takeover(at, false, is_physical);
         if let Some(overlay) = self.b.overlay.as_mut() {
             overlay.clear();
         }
@@ -1218,6 +1224,11 @@ impl<T: Transport> Client<T> {
         );
         let (frame, reported) = match result {
             Ok(frame) => frame,
+            Err(err) if err == crate::backend::CAPTURE_FRAME_HELD => {
+                self.invalidate_private_frames();
+                push_bounded(&mut self.log, "no frame: held".into());
+                return Ok(false);
+            }
             Err(err) => {
                 self.invalidate_private_frames();
                 return Err(err);
@@ -1992,7 +2003,12 @@ impl<T: Transport> Client<T> {
     }
 
     fn begin_pointer_overlay(&mut self, c: &WireCommand) -> Option<(u64, &'static str)> {
-        if c.readonly_mode == Some(true) || !self.cfg.pointer_visual || self.stopped || self.b.overlay.is_none() {
+        if c.readonly_mode == Some(true)
+            || self.final_gate.in_takeover_cooldown(self.now())
+            || !self.cfg.pointer_visual
+            || self.stopped
+            || self.b.overlay.is_none()
+        {
             return None;
         }
         let mode = c.mode.unwrap_or(self.cfg.mode);
@@ -2130,6 +2146,11 @@ impl<T: Transport> Client<T> {
         {
             return (Err("focus_unverified".into()), None);
         }
+        if self.final_gate.in_takeover_cooldown(self.now()) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            self.lose_bound_text();
+            return (Err("stale_context".into()), None);
+        }
         if c.readonly_mode == Some(true) {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             self.lose_bound_text();
@@ -2240,6 +2261,11 @@ impl<T: Transport> Client<T> {
             || !self.unreported_buttons.is_empty()
         {
             return Err("stale_target".into());
+        }
+        if self.final_gate.in_takeover_cooldown(self.now()) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            self.lose_bound_text();
+            return Err("stale_context".into());
         }
         if c.readonly_mode == Some(true) {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
@@ -2425,6 +2451,14 @@ impl<T: Transport> Client<T> {
             Ok(line) => line,
             Err(e) => return self.annotation(c, format!("bad_command: {e}")),
         };
+        if line.posts_input() && self.final_gate.in_takeover_cooldown(self.now()) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            self.lose_bound_text();
+            if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+                self.release_input();
+            }
+            return Err("stale_context".into());
+        }
         if c.readonly_mode == Some(true)
             && (line.posts_input() || matches!(line, Line::Move { .. } | Line::Release { .. }))
         {
@@ -2954,6 +2988,10 @@ impl<T: Transport> Client<T> {
             )
         {
             self.review = None;
+            let now = self.now();
+            if self.final_gate.in_takeover_cooldown(now) {
+                self.final_gate.record_physical_activity(now);
+            }
         }
         let interrupts = self.cfg.mode == Mode::Drive;
         let busy = interrupts

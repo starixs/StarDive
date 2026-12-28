@@ -4962,21 +4962,41 @@ final class PermissionsModel: ObservableObject {
             grants = current
         }
     }
-    /// This app's grants as `InputReadiness` reads them (no prompt).
-    static var current: InputReadiness.Permissions {
-        let mic: InputReadiness.Microphone = switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    static func evaluate(
+        screenRecording: Bool,
+        axTrusted: Bool,
+        canPostEvents: Bool,
+        microphone: AVAuthorizationStatus
+    ) -> InputReadiness.Permissions {
+        let mic: InputReadiness.Microphone = switch microphone {
         case .authorized: .allowed
         case .denied: .denied
         case .restricted: .restricted
         default: .notAsked
         }
-        return InputReadiness.Permissions(screenRecording: CGPreflightScreenCaptureAccess(),
-                                          accessibility: AXIsProcessTrusted(), microphone: mic)
+        return InputReadiness.Permissions(
+            screenRecording: screenRecording,
+            accessibility: axTrusted && canPostEvents,
+            microphone: mic
+        )
+    }
+
+    static func isAllGranted(_ permissions: InputReadiness.Permissions) -> Bool {
+        permissions.accessibility && permissions.screenRecording && permissions.microphone == .allowed
+    }
+
+    /// This app's grants as `InputReadiness` reads them (no prompt).
+    static var current: InputReadiness.Permissions {
+        evaluate(
+            screenRecording: CGPreflightScreenCaptureAccess(),
+            axTrusted: AXIsProcessTrusted(),
+            canPostEvents: CGEventPoster.canPost,
+            microphone: AVCaptureDevice.authorizationStatus(for: .audio)
+        )
     }
     /// Accessibility, Screen Recording and Microphone are all allowed (no prompt).
     static var allGranted: Bool {
-        AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
-            && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        isAllGranted(current)
     }
     /// A recent frame can spare a repeat prompt. It never changes the reported grant.
     static func shouldRequestScreenRecording(preflight: Bool, lastFrame: Date?, now: Date = Date()) -> Bool {

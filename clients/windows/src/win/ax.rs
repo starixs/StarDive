@@ -447,6 +447,7 @@ impl Accessibility for WinAx {
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
         let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
+        super::desktop_guard::require_dispatch()?;
         // SAFETY: pattern calls on a live element of the bound target.
         let posted_at = unsafe {
             match &act {
@@ -518,7 +519,7 @@ impl Accessibility for WinAx {
         // this element only, never the desktop, and never post a second time.
         if matches!(act, UiaAct::Focus | UiaAct::SetValue(_)) {
             wait_for_field(|| {
-                super::desktop_guard::require().map_err(|_| "input: stopped")?;
+                super::desktop_guard::check_active_session().map_err(|_| "input: stopped")?;
                 if !field_readback_allowed(epoch, monitor::motion_epoch(), matches!(act, UiaAct::SetValue(_))) {
                     return Err("input: stopped");
                 }

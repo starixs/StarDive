@@ -225,6 +225,66 @@ def test_live_step_skips_ax_wait_and_planner_setup(mac, monkeypatch, tmp_path):
         assert mac.brain(planning=True).instructions.lines == (text,)
 
 
+def test_command_receipt_precedes_the_waiter_resuming(mac, monkeypatch):
+    # A JPEG can be read after the result but before the waiting dispatcher runs.
+    now = 0.0
+    monkeypatch.setattr(mac.clock, "now", lambda: now)
+    mac.media(packet(1))
+    mac.ring.newest().meta.update(meta_received=True, windows=1, scale=2)
+    step = LiveStep(mac.ring.newest(), mac.mode)
+
+    async def reply(raw):
+        nonlocal now
+        msg = json.loads(raw)
+        if msg["type"] == "computer.commands":
+            (cmd,) = msg["data"]["cmds"]
+            now = 0.01
+            result = {"cmd_id": cmd["cmd_id"], "ok": True, "at": 1.5}
+            await mac.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
+            now = 0.02
+            mac.media(packet(2))
+            now = 0.03
+
+    mac.ws.send.side_effect = reply
+    asyncio.run(mac.live_act(["click 120 100"], step=step))
+    assert step.sent, step.error
+    assert step.client_at == 1.5
+    assert step.acknowledged_at == 0.01 < mac.ring.newest().t
+
+
+def test_activation_waits_for_late_capture_time(mac):
+    from types import SimpleNamespace
+
+    from freefall.server.dispatch import SessionBrain
+
+    async def run():
+        mac.media(packet(1))
+        frame = mac.ring.newest()
+        sink = SimpleNamespace(s=mac, last_input_seq=0, last_input_clock=(frame.t - 0.01, 0.5), open_receipt="open")
+        mac.capabilities.add("ax.query")
+        brain = SimpleNamespace(executor=sink, _stopping=lambda: False)
+        mac.request = AsyncMock(return_value={"open_state": "foreground"})
+        checking = asyncio.create_task(SessionBrain._activation_state(brain))
+        try:
+            await asyncio.sleep(0)
+            assert not mac.request.called
+            frame.meta.update(meta_received=True, captured=0.5)
+            mac.ring.notify()
+            await asyncio.sleep(0)
+            assert not mac.request.called
+            # The second frame has complete metadata, but no optional capture clock.
+            mac.media(packet(2))
+            mac.ring.newest().meta.update(meta_received=True)
+            mac.ring.notify()
+            assert await asyncio.wait_for(checking, 1) == "confirmed"
+            mac.request.assert_awaited_once()
+        finally:
+            checking.cancel()
+            await asyncio.gather(checking, return_exceptions=True)
+
+    asyncio.run(run())
+
+
 def test_live_step_without_owner_proof_keeps_risk_checks(mac):
     mac.owner = False
     mac.media(packet(1))
@@ -292,6 +352,34 @@ def test_socket_validation_never_decodes_full_pixels_on_loop(mac, monkeypatch):
     monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "load", checked_load)
     asyncio.run(mac.receive(msg))
     assert (mac.ring.newest().width, mac.ring.newest().height) == (1088, 704)
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_frame_age_includes_jpeg_validation(mac, monkeypatch, inline):
+    decoded = threading.Event()
+    validate = session._jpeg_size
+
+    def measured(payload):
+        size = validate(payload)
+        decoded.set()
+        return size
+
+    monkeypatch.setattr(mac.clock, "now", lambda: 0.325 if decoded.is_set() else 0.0)
+    monkeypatch.setattr(session, "_jpeg_size", measured)
+    msg = packet(1)
+    if inline:
+        mac.media(msg)
+    else:
+        asyncio.run(mac.receive(msg))
+    first = mac.ring.newest()
+    assert decoded.is_set() and first.t == 0.0
+    assert first.meta["client_ts"] == 1.0
+
+    # An identical JPEG is a new observation with its own receipt time.
+    asyncio.run(mac.receive(HEADER.pack(1, 2.0, 2) + msg[HEADER.size :]))
+    latest = mac.ring.newest()
+    assert latest.t == 0.325 and latest.jpeg == first.jpeg and not latest.changed
+    assert mac.ring.last_changed_t == first.t
 
 
 @pytest.mark.parametrize("boundary", ["stop", "hold"])
