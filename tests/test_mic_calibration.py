@@ -252,8 +252,13 @@ def test_cli(monkeypatch, tmp_path, capsys):
         "enroll_16k",
         lambda self, pcm: np.ones(speaker_embedding.DIM, dtype=np.float32) / np.sqrt(speaker_embedding.DIM),
     )
-    backend = speaker_profile.MemoryProfileBackend()
-    monkeypatch.setattr(speaker_profile, "KeychainProfileBackend", lambda: backend)
+    backends: dict[str, speaker_profile.MemoryProfileBackend] = {}
+
+    def make_backend(*, mic_uid=None):
+        acct = speaker_profile.speaker_account_for_mic(mic_uid)
+        return backends.setdefault(acct, speaker_profile.MemoryProfileBackend())
+
+    monkeypatch.setattr(speaker_profile, "KeychainProfileBackend", make_backend)
     orig = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda n: True if n == "sherpa_onnx" else orig(n))
 
@@ -264,7 +269,8 @@ def test_cli(monkeypatch, tmp_path, capsys):
     assert not run("status")["calibrated"]
     assert run("select", "--mic-uid", "usb", "--mic-name", "无线")["device_name"] == "无线"
     assert run("set-mode", "quiet")["sensitivity_mode"] == "quiet"
-    store = speaker_profile.MacSpeakerProfileStore()
+    store = speaker_profile.MacSpeakerProfileStore(mic_uid="usb")
+    other_store = speaker_profile.MacSpeakerProfileStore(mic_uid="builtin")
     for enabled in (False, True):
         if enabled:
             store.set_enabled(True, expected_model_sha256=speaker_embedding.MODEL_SHA256)
@@ -272,6 +278,7 @@ def test_cli(monkeypatch, tmp_path, capsys):
         result = run("calibrate", "--mic-uid", "usb", "--also-enroll-speaker")
         assert result["speaker_updated"] and result["calibrated"]
         assert store.load(expected_model_sha256=speaker_embedding.MODEL_SHA256).enabled == enabled
+        assert other_store.load(expected_model_sha256=speaker_embedding.MODEL_SHA256) is None
     assert run("status")["sensitivity_mode"] == "quiet"
     assert not run("delete", "--mic-uid", "usb")["calibrated"]
     assert run("report", "--days", "1", "--json") == []
@@ -291,11 +298,66 @@ def test_session(monkeypatch, tmp_path):
         for mode in ("nearfield", "auto"):
             await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
             try:
-                assert s.live.duplex.gate.profile.sensitivity_mode == mode
-                assert s.live.duplex.audio_eval.path.parent == tmp_path
+                ctrl = s.live.native_vad or s.live.duplex
+                assert ctrl.gate.profile.sensitivity_mode == mode
+                assert ctrl.audio_eval.path.parent == tmp_path
             finally:
                 await s.live_stop()
             store.path.write_text("{broken")
+
+    asyncio.run(run())
+
+
+def test_session_switches_speaker_lock_per_mic_uid(monkeypatch, tmp_path):
+    from freefall.server import session as server_session
+
+    backends: dict[str, speaker_profile.MemoryProfileBackend] = {}
+
+    def make_backend(*, mic_uid=None):
+        acct = speaker_profile.speaker_account_for_mic(mic_uid)
+        return backends.setdefault(acct, speaker_profile.MemoryProfileBackend())
+
+    monkeypatch.setattr(speaker_profile, "KeychainProfileBackend", make_backend)
+    monkeypatch.setattr(
+        server_session,
+        "_default_mac_speaker_store",
+        lambda mic_uid=None: (
+            speaker_profile.MacSpeakerProfileStore(mic_uid=mic_uid)
+            if mic_uid
+            else speaker_profile.MacSpeakerProfileStore()
+        ),
+    )
+    monkeypatch.setattr(speaker_embedding, "_sherpa", lambda: None)
+    monkeypatch.setattr(speaker_embedding, "models_ready", lambda root: True)
+    monkeypatch.setattr(Config, "api_key", lambda *args: "offline")
+
+    owner = np.ones(speaker_embedding.DIM, dtype=np.float32) / np.sqrt(speaker_embedding.DIM)
+    speaker_profile.MacSpeakerProfileStore(mic_uid="usb-lav").save_enrollment(
+        owner, model_sha256=speaker_embedding.MODEL_SHA256, enabled=True
+    )
+
+    async def run():
+        s = Client("success").session
+        s.owner = True
+        s.platform = "macos"
+        s.cfg.data_dir = str(tmp_path)
+        mic_store = MicProfileStore(tmp_path)
+
+        # Active mic has an enrolled & enabled voiceprint -> speaker lock active.
+        mic_store.select_mic("usb-lav", "DJI Wireless")
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
+        try:
+            assert s.live.speaker_lock.state.status == "idle"
+        finally:
+            await s.live_stop()
+
+        # Switching to an unenrolled built-in mic -> speaker lock cleanly disabled (zero false rejects).
+        mic_store.select_mic("BuiltInMicrophoneDevice", "MacBook Pro")
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
+        try:
+            assert s.live.speaker_lock.state.status == "disabled"
+        finally:
+            await s.live_stop()
 
     asyncio.run(run())
 

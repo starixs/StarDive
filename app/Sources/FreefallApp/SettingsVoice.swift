@@ -155,11 +155,13 @@ extension SettingsView {
                 state.selectMicrophoneProfile()
             }
         SpeakerProfileSection(controller: state.speakerProfile, calibration: state.micCalibration, expanded: $showSpeakerProfile,
-                              busy: voiceBusy, device: { state.chosenMicrophone })
+                              busy: voiceBusy, deviceName: preview ? nil : state.resolvedMicrophone?.name,
+                              device: { state.chosenMicrophone })
             .onAppear {
                 guard !preview else { return }
                 state.speakerProfile.changed = { [weak state] in state?.brainSettingsChanged() }
-                state.speakerProfile.refresh()
+                let device = state.resolvedMicrophone
+                state.speakerProfile.select(micUid: device?.uid ?? "default", deviceName: device?.name ?? "")
             }
         let isOfficial = RaixisAccount.isRaixisOnly(edition: state.edition)
         if !isOfficial {
@@ -409,6 +411,7 @@ private struct SpeakerProfileSection: View {
     @ObservedObject var calibration: MicCalibrationController
     @Binding var expanded: Bool
     let busy: Bool
+    let deviceName: String?
     let device: () -> UInt32?
     private var flow: SpeakerProfileFlow { controller.flow }
 
@@ -433,6 +436,10 @@ private struct SpeakerProfileSection: View {
         SeedCard(padding: 16) {
             DisclosureGroup(isExpanded: $expanded) {
                 VStack(alignment: .leading, spacing: 12) {
+                    if let deviceName, !deviceName.isEmpty {
+                        PreferenceHint(tr("当前麦克风：\(deviceName)。声纹按麦克风 UID 独立保存在本机钥匙串，切换麦克风不会互相干扰。",
+                                          "Active microphone: \(deviceName). Voiceprints are stored per microphone UID in this Mac’s Keychain so switching microphones will not reject your voice."))
+                    }
                     PreferenceHint(tr("默认关闭。开启后，连续语音仅响应你的声音，减少旁人交谈和电视外放的干扰。声纹模板仅存本机钥匙串，录入音频不上传。",
                                       "Off by default. Hands-free voice responds only to you, reducing interference from conversations and TV. The template stays in this Mac’s Keychain. Enrollment audio stays on this Mac."))
                     if busy {

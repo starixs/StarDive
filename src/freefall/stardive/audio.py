@@ -594,13 +594,13 @@ class _Receiver(Protocol):
 
 async def wait_for_qwen_session(
     ws: _Receiver, expected: str, timeout_s: float = 8, *, on_error: Callable[[object], None] | None = None
-) -> None:
+) -> dict[str, object]:
     """Only the expected acknowledgement opens the next stage of the uplink."""
     async with asyncio.timeout(timeout_s):
         while True:
             event = json.loads(await ws.recv())
             if event.get("type") == expected:
-                return
+                return event
             if event.get("type") == "error":
                 if on_error:
                     on_error(event.get("error"))
