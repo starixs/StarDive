@@ -1,15 +1,22 @@
 name: Publish Windows desktop EXE
+
 on:
   workflow_dispatch:
     inputs:
-      asset_id:
-        description: Signed EXE asset ID from the StarDive draft release
-        type: string
-        required: true
       sha256:
-        description: Independently verified installer SHA-256
+        description: Independently verified SHA-256 of StarDive-windows-x64.exe
         type: string
         required: true
+      asset_id:
+        description: Draft installer asset ID (optional, detected from the tag by default)
+        type: string
+        required: false
+        default: ""
+      release_notes:
+        description: Optional Markdown override for the release body
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -24,8 +31,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     environment: release
-    # GitHub restricts unpublished draft attachments to release editors.
-    # Keep the extra permission scoped to this protected tag job.
+    # GitHub restricts unpublished draft attachments and release publishing to
+    # release editors. Keep write scope limited to this protected tag job.
     permissions:
       contents: write
     env:
@@ -45,22 +52,72 @@ jobs:
           EXPECTED: ${{ inputs.sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ($env:GITHUB_REF_NAME -cnotmatch '^vwindows-(\d+\.\d+\.\d+)(?:-r[1-9]\d*)?$') { throw 'Invalid tag' }
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF_NAME -cnotmatch '^vwindows-(\d+\.\d+\.\d+)(?:-r[1-9]\d*)?$') {
+            throw "Invalid tag '$env:GITHUB_REF_NAME' (expected vwindows-X.Y.Z or vwindows-X.Y.Z-rN)"
+          }
           $version = $Matches[1]
-          if ($env:ASSET -notmatch '^[0-9]+$' -or $env:EXPECTED -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid asset or digest' }
+          $baseTag = "vwindows-$version"
+          $expected = $env:EXPECTED.Trim().ToLowerInvariant()
+          if ($expected -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid SHA-256 digest' }
+          $assetInput = ([string]$env:ASSET).Trim()
+          if ($assetInput -and $assetInput -cnotmatch '^[0-9]+$') { throw 'Invalid asset_id' }
+
+          $apiHeaders = @{
+            Authorization          = "Bearer $env:GH_TOKEN"
+            Accept                 = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          # The tag endpoint omits drafts. Check every page before accepting a unique match.
+          $releasesUri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases"
+          $drafts = @()
+          $page = 1
+          do {
+            $batch = Invoke-RestMethod -Headers $apiHeaders -Uri "$($releasesUri)?per_page=100&page=$page"
+            $drafts += @($batch | Where-Object {
+              $_.draft -and $_.tag_name -cin @($env:GITHUB_REF_NAME, $baseTag) -and
+                (!$assetInput -or $assetInput -in $_.assets.id)
+            })
+            $page++
+          } while ($batch.Count -eq 100)
+
+          # Prefer a retry's own draft, falling back to the base tag.
+          $current = @($drafts | Where-Object { $_.tag_name -ceq $env:GITHUB_REF_NAME })
+          if ($current.Count) { $drafts = $current }
+          if ($drafts.Count -ne 1) { throw "Expected one matching draft, found $($drafts.Count)" }
+          $draft = $drafts[0]
+          $assets = @($draft.assets | Where-Object { $_.name -ceq $env:INSTALLER })
+          if ($assets.Count -ne 1 -or ($assetInput -and $assetInput -cne [string]$assets[0].id)) {
+            throw "Expected one matching $env:INSTALLER on draft $($draft.id)"
+          }
+          $assetId = [long]$assets[0].id
           New-Item -ItemType Directory -Path dist | Out-Null
           $file = "dist/$env:INSTALLER"
-          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/octet-stream" }
+          $downloadHeaders = @{
+            Authorization          = "Bearer $env:GH_TOKEN"
+            Accept                 = 'application/octet-stream'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
           # Use the fixed GitHub API host. Never forward the token on redirects.
-          Invoke-WebRequest -Headers $headers -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/assets/$env:ASSET" -OutFile $file
+          Invoke-WebRequest -Headers $downloadHeaders -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/assets/$assetId" -OutFile $file
           $hash = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
-          if ($hash -ne $env:EXPECTED) { throw 'Digest mismatch' }
+          if ($hash -cne $expected) { throw "Digest mismatch: got $hash, expected $expected" }
           $s = Get-AuthenticodeSignature -LiteralPath $file
           if ($s.Status -ne 'Valid' -or !$s.TimeStamperCertificate -or
-              $s.SignerCertificate.GetNameInfo('SimpleName',$false) -cne $env:PUBLISHER) { throw 'Untrusted EXE' }
-          if ((Get-Item $file).VersionInfo.FileVersion -ne "$version.0") { throw 'Version mismatch' }
-          "$hash  $env:INSTALLER" | Set-Content dist/SHA256SUMS -Encoding ascii
+              $s.SignerCertificate.GetNameInfo('SimpleName', $false) -cne $env:PUBLISHER) {
+            throw 'Untrusted EXE'
+          }
+          $fileVersion = (Get-Item -LiteralPath $file).VersionInfo.FileVersion
+          if ($fileVersion -cne "$version.0") {
+            throw "Version mismatch: got '$fileVersion', expected '$version.0'"
+          }
+          $sumsPath = Join-Path (Get-Location) 'dist\SHA256SUMS'
+          [IO.File]::WriteAllText($sumsPath, "$hash  $env:INSTALLER" + [char]10, [Text.Encoding]::ASCII)
           "VERSION=$version" >> $env:GITHUB_ENV
+          "EXE_SHA256=$hash" >> $env:GITHUB_ENV
+          "ASSET_ID=$assetId" >> $env:GITHUB_ENV
+          "RELEASE_ID=$([long]$draft.id)" >> $env:GITHUB_ENV
+          "RELEASE_TAG=$($draft.tag_name)" >> $env:GITHUB_ENV
       - name: Install locked signing dependencies
         run: |
           python -m pip install --require-hashes --only-binary=:all: -r scripts/brain-lock-windows.txt
@@ -68,6 +125,7 @@ jobs:
         env:
           RELEASE_KEY_DATA: ${{ secrets.STARDIVE_RELEASE_KEY || secrets.SEEDDIVE_RELEASE_KEY }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $key = Join-Path $env:RUNNER_TEMP 'stardive-release.pk8.pem'
           try {
             if ($env:RELEASE_KEY_DATA -match 'BEGIN PRIVATE KEY') {
@@ -104,3 +162,82 @@ jobs:
                       or asset["name"] != os.environ["INSTALLER"] or asset["publisher"] != os.environ["PUBLISHER"]):
                   raise SystemExit("Public Windows feed differs from the approved release")
           '@ | python -
+      - name: Attach SHA256SUMS and publish Windows GitHub release (non-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $apiHeaders = @{
+            Authorization          = "Bearer $env:GH_TOKEN"
+            Accept                 = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $releaseUri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/$env:RELEASE_ID"
+          function Get-ApprovedDraft {
+            $release = Invoke-RestMethod -Headers $apiHeaders -Uri $releaseUri
+            if ($release.draft -ne $true -or $release.tag_name -cne $env:RELEASE_TAG) {
+              throw 'Release is already public or its tag changed'
+            }
+            $installer = @($release.assets | Where-Object { $_.name -ceq $env:INSTALLER })
+            if ($installer.Count -ne 1 -or [string]$installer[0].id -cne $env:ASSET_ID) {
+              throw 'Approved installer changed'
+            }
+            return $release
+          }
+
+          $rel = Get-ApprovedDraft
+          $body = ([string]$env:RELEASE_NOTES).Trim()
+          $notesFile = "docs/release-notes/$env:RELEASE_TAG.md"
+          if (!$body -and (Test-Path -LiteralPath $notesFile -PathType Leaf)) {
+            $body = ([string](Get-Content -LiteralPath $notesFile -Raw -Encoding utf8)).Trim()
+          }
+          if (!$body) {
+            $draftBody = ([string]$rel.body).Trim()
+            if ($draftBody -notmatch '^(Windows x64 signed desktop installer|Official signed Windows desktop installer)') {
+              $body = $draftBody
+            }
+          }
+          if (!$body) {
+            $ossUrl = "https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows/v$env:VERSION/$env:INSTALLER"
+            $body = @(
+              "## StarDive Windows $env:VERSION"
+              ''
+              "适用于 Windows 10 / 11 x64（需已安装 WebView2），安装包已通过 ``$env:PUBLISHER`` Authenticode 代码签名。"
+              ''
+              '### 下载与校验'
+              ''
+              "- **国内高速直链（阿里云 OSS）**：$ossUrl"
+              "- **GitHub 附件**：本页下方 ``$env:INSTALLER`` 与 ``SHA256SUMS``"
+              "- **SHA-256**：``$env:EXE_SHA256``"
+              ''
+              '### 版本说明'
+              ''
+              '官方版使用锐识账号登录，按积分计费。开源自编译版可使用自有 API Key 或本地模型，锐识登录可选。'
+            ) -join [char]10
+          }
+
+          foreach ($old in $rel.assets | Where-Object { $_.name -ceq 'SHA256SUMS' }) {
+            Invoke-RestMethod -Method Delete -Headers $apiHeaders -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/assets/$($old.id)" | Out-Null
+          }
+          $uploadUri = "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$env:RELEASE_ID/assets?name=SHA256SUMS"
+          $sums = Invoke-RestMethod -Method Post -Headers $apiHeaders -ContentType 'text/plain' -InFile 'dist/SHA256SUMS' -Uri $uploadUri
+          $checked = Get-ApprovedDraft
+          if ($sums.state -ne 'uploaded' -or $sums.id -notin $checked.assets.id -or $checked.body -cne $rel.body) {
+            throw 'Checksum upload failed or draft changed during upload'
+          }
+          $payload = @{
+            body        = $body
+            draft       = $false
+            prerelease  = $false
+            make_latest = 'false'
+          }
+          $bodyBytes = [Text.Encoding]::UTF8.GetBytes(($payload | ConvertTo-Json -Depth 4))
+          $published = Invoke-RestMethod -Method Patch -Headers $apiHeaders -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -Uri $releaseUri
+
+          @(
+            "### Windows Desktop Published ($env:RELEASE_TAG)"
+            "- GitHub Release (non-latest): $($published.html_url)"
+            "- China OSS Direct Download: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows/v$env:VERSION/$env:INSTALLER"
+            "- SHA-256: ``$env:EXE_SHA256``"
+          ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8

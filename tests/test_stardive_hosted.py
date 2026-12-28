@@ -405,11 +405,13 @@ def test_native_vad_tx_audio_4401_emits_error_stops_live_and_redacts_close_reaso
         with caplog.at_level("WARNING"):
             agent.feed_audio(_pcm24k_tone(200))
             async with asyncio.timeout(2):
-                while g.s.live is not None or not g.client.answers:
+                # live_stop detaches the agent before stream cleanup and the final client notification.
+                while g.s.live is not None or not g.client.answers or not g.client.states or g.client.states[-1]["on"]:
                     await asyncio.sleep(0.01)
 
         assert g.s.live is None
         assert g.client.states[-1]["on"] is False
+        assert "登录" in g.client.states[-1]["error"]
         assert any("登录" in ans for ans in g.client.answers)
         assert len(g.calls) == 1
         assert g.token not in caplog.text
