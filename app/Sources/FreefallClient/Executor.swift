@@ -486,6 +486,7 @@ public final class Executor {
         var attempt = 0
         while attempt < maxAttempts {
             if cancelled || isSecureInputEnabled() { return false }
+            if attempt > 0 && clock.now() > deadline { break }
             if let after = snapshot.readAfter(), after.utf16.count <= maxAfterLen {
                 let normAfter = Self.normalizeAXText(after)
                 if normAfter != normBefore, normAfter.contains(normText),
@@ -494,7 +495,7 @@ public final class Executor {
                 }
             }
             attempt += 1
-            if attempt >= maxAttempts || clock.now() >= deadline { break }
+            if attempt >= maxAttempts || clock.now() + Double(stepUs) / 1_000_000 > deadline { break }
             axTypeSleep(stepUs)
         }
         return false

@@ -411,6 +411,31 @@ struct VerificationLifecycleTests {
         #expect(readsC == 1 && sleepsC == 0, "Wall-clock budget must stop slow AX reads after a single attempt")
     }
 
+    @Test(arguments: [false, true])
+    func driveTypeDoesNotStartAnotherReadPastItsDeadline(oversleep: Bool) {
+        let manual = ManualClock()
+        let e = Executor(mode: .drive, poster: RecordingPoster(), clock: manual.clock)
+        e.frontmostPID = { 42 }
+        var reads = 0
+        var sleeps = 0
+        e.axTypeSleep = { _ in
+            sleeps += 1
+            manual.advance(seconds: oversleep ? 0.030 : 0.015)
+        }
+        e.readDriveFocusedText = { _ in
+            .init(before: "", readAfter: {
+                reads += 1
+                manual.advance(seconds: oversleep ? 0.040 : 0.048)
+                return nil
+            })
+        }
+        let out = e.execute(CommandParser.parse(#"type "sample""#)!.command!, mapping: nil)
+        #expect(out.ok)
+        #expect(out.observed["ax_result"] == nil)
+        #expect(reads == 1)
+        #expect(sleeps == (oversleep ? 1 : 0))
+    }
+
     @Test("FramePacer verification boundary does not arm for fence/replan frames and auto-expires after verificationWindow")
     func verificationBoundaryRespectsArmFlagAndAutoExpires() {
         var pacer = FramePacer(minInterval: 0.25)

@@ -3439,12 +3439,12 @@ class Brain:
         """Allow a client with a bound receipt to finish before speculative planning."""
         return False
 
-    async def _early_done(self) -> float | None:
+    async def _early_done(self, *, accept_frame: Callable[[Frame], bool] | None = None) -> float | None:
         """step_done about the whole task on the settled frame."""
         if self._frames_held_now():
             return None  # the newest frame may be stale; the turn waits for a fresh one
         frame = self.ring.newest()
-        if frame is None:
+        if frame is None or (accept_frame is not None and not accept_frame(frame)):
             return None
         if self._app_check():
             return 0.0
@@ -3474,7 +3474,12 @@ class Brain:
         need = max(threshold if threshold is not None else self.cfg.done_threshold, self.cfg.done_threshold)
         if (p is None or p < need) and not self._stopping() and not self._frames_held_now() and not self._app_check():
             latest = self.ring.newest()
-            if latest is not None and latest.seq > frame.seq and latest.jpeg != frame.jpeg:
+            if (
+                latest is not None
+                and latest.seq > frame.seq
+                and latest.jpeg != frame.jpeg
+                and (accept_frame is None or accept_frame(latest))
+            ):
                 if self._observing:
                     self._last_check_seq = latest.seq
                 latest_state = await self._app_state(latest, wait_s=self._app_state_wait_s)
