@@ -2,7 +2,7 @@ import Foundation
 
 /// Pure data and localized copy for the macOS Quick Guide, shared between
 /// Onboarding Step 3 and the standalone "Quick Guide" window so shortcuts,
-/// auto-pause timing, and mode-specific habits never drift.
+/// auto-pause timing, safety settings, and mode-specific habits never drift.
 public enum QuickGuide {
     public struct Input: Equatable, Sendable {
         public var usesPushToTalk: Bool
@@ -14,6 +14,10 @@ public enum QuickGuide {
         public var voiceShortcutNote: String?
         public var taskShortcutNote: String?
         public var openShortcutNote: String?
+        public var talkShortcutNote: String?
+        public var confirmRisky: Bool
+        public var directRealtimeActions: Bool
+        public var supportsLiveVoice: Bool
 
         public init(
             usesPushToTalk: Bool,
@@ -24,7 +28,11 @@ public enum QuickGuide {
             idlePauseMinutes: Int,
             voiceShortcutNote: String?,
             taskShortcutNote: String?,
-            openShortcutNote: String?
+            openShortcutNote: String?,
+            talkShortcutNote: String? = nil,
+            confirmRisky: Bool = true,
+            directRealtimeActions: Bool = false,
+            supportsLiveVoice: Bool = true
         ) {
             self.usesPushToTalk = usesPushToTalk
             self.voiceToggle = voiceToggle
@@ -35,6 +43,10 @@ public enum QuickGuide {
             self.voiceShortcutNote = voiceShortcutNote
             self.taskShortcutNote = taskShortcutNote
             self.openShortcutNote = openShortcutNote
+            self.talkShortcutNote = talkShortcutNote
+            self.confirmRisky = confirmRisky
+            self.directRealtimeActions = directRealtimeActions
+            self.supportsLiveVoice = supportsLiveVoice
         }
     }
 
@@ -44,19 +56,22 @@ public enum QuickGuide {
         public let badge: String
         public let title: String
         public let detail: String
+        public let spokenDetail: String
 
-        public init(id: String, symbol: String, badge: String, title: String, detail: String) {
+        public init(id: String, symbol: String, badge: String, title: String, detail: String, spokenDetail: String? = nil) {
             self.id = id
             self.symbol = symbol
             self.badge = badge
             self.title = title
             self.detail = detail
+            self.spokenDetail = spokenDetail ?? detail
         }
     }
 
     public struct ShortcutRow: Identifiable, Equatable, Sendable {
         public let id: String
         public let keycaps: [String]
+        public let spokenShortcut: String
         public let title: String
         public let detail: String
         public let warning: String?
@@ -65,6 +80,7 @@ public enum QuickGuide {
         public init(
             id: String,
             keycaps: [String],
+            spokenShortcut: String,
             title: String,
             detail: String,
             warning: String? = nil,
@@ -72,6 +88,7 @@ public enum QuickGuide {
         ) {
             self.id = id
             self.keycaps = keycaps
+            self.spokenShortcut = spokenShortcut
             self.title = title
             self.detail = detail
             self.warning = warning
@@ -83,27 +100,57 @@ public enum QuickGuide {
         public let id: String
         public let symbol: String
         public let text: String
+        public let spokenText: String
 
-        public init(id: String, symbol: String, text: String) {
+        public init(id: String, symbol: String, text: String, spokenText: String? = nil) {
             self.id = id
             self.symbol = symbol
             self.text = text
+            self.spokenText = spokenText ?? text
         }
     }
 
     public struct Snapshot: Equatable, Sendable {
         public let habits: [Habit]
         public let shortcuts: [ShortcutRow]
+        public let shortcutsWarning: String?
         public let tips: [Tip]
 
-        public init(habits: [Habit], shortcuts: [ShortcutRow], tips: [Tip]) {
+        public init(habits: [Habit], shortcuts: [ShortcutRow], shortcutsWarning: String? = nil, tips: [Tip]) {
             self.habits = habits
             self.shortcuts = shortcuts
+            self.shortcutsWarning = shortcutsWarning
             self.tips = tips
         }
     }
 
+    /// Spoken VoiceOver description of a shortcut without raw modifier symbols.
+    public static func spoken(_ shortcut: Shortcut?) -> String {
+        guard let shortcut else { return tr("未设置", "not set") }
+        guard SeedLanguage.chinese else { return shortcut.words }
+        let mods = shortcut.modifiers.sorted().map { m -> String in
+            switch m {
+            case .control: return "Control"
+            case .option: return "Option"
+            case .shift: return "Shift"
+            case .leftShift: return "左 Shift"
+            case .cmd: return "Command"
+            }
+        }
+        return (mods + [Shortcut.keyName(shortcut.keyCode)]).joined(separator: " 加 ")
+    }
+
+    /// Replaces visual shortcut glyph strings with VoiceOver-friendly words.
+    private static func spokenCopy(_ text: String, shortcuts: [Shortcut?]) -> String {
+        var result = text
+        for s in shortcuts.compactMap({ $0 }) {
+            result = result.replacingOccurrences(of: s.display, with: spoken(s))
+        }
+        return result
+    }
+
     public static func build(_ input: Input) -> Snapshot {
+        let activeShortcuts: [Shortcut?] = [input.voiceToggle, input.taskToggle, input.talk, input.open]
         let autoPauseZh = input.idlePauseMinutes > 0
             ? "（静默 \(input.idlePauseMinutes) 分钟后才自动暂停）"
             : "（当前已关闭静默自动暂停）"
@@ -113,20 +160,33 @@ public enum QuickGuide {
 
         let habits: [Habit]
         let shortcuts: [ShortcutRow]
+        let shortcutsWarning: String?
         let findTipText: String
 
         if input.usesPushToTalk {
             let openDisplay = input.open?.display
+            let sharedWarning: String? =
+                (input.talkShortcutNote != nil && input.talkShortcutNote == input.openShortcutNote)
+                ? input.talkShortcutNote : nil
+            shortcutsWarning = sharedWarning
+
+            let muteDetail: String = input.supportsLiveVoice
+                ? tr(
+                    "开启连续语音后会持续收音，不点静音就会一直开着\(autoPauseZh)。不说话或离开电脑前，请点小岛静音或连按两次 Esc 关闭收音。",
+                    "In live voice, the mic stays on until muted\(autoPauseEn). Mute on the island or press Esc twice before stepping away."
+                )
+                : tr(
+                    "按住说话只在按住 \(input.talk.display) 时收音，松开即停；若后续开启连续语音，不说话或离开电脑前请记得及时静音。",
+                    "Push to talk listens only while you hold \(input.talk.display). If you turn on live voice later, mute before stepping away."
+                )
+
             habits = [
                 Habit(
                     id: "mute-habit",
                     symbol: "mic.slash.fill",
                     badge: tr("必知", "Important"),
                     title: tr("不说话或离开，记得及时静音", "Mute when done or away"),
-                    detail: tr(
-                        "开启连续语音后会持续收音，不点静音就会一直开着\(autoPauseZh)。不说话或离开电脑前，请点小岛静音或连按两次 Esc 关闭收音。",
-                        "In live voice, the mic stays on until muted\(autoPauseEn). Mute on the island or press Esc twice before stepping away."
-                    )
+                    detail: muteDetail
                 ),
                 Habit(
                     id: "mouse-habit",
@@ -134,7 +194,7 @@ public enum QuickGuide {
                     badge: tr("防中断", "Hands off"),
                     title: tr("执行任务时，先别碰鼠标", "Hands off the mouse while running"),
                     detail: tr(
-                        "前台操作电脑时，移动鼠标或敲键盘会立刻触发安全接管，导致当前任务暂停中断。等待完成即可；想中途接手，动鼠标或连按两次 Esc。",
+                        "前台操作电脑时，移动鼠标或敲键盘会立刻触发安全接管，导致当前任务中断停止。等待完成即可；想中途接手，动鼠标或连按两次 Esc。",
                         "In Drive mode, moving the mouse or typing immediately interrupts the task and hands control back. Wait to finish, or move to take over."
                     )
                 ),
@@ -143,37 +203,53 @@ public enum QuickGuide {
                 ShortcutRow(
                     id: "talk",
                     keycaps: [input.talk.display],
+                    spokenShortcut: spoken(input.talk),
                     title: tr("按住说话", "Push to talk"),
                     detail: tr("按住说出指令，松开后自动识别并开始处理。", "Hold while speaking, then release to send your command."),
+                    warning: sharedWarning == nil ? input.talkShortcutNote : nil,
                     emphasized: true
                 ),
                 ShortcutRow(
                     id: "open",
                     keycaps: [openDisplay ?? tr("未设置", "Not set")],
+                    spokenShortcut: spoken(input.open),
                     title: tr("打开指令框", "Open command box"),
                     detail: tr("在任意应用上唤起灵动岛，可直接打字或查看状态。", "Summon the island from any app to type or check status."),
-                    warning: input.openShortcutNote
+                    warning: sharedWarning == nil ? input.openShortcutNote : nil
                 ),
                 ShortcutRow(
                     id: "emergency-stop",
                     keycaps: ["Esc", "Esc"],
+                    spokenShortcut: tr("连按两次 Esc", "press Esc twice"),
                     title: tr("紧急停止", "Emergency stop"),
                     detail: tr("连按两次 Esc，立即停止当前任务并关闭收音。", "Press Esc twice anytime to stop the task and listening.")
                 ),
             ]
             let wakeZh = openDisplay.map { "按 \($0) 或点菜单栏图标" } ?? "点菜单栏 StarDive 图标"
-            let wakeEn = openDisplay.map { "press \($0) or click StarDive in the menu bar" } ?? "click StarDive in the menu bar"
+            let wakeEn = openDisplay.map { "press \($0) or click the menu bar icon" } ?? "click the menu bar icon"
             findTipText = tr(
                 "平时小岛会自动收起不挡视线，随时\(wakeZh)唤起，拖动可调整位置。",
-                "The island hides when idle; \(wakeEn) to summon it, or drag to move."
+                "The island hides when idle—\(wakeEn) anytime, or drag to move."
             )
         } else {
             let voiceDisplay = input.voiceToggle?.display
             let taskDisplay = input.taskToggle?.display
+            let sharedWarning: String? =
+                (input.voiceShortcutNote != nil && input.voiceShortcutNote == input.taskShortcutNote)
+                ? input.voiceShortcutNote : nil
+            shortcutsWarning = sharedWarning
+
             let muteActionZh = voiceDisplay.map { "点小岛静音或按 \($0)" } ?? "点小岛右侧麦克风图标静音"
             let muteActionEn = voiceDisplay.map { "mute on the island or press \($0)" } ?? "click the island mic button"
             let stopActionZh = taskDisplay.map { "直接动鼠标或按 \($0) 停止。" } ?? "直接动鼠标即可立刻接手。"
             let stopActionEn = taskDisplay.map { "move the mouse or press \($0)." } ?? "move the mouse anytime."
+            let usesLeftShift = input.voiceToggle?.requiresEventTap == true || input.taskToggle?.requiresEventTap == true
+            let taskDetailZh = usesLeftShift
+                ? "立刻终止正在执行的操作，不改变麦克风开麦或静音状态（右 Shift 正常输入大写）。"
+                : "立刻终止正在执行的操作，不改变麦克风开麦或静音状态。"
+            let taskDetailEn = usesLeftShift
+                ? "Stops the active task without changing mic mute state. Right Shift still types capitals."
+                : "Stops the active task without changing mic mute state."
 
             habits = [
                 Habit(
@@ -192,7 +268,7 @@ public enum QuickGuide {
                     badge: tr("防中断", "Hands off"),
                     title: tr("执行任务时，先别碰鼠标", "Hands off the mouse while running"),
                     detail: tr(
-                        "前台操作电脑时，移动鼠标或敲键盘会立刻触发安全接管，导致当前任务暂停中断。等待完成即可；想自己接手，\(stopActionZh)",
+                        "前台操作电脑时，移动鼠标或敲键盘会立刻触发安全接管，导致当前任务中断停止。等待完成即可；想自己接手，\(stopActionZh)",
                         "In Drive mode, moving the mouse or typing immediately interrupts the task and hands control back. Wait to finish, or \(stopActionEn)"
                     )
                 ),
@@ -201,27 +277,27 @@ public enum QuickGuide {
                 ShortcutRow(
                     id: "voice-toggle",
                     keycaps: [voiceDisplay ?? tr("未设置", "Not set")],
+                    spokenShortcut: spoken(input.voiceToggle),
                     title: tr("唤醒小岛 / 开麦与静音", "Wake island / Mute & unmute"),
                     detail: tr(
                         "待命按一次唤起开麦；收音中按一次只关麦（不中断任务），也可点小岛右侧麦克风图标。",
                         "Wake and open the mic, or press again to mute without stopping a task."
                     ),
-                    warning: input.voiceShortcutNote,
-                    emphasized: true
+                    warning: sharedWarning == nil ? input.voiceShortcutNote : nil,
+                    emphasized: voiceDisplay != nil
                 ),
                 ShortcutRow(
                     id: "task-toggle",
                     keycaps: [taskDisplay ?? tr("未设置", "Not set")],
+                    spokenShortcut: spoken(input.taskToggle),
                     title: tr("仅停止当前任务", "Stop current task only"),
-                    detail: tr(
-                        "立刻终止正在执行的操作，不改变麦克风开麦或静音状态（右 Shift 正常输入大写）。",
-                        "Stops the active task without changing mic mute state. Right Shift still types capitals."
-                    ),
-                    warning: input.taskShortcutNote
+                    detail: tr(taskDetailZh, taskDetailEn),
+                    warning: sharedWarning == nil ? input.taskShortcutNote : nil
                 ),
                 ShortcutRow(
                     id: "end-turn",
                     keycaps: ["Esc", "Esc"],
+                    spokenShortcut: tr("连按两次 Esc", "press Esc twice"),
                     title: tr("结束本轮（停任务并关麦）", "End turn (stop task & mute)"),
                     detail: tr(
                         "连按两次 Esc，同时停止当前任务并关闭麦克风；任何时候都能一键兜底。",
@@ -230,25 +306,42 @@ public enum QuickGuide {
                 ),
             ]
             let wakeZh = voiceDisplay.map { "按 \($0) 或点菜单栏图标" } ?? "点菜单栏 StarDive 图标"
-            let wakeEn = voiceDisplay.map { "press \($0) or click StarDive in the menu bar" } ?? "click StarDive in the menu bar"
+            let wakeEn = voiceDisplay.map { "press \($0) or click the menu bar icon" } ?? "click the menu bar icon"
             findTipText = tr(
                 "静音后小岛 6 秒自动收起不挡视线，随时\(wakeZh)唤起，拖动可调整位置。",
-                "After muting, the island hides in 6s; \(wakeEn) to summon it, or drag to move."
+                "After muting, the island hides in 6s—\(wakeEn) anytime, or drag to move."
             )
         }
 
+        let confirmTipText: String
+        if input.directRealtimeActions {
+            confirmTipText = tr(
+                "当前本地直连模式会直接执行桌面动作，如需中途停止请动鼠标或连按两次 Esc。",
+                "Direct local mode acts immediately—move the mouse or press Esc twice to stop anytime."
+            )
+        } else if !input.confirmRisky {
+            confirmTipText = tr(
+                "当前已关闭敏感操作确认；可在「设置 → 安全」中重新开启付款、删除前确认。",
+                "Sensitive-action confirmation is currently off; re-enable it anytime in Settings > Safety."
+            )
+        } else {
+            confirmTipText = tr(
+                "涉及付款、删除等敏感操作前，StarDive 会在右上角先向你确认，口头回答后才执行。",
+                "Before spending money or deleting files, StarDive asks in the top-right card for spoken confirmation."
+            )
+        }
+
+        let finalHabits = habits.map {
+            Habit(id: $0.id, symbol: $0.symbol, badge: $0.badge, title: $0.title, detail: $0.detail,
+                  spokenDetail: spokenCopy($0.detail, shortcuts: activeShortcuts))
+        }
         let tips = [
-            Tip(id: "island-find", symbol: "menubar.rectangle", text: findTipText),
-            Tip(
-                id: "confirm-safe",
-                symbol: "checkmark.shield",
-                text: tr(
-                    "涉及付款、删除等敏感操作前，StarDive 会在右上角先向你确认，口头回答后才执行。",
-                    "Before spending money or deleting files, StarDive asks in the top-right card for spoken confirmation."
-                )
-            ),
+            Tip(id: "island-find", symbol: "menubar.rectangle", text: findTipText,
+                spokenText: spokenCopy(findTipText, shortcuts: activeShortcuts)),
+            Tip(id: "confirm-safe", symbol: "checkmark.shield", text: confirmTipText,
+                spokenText: spokenCopy(confirmTipText, shortcuts: activeShortcuts)),
         ]
 
-        return Snapshot(habits: habits, shortcuts: shortcuts, tips: tips)
+        return Snapshot(habits: finalHabits, shortcuts: shortcuts, shortcutsWarning: shortcutsWarning, tips: tips)
     }
 }

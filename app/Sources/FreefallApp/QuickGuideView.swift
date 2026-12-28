@@ -5,7 +5,9 @@ import SwiftUI
 
 extension AppState {
     var quickGuideInput: QuickGuide.Input {
-        QuickGuide.Input(
+        let supportsLive = !voiceKeptLocal && !voiceStaysLocal
+            && (edition == .official || usesUnifiedIsland || usesDoubaoLive || usesStarDive || realtimeOnWake != nil)
+        return QuickGuide.Input(
             usesPushToTalk: usesPushToTalkShortcut,
             voiceToggle: companion.voiceToggle,
             taskToggle: companion.taskToggle,
@@ -14,7 +16,11 @@ extension AppState {
             idlePauseMinutes: idlePauseMinutes,
             voiceShortcutNote: voiceShortcutNote,
             taskShortcutNote: taskShortcutNote,
-            openShortcutNote: openShortcutNote
+            openShortcutNote: openShortcutNote,
+            talkShortcutNote: shortcutNote,
+            confirmRisky: confirmRisky,
+            directRealtimeActions: directRealtimeActions,
+            supportsLiveVoice: supportsLive
         )
     }
 }
@@ -25,7 +31,7 @@ struct QuickGuideContent: View {
     let snapshot: QuickGuide.Snapshot
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 10) {
             habitsGrid
             shortcutsCard
             tipsCard
@@ -69,12 +75,12 @@ struct QuickGuideContent: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .accessibilityElement(children: .ignore)
-        .obLabel(tr("\(habit.badge)，\(habit.title)。\(habit.detail)", "\(habit.badge): \(habit.title). \(habit.detail)"))
+        .obLabel(tr("\(habit.badge)，\(habit.title)。\(habit.spokenDetail)", "\(habit.badge): \(habit.title). \(habit.spokenDetail)"))
     }
 
     private var shortcutsCard: some View {
         let heading = tr("常用快捷键", "Essential shortcuts")
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 7) {
             Text(heading)
                 .font(T.label)
                 .foregroundStyle(P.ink2)
@@ -88,14 +94,37 @@ struct QuickGuideContent: View {
                         if index > 0 { SeedInsetDivider(leading: 16) }
                         shortcutRow(row)
                     }
+                    if let warning = snapshot.shortcutsWarning {
+                        SeedInsetDivider(leading: 16)
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(P.hold)
+                                .accessibilityHidden(true)
+                            Text(warning)
+                                .font(T.caption)
+                                .foregroundStyle(P.hold)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .accessibilityElement(children: .ignore)
+                        .obLabel(warning)
+                    }
                 }
             }
         }
     }
 
     private func shortcutRow(_ row: QuickGuide.ShortcutRow) -> some View {
-        let keysSpoken = row.keycaps.joined(separator: " ")
         let warningSpoken = row.warning.map { " \($0)" } ?? ""
+        let keySpoken: String = {
+            if row.keycaps == [tr("未设置", "Not set")] {
+                return tr("未设置快捷键", "no shortcut set")
+            }
+            return tr("快捷键 \(row.spokenShortcut)", "shortcut \(row.spokenShortcut)")
+        }()
         return HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.title)
@@ -123,10 +152,10 @@ struct QuickGuideContent: View {
             .accessibilityHidden(true)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .accessibilityElement(children: .ignore)
-        .obLabel(tr("\(row.title)，快捷键 \(keysSpoken)。\(row.detail)\(warningSpoken)",
-                    "\(row.title), shortcut \(keysSpoken). \(row.detail)\(warningSpoken)"))
+        .obLabel(tr("\(row.title)，\(keySpoken)。\(row.detail)\(warningSpoken)",
+                    "\(row.title), \(keySpoken). \(row.detail)\(warningSpoken)"))
     }
 
     private var tipsCard: some View {
@@ -148,7 +177,7 @@ struct QuickGuideContent: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityElement(children: .ignore)
-                    .obLabel(tip.text)
+                    .obLabel(tip.spokenText)
                 }
             }
         }
@@ -163,73 +192,84 @@ struct QuickGuideWindowView: View {
     var dismiss: () -> Void
     var openShortcuts: () -> Void
 
-    static let size = CGSize(width: 720, height: 616)
+    static let size = CGSize(width: 720, height: 624)
 
     var body: some View {
         let heading = tr("使用指南", "Quick guide")
         let subtitle = tr("核心习惯、快捷键与日常使用提醒", "Key habits, shortcuts, and everyday tips")
-        VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 10) {
-                SeedMark(size: 24)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(heading)
-                        .font(.system(size: 20, weight: .semibold))
-                        .tracking(-0.3)
-                        .foregroundStyle(P.ink)
-                        .obLabel(heading)
-                        .accessibilityAddTraits(.isHeader)
-                    Text(subtitle)
-                        .font(T.callout)
-                        .foregroundStyle(P.ink2)
+        ZStack {
+            VStack(spacing: 0) {
+                HStack(alignment: .center, spacing: 10) {
+                    SeedMark(size: 24)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(heading)
+                            .font(.system(size: 20, weight: .semibold))
+                            .tracking(-0.3)
+                            .foregroundStyle(P.ink)
+                            .obLabel(heading)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(subtitle)
+                            .font(T.callout)
+                            .foregroundStyle(P.ink2)
+                    }
+                    Spacer()
                 }
-                Spacer()
-            }
-            .padding(.horizontal, 40)
-            .padding(.top, 36)
-            .padding(.bottom, 14)
+                .padding(.horizontal, 40)
+                .padding(.top, 36)
+                .padding(.bottom, 14)
 
-            SeedInsetDivider()
+                SeedInsetDivider()
 
-            scrolling {
-                QuickGuideContent(snapshot: QuickGuide.build(state.quickGuideInput))
-                    .padding(.horizontal, 40)
-                    .padding(.top, 14)
-                    .padding(.bottom, 12)
-            }
-
-            SeedInsetDivider()
-
-            HStack(spacing: 12) {
-                Button {
-                    openShortcuts()
-                } label: {
-                    Label(tr("自定义快捷键…", "Customize shortcuts…"), systemImage: "command")
-                        .labelStyle(.titleAndIcon)
+                scrolling {
+                    QuickGuideContent(snapshot: QuickGuide.build(state.quickGuideInput))
+                        .padding(.horizontal, 40)
+                        .padding(.top, 12)
+                        .padding(.bottom, 10)
                 }
-                .buttonStyle(SetupTextButton(accent: true))
-                .obControl(
-                    tr("自定义快捷键", "Customize shortcuts"),
-                    hint: tr("在设置中修改收音和任务快捷键。", "Open Settings to change voice and task shortcuts.")
-                )
 
-                Spacer()
+                SeedInsetDivider()
 
-                Button {
-                    dismiss()
-                } label: {
-                    Text(tr("我知道了", "Got it"))
-                        .frame(minWidth: 72)
+                HStack(spacing: 12) {
+                    Button {
+                        openShortcuts()
+                    } label: {
+                        Label(tr("自定义快捷键…", "Customize shortcuts…"), systemImage: "command")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .buttonStyle(SetupTextButton(accent: true))
+                    .obControl(
+                        tr("自定义快捷键", "Customize shortcuts"),
+                        hint: tr("在设置中自定义快捷键。", "Open Settings to customize shortcuts.")
+                    )
+
+                    Spacer()
+
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text(tr("我知道了", "Got it"))
+                            .frame(minWidth: 72)
+                    }
+                    .buttonStyle(SetupPrimaryButton(large: true))
+                    .keyboardShortcut(.defaultAction)
+                    .obControl(
+                        tr("我知道了", "Got it"),
+                        hint: tr("关闭使用指南窗口，也可按回车或 Esc。", "Closes the quick guide window. Return or Esc also closes it.")
+                    )
                 }
-                .buttonStyle(SetupPrimaryButton(large: true))
-                .keyboardShortcut(.defaultAction)
-                .obControl(
-                    tr("我知道了", "Got it"),
-                    hint: tr("关闭使用指南窗口，也可按回车或 Esc。", "Closes the quick guide window. Return or Esc also closes it.")
-                )
+                .padding(.horizontal, 40)
+                .padding(.vertical, 14)
             }
-            .padding(.horizontal, 40)
-            .padding(.vertical, 14)
+
+            // Guarantees Esc closes the window via performKeyEquivalent even when
+            // no SwiftUI control holds keyboard focus.
+            Button("") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+                .buttonStyle(.plain)
+                .frame(width: 0, height: 0)
+                .opacity(0)
+                .accessibilityHidden(true)
         }
         .frame(width: Self.size.width)
         .frame(minHeight: Self.size.height, maxHeight: isStatic ? nil : Self.size.height)

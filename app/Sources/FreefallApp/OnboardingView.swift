@@ -54,7 +54,7 @@ struct OnboardingView: View {
             perms.poll(state)
             mic.refresh()
             apps = SettingsView.appChoices(state.privateApp)
-            if state.edition.supportsChatGPTPlan && flow.step == .share && state.useChatGPTPlan { state.checkChatGPTPlan() }
+            if state.edition.supportsChatGPTPlan && flow.step != .agent && state.useChatGPTPlan { state.checkChatGPTPlan() }
             if grantedCount == 3 { state.reportActivationFunnel("permissions_granted") }
             remember(flow.step)
         }
@@ -65,6 +65,12 @@ struct OnboardingView: View {
         .onChange(of: perms.grants?.microphone) { _, _ in
             guard !isStatic else { return }
             mic.refresh()
+        }
+        .onChange(of: perms.grants) { _, newGrants in
+            guard !isStatic, let newGrants else { return }
+            if newGrants.accessibility && (state.voiceShortcutNote != nil || state.taskShortcutNote != nil) {
+                state.shortcutsChanged?()
+            }
         }
         .onChange(of: grantedCount) { _, count in
             guard !isStatic, count == 3 else { return }
@@ -112,7 +118,7 @@ struct OnboardingView: View {
         guard primaryEnabled else { return flow }
         if flow.step == .share {
             state.dismissPermissionGuide()
-            state.acceptDisclosure()
+            state.acceptDisclosure(connectIfNeeded: false)
         }
         return move { $0.next(facts) }
     }
@@ -150,7 +156,9 @@ struct OnboardingView: View {
     }
 
     var primaryEnabled: Bool {
-        modelReady && (flow.step == .agent || state.captureMode != .app || state.sharedApp != nil)
+        modelReady
+            && (flow.step == .agent || state.captureMode != .app || state.sharedApp != nil)
+            && (flow.step != .practice || flow.canFinish(facts))
     }
 
     var primaryHint: String {
@@ -268,9 +276,6 @@ struct OnboardingView: View {
     }
 
     var footerNote: String? {
-        if flow.step == .practice {
-            return tr("随时可从菜单栏或小岛菜单重新查看", "Reopen anytime from the menu bar or island menu")
-        }
         if flow.step == .agent {
             if state.usesRaixis {
                 switch state.raixisStatus {
@@ -290,7 +295,15 @@ struct OnboardingView: View {
                 ? tr("请返回登录锐识账号", "Go back to sign in with Raixis")
                 : tr("请返回检查模型和密钥", "Go back to check your model and key")
         }
-        if !primaryEnabled { return tr("请先选择共享应用", "Choose an app to share") }
+        if state.captureMode == .app && state.sharedApp == nil {
+            return tr("请先选择共享应用", "Choose an app to share")
+        }
+        if flow.step == .practice {
+            if !flow.canFinish(facts) {
+                return tr("共享范围或模型已变化，请返回上一步重新确认", "Sharing scope or model changed—go back to review and confirm")
+            }
+            return tr("随时可从菜单栏或小岛菜单重新查看", "Reopen anytime from the menu bar or island menu")
+        }
         if (state.usesDoubaoLive || state.hostedStarDive) && state.automaticIslandVoice && grantedCount == 3 {
             if let key = state.workingPrimaryVoiceShortcut {
                 return tr("按 \(key.display) 唤醒并开麦，直接说话。", "Press \(key.display) to wake and start talking.")

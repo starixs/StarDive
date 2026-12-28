@@ -96,6 +96,16 @@ enum OnboardingRender {
             s.provider = "OpenAI"
             s.model = "gpt-6-luna"
             s.liveProvider = LiveProviders.appDefault
+            s.keyIsSaved = { $0 == "OPENAI_API_KEY" }
+        },
+        Shot(name: "3-guide-warning", step: .practice, grants: [false, true, true]) { s in
+            s.provider = Bailian.name
+            s.model = BrainLaunch.provider(named: Bailian.name).defaultModel
+            s.liveProvider = LiveProviders.qwenDirect
+            let permNote = tr("需要开启「辅助功能」权限，左 Shift 全局快捷键才能生效。",
+                              "Grant Accessibility permission to enable Left Shift global shortcuts.")
+            s.voiceShortcutNote = permNote
+            s.taskShortcutNote = permNote
         },
         Shot(name: "1-offline", step: .agent) { $0.provider = "Demo" },
     ]
@@ -118,6 +128,10 @@ enum OnboardingRender {
         s.voiceLocal = false
         s.confirmRisky = true
         s.demo = .idle
+        s.voiceShortcutNote = nil
+        s.taskShortcutNote = nil
+        s.openShortcutNote = nil
+        s.shortcutNote = nil
         s.consent = Disclosure.Consent(accepted: Set(s.recipients(includeLive: false)))
     }
 
@@ -160,8 +174,9 @@ enum OnboardingRender {
                 if state.edition == .official && shot.step == .agent {
                     state.raixisStatus = .signedOut
                 } else {
-                    shot.setup(state)
                     if shot.step != .agent { state.keyIsSaved = { $0 == Doubao.key || $0 == Bailian.key } }
+                    shot.setup(state)
+                    if shot.step == .practice { state.acceptDisclosure(connectIfNeeded: false) }
                 }
                 let view = OnboardingView(state: state, flow: .walked(to: shot.step),
                                           previewGrants: shot.grants, speechPreview: shot.speech,

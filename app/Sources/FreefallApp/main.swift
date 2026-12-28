@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var taskHotkey: Hotkey?
     private let shortcutTap = GlobalShortcutTap()
     private var shortcutActivationObserver: NSObjectProtocol?
+    private var guideCloseObserver: NSObjectProtocol?
     private var indicatorObserver: AnyCancellable?
     private var sleepLockMonitor: SystemSleepLockMonitor?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
@@ -693,6 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.cancelLiveStart()
         if !state.canStop { island.send(.dismiss) }
         if !resumePermissions, let w = windows[name] {
+            if w.isMiniaturized { w.deminiaturize(nil) }
             w.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -714,6 +716,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated {
                     guard let self, !self.state.disclosureAccepted else { return }
                     self.state.wantsLive = false
+                }
+            }
+        } else if name == "guide" {
+            if let obs = guideCloseObserver {
+                NotificationCenter.default.removeObserver(obs)
+                guideCloseObserver = nil
+            }
+            guideCloseObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: w, queue: .main
+            ) { [weak self, weak w] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let obs = self.guideCloseObserver {
+                        NotificationCenter.default.removeObserver(obs)
+                        self.guideCloseObserver = nil
+                    }
+                    if let w, self.windows["guide"] === w {
+                        self.windows["guide"] = nil
+                    }
                 }
             }
         }
