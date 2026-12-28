@@ -311,6 +311,56 @@ function flushMicrotasks() {
     assert.equal(afterStatus?.micProfile, HASH_DEFAULT, "queued mic switch must execute after mutating op completes");
   }
 
+  // A pending calibration save must not reselect the previous default microphone.
+  {
+    let selected = {id: WASAPI_DEFAULT, name: "Desk A"};
+    const listeners = [], reads = [];
+    let finish, writingFor;
+    const processor = {connect() {}, disconnect() {}};
+    const track = {label: "Desk A", stop() {}};
+    const h = createSettingsHarness({
+      nativeDevicesImpl: async () => [{...selected, isDefault: true, selected: true}],
+      mediaDevicesImpl: {
+        enumerateDevices: async () => [],
+        getUserMedia: async () => ({getAudioTracks: () => [track], getTracks: () => [track]}),
+        addEventListener(name, f) { if (name === "devicechange") listeners.push(f); },
+      },
+      requestImpl: async req => {
+        if (req.op === "mic_profile" && req.action === "calibrate") {
+          writingFor = [req.micProfile, req.updateSpeaker];
+          return new Promise(resolve => { finish = resolve; });
+        }
+        if (req.op === "voice_profile") reads.push(req.micProfile);
+        return {micUid: req.micProfile, modelReady: true};
+      },
+    });
+    h.sandbox.AudioContext = class {
+      sampleRate = 24000;
+      async resume() {}
+      async close() {}
+      createMediaStreamSource() { return {connect() {}, disconnect() {}}; }
+      createScriptProcessor() { return processor; }
+    };
+    h.navButtons[1].click();
+    h.ids.tabs.children[1].click();
+    await flushMicrotasks();
+    h.ids.micSync.checked = true;
+    h.ids.micCalibrate.click();
+    await flushMicrotasks();
+    assert.equal(typeof processor.onaudioprocess, "function");
+    processor.onaudioprocess({inputBuffer: {getChannelData: () => new Float32Array(13 * 24000)}});
+    assert.ok(finish);
+    assert.deepEqual(writingFor, [HASH_DEFAULT, true]);
+    selected = {id: WASAPI_USB, name: "Desk B"};
+    for (const f of listeners) await f();
+    await flushMicrotasks();
+    assert.equal(reads.at(-1), HASH_USB);
+    finish({calibrated: true});
+    await flushMicrotasks();
+    assert.equal(reads.at(-1), HASH_USB);
+    assert.match(h.ids.voiceMicHint.textContent, /Desk B/);
+  }
+
   // 3. Single-shot voice dictation passes canonical WASAPI micProfile to request("voice", ...).
   {
     const voiceReqs = [];

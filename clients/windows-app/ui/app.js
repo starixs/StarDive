@@ -658,6 +658,7 @@ function voiceProfile(hooks={}){
     refresh:selected=>{reset();if(selected)return change("status");},
     select,
     micUid:()=>micUid,
+    refreshMic:uid=>{if(uid===micUid)return change("status");},
     openWizard,
     setEnabled,
     isEnabled,
@@ -762,7 +763,7 @@ function micCalibration(p,voiceCtrl){
     }catch(e){result.textContent=String(e);}
     finally{
       writing=false;$("micSync").checked=false;render();
-      if(options.updateSpeaker)voiceCtrl.select(key,name,{force:true});
+      if(options.updateSpeaker)voiceCtrl.refreshMic(key);
       refresh();
     }
   }
