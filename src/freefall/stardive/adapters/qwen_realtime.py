@@ -18,7 +18,7 @@ import time
 import weakref
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import AsyncIterator, Callable
+from typing import AsyncIterator, Awaitable, Callable
 
 import certifi
 from websockets.asyncio.client import ClientConnection
@@ -359,18 +359,119 @@ def _authorize(base: str, model: str, token: str) -> None:
         raise HostedError("当前锐识账号未开通千问实时语音。", status_code=403)
 
 
-def _session_update(prompt: str) -> str:
-    return json.dumps(
-        {
-            "type": "session.update",
-            "session": {
-                "modalities": ["text"],
-                "instructions": prompt,
-                "input_audio_format": "pcm16",
-                "turn_detection": None,
-            },
-        }
+NATIVE_VAD_TYPES = ("semantic_vad_ec", "semantic_vad", "server_vad")
+NATIVE_ASR_CONFIG: dict[str, str] = {"model": "qwen3-asr-flash-realtime"}
+
+
+def normalize_native_vad(value: str | bool | None) -> str | None:
+    """Normalize a native VAD selector to a DashScope turn_detection type or None (manual)."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        return "semantic_vad_ec"
+    raw = str(value).strip().lower()
+    if raw in ("", "0", "off", "false", "no", "manual", "none"):
+        return None
+    if raw in ("1", "on", "true", "yes", "semantic_vad_ec", "ec"):
+        return "semantic_vad_ec"
+    if raw == "semantic_vad":
+        return "semantic_vad"
+    if raw == "server_vad":
+        return "server_vad"
+    return "semantic_vad_ec"
+
+
+def _vad_candidates(
+    vad_type: str,
+    *,
+    enable_transcription: bool,
+) -> list[tuple[dict[str, object], dict[str, object] | None]]:
+    """Ordered fallback ladder from requested semantic VAD down to server_vad."""
+    if vad_type == "semantic_vad_ec":
+        vads: tuple[dict[str, object], ...] = (
+            {"type": "semantic_vad_ec"},
+            {"type": "semantic_vad"},
+            {"type": "server_vad", "silence_duration_ms": 800},
+        )
+    elif vad_type == "semantic_vad":
+        vads = (
+            {"type": "semantic_vad"},
+            {"type": "server_vad", "silence_duration_ms": 800},
+        )
+    else:
+        vads = ({"type": "server_vad", "silence_duration_ms": 800},)
+    out: list[tuple[dict[str, object], dict[str, object] | None]] = []
+    for vad in vads:
+        if enable_transcription:
+            out.append((vad, dict(NATIVE_ASR_CONFIG)))
+        out.append((vad, None))
+    return out
+
+
+class _SessionParamRejected(RuntimeError):
+    """Non-fatal server error rejecting a session.update parameter combination."""
+
+
+def _is_session_param_rejection(error: object) -> bool:
+    """Return True only when an error clearly indicates unsupported session parameters."""
+    if fatal_telemetry_status(error) is not None:
+        return False
+    code = _extract_error_code(error).lower()
+    if _refusal_status(code) is not None:
+        return False
+    msg = str(error.get("message") or "").lower() if isinstance(error, dict) else ""
+    combined = f"{code} {msg}"
+    if any(
+        k in combined
+        for k in (
+            "rate_limit",
+            "ratelimit",
+            "throttl",
+            "429",
+            "too_many",
+            "internal",
+            "server_error",
+            "service_unavailable",
+            "500",
+            "502",
+            "503",
+            "504",
+        )
+    ):
+        return False
+    return any(
+        k in combined
+        for k in (
+            "invalidparameter",
+            "invalid_parameter",
+            "invalid_request",
+            "invalid_value",
+            "bad_request",
+            "unsupported",
+            "unknown_parameter",
+            "turn_detection",
+            "semantic_vad",
+            "input_audio_transcription",
+            "400",
+        )
     )
+
+
+def _session_update(
+    prompt: str,
+    *,
+    turn_detection: dict[str, object] | None = None,
+    input_audio_transcription: dict[str, object] | None = None,
+) -> str:
+    session: dict[str, object] = {
+        "modalities": ["text"],
+        "instructions": prompt,
+        "input_audio_format": "pcm16",
+        "turn_detection": turn_detection,
+    }
+    if input_audio_transcription is not None:
+        session["input_audio_transcription"] = input_audio_transcription
+    return json.dumps({"type": "session.update", "session": session})
 
 
 @dataclass(frozen=True)
@@ -459,6 +560,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._ws: ClientConnection | _ObservedSocket | None = None
         self._system_prompt = ""
         self._acked_system_prompt: str | None = ""
+        self._acked_turn_detection: dict[str, object] | None = None
+        self._acked_transcription: dict[str, object] | None = None
+        self._resolved_vad_for: tuple[str, bool] | None = None
+        self._resolved_vad_cfg: dict[str, object] | None = None
+        self._resolved_asr_cfg: dict[str, object] | None = None
+        self.active_vad_type: str | None = None
         self._sent_any_audio = False
         self._ws_turn_items: list[_WsTurn] = []
         self._goal_item_id: str | None = None
@@ -467,6 +574,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._goal_pinned_text: str = ""
         self._active_voice_goal: str = ""
         self._pinned_voice_pcm: bytes = b""
+        self._pinned_voice_transcript: str = ""
         self._active_voice_source_in_window: bool = False
         self._goal_context: weakref.ref[ContextManager] | None = None
         self._goal_step: int = 0
@@ -478,6 +586,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     def _clear_voice_goal(self) -> None:
         self._active_voice_goal = ""
         self._pinned_voice_pcm = b""
+        self._pinned_voice_transcript = ""
         self._active_voice_source_in_window = False
         self._goal_pinned_text = ""
         self._goal_context = None
@@ -486,7 +595,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     @property
     def has_pinned_voice_goal(self) -> bool:
         return bool(
-            self._pinned_voice_pcm or self._pinned_audio_item_id or any(t.is_voice_source for t in self._ws_turn_items)
+            self._pinned_voice_pcm
+            or self._pinned_voice_transcript
+            or self._pinned_audio_item_id
+            or any(t.is_voice_source for t in self._ws_turn_items)
         )
 
     def retire_active_goal(self) -> None:
@@ -503,6 +615,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     def _reset_socket_state(self, *, preserve_goal: bool = False) -> None:
         self._sent_any_audio = False
         self._acked_system_prompt = None
+        self._acked_turn_detection = None
+        self._acked_transcription = None
         self._ws_turn_items.clear()
         self._goal_item_id = None
         self._pinned_audio_item_id = None
@@ -518,14 +632,85 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if self._ws is None:
                 await self._open_session(system_prompt)
                 return
-            if not self._prestreamed and self._acked_system_prompt != self._system_prompt:
-                if not await self._sync_system_prompt_locked(self._ws, preserve_goal=True):
+            if not self._prestreamed and (
+                self._acked_system_prompt != self._system_prompt or self._acked_turn_detection is not None
+            ):
+                if not await self._sync_session_config_locked(
+                    self._ws,
+                    prompt=self._system_prompt,
+                    turn_detection=None,
+                    transcription=None,
+                    preserve_goal=True,
+                ):
                     await self._open_session(self._system_prompt)
 
-    async def _open_session(self, system_prompt: str) -> None:
+    async def open_native_vad(
+        self,
+        system_prompt: str,
+        *,
+        vad_type: str = "semantic_vad_ec",
+        enable_transcription: bool = True,
+    ) -> None:
+        """Open (or reconfigure an idle warm socket) for DashScope native VAD streaming."""
+        norm_vad = normalize_native_vad(vad_type) or "semantic_vad_ec"
+        async with self._session_lock:
+            self._system_prompt = system_prompt
+            if self._ws is None:
+                await self._open_session(system_prompt, vad_type=norm_vad, enable_transcription=enable_transcription)
+                return
+            if self._prestreamed:
+                with suppress(Exception):
+                    await self.clear_live_audio()
+            if self._ws is None:
+                await self._open_session(system_prompt, vad_type=norm_vad, enable_transcription=enable_transcription)
+                return
+            target_candidates = self._native_vad_candidates(norm_vad, enable_transcription=enable_transcription)
+            want_vad, want_asr = target_candidates[0]
+            if (
+                self._acked_system_prompt == system_prompt
+                and self._acked_turn_detection == want_vad
+                and self._acked_transcription == want_asr
+            ):
+                return
+            ok = await self._negotiate_native_vad_locked(
+                self._ws,
+                prompt=system_prompt,
+                vad_type=norm_vad,
+                enable_transcription=enable_transcription,
+                preserve_goal=True,
+                timeout_s=5.0,
+            )
+            if not ok:
+                await self._open_session(system_prompt, vad_type=norm_vad, enable_transcription=enable_transcription)
+
+    def _native_vad_candidates(
+        self, vad_type: str, *, enable_transcription: bool
+    ) -> list[tuple[dict[str, object], dict[str, object] | None]]:
+        all_candidates = _vad_candidates(vad_type, enable_transcription=enable_transcription)
+        key = (vad_type, bool(enable_transcription))
+        if self._resolved_vad_for == key and self._resolved_vad_cfg is not None:
+            preferred = (dict(self._resolved_vad_cfg), dict(self._resolved_asr_cfg) if self._resolved_asr_cfg else None)
+            rest = [c for c in all_candidates if c != preferred]
+            return [preferred, *rest]
+        return all_candidates
+
+    async def _open_session(
+        self,
+        system_prompt: str,
+        *,
+        vad_type: str | None = None,
+        enable_transcription: bool = False,
+    ) -> None:
         self._reset_socket_state(preserve_goal=True)
         try:
-            await self._connect(system_prompt)
+            if vad_type is None:
+                await self._connect(system_prompt)
+            else:
+                await self._connect_native_vad(
+                    system_prompt,
+                    vad_type=vad_type,
+                    enable_transcription=enable_transcription,
+                )
             if self._ws is not None and self._acked_system_prompt is None:
                 # Subclasses overriding _connect() publish a ready socket directly.
                 self._system_prompt = system_prompt
@@ -554,20 +739,81 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     async def _ws_send(self, ws: ClientConnection | _ObservedSocket, raw: str | bytes) -> None:
         await ws_send_bounded(ws, raw, timeout_s=self._send_timeout_s)
 
-    async def _sync_system_prompt_locked(
+    async def _send_and_ack_session_update(
+        self,
+        ws: ClientConnection | _ObservedSocket,
+        prompt: str,
+        *,
+        turn_detection: dict[str, object] | None,
+        transcription: dict[str, object] | None,
+        timeout_s: float = 8.0,
+        reject_nonfatal_error: bool = False,
+    ) -> None:
+        def check(error: object) -> None:
+            if self.hosted_session is not None:
+                _check_error(error, "handshake")
+            if reject_nonfatal_error and _is_session_param_rejection(error):
+                raise _SessionParamRejected(_extract_error_code(error))
+
+        await self._ws_send(
+            ws,
+            _session_update(prompt, turn_detection=turn_detection, input_audio_transcription=transcription),
+        )
+        ev = await wait_for_qwen_session(ws, "session.updated", timeout_s, on_error=check)
+        if turn_detection is not None and isinstance(ev, dict):
+            sess = ev.get("session")
+            if isinstance(sess, dict) and "turn_detection" in sess and sess["turn_detection"] is None:
+                if reject_nonfatal_error:
+                    raise _SessionParamRejected("turn_detection_disabled")
+                raise RuntimeError("QwenRealtime handshake did not enable turn_detection")
+
+    async def _negotiate_native_vad_locked(
         self,
         ws: ClientConnection | _ObservedSocket,
         *,
-        preserve_goal: bool = False,
+        prompt: str,
+        vad_type: str,
+        enable_transcription: bool,
+        preserve_goal: bool = True,
+        timeout_s: float = 8.0,
     ) -> bool:
-        """Flush a deferred session.update while holding _session_lock on an idle socket."""
-        while self._ws is ws and not self._prestreamed and self._acked_system_prompt != self._system_prompt:
-            prompt = self._system_prompt
+        candidates = self._native_vad_candidates(vad_type, enable_transcription=enable_transcription)
+        last_reject: Exception | None = None
+        for idx, (vad_cfg, asr_cfg) in enumerate(candidates):
+            is_last = idx == len(candidates) - 1
             try:
-                await self._ws_send(ws, _session_update(prompt))
-                await wait_for_qwen_session(ws, "session.updated", 5)
-                if self._ws is ws:
+                await self._send_and_ack_session_update(
+                    ws,
+                    prompt,
+                    turn_detection=vad_cfg,
+                    transcription=asr_cfg,
+                    timeout_s=timeout_s,
+                    reject_nonfatal_error=not is_last,
+                )
+                if self._ws is ws or self._handshake_ws is ws:
                     self._acked_system_prompt = prompt
+                    self._acked_turn_detection = dict(vad_cfg)
+                    self._acked_transcription = dict(asr_cfg) if asr_cfg else None
+                    self._resolved_vad_for = (vad_type, bool(enable_transcription))
+                    self._resolved_vad_cfg = dict(vad_cfg)
+                    self._resolved_asr_cfg = dict(asr_cfg) if asr_cfg else None
+                    self.active_vad_type = str(vad_cfg.get("type") or vad_type)
+                    _log.info(
+                        "qwen_native_vad_configured vad=%s transcription=%s",
+                        self.active_vad_type,
+                        bool(asr_cfg),
+                    )
+                    return True
+                return False
+            except _SessionParamRejected as exc:
+                last_reject = exc
+                _log.warning(
+                    "qwen_native_vad_param_rejected vad=%s transcription=%s err=%s; trying fallback",
+                    vad_cfg.get("type"),
+                    bool(asr_cfg),
+                    str(exc)[:120],
+                )
+                continue
             except (Exception, asyncio.CancelledError) as exc:
                 if self._ws is ws:
                     if preserve_goal:
@@ -576,8 +822,86 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         await self.close(abort=True)
                 if isinstance(exc, asyncio.CancelledError):
                     raise
+                if self.hosted_session is not None:
+                    if refusal := _refusal(exc, "append"):
+                        raise refusal from None
+                    if fatal_hosted_status(exc) is not None:
+                        raise
+                if self._handshake_ws is ws:
+                    raise
                 return False
+        if last_reject is not None and self._handshake_ws is ws:
+            raise last_reject
+        if self._ws is ws:
+            if preserve_goal:
+                await self.retire_socket(abort=True, preserve_goal=True)
+            else:
+                await self.close(abort=True)
+        return False
+
+    async def _sync_session_config_locked(
+        self,
+        ws: ClientConnection | _ObservedSocket,
+        *,
+        prompt: str,
+        turn_detection: dict[str, object] | None,
+        transcription: dict[str, object] | None,
+        preserve_goal: bool = False,
+    ) -> bool:
+        """Flush a deferred session.update while holding _session_lock on an idle socket."""
+        while (
+            self._ws is ws
+            and not self._prestreamed
+            and (
+                self._acked_system_prompt != prompt
+                or self._acked_turn_detection != turn_detection
+                or self._acked_transcription != transcription
+            )
+        ):
+            try:
+                await self._send_and_ack_session_update(
+                    ws,
+                    prompt,
+                    turn_detection=turn_detection,
+                    transcription=transcription,
+                    timeout_s=5.0,
+                )
+                if self._ws is ws:
+                    self._acked_system_prompt = prompt
+                    self._acked_turn_detection = dict(turn_detection) if turn_detection is not None else None
+                    self._acked_transcription = dict(transcription) if transcription is not None else None
+                    self.active_vad_type = str(turn_detection.get("type")) if turn_detection else None
+            except (Exception, asyncio.CancelledError) as exc:
+                if self._ws is ws:
+                    if preserve_goal:
+                        await self.retire_socket(abort=True, preserve_goal=True)
+                    else:
+                        await self.close(abort=True)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                if self.hosted_session is not None:
+                    if refusal := _refusal(exc, "append"):
+                        raise refusal from None
+                    if fatal_hosted_status(exc) is not None:
+                        raise
+                return False
+            prompt = self._system_prompt
         return self._ws is ws
+
+    async def _sync_system_prompt_locked(
+        self,
+        ws: ClientConnection | _ObservedSocket,
+        *,
+        preserve_goal: bool = False,
+    ) -> bool:
+        """Flush a deferred prompt update while keeping the socket's active turn_detection mode."""
+        return await self._sync_session_config_locked(
+            ws,
+            prompt=self._system_prompt,
+            turn_detection=self._acked_turn_detection,
+            transcription=self._acked_transcription,
+            preserve_goal=preserve_goal,
+        )
 
     async def update_system_prompt(self, system_prompt: str) -> None:
         """Refresh instructions on an idle warm socket when session mode/capabilities change."""
@@ -691,6 +1015,62 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 await wait_for_qwen_session(ws, "session.updated", on_error=check)
                 if self._handshake_ws is ws and prompt == self._system_prompt:
                     self._acked_system_prompt = prompt
+                    self._acked_turn_detection = None
+                    self._acked_transcription = None
+                    self.active_vad_type = None
+                    self._ws, self._handshake_ws = ws, None
+                    return
+            raise asyncio.CancelledError
+        except BaseException:
+            if self._handshake_ws is ws:
+                self._handshake_ws = None
+                if self._ws is None:
+                    self._recovery_allowed = True
+                    self._reset_socket_state(preserve_goal=True)
+            transport = getattr(ws, "transport", None)
+            if transport is not None:
+                with suppress(Exception):
+                    transport.abort()
+            else:
+                await ws_close_bounded(ws, timeout_s=self._close_timeout_s)
+            raise
+
+    async def _connect_native_vad(
+        self,
+        system_prompt: str,
+        *,
+        vad_type: str = "semantic_vad_ec",
+        enable_transcription: bool = True,
+    ) -> None:
+        self._system_prompt = system_prompt
+        raw = await self._dial()
+
+        def check(error):
+            if self.hosted_session is not None:
+                _check_error(error, "handshake")
+
+        if self.wire_observer is not None:
+            self._socket_ordinal += 1
+            ws: ClientConnection | _ObservedSocket = _ObservedSocket(raw, self._socket_ordinal, self.wire_observer)
+        else:
+            ws = raw
+        self._handshake_ws = ws
+        try:
+            task = asyncio.current_task()
+            if task and task.cancelling():
+                raise asyncio.CancelledError
+            await wait_for_qwen_session(ws, "session.created", 10, on_error=check)
+            while self._handshake_ws is ws:
+                prompt = self._system_prompt
+                ok = await self._negotiate_native_vad_locked(
+                    ws,
+                    prompt=prompt,
+                    vad_type=vad_type,
+                    enable_transcription=enable_transcription,
+                    preserve_goal=True,
+                    timeout_s=8.0,
+                )
+                if ok and self._handshake_ws is ws and prompt == self._system_prompt:
                     self._ws, self._handshake_ws = ws, None
                     return
             raise asyncio.CancelledError
@@ -785,6 +1165,481 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             await self._ws_send(self._ws, json.dumps({"type": "input_audio_buffer.clear"}))
         self._prestreamed.clear()
 
+    async def push_native_vad_image(self, frame: ScaledFrame) -> bool:
+        """Send an image frame into DashScope's active VAD buffer (requires audio already sent)."""
+        ws = self._ws
+        if ws is None or not self._sent_any_audio:
+            return False
+        safe = ensure_realtime_image_cap(frame, REALTIME_MAX_IMAGE_BYTES)
+        try:
+            await self._ws_send(ws, json.dumps({"type": "input_image_buffer.append", "image": safe.b64()}))
+        except ConnectionClosed as exc:
+            if self.hosted_session is not None and (refusal := _refusal(exc, "append")):
+                raise refusal from None
+            raise
+        return self._ws is ws
+
+    async def push_native_vad_text(self, text: str) -> bool:
+        """Attach a user text context item to the active native-VAD socket."""
+        ws = self._ws
+        cleaned = (text or "").strip()
+        if ws is None or not cleaned:
+            return False
+        try:
+            await self._ws_send(
+                ws,
+                json.dumps(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": cleaned}],
+                        },
+                    }
+                ),
+            )
+        except ConnectionClosed as exc:
+            if self.hosted_session is not None and (refusal := _refusal(exc, "append")):
+                raise refusal from None
+            raise
+        return self._ws is ws
+
+    async def prepare_native_vad_turn(
+        self,
+        context: ContextManager,
+        *,
+        steering: bool = False,
+        preserve_paused_goal: bool = False,
+        extra_text: str = "",
+    ) -> dict[str, object]:
+        """Prune hot WS window, handle goal pinning, and send any needed context text before audio."""
+        ws = self._ws
+        if ws is None:
+            raise ConnectionError("native VAD socket not open")
+        window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
+        ctx_step = int(getattr(context, "step_count", 0))
+        if self._goal_context is not None and (self._goal_context() is not context or ctx_step < self._goal_step):
+            self._clear_voice_goal()
+            self._hydrated_recovered = False
+        hydrated_recover = bool(getattr(context, "hydrated", False)) and not self._hydrated_recovered
+        same_context = self._goal_context is None or self._goal_context() is context
+        has_pinned_goal = bool(self._pinned_voice_pcm or self._pinned_voice_transcript)
+        reopened = (
+            not self._ws_turn_items
+            and self._recovery_allowed
+            and (
+                (ctx_step > 1 and (bool(self._active_voice_goal) or has_pinned_goal or same_context))
+                or (ctx_step >= 1 and has_pinned_goal)
+                or hydrated_recover
+            )
+        )
+        deleting: set[str] = set()
+        if window_enabled and self._stale_pinned_ids:
+            for stale_id in self._stale_pinned_ids:
+                await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
+                self._ws_pruned_items += 1
+                deleting.add(stale_id)
+            self._stale_pinned_ids.clear()
+        if not steering and not preserve_paused_goal:
+            self._clear_voice_goal()
+            for turn in self._ws_turn_items:
+                turn.is_voice_source = False
+            if window_enabled and self._goal_item_id:
+                await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
+                self._ws_pruned_items += 1
+                deleting.add(self._goal_item_id)
+                self._goal_item_id = None
+            if window_enabled and self._pinned_audio_item_id:
+                await self._ws_send(
+                    ws, json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
+                )
+                self._ws_pruned_items += 1
+                deleting.add(self._pinned_audio_item_id)
+                self._pinned_audio_item_id = None
+        elif self.prune_high_water:
+            for turn in self._ws_turn_items:
+                if turn.is_voice_source and turn.audio_item_id:
+                    turn.preserve_audio_order = True
+
+        sent_snapshot_key = ""
+        sent_live_key: str | None = None
+        urgent_keys: frozenset[str] = frozenset()
+        preamble_parts: list[str] = []
+        if window_enabled:
+            assert self.max_hot_ws_turns is not None
+            high = self.prune_high_water or self.max_hot_ws_turns + 1
+            pruning = len(self._ws_turn_items) >= high
+            evicted = []
+            if pruning:
+                evicted = self._ws_turn_items[: -self.max_hot_ws_turns]
+                del self._ws_turn_items[: -self.max_hot_ws_turns]
+            for old_turn in evicted:
+                voice_source = (
+                    old_turn.is_voice_source and not self._active_voice_goal and self._pinned_audio_item_id is None
+                )
+                if voice_source and old_turn.audio_item_id:
+                    self._pinned_audio_item_id = old_turn.audio_item_id
+                if old_turn.is_voice_source:
+                    self._active_voice_source_in_window = False
+                for oid in old_turn.item_ids:
+                    if oid == self._pinned_audio_item_id:
+                        continue
+                    await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": oid}))
+                    self._ws_pruned_items += 1
+                    deleting.add(oid)
+            previous = self._ws_turn_items[-1] if self._ws_turn_items else None
+            compacted = context.compactions != (previous.compactions if previous else 0)
+            snapshot = ""
+            if pruning or reopened or compacted:
+                if reopened and hasattr(context, "build_recovery_packet"):
+                    snapshot = context.build_recovery_packet()
+                else:
+                    try:
+                        snapshot = context.live_snapshot(include_compacted=True, include_history_index=True)
+                    except TypeError:
+                        snapshot = context.live_snapshot()
+                cur_key = (
+                    context.snapshot_durable_key(snapshot)
+                    if hasattr(context, "snapshot_durable_key")
+                    else _snapshot_memory_key(snapshot)
+                )
+                last_snap_key = next((t.snapshot_key for t in reversed(self._ws_turn_items) if t.snapshot_key), "")
+                if snapshot and (reopened or last_snap_key != cur_key):
+                    sent_snapshot_key = cur_key
+                else:
+                    snapshot = ""
+            failures = context.snapshot_failures()
+            steering_notes = [f"[step {n.step_id}] {n.text}" for n in context.steering_notes]
+            urgent_keys = frozenset(failures).union(steering_notes)
+            pending = urgent_keys - previous.urgent_keys if previous else urgent_keys
+            if pending and not snapshot:
+                updates = []
+                new_notes = [note for note in steering_notes if note in pending]
+                new_failures = [f.format_line() for key, f in failures.items() if key in pending]
+                if new_notes:
+                    updates.append("Steering notes: " + " | ".join(new_notes))
+                if new_failures:
+                    updates.append(
+                        "Failed actions & avoid zones (do not repeat same failed area):\n" + "\n".join(new_failures)
+                    )
+                snapshot = "\n".join(updates)
+            if snapshot:
+                preamble_parts.append(snapshot)
+        elif reopened and hasattr(context, "build_recovery_packet"):
+            snapshot = context.build_recovery_packet()
+            if snapshot:
+                preamble_parts.append(snapshot)
+
+        if self.live_context:
+            extra = self.live_context()
+            key = hashlib.sha256(extra.encode()).hexdigest() if extra else ""
+            last_key = next(
+                (t.live_context_key for t in reversed(self._ws_turn_items) if t.live_context_key is not None), ""
+            )
+            if key != last_key:
+                sent_live_key = key
+                preamble_parts.append(
+                    "[Current preferences and app notes replace earlier ones.]\n" + (extra or "(none)")
+                )
+
+        if (
+            reopened
+            and (steering or preserve_paused_goal)
+            and not self._active_voice_goal
+            and self._pinned_voice_transcript
+        ):
+            preamble_parts.append(
+                f"[Earlier voice goal before interruption/pause (in-memory context): {self._pinned_voice_transcript}]"
+            )
+
+        if extra_text.strip():
+            preamble_parts.append(extra_text.strip())
+
+        if preamble_parts:
+            await self.push_native_vad_text("\n".join(preamble_parts))
+
+        return {
+            "ws": ws,
+            "deleting": deleting,
+            "sent_snapshot_key": sent_snapshot_key,
+            "sent_live_key": sent_live_key,
+            "urgent_keys": urgent_keys,
+            "hydrated_recover": hydrated_recover,
+            "steering": steering,
+            "preserve_paused_goal": preserve_paused_goal,
+        }
+
+    async def read_native_vad_turn(
+        self,
+        *,
+        context: ContextManager,
+        prep: dict[str, object],
+        cancel_event: asyncio.Event | None = None,
+        idle_abort_event: asyncio.Event | None = None,
+        on_speech_started: Callable[[], None] | None = None,
+        on_speech_stopped: Callable[[], None] | None = None,
+        on_transcript_delta: Callable[[str], None] | None = None,
+        on_transcript_completed: Callable[[str], None] | None = None,
+        on_delta: Callable[[str], Awaitable[None] | None] | None = None,
+    ) -> TurnTelemetry:
+        """Read one DashScope native-VAD turn while audio/images stream concurrently."""
+        ws = prep["ws"]
+        assert ws is not None
+        deleting: set[str] = prep["deleting"]  # type: ignore[assignment]
+        sent_snapshot_key: str = prep["sent_snapshot_key"]  # type: ignore[assignment]
+        sent_live_key: str | None = prep["sent_live_key"]  # type: ignore[assignment]
+        urgent_keys: frozenset[str] = prep["urgent_keys"]  # type: ignore[assignment]
+        hydrated_recover: bool = bool(prep["hydrated_recover"])
+        steering: bool = bool(prep["steering"])
+        window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
+
+        tel = TurnTelemetry(
+            model=self.model,
+            arch=self.arch,
+            audio_mode=f"native_{self.active_vad_type or 'semantic_vad_ec'}",
+        )
+        self.last_telemetry = tel
+
+        speech_stopped = False
+        response_started = False
+        t0: float | None = None
+        first_tok_at: float | None = None
+        acc: list[str] = []
+        cur_item_ids: list[str] = []
+        seen_item_ids: set[str] = set()
+        audio_item = ""
+        completed = False
+        idle_aborted = False
+        recoverable_drop = False
+        remaining = self.timeout_s
+
+        def _record_item(raw_id: object) -> None:
+            if not raw_id:
+                return
+            iid = str(raw_id)
+            if iid == self._goal_item_id or iid in seen_item_ids:
+                return
+            seen_item_ids.add(iid)
+            cur_item_ids.append(iid)
+
+        def _mark_stopped() -> None:
+            nonlocal speech_stopped, t0
+            if not speech_stopped:
+                speech_stopped = True
+                if t0 is None:
+                    t0 = time.monotonic()
+                if on_speech_stopped is not None:
+                    on_speech_stopped()
+
+        async def _recv_cancellable() -> str | bytes | None:
+            nonlocal remaining, idle_aborted
+            if cancel_event is not None and cancel_event.is_set():
+                tel.cancelled = True
+                return None
+            if (
+                idle_abort_event is not None
+                and idle_abort_event.is_set()
+                and not response_started
+                and not speech_stopped
+            ):
+                idle_aborted = True
+                return None
+            recv_task = asyncio.create_task(ws.recv())
+            waiters: set[asyncio.Task[object]] = {recv_task}
+            cancel_task: asyncio.Task[object] | None = None
+            idle_task: asyncio.Task[object] | None = None
+            if cancel_event is not None:
+                cancel_task = asyncio.create_task(cancel_event.wait())
+                waiters.add(cancel_task)
+            if idle_abort_event is not None and not response_started and not speech_stopped:
+                idle_task = asyncio.create_task(idle_abort_event.wait())
+                waiters.add(idle_task)
+            started = time.monotonic()
+            timeout = remaining if (speech_stopped or response_started) else None
+            try:
+                if timeout is not None and timeout <= 0:
+                    raise TimeoutError
+                done, pending = await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if not done:
+                    raise TimeoutError
+                if speech_stopped or response_started:
+                    remaining -= time.monotonic() - started
+                if recv_task in done:
+                    return recv_task.result()
+                if cancel_task is not None and cancel_task in done:
+                    tel.cancelled = True
+                    return None
+                if idle_task is not None and idle_task in done:
+                    idle_aborted = True
+                    return None
+                return None
+            except BaseException:
+                for task in waiters:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+                raise
+
+        try:
+            while True:
+                try:
+                    raw = await _recv_cancellable()
+                except TimeoutError:
+                    tel.error = "realtime_timeout"
+                    break
+                if raw is None:
+                    if tel.cancelled and response_started:
+                        with suppress(Exception):
+                            await self._ws_send(ws, json.dumps({"type": "response.cancel"}))
+                    break
+
+                ev = json.loads(raw)
+                et = ev.get("type", "")
+                if et == "input_audio_buffer.speech_started":
+                    if on_speech_started is not None:
+                        on_speech_started()
+                elif et == "input_audio_buffer.speech_stopped":
+                    _mark_stopped()
+                elif et == "input_audio_buffer.committed":
+                    _mark_stopped()
+                    committed_id = str(ev.get("item_id") or "")
+                    if committed_id:
+                        if not audio_item:
+                            audio_item = committed_id
+                        _record_item(committed_id)
+                elif et == "conversation.item.input_audio_transcription.delta":
+                    preview = f"{ev.get('text') or ''}{ev.get('stash') or ''}"
+                    if preview and on_transcript_delta is not None:
+                        on_transcript_delta(preview)
+                elif et == "conversation.item.input_audio_transcription.completed":
+                    transcript = str(ev.get("transcript") or "")
+                    if (
+                        transcript.strip()
+                        and not steering
+                        and not prep.get("preserve_paused_goal")
+                        and not self._active_voice_goal
+                    ):
+                        self._pinned_voice_transcript = transcript.strip()[:240]
+                    if on_transcript_completed is not None:
+                        on_transcript_completed(transcript)
+                elif et == "conversation.item.created":
+                    item = ev.get("item") or {}
+                    iid = str(item.get("id") or "")
+                    if iid:
+                        _record_item(iid)
+                elif et == "response.created":
+                    response_started = True
+                    _mark_stopped()
+                elif et in ("response.output_item.added", "response.output_item.done"):
+                    item = ev.get("item") or {}
+                    if isinstance(item, dict):
+                        _record_item(item.get("id"))
+                elif et == "response.text.delta":
+                    response_started = True
+                    _mark_stopped()
+                    delta = ev.get("delta") or ""
+                    if delta:
+                        if first_tok_at is None:
+                            first_tok_at = time.monotonic()
+                            tel.ttft_ms = (first_tok_at - (t0 or first_tok_at)) * 1000.0
+                            if not steering and not self._active_voice_goal and self._prestreamed:
+                                self._pinned_voice_pcm = bytes(self._prestreamed[:_MAX_GOAL_PCM])
+                                self._goal_context = weakref.ref(context)
+                                self._goal_step = context.step_count
+                        acc.append(delta)
+                        if on_delta is not None:
+                            pending_cb = on_delta(delta)
+                            if pending_cb is not None:
+                                await pending_cb
+                elif et == "response.done":
+                    resp = ev.get("response") or {}
+                    for out_item in resp.get("output") or ():
+                        if isinstance(out_item, dict):
+                            _record_item(out_item.get("id"))
+                    status = resp.get("status")
+                    if status in ("cancelled", "canceled"):
+                        tel.cancelled = True
+                        tel.error = "response_cancelled"
+                    elif status in ("failed", "incomplete"):
+                        tel.error = f"response_{status}"
+                    usage = resp.get("usage") or {}
+                    tel.input_tokens = int(usage.get("input_tokens") or 0)
+                    tel.output_tokens = int(usage.get("output_tokens") or 0)
+                    in_det = usage.get("input_tokens_details") or {}
+                    tel.audio_tokens = int(in_det.get("audio_tokens") or 0)
+                    tel.image_tokens = int(in_det.get("video_tokens") or in_det.get("image_tokens") or 0)
+                    tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
+                    break
+                elif et == "error":
+                    raw_err = ev.get("error")
+                    if self.hosted_session is not None:
+                        _check_error(raw_err, "turn")
+                    if isinstance(raw_err, dict) and raw_err.get("code") == "item_not_found":
+                        missing = raw_err.get("item_id")
+                        if isinstance(missing, str) and missing in deleting:
+                            deleting.remove(missing)
+                            continue
+                    tel.error = _extract_error_code(raw_err)
+                    break
+
+            completed = not (tel.cancelled or tel.error or idle_aborted)
+            recoverable_drop = (
+                bool(tel.error) and not tel.cancelled and (cancel_event is None or not cancel_event.is_set())
+            )
+            if completed:
+                self._recovery_allowed = True
+                if hydrated_recover:
+                    self._hydrated_recovered = True
+                is_primary_voice = not steering and not self._active_voice_goal
+                if is_primary_voice:
+                    self._goal_context = weakref.ref(context)
+                    self._goal_step = context.step_count
+                    self._active_voice_source_in_window = bool(window_enabled and cur_item_ids)
+                    if self._prestreamed:
+                        self._pinned_voice_pcm = bytes(self._prestreamed[:_MAX_GOAL_PCM])
+                if window_enabled and cur_item_ids:
+                    self._ws_turn_items.append(
+                        _WsTurn(
+                            item_ids=cur_item_ids,
+                            snapshot_key=sent_snapshot_key,
+                            compactions=context.compactions,
+                            urgent_keys=urgent_keys,
+                            live_context_key=sent_live_key,
+                            is_voice_source=is_primary_voice,
+                            audio_item_id=audio_item if is_primary_voice else "",
+                        )
+                    )
+                self._prestreamed.clear()
+            elif idle_aborted:
+                tel.error = "native_vad_idle_filtered"
+                if self._ws is ws:
+                    await self._retire_socket(abort=True, preserve_goal=True)
+        except asyncio.CancelledError:
+            self._recovery_allowed = False
+            if self._ws is ws:
+                await self.close(abort=True)
+            raise
+        except Exception as exc:
+            recoverable_drop = cancel_event is None or not cancel_event.is_set()
+            if self.hosted_session is not None and (refusal := _refusal(exc, "turn")):
+                raise refusal from None
+            raise
+        finally:
+            if not completed and not idle_aborted and self._ws is ws:
+                self._recovery_allowed = recoverable_drop
+                await self._retire_socket(abort=True, preserve_goal=recoverable_drop)
+
+        end = time.monotonic()
+        tel.total_ms = (end - (t0 or end)) * 1000.0
+        tel.decode_ms = (end - first_tok_at) * 1000.0 if first_tok_at is not None else 0.0
+        tel.raw_text = "".join(acc)
+        return tel
+
     async def stream_turn(
         self,
         *,
@@ -806,10 +1661,22 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             prestreamed_audio = bool(required_prefix_bytes)
         if self._ws is None:
             await self.open(context.system_prompt)
-        elif not self._prestreamed and self._acked_system_prompt != self._system_prompt:
+        elif not self._prestreamed and (
+            self._acked_system_prompt != self._system_prompt or self._acked_turn_detection is not None
+        ):
             async with self._session_lock:
-                if self._ws is not None and not self._prestreamed and self._acked_system_prompt != self._system_prompt:
-                    if not await self._sync_system_prompt_locked(self._ws, preserve_goal=True):
+                if (
+                    self._ws is not None
+                    and not self._prestreamed
+                    and (self._acked_system_prompt != self._system_prompt or self._acked_turn_detection is not None)
+                ):
+                    if not await self._sync_session_config_locked(
+                        self._ws,
+                        prompt=self._system_prompt,
+                        turn_detection=None,
+                        transcription=None,
+                        preserve_goal=True,
+                    ):
                         if required_prefix_bytes is not None:
                             raise ConnectionError("audio prefix retired")
                         await self._open_session(self._system_prompt)
@@ -870,11 +1737,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             not prestreamed_audio or (audio_pcm is not None and not audio_pcm.startswith(self._prestreamed))
         ):
             await self.clear_live_audio()
-        if self._acked_system_prompt != self._system_prompt:
+        if self._acked_system_prompt != self._system_prompt or self._acked_turn_detection is not None:
             async with self._session_lock:
                 if self._ws is not ws:
                     raise ConnectionError("audio socket retired")
-                if self._prestreamed and self._acked_system_prompt != self._system_prompt:
+                if self._prestreamed and (
+                    self._acked_system_prompt != self._system_prompt or self._acked_turn_detection is not None
+                ):
                     # DashScope binds session instructions at the first input_audio_buffer.append:
                     # applying session.update while audio is still buffered leaves this turn running
                     # under the previous instructions. Clear first so session.update takes effect on
@@ -886,8 +1755,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     prestreamed_audio = False
                 if self._ws is not ws:
                     raise ConnectionError("audio socket retired")
-                if not self._prestreamed and self._acked_system_prompt != self._system_prompt:
-                    if not await self._sync_system_prompt_locked(ws, preserve_goal=True):
+                if not self._prestreamed and (
+                    self._acked_system_prompt != self._system_prompt or self._acked_turn_detection is not None
+                ):
+                    if not await self._sync_session_config_locked(
+                        ws,
+                        prompt=self._system_prompt,
+                        turn_detection=None,
+                        transcription=None,
+                        preserve_goal=True,
+                    ):
                         raise ConnectionError("system prompt sync failed")
         has_prestreamed = bool(self._prestreamed)
         has_audio = bool(audio_pcm) or has_prestreamed

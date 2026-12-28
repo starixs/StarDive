@@ -35,13 +35,14 @@ _PAGE_VISIT_LIMIT = 64
 _VISIT_QUANTIZATION = bytes(b >> 2 for b in range(256))
 
 _CLICK_VERBS = frozenset({"click", "double_click", "right_click"})
-_INTERNAL_VERBS = frozenset({"note", "task"})
+_INTERNAL_VERBS = frozenset({"note", "task", "vfs_patch"})
 _PURE_OBSERVE_VERBS = frozenset({"inspect", "load_history"})
 
 DEFAULT_STALL_LIMIT = 5.0
 DEFAULT_WATCHDOG_THRESHOLD = 3.0
 DEFAULT_MAX_PRODUCTIVE_SCROLLS = 12
 DEFAULT_MAX_CONSECUTIVE_OBS = 2
+DEFAULT_MAX_CONSECUTIVE_VFS_WRITES = 3
 DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT = 3
 
 
@@ -510,6 +511,7 @@ class TaskProgress:
         after_rgb: bytes | None = None,
         page_key: tuple[str, str] | None = None,
         novel_note_written: bool = False,
+        vfs_write_committed: bool = False,
         verified_write: bool = False,
         verified_pixel_change: bool = False,
         click_points: Sequence[tuple[int, int]] = (),
@@ -551,8 +553,13 @@ class TaskProgress:
         self.action_steps += 1
         self.consecutive_obs = 0
 
-        # Case 1: Pure internal step (`note` / `task` only, no external desktop action).
+        # Case 1: Pure internal step (`note` / `task` / `vfs_patch` only, no external desktop action).
         if norm_verbs and all(v in _INTERNAL_VERBS for v in norm_verbs):
+            if vfs_write_committed and self.consecutive_internal < DEFAULT_MAX_CONSECUTIVE_VFS_WRITES:
+                self.consecutive_internal += 1
+                self.stall_score = 0.0
+                self.stall_reason = ""
+                return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
             if novel_note_written and self.consecutive_internal == 0 and self.had_external_since_note:
                 self.consecutive_internal = 1
                 self.had_external_since_note = False

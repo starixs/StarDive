@@ -145,6 +145,7 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
     tauri_lock = root / "clients/windows-app/src-tauri/Cargo.lock"
     if tauri_lock.is_file():
         _update_cargo_lock(tauri_lock, "", version, exact_name="stardive-desktop")
+        _update_cargo_lock(tauri_lock, "freefall-", version)
         touched.append("clients/windows-app/src-tauri/Cargo.lock")
 
     nsi = root / "windows-ui/Setup.nsi"
@@ -240,7 +241,14 @@ def check_versions(root: Path = ROOT) -> list[str]:
     if tauri_lock.is_file():
         lock_data = tomllib.loads(tauri_lock.read_text(encoding="utf-8"))
         desktop_pkgs = [p for p in lock_data.get("package", []) if p.get("name") == "stardive-desktop"]
-        if not desktop_pkgs or any(p.get("version") != ver for p in desktop_pkgs):
+        tauri_local_pkgs = [
+            p for p in lock_data.get("package", []) if p.get("name", "").startswith("freefall-") and "source" not in p
+        ]
+        if (
+            not desktop_pkgs
+            or any(p.get("version") != ver for p in desktop_pkgs)
+            or any(p.get("version") != ver for p in tauri_local_pkgs)
+        ):
             problems.append("clients/windows-app/src-tauri/Cargo.lock")
 
     nsi = root / "windows-ui/Setup.nsi"

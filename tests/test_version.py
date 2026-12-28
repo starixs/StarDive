@@ -124,10 +124,17 @@ def test_bump_version_bundle_build_number_is_monotonic_and_check_passes(tmp_path
     (tmp_path / "app/Resources/StarDive-Info.plist").write_bytes(
         plistlib.dumps({"CFBundleShortVersionString": "0.1.0", "CFBundleVersion": "0"})
     )
+    (tmp_path / "clients/windows-app/src-tauri").mkdir(parents=True)
+    (tmp_path / "clients/windows-app/src-tauri/Cargo.lock").write_text(
+        '[[package]]\nname = "stardive-desktop"\nversion = "0.1.0"\n\n'
+        '[[package]]\nname = "freefall-client-core"\nversion = "0.0.27"\n',
+        encoding="utf-8",
+    )
     problems = mod.check_versions(tmp_path)
     assert "src/freefall/__init__.py" in problems
     assert "README.md" in problems
     assert "app/Resources/StarDive-Info.plist" in problems
+    assert "clients/windows-app/src-tauri/Cargo.lock" in problems
 
 
 def test_release_workflow_guards_oss_publish_against_non_tag_dispatch():

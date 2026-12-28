@@ -157,11 +157,33 @@ class MemoryProfileBackend:
         self.data = None
 
 
+_DEFAULT_KEYCHAIN_ACCOUNT = "owner-cam-v1"
+
+
+def normalize_speaker_mic_uid(mic_uid: str | None) -> str:
+    """Normalize a microphone UID for per-device voiceprint isolation."""
+    cleaned = (mic_uid or "").strip()
+    if not cleaned or cleaned == "default":
+        return ""
+    return cleaned
+
+
+def speaker_account_for_mic(mic_uid: str | None) -> str:
+    """Return the Keychain account name scoped to one microphone (or legacy default)."""
+    cleaned = normalize_speaker_mic_uid(mic_uid)
+    if not cleaned:
+        return _DEFAULT_KEYCHAIN_ACCOUNT
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:24]
+    return f"owner-v1-{digest}"
+
+
 class KeychainProfileBackend:
     service = "com.starixs.StarDive.speaker-profile"
-    account = "owner-cam-v1"
+    account = _DEFAULT_KEYCHAIN_ACCOUNT
 
-    def __init__(self):
+    def __init__(self, *, mic_uid: str | None = None):
+        self.mic_uid = normalize_speaker_mic_uid(mic_uid)
+        self.account = speaker_account_for_mic(self.mic_uid)
         self._sec = ct.CDLL("/System/Library/Frameworks/Security.framework/Security")
         self._cf = ct.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
 
@@ -368,8 +390,14 @@ class DpapiProfileBackend:
 class SpeakerProfileStore:
     """Share one instance per gateway so replacement revokes outstanding references."""
 
-    def __init__(self, backend: SecretStoreBackend | None = None):
-        self._backend = backend if backend is not None else KeychainProfileBackend()
+    def __init__(self, backend: SecretStoreBackend | None = None, *, mic_uid: str | None = None):
+        self.mic_uid = normalize_speaker_mic_uid(mic_uid)
+        if backend is not None:
+            self._backend = backend
+        elif self.mic_uid:
+            self._backend = KeychainProfileBackend(mic_uid=self.mic_uid)
+        else:
+            self._backend = KeychainProfileBackend()
         self._current: SpeakerProfileRecord | None = None
 
     def _clear(self):

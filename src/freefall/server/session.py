@@ -433,18 +433,23 @@ class _DetachedVoiceTask:
     provider: str
 
 
-def _default_mac_speaker_store():
-    from ..audio.speaker_profile import MacSpeakerProfileStore
+def _default_mac_speaker_store(mic_uid: str | None = None):
+    from ..audio.speaker_profile import MacSpeakerProfileStore, normalize_speaker_mic_uid
 
-    return MacSpeakerProfileStore() if sys.platform == "darwin" else None
+    if sys.platform != "darwin":
+        return None
+    uid = normalize_speaker_mic_uid(mic_uid)
+    return MacSpeakerProfileStore(mic_uid=uid) if uid else MacSpeakerProfileStore()
 
 
-def _mac_speaker_encoder(store):
+def _mac_speaker_encoder(store, *, mic_uid: str | None = None):
     from ..audio import speaker_embedding as speaker
+    from ..audio.speaker_profile import normalize_speaker_mic_uid
 
     local = store is None
     if local:
-        store = _default_mac_speaker_store()
+        uid = normalize_speaker_mic_uid(mic_uid)
+        store = _default_mac_speaker_store(uid) if uid else _default_mac_speaker_store()
     if store is None:
         return None
     profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
@@ -4033,8 +4038,16 @@ class Session:
                         from freefall.audio.mic_calibration import AudioEvalLog, MicProfileStore
                         from freefall.live.speaker_lock import SpeakerExecutionLock
 
+                        root = Path(self.cfg.data_dir).expanduser()
+                        settings, mic = await asyncio.to_thread(
+                            lambda store_root=root: MicProfileStore(store_root).resolve_gate_profile()
+                        )
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
+                            return
                         try:
-                            loaded = await asyncio.to_thread(_mac_speaker_encoder, self.mac_speaker_store)
+                            loaded = await asyncio.to_thread(
+                                _mac_speaker_encoder, self.mac_speaker_store, mic_uid=mic.mic_uid
+                            )
                         except Exception:
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if self._stardive_start != opening or self._live_gen != expected_gen:
@@ -4042,13 +4055,7 @@ class Session:
                         if loaded:
                             profile, encoder = loaded
                             speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
-                        root = Path(self.cfg.data_dir).expanduser()
-
-                        def _load_macos_gate(store_root=root):
-                            settings_, mic_ = MicProfileStore(store_root).resolve_gate_profile()
-                            return settings_, mic_, self._make_macos_audio_gate(settings_)
-
-                        settings, mic, gate = await asyncio.to_thread(_load_macos_gate)
+                        gate = await asyncio.to_thread(self._make_macos_audio_gate, settings)
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
@@ -4062,8 +4069,18 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
+                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
+
+                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+                        native_vad_mode = (
+                            ("semantic_vad_ec" if (self.stream_audio_live_client and not record_replay) else None)
+                            if raw_native_vad is None
+                            else normalize_native_vad(raw_native_vad)
+                        )
                         audio_options = dict(
-                            audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
+                            audio_gate=gate,
+                            audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
+                            native_vad=native_vad_mode,
                         )
                     elif (
                         self.owner
@@ -4109,12 +4126,17 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
+                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
+
                         audio_options = dict(
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
                             eou_default_silence_ms=450,
                             eou_speculate_without_probe=True,
                         )
+                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+                        if raw_native_vad is not None:
+                            audio_options["native_vad"] = normalize_native_vad(raw_native_vad)
                     candidate_agent = QwenDirectLiveAgent(
                         self,
                         candidate,

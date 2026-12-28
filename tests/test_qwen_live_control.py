@@ -1086,26 +1086,30 @@ def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypat
             if case == "held":
                 s.frames_held = ("secure", s.clock.now())
             agent = s.live
-            agent.duplex.gate = speech_gate()
+            ctrl = agent.native_vad or agent.duplex
+            ctrl.gate = speech_gate()
             agent.feed_audio(bytes(960 * 10) + _pcm24k_tone(40))
-            await agent.duplex.events.join()
+            await ctrl.events.join()
             dial.assert_not_called()
             agent.feed_audio(_pcm24k_tone(300))
-            await agent.duplex.events.join()
-            assert agent.duplex.gate.state == "open"
+            await ctrl.events.join()
             if case == "held":
                 dial.assert_not_called()
                 assert not peer.sent and not peer.audio
                 assert agent.turn is None
                 agent.feed_audio(bytes(960 * 35))
-                await agent.duplex.events.join()
-                assert agent.duplex.gate.state == "closed"
+                await ctrl.events.join()
+                assert ctrl.gate.state == "closed"
                 assert not peer.audio
+            else:
+                assert ctrl.gate.state == "open"
             assert agent.turn is None
             if case == "direct":
                 await asyncio.wait_for(peer.appended.wait(), 2)
                 dial.assert_awaited_once()
-                assert peer.audio and {m["type"] for m in peer.sent} == {"session.update", "input_audio_buffer.append"}
+                sent_types = {m["type"] for m in peer.sent}
+                assert peer.audio and {"session.update", "input_audio_buffer.append"} <= sent_types
+                assert sent_types <= {"session.update", "input_audio_buffer.append", "input_image_buffer.append"}
             else:
                 dial.assert_not_called()
                 assert not peer.sent

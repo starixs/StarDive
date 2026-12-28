@@ -190,7 +190,7 @@ def test_p2_live_start_loads_audio_gate_off_event_loop(tmp_path, monkeypatch):
             return gate
 
         monkeypatch.setattr(s, "_make_macos_audio_gate", fake_make_gate)
-        monkeypatch.setattr("freefall.server.session._mac_speaker_encoder", lambda _store: None)
+        monkeypatch.setattr("freefall.server.session._mac_speaker_encoder", lambda _store, *, mic_uid=None: None)
 
         class _StubAgent:
             def __init__(self, session, spec, **kwargs):
