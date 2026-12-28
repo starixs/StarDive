@@ -110,3 +110,193 @@ def is_readonly_intent(text: str | None) -> bool:
     return bool(
         excluded or _NO_TOUCH.search(cleaned) or _OBSERVATION.fullmatch(cleaned) or _READONLY_INTENT.search(cleaned)
     )
+
+
+# These references authorize fetching context, never an action or a confirmation.
+_HISTORY_REFERENCE = re.compile(
+    r"(?:(?:刚才|之前|上次|昨天|前天|上回).{0,8}(?:我让|你|任务|操作|那个|那份|那条|做过|打开过|说过)|"
+    r"(?:上一个|上一条|最近的?|历史)(?:任务|指令|请求)|再来一次|再做一遍|"
+    r"\b(?:previous (?:task|request)|last time|recent tasks?|do that again|you (?:did|said) earlier)\b)",
+    re.I,
+)
+
+
+def references_history(text: str) -> bool:
+    return bool(_HISTORY_REFERENCE.search(clean_transcript(text)))
+
+
+def references_previous_answer(text: str) -> bool:
+    """A local follow-up can use the last answer without loading saved tasks."""
+    return bool(
+        re.search(
+            r"^(?:那?它|那他|那她|再详细|再解释|再说一遍|接着说|继续说|具体一点|详细一点|展开说|"
+            r"换个说法|说得再|为什么呢|然后呢|tell me more|elaborate|say that again|what about (?:it|that))",
+            clean_transcript(text),
+            re.I,
+        )
+    )
+
+
+# Canonical alias groups so localized CN/EN and shorthand app names match cleanly.
+_APP_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("计算器", "calculator", "calc"),
+    ("微信", "wechat"),
+    ("企业微信", "wecom", "wxwork"),
+    ("钉钉", "dingtalk"),
+    ("飞书", "feishu", "lark"),
+    ("备忘录", "notes", "apple notes"),
+    ("记事本", "notepad"),
+    ("日历", "calendar"),
+    ("邮件", "mail"),
+    ("访达", "finder"),
+    ("资源管理器", "文件资源管理器", "explorer", "file explorer"),
+    ("终端", "terminal", "iterm", "iterm2"),
+    ("音乐", "music"),
+    ("照片", "photos"),
+    ("提醒事项", "reminders"),
+    ("信息", "messages"),
+    ("地图", "maps"),
+    ("天气", "weather"),
+    ("系统设置", "设置", "系统偏好设置", "system settings", "system preferences", "settings"),
+    ("文本编辑", "textedit"),
+    ("预览", "preview"),
+    ("活动监视器", "activity monitor"),
+    ("任务管理器", "task manager"),
+    ("快捷指令", "shortcuts"),
+    ("播客", "podcasts"),
+    ("图书", "books"),
+    ("语音备忘录", "voice memos"),
+    ("时钟", "clock"),
+    ("无边记", "freeform"),
+    ("腾讯会议", "tencent meeting", "voov meeting"),
+    ("网易云音乐", "neteasemusic", "netease cloud music"),
+    ("金山文档", "wps", "wps office"),
+    ("剪映", "jianyingpro", "capcut"),
+    ("百度网盘", "baidunetdisk"),
+    ("阿里云盘", "alipan", "aliyundrive"),
+    ("小红书", "xiaohongshu", "rednote"),
+    ("抖音", "douyin"),
+    ("哔哩哔哩", "b站", "bilibili"),
+    ("画图", "mspaint", "paint"),
+    ("chrome", "google chrome", "谷歌浏览器"),
+    ("edge", "microsoft edge"),
+    ("firefox", "火狐", "火狐浏览器"),
+    ("safari", "safari浏览器"),
+    ("vscode", "vs code", "visual studio code"),
+    ("word", "microsoft word"),
+    ("excel", "microsoft excel"),
+    ("powerpoint", "ppt", "microsoft powerpoint"),
+    ("onenote", "microsoft onenote"),
+    ("outlook", "microsoft outlook"),
+    ("teams", "microsoft teams"),
+    ("zoom", "zoom.us", "zoom workplace"),
+    ("idea", "intellij idea"),
+    ("brave", "brave browser"),
+    ("qq音乐", "qqmusic", "qq music"),
+    ("qq", "tencent qq"),
+)
+
+
+def _normalize_app_name(name: str) -> str:
+    return "".join(name.casefold().removesuffix(".app").removesuffix(".exe").split())
+
+
+_APP_CANONICAL: dict[str, str] = {}
+for _group in _APP_ALIAS_GROUPS:
+    _canon = _normalize_app_name(_group[0])
+    for _alias in _group:
+        _APP_CANONICAL[_normalize_app_name(_alias)] = _canon
+
+
+def _canonical_app_name(name: str) -> str:
+    norm = _normalize_app_name(name)
+    return _APP_CANONICAL.get(norm, norm)
+
+
+_APP_NAME_SUFFIX = re.compile(r"(?:应用|软件|客户端|程序)$")
+_EXPLICIT_CATEGORY_SUFFIX = re.compile(r"(?:软件|应用|程序)[。！!.]?$")
+_MULTI_STEP_DIRECT_TARGET = re.compile(
+    r"然后|接着|再|并|以及|之后|里面|网页|文件|链接|聊天|对话|标签|窗口|这个|那个|这里|那里|"
+    r"搜索|点击|输入|发送|新建|创建|删除|下载|导出|第[一二三四五六七八九十\d]|"
+    r"\d+\s*[+\-*/=]\s*\d+|"
+    r"(?:去|帮|把|给)"
+)
+_ASCII_APP_PLUS_ZH_TASK = re.compile(r"^[A-Za-z][A-Za-z0-9._+-]{2,}\s*[\u4e00-\u9fff]{2,}")
+_INLINE_ZH_ACTION = re.compile(
+    r"(?:算|查|写|看|找|发|填|改|做|问|读|搜|点|按|选|录|画|删|关|退|听|播|放|跑|运|编|测|回|启|停|整|导|转|译|截|清|刷|登)"
+)
+_APP_NOUN_ENDING = re.compile(r"(?:软件|应用|程序|工具|客户端|助手|浏览器)$")
+
+
+def _known_app_prefixes() -> tuple[str, ...]:
+    from .. import instant
+
+    names = set(_APP_CANONICAL.keys()) | {_normalize_app_name(n) for n in instant._ZH_KNOWN_APPS} | {"浏览器"}
+    return tuple(sorted((n for n in names if len(n) >= 2), key=len, reverse=True))
+
+
+def _has_trailing_task_after_known_app(target: str) -> bool:
+    stripped = _APP_NAME_SUFFIX.sub("", target).strip()
+    norm = _normalize_app_name(stripped)
+    if norm in _APP_CANONICAL:
+        return False
+    stripped_browser = re.sub(r"(?:浏览器|browser)$", "", stripped, flags=re.I).strip()
+    if _ASCII_APP_PLUS_ZH_TASK.match(stripped_browser):
+        return True
+    for prefix in _known_app_prefixes():
+        if norm.startswith(prefix) and len(norm) > len(prefix):
+            tail = norm[len(prefix) :]
+            # A bare app name followed by extra non-suffix text (e.g. "计算器算16-9",
+            # "备忘录写一段文字", "Safari查天气", "浏览器查天气") is a multi-step command.
+            if tail not in {"浏览器", "browser", "app", "pro", "plus", "desktop", "mac", "client"}:
+                return True
+    return False
+
+
+def voice_clarification(
+    text: str, *, open_target: str = "", weak_audio: bool = False, other_action: bool = False
+) -> str:
+    """Check the current utterance against a proposed action, without inferring a missing target."""
+    from .. import instant
+    from .eou import evaluate_semantic_closure
+
+    words = clean_transcript(text).strip()
+    if not words:
+        return "weak_audio" if weak_audio else ""
+    closure = evaluate_semantic_closure(words)
+    if closure.reason == "missing_object" and instant.match(words) is None:
+        return "missing_object"
+    if not (open_target or other_action) or references_history(words):
+        return ""
+
+    # Only compare single, explicit open requests. A multi-step request can
+    # legitimately involve several apps. Leave links and screen objects alone.
+    command = instant.match(words)
+    direct = re.fullmatch(r"(?:请|麻烦)?(?:帮我|给我)?(?:打开|启动|切换到|切到)\s*([\w+ -]{1,48})[。！!.]?", words)
+    if command is not None and command.kind == "open" and "://" not in command.text:
+        requested = _normalize_app_name(command.text)
+    elif (
+        direct
+        and not _MULTI_STEP_DIRECT_TARGET.search(direct[1])
+        and not _has_trailing_task_after_known_app(direct[1])
+        and not (
+            len(direct[1]) >= 4 and _INLINE_ZH_ACTION.search(direct[1][2:]) and not _APP_NOUN_ENDING.search(direct[1])
+        )
+    ):
+        requested = _normalize_app_name(_APP_NAME_SUFFIX.sub("", direct[1]))
+    else:
+        return ""
+    if other_action:
+        return "extra_action"
+    proposed = _normalize_app_name(open_target)
+    if not requested or requested == proposed or _canonical_app_name(requested) == _canonical_app_name(proposed):
+        return ""
+    # A category ("translation software", for example) may resolve to a
+    # localized application name. It supplies no comparable proper name.
+    if _EXPLICIT_CATEGORY_SUFFIX.search(words) and not requested.isascii() and proposed.isascii():
+        return ""
+    if requested.endswith(("浏览器", "browser")) and instant.is_browser(open_target):
+        # The OS can resolve localized browser names differently from ASR.
+        if requested in {"浏览器", "browser", "webbrowser"} or not requested.isascii():
+            return ""
+    return "target_conflict"
