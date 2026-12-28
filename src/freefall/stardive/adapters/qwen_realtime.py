@@ -1272,6 +1272,30 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             raise
         return self._ws is ws
 
+    async def retire_pending_items(self, context: ContextManager) -> None:
+        """Retire active goal and stale warm-socket items when an unrelated turn finishes without streaming."""
+        if not getattr(context, "retire_previous_items", False):
+            return
+        self.retire_active_goal()
+        ws = self._ws
+        if ws is None:
+            context.retire_previous_items = False
+            self._ws_turn_items.clear()
+            self._stale_pinned_ids.clear()
+            return
+        deleting: set[str] = set()
+        try:
+            await self._retire_previous_voice_items(ws, context, deleting)
+            if self._stale_pinned_ids:
+                for stale_id in list(self._stale_pinned_ids):
+                    if stale_id not in deleting:
+                        await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
+                        self._ws_pruned_items += 1
+                        deleting.add(stale_id)
+                self._stale_pinned_ids.clear()
+        except Exception:
+            pass
+
     async def _retire_previous_voice_items(self, ws, context: ContextManager, deleting: set[str]) -> None:
         """Remove completed exchanges from the warm socket, retaining their local archive."""
         if not getattr(context, "retire_previous_items", False):
@@ -1394,12 +1418,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     sent_snapshot_key = cur_key
                 else:
                     snapshot = ""
-            failures = context.snapshot_failures()
-            steering_notes = [f"[step {n.step_id}] {n.text}" for n in context.steering_notes]
+            floor = getattr(context, "voice_floor", None)
+            failures = {k: f for k, f in context.snapshot_failures().items() if floor is None or f.step_id > floor}
+            steering_notes = [
+                f"[step {n.step_id}] {n.text}" for n in context.steering_notes if floor is None or n.step_id > floor
+            ]
             urgent_keys = frozenset(failures).union(steering_notes)
             pending = urgent_keys - previous.urgent_keys if previous else urgent_keys
-            if getattr(context, "voice_floor", None) is not None:
-                pending = frozenset()  # Never reintroduce pre-boundary notes via incremental updates.
             if pending and not snapshot:
                 updates = []
                 new_notes = [note for note in steering_notes if note in pending]
@@ -2057,12 +2082,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 else:
                     snapshot = ""
 
-            failures = context.snapshot_failures()
-            steering = [f"[step {n.step_id}] {n.text}" for n in context.steering_notes]
+            floor = getattr(context, "voice_floor", None)
+            failures = {k: f for k, f in context.snapshot_failures().items() if floor is None or f.step_id > floor}
+            steering = [
+                f"[step {n.step_id}] {n.text}" for n in context.steering_notes if floor is None or n.step_id > floor
+            ]
             urgent_keys = frozenset(failures).union(steering)
             pending = urgent_keys - previous.urgent_keys if previous else urgent_keys
-            if getattr(context, "voice_floor", None) is not None:
-                pending = frozenset()  # Never reintroduce pre-boundary notes via incremental updates.
             if pending and not snapshot:
                 new_failures = [f.format_line() for key, f in failures.items() if key in pending]
                 new_notes = [note for note in steering if note in pending]

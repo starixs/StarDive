@@ -1327,6 +1327,10 @@ class QwenNativeVadDuplex:
             if c.session_task is not None and not c.audio_only_confirm and a._pending_confirm is None:
                 await c.response_ready.wait()
                 if c.cancel_event.is_set() or a._authority_block_reason(c.authority) or not c.authorized():
+                    c.cancel_event.set()
+                    c.stop_tx()
+                    if not c.session_task.done():
+                        await asyncio.gather(c.session_task, return_exceptions=True)
                     return
             if c.steering:
                 a.context.steering = True

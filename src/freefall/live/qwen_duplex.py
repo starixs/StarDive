@@ -1398,6 +1398,7 @@ class QwenDuplex:
             return
         if c and pcm and c.preview:
             c.preview_consumed = True
+            a.context.retire_previous_items = False
             try:
                 outputs = await c.preview
                 for delta in (*c.released, *outputs):

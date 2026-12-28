@@ -2603,13 +2603,22 @@ class Session:
                 if getattr(agent, "_managed_disk_db", False) and not getattr(agent, "_writer_closing_store", False):
                     revoked_disk = True
                 agent.revoke_memory()
+                if not memory_enabled and hasattr(agent, "_memory_suspended"):
+                    agent._memory_suspended = True
             if purge and not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex
         self.memory = updated if memory_enabled else ""
         self._client_memory_enabled = memory_enabled
-        if memory_enabled and not clear and (changed or enabled_changed):
+        has_pending_agent_purge = any(
+            getattr(getattr(agent, "context", None), "_purge_on_exit_prefix", None) is not None
+            for agent in (self.live, self._qwen_text_agent)
+        )
+        if memory_enabled and (
+            (not clear and (changed or enabled_changed))
+            or (clear and not has_pending_agent_purge and not self._pending_fastbrain_purge)
+        ):
             self._refresh_memory_agents()
 
     def _refresh_memory_agents(self) -> None:

@@ -1897,6 +1897,7 @@ class QwenDirectLiveAgent:
                             self.s._pending_fastbrain_purge = False
                             # Clear with the switch still on starts an empty memory.
                             if self._managed_disk_db and getattr(self.s, "memory_on", False) and not self._closed:
+                                self._memory_suspended = False
                                 self.context.enable_persistence()
                     self.stats["async_writes_completed"] += 1
                 except Exception as exc:
@@ -3952,16 +3953,31 @@ class QwenDirectLiveAgent:
                 await update_prompt(base_prompt)
         if text_input:
             if self.context.voice_floor is not None:
-                if references_history(user_note):
+                goal = self.context.primary_goal
+                paused_active = bool(self._checkpoint_paused or self._takeover_paused)
+                text_continues_task = bool(
+                    (
+                        is_checkpoint_resume_phrase(user_note)
+                        and (paused_active or (goal is not None and goal.step_id > self.context.voice_floor))
+                    )
+                    or _matches_pending_option(user_note, self._pending_ask_options)
+                    or (
+                        paused_active
+                        and bool(self.context.active_primary_goal_text)
+                        and classify_utterance(user_note, has_active_goal=True) == "steering"
+                    )
+                )
+                dormant_resume = bool(
+                    is_checkpoint_resume_phrase(user_note)
+                    and not paused_active
+                    and goal is not None
+                    and goal.step_id <= self.context.voice_floor
+                )
+                if references_history(user_note) or dormant_resume:
                     self.context.voice_floor = None
                     self.context.retire_previous_items = False
-                elif (
-                    is_checkpoint_resume_phrase(user_note)
-                    or self._checkpoint_paused
-                    or self._takeover_paused
-                    or self._pending_ask_options
-                ):
-                    # Preserve current task floor on text resume ("继续") so ancient SQLite history never floods in.
+                elif text_continues_task:
+                    # Preserve current task floor on text resume/option/steering so ancient SQLite history never floods in.
                     self.context.retire_previous_items = False
                 else:
                     # Brand-new unrelated text task: advance floor to isolate it from earlier tasks.
@@ -3982,7 +3998,13 @@ class QwenDirectLiveAgent:
         if not sensitive_intent and getattr(self.context, "_live_notes", ""):
             sensitive_intent = is_sensitive_intent(self.context._live_notes)
 
-        if audio_pcm and not text_input and native_vad_turn is None and not self.context.previewing:
+        if (
+            audio_pcm
+            and not text_input
+            and native_vad_turn is None
+            and not self.context.previewing
+            and not (self.duplex and self.duplex.active and self.duplex.active.preview is not None)
+        ):
             self.context.begin_voice(
                 continuing=bool(
                     self.context.steering
@@ -4010,8 +4032,14 @@ class QwenDirectLiveAgent:
             self._voice_question = ""
         if check_voice and voice_text and self.context.voice_floor is not None:
             if is_checkpoint_resume_phrase(voice_text) and self.context.active_primary_goal_text:
-                self.context.voice_floor = None
-                reference = self.context.build_recovery_packet()
+                goal = self.context.primary_goal
+                if (
+                    not (self._checkpoint_paused or self._takeover_paused)
+                    and goal is not None
+                    and goal.step_id <= self.context.voice_floor
+                ):
+                    self.context.voice_floor = None
+                    reference = self.context.build_recovery_packet()
             elif references_history(voice_text):
                 # The current utterance, not a model guess, requested earlier work.
                 reference = self.s.live_context() if getattr(self.s, "memory_on", False) else ""
@@ -4063,6 +4091,8 @@ class QwenDirectLiveAgent:
                     self._arm_idle_disconnect()
                 raise
             if handled_strategy:
+                if self.context.retire_previous_items and isinstance(self.adapter, QwenRealtimeAdapter):
+                    await self.adapter.retire_pending_items(self.context)
                 if prestreamed_audio:
                     await self._retire_prestreamed_audio("live_strategy")
                 self._busy = False
@@ -4087,6 +4117,8 @@ class QwenDirectLiveAgent:
                     self._arm_idle_disconnect()
                 raise
             if handled_fast_lane:
+                if self.context.retire_previous_items and isinstance(self.adapter, QwenRealtimeAdapter):
+                    await self.adapter.retire_pending_items(self.context)
                 self._busy = False
                 self._arm_idle_disconnect()
                 return

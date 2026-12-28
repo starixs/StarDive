@@ -495,3 +495,307 @@ def test_unrelated_text_task_after_voice_retires_stale_ws_items(monkeypatch):
             assert a.context.retire_previous_items is False
 
     asyncio.run(run())
+
+
+def test_voice_clarification_chinese_aliases_and_multistep():
+    from freefall.stardive.intent import voice_clarification
+
+    # Localized CN <-> EN and shorthand <-> canonical single-app opens must match.
+    for utterance, target in (
+        ("打开计算器", "Calculator"),
+        ("打开微信", "WeChat"),
+        ("打开备忘录", "Notes"),
+        ("打开访达", "Finder"),
+        ("打开终端", "Terminal"),
+        ("打开飞书", "Lark"),
+        ("打开飞书", "Feishu"),
+        ("打开系统设置", "System Settings"),
+        ("打开设置", "System Settings"),
+        ("打开Chrome", "Google Chrome"),
+        ("打开VSCode", "Visual Studio Code"),
+    ):
+        assert voice_clarification(utterance, open_target=target) == "", (utterance, target)
+
+    # Genuine wrong-app mismatches and extra actions on single opens stay blocked.
+    assert voice_clarification("打开计算器", open_target="Notes") == "target_conflict"
+    assert voice_clarification("打开计算器", other_action=True) == "extra_action"
+
+    # Comma-less Chinese multi-step commands must not be treated as single-app opens.
+    for utterance, target in (
+        ("打开计算器算16-9", "Calculator"),
+        ("打开计算器算 78+56-45", "Calculator"),
+        ("打开备忘录写一段文字", "Notes"),
+        ("打开Safari查天气", "Safari"),
+        ("打开浏览器查天气", "Safari"),
+        ("打开微信给张三发消息", "WeChat"),
+    ):
+        assert voice_clarification(utterance, open_target=target) == "", utterance
+        assert voice_clarification(utterance, other_action=True) == "", utterance
+
+
+def test_duplex_preview_does_not_delete_step0_items_on_step1(monkeypatch):
+    from freefall.live.qwen_duplex import QwenDuplex, Speech
+
+    async def run():
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(manual_replies=["done 第二步完成\n"])
+        async with _native_live(monkeypatch, [peer], client=client) as (a, _, _, _):
+            # Simulate an already-connected warm socket with step 0 items created during duplex preview.
+            await a.adapter.open(a.context.system_prompt)
+            a.adapter._ws_turn_items.clear()
+            from freefall.stardive.adapters.qwen_realtime import _WsTurn
+
+            a.adapter._ws_turn_items.append(_WsTurn(item_ids=["step0_audio", "step0_out"], is_voice_source=True))
+            a.context.begin_voice(continuing=False)
+            a.context.retire_previous_items = False
+
+            duplex = QwenDuplex(a, None, None, None)
+            duplex.native_stream = True
+            speech = Speech(authority=a._capture_authority(), key=(1, "1"), onset=0.0, busy=False)
+            speech.frame = client.session.ring.newest()
+            speech.sent = 640
+            speech.preview = asyncio.create_task(asyncio.sleep(0, result=["click 500 500\n"]))
+            a.duplex = duplex
+            duplex.active = speech
+
+            await a._run_utterance(
+                b"\x01\x00" * 320,
+                "",
+                authority=speech.authority,
+                local_transcript="点击按钮",
+                prestreamed_audio=True,
+            )
+
+            deleted_ids = {
+                ev.get("item_id")
+                for ev in peer.sent
+                if isinstance(ev, dict) and ev.get("type") == "conversation.item.delete"
+            }
+            assert "step0_audio" not in deleted_ids
+            assert "step0_out" not in deleted_ids
+
+    asyncio.run(run())
+
+
+def test_spoken_resume_keeps_voice_floor_for_in_session_paused_task(monkeypatch):
+    """Spoken '继续' on an active in-session paused task must keep voice_floor and not leak ancient SQLite history."""
+
+    async def run():
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(vad_replies=[{"transcript": "继续", "reply": "done 已继续完成\n"}])
+        async with _native_live(monkeypatch, [peer], client=client) as (a, _, mic, _dial):
+            a.context._step_counter = 75
+            a.context.remember_failure("click", "click 450 18", "post_permission_denied", x_norm=450, y_norm=18)
+            a.context._compacted_summary = (
+                "ge\n- step 8: act=none | receipt=\n- step 75: act=click 450 18 | receipt=post_permission_denied"
+            )
+            a.context._step_counter = 929
+            a.context.begin_voice(continuing=False)
+            a.context._step_counter = 930
+            a.context.record_user_intent("用计算器算 78+56-45", step_id=930)
+            a.context.set_primary_goal_status("paused", persist=False)
+            a.context.remember_action("click 401 363", "dispatched_check_new_frame")
+            a._checkpoint_paused = True
+
+            await mic.feed(12, VOICE)
+            await _until(lambda: a.turn is not None and a.turn.done())
+
+            assert a.context.voice_floor == 929
+            wire_dump = json.dumps(peer.sent, ensure_ascii=False)
+            assert "post_permission_denied" not in wire_dump
+            assert "450 18" not in wire_dump
+            assert "- step 8:" not in wire_dump
+
+    asyncio.run(run())
+
+
+def test_in_task_failures_and_steering_notes_send_incrementally_above_voice_floor(monkeypatch):
+    """In-task avoid zones and steering notes (step_id > voice_floor) must still be sent incrementally, while pre-floor ones stay blocked."""
+
+    async def run():
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(
+            vad_replies=[{"transcript": "帮我点一下", "reply": "done step0\n"}],
+            manual_replies=["done step1\n"],
+        )
+        async with _native_live(monkeypatch, [peer], client=client) as (a, _, mic, _dial):
+            a.adapter.max_hot_ws_turns = 8
+            a.context._step_counter = 5
+            a.context.remember_failure("click", "click 111 222", "stale_pre_floor", x_norm=111, y_norm=222)
+            a.context._step_counter = 20
+            await mic.feed(12, VOICE)
+            await _until(lambda: a.turn is not None and a.turn.done())
+            floor = a.context.voice_floor
+            assert floor == 20
+
+            # Active in-task goal above voice_floor, followed by an in-task failure and steering note.
+            a.context._step_counter = floor + 1
+            a.context.record_user_intent("帮我点一下", source="voice", step_id=floor + 1, persist=False)
+            a.context._step_counter = floor + 2
+            a.context.remember_failure("click", "click 333 444", "in_task_avoid", x_norm=333, y_norm=444)
+            a.context.record_user_intent("改点右下角", source="voice", force_steering=True, persist=False)
+
+            # Follow-up warm-WS step (snapshot unchanged, so incremental pending path must fire).
+            sent_before = len(peer.sent)
+            deltas = [
+                d
+                async for d in a.adapter.stream_turn(
+                    context=a.context,
+                    frame=None,
+                    user_text="继续核对",
+                )
+            ]
+            assert deltas
+            new_wire = json.dumps(peer.sent[sent_before:], ensure_ascii=False)
+            assert "in_task_avoid" in new_wire
+            assert "改点右下角" in new_wire
+            assert "stale_pre_floor" not in new_wire
+            assert "111 222" not in new_wire
+
+    asyncio.run(run())
+
+
+def test_unrelated_text_task_while_paused_advances_floor_and_retires_ws_items(monkeypatch):
+    """An unrelated text task sent while _checkpoint_paused or _pending_ask_options is active must advance voice_floor and retire stale WS items."""
+
+    async def run():
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(
+            vad_replies=[{"transcript": "画面上有什么", "reply": "done FirstAnswer\n"}],
+            manual_replies=["done 新任务完成\n"],
+        )
+        async with _native_live(monkeypatch, [peer], client=client) as (a, _, mic, _dial):
+            await mic.feed(12, VOICE)
+            await _until(lambda: a.turn is not None and a.turn.done())
+            prior_ids = [iid for t in a.adapter._ws_turn_items for iid in t.item_ids]
+            old_floor = a.context.voice_floor
+            assert prior_ids and old_floor is not None
+            a._checkpoint_paused = True
+            a._pending_ask_options = ["选项A", "选项B"]
+
+            await a._run_utterance(None, "帮我总结当前网页的重点内容", text_input=True)
+
+            assert a.context.voice_floor > old_floor
+            deleted_ids = {
+                ev.get("item_id")
+                for ev in peer.sent
+                if isinstance(ev, dict) and ev.get("type") == "conversation.item.delete"
+            }
+            for iid in prior_ids:
+                assert iid in deleted_ids
+
+    asyncio.run(run())
+
+
+def test_fast_lane_unrelated_text_task_retires_stale_ws_items(monkeypatch):
+    """A fast-lane unrelated text task after a voice task must retire stale warm-socket items and pinned goal."""
+
+    async def run():
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(
+            vad_replies=[{"transcript": "画面上有什么", "reply": "done FirstAnswer\n"}],
+        )
+        async with _native_live(monkeypatch, [peer], client=client) as (a, _, mic, _dial):
+            await mic.feed(12, VOICE)
+            await _until(lambda: a.turn is not None and a.turn.done())
+            prior_ids = [iid for t in a.adapter._ws_turn_items for iid in t.item_ids]
+            assert prior_ids
+            a.adapter._goal_item_id = "stale_goal_fastlane"
+            a.adapter._pinned_audio_item_id = "stale_audio_fastlane"
+
+            await a._run_utterance(None, "打开计算器", text_input=True)
+
+            deleted_ids = {
+                ev.get("item_id")
+                for ev in peer.sent
+                if isinstance(ev, dict) and ev.get("type") == "conversation.item.delete"
+            }
+            for iid in prior_ids:
+                assert iid in deleted_ids
+            assert "stale_goal_fastlane" in deleted_ids
+            assert "stale_audio_fastlane" in deleted_ids
+            assert a.context.retire_previous_items is False
+
+    asyncio.run(run())
+
+
+def test_native_vad_revoked_authority_after_response_ready_drains_session_task(monkeypatch):
+    from freefall.live.qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex
+
+    async def run():
+        client = _client(monkeypatch)
+        a = QwenDirectLiveAgent(client.session, adapter=QwenRealtimeAdapter("offline"), db_path=":memory:")
+        duplex = QwenNativeVadDuplex(a, None, None)
+        drained = False
+
+        async def _session():
+            nonlocal drained
+            await turn.cancel_event.wait()
+            drained = True
+
+        turn = NativeVoiceTurn(
+            authority=a._capture_authority(),
+            key=(1, "7"),
+            onset_ts=0.0,
+            barge_in=False,
+            created_mono=0.0,
+        )
+        turn.session_task = asyncio.create_task(_session())
+
+        async def _revoke_mid_wait():
+            await asyncio.sleep(0.01)
+            a._interrupt_seq += 1
+            turn.response_ready.set()
+
+        revoker = asyncio.create_task(_revoke_mid_wait())
+        try:
+            await duplex.run(turn)
+            await revoker
+            assert turn.cancel_event.is_set()
+            assert drained is True
+            assert turn.session_task.done()
+        finally:
+            await a.close()
+
+    asyncio.run(run())
+
+
+def test_clear_while_enabled_after_disable_resets_suspended_and_upgrades_in_memory(tmp_path):
+    async def run():
+        # 8a: disk DB active -> disable -> clear with enabled=True -> record new work -> preference update must NOT wipe new work.
+        s = Session(Config(data_dir=str(tmp_path / "case_a"), stt="none", provider="fake:scripted"), _FakeWS())
+        s.owner = True
+        s.set_memory("", enabled=True)
+        a = s.live = QwenDirectLiveAgent(s, adapter=QwenRealtimeAdapter("offline"))
+        await a.start()
+        try:
+            a.context.queue_goal("BeforeDisable", "active")
+            await a.context.writes.join()
+            s.set_memory("", enabled=False)
+            assert a._memory_suspended is True
+            s.set_memory("", enabled=True, clear=True)
+            await a.context.writes.join()
+            assert a._memory_suspended is False
+            a.context.queue_goal("NewWork", "active")
+            await a.context.writes.join()
+            s.set_memory("Stated preferences: Brief", enabled=True)
+            assert a.context.active_primary_goal_text == "NewWork"
+        finally:
+            await a.close()
+
+        # 8b: started disabled with no disk DB -> set_memory("", enabled=True, clear=True) must upgrade from :memory: to managed disk DB.
+        s2 = Session(Config(data_dir=str(tmp_path / "case_b"), stt="none", provider="fake:scripted"), _FakeWS())
+        s2.owner = True
+        s2.set_memory("", enabled=False)
+        a2 = s2.live = QwenDirectLiveAgent(s2, adapter=QwenRealtimeAdapter("offline"))
+        await a2.start()
+        try:
+            assert a2.context.store.path == ":memory:"
+            s2.set_memory("", enabled=True, clear=True)
+            assert a2._managed_disk_db is True
+            assert a2.context.store.path != ":memory:"
+            assert a2._memory_suspended is False
+        finally:
+            await a2.close()
+
+    asyncio.run(run())
