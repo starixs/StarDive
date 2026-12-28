@@ -34,13 +34,21 @@ public struct CapturedFrame: Sendable {
     public var tileGrid: String? = nil
     public var tileDiffRatio: Double? = nil
     public var tileRGBDiffRatio: Double? = nil
+    /// Sparse lossless 32x32 changed tile summaries (`[tile_idx, changed_px, max_delta, span_w, span_h]`).
+    public var diffTiles: [[Int]]? = nil
+    public var diffTileOverflow: Bool? = nil
+    /// Exact `[x, y, w, h]` normalized `0..1000` sub-region captured for an
+    /// on-demand native ROI frame; nil on full-surface frames.
+    public var cropRegion: [Double]? = nil
 
     public var mapping: Mapping { Mapping(shotW: width, shotH: height, display: display) }
     public var meta: FrameMeta {
         FrameMeta(seq: seq, width: width, height: height, display: display.id, scale: display.scale, changedRect: changedRect,
                   region: cropped ? [display.x, display.y, display.widthPt, display.heightPt] : nil, windows: windows,
                   captured: captured.map { min($0, ts) }, tileGrid: tileGrid,
-                  tileDiffRatio: tileDiffRatio, tileRGBDiffRatio: tileRGBDiffRatio)
+                  tileDiffRatio: tileDiffRatio, tileRGBDiffRatio: tileRGBDiffRatio,
+                  diffTiles: diffTiles, diffTileOverflow: diffTileOverflow,
+                  cropRegion: cropRegion)
     }
 }
 
@@ -148,6 +156,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var newestProvenCapture = -1.0
     private var deliveryFloor = -1.0
     private var lastEmitAttempt: Double = -1
+    private var lastLosslessProbeAt: Double = -1
     let ci = CIContext(options: [.cacheIntermediates: false])
     var display: DisplayGeometry
     /// Session-clock read for capture pacing and timestamps. Replaceable in tests.
@@ -389,7 +398,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async { [weak self] in
             guard let self else { return }
             if !enabled {
-                self.cancelPending(resetPacer: true)
+                self.cancelPending(resetPacer: true, clearInspect: false)
             } else {
                 self.pacer.endVerification()
                 self.pacer.minInterval = self.stardiveMinSendInterval
@@ -457,13 +466,15 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func cancelPending(resetPacer: Bool = false) {
+    private func cancelPending(resetPacer: Bool = false, clearInspect: Bool = true) {
         trailingTimer?.cancel()
         trailingTimer = nil
         trailing = nil
         if resetPacer {
             newestProvenCapture = -1
             deliveryFloor = -1
+            lastLosslessProbeAt = -1
+            if clearInspect { pendingInspect = nil }
             pacer.reset()
             cancelActionFallback()
         } else {
@@ -550,10 +561,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let active = stardive ?? stardiveSampling
         let cfg = SCStreamConfiguration()
         let (w, h) = frameSize(for: area, stardive: active, maxEdge: maxEdge)
-        if active && maxEdge == nil {
-            // Mapping and privacy masks use the entire frame, without letterboxing.
+        if (active && maxEdge == nil) || area != full || maxEdge != nil {
+            // Mapping, privacy masks, and high-res/ROI snapshots must fill the buffer without letterboxing.
             cfg.preservesAspectRatio = false
             cfg.scalesToFit = true
+        }
+        if #available(macOS 14.0, *), maxEdge != nil {
+            cfg.captureResolution = .best
         }
         cfg.width = w
         cfg.height = h
@@ -633,8 +647,29 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         var appliedStarDive: Bool? = nil
     }
 
+    /// On-screen normal-layer window in Quartz global points (front-to-back Z-order).
+    public struct VisibleWindow: Equatable, Sendable {
+        public var pid: pid_t
+        public var x: Double
+        public var y: Double
+        public var w: Double
+        public var h: Double
+
+        public init(pid: pid_t, x: Double, y: Double, w: Double, h: Double) {
+            self.pid = pid
+            self.x = x
+            self.y = y
+            self.w = w
+            self.h = h
+        }
+    }
+
     /// The bound app's on-screen normal windows (Quartz points). Replaceable in tests.
     var appWindows: (pid_t) -> [(x: Double, y: Double, w: Double, h: Double)] = { ScreenCapturer.windowBounds(pid: $0) }
+    /// All on-screen normal-layer windows in front-to-back Z-order (excluding StarDive itself). Replaceable in tests.
+    var onScreenWindows: () -> [VisibleWindow] = { ScreenCapturer.visibleWindows() }
+    /// Frontmost application PID for window-aware ROI framing. Replaceable in tests.
+    var frontmostAppPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
     /// Every connected display. Replaceable in tests.
     var displays: () -> [DisplayGeometry] = { Displays.all() }
     /// The display a move is waiting for; every frame is dropped meanwhile.
@@ -1030,23 +1065,283 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private var pendingInspectMaxEdge: Int?
+    private struct PendingInspect {
+        var maxEdge: Int
+        var region: [Int]?
+    }
+
+    private var pendingInspect: PendingInspect?
 
     private enum SnapshotKind {
         case quiet(afterHold: Bool)
         case trailing(bypassPace: Bool)
         case actionBoundary
-        case inspect(maxEdge: Int)
+        case inspect(maxEdge: Int, region: [Int]?)
+    }
+
+    /// Resolve a `0..1000` normalized `[x, y, w, h]` sub-region inside `area` into
+    /// pixel-aligned top-left pixel bounds of a `(fullWidth, fullHeight)` capture buffer,
+    /// Quartz point `subArea`, and authoritative normalized `cropRegion`.
+    ///
+    /// Implements Funnel-style hierarchical ROI framing:
+    /// - For Funnel L0 -> L1 window-discovery requests (`reqW >= 45% && reqH >= 45%` of `area`),
+    ///   resolves the topmost visible on-screen window in Z-order containing the focus center
+    ///   (with edge-miss rescue for a preferred compact window or desktop near-miss). Non-fullscreen
+    ///   windows (`< 72%` area) are framed deterministically as the complete window + uniform padding
+    ///   (32px tile-aligned when fitting the 640-tile 1:1 budget so Brain can pass through zero-reencode),
+    ///   guaranteeing identical coordinate mappings across consecutive steps. Maximized windows keep
+    ///   the generous ~50% regional crop biased inside the window bounds.
+    /// - For Funnel L1 -> L2 deep sub-region requests (`< 45%` on either axis), never re-expands back
+    ///   out to the full window; preserves the requested sub-region size while trimming off-window waste.
+    public static func resolveROIPixelBounds(
+        fullWidth: Int,
+        fullHeight: Int,
+        area: DisplayGeometry,
+        normRegion: [Int],
+        windowBounds: [(x: Double, y: Double, w: Double, h: Double)] = [],
+        visibleWindows: [VisibleWindow] = [],
+        preferredPID: pid_t? = nil
+    ) -> (pixelRect: CGRect, subArea: DisplayGeometry, cropRegion: [Double])? {
+        guard normRegion.count == 4, fullWidth > 0, fullHeight > 0, area.widthPt > 0, area.heightPt > 0 else { return nil }
+        let rx = normRegion[0], ry = normRegion[1], rw = normRegion[2], rh = normRegion[3]
+        guard rx >= 0, ry >= 0, rx < 1000, ry < 1000, rw > 0, rh > 0, rw <= 1000, rh <= 1000 else { return nil }
+
+        let areaWPx = Double(fullWidth)
+        let areaHPx = Double(fullHeight)
+        let nx1 = Double(rx)
+        let ny1 = Double(ry)
+        let nx2 = Double(min(1000, rx + rw))
+        let ny2 = Double(min(1000, ry + rh))
+        guard nx2 > nx1, ny2 > ny1 else { return nil }
+
+        var px1 = floor((nx1 / 1000.0) * areaWPx)
+        var py1 = floor((ny1 / 1000.0) * areaHPx)
+        var px2 = ceil((nx2 / 1000.0) * areaWPx)
+        var py2 = ceil((ny2 / 1000.0) * areaHPx)
+
+        let minW = min(areaWPx, 32.0)
+        let minH = min(areaHPx, 32.0)
+        if px2 - px1 < minW {
+            let cx = (px1 + px2) / 2.0
+            px1 = floor(cx - minW / 2.0)
+            px2 = px1 + minW
+        }
+        if py2 - py1 < minH {
+            let cy = (py1 + py2) / 2.0
+            py1 = floor(cy - minH / 2.0)
+            py2 = py1 + minH
+        }
+        if px1 < 0 { px2 -= px1; px1 = 0 }
+        if py1 < 0 { py2 -= py1; py1 = 0 }
+        if px2 > areaWPx { px1 -= (px2 - areaWPx); px2 = areaWPx }
+        if py2 > areaHPx { py1 -= (py2 - areaHPx); py2 = areaHPx }
+        px1 = max(0, px1)
+        py1 = max(0, py1)
+        px2 = min(areaWPx, max(px1 + 1, px2))
+        py2 = min(areaHPx, max(py1 + 1, py2))
+
+        let allWindows: [VisibleWindow] = !visibleWindows.isEmpty
+            ? visibleWindows
+            : windowBounds.map { VisibleWindow(pid: 0, x: $0.x, y: $0.y, w: $0.w, h: $0.h) }
+
+        if !allWindows.isEmpty {
+            let centerX = (px1 + px2) / 2.0
+            let centerY = (py1 + py2) / 2.0
+            let scaleX = areaWPx / area.widthPt
+            let scaleY = areaHPx / area.heightPt
+            let totalArea = max(1.0, areaWPx * areaHPx)
+
+            struct ClippedWin {
+                let pid: pid_t
+                let x1: Double
+                let y1: Double
+                let x2: Double
+                let y2: Double
+                var w: Double { x2 - x1 }
+                var h: Double { y2 - y1 }
+                let areaFrac: Double
+            }
+
+            let clipped: [ClippedWin] = allWindows.compactMap { win in
+                guard win.w > 0, win.h > 0,
+                      [win.x, win.y, win.w, win.h].allSatisfy(\.isFinite) else { return nil }
+                let wx1 = max(0.0, floor((win.x - area.x) * scaleX))
+                let wy1 = max(0.0, floor((win.y - area.y) * scaleY))
+                let wx2 = min(areaWPx, ceil((win.x + win.w - area.x) * scaleX))
+                let wy2 = min(areaHPx, ceil((win.y + win.h - area.y) * scaleY))
+                guard wx2 - wx1 >= 32.0, wy2 - wy1 >= 32.0 else { return nil }
+                return ClippedWin(
+                    pid: win.pid, x1: wx1, y1: wy1, x2: wx2, y2: wy2,
+                    areaFrac: ((wx2 - wx1) * (wy2 - wy1)) / totalArea
+                )
+            }
+
+            func biasAxis(_ lo: inout Double, _ hi: inout Double, winLo: Double, winHi: Double, limit: Double) {
+                let roiLen = hi - lo
+                let winLen = winHi - winLo
+                if winLen <= roiLen {
+                    let pad = min(12.0, floor((roiLen - winLen) / 2.0))
+                    let targetLo = max(0.0, winLo - pad)
+                    let targetHi = min(limit, winHi + pad)
+                    if lo > targetLo {
+                        lo = targetLo
+                        hi = lo + roiLen
+                    } else if hi < targetHi {
+                        hi = targetHi
+                        lo = hi - roiLen
+                    }
+                } else {
+                    if lo < winLo {
+                        lo = winLo
+                        hi = lo + roiLen
+                    } else if hi > winHi {
+                        hi = winHi
+                        lo = hi - roiLen
+                    }
+                }
+                if lo < 0.0 { hi -= lo; lo = 0.0 }
+                if hi > limit { lo -= (hi - limit); hi = limit }
+                lo = max(0.0, floor(lo))
+                hi = min(limit, max(lo + 1.0, ceil(hi)))
+            }
+
+            func isNonFullscreen(_ w: ClippedWin) -> Bool {
+                w.areaFrac < 0.72 && !(w.w >= areaWPx * 0.88 && w.h >= areaHPx * 0.85)
+            }
+
+            func distancePt(_ x: Double, _ y: Double, to w: ClippedWin) -> Double {
+                let dx = max(0.0, max(w.x1 - x, x - w.x2)) / max(1e-6, scaleX)
+                let dy = max(0.0, max(w.y1 - y, y - w.y2)) / max(1e-6, scaleY)
+                return hypot(dx, dy)
+            }
+
+            // Compare before pixel rounding so a narrow request stays narrow.
+            let isWindowSnapRequest = nx2 - nx1 >= 450 && ny2 - ny1 >= 450
+
+            if isWindowSnapRequest {
+                let directIdx = clipped.firstIndex {
+                    centerX >= $0.x1 && centerX <= $0.x2 && centerY >= $0.y1 && centerY <= $0.y2
+                }
+                var chosen: ClippedWin? = directIdx.map { clipped[$0] }
+                let edgeClamped = (px1 <= 0.0) || (px2 >= areaWPx) || (py1 <= 0.0) || (py2 >= areaHPx)
+
+                if let idx = directIdx {
+                    if !isNonFullscreen(clipped[idx]), let pref = preferredPID, pref > 0 {
+                        // Rough click missed a preferred (frontmost/opened) compact window's edge onto
+                        // the maximized background window behind it: rescue to the foreground compact window.
+                        let foregroundCompact = clipped[0..<idx].filter { $0.pid == pref && $0.areaFrac < 0.50 }
+                        if let near = foregroundCompact.first(where: { distancePt(centerX, centerY, to: $0) <= 48.0 }) {
+                            chosen = near
+                        } else if edgeClamped,
+                                  let inside = foregroundCompact.first(where: {
+                                      let wcx = ($0.x1 + $0.x2) / 2.0
+                                      let wcy = ($0.y1 + $0.y2) / 2.0
+                                      return wcx >= px1 && wcx <= px2 && wcy >= py1 && wcy <= py2
+                                  }) {
+                            chosen = inside
+                        }
+                    }
+                } else {
+                    // Rough click landed on desktop: rescue to nearest non-fullscreen window within 48pt.
+                    if let near = clipped
+                        .filter({ isNonFullscreen($0) && distancePt(centerX, centerY, to: $0) <= 48.0 })
+                        .min(by: { distancePt(centerX, centerY, to: $0) < distancePt(centerX, centerY, to: $1) }) {
+                        chosen = near
+                    }
+                }
+
+                if let win = chosen {
+                    if isNonFullscreen(win) {
+                        let padPx = min(24.0, max(12.0, (8.0 * max(scaleX, scaleY)).rounded()))
+                        let winPadX1 = max(0.0, floor(win.x1 - padPx))
+                        let winPadY1 = max(0.0, floor(win.y1 - padPx))
+                        let winPadX2 = min(areaWPx, ceil(win.x2 + padPx))
+                        let winPadY2 = min(areaHPx, ceil(win.y2 + padPx))
+                        let paddedW = max(32.0, winPadX2 - winPadX1)
+                        let paddedH = max(32.0, winPadY2 - winPadY1)
+
+                        // Preserve the shared display's aspect ratio (e.g. ~1.54:1 on 16:10, ~1.78:1 on 16:9)
+                        // with a 620-tile 1:1 minimum floor so Realtime video streams locked to the initial
+                        // landscape cruise grid never center-crop, pillarbox, or stretch portrait windows,
+                        // while still enclosing 100% of the window deterministically with zero clipping.
+                        let screenAR = areaWPx / max(1.0, areaHPx)
+                        let minNativePixels = 620.0 * 1024.0
+                        let floorW = min(areaWPx, ceil(sqrt(minNativePixels * screenAR)))
+                        let floorH = min(areaHPx, ceil(sqrt(minNativePixels / max(0.1, screenAR))))
+                        let targetW = min(areaWPx, max(floorW, max(paddedW, ceil(paddedH * screenAR))))
+                        let targetH = min(areaHPx, max(floorH, max(paddedH, ceil(paddedW / max(0.1, screenAR)))))
+                        let wcx = (winPadX1 + winPadX2) / 2.0
+                        let wcy = (winPadY1 + winPadY2) / 2.0
+                        var fx1 = floor(wcx - targetW / 2.0)
+                        var fx2 = fx1 + targetW
+                        if fx1 < 0.0 { fx2 -= fx1; fx1 = 0.0 }
+                        if fx2 > areaWPx { fx1 -= (fx2 - areaWPx); fx2 = areaWPx }
+                        var fy1 = floor(wcy - targetH / 2.0)
+                        var fy2 = fy1 + targetH
+                        if fy1 < 0.0 { fy2 -= fy1; fy1 = 0.0 }
+                        if fy2 > areaHPx { fy1 -= (fy2 - areaHPx); fy2 = areaHPx }
+
+                        px1 = max(0.0, floor(fx1))
+                        py1 = max(0.0, floor(fy1))
+                        px2 = min(areaWPx, max(px1 + 1.0, ceil(fx2)))
+                        py2 = min(areaHPx, max(py1 + 1.0, ceil(fy2)))
+                    } else {
+                        biasAxis(&px1, &px2, winLo: win.x1, winHi: win.x2, limit: areaWPx)
+                        biasAxis(&py1, &py2, winLo: win.y1, winHi: win.y2, limit: areaHPx)
+                    }
+                }
+            } else if let win = clipped.first(where: {
+                centerX >= $0.x1 && centerX <= $0.x2 && centerY >= $0.y1 && centerY <= $0.y2
+            }) {
+                // Funnel L1 -> L2 sub-region or explicit narrow inspect box: never re-expand to full window;
+                // only trim off-window waste while keeping exact requested sub-region size.
+                biasAxis(&px1, &px2, winLo: win.x1, winHi: win.x2, limit: areaWPx)
+                biasAxis(&py1, &py2, winLo: win.y1, winHi: win.y2, limit: areaHPx)
+            }
+        }
+
+        let subArea = DisplayGeometry(
+            id: area.id,
+            x: area.x + (px1 * area.widthPt) / areaWPx,
+            y: area.y + (py1 * area.heightPt) / areaHPx,
+            widthPt: ((px2 - px1) * area.widthPt) / areaWPx,
+            heightPt: ((py2 - py1) * area.heightPt) / areaHPx,
+            scale: area.scale
+        )
+        let cropRegion: [Double] = [
+            (px1 / areaWPx) * 1000.0,
+            (py1 / areaHPx) * 1000.0,
+            ((px2 - px1) / areaWPx) * 1000.0,
+            ((py2 - py1) / areaHPx) * 1000.0,
+        ]
+        return (CGRect(x: px1, y: py1, width: px2 - px1, height: py2 - py1), subArea, cropRegion)
+    }
+
+    /// Resolve a `0..1000` normalized `[x, y, w, h]` sub-region inside `area` into
+    /// pixel-aligned screen points and the authoritative normalized `cropRegion`
+    /// actually captured. Never widens beyond `area`.
+    public static func resolveROISubrect(
+        area: DisplayGeometry,
+        normRegion: [Int]
+    ) -> (subArea: DisplayGeometry, cropRegion: [Double])? {
+        let scale = max(1.0, area.scale)
+        let fullW = max(1, Int((area.widthPt * scale).rounded()))
+        let fullH = max(1, Int((area.heightPt * scale).rounded()))
+        guard let resolved = resolveROIPixelBounds(fullWidth: fullW, fullHeight: fullH, area: area, normRegion: normRegion) else {
+            return nil
+        }
+        return (resolved.subArea, resolved.cropRegion)
     }
 
     /// Capture one fresh frame at up to `maxEdge` pixels on its long edge
-    /// through the current content filter, mask and geometry checks.
-    func requestInspectSnapshot(maxEdge: Int) {
+    /// (or native physical pixels of `region` when supplied) through the current
+    /// content filter, mask and geometry checks.
+    func requestInspectSnapshot(maxEdge: Int, region: [Int]? = nil) {
         let clamped = min(max(maxEdge, options.maxEdge), 4096)
         queue.async { [weak self] in
             guard let self, !self.stopped, self.lastHold == nil else { return }
             self.refreshRegionIfDue()
-            self.requestSnapshot(.inspect(maxEdge: clamped))
+            self.requestSnapshot(.inspect(maxEdge: clamped, region: region))
         }
     }
 
@@ -1065,8 +1360,16 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !stopped, !snapshotPending, !regionPending, movingTo == nil else {
             if snapshotPending, !stopped, !regionPending, movingTo == nil {
                 switch kind {
-                case .inspect(let maxEdge):
-                    pendingInspectMaxEdge = max(pendingInspectMaxEdge ?? 0, maxEdge)
+                case .inspect(let maxEdge, let region):
+                    if let region {
+                        guard Self.resolveROISubrect(area: display, normRegion: region) != nil else { return }
+                        pendingInspect = PendingInspect(maxEdge: maxEdge, region: region)
+                    } else if let existing = pendingInspect, existing.region == nil {
+                        pendingInspect = PendingInspect(maxEdge: max(existing.maxEdge, maxEdge), region: nil)
+                    } else {
+                        // Newer full-surface inspect request supersedes any queued ROI request.
+                        pendingInspect = PendingInspect(maxEdge: maxEdge, region: nil)
+                    }
                 case .trailing(let bypassPace) where stardiveSampling:
                     if var intent = trailing {
                         intent.snapshotQueued = true
@@ -1083,6 +1386,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let asked = now()
         let inspectMaxEdge: Int?
+        let captureArea = display
+        var resolvedROI: (surfaceArea: DisplayGeometry, normRegion: [Int], nativeEdge: Int, outputMaxEdge: Int)? = nil
         switch kind {
         case .quiet(let afterHold):
             inspectMaxEdge = nil
@@ -1100,21 +1405,31 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         case .actionBoundary:
             inspectMaxEdge = nil
             guard pacer.actionBoundarySatisfied(by: asked) else { return }
-        case .inspect(let maxEdge):
-            inspectMaxEdge = maxEdge
+        case .inspect(let maxEdge, let region):
             guard lastHold == nil else { return }
+            if let region {
+                guard Self.resolveROISubrect(area: display, normRegion: region) != nil else { return }
+                // Capture the full shared surface at native physical resolution (.best) and
+                // crop exact pixels on GPU via CIImage, avoiding ScreenCaptureKit sourceRect
+                // scaling/letterbox/offset discrepancies across macOS versions.
+                let nativeEdge = min(8192, max(maxEdge, Int(ceil(max(display.widthPt, display.heightPt) * max(1.0, display.scale)))))
+                inspectMaxEdge = nativeEdge
+                resolvedROI = (display, region, nativeEdge, maxEdge)
+            } else {
+                inspectMaxEdge = maxEdge
+            }
         }
         snapshotPending = true
         let generation = filterGeneration
         let sampleGen = completeGeneration
         let sentSeq = seq
         let token = pendingToken
-        snapshot(configuration(for: display, maxEdge: inspectMaxEdge)) { [weak self] pb in
+        snapshot(configuration(for: captureArea, maxEdge: inspectMaxEdge)) { [weak self] pb in
             guard let self else { return }
             self.queue.async {
                 self.snapshotPending = false
-                let retryInspect = self.pendingInspectMaxEdge
-                self.pendingInspectMaxEdge = nil
+                let retryInspect = self.pendingInspect
+                self.pendingInspect = nil
                 let retryTrailing = self.trailing?.snapshotQueued == true
                 let retryBypass = self.trailing?.bypassPace == true
                 if retryTrailing {
@@ -1124,10 +1439,21 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.actionSnapshotQueued = false
                 defer {
                     if !self.stopped, !self.snapshotPending, !self.regionPending, self.movingTo == nil {
-                        if let edge = retryInspect, self.lastHold == nil {
-                            self.requestSnapshot(.inspect(maxEdge: edge))
+                        if let req = retryInspect, self.lastHold == nil {
+                            self.requestSnapshot(.inspect(maxEdge: req.maxEdge, region: req.region))
+                            if self.snapshotPending {
+                                if retryAction, self.pacer.hasActionBoundary {
+                                    self.actionSnapshotQueued = true
+                                }
+                                if self.stardiveSampling, retryTrailing, self.trailing != nil {
+                                    self.trailing?.snapshotQueued = true
+                                }
+                            }
                         } else if retryAction, self.pacer.hasActionBoundary, self.lastHold == nil {
                             self.requestSnapshot(.actionBoundary)
+                            if self.snapshotPending, self.stardiveSampling, retryTrailing, self.trailing != nil {
+                                self.trailing?.snapshotQueued = true
+                            }
                         } else if self.stardiveSampling, retryTrailing, self.trailing != nil {
                             self.requestSnapshot(.trailing(bypassPace: retryBypass))
                         }
@@ -1143,10 +1469,41 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 // An older stream callback may arrive while a snapshot is in flight.
                 // Unknown timing can veto a late snapshot but cannot prove freshness.
                 switch kind {
-                case .inspect(let maxEdge):
+                case .inspect(let maxEdge, _):
                     guard self.lastHold == nil else { return }
-                    self.process(pb, status: nil, displayTime: nil, captured: asked,
-                                 afterHold: false, fromSnapshot: true, bypassPace: true, maxEdge: maxEdge)
+                    if let roi = resolvedROI {
+                        guard !self.regionPending, self.movingTo == nil, self.display == roi.surfaceArea else { return }
+                        let fullW = CVPixelBufferGetWidth(pb), fullH = CVPixelBufferGetHeight(pb)
+                        let expected = self.frameSize(for: roi.surfaceArea, stardive: self.stardiveSampling, maxEdge: roi.nativeEdge)
+                        guard (fullW, fullH) == expected else { return }
+                        let preferredPID: pid_t? = self.bound?.pid ?? self.frontmostAppPID()
+                        let roiWindows: [VisibleWindow] = {
+                            if let id = self.bound {
+                                return self.appWindows(id.pid).map {
+                                    VisibleWindow(pid: id.pid, x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                                }
+                            }
+                            let visible = self.onScreenWindows()
+                            if !visible.isEmpty { return visible }
+                            if let pid = preferredPID {
+                                return self.appWindows(pid).map {
+                                    VisibleWindow(pid: pid, x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+                                }
+                            }
+                            return []
+                        }()
+                        guard let bounds = Self.resolveROIPixelBounds(
+                            fullWidth: fullW, fullHeight: fullH, area: roi.surfaceArea, normRegion: roi.normRegion,
+                            visibleWindows: roiWindows, preferredPID: preferredPID
+                        ) else { return }
+                        self.emitROISnapshot(pb, fullWidth: fullW, fullHeight: fullH,
+                                             pixelRect: bounds.pixelRect, outputMaxEdge: roi.outputMaxEdge,
+                                             surfaceArea: roi.surfaceArea, subArea: bounds.subArea,
+                                             cropRegion: bounds.cropRegion, captured: asked)
+                    } else {
+                        self.process(pb, status: nil, displayTime: nil, captured: asked,
+                                     afterHold: false, fromSnapshot: true, bypassPace: true, maxEdge: maxEdge)
+                    }
                 case .actionBoundary:
                     guard self.pendingToken == token, self.lastHold == nil,
                           self.seq == sentSeq || self.deliveryFloor < asked,
@@ -1164,6 +1521,69 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
         }
+    }
+
+    /// Crop and emit one on-demand native physical-pixel ROI snapshot on GPU without
+    /// altering the full-surface frame gate, tile-diff baseline, or causal action pacing.
+    private func emitROISnapshot(_ pb: CVPixelBuffer, fullWidth: Int, fullHeight: Int,
+                                 pixelRect: CGRect, outputMaxEdge: Int,
+                                 surfaceArea: DisplayGeometry, subArea: DisplayGeometry,
+                                 cropRegion: [Double], captured: Double) {
+        guard !stopped else { return }
+        let cropW = max(1, Int(pixelRect.width.rounded()))
+        let cropH = max(1, Int(pixelRect.height.rounded()))
+        // CoreImage origin is bottom-left; pixelRect uses top-left screen pixel coordinates.
+        let ciRect = CGRect(
+            x: pixelRect.minX,
+            y: Double(fullHeight) - pixelRect.maxY,
+            width: Double(cropW),
+            height: Double(cropH)
+        )
+        var cropped = CIImage(cvPixelBuffer: pb)
+            .cropped(to: ciRect)
+            .transformed(by: CGAffineTransform(translationX: -ciRect.minX, y: -ciRect.minY))
+        let longEdge = max(cropW, cropH)
+        let outW: Int
+        let outH: Int
+        if longEdge > outputMaxEdge {
+            let k = Double(outputMaxEdge) / Double(longEdge)
+            outW = max(1, Int((Double(cropW) * k).rounded()))
+            outH = max(1, Int((Double(cropH) * k).rounded()))
+            cropped = cropped
+                .transformed(by: CGAffineTransform(scaleX: Double(outW) / Double(cropW),
+                                                   y: Double(outH) / Double(cropH)))
+                .cropped(to: CGRect(x: 0, y: 0, width: outW, height: outH))
+        } else {
+            outW = cropW
+            outH = cropH
+        }
+        let jpegQuality = max(options.jpegQuality, options.inspectJPEGQuality)
+        let jpeg: Data?
+        var windows: Int?
+        if options.guardsFrames {
+            guard let id = bound, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return }
+            let rects = CaptureSource.maskRects(windows: appWindows(id.pid), mapping: Mapping(shotW: outW, shotH: outH, display: subArea))
+            guard !rects.isEmpty else { return }
+            framesEncoded += 1
+            let image = Self.redacted(cropped, fields: fields, width: outW, height: outH, area: subArea)
+            guard let out = Self.jpeg(Self.masked(image, rects: rects, height: outH), quality: jpegQuality, context: ci) else { return }
+            windows = rects.count
+            jpeg = out
+            guard boundAlive(id) else { return }
+        } else {
+            guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
+            framesEncoded += 1
+            let image = Self.redacted(cropped, fields: fields, width: outW, height: outH, area: subArea)
+            jpeg = Self.jpeg(image, quality: jpegQuality, context: ci)
+        }
+        guard let jpeg, !stopped else { return }
+        seq &+= 1
+        let ts = now()
+        framesSent += 1
+        onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: outW, height: outH,
+                              display: surfaceArea, changedRect: nil,
+                              cropped: surfaceArea != fullDisplay, windows: windows,
+                              captured: captured, cropRegion: cropRegion))
     }
 
     func startWatchdog() {
@@ -1262,12 +1682,36 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 changed = transition.diff(grid, width: w, height: h)
             }
         }
+        var precomputedTileDiff: TileDiffResult?
+        var precomputedFields: [CGRect]?
+        var precomputedRects: [[Int]]?
         if inspect && lastSurfaceGrid == nil {
             changed = [0, 0, w, h]
         } else if !inspect && changed == nil {
             // A snapshot may be the first image showing a real change. Compare
             // with the cruise baseline too, so a later revert cannot be lost.
             changed = gate.diff(grid, width: w, height: h)
+            let recentProbe = max(lastSent, max(lastEmitAttempt, lastLosslessProbeAt))
+            let canProbeLosslessDiff = !stardiveSampling
+                || pacer.hasActionBoundary
+                || (recentProbe < 0)
+                || (now() - recentProbe >= stardiveMinSendInterval)
+            if changed == nil && canProbeLosslessDiff && lastHold == nil && options.emitTileGrid {
+                lastLosslessProbeAt = now()
+                if let probed = computeTileDiffIfAllowed(pb, width: w, height: h, area: area) {
+                    precomputedTileDiff = probed.diff
+                    precomputedFields = probed.fields
+                    precomputedRects = probed.rects
+                    if let rect = probed.diff.changedRect {
+                        changed = rect
+                    }
+                } else if lastHold != nil {
+                    // maskFields just entered hold on this sample; avoid polling AX a second
+                    // time on the same frame via emit().
+                    lastEmitAttempt = now()
+                    return
+                }
+            }
             if awaitingCruise && changed == nil {
                 awaitingCruise = false
                 // Idle heartbeats must carry the returning cruise geometry.
@@ -1296,7 +1740,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
                 // An empty rect marks a heartbeat: same picture, nothing to re-check.
                 emitCommitted(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured, grid: grid,
-                              filtered: transitionGrid)
+                              filtered: transitionGrid, precomputedTileDiff: precomputedTileDiff,
+                              precomputedFields: precomputedFields, precomputedRects: precomputedRects)
             }
             return
         }
@@ -1306,7 +1751,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             pacer.noteSent(captured: captured, changedAt: currentTime)
             cancelPending()
             emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured,
-                          grid: grid, filtered: transitionGrid)
+                          grid: grid, filtered: transitionGrid, precomputedTileDiff: precomputedTileDiff,
+                          precomputedFields: precomputedFields, precomputedRects: precomputedRects)
             return
         }
         switch pacer.onSample(changed: changed != nil, now: currentTime, lastSent: lastSent,
@@ -1315,7 +1761,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         case .sendNow:
             cancelPending()
             emitCommitted(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured,
-                          grid: grid, filtered: transitionGrid)
+                          grid: grid, filtered: transitionGrid, precomputedTileDiff: precomputedTileDiff,
+                          precomputedFields: precomputedFields, precomputedRects: precomputedRects)
         case .deferUntil(let delay):
             // Never retain an unmasked pixel buffer across frames; only record a
             // recapture intent, and do not arm one while frames are held.
@@ -1347,9 +1794,42 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         return stardive != normal
     }
 
+    private func computeTileDiffIfAllowed(
+        _ pb: CVPixelBuffer,
+        width: Int,
+        height: Int,
+        area: DisplayGeometry
+    ) -> (diff: TileDiffResult, fields: [CGRect], rects: [[Int]]?)? {
+        guard options.emitTileGrid, lastHold == nil else { return nil }
+        if options.guardsFrames {
+            guard let id = bound, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return nil }
+            let rects = CaptureSource.maskRects(
+                windows: appWindows(id.pid),
+                mapping: Mapping(shotW: width, shotH: height, display: area)
+            )
+            guard !rects.isEmpty else { return nil }
+            let redacted = TilePixelRect.redactedRects(fields: fields, width: width, height: height, area: area)
+            let allowed = TilePixelRect.allowedRects(rects: rects, width: width, height: height)
+            guard let diff = tileDiffer.compute(pb, width: width, height: height, redacted: redacted, allowed: allowed) else {
+                return nil
+            }
+            return (diff, fields, rects)
+        } else {
+            guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return nil }
+            let redacted = TilePixelRect.redactedRects(fields: fields, width: width, height: height, area: area)
+            guard let diff = tileDiffer.compute(pb, width: width, height: height, redacted: redacted, allowed: nil) else {
+                return nil
+            }
+            return (diff, fields, nil)
+        }
+    }
+
     private func emitCommitted(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int],
                                area: DisplayGeometry, captured: Double?, grid: [UInt8],
-                               filtered: [UInt8]? = nil, inspect: Bool = false) {
+                               filtered: [UInt8]? = nil, inspect: Bool = false,
+                               precomputedTileDiff: TileDiffResult? = nil,
+                               precomputedFields: [CGRect]? = nil,
+                               precomputedRects: [[Int]]? = nil) {
         let canScale = canChangeScale(for: area)
         let filtered = filtered ?? (canScale ? filteredGrid(pb) : nil)
         guard !canScale || filtered != nil else { return }
@@ -1359,7 +1839,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let lumaGrid = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: width, height: height,
                                      samples: grid, filtered: filtered)
         emit(pb, width: width, height: height, changed: changed, area: area, captured: captured,
-             lumaGrid: lumaGrid, quality: quality)
+             lumaGrid: lumaGrid, quality: quality, precomputedTileDiff: precomputedTileDiff,
+             precomputedFields: precomputedFields, precomputedRects: precomputedRects,
+             commitTileDiff: !inspect)
         guard seq != before else { return }
         awaitingCruise = inspect
         lastSurfaceGrid = lumaGrid
@@ -1374,8 +1856,25 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if pacer.consumeIdleBoundary(now: currentTime, captured: captured) {
             cancelPending()
             if let grid = sampleGrid(pb, width: w, height: h) {
-                let changed = gate.diff(grid, width: w, height: h) ?? []
-                emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured, grid: grid)
+                var changed = gate.diff(grid, width: w, height: h)
+                var precomputed: TileDiffResult?
+                var fields: [CGRect]?
+                var rects: [[Int]]?
+                let wasHeld = lastHold != nil
+                if changed == nil, !wasHeld, options.emitTileGrid {
+                    if let probed = computeTileDiffIfAllowed(pb, width: w, height: h, area: area) {
+                        precomputed = probed.diff
+                        fields = probed.fields
+                        rects = probed.rects
+                        if let rect = probed.diff.changedRect { changed = rect }
+                    } else if lastHold != nil {
+                        lastEmitAttempt = currentTime
+                        return
+                    }
+                }
+                emitCommitted(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured,
+                              grid: grid, precomputedTileDiff: precomputed,
+                              precomputedFields: fields, precomputedRects: rects)
             } else {
                 lastEmitAttempt = currentTime
                 emit(pb, width: w, height: h, changed: [], area: area, captured: captured, lumaGrid: matchingGrid)
@@ -1394,14 +1893,34 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if trailing != nil {
             cancelPending()
             if let grid = sampleGrid(pb, width: w, height: h) {
-                if let changed = gate.diff(grid, width: w, height: h) {
+                var changed = gate.diff(grid, width: w, height: h)
+                var precomputed: TileDiffResult?
+                var fields: [CGRect]?
+                var rects: [[Int]]?
+                let wasHeld = lastHold != nil
+                if changed == nil, !wasHeld, options.emitTileGrid {
+                    if let probed = computeTileDiffIfAllowed(pb, width: w, height: h, area: area) {
+                        precomputed = probed.diff
+                        fields = probed.fields
+                        rects = probed.rects
+                        if let rect = probed.diff.changedRect { changed = rect }
+                    } else if lastHold != nil {
+                        lastEmitAttempt = currentTime
+                        return
+                    }
+                }
+                if let changed {
                     pacer.noteSent(captured: captured, changedAt: currentTime)
                     if !pacer.hasActionBoundary { cancelActionFallback() }
-                    emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured, grid: grid)
+                    emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured,
+                                  grid: grid, precomputedTileDiff: precomputed,
+                                  precomputedFields: fields, precomputedRects: rects)
                     return
                 }
                 if currentTime - lastSent >= options.heartbeat {
-                    emitCommitted(pb, width: w, height: h, changed: [], area: area, captured: captured, grid: grid)
+                    emitCommitted(pb, width: w, height: h, changed: [], area: area, captured: captured,
+                                  grid: grid, precomputedTileDiff: precomputed,
+                                  precomputedFields: fields, precomputedRects: rects)
                 }
                 return
             }
@@ -1412,18 +1931,22 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil,
-              lumaGrid: FrameLumaGrid? = nil, quality: Double? = nil) {
+              lumaGrid: FrameLumaGrid? = nil, quality: Double? = nil, precomputedTileDiff: TileDiffResult? = nil,
+              precomputedFields: [CGRect]? = nil, precomputedRects: [[Int]]? = nil, commitTileDiff: Bool = true) {
         guard !stopped else { return }
         let jpegQuality = quality ?? options.jpegQuality
         let jpeg: Data?
         var windows: Int?
-        var tileDiff: TileDiffResult?
+        var tileDiff: TileDiffResult? = precomputedTileDiff
         if options.guardsFrames {
             // Private mode: only while the bound process instance is
             // alive, and only the pixels inside its own window rectangles,
             // whatever the capture filter returned. No window here: send nothing.
-            guard let id = bound, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return }
-            let rects = CaptureSource.maskRects(windows: appWindows(id.pid), mapping: Mapping(shotW: width, shotH: height, display: area))
+            guard let id = bound, boundAlive(id),
+                  let fields = precomputedFields ?? maskFields(.app(id.pid)) else { return }
+            let rects = precomputedRects ?? CaptureSource.maskRects(
+                windows: appWindows(id.pid), mapping: Mapping(shotW: width, shotH: height, display: area)
+            )
             guard !rects.isEmpty else { return }
             framesEncoded += 1
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
@@ -1432,17 +1955,17 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             jpeg = out
             // The process may have exited while encoding: drop the frame.
             guard boundAlive(id) else { return }
-            if options.emitTileGrid {
+            if options.emitTileGrid, tileDiff == nil {
                 let redacted = TilePixelRect.redactedRects(fields: fields, width: width, height: height, area: area)
                 let allowed = TilePixelRect.allowedRects(rects: rects, width: width, height: height)
                 tileDiff = tileDiffer.compute(pb, width: width, height: height, redacted: redacted, allowed: allowed)
             }
         } else {
-            guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
+            guard let fields = precomputedFields ?? maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
             framesEncoded += 1
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
             jpeg = Self.jpeg(image, quality: jpegQuality, context: ci)
-            if options.emitTileGrid, jpeg != nil, !stopped {
+            if options.emitTileGrid, tileDiff == nil, jpeg != nil, !stopped {
                 let redacted = TilePixelRect.redactedRects(fields: fields, width: width, height: height, area: area)
                 tileDiff = tileDiffer.compute(pb, width: width, height: height, redacted: redacted, allowed: nil)
             }
@@ -1455,13 +1978,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     preview = (data, cg.width, cg.height)
                 }
                 send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows,
-                     captured: captured, preview: preview, lumaGrid: lumaGrid, tileDiff: tileDiff)
+                     captured: captured, preview: preview, lumaGrid: lumaGrid, tileDiff: tileDiff,
+                     commitTileDiff: commitTileDiff)
                 return
             }
         }
         guard let jpeg, !stopped else { return }
         send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows, captured: captured,
-             lumaGrid: lumaGrid, tileDiff: tileDiff)
+             lumaGrid: lumaGrid, tileDiff: tileDiff, commitTileDiff: commitTileDiff)
     }
 
     /// True while the bound process still runs under its pid. Once it exits
@@ -1483,6 +2007,25 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid, (w[kCGWindowLayer as String] as? Int) == 0,
                   let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return nil }
             return (Double(b["X"] ?? 0), Double(b["Y"] ?? 0), Double(b["Width"] ?? 0), Double(b["Height"] ?? 0))
+        }
+    }
+
+    /// All on-screen normal-layer windows across processes in front-to-back Z-order,
+    /// excluding StarDive itself and tiny chrome fragments (`< 64x64 pt`).
+    static func visibleWindows(excludingPID: pid_t = getpid()) -> [VisibleWindow] {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return info.compactMap { w in
+            guard let pid = (w[kCGWindowOwnerPID as String] as? pid_t) ?? (w[kCGWindowOwnerPID as String] as? Int).map(pid_t.init),
+                  pid != excludingPID,
+                  (w[kCGWindowLayer as String] as? Int) == 0,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return nil }
+            if let alpha = w[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { return nil }
+            let x = Double(b["X"] ?? 0), y = Double(b["Y"] ?? 0)
+            let width = Double(b["Width"] ?? 0), height = Double(b["Height"] ?? 0)
+            guard [x, y, width, height].allSatisfy(\.isFinite), width >= 64.0, height >= 64.0 else { return nil }
+            return VisibleWindow(pid: pid, x: x, y: y, w: width, h: height)
         }
     }
 
@@ -1525,18 +2068,20 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func send(_ jpeg: Data, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, windows: Int?, captured: Double? = nil,
-              preview: (Data, Int, Int)? = nil, lumaGrid: FrameLumaGrid? = nil, tileDiff: TileDiffResult? = nil) {
+              preview: (Data, Int, Int)? = nil, lumaGrid: FrameLumaGrid? = nil, tileDiff: TileDiffResult? = nil,
+              commitTileDiff: Bool = true) {
         seq &+= 1
         let ts = now()
         lastSent = ts
         if let captured { newestProvenCapture = max(newestProvenCapture, captured) }
         deliveryFloor = max(deliveryFloor, captured ?? ts)
         framesSent += 1
-        if let tileDiff { tileDiffer.commit(tileDiff) }
+        if commitTileDiff, let tileDiff { tileDiffer.commit(tileDiff) }
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
                               cropped: area != fullDisplay, windows: windows, captured: captured, preview: preview,
                               lumaGrid: lumaGrid, tileGrid: tileDiff?.base64RGB,
-                              tileDiffRatio: tileDiff?.lumaChangeRatio, tileRGBDiffRatio: tileDiff?.rgbChangeRatio))
+                              tileDiffRatio: tileDiff?.lumaChangeRatio, tileRGBDiffRatio: tileDiff?.rgbChangeRatio,
+                              diffTiles: tileDiff?.diffTiles, diffTileOverflow: tileDiff?.diffTileOverflow))
     }
 
     static func jpeg(_ pb: CVPixelBuffer, quality: Double, context: CIContext) -> Data? {

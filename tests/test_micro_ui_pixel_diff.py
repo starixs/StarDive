@@ -764,3 +764,195 @@ def test_e2e_small_click_cycle_triggers_inspect_and_halts_on_live_agent(monkeypa
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_large_screen_change_prefers_tile_grid_or_diff_tiles_and_guards_all_edge_cases(monkeypatch):
+    """`_has_large_screen_change` avoids legacy `frame_change_ratio` via 32x32 `tile_grid_rgb`
+    or an unbroken non-overflow `diff_tiles` chain (bridging read-only `roi_ring` seqs),
+    while falling back safely on intermediate overflow, uncommitted inspect baselines,
+    Windows SentTiles ratio drift, malformed tile indices, geometry/hold changes, and gaps."""
+    from freefall.types import Frame
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        client = _TileDiffClient()
+        s = client.session
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), heartbeat_s=0.35)
+        j_base = _make_jpeg(_solid_img(320, 180, (240, 240, 240)))
+
+        fallback_calls = 0
+
+        def _count_fallback(*_a, **_kw):
+            nonlocal fallback_calls
+            fallback_calls += 1
+            return 0.50
+
+        monkeypatch.setattr(agent.diff_detector, "frame_change_ratio", _count_fallback)
+
+        # 1) Unbroken non-overflow diff_tiles chain (2/1024 tiles < 35%) -> False, 0 fallback.
+        await client.push_frame(j_base, ts=1.0, diff_tiles=[], diff_tile_overflow=True)
+        f1 = s.ring.newest()
+        await client.push_frame(j_base, ts=1.1, diff_tiles=[[10, 40, 180, 10, 10]], diff_tile_overflow=False)
+        await client.push_frame(j_base, ts=1.2, diff_tiles=[[20, 40, 180, 10, 10]], diff_tile_overflow=False)
+        f3 = s.ring.newest()
+        assert f1 is not None and f3 is not None
+        assert agent._has_large_screen_change(f1, f3) is False
+        assert fallback_calls == 0
+
+        # 2) Same frame / non-advancing seq -> False, 0 fallback.
+        assert agent._has_large_screen_change(f3, f3) is False
+        assert fallback_calls == 0
+
+        def _base_meta(**extra):
+            return {
+                "meta_received": True,
+                "display": f3.meta.get("display"),
+                "region": f3.meta.get("region"),
+                "scale": f3.meta.get("scale"),
+                **extra,
+            }
+
+        # 3) Intervening read-only native ROI frame in `s.roi_ring` bridges seq gap -> False, 0 fallback.
+        roi_seq = f3.seq + 1
+        roi_frame = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=1.25,
+            seq=roi_seq,
+            meta={"meta_received": True, "crop_region": [200.0, 200.0, 300.0, 300.0]},
+        )
+        s.roi_ring.push(roi_frame, seq=roi_seq)
+        f_post_roi = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=1.30,
+            seq=roi_seq + 1,
+            meta=_base_meta(diff_tiles=[(25, 40, 180, 10, 10)], diff_tile_overflow=False),
+        )
+        s.ring.push(f_post_roi, seq=roi_seq + 1)
+        assert agent._has_large_screen_change(f3, f_post_roi) is False
+        assert fallback_calls == 0
+
+        # 4) Intermediate overflow (`f_post_roi -> f_ov(overflow=True) -> f_clean(overflow=False)`) -> fallback!
+        f_ov = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=1.35,
+            seq=f_post_roi.seq + 1,
+            meta=_base_meta(diff_tiles=[], diff_tile_overflow=True),
+        )
+        s.ring.push(f_ov, seq=f_ov.seq)
+        f_clean = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=1.40,
+            seq=f_ov.seq + 1,
+            meta=_base_meta(diff_tiles=[(30, 40, 180, 10, 10)], diff_tile_overflow=False),
+        )
+        s.ring.push(f_clean, seq=f_clean.seq)
+        assert agent._has_large_screen_change(f_post_roi, f_clean) is True
+        assert fallback_calls == 1
+
+        # 5) Uncommitted full-surface inspect `raw_frame` -> fallback even when after_frame has empty diff_tiles!
+        f_after_insp = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=1.45,
+            seq=f_clean.seq + 1,
+            meta=_base_meta(diff_tiles=[], diff_tile_overflow=False),
+        )
+        s.ring.push(f_after_insp, seq=f_after_insp.seq)
+        agent._uncommitted_inspect_seqs.append(f_clean.seq)
+        assert agent._has_large_screen_change(f_clean, f_after_insp) is True
+        assert fallback_calls == 2
+
+        # 6) Windows SentTiles drift (`tile_rgb_diff_ratio=1.0` with non-empty `diff_tiles`, overflow=False) -> fallback!
+        f_drift = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=1.50,
+            seq=f_after_insp.seq + 1,
+            meta=_base_meta(diff_tiles=[(40, 40, 180, 10, 10)], diff_tile_overflow=False, tile_rgb_diff_ratio=1.0),
+        )
+        s.ring.push(f_drift, seq=f_drift.seq)
+        assert agent._has_large_screen_change(f_after_insp, f_drift) is True
+        assert fallback_calls == 3
+
+        # 7) Malformed tile index (`True` / `-1` / `1024`) and missing-seq gap -> fallback!
+        f_bad_tile = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=1.55,
+            seq=f_drift.seq + 1,
+            meta=_base_meta(diff_tiles=[(True, 40, 180, 10, 10)], diff_tile_overflow=False),
+        )
+        s.ring.push(f_bad_tile, seq=f_bad_tile.seq)
+        assert agent._has_large_screen_change(f_drift, f_bad_tile) is True
+        assert fallback_calls == 4
+
+        f_gap = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=1.60,
+            seq=f_bad_tile.seq + 2,
+            meta=_base_meta(diff_tiles=[(50, 40, 180, 10, 10)], diff_tile_overflow=False),
+        )
+        s.ring.push(f_gap, seq=f_gap.seq)
+        assert agent._has_large_screen_change(f_bad_tile, f_gap) is True
+        assert fallback_calls == 5
+
+        # 8) Geometry change (`scale` mismatch) on an intermediate frame -> fallback!
+        f_scale = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=1.65,
+            seq=f_gap.seq + 1,
+            meta=_base_meta(scale=2.0, diff_tiles=[(60, 40, 180, 10, 10)], diff_tile_overflow=False),
+        )
+        s.ring.push(f_scale, seq=f_scale.seq)
+        assert agent._has_large_screen_change(f_gap, f_scale) is True
+        assert fallback_calls == 6
+
+        # 9) Client 32x32 `tile_grid_rgb` fast path handles BOTH small and 100% flips with 0 fallback calls,
+        #    even with empty `diff_tiles` and uncommitted inspect baseline!
+        grid_a = bytes([40, 40, 40] * 1024)
+        grid_b = bytes([220, 220, 220] * 1024)
+        fg1 = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=2.0,
+            seq=f_scale.seq + 1,
+            meta={"meta_received": True, "tile_grid_rgb": grid_a},
+        )
+        fg2_same = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=2.1,
+            seq=fg1.seq + 1,
+            meta={"meta_received": True, "tile_grid_rgb": grid_a},
+        )
+        fg3_flip = Frame(
+            jpeg=j_base,
+            width=320,
+            height=180,
+            t=2.2,
+            seq=fg1.seq + 5,
+            meta={"meta_received": True, "tile_grid_rgb": grid_b, "diff_tiles": [], "diff_tile_overflow": False},
+        )
+        assert agent._has_large_screen_change(fg1, fg2_same, raw_frame_uncommitted=True) is False
+        assert agent._has_large_screen_change(fg1, fg3_flip, raw_frame_uncommitted=True) is True
+        assert fallback_calls == 6
+
+    asyncio.run(run())
