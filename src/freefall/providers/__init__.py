@@ -35,6 +35,8 @@ VENDORS: dict[str, str] = {
     "vllm": "openai_compatible",
     "chatgpt": "chatgpt",
     "codex": "chatgpt",
+    "agy": "antigravity",
+    "antigravity": "antigravity",
     "fake": "fake",
 }
 
@@ -62,7 +64,13 @@ def parse_provider_spec(spec: str) -> tuple[str, str]:
     vendor, model = split_spec(spec)
     if vendor not in VENDORS:
         raise ConfigError(f"unknown provider vendor {vendor!r}; known: {', '.join(sorted(VENDORS))}")
-    if not model and vendor not in ("fake", "chatgpt", "codex"):  # chatgpt: = Codex's default model
+    if not model and vendor not in (
+        "fake",
+        "chatgpt",
+        "codex",
+        "agy",
+        "antigravity",
+    ):  # chatgpt: = Codex's default model
         raise ConfigError(f"provider spec {spec!r} needs a model, e.g. {vendor}:<model>")
     return vendor, model
 

@@ -287,7 +287,7 @@ extension OnboardingView {
             if case .provider(let name) = cli.route { return state.provider == name }
             return false
         }()
-        let action = tr(cli == .codex ? "使用 ChatGPT" : cli == .claude ? "配置 Anthropic" : "配置 Gemini", cli.buttonTitle)
+        let action = tr(cli == .codex ? "使用 ChatGPT" : cli == .claude ? "配置 Anthropic" : "使用 Antigravity", cli.buttonTitle)
         return HStack(spacing: 8) {
             Image(systemName: accountIcon(cli)).font(.system(size: 14, weight: .medium)).foregroundStyle(P.accent)
                 .frame(width: 24, height: 24).accessibilityHidden(true)

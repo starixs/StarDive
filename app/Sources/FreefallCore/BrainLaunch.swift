@@ -82,6 +82,8 @@ public enum BrainLaunch {
                  keyHint: "Any OpenAI-compatible /v1 endpoint (API key optional)", keyOptional: true),
         Provider(name: "Local", vendor: "ollama", keyAccount: nil,
                  defaultModel: "qwen3-vl:4b-instruct", keyHint: "Runs on this Mac with Ollama, no key needed"),
+        Provider(name: "Antigravity", vendor: "agy", keyAccount: nil,
+                 defaultModel: "default", keyHint: "Google AI Pro or Ultra via agy login"),
         Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
                  defaultModel: "default", keyHint: "Uses your own Codex CLI (codex login), no API key"),
         Provider(name: RaixisAccount.providerName, vendor: "raixis", keyAccount: nil,

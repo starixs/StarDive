@@ -17,7 +17,7 @@ public enum Disclosure {
         case "chatgpt", "codex": return "OpenAI"  // ChatGPT plan: screenshots go to OpenAI through the Codex CLI
         case "anthropic", "claude": return "Anthropic"
         case "xai", "grok": return "xAI"
-        case "gemini", "google", "gemini-live", "gemini-duplex", "gemini-computer-use": return "Google"
+        case "agy", "antigravity", "gemini", "google", "gemini-live", "gemini-duplex", "gemini-computer-use": return "Google"
         case "deepseek": return "DeepSeek"
         case "bailian", "dashscope", "qwen", "qwen-omni", "qwen-direct": return "Alibaba Cloud"
         case "raixis-realtime": return raixisRealtimeRecipient

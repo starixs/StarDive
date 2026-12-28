@@ -66,7 +66,7 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 |---|---|---|
 | **Sign-in** | **No mandatory sign-in**; Raixis account is optional | Uses **Raixis** account sign-in |
 | **Cloud models** | Defaults to BYOK / Local / Custom: Ark, Qwen, DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter (custom model ID &amp; Base URL) | Built-in **Doubao Seed 2.2 Turbo** screen interpretation &amp; planning via Raixis |
-| **Local &amp; custom** | Native **Ollama / LM Studio / llama-server / vLLM**, any OpenAI-compatible `/v1` endpoint, and **ChatGPT via Codex CLI** | Fixed Raixis planner without local server setup |
+| **Local &amp; custom** | Native **Ollama / LM Studio / llama-server / vLLM**, any OpenAI-compatible `/v1` endpoint, and **ChatGPT via Codex CLI** and [Google AI Pro / Ultra via agy](docs/antigravity.md) | Fixed Raixis planner without local server setup |
 | **Billing** | Billed directly by your chosen provider (local models are free) | Billed in Raixis credits |
 | **Voice options** | BYOK clip mode, on-device **Qwen3-ASR / SenseVoice / local Whisper**, text, or optional Raixis live voice | **Doubao Live A/V** and **Qwen Live Voice**, with optional on-device **Qwen3-ASR / SenseVoice** |
 | **How to get** | `git clone` then `make app` (Mac, stable local signing) or [Windows desktop build](clients/windows-app/README.md) | [macOS DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) / Homebrew / One-line script · [Windows EXE](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.26) |

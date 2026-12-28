@@ -3,6 +3,26 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct DisclosureTests {
+    @Test func antigravitySetupNamesGoogle() {
+        guard case .provider(let name) = AgentCLI.antigravity.route else {
+            Issue.record("Antigravity should select a planner")
+            return
+        }
+        #expect(Disclosure.recipients(provider: name, model: "default", liveProvider: nil, openAIKey: false)
+            == ["Google"])
+        #expect(Disclosure.recipients(provider: name, model: "default", liveProvider: nil, openAIKey: true)
+            == ["Google", "OpenAI"])
+    }
+
+    @Test func antigravityAliasesShareOneRecipientWithGemini() {
+        let aliases = ["agy:default", "antigravity:flash"]
+        for spec in aliases {
+            #expect(Disclosure.recipient(spec: spec) == "Google")
+        }
+        #expect(Disclosure.recipients(provider: "Gemini", liveProvider: nil, openAIKey: false,
+                                     brainSpecs: aliases) == ["Google"])
+    }
+
     @Test func firstRunTextNamesTheProvider() {
         #expect(Disclosure.firstRun(recipients: ["OpenAI"])
             == "StarDive sends your screen, your voice and the text of the app you are using to OpenAI, while it is running.")

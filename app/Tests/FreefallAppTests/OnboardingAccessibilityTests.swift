@@ -168,6 +168,18 @@ let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
 }
 
 @MainActor
+@Test func signedInAntigravityCardDisclosesGoogle() async {
+    let state = onboardingState()
+    state.agentAccounts = [.codex: .missing, .claude: .missing, .antigravity: .signedIn]
+    state.provider = "Antigravity"
+    state.model = "default"
+    let view = OnboardingView(state: state, flow: .walked(to: .agent))
+    #expect(view.dataLine(state.provider) == tr("接收方为Google", "Data goes to Google"))
+    let labels = await spoken(.agent, state).map(\.label)
+    #expect(labels.contains(tr("已选 Antigravity", "Antigravity: selected")))
+}
+
+@MainActor
 @Test func aReadyAccountIsActionableBeforeOtherChecksFinish() async {
     let state = onboardingState()
     state.chatgptSignIn = .unchecked
