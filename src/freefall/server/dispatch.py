@@ -1205,6 +1205,16 @@ class LiveStep:
         )
 
 
+class CommandReceipt(dict):
+    """Keep the server arrival time local, separate from the client's clock and fields."""
+
+    __slots__ = ("received_at",)
+
+    def __init__(self, result: dict, received_at: float):
+        super().__init__(result)
+        self.received_at = received_at
+
+
 class WireSink(Executor):
     def __init__(self, session, scripted=False):
         super().__init__(RecordingBackend(), session.clock)
@@ -2009,7 +2019,7 @@ class WireSink(Executor):
                 and observed.get("copied") == "picture"
             ):
                 step.clipboard_verified = True
-            step.acknowledged_at = s.clock.now()
+            step.acknowledged_at = reply.received_at if isinstance(reply, CommandReceipt) else s.clock.now()
             step.posted_client_at = client_t
             step.client_at = step.text_target.ready_at if isinstance(step.text_target, WindowsField) else client_t
             step.error = ""
@@ -2040,6 +2050,8 @@ class WireSink(Executor):
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
         if native_open or (cmd.verb in MUTATING and _windows_readback(s)):
+            if native_open and isinstance(reply, CommandReceipt):
+                acked = reply.received_at
             self.last_input_clock = (acked, client_t)
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
