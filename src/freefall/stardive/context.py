@@ -415,6 +415,49 @@ def compact_lines_budget(
     return ("\n" + out) if leading_newline else out
 
 
+_EMPTY_COMPACTED_LINE_RE = re.compile(r"^- step \d+:\s*act=none\s*\|\s*receipt=\s*$")
+_SCHEDULED_INSPECT_LINE_RE = re.compile(r"\|?\s*receipt=(?:[a-z_]+->)?scheduled_inspect\b")
+
+
+def sanitize_compacted_summary(raw: str, *, max_chars: int = 1200) -> str:
+    """Keep clean, non-fragmented, newest step lines within `max_chars` on line boundaries.
+
+    Strips corrupted leading fragments left by earlier raw character slices (e.g. 'ge'
+    before '- step ...'), empty no-op rows ('act=none | receipt='), and intercepted
+    non-executed 'scheduled_inspect' rows, then retains the newest complete lines.
+    """
+    text = (raw or "").strip("\n")
+    if not text:
+        return ""
+    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip() and ln.strip() != "..."]
+    if not raw_lines:
+        return ""
+    has_step_lines = any(ln.startswith("- step ") for ln in raw_lines)
+    cleaned: list[str] = []
+    for ln in raw_lines:
+        if has_step_lines and not cleaned and not ln.startswith("- step "):
+            # Drop corrupted orphan fragment prefix from older raw `[-1200:]` slices.
+            continue
+        if _EMPTY_COMPACTED_LINE_RE.match(ln) or _SCHEDULED_INSPECT_LINE_RE.search(ln):
+            continue
+        cleaned.append(ln)
+    if not cleaned:
+        return ""
+    tail: list[str] = []
+    used = 0
+    for ln in reversed(cleaned):
+        piece = ln[:max_chars] if len(ln) > max_chars else ln
+        cost = len(piece) + (1 if tail else 0)
+        if tail and used + cost > max_chars:
+            break
+        tail.append(piece)
+        used += cost
+    tail.reverse()
+    if len(tail) < len(cleaned) and used + 4 <= max_chars:
+        tail.insert(0, "...")
+    return "\n".join(tail)
+
+
 def _estimate_text_tokens(text: str) -> int:
     return max(1, (len(text.encode("utf-8")) + 2) // 3) if text else 0
 
@@ -2569,7 +2612,7 @@ class ContextManager:
             self._live_notes = compact_lines_budget(notes, max_chars=1200, leading_newline=True)
             restored_any = True
         if compacted := files.get("vfs/compacted.md"):
-            self._compacted_summary = compact_lines_budget(compacted.strip(), max_chars=1200)
+            self._compacted_summary = sanitize_compacted_summary(compacted.strip(), max_chars=1200)
             restored_any = True
 
         for row in history_rows:
@@ -2774,8 +2817,13 @@ class ContextManager:
         return sorted(steps)[-12:]
 
     def snapshot_failures(self) -> dict[str, FailureRecord]:
-        """Keep the latest occurrence of each visible failure, independent of step number."""
-        return {f.avoidance_key(): f for f in self._failures}
+        """Keep the latest occurrence of each visible failure scoped to the active goal."""
+        min_step = (
+            self._primary_goal.step_id
+            if (self._primary_goal is not None and self._primary_goal.status == "active")
+            else 0
+        )
+        return {f.avoidance_key(): f for f in self._failures if f.step_id >= min_step}
 
     def live_snapshot(
         self,
@@ -2786,7 +2834,9 @@ class ContextManager:
     ) -> str:
         """Bounded session-local memory snapshot for WS pruning, compaction, and recovery."""
         has_goal = include_goal and bool(self.active_primary_goal_text)
-        has_compacted = include_compacted and bool(self._compacted_summary)
+        clean_compacted = sanitize_compacted_summary(self._compacted_summary, max_chars=1200) if include_compacted else ""
+        has_compacted = bool(clean_compacted)
+        visible_failures = self.snapshot_failures()
         frame_steps = self.history_frame_steps() if include_history_index else []
         if not (
             has_goal
@@ -2795,7 +2845,7 @@ class ContextManager:
             or has_compacted
             or self._live_notes
             or self._live_actions
-            or self._failures
+            or visible_failures
             or frame_steps
         ):
             return ""
@@ -2810,13 +2860,13 @@ class ContextManager:
         if self._live_tasks:
             parts.append("Tasks: " + "; ".join(self._live_tasks.values())[-1200:])
         if has_compacted:
-            parts.append("Compacted summary:\n" + self._compacted_summary[-1200:])
+            parts.append("Compacted summary:\n" + clean_compacted)
         if self._live_actions:
             parts.append("Prior actions and receipts (reference only):\n" + "\n".join(self._live_actions))
-        if self._failures:
+        if visible_failures:
             parts.append(
                 "Failed actions & avoid zones (do not repeat same failed area):\n"
-                + "\n".join(f.format_line() for f in self.snapshot_failures().values())
+                + "\n".join(f.format_line() for f in visible_failures.values())
             )
         if frame_steps:
             parts.append("History frames (load_history STEP_ID): " + ", ".join(str(s) for s in frame_steps))
@@ -3029,10 +3079,16 @@ class ContextManager:
         retained_ids = {t.step_id for t in retained} | {current.step_id}
         self._header_goal = self._goal if (self._goal is not None and self._goal[0] not in retained_ids) else None
         self._header_step = current.step_id
-        summary = "\n".join(
-            f"- step {t.step_id}: act={' ; '.join(line.strip() for line in t.assistant_text.splitlines() if line.strip())[:160] or 'none'} | receipt={t.receipt[:120]}"
-            for t in evicted
-        )
+        summary_lines: list[str] = []
+        for t in evicted:
+            act = " ; ".join(line.strip() for line in t.assistant_text.splitlines() if line.strip())[:160]
+            rcpt = (t.receipt or "").strip()[:120]
+            if not act and not rcpt:
+                continue
+            if rcpt == "scheduled_inspect" or rcpt.endswith("->scheduled_inspect"):
+                continue
+            summary_lines.append(f"- step {t.step_id}: act={act or 'none'} | receipt={rcpt}")
+        summary = "\n".join(summary_lines)
         self._window_header = self._compact_header(summary)
         self._window_turns = [*retained, current]
 
@@ -3098,7 +3154,7 @@ class ContextManager:
     def _compact_header(self, summary: str) -> str:
         if summary:
             safe_summary = sanitize_memory_text(summary)
-            self._compacted_summary = compact_lines_budget(
+            self._compacted_summary = sanitize_compacted_summary(
                 f"{self._compacted_summary}\n{safe_summary}".strip(), max_chars=1200
             )
             self.store.append_note(self._prefix + "vfs/compacted.md", safe_summary, scope=self._prefix)
