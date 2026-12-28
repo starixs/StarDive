@@ -2301,6 +2301,7 @@ async def until_terminated(coro):
 def cmd_serve(args):
     from freefall.config import _is_loopback
     from freefall.server import OWNER_TOKEN_ENV, serve
+    from freefall.server.event_loop import run_server
 
     cfg = _command_config(args)
     # A port outside 0-65535 reaches bind() as an OverflowError traceback, and
@@ -2386,7 +2387,7 @@ def cmd_serve(args):
         )
 
     try:
-        asyncio.run(until_terminated(serve(args.host, args.port, cfg, on_ready=announce)))
+        run_server(until_terminated(serve(args.host, args.port, cfg, on_ready=announce)))
     except OSError as exc:
         # 48 on macOS, 98 on Linux; Windows sockets report WSAEADDRINUSE (10048).
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048)):

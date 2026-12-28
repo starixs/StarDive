@@ -8,9 +8,9 @@ import asyncio
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from PIL import Image
@@ -29,7 +29,7 @@ from freefall.stardive.context import (
     normalize_vfs_path,
 )
 from freefall.stardive.dsl import parse_dsl_line
-from freefall.stardive.memory_policy import upgrade_context_to_managed_disk
+from freefall.stardive.memory_policy import MANAGED_DB_FILENAME, upgrade_context_to_managed_disk
 from freefall.stardive.progress import TaskProgress
 
 
@@ -545,7 +545,9 @@ def test_qwen_direct_vfs_prompt_roundtrip_budget_and_stall_guards():
     asyncio.run(run())
 
 
-def test_qwen_direct_vfs_cancel_before_start_queue_note_order_and_upgrade_migration(tmp_path: Path):
+def test_qwen_direct_vfs_cancel_before_start_queue_note_order_and_upgrade_migration(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-vfs-upgrade-fixture")
+
     async def run():
         loop = asyncio.get_running_loop()
         loop_errors: list[dict] = []
@@ -652,24 +654,37 @@ def test_qwen_direct_vfs_cancel_before_start_queue_note_order_and_upgrade_migrat
 
                     pending_fut: asyncio.Future = loop.create_future()
                     ram_agent.context._pending_vfs_futures.add(pending_fut)
-                    disk_store = ColdMemoryStore(tmp_path / "upgraded.sqlite", encrypt=False)
-                    with patch("freefall.stardive.memory_policy.open_managed_cold_store", return_value=disk_store):
-                        old_store, _ = upgrade_context_to_managed_disk(
-                            ram_agent.context,
-                            disk_path=tmp_path / "upgraded.sqlite",
-                            scope_key="workspace/upgraded/",
-                        )
+                    # A managed upgrade must use a recognized, encrypted store.
+                    # Exercise the actual opener and file identity checks.
+                    disk_path = tmp_path / MANAGED_DB_FILENAME
+                    old_store, _ = upgrade_context_to_managed_disk(
+                        ram_agent.context,
+                        disk_path=disk_path,
+                        scope_key="workspace/upgraded/",
+                    )
+                    assert old_store is not ram_agent.context.store
+                    assert ram_agent.context.store._enc_key
+                    assert ram_agent.context.store._managed_clear_marker is not None
                     old_store.close()
                     assert pending_fut.done()
                     assert pending_fut.result()[0]["error"] == "memory_disabled"
                     await ram_agent.context.writes.join()
                     assert ram_agent.context.store.read_file(ram_agent.context._prefix + "vfs/custom.md") == "keep_me"
+                    assert ram_agent.context.state_revision() == 1
+                    assert ram_agent.context.store.state_revision("workspace/other/") == 0
+                    with closing(sqlite3.connect(disk_path)) as check:
+                        stored = check.execute(
+                            "SELECT content FROM files WHERE path = ?", (ram_agent.context._prefix + "vfs/custom.md",)
+                        ).fetchone()[0]
+                        assert "keep_me" not in str(stored)
 
                     # 4. Managed disk revoke_memory fails closed with zero InvalidStateError on the event loop.
                     ram_agent._managed_disk_db = True
                     session._client_memory_enabled = False
                     ram_agent.revoke_memory()
                     await ram_agent.context.writes.join()
+                    assert ram_agent.context.store.read_file(ram_agent.context._prefix + "vfs/custom.md") is None
+                    assert not ram_agent.context._pending_vfs_futures
                     await asyncio.sleep(0)
                     ram_agent._cancel_event.clear()
                     rcpt_revoked, _ = await ram_agent._dispatch_dsl(
@@ -685,6 +700,42 @@ def test_qwen_direct_vfs_cancel_before_start_queue_note_order_and_upgrade_migrat
                 await agent.close()
         finally:
             loop.set_exception_handler(prev_handler)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("wrong_name", [True, False])
+def test_refused_vfs_upgrade_keeps_ram_queue_and_does_not_authorize_a_clear(tmp_path, monkeypatch, wrong_name):
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.stardive import memory_policy
+
+    async def run():
+        path = tmp_path / ("unmanaged.sqlite" if wrong_name else MANAGED_DB_FILENAME)
+        monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-vfs-refused-fixture")
+        disk = ColdMemoryStore(path, encrypt=wrong_name)
+        disk.write_file("vfs/existing.md", "preserve")
+        monkeypatch.setattr(memory_policy, "open_managed_cold_store", lambda *a, **kw: disk)
+        context = _LiveContext(system_prompt="test")
+        try:
+            original, rev = context.store, context.generation
+            context.queue_note("retained in RAM")
+            size = context.writes.qsize()
+            pending = asyncio.get_running_loop().create_future()
+            context._pending_vfs_futures.add(pending)
+            returned, purged = upgrade_context_to_managed_disk(
+                context, disk_path=path, scope_key="workspace/refused/", pending_purge=True
+            )
+            assert returned is context.store is original
+            assert not purged and context.generation == rev
+            assert not pending.done()
+            assert context.writes.qsize() == size > 0
+            assert not list(tmp_path.glob(".*.clear-*"))
+            with closing(ColdMemoryStore(path, encrypt=wrong_name)) as check:
+                assert check.read_file("vfs/existing.md") == "preserve"
+        finally:
+            context._fail_pending_vfs_futures()
+            context.store.close()
+            disk.close()
 
     asyncio.run(run())
 

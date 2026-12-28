@@ -110,6 +110,8 @@ WARM_VENDORS = {"chatgpt", "codex"}
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
+_STATE_REPORT_BATCH = 8
+_STATE_BUDGET_NS = 500_000
 
 
 class LiveStartError(ValueError):
@@ -542,6 +544,9 @@ def _windows_lock(session_id, loaded):
 class Session:
     private_click_negotiated = False
     private_table_span = None
+    # Frame-only consumers may not initialize client-state tracking.
+    # The first receive assigns an independent value on each instance.
+    _state_burst: tuple[int, int] | None = None
 
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
@@ -720,6 +725,7 @@ class Session:
         self.desktop_memory = None
         self._fastbrain_task_seq = 0
         self._pending_fastbrain_purge = False
+        self._fastbrain_clear_recorded = False
         self._retiring_live_agents: set = set()
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
@@ -1595,6 +1601,9 @@ class Session:
         return None
 
     async def receive(self, msg):
+        # Only consecutive state reports share a batch. Control messages,
+        # media and rejected inputs break it before they can suspend.
+        previous_batch, self._state_burst = self._state_burst, None
         if isinstance(msg, bytes):
             if pending := self._ingest_media(msg, defer_heavy=True):
                 kind = pending[0]
@@ -1630,6 +1639,7 @@ class Session:
                         return
                     await live.feed_audio_packet_async(payload, seq, ts)
             return
+        started = time.perf_counter_ns()
         event = json.loads(msg)
         d = event["data"]
         if not isinstance(d, dict):
@@ -1861,6 +1871,18 @@ class Session:
                     )
                 else:
                     self.pointer_trail.clear_current(ts=self.state_t)
+                # Buffered WebSocket receives can complete synchronously.
+                # Publish every report in order, but let ready write
+                # completions and cancellation run during a long burst.
+                # Count handler time only, not time waiting on the socket.
+                # A slow burst yields earlier. A single report following
+                # a control message never inherits a previous batch.
+                count, used = previous_batch or (0, 0)
+                used += time.perf_counter_ns() - started
+                if count + 1 >= _STATE_REPORT_BATCH or (count >= 1 and used >= _STATE_BUDGET_NS):
+                    await asyncio.sleep(0)
+                else:
+                    self._state_burst = count + 1, used
             case "computer.command.results":
                 from .dispatch import CommandReceipt
 
@@ -1915,7 +1937,18 @@ class Session:
                     raise ValueError("invalid memory")
                 if not isinstance(clear, bool):
                     raise ValueError("invalid memory")
-                self.set_memory(d.get("text"), enabled=enabled, clear=clear)
+                boundaries = self.set_memory(d.get("text"), enabled=enabled, clear=clear)
+                # Revoke access synchronously. Do not finish handling the
+                # message with the only clear request still in RAM. Wait for
+                # a recoverable marker or the row commit, never for VACUUM.
+                if clear or not self.memory_on:
+                    if boundaries:
+                        recorded = all(await asyncio.gather(*(asyncio.shield(f) for f in boundaries)))
+                    else:
+                        # A live agent may own a store before its queue starts.
+                        recorded = not self._pending_fastbrain_purge or self._fastbrain_clear_recorded
+                    if not recorded:
+                        raise OSError("memory clear could not be recorded")
             case "answer.insert":
                 await self.acknowledge_manual_input()
                 await self.insert_answer(d.get("text"))
@@ -2480,7 +2513,7 @@ class Session:
             b.provider.use_session_hint(self._openrouter_reasoning)
         return b
 
-    def _purge_managed_fastbrain_db(self) -> None:
+    def _purge_managed_fastbrain_db(self) -> asyncio.Future[bool] | None:
         """Purge the managed fast-brain SQLite store for an authenticated local owner.
 
         Serializes open + `purge_scope` + `VACUUM` off the event loop whenever a
@@ -2488,10 +2521,10 @@ class Session:
         clear requests cannot clobber `_pending_fastbrain_purge`.
         """
         if not self.owner:
-            return
+            return None
         data_dir = getattr(self.cfg, "data_dir", "") or ""
         if not data_dir:
-            return
+            return None
         from pathlib import Path
         from freefall.stardive.memory_policy import (
             MANAGED_DB_FILENAME,
@@ -2502,29 +2535,30 @@ class Session:
 
         base_dir = Path(data_dir).expanduser()
         db_path = base_dir / MANAGED_DB_FILENAME
+        self._fastbrain_clear_recorded = False
         stale_db_path = base_dir / _PRE_STARDIVE_DB_FILENAME
         has_db = db_path.exists() and not db_path.is_symlink()
         has_stale = stale_db_path.exists() and not stale_db_path.is_symlink()
         if not has_db and not has_stale:
             self._pending_fastbrain_purge = False
-            return
+            return None
         import sqlite3
         from freefall.stardive.context import ColdMemoryStore
 
         self._fastbrain_purge_gen += 1
         gen = self._fastbrain_purge_gen
 
-        def _purge_and_vacuum_sync() -> None:
+        def _purge_rows_sync() -> os.stat_result | None:
             with self._fastbrain_purge_thread_lock:
                 if stale_db_path.exists() and not stale_db_path.is_symlink():
                     _unlink_corrupt_sqlite_files(stale_db_path)
                 if not db_path.exists() or db_path.is_symlink():
-                    return
+                    return None
+                identity = db_path.lstat()
                 try:
                     store = ColdMemoryStore(db_path, encrypt=False)
                     try:
                         store.purge_scope("", vacuum=False)
-                        store._checkpoint_and_vacuum(force=True, raise_on_error=True)
                     finally:
                         store.close()
                 except sqlite3.DatabaseError as exc:
@@ -2533,25 +2567,46 @@ class Session:
                         raise
                     _unlink_corrupt_sqlite_files(db_path)
                     log(f"memory.clear unlinked corrupt fastbrain store: {type(exc).__name__}: {exc}")
+                    return None
+                return identity
+
+        def _vacuum_sync(identity: os.stat_result) -> None:
+            # Row deletion already committed. Maintenance must never authorize
+            # a second purge, even if another session has since written data.
+            try:
+                with self._fastbrain_purge_thread_lock:
+                    if not os.path.samestat(identity, db_path.lstat()):
+                        return
+                    store = ColdMemoryStore(db_path, encrypt=False)
+                    try:
+                        store._checkpoint_and_vacuum(force=True, raise_on_error=True)
+                    finally:
+                        store.close()
+            except Exception as exc:
+                log(f"memory.clear managed fastbrain vacuum failed: {type(exc).__name__}")
 
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             try:
-                _purge_and_vacuum_sync()
+                identity = _purge_rows_sync()
                 self._pending_fastbrain_purge = False
+                if identity is not None:
+                    _vacuum_sync(identity)
             except Exception as exc:
                 self._pending_fastbrain_purge = True
                 log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
-            return
+            return None
 
         self._pending_fastbrain_purge = True
         self._fastbrain_purge_active = True
+        committed: asyncio.Future[bool] = loop.create_future()
 
         async def _bg_purge() -> None:
             async with self._fastbrain_purge_lock:
                 try:
-                    await asyncio.to_thread(_purge_and_vacuum_sync)
+                    identity = await asyncio.to_thread(_purge_rows_sync)
+                    committed.set_result(True)
                 except Exception as exc:
                     if self._fastbrain_purge_gen == gen:
                         self._pending_fastbrain_purge = True
@@ -2566,12 +2621,20 @@ class Session:
                     # goal collected during the purge is migrated from RAM.
                     if not self._closed and self.memory_on:
                         self._refresh_memory_agents()
+                    if identity is not None:
+                        await asyncio.to_thread(_vacuum_sync, identity)
+
+        def finished(task: asyncio.Task[None]) -> None:
+            self._live_writes.discard(task)
+            if not committed.done():
+                committed.set_result(False)
 
         task = loop.create_task(_bg_purge(), name="fastbrain-db-purge")
         self._live_writes.add(task)
-        task.add_done_callback(self._live_writes.discard)
+        task.add_done_callback(finished)
+        return committed
 
-    def set_memory(self, text, *, enabled: bool | None = None, clear: bool = False):
+    def set_memory(self, text, *, enabled: bool | None = None, clear: bool = False) -> list[asyncio.Future[bool]]:
         if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
             raise ValueError("invalid memory")
         if enabled is not None and not isinstance(enabled, bool):
@@ -2583,6 +2646,7 @@ class Session:
         memory_enabled = bool(updated) if enabled is None else bool(enabled)
         changed = self.memory != updated
         enabled_changed = prev_enabled != memory_enabled
+        boundaries: list[asyncio.Future[bool]] = []
         should_revoke = clear or not memory_enabled
         if should_revoke:
             had_memory = bool(self.memory) or prev_enabled
@@ -2592,35 +2656,36 @@ class Session:
             self._conversation_tasks.clear()
             self._history.clear()
             revoked_disk = False
-            if isinstance(self.live, SeedRealtimeAgent):
-                self.live.revoke_memory()
-            elif self.live is not None and hasattr(self.live, "revoke_memory"):
-                if getattr(self.live, "_managed_disk_db", False) and not getattr(
-                    self.live, "_writer_closing_store", False
-                ):
+            active = (self.live,) if self.live is self._qwen_text_agent else (self.live, self._qwen_text_agent)
+            retiring = {a for a in self._retiring_live_agents if a is not self.live and a is not self._qwen_text_agent}
+            # Publish each file clear once, ahead of any newly authorized
+            # writes. Keep the previous claimant first during repeated clears.
+            older = sorted(
+                retiring, key=lambda a: getattr(getattr(a, "context", None), "_purge_on_exit_prefix", None) is None
+            )
+            for agent in (*active, *older):
+                if agent is None or not hasattr(agent, "revoke_memory"):
+                    continue
+                if agent is not self.live and agent is not self._qwen_text_agent and agent not in retiring:
+                    continue
+                if getattr(agent, "_managed_disk_db", False) and not getattr(agent, "_writer_closing_store", False):
                     revoked_disk = True
-                self.live.revoke_memory()
-            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
-                if getattr(self._qwen_text_agent, "_managed_disk_db", False) and not getattr(
-                    self._qwen_text_agent, "_writer_closing_store", False
-                ):
-                    revoked_disk = True
-                self._qwen_text_agent.revoke_memory()
-            for retiring in list(self._retiring_live_agents):
-                if hasattr(retiring, "revoke_memory"):
-                    if getattr(retiring, "_managed_disk_db", False) and not getattr(
-                        retiring, "_writer_closing_store", False
-                    ):
-                        revoked_disk = True
-                    retiring.revoke_memory()
+                    if retiring and hasattr(agent, "include_retiring_writers"):
+                        agent.include_retiring_writers(retiring)
+                ready = agent.revoke_memory()
+                if isinstance(ready, asyncio.Future):
+                    boundaries.append(ready)
             if not revoked_disk:
-                self._purge_managed_fastbrain_db()
+                committed = self._purge_managed_fastbrain_db()
+                if committed is not None:
+                    boundaries.append(committed)
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex
         self.memory = updated if memory_enabled else ""
         self._client_memory_enabled = memory_enabled
         if memory_enabled and not clear and (changed or enabled_changed):
             self._refresh_memory_agents()
+        return boundaries
 
     def _refresh_memory_agents(self) -> None:
         if self.live is not None and hasattr(self.live, "refresh_user_context"):
@@ -5066,6 +5131,10 @@ class Session:
                         CLOSE_DRAIN_WRITES_TIMEOUT_S,
                     )
                     break
+                # gather can complete synchronously for already-finished
+                # tasks. Their scheduled discard callbacks cannot run while
+                # this loop spins. Retire only the batch we actually drained.
+                self._live_writes.difference_update(pending)
 
         async with AsyncExitStack() as cleanup:
             if self.telemetry:

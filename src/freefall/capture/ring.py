@@ -14,11 +14,21 @@ from ..types import Frame
 META_GRACE_S = 0.05
 
 
+class _FrameWaiters:
+    """One notification per loop until the next frame or metadata update."""
+
+    __slots__ = ("count", "ready")
+
+    def __init__(self) -> None:
+        self.ready = asyncio.Event()
+        self.count = 0
+
+
 class FrameRing:
     def __init__(self, size: int = 8):
         self._frames: deque[Frame] = deque(maxlen=size)
         self._lock = threading.Lock()
-        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+        self._waiters: dict[asyncio.AbstractEventLoop, _FrameWaiters] = {}
         self._seq = 0
         self.last_changed_t: float | None = None
         # Counts frames marked changed. Unlike last_changed_t it never ties
@@ -63,17 +73,17 @@ class FrameRing:
             waiters = self._take_waiters()
         self._wake(waiters)
 
-    def _take_waiters(self) -> set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]:
+    def _take_waiters(self) -> dict[asyncio.AbstractEventLoop, _FrameWaiters]:
         # Under the lock. Coalesce a burst until each reader has rescanned the ring.
-        waiters, self._waiters = self._waiters, set()
+        waiters, self._waiters = self._waiters, {}
         return waiters
 
     @staticmethod
-    def _wake(waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]) -> None:
-        # Capture can run on a worker thread. Wake each reader on its own loop.
-        for loop, ready in waiters:
+    def _wake(waiters: dict[asyncio.AbstractEventLoop, _FrameWaiters]) -> None:
+        for loop, group in waiters.items():
+            # Keep the original selector wakeup, once for all readers on this loop.
             try:
-                loop.call_soon_threadsafe(ready.set)
+                loop.call_soon_threadsafe(group.ready.set)
             except RuntimeError:
                 if not loop.is_closed():
                     raise
@@ -112,21 +122,27 @@ class FrameRing:
                     return None
                 if poll is None:
                     # Register under the scan lock so a frame cannot arrive in the gap.
-                    ready = asyncio.Event()
-                    self._waiters.add((loop, ready))
+                    if loop not in self._waiters:
+                        self._waiters[loop] = _FrameWaiters()
+                    group = self._waiters[loop]
+                    group.count += 1
             if poll is not None:
                 await asyncio.sleep(min(poll, remaining))
                 continue
             try:
                 async with asyncio.timeout_at(deadline):
-                    await ready.wait()
+                    await group.ready.wait()
             except TimeoutError:
                 # A push may have won the lock just before the timeout callback.
                 # Scan once more against the same deadline.
                 continue
             finally:
                 with self._lock:
-                    self._waiters.discard((loop, ready))
+                    group.count -= 1
+                    # A new scan may have registered a different batch on
+                    # this loop before the last reader of this one exits.
+                    if not group.count and self._waiters.get(loop) is group:
+                        del self._waiters[loop]
 
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)

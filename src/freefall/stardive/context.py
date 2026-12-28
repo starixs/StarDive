@@ -33,7 +33,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from ..redact import MARK as REDACT_MARK, batch_redactor, redact as _redact_secrets
+from ..redact import MARK as REDACT_MARK, batch_redactor, mask_after_prefix, redact as _redact_secrets
 from .vision import ScaledFrame
 
 MAX_BLOB_BYTES = 8 * 1024 * 1024  # 8 MiB per local blob
@@ -54,10 +54,32 @@ VFS_MAX_SEARCH_MATCHES = 20
 VFS_MAX_SNIPPET_CHARS = 160
 CHECKPOINT_VFS_PATH = "vfs/.checkpoint.json"
 _GLOBAL_REV_SCOPE = "__global__"
+# Both lookups must see the same SQLite snapshot. Parameter 1 is the workspace
+# scope and parameter 2 is the revision floor left by a global clear.
+_READ_REVISION_SQL = """
+    SELECT MAX(
+        COALESCE((SELECT revision FROM state_revisions WHERE scope = ?1), 0),
+        COALESCE((SELECT revision FROM state_revisions WHERE scope = ?2), 0)
+    ) AS current_rev
+"""
+# Let the NOT NULL constraint roll the transaction back on a bad counter or
+# integer overflow. SQLite would otherwise silently promote max_int + 1 to REAL.
+_BUMP_REVISION_SQL = f"""
+    INSERT INTO state_revisions (scope, revision)
+    VALUES (?1, (
+        SELECT CASE WHEN typeof(current_rev) = 'integer' AND current_rev < 9223372036854775807
+                    THEN current_rev + 1 END
+        FROM ({_READ_REVISION_SQL})
+    ))
+    ON CONFLICT(scope) DO UPDATE SET revision = excluded.revision
+"""
 _VFS_RESERVED_WRITE_PATHS = frozenset({"vfs/compacted.md"})
 _VFS_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _VFS_FENCE_RUN_RE = re.compile(r"<{3,}|>{3,}")
 _ENC_MAGIC = b"SDENC1"
+# Pre-encryption receipts are arbitrary text, including literal "ENC:"
+# labels. Only treat our existing binary envelope as a sealed receipt.
+_RECEIPT_ENVELOPE = "ENC:" + base64.b64encode(_ENC_MAGIC).decode("ascii")
 _GC_INTERVAL_WRITES = 16
 _ARCHIVE_ID_LIMIT = 128
 STARDIVE_KEYCHAIN_SERVICE = "com.starixs.StarDive"
@@ -91,24 +113,33 @@ def _db_maint_lock(path: str) -> threading.RLock:
 
 
 # Context-aware sensitive patterns beyond API keys/tokens already handled by redact().
+_KEY_VALUE_LABELS = (
+    r"password|passwd|passcode|pwd|pin|otp|verification\s+code|auth\s+code|passphrase|"
+    r"private[_ -]?key|secret[_ -]?key|cvv|cvc"
+)
+_SPACED_LABELS = r"password|passwd|passcode|otp|pin|cvv|cvc"
+# A necessary condition for either rule on lowercased ASCII. Derive it
+# from the rules themselves, without their boundaries or value requirements.
+_ASCII_FIELD_LABEL = re.compile(rf"(?:{_KEY_VALUE_LABELS}|{_SPACED_LABELS})")
+# Check the boundaries of the English label itself. Both the surrounding
+# instruction and the separator (e.g. PIN为) can be Chinese word characters.
 _SENSITIVE_KV_RE = re.compile(
     r"((?:密码|口令|验证码|动态码|校验码|登录码|取件码|私钥|助记词|银行卡号|信用卡号|身份证号|安全码|"
-    r"\b(?:password|passwd|passcode|pwd|pin|otp|verification\s+code|auth\s+code|passphrase|"
-    r"private[_ -]?key|secret[_ -]?key|cvv|cvc)\b)"
+    rf"(?<![a-z0-9_])(?:{_KEY_VALUE_LABELS})(?![a-z0-9_]))"
     r"\s*(?:[:=：]|(?:是|为|填|输入)\s*)\s*)"
     r"([^\s，。；！？、,;!?'\"<>]{3,128})",
     re.I,
 )
 _SENSITIVE_SPACED_RE = re.compile(
     r"((?:密码|口令|验证码|动态码|校验码|登录码|取件码|"
-    r"\b(?:password|passwd|passcode|otp|pin|cvv|cvc)\b)\s+)"
+    rf"(?<![a-z0-9_])(?:{_SPACED_LABELS})(?![a-z0-9_]))\s+)"
     r"([A-Za-z0-9._@#$%^&*!+\-/]{4,128})",
     re.I,
 )
 _SENSITIVE_INTENT_RE = re.compile(
     r"(?:密码|口令|验证码|动态码|校验码|登录码|私钥|助记词|银行卡号|信用卡号|身份证号|安全码|"
-    r"\b(?:password|passwd|passcode|pwd|pin|otp|verification\s+code|auth\s+code|passphrase|"
-    r"private[_ -]?key|secret[_ -]?key|api[_ -]?key|access[_ -]?token|bearer|cvv|cvc)\b)",
+    r"(?<![a-z0-9_])(?:password|passwd|passcode|pwd|pin|otp|verification\s+code|auth\s+code|passphrase|"
+    r"private[_ -]?key|secret[_ -]?key|api[_ -]?key|access[_ -]?token|bearer|cvv|cvc)(?![a-z0-9_]))",
     re.I,
 )
 _TYPE_LINE_RE = re.compile(r"^(\s*(?:type|输入)\s+)(.+)$", re.I | re.M)
@@ -121,10 +152,13 @@ def sanitize_memory_text(
     if not text:
         return text
     cleaned = scrub(text)
-    cleaned = _SENSITIVE_KV_RE.sub(r"\1" + REDACT_MARK, cleaned)
-    cleaned = _SENSITIVE_SPACED_RE.sub(r"\1" + REDACT_MARK, cleaned)
+    # Most compacted action summaries contain no credential field. Keep
+    # Unicode case folding, configured secrets and typed lines independent.
+    if type(cleaned) is not str or not cleaned.isascii() or _ASCII_FIELD_LABEL.search(cleaned.lower()):
+        cleaned = _SENSITIVE_KV_RE.sub(mask_after_prefix, cleaned)
+        cleaned = _SENSITIVE_SPACED_RE.sub(mask_after_prefix, cleaned)
     if redact_type_lines:
-        cleaned = _TYPE_LINE_RE.sub(r"\1" + REDACT_MARK, cleaned)
+        cleaned = _TYPE_LINE_RE.sub(mask_after_prefix, cleaned)
     return cleaned
 
 
@@ -143,7 +177,7 @@ def _contains_sensitive_intent(text: str) -> bool:
 
 
 _SECRET_PREFIXES = re.compile(r"(?:sk-|gh[pousr]_|github_pat_|akia|eyj)[a-z0-9_./+=-]{6,}", re.I)
-_BEARER_PATTERN = re.compile(r"\bBearer\s+\S+", re.I)
+_BEARER_PATTERN = re.compile(r"(?a:\b)Bearer\s+\S+", re.I)
 _CORRECTION_ZH = re.compile(
     r"(?:改成|改为|换个任务|不用.*改|取消.*改|别做.*改|不要做.*改|"
     r"(?:^|[，,\s])(?:不对|算了|不是)[，,\s]*(?:改成|改为|改去|换去|帮我(?:打开|导出|整理|查|发|写|搜索)))"
@@ -223,9 +257,16 @@ def sanitize_vfs_untrusted_text(text: str, *, limit: int | None = None) -> str:
     if not isinstance(text, str) or not text:
         return ""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    filtered = "".join(
-        ch for ch in normalized if ch in "\n\t" or (ch.isprintable() and unicodedata.category(ch) not in ("Cc", "Cf"))
-    )
+    # Most snapshots contain only printable characters, LF and tab. Use
+    # the same Unicode predicate in bulk before falling back to filtering.
+    if type(normalized) is str and normalized.replace("\n", "").replace("\t", "").isprintable():
+        filtered = normalized
+    else:
+        filtered = "".join(
+            ch
+            for ch in normalized
+            if ch in "\n\t" or (ch.isprintable() and unicodedata.category(ch) not in ("Cc", "Cf"))
+        )
     cleaned = _VFS_FENCE_RUN_RE.sub("", filtered)
     return cleaned[:limit] if limit is not None else cleaned
 
@@ -252,15 +293,15 @@ def workspace_scope_key(workspace_id: str) -> str:
     return f"workspace/{digest}/"
 
 
-def _path_has_explicit_secret(canonical: str, parts: Sequence[str]) -> bool:
-    if _redact_secrets(canonical) != canonical:
+def _path_has_explicit_secret(canonical: str, parts: Sequence[str], scrub: Callable[[str], str]) -> bool:
+    if scrub(canonical) != canonical:
         return True
     if _SECRET_PREFIXES.search(canonical) or _BEARER_PATTERN.search(canonical) or _SENSITIVE_KV_RE.search(canonical):
         return True
     return any(_SECRET_PREFIXES.match(seg) for seg in parts)
 
 
-def normalize_vfs_path(path: str) -> str:
+def normalize_vfs_path(path: str, *, scrub: Callable[[str], str] = _redact_secrets) -> str:
     """Validate and canonicalize a session VFS path under `vfs/`.
 
     Rejects path traversal (`..`), absolute paths, backslashes, non-printable
@@ -285,7 +326,7 @@ def normalize_vfs_path(path: str) -> str:
         if seg in (".", "..") or seg.startswith(".") or not _VFS_SEGMENT_RE.fullmatch(seg):
             raise ValueError("invalid_path")
     canonical = "vfs/" + "/".join(parts)
-    if len(canonical) > VFS_MAX_PATH_CHARS or _path_has_explicit_secret(canonical, parts):
+    if len(canonical) > VFS_MAX_PATH_CHARS or _path_has_explicit_secret(canonical, parts, scrub):
         raise ValueError("invalid_path")
     return canonical
 
@@ -475,6 +516,10 @@ def _estimate_audio_tokens(wav: bytes) -> int:
     return max(1, int((payload_bytes / byte_rate) * 25 + 0.999))
 
 
+def _estimate_image_tokens(frame: ScaledFrame) -> int:
+    return frame.tiles if frame.tiles > 0 else (frame.width // 32) * (frame.height // 32)
+
+
 def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
     """Estimate tokens directly from the serialized outbound message payload."""
     total = 0
@@ -489,7 +534,7 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
                 if kind == "text":
                     total += _estimate_text_tokens(part.get("text") or "")
                 elif kind == "image" and (frame := part.get("frame")) is not None:
-                    total += frame.tiles if frame.tiles > 0 else (frame.width // 32) * (frame.height // 32)
+                    total += _estimate_image_tokens(frame)
                 elif kind == "audio_wav":
                     total += _estimate_audio_tokens(part.get("wav") or b"")
     return total
@@ -499,6 +544,15 @@ def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
     if length <= 0:
         return b""
     digest = hmac.digest
+    # SDENC1 already uses a random binary key and HMAC-SHA256 on nonce ||
+    # big-endian uint32 counter. RFC 8018 §5.2, U1 is exactly that operation
+    # for counters 1..N. Keep block 0 explicit and batch the remaining blocks
+    # in the native library, which releases the GIL. This is not password
+    # stretching. Changing the count would break existing SDENC1 records.
+    bulk = getattr(hashlib, "pbkdf2_hmac", None)
+    if length >= 256 and bulk is not None:
+        first = digest(key, nonce + bytes(4), "sha256")
+        return first + bulk("sha256", key, nonce, 1, dklen=length - 32)
     blocks = (length + 31) // 32
     chunks = [digest(key, nonce + ctr.to_bytes(4, "big"), "sha256") for ctr in range(blocks)]
     return b"".join(chunks)[:length]
@@ -1007,11 +1061,45 @@ class TurnRecord:
     recalled_frame: ScaledFrame | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class CheckpointSnapshot:
+    """Copy only immutable records on the owner loop. Encode on the writer."""
+
+    step_counter: int
+    primary: PrimaryGoal | None
+    steering: tuple[SteeringNote, ...]
+    failures: tuple[FailureRecord, ...]
+    actions: tuple[str, ...]
+
+    def encode(self, scrub: Callable[[str], str] | None = None) -> str:
+        # Scrub values before JSON escaping. A rotated credential may itself
+        # contain quotes, and replacing text in serialized JSON can break keys.
+        def record(item: PrimaryGoal | SteeringNote | FailureRecord) -> dict[str, Any]:
+            values = item.to_dict()
+            if scrub is not None:
+                for name, value in values.items():
+                    if isinstance(value, str) and name in ("text", "raw", "reason"):
+                        values[name] = scrub(value)
+            return values
+
+        return json.dumps(
+            {
+                "version": 1,
+                "step_counter": self.step_counter,
+                "primary_goal": record(self.primary) if self.primary else None,
+                "steering_notes": [record(note) for note in self.steering],
+                "failures": [record(failure) for failure in self.failures],
+                "live_actions": [scrub(action) for action in self.actions] if scrub is not None else self.actions,
+            },
+            ensure_ascii=False,
+        )
+
+
 class ColdMemoryStore:
     """Local 4-table SQLite cold store matching the StarDive memory schema.
 
     Optionally encrypts sensitive payloads at rest (`tasks.title`, `tasks.meta_json`,
-    VFS `files.content`, `history_items.summary`, and `history_blobs.data`) using
+    VFS `files.content`, history summaries and receipt details, and `history_blobs.data`) using
     authenticated local encryption (`SDENC1`), and enforces bounded `:memory:`
     frame rings, disk quota, 4-table TTL expiry, shared-blob-safe orphan GC, and VACUUM.
     """
@@ -1030,6 +1118,8 @@ class ColdMemoryStore:
         max_memory_items: int = DEFAULT_MAX_MEMORY_ITEMS,
     ) -> None:
         self.path = str(path)
+        self._managed_clear_marker: Path | None = None
+        self._managed_clear_recorded = False
         self.max_db_bytes = max_db_bytes
         self.ttl_seconds = ttl_seconds
         self.max_memory_frames = max_memory_frames
@@ -1232,33 +1322,16 @@ class ColdMemoryStore:
                     self.db.rollback()
                 raise
 
-    def _bump_revision_locked(self, scope: str = "") -> int:
-        row = self.db.execute("SELECT revision FROM state_revisions WHERE scope = ?", (scope,)).fetchone()
-        cur = int(row[0] or 0) if row else 0
-        grow = self.db.execute("SELECT revision FROM state_revisions WHERE scope = ?", (_GLOBAL_REV_SCOPE,)).fetchone()
-        if grow:
-            cur = max(cur, int(grow[0] or 0))
-        nxt = cur + 1
-        self.db.execute(
-            """
-            INSERT INTO state_revisions (scope, revision) VALUES (?, ?)
-            ON CONFLICT(scope) DO UPDATE SET revision = excluded.revision
-            """,
-            (scope, nxt),
-        )
-        return nxt
+    def _bump_revision_locked(self, scope: str = "") -> None:
+        # Appends need no receipt. Do the read/modify/write in one VM call
+        # instead of releasing and reacquiring the GIL for each lookup.
+        self.db.execute(_BUMP_REVISION_SQL, (scope, _GLOBAL_REV_SCOPE))
 
     def state_revision(self, prefix: str = "") -> int:
         """Return the current monotonic state revision for `prefix` (0 if untouched)."""
         with self._lock:
-            row = self.db.execute("SELECT revision FROM state_revisions WHERE scope = ?", (prefix,)).fetchone()
-            cur = int(row[0] or 0) if row else 0
-            grow = self.db.execute(
-                "SELECT revision FROM state_revisions WHERE scope = ?", (_GLOBAL_REV_SCOPE,)
-            ).fetchone()
-            if grow:
-                cur = max(cur, int(grow[0] or 0))
-            return cur
+            row = self.db.execute(_READ_REVISION_SQL, (prefix, _GLOBAL_REV_SCOPE)).fetchone()
+            return int(row[0])
 
     def _is_expired(self, updated_at: float | None, now: float) -> bool:
         return bool(self.ttl_seconds > 0 and updated_at and (now - float(updated_at)) > self.ttl_seconds)
@@ -1374,10 +1447,11 @@ class ColdMemoryStore:
         status: str = "active",
         meta: dict[str, Any] | None = None,
         *,
+        scrub: Callable[[str], str] = _redact_secrets,
         scope: str | None = None,
     ) -> None:
         now = time.time()
-        safe_title = sanitize_memory_text(title)
+        safe_title = sanitize_memory_text(title, scrub=scrub)
         safe_meta = _sanitize_meta(meta or {})
         stored_title = self._seal_text(safe_title)
         stored_meta = self._seal_text(json.dumps(safe_meta, ensure_ascii=False))
@@ -1452,11 +1526,25 @@ class ColdMemoryStore:
         if not self._wal_hardened:
             self._harden_db_files()
 
-    def append_note(self, path: str, line: str, *, scope: str | None = None, now: float | None = None) -> None:
-        safe_line = redact_memory_text(line).strip()
+    def write_checkpoint(self, path: str, snapshot: CheckpointSnapshot, *, scope: str | None = None) -> None:
+        self.write_file(path, snapshot.encode(batch_redactor()), redact=False, scope=scope)
+
+    def append_note(
+        self,
+        path: str,
+        line: str,
+        *,
+        scope: str | None = None,
+        now: float | None = None,
+        scrub: Callable[[str], str] = _redact_secrets,
+    ) -> None:
+        safe_line = redact_memory_text(line, scrub=scrub).strip()
         ts_now = time.time() if now is None else now
         rev_scope = _infer_scope_prefix(path) if scope is None else scope
-        with self._lock, self.db:
+        # Reserve the write before loading the previous ciphertext. A
+        # connection-local lock cannot stop a different writer from clearing
+        # or editing this file between the SELECT and the UPSERT.
+        with self._write_txn():
             row = self.db.execute("SELECT content, updated_at FROM files WHERE path = ?", (path,)).fetchone()
             existing = ""
             if row is not None and not self._is_expired(row[1], ts_now):
@@ -1498,8 +1586,11 @@ class ColdMemoryStore:
         max_entries: int = 32,
         max_age_s: float | None = None,
         now: float | None = None,
+        scrub: Callable[[str], str] | None = None,
     ) -> list[dict[str, Any]]:
         """List non-internal, non-expired VFS files for `prefix` with bounded metadata."""
+        if scrub is None:
+            scrub = batch_redactor()
         cap = max(1, min(int(max_entries), VFS_MAX_FILES_PER_SCOPE))
         ts_now = time.time() if now is None else now
         ttl = self.ttl_seconds if max_age_s is None else max_age_s
@@ -1514,6 +1605,9 @@ class ColdMemoryStore:
             if not rel.startswith("vfs/") or _is_hidden_vfs_rel(rel):
                 continue
             if ttl is not None and ttl > 0 and updated_at and (ts_now - float(updated_at)) > ttl:
+                continue
+            # A previously valid path can contain a newly configured credential.
+            if _path_has_explicit_secret(rel, rel.split("/"), scrub):
                 continue
             try:
                 text = self._open_text(raw_content)
@@ -1540,10 +1634,13 @@ class ColdMemoryStore:
         max_lines: int = VFS_DEFAULT_READ_LINES,
         max_chars: int = VFS_MAX_READ_CHARS,
         now: float | None = None,
+        scrub: Callable[[str], str] | None = None,
     ) -> dict[str, Any]:
         """Read a bounded, redacted line window from a session VFS file."""
+        if scrub is None:
+            scrub = batch_redactor()
         try:
-            rel = normalize_vfs_path(path)
+            rel = normalize_vfs_path(path, scrub=scrub)
         except ValueError:
             return {"ok": False, "error": "invalid_path"}
         if type(start_line) is not int or start_line < 1 or type(max_lines) is not int or type(max_chars) is not int:
@@ -1562,7 +1659,7 @@ class ColdMemoryStore:
             opened = self._open_text(row[0])
         except ValueError:
             return {"ok": False, "error": "store_error", "path": rel}
-        text = redact_memory_text(opened)
+        text = redact_memory_text(opened, scrub=scrub)
         all_lines = text.splitlines()
         total_lines = len(all_lines)
         start_idx = start_line - 1
@@ -1614,8 +1711,11 @@ class ColdMemoryStore:
         max_matches: int = VFS_MAX_SEARCH_MATCHES,
         max_snippet_chars: int = VFS_MAX_SNIPPET_CHARS,
         now: float | None = None,
+        scrub: Callable[[str], str] | None = None,
     ) -> dict[str, Any]:
         """Literal case-insensitive substring search across non-internal VFS files (zero regex/ReDoS)."""
+        if scrub is None:
+            scrub = batch_redactor()
         if not isinstance(query, str):
             return {"ok": False, "error": "invalid_query"}
         needle_raw = query.strip()
@@ -1626,13 +1726,13 @@ class ColdMemoryStore:
         target_rel: str | None = None
         if path is not None:
             try:
-                target_rel = normalize_vfs_path(path)
+                target_rel = normalize_vfs_path(path, scrub=scrub)
             except ValueError:
                 return {"ok": False, "error": "invalid_path"}
         cap = max(1, min(max_matches, VFS_MAX_SEARCH_MATCHES))
         snip_cap = max(32, min(max_snippet_chars, VFS_MAX_SNIPPET_CHARS))
         needle = needle_raw.casefold()
-        safe_query = redact_memory_text(needle_raw, limit=VFS_MAX_SEARCH_QUERY_CHARS)
+        safe_query = redact_memory_text(needle_raw, limit=VFS_MAX_SEARCH_QUERY_CHARS, scrub=scrub)
         ts_now = time.time() if now is None else now
         with self._lock:
             if target_rel is not None:
@@ -1652,11 +1752,14 @@ class ColdMemoryStore:
             rel = full_path.removeprefix(prefix)
             if not rel.startswith("vfs/") or _is_hidden_vfs_rel(rel) or self._is_expired(updated_at, ts_now):
                 continue
+            # A previously valid path can contain a newly configured credential.
+            if _path_has_explicit_secret(rel, rel.split("/"), scrub):
+                continue
             try:
                 opened = self._open_text(raw_content)
             except ValueError:
                 continue
-            text = redact_memory_text(opened)
+            text = redact_memory_text(opened, scrub=scrub)
             for line_no, line in enumerate(text.splitlines(), start=1):
                 folded = line.casefold()
                 pos = folded.find(needle)
@@ -1679,7 +1782,7 @@ class ColdMemoryStore:
                         "path": rel,
                         "revision": int(rev or 1),
                         "line": line_no,
-                        "snippet": redact_memory_text(snippet, limit=snip_cap),
+                        "snippet": redact_memory_text(snippet, limit=snip_cap, scrub=scrub),
                     }
                 )
             if truncated:
@@ -1702,10 +1805,14 @@ class ColdMemoryStore:
         create_if_missing: bool = False,
         redact: bool = True,
         now: float | None = None,
+        scrub: Callable[[str], str] | None = None,
+        can_apply: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Atomically patch one unique literal occurrence in a VFS file with revision fencing & redaction."""
+        if scrub is None:
+            scrub = batch_redactor()
         try:
-            rel = normalize_vfs_path(path)
+            rel = normalize_vfs_path(path, scrub=scrub)
         except ValueError:
             return {"ok": False, "error": "invalid_path"}
         if rel in _VFS_RESERVED_WRITE_PATHS:
@@ -1748,19 +1855,26 @@ class ColdMemoryStore:
                 )
                 if live_count >= VFS_MAX_FILES_PER_SCOPE:
                     return {"ok": False, "error": "vfs_quota_exceeded", "path": rel}
-                updated = redact_memory_text(new, preserve_newlines=True) if redact else new
+                updated = redact_memory_text(new, preserve_newlines=True, scrub=scrub) if redact else new
                 if len(updated) > MAX_VFS_NOTE_CHARS:
                     return {"ok": False, "error": "file_too_large", "path": rel}
+                # Preparing a value and acquiring the transaction can both
+                # outlive an interactive request. Check before any change,
+                # including removal of an expired record.
+                stored = self._seal_text(updated)
+                if can_apply is not None and not can_apply():
+                    return {"ok": False, "error": "cancelled"}
                 if expired_row:
                     self.db.execute("DELETE FROM files WHERE path = ?", (full_path,))
                 try:
                     self.db.execute(
                         "INSERT INTO files (path, content, revision, updated_at) VALUES (?, ?, 1, ?)",
-                        (full_path, self._seal_text(updated), ts_now),
+                        (full_path, stored, ts_now),
                     )
                 except sqlite3.IntegrityError:
                     return {"ok": False, "error": "revision_mismatch", "path": rel}
-                state_rev = self._bump_revision_locked(prefix)
+                self._bump_revision_locked(prefix)
+                state_rev = self.state_revision(prefix)
                 result: dict[str, Any] = {
                     "ok": True,
                     "path": rel,
@@ -1807,7 +1921,7 @@ class ColdMemoryStore:
                         }
                     candidate = current[:first] + new + current[first + len(old) :]
                 # Redact full document while preserving newlines so split secrets cannot be assembled.
-                updated = redact_memory_text(candidate, preserve_newlines=True) if redact else candidate
+                updated = redact_memory_text(candidate, preserve_newlines=True, scrub=scrub) if redact else candidate
                 if len(updated) > MAX_VFS_NOTE_CHARS:
                     return {"ok": False, "error": "file_too_large", "path": rel}
                 if updated == current:
@@ -1821,13 +1935,17 @@ class ColdMemoryStore:
                         "chars": len(current),
                     }
                 new_rev = actual_rev + 1
+                stored = self._seal_text(updated)
+                if can_apply is not None and not can_apply():
+                    return {"ok": False, "error": "cancelled"}
                 cur = self.db.execute(
                     "UPDATE files SET content = ?, revision = ?, updated_at = ? WHERE path = ? AND revision = ?",
-                    (self._seal_text(updated), new_rev, ts_now, full_path, actual_rev),
+                    (stored, new_rev, ts_now, full_path, actual_rev),
                 )
                 if (cur.rowcount or 0) != 1:
                     return {"ok": False, "error": "revision_mismatch", "path": rel}
-                state_rev = self._bump_revision_locked(prefix)
+                self._bump_revision_locked(prefix)
+                state_rev = self.state_revision(prefix)
                 result = {
                     "ok": True,
                     "path": rel,
@@ -1985,7 +2103,7 @@ class ColdMemoryStore:
                 self._delete_orphan_media_blobs()
         return deleted_items
 
-    def _archive_turn(self, turn: TurnRecord, prefix: str) -> int:
+    def _archive_turn(self, turn: TurnRecord, prefix: str, *, scrub: Callable[[str], str] | None = None) -> int:
         # One transaction per step. A failed receipt must not leave its media
         # behind, or publish a reference that a later turn could reuse.
         refs = self._frame_refs
@@ -1996,13 +2114,19 @@ class ColdMemoryStore:
         sensitive = _contains_sensitive_intent(turn.user_text)
         # Take a fresh snapshot on the writer, separate from the enqueue
         # pass. Avoid repeated environment and proxy lookups for each field.
-        scrub = batch_redactor()
+        if scrub is None:
+            scrub = batch_redactor()
         safe_user = redact_memory_text(turn.user_text, limit=200, scrub=scrub)
         safe_assistant = sanitize_memory_text(turn.assistant_text, redact_type_lines=sensitive, scrub=scrub)
         safe_assistant = "\n".join(
             sanitize_action_for_memory(line, scrub=scrub) for line in safe_assistant.splitlines() if line.strip()
         )[:200]
         safe_receipt = redact_memory_text(turn.receipt, limit=200, scrub=scrub)
+        # A receipt may include a provider response or a local window title.
+        # Preserve only the legacy empty/success flags and a redundant logical
+        # step label in the clear. Anything else can carry user content.
+        if safe_receipt and safe_receipt not in ("ok", f"step-{turn.step_id}"):
+            safe_receipt = self._seal_text(safe_receipt)
         with self._lock, self.db:
             if frame is not None:
                 size = (frame.width, frame.height, frame.src_width, frame.src_height)
@@ -2102,7 +2226,7 @@ class ColdMemoryStore:
                 "has_frame": bool(r[4]),
                 "frame_blob_id": r[4],
                 "audio_blob_id": r[5],
-                "receipt": r[6],
+                "receipt": self._open_text(r[6]) if r[6].startswith(_RECEIPT_ENVELOPE) else r[6],
                 "logical_step": r[7] if r[7] > 0 else abs(r[0]),
                 "archived_at": r[8],
             }
@@ -2420,23 +2544,28 @@ class ContextManager:
     def hydrated(self) -> bool:
         return self._hydrated
 
-    def _current_turn_sensitive(self) -> bool:
+    def _current_turn_sensitive(self, turn: TurnRecord | None = None) -> bool:
+        # A late completion can be for an older turn. Inspect both records
+        # in that case, and never cache a decision across transcript updates.
+        if turn is not None and _contains_sensitive_intent(turn.user_text):
+            return True
         if self._goal is not None and _contains_sensitive_intent(self._goal[1]):
             return True
-        if self._window_turns and _contains_sensitive_intent(self._window_turns[-1].user_text):
-            return True
+        if self._window_turns and self._window_turns[-1] is not turn:
+            return _contains_sensitive_intent(self._window_turns[-1].user_text)
         return False
 
+    def _checkpoint_snapshot(self) -> CheckpointSnapshot:
+        return CheckpointSnapshot(
+            self._step_counter,
+            self._primary_goal,
+            tuple(self._steering_notes),
+            tuple(self._failures),
+            tuple(self._live_actions),
+        )
+
     def checkpoint_payload(self) -> str:
-        payload = {
-            "version": 1,
-            "step_counter": self._step_counter,
-            "primary_goal": self._primary_goal.to_dict() if self._primary_goal is not None else None,
-            "steering_notes": [n.to_dict() for n in self._steering_notes],
-            "failures": [f.to_dict() for f in self._failures],
-            "live_actions": list(self._live_actions),
-        }
-        return json.dumps(payload, ensure_ascii=False)
+        return self._checkpoint_snapshot().encode()
 
     def _persist_checkpoint(self) -> None:
         if not self._stable_scope or not self._persistence_enabled or self.store.path == ":memory:":
@@ -2453,7 +2582,9 @@ class ContextManager:
         if not self._persistence_enabled or self._hydration_error:
             return {"ok": False, "error": "memory_disabled", "files": []}
         files = self.store.list_vfs_paths(
-            prefix=self._prefix, max_entries=max_entries, max_age_s=self.store.ttl_seconds
+            prefix=self._prefix,
+            max_entries=max_entries,
+            max_age_s=self.store.ttl_seconds,
         )
         return {"ok": True, "files": files, "state_revision": self.store.state_revision(self._prefix)}
 
@@ -2684,7 +2815,7 @@ class ContextManager:
         persist: bool = True,
     ) -> Literal["new_goal", "steering", "correction"]:
         """Classify and record user intent without letting mid-task steering erase PrimaryGoal."""
-        cleaned = redact_memory_text((text or "").strip(), limit=600)
+        cleaned = redact_memory_text((text or "").strip(), limit=600, scrub=self._memory_scrubber())
         if not cleaned:
             return "steering" if self.active_primary_goal_text else "new_goal"
         sid = self._step_counter if step_id is None else step_id
@@ -2747,9 +2878,10 @@ class ContextManager:
         self._durable_rev += 1
 
     def remember_action(self, line: str, receipt: str) -> None:
-        safe_line = sanitize_memory_text(line, redact_type_lines=self._current_turn_sensitive())
-        safe_line = sanitize_action_for_memory(safe_line)
-        safe_receipt = redact_memory_text(receipt, limit=64)
+        scrub = self._memory_scrubber()
+        safe_line = sanitize_memory_text(line, redact_type_lines=self._current_turn_sensitive(), scrub=scrub)
+        safe_line = sanitize_action_for_memory(safe_line, scrub=scrub)
+        safe_receipt = redact_memory_text(receipt, limit=64, scrub=scrub)
         if not safe_line:
             return
         self._live_actions.append(f"[step {self.step_count}] {safe_line[:120]} -> {safe_receipt[:64]}")
@@ -2772,11 +2904,12 @@ class ContextManager:
         avoid_radius_px: int = 16,
         persist: bool = True,
     ) -> FailureRecord:
+        scrub = self._memory_scrubber()
         rec = FailureRecord(
             step_id=self.step_count,
             verb=verb,
-            raw=sanitize_action_for_memory(raw) or verb,
-            reason=redact_memory_text(reason, limit=80),
+            raw=sanitize_action_for_memory(raw, scrub=scrub) or verb,
+            reason=redact_memory_text(reason, limit=80, scrub=scrub),
             x_norm=x_norm,
             y_norm=y_norm,
             x_px=x_px,
@@ -2908,6 +3041,9 @@ class ContextManager:
             return "actions:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
         return "frames"
 
+    def _memory_scrubber(self) -> Callable[[str], str]:
+        return _redact_secrets
+
     def _record_goal(
         self,
         step_id: int,
@@ -2916,7 +3052,7 @@ class ContextManager:
         audio_wav: bytes | None = None,
         append_text: bool = False,
     ) -> None:
-        cleaned = sanitize_memory_text(user_text.strip())
+        cleaned = sanitize_memory_text(user_text.strip(), scrub=self._memory_scrubber()) if user_text else ""
         if not cleaned and not audio_wav:
             return
         if self._goal is not None and self._goal[0] == step_id:
@@ -2975,7 +3111,17 @@ class ContextManager:
         self._last_prepared_est = None
         self._record_goal(self._step_counter, user_text=user_text, audio_wav=audio_wav)
         self._window_turns.append(rec)
-        self._maybe_compact()
+        if not self._fits_append_budget():
+            self._maybe_compact()
+        elif len(self._window_turns) > 1 and len(self._window_turns) - 1 >= self.policy.max_turns_before_compact:
+            # Count alone triggered the rollover. There is no caller for a
+            # serialized request until prepare_messages() actually sends one.
+            self._compact_window(
+                over_tokens=False,
+                include_audio=self._default_include_audio,
+                strip_older_images=self._default_strip_older_images,
+                append_only=True,
+            )
         return rec
 
     def _record_step_summary(self, turn: TurnRecord, *, scrub: Callable[[str], str] = _redact_secrets) -> None:
@@ -2995,7 +3141,7 @@ class ContextManager:
         )
 
     def finish_turn(self, turn: TurnRecord, assistant_text: str, receipt: str = "") -> None:
-        sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
+        sensitive = self._current_turn_sensitive(turn)
         turn.user_text = sanitize_memory_text(turn.user_text)
         turn.assistant_text = sanitize_memory_text(assistant_text, redact_type_lines=sensitive)
         if receipt:
@@ -3011,7 +3157,7 @@ class ContextManager:
     def append_turn_user_text(self, text: str) -> None:
         """Append late-arriving text (e.g. ASR transcript) onto the current open turn."""
         if self._window_turns and text:
-            safe = sanitize_memory_text(text)
+            safe = sanitize_memory_text(text, scrub=self._memory_scrubber())
             cur = self._window_turns[-1]
             cur.user_text = f"{cur.user_text}\n{safe}" if cur.user_text else safe
             self._record_goal(cur.step_id, user_text=safe, append_text=True)
@@ -3097,6 +3243,41 @@ class ContextManager:
         self._window_header = self._compact_header(summary)
         self._window_turns = [*retained, current]
 
+    def _fits_append_budget(self) -> bool:
+        """Prove that an append fits the token budget independently of the turn limit.
+
+        A UTF-8 code point occupies at most four bytes, so the existing
+        ceil(bytes / 3) estimator charges at most two tokens per character,
+        even with rounding per field. Include the exact image charge. Use
+        the full payload for other formats, recalled frames and close calls.
+        prepare_messages() still measures every actual outgoing request.
+        """
+        turns = self._window_turns
+        if len(turns) <= 1:
+            return True
+        if (
+            self._default_include_audio
+            or self._default_strip_older_images
+            or type(self.system_prompt) is not str
+            or type(self._window_header) is not str
+        ):
+            return False
+        chars = len(self.system_prompt)
+        if self._window_header:
+            chars += len(self._window_header) + len("note memory_loaded")
+        tiles = 0
+        for turn in turns:
+            if (
+                turn.recalled_frame is not None
+                or type(turn.user_text) is not str
+                or type(turn.assistant_text) is not str
+            ):
+                return False
+            chars += len(turn.user_text) + len(turn.assistant_text)
+            if (frame := turn.frame) is not None:
+                tiles += _estimate_image_tokens(frame)
+        return self._effective_tokens(2 * chars + tiles) < self.policy.max_est_tokens
+
     def _maybe_compact(
         self,
         *,
@@ -3110,12 +3291,23 @@ class ContextManager:
         est = estimate_messages_tokens(msgs)
         if len(self._window_turns) <= 1:
             return msgs, est
-        prior, current = self._window_turns[:-1], self._window_turns[-1]
-        over_turns = check_turns and len(prior) >= self.policy.max_turns_before_compact
+        over_turns = check_turns and len(self._window_turns) - 1 >= self.policy.max_turns_before_compact
         over_tokens = self._effective_tokens(est) >= self.policy.max_est_tokens
         if not (over_turns or over_tokens):
             return msgs, est
+        result = self._compact_window(over_tokens=over_tokens, include_audio=inc_audio, strip_older_images=strip_imgs)
+        assert result is not None
+        return result
 
+    def _compact_window(
+        self,
+        *,
+        over_tokens: bool,
+        include_audio: bool,
+        strip_older_images: bool,
+        append_only: bool = False,
+    ) -> tuple[list[dict[str, Any]], int] | None:
+        prior, current = self._window_turns[:-1], self._window_turns[-1]
         keep = (
             0
             if over_tokens
@@ -3124,16 +3316,21 @@ class ContextManager:
         evicted = prior[:-keep] if keep > 0 else prior
         retained = prior[-keep:] if keep > 0 else []
         self._evict_turns(evicted, retained, current)
-        msgs = self.build_messages(include_audio=inc_audio, strip_older_images=strip_imgs)
-        est = estimate_messages_tokens(msgs)
-        if retained and est >= self.policy.max_est_tokens:
-            self._evict_turns(retained, [], current)
-            msgs = self.build_messages(include_audio=inc_audio, strip_older_images=strip_imgs)
+        # The snapshot can add notes that did not occur in the original
+        # payload. Re-check the new header before keeping any older turns.
+        result = None
+        if not append_only or (retained and not self._fits_append_budget()):
+            msgs = self.build_messages(include_audio=include_audio, strip_older_images=strip_older_images)
             est = estimate_messages_tokens(msgs)
+            if retained and est >= self.policy.max_est_tokens:
+                self._evict_turns(retained, [], current)
+                msgs = self.build_messages(include_audio=include_audio, strip_older_images=strip_older_images)
+                est = estimate_messages_tokens(msgs)
+            result = msgs, est
         self._observed_usage = None
         self._last_prepared_est = None
         self.compactions += 1
-        return msgs, est
+        return result
 
     def _format_snapshot(
         self,
