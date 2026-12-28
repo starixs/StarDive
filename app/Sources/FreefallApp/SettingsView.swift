@@ -404,7 +404,11 @@ struct SettingsView: View {
     }
 
     var setup: some View {
-        PreferenceGroup(tr("首次设置", "Setup"), icon: "rectangle.on.rectangle") {
+        PreferenceGroup(tr("使用与设置", "Guide & setup"), icon: "book") {
+            PreferenceRow(tr("使用指南", "Quick guide")) {
+                Button(tr("查看指南", "Open guide")) { state.showGuide() }
+                    .accessibilityHint(tr("查看快捷键、静音提醒和执行注意事项。", "Review shortcuts, muting reminders, and usage tips."))
+            }
             PreferenceRow(tr("设置向导", "Onboarding")) {
                 Button(tr("重新打开", "Run again")) { state.runOnboarding() }
                     .accessibilityHint(tr("保留原有设置和授权。", "Your settings and consent stay."))

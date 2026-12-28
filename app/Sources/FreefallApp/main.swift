@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var taskHotkey: Hotkey?
     private let shortcutTap = GlobalShortcutTap()
     private var shortcutActivationObserver: NSObjectProtocol?
+    private var guideCloseObserver: NSObjectProtocol?
     private var indicatorObserver: AnyCancellable?
     private var sleepLockMonitor: SystemSleepLockMonitor?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
@@ -47,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "StarDive")
         appMenu.addItem(withTitle: tr("唤起 Agent Island", "Show Agent Island"), action: #selector(wakeIsland), keyEquivalent: "").target = self
+        appMenu.addItem(withTitle: tr("使用指南…", "Quick Guide…"), action: #selector(openGuideWindow), keyEquivalent: "").target = self
         appMenu.addItem(withTitle: tr("设置…", "Settings…"), action: #selector(openSettingsWindow), keyEquivalent: ",").target = self
         appMenu.addItem(.separator())
         updateItem.target = updates
@@ -153,6 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.show("settings")
         }
         state.showHistory = { [weak self] in self?.show("history") }
+        state.showGuide = { [weak self] in self?.show("guide") }
         state.showFeedback = { [weak self] context in
             guard let self else { return }
             self.state.feedbackContext = context
@@ -645,6 +648,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tuner = m.addItem(withTitle: tr("调试岛屿动效…", "Tune Island Motion…"), action: #selector(tuneMotion), keyEquivalent: "")
         tuner.target = self
         #endif
+        let guideItem = NSMenuItem(title: tr("使用指南…", "Quick Guide…"), action: #selector(openGuideWindow), keyEquivalent: "")
+        guideItem.image = NSImage(systemSymbolName: "book", accessibilityDescription: nil)
+        guideItem.target = self
+        m.addItem(guideItem)
         let feedback = NSMenuItem(title: tr("反馈与报障…", "Send Feedback…"), action: #selector(openFeedbackWindow), keyEquivalent: "")
         feedback.image = NSImage(systemSymbolName: "bubble.left.and.exclamationmark.bubble.right", accessibilityDescription: nil)
         feedback.target = self
@@ -672,6 +679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func stopIsland() { island.send(.stop) }
 
     @objc func openHistoryWindow() { show("history") }
+    @objc func openGuideWindow() { show("guide") }
     @objc func openSettingsWindow() { show("settings") }
     @objc func openFeedbackWindow() { state.showFeedback(UserFeedback.Context(source: .menuBar)) }
 
@@ -686,6 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.cancelLiveStart()
         if !state.canStop { island.send(.dismiss) }
         if !resumePermissions, let w = windows[name] {
+            if w.isMiniaturized { w.deminiaturize(nil) }
             w.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -707,6 +716,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated {
                     guard let self, !self.state.disclosureAccepted else { return }
                     self.state.wantsLive = false
+                }
+            }
+        } else if name == "guide" {
+            if let obs = guideCloseObserver {
+                NotificationCenter.default.removeObserver(obs)
+                guideCloseObserver = nil
+            }
+            guideCloseObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: w, queue: .main
+            ) { [weak self, weak w] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let obs = self.guideCloseObserver {
+                        NotificationCenter.default.removeObserver(obs)
+                        self.guideCloseObserver = nil
+                    }
+                    if let w, self.windows["guide"] === w {
+                        self.windows["guide"] = nil
+                    }
                 }
             }
         }
@@ -743,6 +771,13 @@ enum AppWindows {
         case "history":
             view = AnyView(HistoryView(state: state))
             title = tr("任务记录", "History")
+            style.insert(.fullSizeContentView)
+        case "guide":
+            view = AnyView(QuickGuideWindowView(state: state, dismiss: onboardingDone) {
+                onboardingDone()
+                state.showSettings(.shortcuts)
+            })
+            title = tr("使用指南", "Quick guide")
             style.insert(.fullSizeContentView)
         case "feedback":
             view = AnyView(FeedbackView(state: state, context: state.feedbackContext, dismiss: onboardingDone))

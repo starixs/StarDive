@@ -14,11 +14,17 @@ public enum OnboardingStep: Int, CaseIterable, Sendable, Comparable {
         case .share: return "What is sent"
         case .permissions: return "Permissions"
         case .voice: return "Voice"
-        case .practice: return "Practice"
+        case .practice: return "Quick guide"
         }
     }
 
-    public var tab: OnboardingTab? { self == .agent ? .agent : .permissions }
+    public var tab: OnboardingTab? {
+        switch self {
+        case .agent: return .agent
+        case .share, .permissions, .voice: return .permissions
+        case .practice: return .guide
+        }
+    }
 
     /// Saved between launches (`OnboardingFlow.resume`). Stable words, not raw values.
     public var key: String {
@@ -32,6 +38,10 @@ public enum OnboardingStep: Int, CaseIterable, Sendable, Comparable {
     }
 
     public init?(key: String) {
+        if key == "guide" {
+            self = .practice
+            return
+        }
         guard let s = Self.allCases.first(where: { $0.key == key }) else { return nil }
         self = s
     }
@@ -41,12 +51,18 @@ public enum OnboardingStep: Int, CaseIterable, Sendable, Comparable {
 }
 
 public enum OnboardingTab: Int, CaseIterable, Sendable {
-    case agent, permissions
+    case agent, permissions, guide
 
     @available(*, deprecated, renamed: "permissions")
     public static var voice: Self { .permissions }
 
-    public var name: String { self == .agent ? "Model & connection" : "Permissions & sharing" }
+    public var name: String {
+        switch self {
+        case .agent: return "Model & connection"
+        case .permissions: return "Permissions & sharing"
+        case .guide: return "Quick guide"
+        }
+    }
 
     public var number: Int { rawValue + 1 }
 }
@@ -78,14 +94,24 @@ public struct OnboardingFlow: Equatable, Sendable {
     public static let tabCount = OnboardingTab.allCases.count
 
     public var position: String {
-        "Step \(step == .agent ? 1 : 2) of \(Self.tabCount)"
+        "Step \(step.tab?.number ?? 2) of \(Self.tabCount)"
     }
 
     public var canGoBack: Bool { step != .agent && !finished }
     public var canSkip: Bool { step == .agent && !finished }
 
     public func canContinue(_ f: Facts) -> Bool {
-        !finished && (step == .agent || canFinish(f))
+        guard !finished else { return false }
+        switch step {
+        case .agent:
+            return true
+        case .share:
+            return f.consentCovered && seen.contains(.share) && seen.contains(.permissions)
+        case .practice:
+            return canFinish(f)
+        case .permissions, .voice:
+            return false
+        }
     }
 
     /// Legacy offline demo only. Never use an existing or remote brain.
@@ -102,7 +128,8 @@ public struct OnboardingFlow: Equatable, Sendable {
     }
 
     public func canFinish(_ f: Facts) -> Bool {
-        step == .share && f.consentCovered && seen.contains(.share) && seen.contains(.permissions)
+        step == .practice && f.consentCovered
+            && seen.contains(.share) && seen.contains(.permissions) && seen.contains(.practice)
     }
 
     public func canEnter(_ s: OnboardingStep, _ f: Facts) -> Bool {
@@ -112,11 +139,17 @@ public struct OnboardingFlow: Equatable, Sendable {
     @discardableResult
     public mutating func next(_ f: Facts) -> Bool {
         guard canContinue(f) else { return false }
-        if step == .agent {
+        switch step {
+        case .agent:
             step = .share
             seen.formUnion([.share, .permissions])
-        } else {
+        case .share:
+            step = .practice
+            seen.insert(.practice)
+        case .practice:
             finished = true
+        case .permissions, .voice:
+            return false
         }
         return true
     }
@@ -124,8 +157,13 @@ public struct OnboardingFlow: Equatable, Sendable {
     @discardableResult
     public mutating func back() -> Bool {
         guard canGoBack else { return false }
-        step = .agent
-        seen.insert(.agent)
+        if step == .practice {
+            step = .share
+            seen.formUnion([.share, .permissions])
+        } else {
+            step = .agent
+            seen.insert(.agent)
+        }
         return true
     }
 
@@ -145,6 +183,9 @@ public struct OnboardingFlow: Equatable, Sendable {
         var flow = OnboardingFlow()
         if let target = saved.flatMap(OnboardingStep.init(key:)), target != .agent {
             flow.next(f)
+            if target == .practice {
+                flow.next(f)
+            }
         }
         return flow
     }
