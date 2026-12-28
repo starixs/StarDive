@@ -11,6 +11,30 @@ struct ConvergenceAppTests {
         func defaultInputDeviceID() -> UInt32? { nil }
     }
 
+    @MainActor @Test("Disabling memory preserves entries and clear works while disabled")
+    func disableDoesNotDelete() throws {
+        let suite = "MemorySwitch.\(UUID().uuidString)"
+        let store = try #require(UserDefaults(suiteName: suite))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            store.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let memory = MemoryStore(directory: dir)
+        let state = AppState(store: store, memory: memory, microphones: EmptyMics())
+        memory.record(task: "OldTask")
+        state.companion.memoryEnabled = false
+        #expect(!state.pendingMemoryClear)
+        #expect(state.memoryContext.isEmpty)
+        #expect(memory.load().tasks.first?.text == "OldTask")
+        state.companion.memoryEnabled = true
+        #expect(state.memoryContext.contains("OldTask"))
+        state.companion.memoryEnabled = false
+        state.clearMemory()
+        #expect(memory.load().isEmpty)
+        #expect(state.pendingMemoryClear)
+    }
+
     @MainActor @Test("Offline clearMemory defers explicit clear=true until connect while empty enabled memory stays enabled")
     func offlineClearAndEmptyEnabledMemoryContract() throws {
         let suite = "ConvergenceMemory.\(UUID().uuidString)"

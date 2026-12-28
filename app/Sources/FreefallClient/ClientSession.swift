@@ -494,7 +494,7 @@ public final class ClientSession {
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
         if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local", "ax.directory.window"] }
-        if config.captureEnabled && config.linkedDisplays == nil { c += ["frame.inspect", "vision.tile_grid"] }
+        if config.captureEnabled && config.linkedDisplays == nil { c += ["frame.inspect", "frame.inspect.region", "vision.tile_grid"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -1777,6 +1777,16 @@ public final class ClientSession {
         if framesHeld != nil { heldFrames(nil, since: 0) }
         guard connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg)) else { return }
         send(EventType.mediaFrameMeta, f.meta)
+        recordFrameIfFullSurface(f)
+    }
+
+    func recordFrameIfFullSurface(_ f: CapturedFrame) {
+        // On-demand native ROI frames carry `cropRegion` and are read-only visual
+        // evidence; never overwrite full-surface input mappings or frame history.
+        if f.cropRegion != nil {
+            lastFrameSeq = max(lastFrameSeq, f.seq)
+            return
+        }
         recordFrame(f)
     }
 
@@ -1946,12 +1956,14 @@ public final class ClientSession {
     /// `CGPreflightScreenCaptureAccess()` says it does not.
     public private(set) var lastScreenFrameAt: Date?
 
-    private var permissionFrames = PermissionFrameEvidence()
+    var permissionFrames = PermissionFrameEvidence()
 
-    private func noteScreenFrame(_ frame: CapturedFrame) {
+    func noteScreenFrame(_ frame: CapturedFrame) {
         let received = Date()
         noteScreenFrame(at: received)
-        permissionFrames.record(seq: frame.seq, captured: frame.captured ?? frame.ts, received: received)
+        if frame.cropRegion == nil {
+            permissionFrames.record(seq: frame.seq, captured: frame.captured ?? frame.ts, received: received)
+        }
     }
 
     /// Only for the permission UI. Task readiness keeps its existing checks.
@@ -1959,7 +1971,7 @@ public final class ClientSession {
         permissionFrames.recent(now: clock.now(), date: Date(), connected: connection.isOpen && brainVerified,
                                 capturing: config.captureEnabled && capturing && capturer?.stopped == false,
                                 stopped: stopped, held: framesHeld != nil, bound: !config.isPrivate || capturer?.bound != nil,
-                                frame: history.latest, seq: lastFrameSeq, display: latest?.display.id,
+                                frame: history.latest, seq: history.latest?.seq ?? lastFrameSeq, display: latest?.display.id,
                                 foreground: config.linkedDisplays?.foreground,
                                 linkedReady: linkedCapture.map { !$0.paused && !$0.stream.stopped } ?? false)
     }
@@ -2221,8 +2233,9 @@ public final class ClientSession {
         case EventType.axQuery:
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
         case EventType.frameRequest:
-            if !stopped, !closed, framesHeld == nil, let req = try? env.payload(FrameRequest.self) {
-                capturer?.requestInspectSnapshot(maxEdge: req.max_edge)
+            if !stopped, !closed, framesHeld == nil, config.linkedDisplays == nil,
+               let req = try? env.payload(FrameRequest.self) {
+                capturer?.requestInspectSnapshot(maxEdge: req.max_edge, region: req.region)
             }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {

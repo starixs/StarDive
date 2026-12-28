@@ -1272,6 +1272,47 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             raise
         return self._ws is ws
 
+    async def retire_pending_items(self, context: ContextManager) -> None:
+        """Retire active goal and stale warm-socket items when an unrelated turn finishes without streaming."""
+        if not getattr(context, "retire_previous_items", False):
+            return
+        self.retire_active_goal()
+        ws = self._ws
+        if ws is None:
+            context.retire_previous_items = False
+            self._ws_turn_items.clear()
+            self._stale_pinned_ids.clear()
+            return
+        deleting: set[str] = set()
+        try:
+            await self._retire_previous_voice_items(ws, context, deleting)
+            if self._stale_pinned_ids:
+                for stale_id in list(self._stale_pinned_ids):
+                    if stale_id not in deleting:
+                        await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
+                        self._ws_pruned_items += 1
+                        deleting.add(stale_id)
+                self._stale_pinned_ids.clear()
+        except Exception:
+            pass
+
+    async def _retire_previous_voice_items(self, ws, context: ContextManager, deleting: set[str]) -> None:
+        """Remove completed exchanges from the warm socket, retaining their local archive."""
+        if not getattr(context, "retire_previous_items", False):
+            return
+        context.retire_previous_items = False
+        for turn in self._ws_turn_items:
+            for iid in turn.item_ids:
+                if (
+                    iid not in deleting
+                    and iid not in self._stale_pinned_ids
+                    and iid not in (self._goal_item_id, self._pinned_audio_item_id)
+                ):
+                    await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": iid}))
+                    self._ws_pruned_items += 1
+                    deleting.add(iid)
+        self._ws_turn_items.clear()
+
     async def prepare_native_vad_turn(
         self,
         context: ContextManager,
@@ -1302,6 +1343,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             )
         )
         deleting: set[str] = set()
+        await self._retire_previous_voice_items(ws, context, deleting)
         if window_enabled and self._stale_pinned_ids:
             for stale_id in self._stale_pinned_ids:
                 await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
@@ -1376,8 +1418,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     sent_snapshot_key = cur_key
                 else:
                     snapshot = ""
-            failures = context.snapshot_failures()
-            steering_notes = [f"[step {n.step_id}] {n.text}" for n in context.steering_notes]
+            floor = getattr(context, "voice_floor", None)
+            failures = {k: f for k, f in context.snapshot_failures().items() if floor is None or f.step_id > floor}
+            steering_notes = [
+                f"[step {n.step_id}] {n.text}" for n in context.steering_notes if floor is None or n.step_id > floor
+            ]
             urgent_keys = frozenset(failures).union(steering_notes)
             pending = urgent_keys - previous.urgent_keys if previous else urgent_keys
             if pending and not snapshot:
@@ -1437,6 +1482,18 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             "preserve_paused_goal": preserve_paused_goal,
         }
 
+    async def discard_native_output(self, ids: set[str]) -> None:
+        """Keep the actual audio, but never condition a retry on a rejected prediction."""
+        ws = self._ws
+        if ws is None:
+            return
+        for iid in ids:
+            await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": iid}))
+            self._ws_pruned_items += 1
+        if self._ws_turn_items:
+            last = self._ws_turn_items[-1]
+            last.item_ids = [iid for iid in last.item_ids if iid not in ids]
+
     async def read_native_vad_turn(
         self,
         *,
@@ -1444,6 +1501,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         prep: dict[str, object],
         cancel_event: asyncio.Event | None = None,
         idle_abort_event: asyncio.Event | None = None,
+        output_ids: set[str] | None = None,
         on_speech_started: Callable[[], None] | None = None,
         on_speech_stopped: Callable[[], None] | None = None,
         on_transcript_delta: Callable[[str], None] | None = None,
@@ -1481,10 +1539,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         recoverable_drop = False
         remaining = self.timeout_s
 
-        def _record_item(raw_id: object) -> None:
+        def _record_item(raw_id: object, *, output: bool = False) -> None:
             if not raw_id:
                 return
             iid = str(raw_id)
+            if output and output_ids is not None:
+                output_ids.add(iid)
             if iid == self._goal_item_id or iid in seen_item_ids:
                 return
             seen_item_ids.add(iid)
@@ -1605,7 +1665,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 elif et in ("response.output_item.added", "response.output_item.done"):
                     item = ev.get("item") or {}
                     if isinstance(item, dict):
-                        _record_item(item.get("id"))
+                        _record_item(item.get("id"), output=True)
                 elif et == "response.text.delta":
                     response_started = True
                     _mark_stopped()
@@ -1627,7 +1687,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     resp = ev.get("response") or {}
                     for out_item in resp.get("output") or ():
                         if isinstance(out_item, dict):
-                            _record_item(out_item.get("id"))
+                            _record_item(out_item.get("id"), output=True)
                     status = resp.get("status")
                     if status in ("cancelled", "canceled"):
                         tel.cancelled = True
@@ -1860,6 +1920,22 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             )
         )
         deleting: set[str] = set()
+        retired_prev = bool(getattr(context, "retire_previous_items", False))
+        await self._retire_previous_voice_items(ws, context, deleting)
+        if retired_prev and not has_audio and window_enabled:
+            if self._goal_item_id:
+                await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
+                self._ws_pruned_items += 1
+                deleting.add(self._goal_item_id)
+                self._goal_item_id = None
+                self._goal_pinned_text = ""
+            if self._pinned_audio_item_id:
+                await self._ws_send(
+                    ws, json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
+                )
+                self._ws_pruned_items += 1
+                deleting.add(self._pinned_audio_item_id)
+                self._pinned_audio_item_id = None
         if window_enabled and self._stale_pinned_ids:
             for stale_id in self._stale_pinned_ids:
                 await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
@@ -2006,8 +2082,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 else:
                     snapshot = ""
 
-            failures = context.snapshot_failures()
-            steering = [f"[step {n.step_id}] {n.text}" for n in context.steering_notes]
+            floor = getattr(context, "voice_floor", None)
+            failures = {k: f for k, f in context.snapshot_failures().items() if floor is None or f.step_id > floor}
+            steering = [
+                f"[step {n.step_id}] {n.text}" for n in context.steering_notes if floor is None or n.step_id > floor
+            ]
             urgent_keys = frozenset(failures).union(steering)
             pending = urgent_keys - previous.urgent_keys if previous else urgent_keys
             if pending and not snapshot:

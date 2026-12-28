@@ -1090,11 +1090,13 @@ class Session:
             self._talk_seq = seq
             self.feed_early(payload)
             return None
-        max_pending_seq = max(self._pending_meta_frames) if self._pending_meta_frames else 0
+        pending_meta = getattr(self, "_pending_meta_frames", None)
+        max_pending_seq = max(pending_meta) if pending_meta else 0
+        roi_ring = getattr(self, "roi_ring", None)
         if (
             kind != 1
             or (self.ring.newest() and seq <= self.ring.seq)
-            or (self.roi_ring.newest() and seq <= self.roi_ring.seq)
+            or (roi_ring is not None and roi_ring.newest() and seq <= roi_ring.seq)
             or (max_pending_seq and seq <= max_pending_seq)
         ):
             raise ValueError("invalid frame kind or sequence")
@@ -1273,14 +1275,19 @@ class Session:
         return pushed
 
     def _accept_frame(self, ts, seq, payload, w, h, *, received_at: float):
-        if "frame.inspect.region" in self.capabilities and self.display_inbox is None:
+        pending_meta = getattr(self, "_pending_meta_frames", None)
+        if (
+            pending_meta is not None
+            and "frame.inspect.region" in getattr(self, "capabilities", ())
+            and getattr(self, "display_inbox", None) is None
+        ):
             # Stage binary JPEGs until their companion `media.frame.meta` reveals
             # whether they are native ROI crops or full-surface frames. This keeps
             # cropped ROI frames completely isolated from `self.ring`, `frame_guard`,
             # `_validated_jpeg`, `pixel_diff`, `native_vad`, and `diff_detector`.
-            self._pending_meta_frames[seq] = (ts, seq, payload, w, h, received_at)
-            while len(self._pending_meta_frames) > 8:
-                self._pending_meta_frames.pop(next(iter(self._pending_meta_frames)))
+            pending_meta[seq] = (ts, seq, payload, w, h, received_at)
+            while len(pending_meta) > 8:
+                pending_meta.pop(next(iter(pending_meta)))
             return
         self._commit_fullscreen_frame(ts, seq, payload, w, h, received_at=received_at)
 
@@ -1635,7 +1642,8 @@ class Session:
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
-                staged = self._pending_meta_frames.pop(d["seq"], None)
+                pending_meta = getattr(self, "_pending_meta_frames", None)
+                staged = pending_meta.pop(d["seq"], None) if pending_meta is not None else None
                 has_crop_region = "crop_region" in d and d["crop_region"] is not None
                 crop_region = _validate_crop_region(d["crop_region"]) if has_crop_region else None
                 if has_crop_region and crop_region is None:
@@ -1680,7 +1688,8 @@ class Session:
                             roi_frame.meta["captured"] = float(cap)
                         roi_frame.meta["crop_region"] = crop_region
                         roi_frame.meta["meta_received"] = True
-                        self.roi_ring.push(roi_frame, seq=roi_frame.seq)
+                        if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+                            roi_ring.push(roi_frame, seq=roi_frame.seq)
                     self.ring.notify()
                     return
                 if staged is not None:
@@ -2488,6 +2497,7 @@ class Session:
             MANAGED_DB_FILENAME,
             _PRE_STARDIVE_DB_FILENAME,
             _unlink_corrupt_sqlite_files,
+            clear_legacy_store,
             is_corrupt_sqlite_error,
         )
 
@@ -2507,8 +2517,7 @@ class Session:
 
         def _purge_and_vacuum_sync() -> None:
             with self._fastbrain_purge_thread_lock:
-                if stale_db_path.exists() and not stale_db_path.is_symlink():
-                    _unlink_corrupt_sqlite_files(stale_db_path)
+                clear_legacy_store(base_dir)
                 if not db_path.exists() or db_path.is_symlink():
                     return
                 try:
@@ -2574,7 +2583,9 @@ class Session:
         memory_enabled = bool(updated) if enabled is None else bool(enabled)
         changed = self.memory != updated
         enabled_changed = prev_enabled != memory_enabled
-        should_revoke = clear or not memory_enabled
+        # Legacy clients send only an empty text for clear. A switch always carries enabled.
+        purge = clear or (enabled is None and not updated)
+        should_revoke = purge or not memory_enabled
         if should_revoke:
             had_memory = bool(self.memory) or prev_enabled
             if had_memory or self.live is not None or self._qwen_text_agent is not None:
@@ -2583,34 +2594,31 @@ class Session:
             self._conversation_tasks.clear()
             self._history.clear()
             revoked_disk = False
-            if isinstance(self.live, SeedRealtimeAgent):
-                self.live.revoke_memory()
-            elif self.live is not None and hasattr(self.live, "revoke_memory"):
-                if getattr(self.live, "_managed_disk_db", False) and not getattr(
-                    self.live, "_writer_closing_store", False
-                ):
+            for agent in (self.live, self._qwen_text_agent, *self._retiring_live_agents):
+                if agent is None or not hasattr(agent, "revoke_memory"):
+                    continue
+                if not purge and hasattr(agent, "suspend_memory"):
+                    agent.suspend_memory()
+                    continue
+                if getattr(agent, "_managed_disk_db", False) and not getattr(agent, "_writer_closing_store", False):
                     revoked_disk = True
-                self.live.revoke_memory()
-            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
-                if getattr(self._qwen_text_agent, "_managed_disk_db", False) and not getattr(
-                    self._qwen_text_agent, "_writer_closing_store", False
-                ):
-                    revoked_disk = True
-                self._qwen_text_agent.revoke_memory()
-            for retiring in list(self._retiring_live_agents):
-                if hasattr(retiring, "revoke_memory"):
-                    if getattr(retiring, "_managed_disk_db", False) and not getattr(
-                        retiring, "_writer_closing_store", False
-                    ):
-                        revoked_disk = True
-                    retiring.revoke_memory()
-            if not revoked_disk:
+                agent.revoke_memory()
+                if not memory_enabled and hasattr(agent, "_memory_suspended"):
+                    agent._memory_suspended = True
+            if purge and not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex
         self.memory = updated if memory_enabled else ""
         self._client_memory_enabled = memory_enabled
-        if memory_enabled and not clear and (changed or enabled_changed):
+        has_pending_agent_purge = any(
+            getattr(getattr(agent, "context", None), "_purge_on_exit_prefix", None) is not None
+            for agent in (self.live, self._qwen_text_agent)
+        )
+        if memory_enabled and (
+            (not clear and (changed or enabled_changed))
+            or (clear and not has_pending_agent_purge and not self._pending_fastbrain_purge)
+        ):
             self._refresh_memory_agents()
 
     def _refresh_memory_agents(self) -> None:
@@ -2628,7 +2636,7 @@ class Session:
         safe_title = redact_memory_text(title.strip(), limit=200).strip()
         if not safe_title or "[redacted" in safe_title:
             return
-        if self.desktop_memory is not None and outcome == "done":
+        if self.memory_on and self.desktop_memory is not None and outcome == "done":
             await self._record_desktop_memory(safe_title)
         self._fastbrain_task_seq += 1
         task_id = f"fb_{self._fastbrain_task_seq}"
@@ -2648,7 +2656,7 @@ class Session:
 
     async def _record_desktop_memory(self, title: str) -> None:
         dm = self.desktop_memory
-        if dm is None:
+        if dm is None or not self.memory_on:
             return
 
         def _write() -> str:
@@ -2661,7 +2669,7 @@ class Session:
             if self.desktop is not None:
                 self.desktop.send("status", label="本机记忆写入失败")
         else:
-            if self.desktop_memory is dm:
+            if self.desktop_memory is dm and self.memory_on:
                 self.memory = ctx
 
     def mark_user_task(self, task):
@@ -2678,11 +2686,18 @@ class Session:
         self._history = [h for h in self._history if h[1] == self.mode and now - h[0] <= HISTORY_TTL_S]
         return [(q, a, user) for _, _, q, a, user in self._history]
 
-    def live_context(self) -> str:
+    def live_preferences(self) -> str:
+        return self.live_context(include_recent=False)
+
+    def live_context(self, *, include_recent: bool = True) -> str:
         """User memory and current-app notes formatted as fenced untrusted context for Live models."""
         parts: list[str] = []
-        if self.memory:
-            parts.append(memory_hint(self.memory))
+        memory = self.memory
+        if not include_recent:
+            # MemoryStore.context sends preferences first, then one bounded task list.
+            memory = memory.partition("Recent tasks (newest first):")[0].strip()
+        if memory:
+            parts.append(memory_hint(memory))
         if self.app_notes and getattr(self.cfg, "data_dir", ""):
             front = self.state.get("frontmost_app")
             app_name = self.target_app or (front if isinstance(front, str) else None)
@@ -3226,7 +3241,8 @@ class Session:
                 self._invalidate_observations()
             self.frames_held = None
             self.ring.notify()
-            self.roi_ring.notify()
+            if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+                roi_ring.notify()
             return
         if not isinstance(reason, str) or not reason or len(reason) > 200 or not reason.isprintable():
             raise ValueError("invalid frames_held")
@@ -3238,7 +3254,8 @@ class Session:
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
         self.ring.notify()
-        self.roi_ring.notify()
+        if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+            roi_ring.notify()
 
     def frame_hold(self, frame=None):
         """A hold includes recovery until a frame accepted after clear arrives.
