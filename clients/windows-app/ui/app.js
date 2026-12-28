@@ -1665,6 +1665,8 @@ function settings(){
       $("login").hidden=a.signed;
       $("logout").hidden=!a.signed;
       const unlock=a.onboardingUnlock;
+      const eligible=a.signed&&(a.timedCredits>0||unlock?.status==="active")&&(unlock?.total_valid_calls??0)<3;
+      localStorage.setItem(prefKey()+"-starters",eligible?"1":"0");
       let onboardingNote="";
       if(a.signed&&a.debt<=0&&a.credits>0){
         const parts=[];
@@ -2263,7 +2265,15 @@ function settings(){
     $("feedbackHeading").focus({preventScroll:true});
     $("feedbackHeading").scrollIntoView({block:"start"});
   };
+  listen("feedback",()=>$("sideFeedback").click());
   listen("voice-settings",()=>page(3));
+  listen("privacy-settings",()=>page(4));
+  addEventListener("storage",e=>{
+    if(e.key!==prefKey())return;
+    const {mode}=prefs();
+    if(p.mode!==mode){p.mode=mode;render();}
+  });
+  listen("general-settings",()=>page(0));
   listen("open-history",()=>page(7));
   listen("open-update",()=>{page(6);$("checkUpdate").click();});
   listen("progress",({payload:m})=>{$("service").textContent=m.event==="status"?m.text:"处理中";});
@@ -2283,7 +2293,6 @@ function settings(){
 // in the DOM, outside the soft edge filter. No native mask tracks the animation.
 function observeIsland(pill){
   const canvas=$("islandSurface"), ctx=canvas.getContext("2d");
-  listen("island-hover",({payload:over})=>{pill.dataset.over=String(over);});
   let pending=null, sending=false;
   async function sync(){
     if(!innerWidth||!innerHeight)return;
@@ -2294,15 +2303,17 @@ function observeIsland(pill){
     ctx.clearRect(0,0,w,h);
     ctx.save();
     ctx.scale(w/innerWidth,h/innerHeight);
-    const shade=ctx.createLinearGradient(0,top,0,bottom);
-    shade.addColorStop(0,"#242529");shade.addColorStop(1,"#131417");
-    ctx.fillStyle=shade;
-    ctx.filter="blur("+Math.max(.65,.48*devicePixelRatio)+"px)";
+    ctx.fillStyle="#11171b";
     ctx.beginPath();ctx.roundRect(left,top,width,height,radius);ctx.fill();
+    ctx.strokeStyle="rgba(255,255,255,.19)";ctx.lineWidth=.75;
+    ctx.beginPath();ctx.roundRect(left+.375,top+.375,width-.75,height-.75,radius-.375);ctx.stroke();
     ctx.restore();
 
     // Never queue a second animation behind a slow IPC round trip.
-    pending={bounds:[left/innerWidth,top/innerHeight,right/innerWidth,bottom/innerHeight],radius:radius/innerHeight};
+    const menu=$("islandMenu");
+    const popup=menu.hidden?null:menu.getBoundingClientRect();
+    pending={bounds:[left/innerWidth,top/innerHeight,right/innerWidth,bottom/innerHeight],radius:radius/innerHeight,
+      popup:popup?[popup.left/innerWidth,popup.top/innerHeight,popup.right/innerWidth,popup.bottom/innerHeight]:null};
     if(sending)return;
     sending=true;
     try{
@@ -2312,7 +2323,9 @@ function observeIsland(pill){
       }
     }finally{sending=false;}
   }
-  new ResizeObserver(sync).observe(pill,{box:"border-box"});
+  const observer=new ResizeObserver(sync);
+  observer.observe(pill,{box:"border-box"});
+  observer.observe($("islandMenu"));
   addEventListener("resize",sync);
 }
 
@@ -2322,6 +2335,8 @@ function island(){
   if(window.ResizeObserver)observeIsland($("voiceSignal").parentElement);
   let busy=false, recording=null, generation=0, cancelledGeneration=-1;
   const caption=$("caption"), input=$("prompt");
+  const heading=caption.querySelector?.("strong")||caption.firstElementChild;
+  let view;
   const pill=caption.closest(".pill");
   let journalId="", paint=0, collapse, draftId="";
   let activeConfirmId="", confirmTick=null;
@@ -2348,7 +2363,9 @@ function island(){
   // Loading ends on the live service acknowledgement or MediaRecorder.start().
   function voiceSignal(phase){
     const icon=$("voiceSignal");
+    if(icon.dataset.phase===phase)return;
     icon.dataset.phase=phase;
+    view?.render();
     icon.setAttribute("aria-label",phase==="loading"?"正在加载语音":phase==="listening"?"麦克风正在收音":"麦克风未收音");
   }
   function watchCapture(stream,active){
@@ -2367,18 +2384,87 @@ function island(){
     style.setProperty("--light-x",e.clientX+"px");
     style.setProperty("--light-y",e.clientY+"px");
   },{passive:true});
-  const say=(title,note,stage="")=>{
+  // The island owns the conversation. The reading panel only gets a snapshot
+  // and returns the ID of an actually displayed option, never a new command.
+  let cornerEnabled=false,corner=null,underApproval=null,choiceHandler=null;
+  let lastOutput=null;
+  Promise.resolve(invoke("answer_available")).then(ok=>{cornerEnabled=ok===true;}).catch(()=>{});
+  function present(next){
+    if(!cornerEnabled)return;
+    corner=next;
+    view?.render();
+    Promise.resolve(invoke("answer_publish",{card:next})).catch(()=>{
+      if(corner!==next||!next)return;
+      cornerEnabled=false;
+      corner=null;
+      if(next.kind==="surface")renderIslandSurface();
+      else if(next.kind!=="approval"){
+        if(choicesActive){$("choices").hidden=false;pill.classList.toggle("has-choices",true);}
+        say(next.question?"需要补充":"回复",next.text);
+      }
+    });
+  }
+  function clearOutput(){
+    lastOutput=null;underApproval=null;
+    if(corner?.kind==="surface")islandSurfaceStore.dismiss(corner.entry.surface.surfaceId);
+    if(corner&&corner.kind!=="approval")present(null);
+  }
+  function showOutput(kind,text,question=false,note=""){
+    if(!cornerEnabled||!text||activeConfirmId)return false;
+    if(kind==="problem")clearChoices();
+    if(corner?.kind==="surface"&&kind==="reply"){
+      if(!editing&&!live)ready();
+      return true;
+    }
+    const options=kind==="reply"&&choicesActive?choiceHandler.options:[];
+    question=question||options.length>0;
+    const same=lastOutput?.generation===generation&&lastOutput.text===text&&lastOutput.kind===kind;
+    if(same&&(!corner||corner.question===question&&corner.note===note&&corner.options.join("\n")===options.join("\n")))return true;
+    lastOutput={generation,text,kind};
+    present({kind,text,question,options,note,id:crypto.randomUUID()});
+    clearTimeout(collapse);delete pill.dataset.reply;
+    if(!editing){
+      if(live?.connected)say(live.muted?"已暂停聆听":"正在聆听",live.muted?"点麦克风恢复收音":"直接说出指令即可");
+      else ready();
+    }
+    return true;
+  }
+  function dismissOutput(){
+    if(!corner||corner.kind==="approval")return;
+    if(corner.kind==="surface")islandSurfaceStore.dismiss(corner.entry.surface.surfaceId);
+    else{present(null);clearChoices();}
+  }
+  listen("answer_action",({payload:m})=>{
+    if(!corner||m.id!==corner.id||activeConfirmId)return;
+    if(m.action==="dismiss")dismissOutput();
+    if(m.action==="visible"&&corner.kind!=="surface")stamp(corner.kind==="problem"?"failure_visible":"answer_visible",journalId,++paint);
+    if(m.action==="settings"&&corner.kind==="problem")panel(/权限|共享范围|共享应用|录屏/.test(corner.text)?"privacy-settings":"settings");
+    if(m.action==="feedback"&&corner.kind==="problem")panel("feedback");
+    if(m.action==="choose"&&corner.kind==="reply"&&Number.isInteger(m.data)&&corner.options[m.data]&&corner.options[m.data]===choiceHandler?.options[m.data])
+      choiceHandler?.pick(m.data);
+    if(m.action==="surface"&&corner.kind==="surface"&&Number.isInteger(m.data)){
+      const control=surfaceSlot.querySelectorAll("button")[m.data];
+      if(control&&!control.disabled)control.onclick?.();
+    }
+  });
+  listen("answer_escape",()=>{view?.hideMenu();dismissOutput();});
+  addEventListener("pagehide",()=>{if(corner)present(null);});
+  const say=(title,note,stage="",question=false)=>{
     if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
+    if(stage==="answer_visible"&&showOutput("reply",note,question||title==="需要补充"))return;
+    if(stage==="failure_visible"&&showOutput("problem",note))return;
+    if(stage==="transcript_visible"||stage==="action_visible")clearOutput();
     ++paint;
     const split=title.indexOf(" · ");
-    caption.firstElementChild.textContent=split<0?title:title.slice(0,split);
+    heading.textContent=split<0?title:title.slice(0,split);
     if(split>=0){
       const detail=document.createElement("span");
       detail.textContent=title.slice(split);
-      caption.firstElementChild.append(detail);
+      heading.append(detail);
     }
     caption.lastElementChild.textContent=note;
     caption.title=title+"　"+note;
+    view?.status(title,note,stage);
     if(stage&&note){
       if(["answer_visible","failure_visible","transcript_visible","preview_visible"].includes(stage)){
         clearTimeout(collapse);
@@ -2390,7 +2476,7 @@ function island(){
   };
   let choicesActive=false, choiceGeneration=0;
   function clearChoices(){
-    choicesActive=false;
+    choicesActive=false;choiceHandler=null;
     choiceGeneration++;
     const box=$("choices");
     if(box){
@@ -2409,30 +2495,36 @@ function island(){
     if(!cleaned.length||!box||!box.replaceChildren||typeof document.createElement!=="function")return false;
     const token=++choiceGeneration;
     let picked=false;
-    for(const opt of cleaned){
-      const btn=document.createElement("button");
-      btn.type="button";
-      btn.textContent=opt;
-      btn.title=opt;
-      btn.onclick=async event=>{
-        if(!event?.isTrusted||picked||token!==choiceGeneration)return;
+    const pick=async index=>{
+        const opt=cleaned[index];
+        if(!opt||picked||token!==choiceGeneration||activeConfirmId)return;
         picked=true;
-        clearChoices();
+        clearOutput();clearChoices();
         say("正在执行",opt,"transcript_visible");
         if(liveStream&&live?.connected){
+          live.lastAnswer="";
           try{await invoke("live_text",{stream:liveStream,text:opt});}
           catch(e){say("未完成",String(e),"failure_visible");}
         }else{
           await submitTask(opt,prefs(),{clearInput:false});
         }
-      };
+    };
+    choiceHandler={options:cleaned,pick};
+    for(const [index,opt] of cleaned.entries()){
+      const btn=document.createElement("button");
+      btn.type="button";
+      btn.textContent=opt;
+      btn.title=opt;
+      btn.onclick=event=>{if(event?.isTrusted)return pick(index);};
       box.append(btn);
     }
     choicesActive=true;
+    if(cornerEnabled)return true;
     box.hidden=false;
     clearTimeout(collapse);
     pill.dataset.reply="true";
     pill.classList?.toggle("has-choices",true);
+    view?.expand();
     return true;
   }
   const surfaceSlot=$("surfaceSlot");
@@ -2448,6 +2540,12 @@ function island(){
     onInsert(text){
       Promise.resolve(invoke("answer_insert",{text})).catch(()=>{});
     },
+    onCopy(text){
+      // A non-activating WebView cannot write the system clipboard directly.
+      if(corner?.kind==="surface"){
+        invoke("answer_copy_value",{id:corner.id,text}).catch(()=>{});
+      }else navigator.clipboard?.writeText(text).catch(()=>{});
+    },
     onChange(){renderIslandSurface();},
   }):null;
   function renderIslandSurface(){
@@ -2457,17 +2555,24 @@ function island(){
     const entry=activeConfirmId?null:islandSurfaceStore.ephemeral;
     surfaceSlot.replaceChildren();
     if(!entry){
+      if(corner?.kind==="surface")present(null);
       surfaceSlot.hidden=true;
       pill.classList?.toggle("has-surface",false);
-      Promise.resolve(invoke("island_resize",{height:82})).catch(()=>{});
+      if(!cornerEnabled)Promise.resolve(invoke("island_resize",{height:82})).catch(()=>{});
       return;
     }
     clearChoices();
     surfaceSlot.appendChild(globalThis.StarDiveSurface.renderEntryDom(document,entry,islandSurfaceStore,{compact:false}));
+    if(cornerEnabled){
+      surfaceSlot.hidden=true;
+      present({kind:"surface",entry,id:crypto.randomUUID()});
+      return;
+    }
     surfaceSlot.hidden=false;
     clearTimeout(collapse);
     pill.dataset.reply="true";
     pill.classList?.toggle("has-surface",true);
+    view?.expand();
     requestAnimationFrame?.(()=>{
       if(surfaceSlot.hidden)return;
       const h=Math.max(150,Math.min(350,Math.ceil(pill.scrollHeight)+14));
@@ -2477,10 +2582,15 @@ function island(){
   function clearConfirm(matchId=""){
     if(matchId&&activeConfirmId&&activeConfirmId!==matchId)return;
     activeConfirmId="";
+    if(corner?.kind==="approval"){
+      present(underApproval?.kind==="surface"?null:underApproval);
+      underApproval=null;
+    }
     if(confirmTick){clearInterval(confirmTick);confirmTick=null;}
     const bar=$("confirmBar");
     if(bar){bar.hidden=true;bar.replaceChildren?.();}
     pill.classList?.toggle("has-confirm",false);
+    view?.render();
     if(islandSurfaceStore?.ephemeral&&surfaceSlot?.hidden)renderIslandSurface();
   }
   function showConfirm(m){
@@ -2535,10 +2645,15 @@ function island(){
       const hint=document.createElement("span");
       hint.className="confirm-hint";
       hint.textContent="（可在设置›隐私与安全›安全中关闭）";
-      caption.firstElementChild.append(hint);
+      heading.append(hint);
       caption.title="确认敏感操作"+hint.textContent+"　"+summary;
     }
     activeConfirmId=id;
+    view?.render();
+    if(cornerEnabled){
+      underApproval=corner?.question?null:corner;
+      present({kind:"approval",text:scope?scope+"\n"+summary:summary,id:crypto.randomUUID()});
+    }
     if(islandSurfaceStore?.ephemeral)renderIslandSurface();
     const update=()=>{
       if(settled||activeConfirmId!==id)return;
@@ -2575,6 +2690,7 @@ function island(){
     if(!p.target){
       say("无法开始语音","请先选择共享范围");return;
     }
+    clearOutput();
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
     startLog("session_start");
     const current=()=>gen===generation;
@@ -2613,6 +2729,7 @@ function island(){
       },delayMs);
     }
     function noteMicLevel(rms){
+      view?.volume(rms);
       if(Number.isFinite(rms)&&rms>=IDLE_SPEECH_RMS_THRESHOLD){
         sustainedVoiceFrames++;
         if(sustainedVoiceFrames>=IDLE_SPEECH_CONSECUTIVE_FRAMES){
@@ -2625,6 +2742,7 @@ function island(){
     }
     function syncMicButton(){
       if(live!==call)return;
+      view?.render();
       $("mic").disabled=busy&&!connected;
       $("mic").classList.toggle("listening",connected&&!muted);
       if(connected){
@@ -2802,7 +2920,7 @@ function island(){
         togglingMic=false;
       }
     }
-    const call={close,gateway,toggleMute,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
+    const call={id,close,gateway,toggleMute,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
     function close(finished=false){
       // Permission and listener registration can resolve after Stop, even during a new call.
       clearIdlePauseTimer();
@@ -2855,6 +2973,7 @@ function island(){
       }else if(m.kind==="task"&&!gateway&&connected){
         live.planning=m.state==="active";
         live.working=live.planning;
+        view?.render();
         if(live.planning){clearIdlePauseTimer();live.problem=false;live.hasReply=false;}
         else scheduleIdlePause(true);
         if(live.planning)say("任务已提交","正在规划操作");
@@ -2869,6 +2988,7 @@ function island(){
             say(muted?(pausedByIdleSilence?"静默超时已静音":"已暂停聆听"):"正在聆听",muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):p.speaker==="session"?"请先独自说一句完整指令":"直接说出指令即可");
           }
         }
+        view?.render();
       }else if(m.kind==="speaker"){
         if(!gateway&&live.planning)return;
         if(m.state==="recognizing"||m.state==="locked"||m.state==="matched")scheduleIdlePause(true);
@@ -2877,7 +2997,7 @@ function island(){
       }else if(m.kind==="speech"&&gateway&&connected){
         if(m.stage==="onset"){
           clearIdlePauseTimer();
-          if(!live.hearing)live.before=[caption.firstElementChild.textContent,caption.lastElementChild.textContent];
+          if(!live.hearing)live.before=[heading.textContent,caption.lastElementChild.textContent];
           live.partial="";live.hearing=true;live.recognizing=false;
           say("正在听你说","停顿后自动识别");
         }else if(m.stage==="preview"&&live.hearing){
@@ -2898,7 +3018,8 @@ function island(){
           live.before=null;
         }
       }else if(m.kind==="voice_error"){
-        say("文字已返回，播报失败",m.text);
+        if(corner?.kind==="reply")showOutput("reply",corner.text,corner.question,m.text);
+        else say("文字已返回，播报失败",m.text);
       }else if(m.kind==="turn_error"){
         clearChoices();
         stopSpeech();reply="";
@@ -2909,13 +3030,17 @@ function island(){
       }else if(m.kind==="turn"&&gateway){
         live.working=false;
         scheduleIdlePause(true);
-        if(m.state==="done")clearChoices();
+        if(m.state==="done"){clearChoices();if(live.lastAnswer)view?.completed();}
         const result=[m.state==="asked"?(choicesActive?"直接说或点选 · "+(live.lastAnswer||"请选择"):"需要补充"):"本句已结束",live.lastAnswer||(muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):"正在听下一句")];
-        if(live.hearing)live.before=result;else say(...result,live.lastAnswer?"answer_visible":"");
+        if(live.hearing)live.before=result;else say(...result,live.lastAnswer?"answer_visible":"",m.state==="asked");
+        view?.render();
         // Agent text may arrive before execution finishes. Consume it once at the turn boundary.
         const text=reply;reply="";
         if(connected&&text&&(m.state==="done"||m.state==="asked")){
-          readReply(text,prefs(),error=>{if(error&&current()&&connected)say(result[0],text+" · "+error);});
+          readReply(text,prefs(),error=>{if(error&&current()&&connected){
+            if(!cornerEnabled)say(result[0],text+" · "+error);
+            else if(corner?.text===text)showOutput("reply",text,corner.question,error);
+          }});
         }
       }else if(m.kind==="view"){
         if(m.status==="stale"){live.stale=true;say("画面已失效","等待重新核对目标");}
@@ -2926,26 +3051,26 @@ function island(){
         scheduleIdlePause(true);
         flush();if(!gateway)say("已打断","正在听");
       }else if(m.kind==="user_turn"){
-        clearChoices();
+        clearOutput();clearChoices();
         stopSpeech();reply="";
         scheduleIdlePause(true);
         live.stale=false;live.lastAnswer="";live.hasReply=false;
       }else if(m.kind==="transcript"){
         if(m.role==="user"&&m.after_reply)return;
         scheduleIdlePause(true);
-        if(m.role==="user"&&m.final){clearChoices();stopSpeech();reply="";live.stale=false;live.lastAnswer="";live.hasReply=false;}
+        if(m.role==="user"&&m.final){clearOutput();clearChoices();stopSpeech();reply="";live.stale=false;live.lastAnswer="";live.hasReply=false;}
         if(m.role==="agent")live.hasReply=true;
         if(gateway&&connected&&m.role==="agent"&&m.final)reply=m.text;
         if(gateway&&m.role==="agent")live.lastAnswer=m.text;
         if(!gateway&&live.planning&&m.role==="user")return;
         if(m.role==="agent"&&m.final&&m.question&&Array.isArray(m.options)&&m.options.length){
           const shown=showChoices(m.options,{liveStream:id});
-          if(!live.hearing)say(shown?"直接说或点选 · "+m.text:"需要补充",m.text,"answer_visible");
+          if(!live.hearing||cornerEnabled)say(shown?"直接说或点选 · "+m.text:"需要补充",m.text,"answer_visible");
           return;
         }
         if(m.role==="agent"&&m.final)clearChoices();
-        if(!live.hearing)say(m.role==="user"?(gateway?"已识别 · 可继续说":m.acting?"执行中 · 可插话":m.final?"已识别 · 判断意图":"正在听你说"):"星图锐识",m.text,
-          m.role==="user"?"transcript_visible":m.final?"answer_visible":"");
+        if(!live.hearing||(cornerEnabled&&m.role==="agent"&&m.final))say(m.role==="user"?(gateway?"已识别 · 可继续说":m.acting?"执行中 · 可插话":m.final?"已识别 · 判断意图":"正在听你说"):"星图锐识",m.text,
+          m.role==="user"?"transcript_visible":m.final?"answer_visible":"",Boolean(m.question));
       }else if(m.kind==="audio"&&connected&&!gateway&&prefs().read){
         const bytes=Uint8Array.from(atob(m.pcm),c=>c.charCodeAt(0)), pcm=new Int16Array(bytes.buffer);
         const buffer=ctx.createBuffer(1,pcm.length,24000);
@@ -2995,7 +3120,7 @@ function island(){
   });
   let editing=null;
   function edit(open){
-    if(open)clearChoices();
+    if(open&&!cornerEnabled)clearChoices();
     editing=open?prefs():null;
     $("editor").hidden=input.hidden=!open; caption.hidden=open;
     if(open){
@@ -3005,12 +3130,14 @@ function island(){
     }
     $("keyboard").innerHTML=svg(open?"M3 3l18 9-18 9 4-9zM7 12h14":"M2 5h20v14H2zM6 9h1m3 0h1m3 0h1m3 0h.1M6 12h1m3 0h1m3 0h1m3 0h.1M8 15h8");
     $("keyboard").title=open?"发送":"打开指令框";
+    view?.render();
     Promise.resolve(invoke("island_focus",{focusable:Boolean(open)}))
       .then(()=>{if(open&&editing)input.focus();})
       .catch(()=>{});
     if(open)input.focus();
   }
   function publishActivity(){
+    view?.render();
     const active=busy||!!recording;
     Promise.resolve(invoke("island_activity",{active})).catch(()=>{});
     localStorage.setItem("state",active?"处理中":"待命");
@@ -3021,7 +3148,7 @@ function island(){
     publishActivity();
   }
   function openInput(){
-    if(busy||recording)return;
+    if(activeConfirmId||live?.working||live?.planning||busy&&!live?.connected||recording)return;
     edit(true);
   }
   async function submitTask(text,p,{clearInput=false,originDraftId=""}={}){
@@ -3035,7 +3162,7 @@ function island(){
       return false;
     }
     const gen=++generation;
-    clearChoices();
+    clearOutput();clearChoices();
     stopSpeech();input.blur?.();
     state(true);edit(false);say("正在准备",p.label);panel("clear");
     let submitted=false;
@@ -3047,10 +3174,15 @@ function island(){
       const answer=await request("task",taskReq);
       if(gen!==generation)return true;
       if(clearInput)input.value="";
+      if(!answer?.needs_input&&p.provider==="raixis")view?.completed();
       const hasOptions=answer?.needs_input&&Array.isArray(answer?.options)&&answer.options.length>0;
       const shown=hasOptions&&showChoices(answer.options);
       say(shown?"请选择 · "+answer.text:answer.needs_input?"需要补充":"回复",answer.text,"answer_visible");
       readReply(answer.text,prefs(),error=>{
+        if(error&&gen===generation&&cornerEnabled){
+          if(corner?.kind==="reply"&&corner.text===answer.text)showOutput("reply",answer.text,answer.needs_input,error);
+          return;
+        }
         if(error&&gen===generation)say(shown?"请选择 · "+answer.text:answer.needs_input?"需要补充":"回复",answer.text+" · "+error);
       });
       return true;
@@ -3061,7 +3193,7 @@ function island(){
         say("待核对",note);return true;
       }
       if(gen===generation && note.startsWith("已停止："))say("已停止",note.slice(4),"failure_visible");
-      else if(gen===generation)say(/^(已取消|未授权)/.test(note)?"未授权":/^(已连续|键鼠安全|控制通道)/.test(note)?"已停止":"未完成",note);
+      else if(gen===generation)say(/^(已取消|未授权)/.test(note)?"未授权":/^(已连续|键鼠安全|控制通道)/.test(note)?"已停止":"未完成",note,"failure_visible");
       return false;
     }
     finally{
@@ -3071,10 +3203,21 @@ function island(){
   }
   async function send(event){
     const text=input.value.trim(), p=prefs();
-    if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||busy||recording)return;
+    if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||busy&&!live?.connected||recording||activeConfirmId)return;
     if(["scope","target","provider","ollamaModel","mode","confirmRisky"].some(k=>editing[k]!==p[k])
       || effectiveModel(editing)!==effectiveModel(p) || effectiveBaseUrl(editing)!==effectiveBaseUrl(p)){
       edit(false);say("设置已变化","请重新打开指令框，指令已保留");return;
+    }
+    if(live?.connected){
+      if([...text].length>200){input.setCustomValidity("连续语音中每条指令最多 200 字");input.reportValidity();return;}
+      const call=live;
+      call.lastAnswer="";
+      clearOutput();clearChoices();edit(false);
+      try{
+        await invoke("live_text",{stream:call.id,text});
+        if(call===live&&input.value.trim()===text)input.value="";
+      }catch(e){if(call===live)say("未完成",String(e),"failure_visible");}
+      return;
     }
     await submitTask(text,p,{clearInput:true});
   }
@@ -3100,6 +3243,7 @@ function island(){
   });
   listen("input",openInput);
   listen("voice-toggle",async ()=>{
+    if(live?.connected)return live.toggleMute();
     if(live){
       panel("stop");
       return;
@@ -3126,9 +3270,9 @@ function island(){
   });
   listen("ui_surface",({payload:m})=>{islandSurfaceStore?.apply(m);});
   listen("ui_surface_close",({payload:m})=>{islandSurfaceStore?.close(m);});
-  listen("ui_surface_escape",()=>{islandSurfaceStore?.handleEscapeStop();});
+  listen("ui_surface_escape",()=>{dismissOutput();islandSurfaceStore?.handleEscapeStop();});
   listen("cancel",event=>{
-    resetEscape();cancelledGeneration=++generation;clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
+    resetEscape();cancelledGeneration=++generation;clearOutput();clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
     clearTimeout(collapse);delete pill.dataset.reply;
     live?.close();
     recording?.cancel();
@@ -3146,17 +3290,30 @@ function island(){
       Promise.resolve(invoke("set_voice_shortcut",{spec:after.voiceShortcut})).catch(()=>{});
     }
     if(!after.read)stopSpeech();
+    if(before.voiceShortcut!==after.voiceShortcut)view?.render();
     if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after)))return;
     if(live){panel("stop");return;}
     if(!busy){if(editing)edit(false);ready();}
   });
-  $("more").onclick=()=>panel("settings");
+  view=window.createIslandView?.({
+    snapshot:()=>({p:prefs(),live,editing,busy,recording,approval:activeConfirmId,card:corner}),
+    edit,send,submit:text=>submitTask(text,prefs()),pause:()=>live?.toggleMute(),
+    changeMode:mode=>{
+      if(busy||recording)return;
+      save({...prefs(),mode});
+      if(editing)edit(true);else ready();
+    },
+    close:()=>{if(!busy&&!recording&&!activeConfirmId){edit(false);dismissOutput();view.collapse();}}
+  });
+  addEventListener("storage",e=>{if(e.key?.startsWith(prefKey()+"-"))view?.render();});
+  input.addEventListener?.("input",()=>input.setCustomValidity(""));
+  if(!view)$("more").onclick=()=>panel("settings");
   caption.onclick=()=>openInput();
-  $("keyboard").onclick=e=>input.hidden?openInput():send(e);
-  input.onkeydown=e=>{if(e.isComposing)return;if(e.key==="Enter")send(e);if(e.key==="Escape")edit(false);};
+  $("keyboard").onclick=e=>input.hidden?openInput():view?edit(false):send(e);
+  input.onkeydown=e=>{if(e.isComposing)return;if(e.key==="Enter")send(e);if(e.key==="Escape"){e.stopPropagation?.();edit(false);}};
   $("mic").innerHTML=svg("M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");
   async function startSingleVoice(){
-    edit(false);const gen=++generation, recordingPrefs=prefs();let stream,signal,timer;
+    clearOutput();edit(false);const gen=++generation, recordingPrefs=prefs();let stream,signal,timer;
     // getUserMedia cannot be aborted. Release the controls now and discard
     // late permission results without touching a newer recording.
     const take={cancel(){
@@ -3201,7 +3358,7 @@ function island(){
             spokenDraftId=journalId;
             if(spokenText)say("正在执行",spokenText,"transcript_visible");
           }
-        }catch(e){if(gen===generation)say("转写失败",String(e));}
+        }catch(e){if(gen===generation)say("转写失败",String(e),"failure_visible");}
         finally{state(false);}
         if(gen!==generation||!spokenText)return;
         const currentPrefs=prefs();
@@ -3250,5 +3407,5 @@ invoke("official_build").then(value=>{
 },()=>{
   // Without the edition we cannot safely select a preference store.
   if($("settings"))$("settings").textContent="无法识别应用版本，已暂停操作。请重启 StarDive。";
-  else $("caption").firstElementChild.textContent="无法识别应用版本，已暂停操作";
+  else ($("caption").querySelector?.("strong")||$("caption").firstElementChild).textContent="无法识别应用版本，已暂停操作";
 });

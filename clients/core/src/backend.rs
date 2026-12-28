@@ -9,6 +9,11 @@ use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInf
 use crate::protocol::{AxElement, DisplayInfo, InkDraw, Mode};
 use crate::tile_diff::TileDiffSummary;
 
+/// Sentinel returned by [`Capture::grab_with_options`] when the OS desktop
+/// guard temporarily withholds a frame during an unverified foreground state
+/// (1:1 with macOS `SecureFieldMask` hold-frame) without ending the session.
+pub const CAPTURE_FRAME_HELD: &str = "capture: frame_held";
+
 /// Conservative capture timestamp reported by a backend for its last
 /// single-window frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

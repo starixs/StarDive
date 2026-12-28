@@ -53,7 +53,7 @@ impl InputRun {
     /// Serialize only with the final Win32 post and its accepted-prefix
     /// bookkeeping. Never hold this lock during UIA, a sleep or a hit test.
     pub fn release(&self) -> bool {
-        self.release_with(input::send_raw, |up| {
+        self.release_with(input::send_release_raw, |up| {
             let h = HWND(up.window as *mut _);
             input::owned_by(h, up.target) && input::post_raw(h, up.msg, up.wp, up.lp).is_ok()
         })
@@ -74,13 +74,17 @@ impl InputRun {
     }
 }
 
+pub(super) fn token_stopped() -> bool {
+    CURRENT.with_borrow(|run| run.as_ref().is_some_and(|r| r.token.stopped()))
+}
+
 pub(super) fn check() -> Result<(), String> {
     // PR02 releases use raw calls on an unbound cleanup thread.
     CURRENT.with_borrow(|run| {
         if let Some(run) = run {
             run.token.check()?;
         }
-        super::desktop_guard::check_active()
+        super::desktop_guard::check_active_session()
     })
 }
 

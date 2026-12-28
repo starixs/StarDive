@@ -9,7 +9,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
     page.on("pageerror",e=>errors.push(e.message));
     await page.route("**/*",route=>{
       const u=new URL(route.request().url());
-      if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+      if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
       return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
     });
     await page.addInitScript(()=>{

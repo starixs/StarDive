@@ -27,6 +27,7 @@ pub mod session;
 pub mod tile_diff;
 #[cfg(windows)]
 pub mod timing;
+pub mod transient_focus;
 pub mod transport;
 
 pub use session::{Client, ClientConfig};
