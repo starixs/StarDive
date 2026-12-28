@@ -323,8 +323,9 @@ def test_delegate_reports_actual_task_result_without_unsolicited_user_text(socke
     async def run():
         s = Session(config(provider="fake:demo"))
 
-        async def plan(text, *, user):
+        async def plan(text, *, user, on_uncertain_press):
             assert not user
+            assert callable(on_uncertain_press)
             t = s.tasks.add(text, activate=True)
 
             async def complete():
