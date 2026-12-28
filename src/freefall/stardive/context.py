@@ -416,7 +416,8 @@ def compact_lines_budget(
 
 
 _EMPTY_COMPACTED_LINE_RE = re.compile(r"^- step \d+:\s*act=none\s*\|\s*receipt=\s*$")
-_SCHEDULED_INSPECT_LINE_RE = re.compile(r"\|?\s*receipt=(?:[a-z_]+->)?scheduled_inspect\b")
+_SCHEDULED_INSPECT_LINE_RE = re.compile(r"\|?\s*receipt=(?:[a-z_]+->)?scheduled_inspect\s*$")
+_PURE_SCHEDULED_INSPECT_RCPT_RE = re.compile(r"^(?:[a-z_]+->)?scheduled_inspect$")
 
 
 def sanitize_compacted_summary(raw: str, *, max_chars: int = 1200) -> str:
@@ -2818,11 +2819,12 @@ class ContextManager:
 
     def snapshot_failures(self) -> dict[str, FailureRecord]:
         """Keep the latest occurrence of each visible failure scoped to the active goal."""
-        min_step = (
-            self._primary_goal.step_id
-            if (self._primary_goal is not None and self._primary_goal.status == "active")
-            else 0
-        )
+        if self._primary_goal is not None:
+            if self._primary_goal.status in ("done", "cancelled", "error"):
+                return {}
+            min_step = self._primary_goal.step_id
+        else:
+            min_step = 0
         return {f.avoidance_key(): f for f in self._failures if f.step_id >= min_step}
 
     def live_snapshot(
@@ -2834,7 +2836,9 @@ class ContextManager:
     ) -> str:
         """Bounded session-local memory snapshot for WS pruning, compaction, and recovery."""
         has_goal = include_goal and bool(self.active_primary_goal_text)
-        clean_compacted = sanitize_compacted_summary(self._compacted_summary, max_chars=1200) if include_compacted else ""
+        clean_compacted = (
+            sanitize_compacted_summary(self._compacted_summary, max_chars=1200) if include_compacted else ""
+        )
         has_compacted = bool(clean_compacted)
         visible_failures = self.snapshot_failures()
         frame_steps = self.history_frame_steps() if include_history_index else []
@@ -2887,8 +2891,9 @@ class ContextManager:
             durable_parts.append("steering:" + "|".join(f"{n.step_id}:{n.text}" for n in self._steering_notes))
         if self._live_tasks:
             durable_parts.append("tasks:" + ";".join(self._live_tasks.values()))
-        if self._failures:
-            durable_parts.append("failures:" + "|".join(sorted(self.snapshot_failures())))
+        visible_failures = self.snapshot_failures()
+        if visible_failures:
+            durable_parts.append("failures:" + "|".join(sorted(visible_failures)))
         if self._live_notes:
             durable_parts.append("notes:" + self._live_notes)
         if durable_parts:
@@ -3085,7 +3090,7 @@ class ContextManager:
             rcpt = (t.receipt or "").strip()[:120]
             if not act and not rcpt:
                 continue
-            if rcpt == "scheduled_inspect" or rcpt.endswith("->scheduled_inspect"):
+            if _PURE_SCHEDULED_INSPECT_RCPT_RE.fullmatch(rcpt):
                 continue
             summary_lines.append(f"- step {t.step_id}: act={act or 'none'} | receipt={rcpt}")
         summary = "\n".join(summary_lines)
@@ -3146,9 +3151,15 @@ class ContextManager:
         if tasks:
             header_parts.append("Tasks: " + "; ".join(tasks)[-1200:])
         for path, content in files:
-            if content:
+            if not content:
+                continue
+            if path == "vfs/compacted.md":
+                budgeted = sanitize_compacted_summary(content, max_chars=1200)
+                if not budgeted:
+                    continue
+            else:
                 budgeted = compact_lines_budget(content, max_chars=1200)
-                header_parts.append(f"VFS {path}:\n{wrap_vfs_untrusted_block(budgeted, limit=1200)}")
+            header_parts.append(f"VFS {path}:\n{wrap_vfs_untrusted_block(budgeted, limit=1200)}")
         return "\n".join(header_parts)
 
     def _compact_header(self, summary: str) -> str:

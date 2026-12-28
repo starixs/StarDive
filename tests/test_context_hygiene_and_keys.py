@@ -132,28 +132,70 @@ def test_memory_compacted_summary_hygiene_and_active_goal_failure_isolation(tmp_
         assert "post_permission_denied" not in packet
         assert "avoid=(450,18)" not in packet
         assert "Failed actions & avoid zones" not in packet
+        # PR #759 review P2-5: _window_header must also sanitize VFS vfs/compacted.md:
+        assert "\nge\n" not in ctx._window_header
+        assert "- step 8: act=none" not in ctx._window_header
         # Every line in Compacted summary must start cleanly (never mid-word):
         comp_section = packet.split("Compacted summary:\n", 1)[1].split("\nPrior actions", 1)[0]
         for ln in comp_section.splitlines():
             if ln.strip():
                 assert ln.startswith(("- step ", "...")), f"corrupted summary line: {ln!r}"
 
+        # PR #759 review P1-4: snapshot_durable_key must not freeze when only filtered pre-goal failures exist:
+        k1 = ctx.snapshot_durable_key()
+        ctx.remember_action("click 500 500", "ok")
+        k2 = ctx.snapshot_durable_key()
+        assert k1 != k2, f"snapshot_durable_key froze on filtered-out failures: {k1}"
+
+        # PR #759 review P1-3: paused/asked keeps primary_goal.step_id boundary; done/cancelled/error returns {}:
+        ctx.set_primary_goal_status("paused")
+        assert ctx.snapshot_failures() == {}
+        ctx.set_primary_goal_status("asked")
+        assert ctx.snapshot_failures() == {}
+        ctx._step_counter = 935
+        ctx.remember_failure("click", "click 500 500", "stale_target", x_norm=500, y_norm=500)
+        ctx.set_primary_goal_status("paused")
+        assert len(ctx.snapshot_failures()) == 1
+        for terminal_status in ("done", "cancelled", "error"):
+            ctx.set_primary_goal_status(terminal_status)
+            assert ctx.snapshot_failures() == {}, f"Expected empty failures on status={terminal_status}"
+
+        # PR #759 review P2-7: multi-command turn ending in ->scheduled_inspect must NOT lose earlier note:
+        ctx2 = ContextManager(
+            policy=CompactionPolicy(max_hot_images=1, max_turns_before_compact=2),
+            store=ColdMemoryStore(":memory:"),
+            scope_key="multi-cmd-evict:",
+        )
+        m1 = ctx2.start_turn(user_text="", frame=None)
+        ctx2.finish_turn(m1, "note 重要金额=1234\nclick 401 364", "note->note_in_session; click->scheduled_inspect")
+        m2 = ctx2.start_turn(user_text="", frame=None)
+        ctx2.finish_turn(m2, "click 401 363", "click->dispatched_check_new_frame")
+        m3 = ctx2.start_turn(user_text="", frame=None)
+        ctx2.finish_turn(m3, "done ok", "done->done")
+        assert "重要金额=1234" in ctx2._compacted_summary
+
 
 def test_key_plus_symbol_translation_and_unsupported_key_observe_feedback():
-    """Bug #1:
-    - `key +` and `key plus` both translate to cross-platform wire command `press plus` (parsable on macOS/Windows).
-    - Multi-key `key cmd++` remains `press cmd++`.
-    - Single printable shifted symbol keys not in KEY_CODES (e.g. `*`, `%`) translate to `type` instead of failing/dropping.
-    - Truly unsupported key names return None and recover via `unsupported_key` observe hint instead of silent `key->ignored`.
+    """Bug #1 & PR #759 review P1-1 / P1-2:
+    - Bare `key +` and `key plus` translate to `type "+"` (works across macOS, Windows US/zh-CN QWERTY
+      drive/background, and Python local executor without Shift layout_vk refusal).
+    - Modifier combos including spaced `+` (`cmd++`, `cmd + +`, `ctrl + +`, `shift + +`, `cmd+ +`)
+      normalize to `press <mod>++`; malformed `cmd+++c` returns None (`unsupported_key`).
+    - Single printable shifted symbols (`*`, `%`) translate to `type`.
+    - Truly unsupported key names return None and recover via `unsupported_key` observe hint.
     """
     from freefall.commands import Command, parse_line
     from freefall.live.qwen_direct import dsl_to_stardive_line
     from freefall.stardive.dsl import parse_dsl_line
 
     for dsl, expected in [
-        ("key +", "press plus"),
-        ("key plus", "press plus"),
+        ("key +", 'type "+"'),
+        ("key plus", 'type "+"'),
         ("key cmd++", "press cmd++"),
+        ("key cmd + +", "press cmd++"),
+        ("key cmd+ +", "press cmd++"),
+        ("key ctrl + +", "press control++"),
+        ("key shift + +", "press shift++"),
         ("key cmd+plus", "press cmd++"),
         ("key minus", "press -"),
         ("key *", 'type "*"'),
@@ -166,9 +208,10 @@ def test_key_plus_symbol_translation_and_unsupported_key_observe_feedback():
         parsed = parse_line(line, width=1280, height=800)
         assert isinstance(parsed, Command), f"parse_line failed on {line!r}: {parsed!r}"
 
-    bad_cmd = parse_dsl_line("key nonexistent_weird_key")
-    assert bad_cmd is not None
-    assert dsl_to_stardive_line(bad_cmd, 1280, 800) is None
+    for bad_dsl in ("key nonexistent_weird_key", "key cmd+++c"):
+        bad_cmd = parse_dsl_line(bad_dsl)
+        assert bad_cmd is not None
+        assert dsl_to_stardive_line(bad_cmd, 1280, 800) is None
 
     class _KeyWS:
         def __init__(self) -> None:
@@ -236,6 +279,70 @@ def test_key_plus_symbol_translation_and_unsupported_key_observe_feedback():
         return ws, adapter
 
     ws, adapter = asyncio.run(run())
-    assert ws.executed == ["press plus"]
+    assert ws.executed == ['type "+"']
     assert any("按键名称无效" in t for t in adapter.texts)
     assert any("已完成" in t for t in ws.says)
+
+
+def test_valid_ui_preset_missing_param_gets_param_fix_hint_not_unsupported_preset_ban():
+    """PR #759 review P2-8: valid preset missing required fields hints to fix fields instead of banning ui."""
+    from freefall.ui_surface import CAP_UI_SURFACE
+
+    class _UIWS:
+        def __init__(self) -> None:
+            self.says: list[str] = []
+
+        async def send(self, text: str) -> None:
+            msg = json.loads(text)
+            if msg.get("type") == "say":
+                self.says.append(str(msg.get("data", {}).get("text", "")))
+
+    class _UIAdapter(QwenRealtimeAdapter):
+        def __init__(self, responses: list[str]) -> None:
+            super().__init__(api_key="test")
+            self._ws = object()
+            self._responses = list(responses)
+            self.texts: list[str] = []
+
+        async def stream_turn(self, context, frame, user_text="", **kwargs):  # type: ignore[override]
+            self.texts.append(user_text)
+            reply = self._responses.pop(0) if self._responses else "done ok\n"
+            for line in reply.splitlines(keepends=True):
+                yield line
+
+    async def run():
+        ws = _UIWS()
+        s = Session(Config(stt="none"), ws)
+        s.mode = "drive"
+        s.capture_mode = "screen"
+        s.capabilities = {CAP_UI_SURFACE}
+        adapter = _UIAdapter(
+            [
+                'ui {"preset":"countdown","label":"煮面"}\n',
+                "done 已修正\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False)
+        s.live = agent
+        await agent.start()
+        img = Image.new("RGB", (1024, 640), (30, 35, 45))
+        s.media(HEADER.pack(1, 0.1, 1) + _jpeg_bytes(img, quality=85))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                }
+            )
+        )
+        await agent._run_utterance(None, "帮我设个煮面倒计时", text_input=True)
+        await agent.close()
+        return adapter
+
+    adapter = asyncio.run(run())
+    assert len(adapter.texts) == 2
+    assert "参数校验失败" in adapter.texts[1]
+    assert "请勿重试无效 ui" not in adapter.texts[1]
