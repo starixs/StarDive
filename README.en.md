@@ -261,7 +261,7 @@ Run `make venv` once, then use offline checks: `make ui-check` (mock window capt
 </td>
 <td align="center" width="66%" valign="middle">
   <p><strong>Contributors</strong> &nbsp; <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" valign="middle" /></a></p>
-  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9" alt="StarDive Contributors" width="100%" /></a><br /><br />
+  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9&v=0.0.29" alt="StarDive Contributors" width="100%" /></a><br /><br />
   <sub>Thank you to every contributor · <a href="https://github.com/starixs/StarDive/graphs/contributors">All contributors</a> · <a href="CONTRIBUTING.md">Contribute</a></sub>
 </td>
 </tr>

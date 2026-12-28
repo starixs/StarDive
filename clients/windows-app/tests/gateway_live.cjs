@@ -11,7 +11,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    page.on("pageerror",e=>errors.push(e.message));
    await page.route("**/*",route=>{
     const u=new URL(route.request().url());
-    if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
     return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
    });
    await page.addInitScript(({isOfficial,provider,speech})=>{
@@ -53,15 +53,15 @@ const path=require("node:path"),assert=require("node:assert/strict");
    },{isOfficial,provider,speech});
    await page.goto("https://island.invalid/island.html");
    const pill=page.locator(".pill");
-   await page.locator("#mic").waitFor({state:"hidden"});
-   assert.equal(await pill.evaluate(el=>el.offsetHeight),36);
+   await page.locator("#mic").waitFor({state:"visible"});
+   assert.equal(await pill.evaluate(el=>el.offsetHeight),58);
    const checkShape=async expected=>{
      await page.waitForFunction(expected=>window.bounds?.every((v,i)=>
        Math.abs(v*(i%2?innerHeight:innerWidth)-expected[i])<0.05),expected);
    };
-   await checkShape([186,5,354,41]);
+   await checkShape([64,5,476,63]);
    assert.deepEqual(await page.evaluate(()=>[islandActive,localStorage.state]),[false,"待命"]);
-   assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),11);
+   assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),28);
    const surface=()=>page.locator("#islandSurface").evaluate(canvas=>{
      const ctx=canvas.getContext("2d"),y=Math.round(canvas.height*23/82);
      const row=ctx.getImageData(0,y,canvas.width,1).data;
@@ -69,15 +69,12 @@ const path=require("node:path"),assert=require("node:assert/strict");
      return [alpha[0],alpha[Math.floor(canvas.width/2)],alpha.some(a=>a>0&&a<255)];
    });
    assert.deepEqual(await surface(),[0,255,true]);
-   const angle=()=>page.locator(".orbit").evaluate(el=>getComputedStyle(el,"::before").transform);
-   const signal=()=>page.locator(".orbit").evaluate(el=>[
-     getComputedStyle(el,"::before").content,getComputedStyle(el.querySelector("svg")).display
-   ]);
-   assert.deepEqual(await signal(),["none","none"]);
+   const signal=()=>page.getAttribute("#voiceSignal","data-phase");
+   assert.equal(await signal(),"idle");
+   assert.equal(await page.locator("#wave i").count(),5);
+   assert.equal(await page.innerText("#caption strong"),"暂停聆听");
    await pill.hover();
-   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
-   await checkShape([5,5,535,75]);
-   assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),16);
+   await checkShape([64,5,476,63]);
    if(!isOfficial){
     await page.evaluate(()=>window.holdMic=true);
     await page.click("#mic",{timeout:4000});
@@ -107,11 +104,12 @@ const path=require("node:path"),assert=require("node:assert/strict");
     assert.equal(await page.evaluate(()=>"micDevice" in req),false);
     assert.equal(await page.evaluate(()=>req.speechLanguage),isOfficial?"":"zh");
     assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis","raixis-live",1]);
-    assert.deepEqual(await signal(),['""',"none"]);
+    assert.equal(await signal(),"loading");
     await page.mouse.move(0,0);
-    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);
-    await page.waitForFunction(first=>getComputedStyle(document.querySelector(".orbit"),"::before").transform!==first,
-      await angle(),{timeout:1500});
+    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===58);
+    const frame=()=>page.locator("#voiceSignal canvas").evaluate(el=>el.toDataURL());
+    await page.waitForFunction(first=>document.querySelector("#voiceSignal canvas").toDataURL()!==first,
+      await frame(),{timeout:1500});
     await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));
     if(!isOfficial){
      // Grant the cancelled permission while its replacement is listening.
@@ -123,14 +121,14 @@ const path=require("node:path"),assert=require("node:assert/strict");
      await page.waitForFunction(()=>lateTrack.readyState==="ended");
      assert.deepEqual(await page.evaluate(()=>[liveRequests,track.readyState,localStorage.state]),[1,"live","处理中"]);
      assert.equal(await page.evaluate(()=>localStorage.getItem("raixisBalanceRefresh")),null);
-     assert.equal(await page.isDisabled("#keyboard"),true);
+     assert.equal(await page.isEnabled("#keyboard"),true);
     }
-    assert.deepEqual(await signal(),["none","block"]);
-    assert.equal(await page.locator(".orbit rect").evaluate(el=>getComputedStyle(el).fill),"rgb(255, 158, 73)");
+    assert.equal(await signal(),"listening");
+    assert.equal(await page.locator("#wave").evaluate(el=>getComputedStyle(el).color),"rgb(20, 199, 255)");
     assert.equal(await page.innerText("#caption strong"),"正在聆听");
     await pill.hover();
-    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
-    assert.match(await page.innerText("#caption"),/自动断句/);
+    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===58);
+    assert.match(await page.innerText("#caption"),/直接说出指令即可/);
     {
      const speech=(stage,text="")=>page.evaluate(([stage,text])=>handlers.live({payload:{
        stream:req.stream,kind:"speech",stage,text
@@ -219,12 +217,12 @@ const path=require("node:path"),assert=require("node:assert/strict");
      assert.match(await page.innerText("#caption"),/当前画面无法核对/);
     }
    await page.mouse.move(0,0);
-   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);
-   await checkShape([186,5,354,41]);
+   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===58);
+   await checkShape([64,5,476,63]);
    assert.equal(await page.locator("#caption strong").isVisible(),true);
-   assert.equal(await page.locator("#caption small").isVisible(),false);
+   assert.equal(await page.locator("#caption small").isVisible(),true);
    assert.equal(await page.locator("#stop").isVisible(),false);
-   assert.deepEqual(await signal(),["none","block"]);
+   assert.equal(await signal(),"listening");
    // Stop with an outstanding approval. Neither a delayed confirmation
    // nor a progress callback may replace the stopped state.
    await page.evaluate(()=>{
@@ -243,7 +241,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden&&el.childElementCount===0),true);
    assert.match(await page.innerText("#caption"),/已停止/);
    assert.equal(await page.evaluate(()=>track.readyState),"ended");
-   assert.deepEqual(await signal(),["none","none"]);
+   assert.equal(await signal(),"idle");
    assert.equal(await page.isDisabled("#mic"),true,"A submitted call still owns the native session");
    await page.evaluate(()=>finishLive());
    await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
@@ -251,9 +249,9 @@ const path=require("node:path"),assert=require("node:assert/strict");
    assert.equal(await page.evaluate(()=>islandActive),false);
    // The native bridge can wake a click-through window without a DOM mousemove.
    await page.evaluate(()=>handlers["island-hover"]({payload:true}));
-   await checkShape([5,5,535,75]);
+   await checkShape([64,5,476,63]);
    await page.evaluate(()=>handlers["island-hover"]({payload:false}));
-   await checkShape([186,5,354,41]);
+   await checkShape([64,5,476,63]);
    assert.deepEqual(await surface(),[0,255,true]);
    // Overlay visibility and voice shortcut updates sync without interrupting an active live session.
    assert.deepEqual(await page.evaluate(()=>window.overlayCalls),[false]);
@@ -302,7 +300,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    page.on("pageerror",e=>errors.push(e.message));
    await page.route("**/*",route=>{
     const u=new URL(route.request().url());
-    if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
     return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
    });
    await page.addInitScript(()=>{
@@ -317,7 +315,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    });
    await page.goto("https://island.invalid/island.html");
    await page.locator(".pill").hover();
-   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
+   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===58);
    await page.click("#mic",{timeout:4000});
    await page.waitForFunction(()=>window.req&&typeof handlers["native-mic"]==="function",null,{timeout:4000});
    await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));

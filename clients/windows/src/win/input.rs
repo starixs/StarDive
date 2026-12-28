@@ -115,7 +115,7 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
 }
 
 fn post(target: TargetBinding, h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<Instant, String> {
-    super::desktop_guard::require()?;
+    super::desktop_guard::require_dispatch()?;
     super::interrupt::post(target, h, msg, wparam, lparam, || post_raw(h, msg, wparam, lparam))
 }
 
@@ -543,12 +543,54 @@ fn input(r: &Record, swapped: bool) -> Option<INPUT> {
     })
 }
 
+fn is_release_only(records: &[Record]) -> bool {
+    !records.is_empty()
+        && records.iter().all(|r| match *r {
+            Record::Key { flags, .. } => flags & keys::KEYEVENTF_KEYUP != 0,
+            Record::Mouse { flags, .. } => {
+                const UP: u32 = 0x04 | 0x10 | 0x40;
+                flags != 0 && (flags & !UP) == 0
+            }
+            Record::Sleep { .. } => false,
+        })
+}
+
 /// One SendInput call; returns how many records Windows accepted.
 fn send(records: &[Record], swapped: bool) -> usize {
-    if super::desktop_guard::require().is_err() {
+    if is_release_only(records) {
+        return super::interrupt::send(records, swapped, send_release_raw);
+    }
+    if super::desktop_guard::require_dispatch().is_err() {
         return 0;
     }
     super::interrupt::send(records, swapped, send_raw)
+}
+
+/// Unconditional release path (1:1 with macOS #699 `Executor.releaseAll`):
+/// never gated by `desktop_guard` or `RunInterrupt` so held keys/buttons are
+/// always released on stop or focus shift.
+pub(super) fn send_release_raw(records: &[Record], swapped: bool) -> usize {
+    let inputs: Vec<INPUT> = records.iter().filter_map(|r| input(r, swapped)).collect();
+    if inputs.is_empty() {
+        return records.len();
+    }
+    // SAFETY: a slice of fully initialized INPUT records.
+    let accepted = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize };
+    for r in records
+        .iter()
+        .filter(|r| !matches!(r, Record::Sleep { .. }))
+        .take(accepted)
+    {
+        if let Record::Mouse { flags, .. } = r {
+            if flags & (0x04 | 0x10 | 0x40) != 0 {
+                freefall_client_core::timing::mark("button_up_posted");
+            }
+        }
+    }
+    if accepted < inputs.len() {
+        freefall_client_core::timing::mark("sendinput_partial");
+    }
+    accepted
 }
 
 pub(super) fn send_raw(records: &[Record], swapped: bool) -> usize {
@@ -865,6 +907,15 @@ impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         let display_spec = self.display_filter.resolve();
         let spec = display_spec.as_deref();
+        let has_non_release = events.iter().any(|e| {
+            !matches!(
+                e,
+                PlannedEvent::KeyUp { .. } | PlannedEvent::MouseUp { .. } | PlannedEvent::Sleep { .. }
+            )
+        });
+        if has_non_release {
+            super::desktop_guard::require_dispatch()?;
+        }
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
@@ -952,6 +1003,7 @@ impl WinInput {
         };
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
         let mut refused = None;
+        let mut dispatch_err = None;
         let delayed = std::cell::Cell::new(false);
         let check = || {
             let (point, expected) = down.ok_or("input: no point")?;
@@ -979,7 +1031,25 @@ impl WinInput {
             screen,
             &layout_fn(layout),
             &mut self.held,
-            &mut |batch| guarded_send(batch, |records| send(records, self.swapped), check, &mut refused),
+            &mut |batch| {
+                guarded_send(
+                    batch,
+                    |records| {
+                        if is_release_only(records) {
+                            return super::interrupt::send(records, self.swapped, send_release_raw);
+                        }
+                        if let Err(err) = super::desktop_guard::require_dispatch() {
+                            if dispatch_err.is_none() {
+                                dispatch_err = Some(err);
+                            }
+                            return 0;
+                        }
+                        super::interrupt::send(records, self.swapped, send_raw)
+                    },
+                    check,
+                    &mut refused,
+                )
+            },
             &mut |ms| super::interrupt::pause(Duration::from_millis(ms)),
             &mut |ms, held| {
                 super::interrupt::pause(Duration::from_millis(ms));
@@ -989,7 +1059,7 @@ impl WinInput {
             &super::interrupt::check,
         );
         self.held_layout.after_batch(&self.held, layout);
-        if let Some(reason) = refused {
+        if let Some(reason) = refused.or(dispatch_err) {
             return Err(reason);
         }
         driven?;
@@ -1213,7 +1283,7 @@ impl WinInput {
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
         self.posted_at = None;
         self.private_frames.reset();
-        if super::interrupt::check().is_err() {
+        if super::interrupt::token_stopped() {
             // The independent release path owns the accepted records.
             let names = self.held.names();
             self.held.clear();
@@ -1231,7 +1301,12 @@ impl WinInput {
         let records = records_for(&self.held, screen, &layout_fn(layout));
         // Forget them either way: retrying a blocked release would only repeat.
         self.held.clear();
-        if send(&records, self.swapped) < records.len() {
+        // Release unconditionally (1:1 with macOS #699 Executor.releaseAll):
+        // never block key-up/button-up on desktop_guard.
+        if super::interrupt::send(&records, self.swapped, send_release_raw) < records.len() {
+            if super::interrupt::token_stopped() {
+                return Ok(names);
+            }
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
         Ok(names)
@@ -1241,6 +1316,41 @@ impl WinInput {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn release_only_classifier_only_matches_pure_key_and_button_ups() {
+        assert!(!is_release_only(&[]));
+        assert!(is_release_only(&[
+            Record::Key {
+                vk: 0x10,
+                scan: 0,
+                flags: keys::KEYEVENTF_KEYUP,
+            },
+            Record::Mouse {
+                dx: 0,
+                dy: 0,
+                data: 0,
+                flags: 0x04,
+            },
+        ]));
+        assert!(!is_release_only(&[Record::Key {
+            vk: 0x41,
+            scan: 0,
+            flags: 0,
+        }]));
+        assert!(!is_release_only(&[Record::Mouse {
+            dx: 0,
+            dy: 0,
+            data: 0,
+            flags: 0x02,
+        }]));
+        assert!(!is_release_only(&[Record::Mouse {
+            dx: 10,
+            dy: 10,
+            data: 0,
+            flags: 0x04 | keys::MOUSEEVENTF_MOVE,
+        }]));
+    }
 
     #[test]
     fn delayed_move_may_settle_but_a_takeover_or_wrong_pixel_never_passes() {

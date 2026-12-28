@@ -1219,7 +1219,11 @@ impl Capture for WinCapture {
     }
 
     fn sample_change(&mut self, display: u32, plan: &CapturePlan) -> Result<SampleResult, String> {
-        super::desktop_guard::require()?;
+        match super::desktop_guard::capture_verdict() {
+            super::desktop_guard::CaptureVerdict::Allow => {}
+            super::desktop_guard::CaptureVerdict::Hold => return Ok(SampleResult::Idle { captured_at: None }),
+            super::desktop_guard::CaptureVerdict::Stop(reason) => return Err(reason.message().to_owned()),
+        }
         let now = Instant::now();
         let Some(keep) = &plan.keep else {
             let Some(m) = self.monitors.get(display.wrapping_sub(1) as usize).copied() else {
@@ -1519,7 +1523,13 @@ impl WinCapture {
         inspect_max_edge: Option<u32>,
         idle_confirm: bool,
     ) -> Result<(Frame, FrameCaptureTime), String> {
-        super::desktop_guard::require()?;
+        match super::desktop_guard::capture_verdict() {
+            super::desktop_guard::CaptureVerdict::Allow => {}
+            super::desktop_guard::CaptureVerdict::Hold => {
+                return Err(freefall_client_core::backend::CAPTURE_FRAME_HELD.into());
+            }
+            super::desktop_guard::CaptureVerdict::Stop(reason) => return Err(reason.message().to_owned()),
+        }
         let (frame, mut captured_at, pending) =
             self.grab_planned(display, plan, Instant::now(), inspect_max_edge, idle_confirm)?;
         check_display(display, &self.monitors, &monitors())?;
@@ -1545,7 +1555,13 @@ impl WinCapture {
                 check_display(display, &self.monitors, &monitors())?;
             }
         }
-        super::desktop_guard::require()?;
+        match super::desktop_guard::capture_verdict() {
+            super::desktop_guard::CaptureVerdict::Allow => {}
+            super::desktop_guard::CaptureVerdict::Hold => {
+                return Err(freefall_client_core::backend::CAPTURE_FRAME_HELD.into());
+            }
+            super::desktop_guard::CaptureVerdict::Stop(reason) => return Err(reason.message().to_owned()),
+        }
         Ok((frame, captured_at))
     }
 

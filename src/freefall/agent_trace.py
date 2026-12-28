@@ -143,6 +143,7 @@ RECEIPTS = frozenset(
         "no_frame",
         "cancelled",
         "authority_blocked",
+        "post_permission_denied",
         "denied",
         "error",
         "none",
