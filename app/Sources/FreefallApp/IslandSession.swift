@@ -416,7 +416,7 @@ final class IslandSession: ObservableObject {
 
     /// Unified voice toggle (Left Shift + Z or mic button):
     /// - idle/hidden -> summon island & open mic
-    /// - active voice -> mute mic only (keeps running task; discards unfinished idle audio)
+    /// - active voice -> mute mic only (keeps running task; flushes just-spoken idle StarDive speech via server gates)
     /// - muted -> unmute mic only (never interrupts or restarts a running task)
     func wakeOrToggleVoice() {
         if state.live || state.awaitingLiveStart {
