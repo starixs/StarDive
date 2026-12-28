@@ -2751,6 +2751,23 @@ fn should_end_verification(ev: Option<&BrainEvent>) -> bool {
         || matches!(ev, Some(BrainEvent::TaskUpdated(t)) if t.state != "active")
 }
 
+// Returns whether capture was attempted, including a capture that produced no frame.
+fn pace_idle_frame(
+    pacer: &mut FramePacer,
+    now: Instant,
+    captured: Option<Instant>,
+    capture: impl FnOnce() -> Result<(bool, Instant, Option<Instant>), String>,
+) -> Result<bool, String> {
+    let had_pending_change = pacer.has_pending();
+    if pacer.on_idle(now, captured) != PaceDecision::SendNow {
+        return Ok(false);
+    }
+    pacer.note_attempt(now);
+    let (sent, done, sent_cap) = capture()?;
+    pacer.note_sent_with_change(done, sent_cap, (sent && had_pending_change).then_some(done));
+    Ok(true)
+}
+
 fn step_frame_pacer(
     client: &mut Client<PrioritizedWsTransport>,
     pacer: &mut FramePacer,
@@ -2837,20 +2854,20 @@ fn step_frame_pacer(
                 let confirmed_idle = action_armed_at
                     .filter(|&posted| now.saturating_duration_since(posted) >= ACTION_IDLE_CONFIRM)
                     .map(|_| now);
-                if pacer.on_idle(now, confirmed_idle.or(captured_at)) == PaceDecision::SendNow {
-                    pacer.note_attempt(now);
-                    let prev_cap = client.last_frame_captured_at();
-                    let _ = if confirmed_idle.is_some() {
+                let prev_cap = client.last_frame_captured_at();
+                let attempted = pace_idle_frame(pacer, now, confirmed_idle.or(captured_at), || {
+                    let sent = if confirmed_idle.is_some() {
                         client.capture_idle_confirm()?
                     } else {
                         client.capture_once()?
                     };
-                    let done = Instant::now();
-                    let sent_cap = client.last_frame_captured_at();
-                    pacer.note_sent(done, sent_cap);
-                    if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
-                        *action_armed_at = None;
-                    }
+                    Ok((sent, Instant::now(), client.last_frame_captured_at()))
+                })?;
+                if attempted
+                    && (!pacer.has_action_boundary()
+                        || (confirmed_idle.is_some() && client.last_frame_captured_at() == prev_cap))
+                {
+                    *action_armed_at = None;
                 }
             }
         }
@@ -3886,6 +3903,39 @@ mod tests {
             }),
             rx,
         )
+    }
+
+    #[test]
+    fn idle_trailing_change_starts_cooldown_on_completion_but_a_quiet_confirmation_does_not() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for pending in [true, false] {
+            let mut pacer = FramePacer::default();
+            pacer.note_sent(start, Some(start));
+            pacer.note_boundary_with_verification(Some(at(5)), true, true);
+            if pending {
+                assert_eq!(
+                    pacer.on_sample(true, at(10), Some(at(10)), false),
+                    PaceDecision::SendNow
+                );
+                pacer.note_sent_with_change(at(10), Some(at(10)), Some(at(10)));
+                assert_eq!(
+                    pacer.on_sample(true, at(43), Some(at(43)), false),
+                    PaceDecision::DeferUntil(Duration::from_millis(27))
+                );
+            }
+
+            // The deferred change or the first quiet confirmation takes 40 ms to deliver.
+            assert!(pace_idle_frame(&mut pacer, at(70), Some(at(43)), || Ok((true, at(110), Some(at(43))))).unwrap());
+            assert!(!pacer.has_action_boundary());
+            let next = pacer.on_sample(true, at(130), Some(at(130)), false);
+            if pending {
+                assert_eq!(next, PaceDecision::DeferUntil(Duration::from_millis(40)));
+                assert_eq!(pacer.on_idle(at(170), Some(at(130))), PaceDecision::SendNow);
+            } else {
+                assert_eq!(next, PaceDecision::SendNow);
+            }
+        }
     }
 
     #[test]

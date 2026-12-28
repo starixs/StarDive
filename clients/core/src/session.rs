@@ -2653,14 +2653,20 @@ impl<T: Transport> Client<T> {
         }
         // Final sub-microsecond Gate 1 re-check right before OS dispatch in case
         // an interrupt fired during the <= 50 ms Gate 4 UIA read.
-        if let Some(err) = self
-            .final_gate
-            .check_temporal_and_epoch(c.frame_ts, captured_ts, c.epoch, false)
-            .error_code()
-        {
-            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
-            return Err(err.into());
-        }
+        // Repeat it after the optional foreground focus read too, even if it returns no snapshot.
+        let recheck = |client: &Self, before_focus: Option<f64>| -> Result<(), String> {
+            let verdict = client
+                .final_gate
+                .check_temporal_and_epoch(c.frame_ts, captured_ts, c.epoch, false);
+            // Untagged commands may have neither an epoch nor a frame timestamp.
+            let interrupted = before_focus.is_some_and(|at| client.final_gate.last_interrupt_ts() != at);
+            if let Some(err) = verdict.error_code().or(interrupted.then_some("stale_context")) {
+                client.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+                return Err(err.into());
+            }
+            Ok(())
+        };
+        recheck(self, None)?;
         // Resolve standalone releases only. A complete click or drag owns its paired up event.
         let events = if let [plan::PlannedEvent::MouseUp { button }] = events.as_slice() {
             let bare = lines::bare_mouse_release(&c.line);
@@ -2690,7 +2696,12 @@ impl<T: Transport> Client<T> {
         let no_held_before = self.b.input.held().is_empty() && self.unreported_buttons.is_empty();
         let mut drive_text_snapshot = if self.cfg.mode == Mode::Drive && no_held_before && !self.bound_type_active() {
             match &line {
-                Line::Type { text } if !text.is_empty() => self.b.ax.snapshot_drive_focused_text(target),
+                Line::Type { text } if !text.is_empty() => {
+                    let before = self.final_gate.last_interrupt_ts();
+                    let snapshot = self.b.ax.snapshot_drive_focused_text(target);
+                    recheck(self, Some(before))?;
+                    snapshot
+                }
                 _ => None,
             }
         } else {
@@ -5760,6 +5771,66 @@ mod tests {
         assert_eq!(c.results_total(), total);
         assert_eq!(c.results.first().unwrap().cmd_id, "c25");
         assert_eq!(c.results.last().unwrap().cmd_id, format!("c{}", total - 1));
+    }
+
+    #[test]
+    fn drive_type_rechecks_user_takeover_even_when_the_focus_read_returns_none() {
+        use crate::backend::DriveFocusedText;
+
+        struct FocusRead(Arc<FinalReviewGate>, bool);
+        struct Snapshot;
+
+        impl DriveFocusedText for Snapshot {
+            fn before(&self) -> &str {
+                ""
+            }
+            fn read_after(&mut self) -> Option<String> {
+                panic!("a cancelled command needs no readback")
+            }
+        }
+
+        impl crate::backend::Accessibility for FocusRead {
+            fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+                Ok(vec![])
+            }
+            fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+                Err("unused".into())
+            }
+            fn snapshot_drive_focused_text(&mut self, _: Option<TargetBinding>) -> Option<Box<dyn DriveFocusedText>> {
+                assert!(self.0.is_agent_busy());
+                assert_eq!(
+                    self.0.last_interrupt_ts(),
+                    0.0,
+                    "a stale command must not start a focus read"
+                );
+                // Match a foreground takeover while busy: record the time, without advancing the epoch.
+                self.0.record_interrupt_with_takeover(2.0, false, true);
+                self.1.then(|| Box::new(Snapshot) as Box<dyn DriveFocusedText>)
+            }
+        }
+
+        for (stale, tagged, available) in [(true, true, false), (false, true, false), (false, false, true)] {
+            let (backends, handles) = fakes::backends(None);
+            let mut cfg = ClientConfig::new("stardive-windows/0.1");
+            cfg.platform = Some("windows".into());
+            let (end, mut peer) = mem_pair();
+            let mut client = Client::new(cfg, end, backends);
+            client.b.ax = Box::new(FocusRead(client.final_gate(), available));
+            client.capture_once().unwrap();
+            drain(&mut peer);
+            if stale {
+                client.final_gate().record_interrupt_with_takeover(2.0, false, true);
+            }
+            let mut cmd = json!({"cmd_id":"test", "line":"type sample", "mode":"drive", "frame_seq":1});
+            if tagged {
+                cmd["frame_ts"] = json!(1.0);
+                cmd["epoch"] = json!(1);
+            }
+            let result = send_cmd(&mut client, &mut peer, json!([cmd]));
+            assert_eq!(client.final_gate().last_interrupt_ts(), 2.0);
+            assert!(handles.posted.borrow().is_empty());
+            assert_eq!(result[0]["error"], "stale_context");
+        }
     }
 
     #[test]
