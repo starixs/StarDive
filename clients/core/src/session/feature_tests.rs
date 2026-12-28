@@ -748,6 +748,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     let edge = c.take_pending_inspect().unwrap();
     assert_eq!(edge, 1280);
     assert!(c.capture_inspect(edge).unwrap());
+    assert!(c.last_inspect_was_roi());
 
     while let Some(inc) = peer.recv(Duration::ZERO).unwrap() {
         if let Incoming::Text(t) = inc {
@@ -764,6 +765,38 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     assert!(metas[1].get("tile_grid").is_none());
     assert!(metas[1].get("diff_tiles").is_none());
     assert_eq!(*regions.borrow(), vec![None, Some([120, 380, 330, 326])]);
+
+    // A newer full-surface frame.request (region: None) supersedes a queued ROI request instead of
+    // keeping the stale ROI region.
+    peer.send_text(
+        json!({
+            "type": "frame.request",
+            "id": "r_roi2",
+            "session": "s1",
+            "ts": 0.4,
+            "data": {"max_edge": 1280, "region": [200, 200, 400, 400]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    peer.send_text(
+        json!({
+            "type": "frame.request",
+            "id": "r_full",
+            "session": "s1",
+            "ts": 0.5,
+            "data": {"max_edge": 2048}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = c.pump(Duration::ZERO).unwrap();
+    let _ = c.pump(Duration::ZERO).unwrap();
+    let full_edge = c.take_pending_inspect().unwrap();
+    assert_eq!(full_edge, 2048);
+    assert!(c.capture_inspect(full_edge).unwrap());
+    assert!(!c.last_inspect_was_roi());
+    assert_eq!(*regions.borrow(), vec![None, Some([120, 380, 330, 326]), None]);
 }
 
 #[test]

@@ -629,6 +629,71 @@ impl Stream {
             .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
     }
 
+    /// Side-effect-free frame read for on-demand native ROI capture: drains any
+    /// newly arrived WGC frame without touching `D3dTileDiffer` and preserves
+    /// `self.dirty = true` on fresh frames so full-surface `sample_change()`
+    /// never swallows concurrent screen updates.
+    fn latest_for_roi(
+        &mut self,
+        d3d: &D3d,
+        upper_bound: Instant,
+    ) -> Result<(&CachedFrame, Option<PendingRecheck>, bool), String> {
+        let deadline = Instant::now()
+            + if self.last.is_none() {
+                FIRST_FRAME_WAIT
+            } else {
+                Duration::ZERO
+            };
+        let mut pending = None;
+        let mut received_fresh = false;
+        loop {
+            let newest = drain_frames(
+                || self.pool.TryGetNextFrame(),
+                |frame| {
+                    let _ = frame.Close();
+                },
+            )
+            .inspect_err(|_| {
+                self.last = None;
+                self.dirty = false;
+            })
+            .map_err(err("next frame"))?;
+            if let Some(f) = newest {
+                self.last = None;
+                let content = f.ContentSize().map_err(err("content size"))?;
+                if !frame::has_pixels(content.Width, content.Height) {
+                    let _ = f.Close();
+                    return Err("capture: target minimized or resized to zero".into());
+                }
+                let (captured_at, frame_pending) = frame_captured_at(&f, upper_bound);
+                let surface = f.Surface().map_err(err("surface"))?;
+                let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+                // SAFETY: the surface wraps a D3D11 texture on our device.
+                let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+                let img = d3d.read(&texture, content);
+                let _ = f.Close();
+                if content.Width != self.size.Width || content.Height != self.size.Height {
+                    self.pool
+                        .Recreate(&d3d.winrt, FORMAT, 2, content)
+                        .map_err(err("recreate"))?;
+                    self.size = content;
+                }
+                self.last = Some(CachedFrame::new(img?, captured_at, None));
+                self.dirty = true;
+                pending = frame_pending;
+                received_fresh = true;
+            }
+            if self.last.is_some() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(frame::FIRST_FRAME_POLL);
+        }
+        self.last
+            .as_ref()
+            .map(|frame| (frame, pending, received_fresh))
+            .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".into())
+    }
+
     /// The newest frame: drain what Windows queued, keep the last, read it
     /// back. Waits for the first frame; later, an unchanged screen reuses the
     /// previous one along with its original capture instant.
@@ -963,6 +1028,58 @@ impl WinCapture {
         Ok((img, tiles, captured_at, received_fresh))
     }
 
+    /// Side-effect-free full-monitor read for on-demand native ROI capture:
+    /// never mutates `gpu_tile`, `cpu_tile`, `gpu_tile_fresh`, or `last_tile`.
+    fn monitor_roi_image(
+        &mut self,
+        display: u32,
+        plan_region: [f64; 4],
+        upper_bound: Instant,
+    ) -> Result<(Bgra, Option<Instant>, bool), String> {
+        let m = self
+            .monitors
+            .get(display.checked_sub(1).ok_or("capture: display numbers start at 1")? as usize)
+            .copied()
+            .ok_or("capture: display no longer exists")?;
+        let key = -(display as isize);
+        if !self.streams.contains_key(&key) {
+            // SAFETY: a monitor handle from EnumDisplayMonitors.
+            let item: GraphicsCaptureItem =
+                unsafe { Self::interop()?.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
+            self.streams.insert(key, Stream::open(&self.d3d, item)?);
+        }
+        let d3d = &self.d3d;
+        let (cached, _, received_fresh) = self.streams.get_mut(&key).unwrap().latest_for_roi(d3d, upper_bound)?;
+        if !same_extent(m.rect, cached.image.width, cached.image.height) {
+            return Err("capture: monitor frame and desktop bounds disagree".into());
+        }
+        let img = frame::crop(&cached.image, [m.rect[0] as f64, m.rect[1] as f64], plan_region)?;
+        Ok((img, cached.captured_at, received_fresh))
+    }
+
+    fn window_frame_for_roi(
+        &mut self,
+        hwnd: isize,
+        live: &[isize],
+        upper_bound: Instant,
+    ) -> Result<(&CachedFrame, Option<PendingRecheck>), String> {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        if !self.streams.contains_key(&hwnd) {
+            // SAFETY: a top-level window handle of the bound target, checked by the caller.
+            let item: GraphicsCaptureItem =
+                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(|e| {
+                    // SAFETY: read-only snapshot after the failure. The foreground can change or be null.
+                    let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+                    winlist::window_item_error(live, hwnd, foreground, e)
+                })?;
+            self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
+        }
+        let d3d = &self.d3d;
+        let (cached, pending, _) = self.streams.get_mut(&hwnd).unwrap().latest_for_roi(d3d, upper_bound)?;
+        Ok((cached, pending))
+    }
+
     fn window_frame(
         &mut self,
         hwnd: isize,
@@ -1047,14 +1164,45 @@ impl WinCapture {
     /// with Z-order Funnel L1/L2 window awareness, single-pass WIC Q90 JPEG encode
     /// without altering full-surface gate/tile state.
     fn encode_roi(&mut self, img: Bgra, req: RoiEncodeRequest<'_>) -> Result<Frame, String> {
-        let (cropped, crop_region) = frame::crop_roi_with_windows(
-            &img,
+        let ([x0, y0, cw, ch], crop_region) = frame::resolve_roi_pixel_bounds(
+            img.width,
+            img.height,
             req.surface_region,
             req.dpi,
             req.norm_region,
             req.visible_windows,
             req.preferred_pid,
         )?;
+        if req.owner.is_some() {
+            // Private mode parity with macOS: refuse to emit an all-black ROI that lands
+            // strictly in the empty gap outside all bound target windows.
+            let sx = img.width as f64 / req.surface_region[2].max(1.0);
+            let sy = img.height as f64 / req.surface_region[3].max(1.0);
+            let rx1 = x0 as f64;
+            let ry1 = y0 as f64;
+            let rx2 = (x0 + cw) as f64;
+            let ry2 = (y0 + ch) as f64;
+            let overlaps_bound = req.visible_windows.iter().any(|w| {
+                let wx1 = (w.x - req.surface_region[0]) * sx;
+                let wy1 = (w.y - req.surface_region[1]) * sy;
+                let wx2 = (w.x + w.w - req.surface_region[0]) * sx;
+                let wy2 = (w.y + w.h - req.surface_region[1]) * sy;
+                wx2 > rx1 && wx1 < rx2 && wy2 > ry1 && wy1 < ry2
+            });
+            if !overlaps_bound {
+                return Err("capture: ROI outside target app windows".into());
+            }
+        }
+        let mut data = Vec::with_capacity(cw as usize * ch as usize * 4);
+        for row in y0..y0 + ch {
+            let start = (row as usize * img.width as usize + x0 as usize) * 4;
+            data.extend_from_slice(&img.data[start..start + cw as usize * 4]);
+        }
+        let cropped = Bgra {
+            width: cw,
+            height: ch,
+            data,
+        };
         let fitted = frame::fit(cropped, req.max_edge.clamp(1280, 4096));
         let jpeg = self.jpeg.encode_with_quality(&fitted, super::jpeg::INSPECT_QUALITY)?;
         let (width, height) = (fitted.width, fitted.height);
@@ -1594,7 +1742,10 @@ impl WinCapture {
             inspect_region,
             idle_confirm,
         )?;
-        check_display(display, &self.monitors, &monitors())?;
+        if let Err(err) = check_display(display, &self.monitors, &monitors()) {
+            self.last_crop_region = None;
+            return Err(err);
+        }
         if let Some(pending) = pending {
             let hwnd = pending.hwnd;
             let last = self.streams.get_mut(&hwnd).and_then(|s| s.last.as_mut());
@@ -1615,7 +1766,10 @@ impl WinCapture {
                     self.last_crop_region = None;
                     return Err("capture: a window changed owner".into());
                 }
-                check_display(display, &self.monitors, &monitors())?;
+                if let Err(err) = check_display(display, &self.monitors, &monitors()) {
+                    self.last_crop_region = None;
+                    return Err(err);
+                }
             }
         }
         match super::desktop_guard::capture_verdict() {
@@ -1644,9 +1798,9 @@ impl WinCapture {
         let dpi = self.display_dpi(display);
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
-            let (img, tiles, captured_at, received_fresh) = self.monitor_stream(display, plan.region, grab_started)?;
-            let capture_time = frame::monitor_capture_time(captured_at, received_fresh, idle_confirm);
-            let encoded = if let Some(norm_region) = inspect_region {
+            if let Some(norm_region) = inspect_region {
+                let (img, captured_at, received_fresh) = self.monitor_roi_image(display, plan.region, grab_started)?;
+                let capture_time = frame::monitor_capture_time(captured_at, received_fresh, idle_confirm);
                 // SAFETY: plain read-only process ID query.
                 let self_pid = unsafe { GetCurrentProcessId() };
                 let visible_windows: Vec<frame::VisibleWindow> =
@@ -1661,7 +1815,7 @@ impl WinCapture {
                         })
                         .collect();
                 let preferred_pid = probe::frontmost().map(|b| b.pid);
-                self.encode_roi(
+                let encoded = self.encode_roi(
                     img,
                     RoiEncodeRequest {
                         surface_region: plan.region,
@@ -1672,10 +1826,12 @@ impl WinCapture {
                         visible_windows: &visible_windows,
                         preferred_pid,
                     },
-                )?
-            } else {
-                self.encode(img, plan.region, dpi, None, Some(tiles), inspect_max_edge)?
-            };
+                )?;
+                return Ok((encoded, capture_time, None));
+            }
+            let (img, tiles, captured_at, received_fresh) = self.monitor_stream(display, plan.region, grab_started)?;
+            let capture_time = frame::monitor_capture_time(captured_at, received_fresh, idle_confirm);
+            let encoded = self.encode(img, plan.region, dpi, None, Some(tiles), inspect_max_edge)?;
             return Ok((encoded, capture_time, None));
         };
         // Private mode: only the bound instance's own windows, each from its
@@ -1701,10 +1857,14 @@ impl WinCapture {
         // Close streams of windows that are gone; the monitor streams stay.
         let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
         self.streams.retain(|k, _| *k < 0 || live.contains(k));
-        let mut images: Vec<(CachedFrame, [f64; 4], [f64; 4])> = Vec::new();
+        let mut images: Vec<(isize, CachedFrame, [f64; 4], [f64; 4])> = Vec::new();
         let mut pending = None;
         for (hwnd, rect, part) in wanted {
-            let (cached, frame_pending) = self.window_frame(hwnd, &live, grab_started)?;
+            let (cached, frame_pending) = if inspect_region.is_some() {
+                self.window_frame_for_roi(hwnd, &live, grab_started)?
+            } else {
+                self.window_frame(hwnd, &live, grab_started)?
+            };
             let cached = cached.clone();
             if let Some(stream) = self.streams.get_mut(&hwnd) {
                 stream.last_origin = Some([rect[0], rect[1]]);
@@ -1719,19 +1879,19 @@ impl WinCapture {
             if let Some(frame_pending) = frame_pending {
                 pending = Some(PendingRecheck { hwnd, ..frame_pending });
             }
-            images.push((cached, rect, part));
+            images.push((hwnd, cached, rect, part));
         }
         if images.is_empty() {
             return Err("capture: no window of the target app on screen".into());
         }
         let single_window_time =
-            frame::single_window_capture_time(plan.windows, images.iter().map(|(f, _, _)| f.captured_at));
+            frame::single_window_capture_time(plan.windows, images.iter().map(|(_, f, _, _)| f.captured_at));
         let pending = (single_window_time == FrameCaptureTime::Unavailable && images.len() == 1)
             .then_some(pending)
             .flatten();
         let layers: Vec<Layer> = images
             .iter()
-            .map(|(cached, rect, part)| Layer {
+            .map(|(_, cached, rect, part)| Layer {
                 image: &cached.image,
                 origin: [rect[0], rect[1]],
                 keep: *part,
@@ -1739,15 +1899,24 @@ impl WinCapture {
             .collect();
         let img = frame::composite(plan.region, &layers);
         let encoded = if let Some(norm_region) = inspect_region {
-            // Private mode: restrict ROI window framing strictly to the bound app's own captured windows.
+            // Private mode: restrict ROI window framing strictly to the bound app's own
+            // captured windows in front-to-back Z-order (reversing `paint_order`), deduplicated by HWND.
+            let mut seen_hwnds: Vec<isize> = Vec::new();
             let bound_windows: Vec<frame::VisibleWindow> = images
                 .iter()
-                .map(|(_, rect, _)| frame::VisibleWindow {
-                    pid: target.pid,
-                    x: rect[0],
-                    y: rect[1],
-                    w: rect[2],
-                    h: rect[3],
+                .rev()
+                .filter_map(|(hwnd, _, rect, _)| {
+                    if seen_hwnds.contains(hwnd) {
+                        return None;
+                    }
+                    seen_hwnds.push(*hwnd);
+                    Some(frame::VisibleWindow {
+                        pid: target.pid,
+                        x: rect[0],
+                        y: rect[1],
+                        w: rect[2],
+                        h: rect[3],
+                    })
                 })
                 .collect();
             self.encode_roi(

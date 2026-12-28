@@ -436,10 +436,7 @@ pub fn resolve_roi_pixel_bounds(
         let clipped: Vec<ClippedWin> = visible_windows
             .iter()
             .filter_map(|win| {
-                if win.w <= 0.0
-                    || win.h <= 0.0
-                    || ![win.x, win.y, win.w, win.h].into_iter().all(f64::is_finite)
-                {
+                if win.w <= 0.0 || win.h <= 0.0 || ![win.x, win.y, win.w, win.h].into_iter().all(f64::is_finite) {
                     return None;
                 }
                 let wx1 = ((win.x - surface_region[0]) * scale_x).floor().max(0.0);
@@ -460,8 +457,7 @@ pub fn resolve_roi_pixel_bounds(
             })
             .collect();
 
-        let is_non_fullscreen =
-            |w: ClippedWin| w.area_frac < 0.72 && !(w.w() >= sw * 0.88 && w.h() >= sh * 0.85);
+        let is_non_fullscreen = |w: ClippedWin| w.area_frac < 0.72 && !(w.w() >= sw * 0.88 && w.h() >= sh * 0.85);
         let distance_dip = |x: f64, y: f64, w: ClippedWin| -> f64 {
             let dx = (w.x1 - x).max(x - w.x2).max(0.0) / (scale_x * dpi_scale).max(1e-6);
             let dy = (w.y1 - y).max(y - w.y2).max(0.0) / (scale_y * dpi_scale).max(1e-6);
@@ -501,10 +497,7 @@ pub fn resolve_roi_pixel_bounds(
             } else if let Some(&near) = clipped
                 .iter()
                 .filter(|w| is_non_fullscreen(**w) && distance_dip(center_x, center_y, **w) <= 48.0)
-                .min_by(|a, b| {
-                    distance_dip(center_x, center_y, **a)
-                        .total_cmp(&distance_dip(center_x, center_y, **b))
-                })
+                .min_by(|a, b| distance_dip(center_x, center_y, **a).total_cmp(&distance_dip(center_x, center_y, **b)))
             {
                 chosen = Some(near);
             }

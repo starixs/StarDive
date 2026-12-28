@@ -2304,10 +2304,7 @@ mod placement_tests {
         let list = visible_roi_windows(&[self_win, shell, tool, cloaked, tiny, store_calc, editor], 999, 96);
         assert_eq!(
             list,
-            vec![
-                (88, [600.0, 200.0, 360.0, 540.0]),
-                (77, [0.0, 0.0, 1920.0, 1080.0]),
-            ]
+            vec![(88, [600.0, 200.0, 360.0, 540.0]), (77, [0.0, 0.0, 1920.0, 1080.0]),]
         );
     }
 }

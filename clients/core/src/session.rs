@@ -348,6 +348,9 @@ pub struct Client<T: Transport> {
     pending_inspect_region: Option<[u32; 4]>,
     /// Region popped by `take_pending_inspect` for the immediate `capture_inspect` call.
     active_inspect_region: Option<[u32; 4]>,
+    /// True when the most recent `capture_inspect` call emitted a cropped native ROI frame
+    /// (read-only evidence that must not clear full-surface pacer pending state).
+    last_inspect_was_roi: bool,
 }
 
 impl<T: Transport> Client<T> {
@@ -405,6 +408,7 @@ impl<T: Transport> Client<T> {
             pending_inspect_max_edge: None,
             pending_inspect_region: None,
             active_inspect_region: None,
+            last_inspect_was_roi: false,
         }
     }
 
@@ -536,6 +540,12 @@ impl<T: Transport> Client<T> {
         self.pending_inspect_max_edge = None;
         self.pending_inspect_region = None;
         self.active_inspect_region = None;
+    }
+
+    /// True when the last `capture_inspect` call emitted a cropped ROI frame rather
+    /// than a full-surface frame.
+    pub fn last_inspect_was_roi(&self) -> bool {
+        self.last_inspect_was_roi
     }
 
     /// Take any coalesced `frame.request(max_edge[, region])` waiting for immediate capture.
@@ -1171,6 +1181,7 @@ impl<T: Transport> Client<T> {
         inspect_region: Option<[u32; 4]>,
         idle_confirm: bool,
     ) -> Result<bool, String> {
+        self.last_inspect_was_roi = false;
         if self.guard.tripped().is_some() || self.sharing_stopped()? {
             self.invalidate_private_frames();
             return Ok(false);
@@ -1292,6 +1303,7 @@ impl<T: Transport> Client<T> {
         }
         let private = plan.keep.is_some();
         if crop_region.is_some() {
+            self.last_inspect_was_roi = true;
             // On-demand native ROI capture is read-only visual evidence: emit
             // authoritative `crop_region` without overwriting full-surface input
             // mappings, tile-diff baselines, or post-action causal timestamps.
@@ -1806,10 +1818,15 @@ impl<T: Transport> Client<T> {
                             self.pending_inspect_max_edge = Some(req.max_edge);
                             self.pending_inspect_region = region;
                         } else {
-                            self.pending_inspect_max_edge = Some(
+                            // Newer full-surface inspect request supersedes any queued ROI request.
+                            let prev_full_edge = if self.pending_inspect_region.is_none() {
                                 self.pending_inspect_max_edge
-                                    .map_or(req.max_edge, |prev| prev.max(req.max_edge)),
-                            );
+                            } else {
+                                None
+                            };
+                            self.pending_inspect_region = None;
+                            self.pending_inspect_max_edge =
+                                Some(prev_full_edge.map_or(req.max_edge, |prev| prev.max(req.max_edge)));
                         }
                     }
                 }
