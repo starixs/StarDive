@@ -499,6 +499,16 @@ mod channel_tests {
 mod tests {
     use super::*;
 
+    /// Serializes unit tests that mutate the process-global `FINAL_GATE` hook slot.
+    static FINAL_GATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct DetachOnDrop;
+    impl Drop for DetachOnDrop {
+        fn drop(&mut self) {
+            detach_final_gate();
+        }
+    }
+
     #[test]
     fn background_input_and_tagged_esc_do_not_stop_but_physical_double_escape_does() {
         let (tx, _rx) = channel();
@@ -523,6 +533,8 @@ mod tests {
 
     #[test]
     fn forward_records_timestamp_only_when_busy_in_drive_or_double_esc_and_never_advances_epoch_floor() {
+        let _lock = FINAL_GATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _detach = DetachOnDrop;
         let key_down = UserEvent {
             kind: UserEventKind::KeyDown { escape: false },
             tag: 0,
@@ -613,6 +625,8 @@ mod tests {
 
     #[test]
     fn forward_arms_and_extends_physical_takeover_cooldown_in_drive_mode() {
+        let _lock = FINAL_GATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _detach = DetachOnDrop;
         let key_down = UserEvent {
             kind: UserEventKind::KeyDown { escape: false },
             tag: 0,
@@ -642,7 +656,7 @@ mod tests {
         // Even after busy drops back to false, further physical input within cooldown
         // extends the quiescent window (1:1 with macOS InputTap.onPhysicalActivity).
         gate.set_agent_busy(false);
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(30));
         drive_sink.forward(key_down);
         let after_second = started.elapsed().as_secs_f64();
         detach_final_gate();
