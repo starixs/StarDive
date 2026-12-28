@@ -1895,8 +1895,22 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             )
         )
         deleting: set[str] = set()
-        if has_audio:
-            await self._retire_previous_voice_items(ws, context, deleting)
+        retired_prev = bool(getattr(context, "retire_previous_items", False))
+        await self._retire_previous_voice_items(ws, context, deleting)
+        if retired_prev and not has_audio and window_enabled:
+            if self._goal_item_id:
+                await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
+                self._ws_pruned_items += 1
+                deleting.add(self._goal_item_id)
+                self._goal_item_id = None
+                self._goal_pinned_text = ""
+            if self._pinned_audio_item_id:
+                await self._ws_send(
+                    ws, json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
+                )
+                self._ws_pruned_items += 1
+                deleting.add(self._pinned_audio_item_id)
+                self._pinned_audio_item_id = None
         if window_enabled and self._stale_pinned_ids:
             for stale_id in self._stale_pinned_ids:
                 await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))

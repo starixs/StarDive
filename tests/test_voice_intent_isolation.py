@@ -436,7 +436,9 @@ def test_text_resume_keeps_voice_floor_and_blocks_ancient_sqlite_leak(monkeypatc
             # Seed pre-task stale history (step 75) and an active voice task starting after floor=929.
             a.context._step_counter = 75
             a.context.remember_failure("click", "click 450 18", "post_permission_denied", x_norm=450, y_norm=18)
-            a.context._compacted_summary = "ge\n- step 8: act=none | receipt=\n- step 75: act=click 450 18 | receipt=post_permission_denied"
+            a.context._compacted_summary = (
+                "ge\n- step 8: act=none | receipt=\n- step 75: act=click 450 18 | receipt=post_permission_denied"
+            )
             a.context._step_counter = 929
             a.context.begin_voice(continuing=False)
             assert a.context.voice_floor == 929
@@ -456,5 +458,40 @@ def test_text_resume_keeps_voice_floor_and_blocks_ancient_sqlite_leak(monkeypatc
             assert "450 18" not in snap
             assert "- step 8:" not in snap
             assert "[step 930] click 401 363" in snap
+
+    asyncio.run(run())
+
+
+def test_unrelated_text_task_after_voice_retires_stale_ws_items(monkeypatch):
+    """A brand-new unrelated text task after a voice task must delete stale warm-socket items and pinned goal/audio."""
+
+    async def run():
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(
+            vad_replies=[{"transcript": "画面上有什么", "reply": "done FirstAnswer\n"}],
+            manual_replies=["done 已完成新文字任务\n"],
+        )
+        async with _native_live(monkeypatch, [peer], client=client) as (a, _, mic, _dial):
+            await mic.feed(12, VOICE)
+            await _until(lambda: a.turn is not None and a.turn.done())
+            assert a.adapter._ws_turn_items, "voice turn should leave items on warm socket"
+            prior_ids = [iid for t in a.adapter._ws_turn_items for iid in t.item_ids]
+            # Simulate a pinned goal/audio left behind by an earlier multi-step voice task.
+            a.adapter._goal_item_id = "stale_goal_item"
+            a.adapter._goal_pinned_text = "[Active voice goal]: 打开计算器"
+            a.adapter._pinned_audio_item_id = "stale_audio_item"
+
+            await a._run_utterance(None, "帮我总结页面里的重点内容", text_input=True)
+
+            deleted_ids = {
+                ev.get("item_id")
+                for ev in peer.sent
+                if isinstance(ev, dict) and ev.get("type") == "conversation.item.delete"
+            }
+            for iid in prior_ids:
+                assert iid in deleted_ids
+            assert "stale_goal_item" in deleted_ids
+            assert "stale_audio_item" in deleted_ids
+            assert a.context.retire_previous_items is False
 
     asyncio.run(run())
