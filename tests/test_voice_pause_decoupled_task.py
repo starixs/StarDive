@@ -756,3 +756,659 @@ def test_idle_manual_keep_task_pause_flushes_non_duplex_vad_utterance():
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_idle_pause_after_takeover_with_stale_mailbox_retires_immediately(monkeypatch):
+    """P0 regression: stale post-takeover mailbox._pending must not deadlock pause_audio()."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from freefall.live.qwen_duplex import PendingSpeech, Speech
+    from freefall.stardive.mailbox import TemporalAnchor
+    from test_stardive_ws_window import _Peer
+
+    async def run():
+        agent, client, _dial, _now = _make_duplex_live(monkeypatch, [_Peer([])])
+        await agent.start()
+        client.frame(1)
+        try:
+            assert agent.duplex is not None
+            stale_speech = Speech(
+                authority=agent._capture_authority(),
+                key=(agent.duplex.epoch, "1"),
+                onset=1.0,
+                busy=True,
+            )
+            agent.duplex.mailbox.enqueue(
+                PendingSpeech(
+                    anchor=TemporalAnchor(frame_ts=1.0, speech_ts=1.0, epoch=agent.duplex.epoch, utterance_id=1),
+                    text="上一轮遗留补充",
+                    pcm16=b"\x00\x00" * 160,
+                    slot_key="slot-1",
+                    branch="follow_up",
+                    speech=stale_speech,
+                )
+            )
+            # Simulate physical takeover: increments duplex.epoch and preserves mailbox._pending for rebind,
+            # while clearing agent._queue.
+            agent.record_takeover("input")
+            agent.cancel_tools()
+            assert bool(agent.duplex.mailbox._pending) is True
+            assert agent._queue.empty()
+
+            # Idle manual mute must NOT hang forever claiming task_active=True.
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            assert client.session.live is None
+            assert client.states[-1]["on"] is False
+            assert not client.states[-1].get("audio_on")
+            assert not client.states[-1].get("task_active")
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_idle_manual_flush_stop_phrase_with_busy_candidate_retires_cleanly(monkeypatch):
+    """P1 regression: flushed stop/abort utterance with c.busy=True must retire paused session."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from test_stardive_ws_window import _Peer
+
+    async def run():
+        peer = _Peer([])
+        agent, client, dial, now = _make_duplex_live(monkeypatch, [peer])
+        await agent.start()
+        client.frame(1)
+        try:
+            assert agent.duplex is not None
+            monkeypatch.setattr(agent.duplex, "_has_local_recognizer", lambda: True)
+
+            async def fake_transcribe(_pcm, timeout_s=None):
+                return "算了"
+
+            monkeypatch.setattr(agent.duplex, "transcribe", fake_transcribe)
+
+            chunk = _pcm24k_tone(20, amp=4000)
+            for idx in range(12):
+                now[0] += 0.02
+                await client.session.receive(HEADER.pack(2, now[0], idx + 1) + chunk)
+            assert agent.duplex.current is not None
+            # Simulate c.busy=True (possible even when idle if events queue was non-empty at gate open).
+            agent.duplex.current.busy = True
+            seen_labels: list[str] = []
+            orig_label = client.session.label
+
+            async def track_label(label: str):
+                seen_labels.append(label)
+                await orig_label(label)
+
+            monkeypatch.setattr(client.session, "label", track_label)
+
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            await _until(lambda: client.session.live is None)
+
+            assert not any(e.get("type") == "response.create" for e in peer.sent)
+            assert "Listening" not in seen_labels
+            assert client.states[-1]["on"] is False
+            assert not client.states[-1].get("audio_on")
+            assert not client.states[-1].get("task_active")
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_discard_audio_while_paused_during_verification_retires_cleanly(monkeypatch):
+    """P1 regression: input.audio.end(discard=True) during paused verification must retire session."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from test_stardive_ws_window import _Peer
+
+    async def run():
+        peer = _Peer([])
+        agent, client, _dial, now = _make_duplex_live(monkeypatch, [peer])
+        await agent.start()
+        client.frame(1)
+        try:
+            assert agent.duplex is not None
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            monkeypatch.setattr(agent.duplex, "_has_local_recognizer", lambda: True)
+
+            async def slow_transcribe(_pcm, timeout_s=None):
+                entered.set()
+                await release.wait()
+                return "打开设置"
+
+            monkeypatch.setattr(agent.duplex, "transcribe", slow_transcribe)
+
+            chunk = _pcm24k_tone(20, amp=4000)
+            for idx in range(12):
+                now[0] += 0.02
+                await client.session.receive(HEADER.pack(2, now[0], idx + 1) + chunk)
+            assert agent.duplex.current is not None
+            agent.duplex.current.busy = True
+
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            assert agent.audio_paused is True
+
+            # Late discard arrives while verification is in-flight and mic is paused.
+            await client.session.receive(json.dumps({"type": "input.audio.end", "data": {"discard": True}}))
+            await _until(lambda: client.session.live is None)
+
+            assert client.states[-1]["on"] is False
+            assert client.states[-1]["audio_on"] is False
+            assert client.states[-1]["task_active"] is False
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_non_duplex_pause_with_inflight_speech_check_retires_cleanly(monkeypatch):
+    """P1 regression: stale non-duplex _speech_checks must not leave paused live hanging."""
+    from freefall.audio import local_speech
+
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _FakeWS(holder)
+        cfg = Config(stt="none", live_silence_ms=650)
+        session = Session(cfg, ws)
+        holder[0] = session
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.consent = True
+
+        step_gate = asyncio.Event()
+        step_gate.set()
+        step1_started = asyncio.Event()
+        adapter = _SlowMultiStepAdapter(
+            ["done 已完成\n"],
+            step_gate=step_gate,
+            step1_started=step1_started,
+        )
+        agent = QwenDirectLiveAgent(
+            session,
+            "qwen-direct:qwen3.8-omni-flash-realtime",
+            adapter=adapter,
+            max_steps=4,
+            db_path=":memory:",
+        )
+        session.live = agent
+        await agent.start()
+        try:
+            check_entered = asyncio.Event()
+            check_release = asyncio.Event()
+
+            class _SlowFillerRecognizer:
+                def __init__(self, _model):
+                    pass
+
+                async def transcribe(self, _pcm, _rate):
+                    check_entered.set()
+                    await check_release.wait()
+                    return "嗯"
+
+            monkeypatch.setattr(local_speech, "LocalTranscription", _SlowFillerRecognizer)
+
+            # Spawn a pending filler _check_interruption task that outlives the active turn.
+            stale_task = asyncio.create_task(agent._check_interruption((b"\x00\x00" * 160, False, 1, None, None, None)))
+            agent._speech_checks.append(stale_task)
+            await asyncio.wait_for(check_entered.wait(), timeout=2.0)
+
+            session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+            speech = _pcm24k_tone(240)
+            for i in range(0, len(speech), 960):
+                session.media(HEADER.pack(2, 0.2 + i / 48000.0, i // 960 + 1) + speech[i : i + 960])
+            assert agent.vad.is_speaking is True
+
+            await session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            # Wait until the flushed turn completes first, THEN let the stale filler check settle
+            # (or verify pause_audio cancelled it immediately).
+            await _until(lambda: adapter.calls >= 1 and (agent._active_turn is None or agent._active_turn.done()))
+            check_release.set()
+            await _until(lambda: session.live is None)
+
+            assert adapter.calls >= 1
+            live_states = [m["data"] for m in ws.messages if m.get("type") == "live.state"]
+            assert live_states[-1].get("on") is False and live_states[-1].get("task_active") is False
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_idle_immediate_mute_filler_without_trailing_silence_absorbs_locally(monkeypatch):
+    """P2 regression: immediate mute after filler (0ms trailing silence) must absorb locally without dialing WS."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from test_stardive_ws_window import _Peer
+
+    async def run():
+        peer = _Peer([])
+        agent, client, dial, now = _make_duplex_live(monkeypatch, [peer])
+        await agent.start()
+        client.frame(1)
+        try:
+            assert agent.duplex is not None
+            monkeypatch.setattr(agent.duplex, "_has_local_recognizer", lambda: True)
+
+            async def fake_transcribe(_pcm, timeout_s=None):
+                return "嗯"
+
+            monkeypatch.setattr(agent.duplex, "transcribe", fake_transcribe)
+
+            # Speak 300ms filler with ZERO trailing silence (no EOU probe fired), then immediately mute.
+            chunk = _pcm24k_tone(20, amp=4000)
+            for idx in range(15):
+                now[0] += 0.02
+                await client.session.receive(HEADER.pack(2, now[0], idx + 1) + chunk)
+            assert agent.duplex.current is not None
+            assert agent.duplex.current.probe is None
+
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            await _until(lambda: client.session.live is None)
+
+            assert agent.stats["turns"] == 0
+            assert not any(e.get("type") == "response.create" for e in peer.sent)
+            assert client.states[-1]["on"] is False
+            assert not client.states[-1].get("audio_on")
+            assert not client.states[-1].get("task_active")
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_idle_manual_flush_unmute_during_verification_keeps_session_alive(monkeypatch):
+    """Unmuting while flushed idle speech is still verifying must keep live session active even if rejected."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from test_stardive_ws_window import _Peer
+
+    async def run():
+        peer = _Peer([])
+        agent, client, dial, now = _make_duplex_live(monkeypatch, [peer])
+        await agent.start()
+        client.frame(1)
+        try:
+            assert agent.duplex is not None
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            monkeypatch.setattr(agent.duplex, "_has_local_recognizer", lambda: True)
+
+            async def slow_filler(_pcm, timeout_s=None):
+                entered.set()
+                await release.wait()
+                return "嗯"
+
+            monkeypatch.setattr(agent.duplex, "transcribe", slow_filler)
+
+            chunk = _pcm24k_tone(20, amp=4000)
+            for idx in range(12):
+                now[0] += 0.02
+                await client.session.receive(HEADER.pack(2, now[0], idx + 1) + chunk)
+
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            assert agent.audio_paused is True
+
+            # User unmutes before verification finishes.
+            assert agent.resume_audio(agent.spec) is True
+            assert agent.audio_paused is False
+
+            release.set()
+            await _until(lambda: agent.duplex.finishing is None and not agent.duplex.has_pending_speech())
+            await asyncio.sleep(0.02)
+
+            assert client.session.live is agent
+            assert agent.audio_paused is False
+            assert agent.stats["turns"] == 0
+            assert not any(e.get("type") == "response.create" for e in peer.sent)
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_idle_manual_flush_double_pause_is_idempotent_and_resets_gate_clock(monkeypatch):
+    """Double live.stop(keep_task=True) is idempotent, resets gate clock, and resists WS arrival jitter."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from test_stardive_ws_window import _Peer, _Turn
+
+    async def run():
+        peer = _Peer([_Turn("done 幂等完成")])
+        agent, client, dial, now = _make_duplex_live(monkeypatch, [peer])
+        await agent.start()
+        client.frame(1)
+        try:
+            assert agent.duplex is not None
+            chunk = _pcm24k_tone(20, amp=4000)
+            # Simulate realistic macOS WS arrival jitter: packet 1 arrives 10ms later than later packets,
+            # so calibrated gate ts (client_ts + offset) runs ahead of gate.clock() by ~8ms.
+            now[0] = 10.010
+            await client.session.receive(HEADER.pack(2, 1.000, 1) + chunk)
+            for idx in range(1, 16):
+                now[0] = 10.002 + idx * 0.020
+                await client.session.receive(HEADER.pack(2, 1.000 + idx * 0.020, idx + 1) + chunk)
+            # Append a partial <960B audio tail that macOS MicRecording.finish() flushed right before mute.
+            partial_tail = chunk[:480]
+            now[0] = 10.305
+            await client.session.receive(HEADER.pack(2, 1.310, 17) + partial_tail)
+            assert len(agent._pcm16_buf) == 480
+            await _until(lambda: agent.duplex.current is not None and agent.duplex.current.seq == 16)
+            speech_cand = agent.duplex.current
+            assert speech_cand is not None
+
+            # Mute arrives while gate.clock() (10.305) < gate._last_ts (10.310): must NOT trip AudioGate clock reset!
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            # Gate clock must be cleared so a later unmute won't trip a spurious clock-gap reset.
+            assert agent.duplex.gate._last_ts is None
+            assert agent.duplex.gate._last_now is None
+            assert len(agent._pcm16_buf) == 0
+
+            # Duplicate pause must be idempotent and keep the in-flight flushed utterance running.
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            await _until(lambda: client.session.live is None)
+
+            assert speech_cand.seq == 16
+
+            assert dial.call_count == 1
+            assert any("幂等完成" in ans for ans in client.answers)
+            assert client.states[-1]["on"] is False
+            assert client.states[-1]["task_active"] is False
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def _make_native_vad_live(monkeypatch, peers, *, lock=None, unstarted_silence_ms: int = 3500):
+    from unittest.mock import AsyncMock
+
+    from freefall.audio.silero import SileroDetector
+    from freefall.stardive.adapters import qwen_realtime
+    from freefall.stardive.audio_gate import AudioGate
+    from test_qwen_live_control import Client
+
+    dial = AsyncMock(side_effect=peers)
+    monkeypatch.setattr(qwen_realtime, "ws_connect", dial)
+    client = Client("success")
+    now = [0.0]
+    gate = AudioGate(SileroDetector(probability=lambda _samples: 1.0), clock=lambda: now[0])
+    adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+    agent = client.session.live = QwenDirectLiveAgent(
+        client.session,
+        adapter=adapter,
+        db_path=":memory:",
+        audio_gate=gate,
+        speaker_lock=lock,
+        stream_audio_live=True,
+        native_vad="semantic_vad_ec",
+        heartbeat_s=0.1,
+    )
+    assert agent.native_vad is not None
+    agent.native_vad.unstarted_silence_ms = unstarted_silence_ms
+    return agent, client, dial, now
+
+
+def test_native_vad_idle_manual_keep_task_pause_flushes_and_executes_muted(monkeypatch):
+    """#700 default semantic_vad_ec path: fast speech + immediate manual mute flushes and executes muted."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from test_qwen_native_vad import _NativeVadPeer
+
+    async def run():
+        peer = _NativeVadPeer(
+            vad_replies=[
+                {
+                    "reply": "click 500 500\n",
+                    "transcript": "帮我点一下中间",
+                    "trigger_on_silence_bytes": 6400,
+                }
+            ],
+            manual_replies=["done 原生断句闭麦已执行\n"],
+            vad_trigger_audio_bytes=3200,
+        )
+        agent, client, dial, now = _make_native_vad_live(monkeypatch, [peer])
+        await agent.start()
+        client.frame(1)
+        try:
+            chunk = _pcm24k_tone(20, amp=4000)
+            for idx in range(15):
+                now[0] += 0.02
+                await client.session.receive(HEADER.pack(2, now[0], idx + 1) + chunk)
+            assert agent.native_vad is not None
+            assert agent.native_vad.gate.state == "open"
+
+            # Manual idle mute with ZERO trailing silence; flush_for_pause pads silence tail + EOF.
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            assert client.states[0]["on"] is False
+            assert client.states[0]["audio_on"] is False
+            assert client.states[0]["task_active"] is True
+            assert agent.native_vad.gate._last_ts is None
+
+            await _until(lambda: client.session.live is None and len(client.states) >= 2)
+            assert dial.call_count == 1
+            assert client.commands == ["click 320 200"]
+            assert any("原生断句闭麦已执行" in ans for ans in client.answers)
+            assert client.states[-1]["on"] is False
+            assert client.states[-1]["audio_on"] is False
+            assert client.states[-1]["task_active"] is False
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_native_vad_idle_manual_keep_task_pause_speaker_rejection_retires_cleanly(monkeypatch):
+    """#700 semantic_vad_ec: speaker lock rejection on flushed idle mute must retire without hanging."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from test_mac_speaker_lock import OTHER, make_lock
+    from test_qwen_native_vad import _NativeVadPeer
+
+    async def run():
+        peer = _NativeVadPeer(vad_replies=[{"reply": "click 500 500\n"}])
+        lock = make_lock(lambda _pcm: OTHER)
+        agent, client, dial, now = _make_native_vad_live(monkeypatch, [peer], lock=lock)
+        await agent.start()
+        client.frame(1)
+        try:
+            chunk = _pcm24k_tone(20, amp=4000)
+            for idx in range(12):
+                now[0] += 0.02
+                await client.session.receive(HEADER.pack(2, now[0], idx + 1) + chunk)
+            assert agent.native_vad is not None
+            assert agent.native_vad.gate.state == "open"
+
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            await _until(lambda: client.session.live is None)
+
+            assert dial.call_count == 0
+            assert client.commands == []
+            assert client.states[-1]["on"] is False
+            assert client.states[-1]["audio_on"] is False
+            assert client.states[-1]["task_active"] is False
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_native_vad_idle_manual_keep_task_pause_server_filtered_retires_cleanly(monkeypatch):
+    """#700 semantic_vad_ec: server noise/idle filter after flush must retire paused live cleanly."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from test_qwen_native_vad import _NativeVadPeer
+
+    async def run():
+        peer = _NativeVadPeer(ignore_vad_audio=True)
+        agent, client, dial, now = _make_native_vad_live(monkeypatch, [peer], unstarted_silence_ms=150)
+        await agent.start()
+        client.frame(1)
+        try:
+            chunk = _pcm24k_tone(20, amp=4000)
+            for idx in range(12):
+                now[0] += 0.02
+                await client.session.receive(HEADER.pack(2, now[0], idx + 1) + chunk)
+            assert agent.native_vad is not None
+            assert agent.native_vad.gate.state == "open"
+
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            await _until(lambda: client.session.live is None)
+
+            assert dial.call_count == 1
+            assert client.commands == []
+            assert client.states[-1]["on"] is False
+            assert client.states[-1]["audio_on"] is False
+            assert client.states[-1]["task_active"] is False
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_native_vad_idle_manual_keep_task_pause_waits_for_inflight_speaker_verification(monkeypatch):
+    """#700 semantic_vad_ec: muting while ERes2NetV2 verification is in-flight must await it, not drop speech."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from test_mac_speaker_lock import OWNER, make_lock
+    from test_qwen_native_vad import _NativeVadPeer
+
+    async def run():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def slow_owner_extract(_pcm):
+            loop.call_soon_threadsafe(entered.set)
+            # Block worker thread briefly until main test triggers mute first.
+            fut = asyncio.run_coroutine_threadsafe(release.wait(), loop)
+            fut.result(timeout=2.0)
+            return OWNER
+
+        peer = _NativeVadPeer(
+            vad_replies=[{"reply": "click 500 500\n", "trigger_on_silence_bytes": 6400}],
+            manual_replies=["done 声纹在途验证后已执行\n"],
+            vad_trigger_audio_bytes=3200,
+        )
+        lock = make_lock(slow_owner_extract)
+        agent, client, dial, now = _make_native_vad_live(monkeypatch, [peer], lock=lock)
+        await agent.start()
+        client.frame(1)
+        try:
+            # Feed voiced speech until background ERes2NetV2 verification starts (~800ms voiced).
+            chunk = _pcm24k_tone(20, amp=4000)
+            for idx in range(70):
+                now[0] += 0.02
+                await client.session.receive(HEADER.pack(2, now[0], idx + 1) + chunk)
+                await asyncio.sleep(0)
+                if entered.is_set():
+                    break
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            assert agent.native_vad is not None
+            assert agent.native_vad.current is not None
+            assert agent.native_vad.current.verification is not None
+
+            # User clicks mute while speaker verification is still in-flight.
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            assert client.states[0]["on"] is False
+            assert client.states[0]["task_active"] is True
+
+            # Verification finishes as OWNER -> speech must upload and execute rather than being discarded.
+            release.set()
+            await _until(lambda: client.session.live is None and len(client.states) >= 2)
+
+            assert dial.call_count == 1
+            assert client.commands == ["click 320 200"]
+            assert any("声纹在途验证后已执行" in ans for ans in client.answers)
+            assert client.states[-1]["on"] is False
+            assert client.states[-1]["task_active"] is False
+        finally:
+            release.set()
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_native_vad_discard_audio_while_paused_retires_cleanly(monkeypatch):
+    """#700 semantic_vad_ec: late input.audio.end(discard=True) during paused wait must retire cleanly."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from test_qwen_native_vad import _NativeVadPeer
+
+    async def run():
+        peer = _NativeVadPeer(ignore_vad_audio=True)
+        agent, client, _dial, now = _make_native_vad_live(monkeypatch, [peer], unstarted_silence_ms=3500)
+        await agent.start()
+        client.frame(1)
+        try:
+            chunk = _pcm24k_tone(20, amp=4000)
+            for idx in range(12):
+                now[0] += 0.02
+                await client.session.receive(HEADER.pack(2, now[0], idx + 1) + chunk)
+            assert agent.native_vad is not None
+
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            assert agent.audio_paused is True
+            assert client.states[0]["task_active"] is True
+
+            await client.session.receive(json.dumps({"type": "input.audio.end", "data": {"discard": True}}))
+            await _until(lambda: client.session.live is None)
+
+            assert client.states[-1]["on"] is False
+            assert not client.states[-1].get("task_active")
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_native_vad_unmute_during_paused_wait_keeps_session_alive(monkeypatch):
+    """#700 semantic_vad_ec: unmuting while flushed speech is awaiting server keeps live open if filtered."""
+    import pytest
+
+    pytest.importorskip("numpy")
+    from test_qwen_native_vad import _NativeVadPeer
+
+    async def run():
+        peer = _NativeVadPeer(ignore_vad_audio=True)
+        agent, client, _dial, now = _make_native_vad_live(monkeypatch, [peer], unstarted_silence_ms=150)
+        await agent.start()
+        client.frame(1)
+        try:
+            chunk = _pcm24k_tone(20, amp=4000)
+            for idx in range(12):
+                now[0] += 0.02
+                await client.session.receive(HEADER.pack(2, now[0], idx + 1) + chunk)
+            assert agent.native_vad is not None
+
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            assert agent.audio_paused is True
+
+            # User unmutes before EOF watchdog filters the flushed noise.
+            assert agent.resume_audio(agent.spec) is True
+            assert agent.audio_paused is False
+
+            await _until(lambda: agent.native_vad.current is None and not agent.native_vad.has_pending_speech())
+            await asyncio.sleep(0.02)
+
+            assert client.session.live is agent
+            assert agent.audio_paused is False
+        finally:
+            await agent.close()
+
+    asyncio.run(run())

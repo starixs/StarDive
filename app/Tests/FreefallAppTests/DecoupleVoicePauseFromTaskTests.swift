@@ -370,6 +370,33 @@ struct DecoupleVoicePauseFromTaskTests {
         #expect(island.phase == .listening)
     }
 
+    @Test func idleManualMuteNonStarDiveProviderStillDiscardsBeforeStopping() throws {
+        let suite = "DecoupleVoicePauseFromTaskTests.nonStarDiveDiscard.\(UUID().uuidString)"
+        let (island, state, client, _, store) = makeOfficialIsland(suite: suite)
+        defer { store.removePersistentDomain(forName: suite); client.close() }
+        var sent: [Envelope] = []
+        client.connection.sentTap = { sent.append($0) }
+
+        // Force a non-StarDive live provider (hosted Doubao / Seed-Realtime).
+        state.raixisStatus = .signedIn(RaixisAccount.Profile(
+            email: "u@example.com", displayName: "User", credits: 100,
+            realtimeAvailable: true, stardiveAvailable: false
+        ))
+        state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+        island.wakeOrToggleVoice()
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.raixisRealtime)]))
+        island.refresh()
+        #expect(state.live && !state.usesStarDive)
+        sent.removeAll()
+
+        // Non-StarDive idle manual mute must keep discarding buffered audio before stopping live.
+        island.wakeOrToggleVoice()
+        #expect(sent.contains { $0.type == EventType.inputAudioEnd && $0.data["discard"]?.bool == true })
+        let stopPayload = try sent.last(where: { $0.type == EventType.liveStop })?.payload(LiveStop.self)
+        #expect(stopPayload?.keep_task == true)
+    }
+
     @Test func sleepAndSilenceTimeoutDiscardAudioWithoutCapturingDraft() {
         let suite = "DecoupleVoicePauseFromTaskTests.nonManualDiscard.\(UUID().uuidString)"
         let (island, state, client, _, store) = makeOfficialIsland(suite: suite)

@@ -494,7 +494,7 @@ class QwenDuplex:
     def has_pending_speech(self) -> bool:
         with self._gate_lock:
             gate_open = self.gate.state == "open"
-        if gate_open or self.current is not None or self.finishing is not None or bool(self.mailbox._pending):
+        if gate_open or self.current is not None or self.finishing is not None:
             return True
         return any(kind in _SPEECH_EVENT_KINDS for kind, _ in getattr(self.events, "_queue", ()))
 
@@ -502,18 +502,15 @@ class QwenDuplex:
         """Close any open gate and finalize an in-flight idle utterance while muting.
 
         Returns True when a candidate utterance remains to finalize (or is already
-        finalizing / queued), False when completely silent/idle.
+        finalizing), False when completely silent/idle.
         """
         close_metrics: dict = {}
         with self._gate_lock:
             self._gate_epoch += 1
             gate_open = self.gate.state == "open"
-            if gate_open:
-                if self.audio_eval:
-                    close_metrics = self.gate.last_utterance_metrics()
-                self.gate.close_utterance()
-            else:
-                self.gate.reset()
+            if gate_open and self.audio_eval:
+                close_metrics = self.gate.last_utterance_metrics()
+            self.gate.reset()
             self.calibrate = True
         if gate_open:
             self.put("flush", ("flush", close_metrics))
@@ -528,9 +525,7 @@ class QwenDuplex:
         ):
             self.put("flush", ("flush", close_metrics))
             return True
-        return bool(
-            has_speech_events or self.current is not None or self.finishing is not None or self.mailbox._pending
-        )
+        return bool(has_speech_events or self.current is not None or self.finishing is not None)
 
     def flush(self):
         if self.gate.state == "open":
@@ -1202,6 +1197,7 @@ class QwenDuplex:
             duration_s = c.eou.voiced_ms / 1000
             arbitrate = not self.speaker.too_short(*c.key) and (c.busy or self.rebind or paused_resume_eligible)
             check_stop = self.speaker.can_fast_stop(*c.key, duration_s=duration_s)
+            paused_flush = c.close_reason == "flush" and a._audio_paused
             wait_s = ARBITER_PROBE_WAIT_S if arbitrate else IDLE_PROBE_WAIT_S
             if c.local_card:
                 if c.probe:
@@ -1209,7 +1205,13 @@ class QwenDuplex:
                 # Require the complete utterance, never an optimistic partial transcript.
                 c.transcript = await self.transcribe(pcm)
             elif c.probe:
-                if c.probe.done() or arbitrate or check_stop or self.speaker.state.status != "collecting":
+                if (
+                    c.probe.done()
+                    or arbitrate
+                    or check_stop
+                    or paused_flush
+                    or self.speaker.state.status != "collecting"
+                ):
                     c.awaiting_asr = True
                     try:
                         c.transcript = await _await_probe_bounded(c.probe, wait_s)
@@ -1217,7 +1219,7 @@ class QwenDuplex:
                         c.awaiting_asr = False
                 else:
                     c.probe.cancel()
-            elif (arbitrate or check_stop) and self._has_local_recognizer():
+            elif (arbitrate or check_stop or paused_flush) and self._has_local_recognizer():
                 c.awaiting_asr = True
                 try:
                     c.transcript = await self.transcribe(pcm, timeout_s=wait_s)
@@ -1264,7 +1266,8 @@ class QwenDuplex:
                     a._interrupt_for_voice(stop=True)
                 if had_pending_confirm:
                     await a._emit_reply("已取消该操作。", text_input=False)
-                await a.s.label("Listening")
+                if not a._audio_paused:
+                    await a.s.label("Listening")
                 await self.retire("abort", preserve_goal=False)
             elif c.transcript is not None and decision.branch == "absorb":
                 a._skip_speech(c.replay_id, "filler")

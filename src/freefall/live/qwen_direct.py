@@ -1604,6 +1604,7 @@ class QwenDirectLiveAgent:
             task.cancel()
         self._barge_recording = False
         self._speech_ready.set()
+        self._should_retire_paused()
 
     async def stop_stream(
         self,
@@ -2262,6 +2263,7 @@ class QwenDirectLiveAgent:
             and (self._active_turn is None or self._active_turn.done())
         ):
             await self._reject_blocked(blocked)
+        self._should_retire_paused()
 
     def holding_input(self) -> bool:
         return not self._speech_ready.is_set()
@@ -2531,16 +2533,25 @@ class QwenDirectLiveAgent:
             return self._has_pending_speech()
 
         # Manual idle mute (no prior discard): flush any just-spoken utterance through
-        # the normal voiceprint/EOU gates so it executes while the mic stays muted.
-        if self.duplex is not None:
-            if not self.duplex.flush_for_pause():
+        # the normal voiceprint/VAD/EOU gates so it executes while the mic stays muted.
+        # Drop any <=19.9 ms sub-packet tail directly instead of feeding a synthetic
+        # client_ts=None/seq=None chunk into AudioGate (which could trip a clock-gap reset
+        # under normal WS arrival jitter or clobber the utterance's audio_seq).
+        controller = self.native_vad or self.duplex
+        if controller is not None:
+            self._pcm16_buf.clear()
+            if not controller.flush_for_pause():
                 return False
             self._audio_paused = True
             self._wake_when_settled = False
-            self._pcm16_buf.clear()
             self._speech_authority = None
             return True
 
+        tasks, self._speech_checks = self._speech_checks, []
+        check_ids, self._speech_check_ids = self._speech_check_ids, {}
+        for task in tasks:
+            self._skip_speech(check_ids.get(task), "cancelled")
+            task.cancel()
         if not self.vad.is_speaking:
             return False
         utt = self.vad.flush()
@@ -3117,6 +3128,8 @@ class QwenDirectLiveAgent:
                 break
             if kind == "barge_in":
                 _, stop, interrupted_seq = payload
+                if self._should_retire_paused():
+                    break
                 continue
             if self.native_vad and kind == "native_vad":
                 self._cancel_event.clear()
@@ -3162,6 +3175,8 @@ class QwenDirectLiveAgent:
             if kind == "screen_wake":
                 reason, ratio = payload
                 if self._busy or self._closed or self._is_speaking() or not self._queue.empty():
+                    if self._should_retire_paused():
+                        break
                     continue
                 self._busy = True
                 self._cancel_event.clear()
