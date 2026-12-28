@@ -2160,6 +2160,15 @@ import Testing
         #expect(session.latest?.shotW == 1088 && session.latest?.shotH == 704)
         #expect(session.frames[2] == nil)
         #expect(session.lastFrameSeq == 2)
+        // PermissionFrameEvidence stays tied to history.latest.seq so ROI frames never flicker permission UI to nil.
+        var perm = PermissionFrameEvidence()
+        perm.reset(at: 0.0)
+        perm.record(seq: 1, captured: 1.0, received: Date())
+        let recentAfterROI = perm.recent(now: 1.2, date: Date(), connected: true, capturing: true, stopped: false,
+                                         held: false, bound: true, frame: session.history.latest,
+                                         seq: session.history.latest?.seq ?? session.lastFrameSeq,
+                                         display: session.latest?.display.id, foreground: nil, linkedReady: false)
+        #expect(recentAfterROI != nil)
 
         // Linked multi-display sessions must NOT advertise frame.inspect.region.
         let ep1 = ScreenEndpoint(id: 1, rect: CGRect(x: 0, y: 0, width: 1512, height: 982), scale: 2)

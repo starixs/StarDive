@@ -396,4 +396,56 @@ import Testing
         #expect(tiles[0][1] == 9)
         #expect(second.meta.diff_tile_overflow == false)
     }
+
+    @Test func uncommittedCrossSizeComputeNeverReadsUninitializedMetalBaseline() throws {
+        // Reproduces P0 review scenario: commit (640x400), run uncommitted compute at (512x320),
+        // run uncommitted compute back at (640x400), then compute unchanged (640x400) again.
+        // prevMaskedTex must stay intact across uncommitted calls and never emit bogus diffs.
+        let differ = MetalTileDiffer()
+        let pbA = try Self.makePixelBuffer(width: 640, height: 400, ioSurface: true) { _, _ in (70, 80, 90) }
+        let pbB = try Self.makePixelBuffer(width: 512, height: 320, ioSurface: true) { _, _ in (200, 30, 30) }
+
+        let r1 = try #require(differ.compute(pbA, width: 640, height: 400))
+        differ.commit(r1)
+
+        // Uncommitted cross-size compute must NOT destroy committed 640x400 prevMaskedTex.
+        _ = try #require(differ.compute(pbB, width: 512, height: 320))
+        let r3 = try #require(differ.compute(pbA, width: 640, height: 400))
+        #expect(r3.diffTiles.isEmpty)
+        #expect(r3.diffTileOverflow == false)
+        #expect(r3.changedRect == nil)
+
+        let r4 = try #require(differ.compute(pbA, width: 640, height: 400))
+        #expect(r4.diffTiles.isEmpty)
+        #expect(r4.diffTileOverflow == false)
+        #expect(r4.changedRect == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func maskedPixelTransitionEmitsDiffTilesSymmetricallyWithoutViolatingProtocolInvariant(forceCPU: Bool) throws {
+        // Reproduces P1 review scenario: unmasked bright tile 0 transitions to password-redacted (0,0,0).
+        // Must NOT emit changedRect != nil with diffTiles == [] and diffTileOverflow == false.
+        let width = 640, height = 320 // 20x10 px per tile
+        let pb = try Self.makePixelBuffer(width: width, height: height, ioSurface: !forceCPU) { _, _ in (220, 220, 220) }
+        let differ = MetalTileDiffer(forceCPU: forceCPU)
+        let r0 = try #require(differ.compute(pb, width: width, height: height))
+        differ.commit(r0)
+
+        let maskTile0 = [TilePixelRect(x0: 0, y0: 0, x1: 20, y1: 10)]
+        let masked = try #require(differ.compute(pb, width: width, height: height, redacted: maskTile0))
+        #expect(masked.changedRect != nil)
+        #expect(masked.diffTiles.count == 1)
+        #expect(masked.diffTiles[0][0] == 0)
+        #expect(masked.diffTiles[0][1] == 200)
+        #expect(masked.diffTileOverflow == false)
+
+        // Symmetry: removing the mask also emits exact tile 0 diff_tiles.
+        differ.commit(masked)
+        let unmasked = try #require(differ.compute(pb, width: width, height: height))
+        #expect(unmasked.changedRect != nil)
+        #expect(unmasked.diffTiles.count == 1)
+        #expect(unmasked.diffTiles[0][0] == 0)
+        #expect(unmasked.diffTiles[0][1] == 200)
+        #expect(unmasked.diffTileOverflow == false)
+    }
 }

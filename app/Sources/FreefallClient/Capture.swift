@@ -472,6 +472,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if resetPacer {
             newestProvenCapture = -1
             deliveryFloor = -1
+            pendingInspect = nil
             pacer.reset()
             cancelActionFallback()
         } else {
@@ -1360,12 +1361,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             if snapshotPending, !stopped, !regionPending, movingTo == nil {
                 switch kind {
                 case .inspect(let maxEdge, let region):
-                    if region != nil {
+                    if let region {
+                        guard Self.resolveROISubrect(area: display, normRegion: region) != nil else { return }
                         pendingInspect = PendingInspect(maxEdge: maxEdge, region: region)
-                    } else if let existing = pendingInspect, existing.region != nil {
-                        pendingInspect = PendingInspect(maxEdge: max(existing.maxEdge, maxEdge), region: existing.region)
+                    } else if let existing = pendingInspect, existing.region == nil {
+                        pendingInspect = PendingInspect(maxEdge: max(existing.maxEdge, maxEdge), region: nil)
                     } else {
-                        pendingInspect = PendingInspect(maxEdge: max(pendingInspect?.maxEdge ?? 0, maxEdge), region: nil)
+                        // Newer full-surface inspect request supersedes any queued ROI request.
+                        pendingInspect = PendingInspect(maxEdge: maxEdge, region: nil)
                     }
                 case .trailing(let bypassPace) where stardiveSampling:
                     if var intent = trailing {
@@ -1823,7 +1826,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                                      samples: grid, filtered: filtered)
         emit(pb, width: width, height: height, changed: changed, area: area, captured: captured,
              lumaGrid: lumaGrid, quality: quality, precomputedTileDiff: precomputedTileDiff,
-             precomputedFields: precomputedFields, precomputedRects: precomputedRects)
+             precomputedFields: precomputedFields, precomputedRects: precomputedRects,
+             commitTileDiff: !inspect)
         guard seq != before else { return }
         awaitingCruise = inspect
         lastSurfaceGrid = lumaGrid
@@ -1908,7 +1912,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func emit(_ pb: CVPixelBuffer, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, captured: Double? = nil,
               lumaGrid: FrameLumaGrid? = nil, quality: Double? = nil, precomputedTileDiff: TileDiffResult? = nil,
-              precomputedFields: [CGRect]? = nil, precomputedRects: [[Int]]? = nil) {
+              precomputedFields: [CGRect]? = nil, precomputedRects: [[Int]]? = nil, commitTileDiff: Bool = true) {
         guard !stopped else { return }
         let jpegQuality = quality ?? options.jpegQuality
         let jpeg: Data?
@@ -1954,13 +1958,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     preview = (data, cg.width, cg.height)
                 }
                 send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows,
-                     captured: captured, preview: preview, lumaGrid: lumaGrid, tileDiff: tileDiff)
+                     captured: captured, preview: preview, lumaGrid: lumaGrid, tileDiff: tileDiff,
+                     commitTileDiff: commitTileDiff)
                 return
             }
         }
         guard let jpeg, !stopped else { return }
         send(jpeg, width: width, height: height, changed: changed, area: area, windows: windows, captured: captured,
-             lumaGrid: lumaGrid, tileDiff: tileDiff)
+             lumaGrid: lumaGrid, tileDiff: tileDiff, commitTileDiff: commitTileDiff)
     }
 
     /// True while the bound process still runs under its pid. Once it exits
@@ -2043,14 +2048,15 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func send(_ jpeg: Data, width: Int, height: Int, changed: [Int]?, area: DisplayGeometry, windows: Int?, captured: Double? = nil,
-              preview: (Data, Int, Int)? = nil, lumaGrid: FrameLumaGrid? = nil, tileDiff: TileDiffResult? = nil) {
+              preview: (Data, Int, Int)? = nil, lumaGrid: FrameLumaGrid? = nil, tileDiff: TileDiffResult? = nil,
+              commitTileDiff: Bool = true) {
         seq &+= 1
         let ts = now()
         lastSent = ts
         if let captured { newestProvenCapture = max(newestProvenCapture, captured) }
         deliveryFloor = max(deliveryFloor, captured ?? ts)
         framesSent += 1
-        if let tileDiff { tileDiffer.commit(tileDiff) }
+        if commitTileDiff, let tileDiff { tileDiffer.commit(tileDiff) }
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
                               cropped: area != fullDisplay, windows: windows, captured: captured, preview: preview,
                               lumaGrid: lumaGrid, tileGrid: tileDiff?.base64RGB,

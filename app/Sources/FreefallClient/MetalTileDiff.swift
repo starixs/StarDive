@@ -209,12 +209,19 @@ public final class MetalTileDiffer {
         let counts: MTLBuffer
         let fineOut: MTLBuffer
         let dummyRect: MTLBuffer
+        let dummyPrevTex: MTLTexture
         var uploadTexture: MTLTexture?
         var prevMaskedTex: MTLTexture?
+        var prevMaskedDims: (width: Int, height: Int)?
         var curMaskedTex: MTLTexture?
-        var maskedTexDims: (width: Int, height: Int)?
+        var curMaskedDims: (width: Int, height: Int)?
 
         init?() {
+            let dummyDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false
+            )
+            dummyDesc.usage = .shaderRead
+            dummyDesc.storageMode = .private
             guard let shared = Self.shared,
                   let commandQueue = shared.device.makeCommandQueue(),
                   let curRGB = shared.device.makeBuffer(length: MetalTileDiffer.rgbByteCount, options: .storageModeShared),
@@ -226,7 +233,8 @@ public final class MetalTileDiffer {
                       length: MemoryLayout<TileFineOut>.stride * MetalTileDiffer.tileCount,
                       options: .storageModeShared
                   ),
-                  let dummyRect = shared.device.makeBuffer(length: MemoryLayout<TilePixelRect>.stride, options: .storageModeShared)
+                  let dummyRect = shared.device.makeBuffer(length: MemoryLayout<TilePixelRect>.stride, options: .storageModeShared),
+                  let dummyPrevTex = shared.device.makeTexture(descriptor: dummyDesc)
             else {
                 return nil
             }
@@ -244,35 +252,43 @@ public final class MetalTileDiffer {
             self.counts = counts
             self.fineOut = fineOut
             self.dummyRect = dummyRect
+            self.dummyPrevTex = dummyPrevTex
         }
 
-        func ensureMaskedTextures(width: Int, height: Int) -> (prev: MTLTexture, cur: MTLTexture, matchedPrev: Bool)? {
-            if let dims = maskedTexDims, dims.width == width, dims.height == height,
-               let prev = prevMaskedTex, let cur = curMaskedTex {
-                return (prev, cur, true)
+        /// Allocate or reuse ONLY the scratch working texture (`curMaskedTex`) without
+        /// touching the committed `prevMaskedTex` baseline, so uncommitted cross-size
+        /// `compute()` calls can never destroy or expose uninitialized `.private` VRAM.
+        func ensureCurMaskedTexture(width: Int, height: Int) -> MTLTexture? {
+            if let dims = curMaskedDims, dims.width == width, dims.height == height,
+               let cur = curMaskedTex {
+                return cur
             }
             let desc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
             )
             desc.usage = [.shaderRead, .shaderWrite]
             desc.storageMode = .private
-            guard let prev = device.makeTexture(descriptor: desc),
-                  let cur = device.makeTexture(descriptor: desc)
-            else { return nil }
-            prevMaskedTex = prev
+            guard let cur = device.makeTexture(descriptor: desc) else { return nil }
             curMaskedTex = cur
-            maskedTexDims = (width, height)
-            return (prev, cur, false)
+            curMaskedDims = (width, height)
+            return cur
         }
 
-        func swapMaskedTextures() {
+        func promoteCurToPrev() {
             swap(&prevMaskedTex, &curMaskedTex)
+            swap(&prevMaskedDims, &curMaskedDims)
+        }
+
+        func clearPrevMaskedTexture() {
+            prevMaskedTex = nil
+            prevMaskedDims = nil
         }
 
         func clearMaskedTextures() {
             prevMaskedTex = nil
+            prevMaskedDims = nil
             curMaskedTex = nil
-            maskedTexDims = nil
+            curMaskedDims = nil
         }
 
         func texture(for pb: CVPixelBuffer, width: Int, height: Int) -> (texture: MTLTexture, retained: CVMetalTexture?)? {
@@ -315,6 +331,7 @@ public final class MetalTileDiffer {
     private var baselineRGB: [UInt8] = []
     private var baselineLuma: [UInt8] = []
     private var baselineDims: (width: Int, height: Int)?
+    private var baselineBackend: TileDiffResult.Backend?
     private var baselineMaskedBGRA: [UInt8] = []
     private var pendingDims: (width: Int, height: Int)?
     private var pendingMaskedBGRA: [UInt8] = []
@@ -364,17 +381,24 @@ public final class MetalTileDiffer {
         }
         if result.commitToken != 0 && result.commitToken == pendingCommitToken, let dims = pendingDims {
             if pendingBackend == .metal, let metal {
-                metal.swapMaskedTextures()
+                metal.promoteCurToPrev()
                 baselineDims = dims
+                baselineBackend = .metal
                 baselineMaskedBGRA.removeAll(keepingCapacity: true)
             } else if pendingBackend == .cpuFallback {
                 swap(&baselineMaskedBGRA, &pendingMaskedBGRA)
+                metal?.clearPrevMaskedTexture()
                 baselineDims = dims
+                baselineBackend = .cpuFallback
             } else {
+                metal?.clearPrevMaskedTexture()
                 baselineDims = nil
+                baselineBackend = nil
             }
         } else {
+            metal?.clearPrevMaskedTexture()
             baselineDims = nil
+            baselineBackend = nil
             baselineMaskedBGRA.removeAll(keepingCapacity: true)
         }
         pendingCommitToken = 0
@@ -388,6 +412,7 @@ public final class MetalTileDiffer {
         baselineRGB.removeAll(keepingCapacity: true)
         baselineLuma.removeAll(keepingCapacity: true)
         baselineDims = nil
+        baselineBackend = nil
         baselineMaskedBGRA.removeAll(keepingCapacity: true)
         pendingDims = nil
         pendingMaskedBGRA.removeAll(keepingCapacity: true)
@@ -428,7 +453,7 @@ public final class MetalTileDiffer {
         allowed: [TilePixelRect]?
     ) -> TileDiffResult? {
         guard let bound = m.texture(for: pb, width: width, height: height),
-              let masked = m.ensureMaskedTextures(width: width, height: height),
+              let curTex = m.ensureCurMaskedTexture(width: width, height: height),
               let cb = m.commandQueue.makeCommandBuffer(),
               let enc = cb.makeComputeCommandEncoder()
         else { return nil }
@@ -440,9 +465,13 @@ public final class MetalTileDiffer {
         countsPtr[1] = 0
 
         let hasPixelBaseline = hasBaseline
-            && masked.matchedPrev
+            && baselineBackend == .metal
+            && m.prevMaskedTex != nil
+            && m.prevMaskedDims?.width == width
+            && m.prevMaskedDims?.height == height
             && baselineDims?.width == width
             && baselineDims?.height == height
+        let prevTex = hasPixelBaseline ? (m.prevMaskedTex ?? m.dummyPrevTex) : m.dummyPrevTex
 
         let allowList = allowed ?? []
         var params = TileParams(
@@ -458,8 +487,8 @@ public final class MetalTileDiffer {
 
         enc.setComputePipelineState(m.gridPipeline)
         enc.setTexture(bound.texture, index: 0)
-        enc.setTexture(masked.prev, index: 1)
-        enc.setTexture(masked.cur, index: 2)
+        enc.setTexture(prevTex, index: 1)
+        enc.setTexture(curTex, index: 2)
         enc.setBuffer(m.curRGB, offset: 0, index: 0)
         enc.setBuffer(m.curLuma, offset: 0, index: 1)
         enc.setBytes(&params, length: MemoryLayout<TileParams>.stride, index: 2)
@@ -545,6 +574,7 @@ public final class MetalTileDiffer {
 
         let finePtr = m.fineOut.contents().assumingMemoryBound(to: TileFineOut.self)
         var rawDiffTiles: [[Int]] = []
+        var missingFineOnChangedTile = false
         var minGx = Int.max, minGy = Int.max, maxGx = -1, maxGy = -1
 
         for gy in 0..<Self.rows {
@@ -571,12 +601,14 @@ public final class MetalTileDiffer {
                         let spanW = min(Self.maxDiffTileSpan, max(1, Int(fine.maxX - fine.minX) + 1))
                         let spanH = min(Self.maxDiffTileSpan, max(1, Int(fine.maxY - fine.minY) + 1))
                         rawDiffTiles.append([idx, Int(fine.finePixels), Int(fine.maxDelta), spanW, spanH])
+                    } else if lDiff || cDiff {
+                        missingFineOnChangedTile = true
                     }
                 }
             }
         }
 
-        let overflow = hasPixelBaseline ? Self.finalizeDiffTiles(&rawDiffTiles) : true
+        let overflow = hasPixelBaseline ? (Self.finalizeDiffTiles(&rawDiffTiles) || missingFineOnChangedTile) : true
         let changedRect: [Int]?
         if maxGx >= 0 {
             let rx0 = (minGx * width) / Self.cols
@@ -623,6 +655,7 @@ public final class MetalTileDiffer {
             pendingMaskedBGRA = [UInt8](repeating: 0, count: byteCount)
         }
         let hasPixelBaseline = hasBaseline
+            && baselineBackend == .cpuFallback
             && baselineDims?.width == width
             && baselineDims?.height == height
             && baselineMaskedBGRA.count == byteCount
@@ -632,6 +665,7 @@ public final class MetalTileDiffer {
         var lumaChanged = 0
         var rgbChanged = 0
         var rawDiffTiles: [[Int]] = []
+        var missingFineOnChangedTile = false
         var minGx = Int.max, minGy = Int.max, maxGx = -1, maxGy = -1
 
         pendingMaskedBGRA.withUnsafeMutableBufferPointer { curOut in
@@ -654,24 +688,28 @@ public final class MetalTileDiffer {
                             let py32 = Int32(py)
                             for px in x0..<x1 {
                                 let dstOff = outRow + px * 4
+                                let cb: UInt8
+                                let cg: UInt8
+                                let cr: UInt8
                                 if hasMask && Self.isMasked(x: Int32(px), y: py32, redacted: redacted, allowed: allowList) {
+                                    cb = 0; cg = 0; cr = 0
                                     dst[dstOff + 0] = 0
                                     dst[dstOff + 1] = 0
                                     dst[dstOff + 2] = 0
                                     dst[dstOff + 3] = 0
-                                    continue
+                                } else {
+                                    let o = px * 4
+                                    cb = row[o + 0]
+                                    cg = row[o + 1]
+                                    cr = row[o + 2]
+                                    dst[dstOff + 0] = cb
+                                    dst[dstOff + 1] = cg
+                                    dst[dstOff + 2] = cr
+                                    dst[dstOff + 3] = 255
+                                    sb &+= Int(cb)
+                                    sg &+= Int(cg)
+                                    sr &+= Int(cr)
                                 }
-                                let o = px * 4
-                                let cb = row[o + 0]
-                                let cg = row[o + 1]
-                                let cr = row[o + 2]
-                                dst[dstOff + 0] = cb
-                                dst[dstOff + 1] = cg
-                                dst[dstOff + 2] = cr
-                                dst[dstOff + 3] = 255
-                                sb &+= Int(cb)
-                                sg &+= Int(cg)
-                                sr &+= Int(cr)
                                 if let prev = prevPtr {
                                     let db = abs(Int(cb) - Int(prev[dstOff + 0]))
                                     let dg = abs(Int(cg) - Int(prev[dstOff + 1]))
@@ -721,6 +759,8 @@ public final class MetalTileDiffer {
                                     let spanW = min(Self.maxDiffTileSpan, max(1, maxX - minX + 1))
                                     let spanH = min(Self.maxDiffTileSpan, max(1, maxY - minY + 1))
                                     rawDiffTiles.append([idx, finePixels, peakDelta, spanW, spanH])
+                                } else if lDiff || cDiff {
+                                    missingFineOnChangedTile = true
                                 }
                             }
                         }
@@ -753,7 +793,7 @@ public final class MetalTileDiffer {
             )
         }
 
-        let overflow = hasPixelBaseline ? Self.finalizeDiffTiles(&rawDiffTiles) : true
+        let overflow = hasPixelBaseline ? (Self.finalizeDiffTiles(&rawDiffTiles) || missingFineOnChangedTile) : true
         let changedRect: [Int]?
         if maxGx >= 0 {
             let rx0 = (minGx * width) / Self.cols
@@ -884,16 +924,19 @@ public final class MetalTileDiffer {
 
         for (uint py = y0 + lid.y; py < y1; py += 8u) {
             for (uint px = x0 + lid.x; px < x1; px += 8u) {
+                int cr = 0;
+                int cg = 0;
+                int cb = 0;
                 if (hasMask && isMasked(int(px), int(py), redacts, p.redactCount, allows, p.allowCount)) {
                     curMaskedTex.write(float4(0.0f), uint2(px, py));
-                    continue;
+                } else {
+                    float4 c = srcTex.read(uint2(px, py));
+                    curMaskedTex.write(c, uint2(px, py));
+                    cr = int(c.r * 255.0f + 0.5f);
+                    cg = int(c.g * 255.0f + 0.5f);
+                    cb = int(c.b * 255.0f + 0.5f);
+                    localSum += uint3(uint(cr), uint(cg), uint(cb));
                 }
-                float4 c = srcTex.read(uint2(px, py));
-                curMaskedTex.write(c, uint2(px, py));
-                int cr = int(c.r * 255.0f + 0.5f);
-                int cg = int(c.g * 255.0f + 0.5f);
-                int cb = int(c.b * 255.0f + 0.5f);
-                localSum += uint3(uint(cr), uint(cg), uint(cb));
                 if (p.hasPrevTex != 0u) {
                     float4 prev = prevTex.read(uint2(px, py));
                     int pr = int(prev.r * 255.0f + 0.5f);

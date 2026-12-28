@@ -1961,7 +1961,9 @@ public final class ClientSession {
     private func noteScreenFrame(_ frame: CapturedFrame) {
         let received = Date()
         noteScreenFrame(at: received)
-        permissionFrames.record(seq: frame.seq, captured: frame.captured ?? frame.ts, received: received)
+        if frame.cropRegion == nil {
+            permissionFrames.record(seq: frame.seq, captured: frame.captured ?? frame.ts, received: received)
+        }
     }
 
     /// Only for the permission UI. Task readiness keeps its existing checks.
@@ -1969,7 +1971,7 @@ public final class ClientSession {
         permissionFrames.recent(now: clock.now(), date: Date(), connected: connection.isOpen && brainVerified,
                                 capturing: config.captureEnabled && capturing && capturer?.stopped == false,
                                 stopped: stopped, held: framesHeld != nil, bound: !config.isPrivate || capturer?.bound != nil,
-                                frame: history.latest, seq: lastFrameSeq, display: latest?.display.id,
+                                frame: history.latest, seq: history.latest?.seq ?? lastFrameSeq, display: latest?.display.id,
                                 foreground: config.linkedDisplays?.foreground,
                                 linkedReady: linkedCapture.map { !$0.paused && !$0.stream.stopped } ?? false)
     }
