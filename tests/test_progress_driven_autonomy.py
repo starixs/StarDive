@@ -430,6 +430,35 @@ def test_anti_pseudo_progress_slow_cycle_page_revisit_and_observe_separation(mon
 
     asyncio.run(run_obs_loop())
 
+    # C. Multi-command system intercepts (e.g. note + click->scheduled_inspect / done->done_needs_hires_verify)
+    #    and bare click `scheduled_inspect` stay exempt from pure_observe_loop, while model `inspect` still counts.
+    p_sys = TaskProgress(stall_limit=4.5)
+    p_sys.evaluate_step(verbs=["inspect"], receipts=["inspect->scheduled_inspect"], is_pure_observe=True)
+    p_sys.evaluate_step(verbs=["inspect"], receipts=["inspect->scheduled_inspect"], is_pure_observe=True)
+    assert p_sys.consecutive_obs == 2
+    v_note_click = p_sys.evaluate_step(
+        verbs=["note", "click"],
+        receipts=["note->note_in_session", "click->scheduled_inspect"],
+        is_pure_observe=True,
+    )
+    assert p_sys.consecutive_obs == 0 and v_note_click.stall_delta == 0.0
+    v_note_done = p_sys.evaluate_step(
+        verbs=["note", "done"],
+        receipts=["note->note_in_session", "done->done_needs_hires_verify"],
+        is_pure_observe=True,
+    )
+    assert p_sys.consecutive_obs == 0 and v_note_done.stall_delta == 0.0
+    v_bare_click = p_sys.evaluate_step(verbs=["click"], receipts=["scheduled_inspect"], is_pure_observe=True)
+    assert p_sys.consecutive_obs == 0 and v_bare_click.stall_delta == 0.0
+    v_note_inspect = p_sys.evaluate_step(
+        verbs=["note", "inspect"],
+        receipts=["note->note_in_session", "inspect->scheduled_inspect"],
+        is_pure_observe=True,
+    )
+    assert p_sys.consecutive_obs == 1 and v_note_inspect.stall_delta == 0.0
+    v_bare_inspect = p_sys.evaluate_step(verbs=["inspect"], receipts=["scheduled_inspect"], is_pure_observe=True)
+    assert p_sys.consecutive_obs == 2 and v_bare_inspect.stall_delta == 0.0
+
 
 # ---------------------------------------------------------------------------
 # 5. Resource guardrails (token & wall-clock) -> Checkpoint Suspend + "继续" resume

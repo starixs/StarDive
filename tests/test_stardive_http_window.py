@@ -388,12 +388,14 @@ def test_deepseek_vlm_14_step_asr_goal_correction_real_usage_watermark_and_no_au
 def test_ark_seed_responses_chained_and_stateless_watermark_compaction(chained):
     async def run():
         payloads: list[dict[str, Any]] = []
+        base_sys_tokens = estimate_messages_tokens([{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}])
+        ark_watermark = base_sys_tokens + 2246
 
         def handler(req: httpx.Request) -> httpx.Response:
             payloads.append(json.loads(req.content.decode("utf-8")))
             step = len(payloads)
             # Step 2 returns real API usage above watermark to verify usage-triggered hard-cut.
-            billed = 3900 if step == 2 else 1500
+            billed = ark_watermark + 300 if step == 2 else 1500
             return httpx.Response(
                 200, text=_responses_sse(f"click {150 + step * 5} 250", resp_id=f"resp_{step}", input_tokens=billed)
             )
@@ -401,7 +403,7 @@ def test_ark_seed_responses_chained_and_stateless_watermark_compaction(chained):
         adapter = ArkSeedAdapter("offline", use_previous_response_id=chained)
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3600)
+            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=ark_watermark)
         )
         ctx.set_task("t-ark", "export summary")
         ctx.add_note("format=csv")
@@ -515,8 +517,11 @@ def test_attach_audio_in_stream_turn_preserves_prefix_and_goal(adapter_cls):
         kwargs = {"use_previous_response_id": False} if adapter_cls is ArkSeedAdapter else {}
         adapter = adapter_cls("offline", **kwargs)
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        base_sys_tokens = estimate_messages_tokens([{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}])
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3200)
+            policy=CompactionPolicy(
+                max_hot_images=2, max_turns_before_compact=12, max_est_tokens=base_sys_tokens + 1846
+            )
         )
         pcm = b"\x05\x00" * 16000
 
@@ -584,8 +589,12 @@ def test_runtime_13_step_http_episode_compaction_and_load_history(tmp_path):
         adapter = QwenOmniHttpAdapter("offline")
         adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         store = ColdMemoryStore(tmp_path / "runtime_http.sqlite")
+        base_sys_tokens = estimate_messages_tokens([{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}])
         ctx = ContextManager(
-            policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=12, max_est_tokens=3400), store=store
+            policy=CompactionPolicy(
+                max_hot_images=2, max_turns_before_compact=12, max_est_tokens=base_sys_tokens + 2046
+            ),
+            store=store,
         )
         env = _Env()
         rt = StarDiveRuntime(adapter, env, context=ctx, enable_roi_guard=False, max_steps=13, settle_delay_s=0)

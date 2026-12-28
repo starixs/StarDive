@@ -1275,14 +1275,19 @@ class Session:
         return pushed
 
     def _accept_frame(self, ts, seq, payload, w, h, *, received_at: float):
-        if "frame.inspect.region" in self.capabilities and self.display_inbox is None:
+        pending_meta = getattr(self, "_pending_meta_frames", None)
+        if (
+            pending_meta is not None
+            and "frame.inspect.region" in getattr(self, "capabilities", ())
+            and getattr(self, "display_inbox", None) is None
+        ):
             # Stage binary JPEGs until their companion `media.frame.meta` reveals
             # whether they are native ROI crops or full-surface frames. This keeps
             # cropped ROI frames completely isolated from `self.ring`, `frame_guard`,
             # `_validated_jpeg`, `pixel_diff`, `native_vad`, and `diff_detector`.
-            self._pending_meta_frames[seq] = (ts, seq, payload, w, h, received_at)
-            while len(self._pending_meta_frames) > 8:
-                self._pending_meta_frames.pop(next(iter(self._pending_meta_frames)))
+            pending_meta[seq] = (ts, seq, payload, w, h, received_at)
+            while len(pending_meta) > 8:
+                pending_meta.pop(next(iter(pending_meta)))
             return
         self._commit_fullscreen_frame(ts, seq, payload, w, h, received_at=received_at)
 
@@ -1683,7 +1688,8 @@ class Session:
                             roi_frame.meta["captured"] = float(cap)
                         roi_frame.meta["crop_region"] = crop_region
                         roi_frame.meta["meta_received"] = True
-                        self.roi_ring.push(roi_frame, seq=roi_frame.seq)
+                        if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+                            roi_ring.push(roi_frame, seq=roi_frame.seq)
                     self.ring.notify()
                     return
                 if staged is not None:
@@ -3229,7 +3235,8 @@ class Session:
                 self._invalidate_observations()
             self.frames_held = None
             self.ring.notify()
-            self.roi_ring.notify()
+            if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+                roi_ring.notify()
             return
         if not isinstance(reason, str) or not reason or len(reason) > 200 or not reason.isprintable():
             raise ValueError("invalid frames_held")
@@ -3241,7 +3248,8 @@ class Session:
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
         self.ring.notify()
-        self.roi_ring.notify()
+        if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+            roi_ring.notify()
 
     def frame_hold(self, frame=None):
         """A hold includes recovery until a frame accepted after clear arrives.
