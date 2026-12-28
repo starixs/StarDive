@@ -1839,9 +1839,14 @@ def build_parser() -> argparse.ArgumentParser:
     speaker.set_defaults(func=cmd_speaker_profile)
     actions = speaker.add_subparsers(dest="action", required=True)
     for action in ("status", "prepare", "delete"):
-        actions.add_parser(action)
-    actions.add_parser("toggle").add_argument("value", choices=("on", "off"))
-    actions.add_parser("enroll").add_argument("--rate", type=int, choices=(24000, 16000), default=24000)
+        sub_cmd = actions.add_parser(action)
+        sub_cmd.add_argument("--mic-uid", default=None)
+    toggle_cmd = actions.add_parser("toggle")
+    toggle_cmd.add_argument("value", choices=("on", "off"))
+    toggle_cmd.add_argument("--mic-uid", default=None)
+    enroll_cmd = actions.add_parser("enroll")
+    enroll_cmd.add_argument("--rate", type=int, choices=(24000, 16000), default=24000)
+    enroll_cmd.add_argument("--mic-uid", default=None)
 
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])
@@ -2403,18 +2408,19 @@ def cmd_serve(args):
         return 0
 
 
-def _mic_enroll(pcm):
+def _mic_enroll(pcm, *, mic_uid: str | None = None):
     from importlib.util import find_spec
 
     from .audio import speaker_embedding as speaker
-    from .audio.speaker_profile import MacSpeakerProfileStore
+    from .audio.speaker_profile import MacSpeakerProfileStore, normalize_speaker_mic_uid
 
     try:
         root = speaker.default_speaker_models_root()
         if not find_spec("sherpa_onnx") or not speaker.models_ready(root):
             return False, "请先准备本机声纹组件和模型。"
         vector = speaker.SpeakerEncoder(root).enroll_16k(pcm)
-        store = MacSpeakerProfileStore()
+        uid = normalize_speaker_mic_uid(mic_uid)
+        store = MacSpeakerProfileStore(mic_uid=uid) if uid else MacSpeakerProfileStore()
         enabled = store.status(expected_model_sha256=speaker.MODEL_SHA256) == "enabled"
         store.save_enrollment(vector, model_sha256=speaker.MODEL_SHA256, enabled=enabled)
         return True, "个人声纹已更新，开关保持原状。"
@@ -2462,7 +2468,7 @@ def cmd_mic_calibrate(args):
                 analysis = analyze_calibration(ambient, speech)
             store.save_calibration(uid, name, analysis)
             if args.also_enroll_speaker:
-                updated, note = _mic_enroll(speech)
+                updated, note = _mic_enroll(speech, mic_uid=uid)
         payload = store.status_payload(uid, name)
         payload.update(speaker_updated=updated, speaker_note=note)
         print(json.dumps(payload, ensure_ascii=False), flush=True)
@@ -2480,7 +2486,7 @@ def cmd_speaker_profile(args):
 
     from .audio import speaker_embedding as speaker
     from .audio.sources import resample
-    from .audio.speaker_profile import MacSpeakerProfileStore, SpeakerProfileError
+    from .audio.speaker_profile import MacSpeakerProfileStore, SpeakerProfileError, normalize_speaker_mic_uid
 
     root = speaker.default_speaker_models_root()
     runtime = find_spec("sherpa_onnx") is not None
@@ -2494,6 +2500,10 @@ def cmd_speaker_profile(args):
         raise SystemExit(1)
 
     try:
+        raw_uid = getattr(args, "mic_uid", None)
+        if raw_uid is not None and not raw_uid.strip():
+            raise ValueError
+        uid = normalize_speaker_mic_uid(raw_uid)
         if args.action == "prepare":
             previous = signal.signal(signal.SIGTERM, cancel)
             try:
@@ -2505,7 +2515,7 @@ def cmd_speaker_profile(args):
             print("error 请先准备声纹模型。", flush=True)
             return 1
 
-        store = MacSpeakerProfileStore()
+        store = MacSpeakerProfileStore(mic_uid=uid) if uid else MacSpeakerProfileStore()
         if args.action == "enroll":
             limit = args.rate * 2 * 16
             pcm = sys.stdin.buffer.read(limit + 1)
@@ -2533,6 +2543,7 @@ def cmd_speaker_profile(args):
                     "enabled": state == "enabled",
                     "broken": state == "broken",
                     "error": error,
+                    "mic_uid": uid or "default",
                 },
                 ensure_ascii=False,
             ),

@@ -91,14 +91,19 @@ private final class CalibrationMic: MicrophoneStreaming {
             let defaults = UserDefaults(suiteName: UUID().uuidString)!
             let state = AppState(store: defaults, microphones: Inputs(), edition: edition)
             var command: [String] = []
+            var speakerCommand: [String] = []
             state.micCalibration.tool = { args in
                 command = args
+                return ("/usr/bin/false", [])
+            }
+            state.speakerProfile.tool = { args in
+                speakerCommand = args
                 return ("/usr/bin/false", [])
             }
             #expect(state.resolvedMicrophone?.id == 1)
             #expect(state.brainEnvironment["FREEFALL_MIC_UID"] == "internal")
             state.companion.microphoneUID = "usb"
-            try await waitUntil { command.contains("usb") }
+            try await waitUntil { command.contains("usb") && speakerCommand == ["speaker-profile", "status", "--mic-uid", "usb"] }
             #expect(state.resolvedMicrophone?.id == 2)
             #expect(state.brainEnvironment["FREEFALL_MIC_UID"] == "usb")
         }

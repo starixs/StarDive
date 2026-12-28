@@ -108,4 +108,71 @@ private final class EnrollmentMic: MicrophoneStreaming {
         #expect(controller.flow.error != nil)
         #expect(mic.stops == 1)
     }
+
+    @Test func perMicUidScopesCommandsAndSupersedesCheck() async throws {
+        let controller = SpeakerProfileController()
+        let mic = EnrollmentMic()
+        controller.makeMic = { mic }
+        var commands: [[String]] = []
+        controller.tool = { args in
+            commands.append(args)
+            if args.contains("slow-mic") {
+                return ("/bin/sh", ["-c", "exec sleep 5"])
+            }
+            let uid = args.last == "usb-lav" ? "usb-lav" : "default"
+            let enrolled = args.contains("enroll") || args.contains("toggle")
+            let enabled = args.contains("on")
+            let json = #"{"runtime":true,"models_ready":true,"enrolled":\#(enrolled),"enabled":\#(enabled),"broken":false,"error":"","mic_uid":"\#(uid)"}"#
+            return ("/bin/sh", ["-c", "cat >/dev/null; echo '\(json)'"])
+        }
+        controller.select(micUid: "slow-mic", deviceName: "Slow")
+        #expect(controller.flow.phase == .checking)
+        controller.select(micUid: "usb-lav", deviceName: "DJI Wireless")
+        try await waitUntil { controller.flow.phase == .idle && controller.flow.status?.micUid == "usb-lav" }
+        controller.record(device: 9)
+        mic.onChunk?(Data(count: 480_000))
+        try await waitUntil { controller.flow.phase == .idle && controller.flow.status?.enrolled == true }
+        controller.toggle(true)
+        try await waitUntil { controller.flow.phase == .idle && controller.flow.status?.enabled == true }
+        controller.select(micUid: "default", deviceName: "System")
+        try await waitUntil { controller.flow.phase == .idle && controller.flow.status?.micUid == "default" }
+        #expect(commands == [
+            ["speaker-profile", "status", "--mic-uid", "slow-mic"],
+            ["speaker-profile", "status", "--mic-uid", "usb-lav"],
+            ["speaker-profile", "enroll", "--rate", "24000", "--mic-uid", "usb-lav"],
+            ["speaker-profile", "toggle", "on", "--mic-uid", "usb-lav"],
+            ["speaker-profile", "status"],
+        ])
+    }
+
+    @Test func switchingMicDuringRecordingCancelsAndDoesNotEnrollWrongSlot() async throws {
+        let controller = SpeakerProfileController()
+        let mic = EnrollmentMic()
+        controller.makeMic = { mic }
+        var commands: [[String]] = []
+        controller.tool = { args in
+            commands.append(args)
+            let uid = args.last == "mic-b" ? "mic-b" : "mic-a"
+            let json = #"{"runtime":true,"models_ready":true,"enrolled":false,"enabled":false,"broken":false,"error":"","mic_uid":"\#(uid)"}"#
+            return ("/bin/sh", ["-c", "cat >/dev/null; echo '\(json)'"])
+        }
+        controller.select(micUid: "mic-a", deviceName: "Mic A")
+        try await waitUntil { controller.flow.phase == .idle && controller.flow.status?.micUid == "mic-a" }
+        controller.record(device: 1)
+        #expect(controller.flow.phase == .recording)
+        let oldOnChunk = mic.onChunk
+        oldOnChunk?(Data(count: 240_000))
+        try await waitUntil { controller.flow.progress == 0.5 }
+
+        // Switching mic mid-recording must stop capture and never enroll Mic A's audio under Mic B.
+        controller.select(micUid: "mic-b", deviceName: "Mic B")
+        oldOnChunk?(Data(count: 240_000))
+        try await waitUntil { controller.flow.phase == .idle && controller.flow.status?.micUid == "mic-b" }
+        #expect(mic.stops == 1)
+        #expect(!commands.contains { $0.contains("enroll") })
+        #expect(commands == [
+            ["speaker-profile", "status", "--mic-uid", "mic-a"],
+            ["speaker-profile", "status", "--mic-uid", "mic-b"],
+        ])
+    }
 }

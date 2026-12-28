@@ -4,6 +4,7 @@ public struct SpeakerProfileFlow {
     public struct Status: Decodable, Equatable {
         public let runtime, modelsReady, enrolled, enabled, broken: Bool
         public let error: String
+        public let micUid: String?
         public var available: Bool { runtime && modelsReady && !broken }
     }
 
@@ -16,11 +17,14 @@ public struct SpeakerProfileFlow {
     public private(set) var progress = 0.0
     public private(set) var error: String?
     private var result: Status?
+    private var uid = "default"
 
     public init() {}
 
-    public mutating func begin(_ next: Phase) -> Bool {
-        guard phase == .idle || (phase == .recording && next == .enrolling) else { return false }
+    public mutating func begin(_ next: Phase, micUid: String = "default") -> Bool {
+        let target = micUid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = target.isEmpty ? "default" : target
+        guard phase == .idle || (phase == .recording && next == .enrolling && uid == normalized) else { return false }
         switch next {
         case .idle: return false
         case .checking: break
@@ -31,6 +35,8 @@ public struct SpeakerProfileFlow {
             guard let status, status.enrolled, !on || status.available else { return false }
         case .deleting: guard status?.enrolled == true || status?.broken == true else { return false }
         }
+        if status != nil && (status?.micUid ?? "default") != normalized { status = nil }
+        uid = normalized
         phase = next
         result = nil
         error = nil
@@ -58,7 +64,8 @@ public struct SpeakerProfileFlow {
 
     @discardableResult public mutating func finish(success: Bool) -> Bool {
         defer { phase = .idle }
-        guard success, error == nil, let result, !result.enabled || result.enrolled else {
+        guard success, error == nil, let result, !result.enabled || result.enrolled,
+              (result.micUid ?? "default") == uid else {
             if phase == .checking { status = nil }
             error = error ?? "声纹操作未完成，请重试。"
             return false
@@ -76,6 +83,6 @@ public struct SpeakerProfileFlow {
     }
 
     public mutating func cancel() {
-        if phase == .recording || phase == .preparing { phase = .idle }
+        if phase == .recording || phase == .preparing || phase == .checking { phase = .idle }
     }
 }
