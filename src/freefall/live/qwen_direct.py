@@ -131,6 +131,9 @@ from ..stardive.vision import (
     INSPECT_TOKEN_BUDGET,
     REALTIME_MAX_IMAGE_BYTES,
     ROI_CROP_TOKEN_BUDGET,
+    TILE_GRID_COLS,
+    TILE_GRID_ROWS,
+    TILE_GRID_TILES,
     PixelDiffTracker,
     ScaledFrame,
     TileDiffDetector,
@@ -1252,6 +1255,7 @@ class QwenDirectLiveAgent:
         self._pending_tile_meta: OrderedDict[int, bool] = OrderedDict()
         self._pending_roi_requests: int = 0
         self._stale_roi_timeouts: int = 0
+        self._uncommitted_inspect_seqs: deque[int] = deque(maxlen=32)
         self._pending_roi_deferred: OrderedDict[int, Frame] = OrderedDict()
         self._last_reported_goal: tuple[int, str] | None = None
         self._pending_ask_options: list[str] = []
@@ -6460,45 +6464,97 @@ class QwenDirectLiveAgent:
                 changed = latest
         return True, fg_key, changed
 
-    def _has_large_screen_change(self, raw_frame: Frame, after_frame: Frame) -> bool:
+    def _has_large_screen_change(
+        self,
+        raw_frame: Frame,
+        after_frame: Frame,
+        *,
+        raw_frame_uncommitted: bool = False,
+    ) -> bool:
         """Return True when full-surface change reaches `_STICKY_ROI_LARGE_CHANGE_RATIO`.
 
-        When an unbroken contiguous chain of lossless client `diff_tiles` frames
-        covers `(raw_frame.seq, after_frame.seq]` on the same surface/dimensions
-        without overflow, the union of mutated tile indices mathematically upper-bounds
-        the true net changed-tile ratio with zero JPEG decoding and without invoking
-        the legacy `frame_change_ratio` fallback. Any gap, overflow, geometry/size
-        mismatch, or missing `diff_tiles` falls back to `frame_change_ratio`.
+        Fast paths avoid JPEG decoding and legacy `frame_change_ratio` when client
+        metadata already proves the outcome:
+        1. If both full-surface frames carry client 32x32 `tile_grid_rgb` payloads
+           and `diff_detector` uses the standard 32x32 grid, compare the two RGB
+           grids directly (`_rgb_ratio`) — immune to uncommitted inspect baselines,
+           `SentTiles` drift, multi-frame fades, ROI seq gaps, and ring evictions.
+        2. Otherwise, when `raw_frame` was committed (`not raw_frame_uncommitted`
+           and not a recorded full-surface inspect frame) and a contiguous chain of
+           same-surface, non-held, non-overflow `diff_tiles` frames (bridging any
+           read-only `roi_ring` seqs) covers `(raw_frame.seq, after_frame.seq]`
+           without client-reported `tile_rgb_diff_ratio`/`tile_diff_ratio`
+           divergence and with combined mutated-tile count below the threshold,
+           return `False`. (Per-step `diff_tiles` is thresholded, so multi-frame
+           sub-threshold fades rely on path 1 whenever `tile_grid_rgb` is present.)
+        Any gap, overflow, ratio divergence, geometry/hold mismatch, or missing
+        metadata falls back to `self.diff_detector.frame_change_ratio`.
         """
         if raw_frame is after_frame or after_frame.seq <= raw_frame.seq:
             return False
+        standard_grid = (
+            self.diff_detector.grid_cols == TILE_GRID_COLS and self.diff_detector.grid_rows == TILE_GRID_ROWS
+        )
+        if standard_grid and raw_frame.meta.get("crop_region") is None and after_frame.meta.get("crop_region") is None:
+            raw_rgb = frame_tile_grid_rgb(raw_frame)
+            after_rgb = frame_tile_grid_rgb(after_frame)
+            if raw_rgb is not None and after_rgb is not None:
+                return self.diff_detector._rgb_ratio(raw_rgb, after_rgb) >= _STICKY_ROI_LARGE_CHANGE_RATIO
+        uncommitted_seqs = getattr(self, "_uncommitted_inspect_seqs", ())
+        is_uncommitted = raw_frame_uncommitted or (raw_frame.seq in uncommitted_seqs)
         raw_tiles, _ = frame_diff_tiles(raw_frame)
         if (
-            raw_tiles is not None
+            standard_grid
+            and not is_uncommitted
+            and raw_tiles is not None
             and raw_frame.meta.get("crop_region") is None
             and after_frame.meta.get("crop_region") is None
-            and raw_frame.meta.get("display") == after_frame.meta.get("display")
-            and raw_frame.meta.get("region") == after_frame.meta.get("region")
+            and self.s.frame_hold(raw_frame) is None
+            and self.s.frame_hold(after_frame) is None
+            and same_surface_geometry(raw_frame, after_frame)
             and raw_frame.width == after_frame.width
             and raw_frame.height == after_frame.height
             and (after_frame.seq - raw_frame.seq) <= 32
         ):
-            total_tiles = max(1, self.diff_detector.grid_cols * self.diff_detector.grid_rows)
             by_seq: dict[int, Frame] = {}
             for f in self.s.ring.latest(32):
                 if raw_frame.seq < f.seq <= after_frame.seq:
                     by_seq[f.seq] = f
-            by_seq.setdefault(after_frame.seq, after_frame)
+            # Reject if ring holds a different Frame object under after_frame.seq.
+            if after_frame.seq in by_seq and by_seq[after_frame.seq] is not after_frame:
+                by_seq.clear()
+            else:
+                by_seq[after_frame.seq] = after_frame
+            roi_seqs: set[int] = set()
+            roi_ring = getattr(self.s, "roi_ring", None)
+            if roi_ring is not None:
+                for rf in roi_ring.latest(32):
+                    if (
+                        raw_frame.seq < rf.seq < after_frame.seq
+                        and rf.meta.get("crop_region") is not None
+                        and self.s.frame_hold(rf) is None
+                    ):
+                        roi_seqs.add(rf.seq)
             expected_seqs = range(raw_frame.seq + 1, after_frame.seq + 1)
-            if len(by_seq) == len(expected_seqs) and all(seq in by_seq for seq in expected_seqs):
+            if (
+                after_frame.seq in by_seq
+                and not (by_seq.keys() & roi_seqs)
+                and all((seq in by_seq) or (seq in roi_seqs) for seq in expected_seqs)
+            ):
                 changed_ids: set[int] = set()
+                cumulative_reported_ratio = 0.0
                 chain_valid = True
                 for seq in expected_seqs:
+                    if seq in roi_seqs:
+                        continue
+                    if seq in uncommitted_seqs:
+                        chain_valid = False
+                        break
                     f = by_seq[seq]
                     if (
                         f.meta.get("crop_region") is not None
-                        or f.meta.get("display") != raw_frame.meta.get("display")
-                        or f.meta.get("region") != raw_frame.meta.get("region")
+                        or self.s.frame_hold(f) is not None
+                        or not same_surface_geometry(raw_frame, f)
                         or f.width != raw_frame.width
                         or f.height != raw_frame.height
                     ):
@@ -6508,21 +6564,49 @@ class QwenDirectLiveAgent:
                     if ftiles is None or fover:
                         chain_valid = False
                         break
+                    step_ids: set[int] = set()
                     for entry in ftiles:
                         if (
                             isinstance(entry, (list, tuple))
                             and len(entry) >= 1
                             and isinstance(entry[0], int)
                             and not isinstance(entry[0], bool)
-                            and 0 <= entry[0] < total_tiles
+                            and 0 <= entry[0] < TILE_GRID_TILES
                         ):
-                            changed_ids.add(entry[0])
+                            step_ids.add(entry[0])
                         else:
                             chain_valid = False
                             break
                     if not chain_valid:
                         break
-                if chain_valid and (len(changed_ids) / total_tiles) < _STICKY_ROI_LARGE_CHANGE_RATIO:
+                    step_tile_ratio = len(step_ids) / TILE_GRID_TILES
+                    # Guard against Windows SentTiles drift where tile_rgb_diff_ratio /
+                    # tile_diff_ratio reports a broader shift than uncommitted diff_tiles.
+                    step_reported_max = 0.0
+                    for ratio_key in ("tile_rgb_diff_ratio", "tile_diff_ratio"):
+                        val = f.meta.get(ratio_key)
+                        if val is None:
+                            continue
+                        if (
+                            not isinstance(val, (int, float))
+                            or isinstance(val, bool)
+                            or not math.isfinite(val)
+                            or val < 0.0
+                            or val > step_tile_ratio + 1e-6
+                        ):
+                            chain_valid = False
+                            break
+                        if val > step_reported_max:
+                            step_reported_max = float(val)
+                    if not chain_valid:
+                        break
+                    cumulative_reported_ratio += step_reported_max
+                    changed_ids.update(step_ids)
+                if (
+                    chain_valid
+                    and (len(changed_ids) / TILE_GRID_TILES) < _STICKY_ROI_LARGE_CHANGE_RATIO
+                    and cumulative_reported_ratio < _STICKY_ROI_LARGE_CHANGE_RATIO
+                ):
                     return False
         return self.diff_detector.frame_change_ratio(raw_frame, after_frame) >= _STICKY_ROI_LARGE_CHANGE_RATIO
 
@@ -6720,11 +6804,13 @@ class QwenDirectLiveAgent:
             if frame is not None:
                 self._last_hires_status = "ok"
                 self.stats["hires_ok"] += 1
+                self._uncommitted_inspect_seqs.append(frame.seq)
                 return frame
             latest = self.s.ring.newest()
             if latest is not None and latest.seq > prev_frame.seq and latest.meta.get("meta_received"):
                 self._last_hires_status = "same_res"
                 self.stats["hires_miss"] += 1
+                self._uncommitted_inspect_seqs.append(latest.seq)
                 return latest
             self._last_hires_status = "timeout"
             self.stats["hires_miss"] += 1
