@@ -21,7 +21,7 @@ from ..commands import quote
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
-from .openai_compatible import OpenAICompatibleProvider
+from .openai_compatible import OpenAICompatibleProvider, _chat_completions_url
 
 BASE_URL = "https://ai-gateway.vercel.sh/v1"
 KEY_ENV = "AI_GATEWAY_API_KEY"
@@ -101,7 +101,7 @@ class VercelProvider(OpenAICompatibleProvider):
         calls: dict[int, dict[str, str]] = {}  # index -> {"name", "arguments"}
         received = False
         async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
+            _chat_completions_url(self.base_url),
             headers=self.headers(),
             payload=self.request(messages, images, tools, max_tokens),
             timing=self.timing,

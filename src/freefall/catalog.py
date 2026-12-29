@@ -2,8 +2,8 @@
 can drive StarDive: they take images and call tools.
 
 The catalog request is a plain GET of the public model list: no key, no
-cookie, no prompt, no screen. It goes to the same host as the provider
-(`config.base_url(vendor) + "/models"`), with a client of its own so no
+cookie, no prompt, no screen. It uses the provider's sibling `/models`
+route and keeps any gateway query, with a client of its own so no
 default header of the model clients can ride along. The result is cached in
 the profile folder with its fetch date for 24 hours, separately for each
 endpoint. When the network fails, the same endpoint's cache is used whatever
@@ -28,7 +28,7 @@ from typing import Any, Callable
 
 import httpx
 
-from .config import DEFAULT_BASE_URLS, Config
+from .config import DEFAULT_BASE_URLS, Config, model_list_url
 
 CATALOG_VENDORS = ("openrouter", "vercel")
 TTL_S = 24 * 3600
@@ -138,7 +138,7 @@ def tested_ids(vendor: str, path: Path | None = None) -> set[str]:
 def catalog_url(vendor: str, cfg: Config) -> str:
     if vendor not in CATALOG_VENDORS:
         raise CatalogError(f"no public catalog for {vendor!r}; pick one of: {', '.join(CATALOG_VENDORS)}")
-    return f"{cfg.base_url(vendor)}/models"
+    return model_list_url(cfg.base_url(vendor))
 
 
 def fetch(url: str, transport: httpx.BaseTransport | None = None) -> Any:

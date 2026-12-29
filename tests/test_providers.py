@@ -155,6 +155,42 @@ def test_chat_endpoint_from_environment_preserves_query_value(mock, monkeypatch,
     assert len(seen) == 1 and str(seen[0].url) == url
 
 
+@pytest.mark.parametrize("vendor", ["openrouter", "vercel"])
+@pytest.mark.parametrize("route", ["/proxy/v1/", "/proxy/v1/chat/completions/"])
+def test_gateway_catalog_and_chat_keep_the_same_query(mock, monkeypatch, tmp_path, vendor, route):
+    from freefall import catalog
+
+    origin = "http://127.0.0.1:8080"
+    query = "?version=2&prefix=/demo/"
+    monkeypatch.setenv(f"FREEFALL_{vendor.upper()}_BASE_URL", origin + route + query)
+    monkeypatch.setenv("FREEFALL_APP_BASE_URLS", vendor if route.endswith("completions/") else "")
+    cfg = cfg_with(monkeypatch, OPENROUTER_API_KEY="o", AI_GATEWAY_API_KEY="v")
+    cfg.data_dir = str(tmp_path)
+    requests = []
+
+    def models(request):
+        requests.append(request)
+        return httpx.Response(200, json={"data": [{"id": "example/vision"}]})
+
+    result = catalog.load(vendor, cfg, transport=httpx.MockTransport(models))
+    assert [model.id for model in result.models] == ["example/vision"]
+    assert [str(r.url) for r in requests] == [origin + "/proxy/v1/models" + query]
+    assert "authorization" not in requests[0].headers
+
+    seen = mock(lambda _: sse([{"choices": [{"delta": {"content": "ok"}}]}]))
+    assert collect(get_provider(f"{vendor}:example/vision", cfg)) == ["ok"]
+    assert [str(r.url) for r in seen] == [origin + "/proxy/v1/chat/completions" + query]
+
+
+def test_openrouter_public_list_uses_the_gateway_models_route(mock):
+    from freefall.providers.openrouter import list_models
+
+    seen = mock(lambda _: httpx.Response(200, json={"data": []}))
+    assert asyncio.run(list_models("https://gateway.example.test/v1/?route=/chat/completions")) == []
+    assert [str(r.url) for r in seen] == ["https://gateway.example.test/v1/models?route=/chat/completions"]
+    assert "authorization" not in seen[0].headers
+
+
 def test_ollama_uses_ollama_api_key_when_set(mock, monkeypatch):
     # public #1276, #1283.
     seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "wait 1\n"}}]}]))

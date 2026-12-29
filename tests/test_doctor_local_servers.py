@@ -27,6 +27,24 @@ def test_local_servers_requires_200_openai_json_and_skips_loopback_proxy(monkeyp
     assert status["vllm"] == f"unexpected response ({cfg.base_url('vllm')})"
 
 
+def test_local_servers_probe_the_models_route_before_the_gateway_query(monkeypatch):
+    monkeypatch.setenv("FREEFALL_OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1/?route=/local/")
+    monkeypatch.setenv("FREEFALL_LMSTUDIO_BASE_URL", "http://localhost:1234/v1/chat/completions")
+    monkeypatch.setenv("FREEFALL_VLLM_BASE_URL", "https://gateway.invalid/team/v1/chat/completions/?v=2&tag=a%2Fb")
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"data": [{"id": "fixture"}]})
+
+    asyncio.run(_local_servers(Config(), transport=httpx.MockTransport(handler)))
+    assert sorted(seen) == [
+        "http://127.0.0.1:11434/v1/models?route=/local/",
+        "http://localhost:1234/v1/models",
+        "https://gateway.invalid/team/v1/models?v=2&tag=a%2Fb",
+    ]
+
+
 def test_local_servers_loopback_does_not_hit_proxy(monkeypatch):
     seen_trust_env = []
     real_client = httpx.AsyncClient

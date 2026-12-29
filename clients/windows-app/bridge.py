@@ -20,7 +20,15 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native import apps, screens, u
-from freefall.config import ARK_SEED, DEFAULT_BASE_URLS, RAIXIS_SEED, _is_loopback, check_base_url
+from freefall.config import (
+    ARK_SEED,
+    DEFAULT_BASE_URLS,
+    RAIXIS_SEED,
+    _is_loopback,
+    check_base_url,
+    model_list_url,
+    normalize_base_url,
+)
 from freefall.raixis_auth import _windows_session_bytes, is_official_build
 
 ROOT = Path(__file__).resolve().parent
@@ -545,9 +553,7 @@ def check_custom_base_url(provider, raw_url):
         check_base_url(provider, url)
     except ValueError:
         raise Failure("接口地址无效：请使用 https://（本机地址可用 http://），且不要包含用户名或密码。") from None
-    if provider in ("openai-compatible", "ollama") and "?" in url:
-        return url
-    return url.rstrip("/")
+    return normalize_base_url(provider, url)
 
 
 def _catalog_url(provider, custom_base_url=None):
@@ -560,12 +566,7 @@ def _catalog_url(provider, custom_base_url=None):
     base = base.strip()
     if not base:
         return ""
-    # Only the path identifies the endpoint. Gateway query values can also end in slashes.
-    parts = urlsplit(base)
-    path = parts.path.rstrip("/")
-    if path.lower().endswith("/chat/completions"):
-        path = path[: -len("/chat/completions")].rstrip("/")
-    return parts._replace(path=path + "/models").geturl()
+    return model_list_url(base)
 
 
 def _catalog_headers(provider, key):

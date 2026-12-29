@@ -469,6 +469,8 @@ def _local_server_status(r, url: str) -> str:
 async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     import httpx
 
+    from .config import model_list_url
+
     out = []
     # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
     async with (
@@ -487,7 +489,7 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
             key = cfg.api_key(vendor)
             headers = {"authorization": f"Bearer {key}"} if key else None
             try:
-                r = await c.get(f"{url}/models", headers=headers)
+                r = await c.get(model_list_url(url), headers=headers)
                 out.append((vendor, _local_server_status(r, url)))
             except Exception:
                 out.append((vendor, f"not running ({url})"))

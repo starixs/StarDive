@@ -4015,7 +4015,9 @@ fn validate_base_url(raw: &str) -> Result<String, String> {
             return Err("接口地址无效：非本机地址必须使用 https://。".into());
         }
     }
-    Ok(url.trim_end_matches('/').to_string())
+    // A trailing slash can belong to a gateway query value. Keep the suffix verbatim.
+    let (base, suffix) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
+    Ok(format!("{}{suffix}", base.trim_end_matches('/')))
 }
 
 impl ResolvedScope {
@@ -5267,6 +5269,23 @@ mod tests {
         drop(tx);
         worker.join().unwrap();
         assert!(shutdown_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn gateway_base_url_trims_only_the_path() {
+        let endpoint = "https://gateway.example.test/v1/chat/completions";
+        for suffix in [
+            "",
+            "?prefix=/demo/",
+            "?prefix=%2Fdemo%2F",
+            "?prefix=/demo/&v=2",
+            "?v=2#route/",
+        ] {
+            let expected = format!("{endpoint}{suffix}");
+            assert_eq!(validate_base_url(&expected).unwrap(), expected);
+            assert_eq!(validate_base_url(&format!(" {endpoint}/{suffix} ")).unwrap(), expected);
+        }
+        assert!(validate_base_url("http://gateway.example.test/v1?prefix=/demo/").is_err());
     }
 
     #[test]

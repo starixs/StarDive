@@ -201,6 +201,22 @@ def ws_proxy(url: str) -> Literal[True] | None:
     return None if _is_loopback(urlsplit(url).hostname) else True
 
 
+def normalize_base_url(vendor: str, url: str) -> str:
+    # Chat endpoints trim the path themselves. A final slash can belong to a query value.
+    if "?" in url and vendor in ("openai-compatible", "ollama", "lmstudio", "vllm", "openrouter", "vercel"):
+        return url
+    return url.rstrip("/")
+
+
+def model_list_url(base_url: str) -> str:
+    """Build the sibling models route for an API base or a full chat endpoint."""
+    parts = urlsplit(base_url)
+    path = parts.path.rstrip("/")
+    if path.lower().endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")].rstrip("/")
+    return parts._replace(path=path + "/models").geturl()
+
+
 def check_base_url(vendor: str, url: str) -> None:
     """Raise ValueError for a provider URL that would leak keys or screenshots.
 
@@ -447,9 +463,7 @@ class Config:
         if not is_official_build() and vendor in app_base_urls:
             env = (os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL") or "").strip()
             if env:
-                if vendor in ("openai-compatible", "ollama", "lmstudio", "vllm") and "?" in env:
-                    return env
-                return env.rstrip("/")
+                return normalize_base_url(vendor, env)
         if vendor == "bailian":
             return f"https://{self.qwen_host()}/compatible-mode/v1"
         if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
@@ -462,10 +476,7 @@ class Config:
             return DEFAULT_BASE_URLS["deepseek"]
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
         url = env or self.base_urls.get(vendor) or ""
-        # The compatible planner trims the path itself. A final slash can be part of a query value.
-        if vendor in ("openai-compatible", "ollama", "lmstudio", "vllm") and "?" in url:
-            return url
-        return url.rstrip("/")
+        return normalize_base_url(vendor, url)
 
     def ollama_think(self, model: str) -> bool:
         """True when config keeps Ollama thinking on for `model`."""

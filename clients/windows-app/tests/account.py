@@ -344,6 +344,14 @@ class AccountTests(unittest.TestCase):
                 get.assert_called_once_with(origin + expected, headers={"Accept": "application/json"})
                 self.assertTrue(result["visible"])
 
+    def test_openrouter_gateway_preserves_the_query_for_verification_and_tasks(self):
+        url = "https://gateway.example.test/v1/chat/completions?prefix=/demo/"
+        base = bridge.task_base_url("openrouter", {"baseUrl": url})
+        self.assertEqual(base, url)
+        self.assertEqual(
+            bridge._catalog_url("openrouter", base), "https://gateway.example.test/v1/models?prefix=/demo/"
+        )
+
     def cli(self, **reply):
         result = SimpleNamespace(returncode=0 if reply.get("ok") else 3, stdout=json.dumps(reply).encode())
         return patch.object(bridge.sp, "run", return_value=result)
