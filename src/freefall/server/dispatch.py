@@ -60,7 +60,6 @@ from freefall.safety.gate import (
     SafetyGate,
     Verdict,
     _unside,
-    plain_line,
     typed_key,
 )
 from ..tasks.routines import Recording
@@ -138,10 +137,6 @@ def requires_display_target(cmd: Command) -> bool:
     if cmd.verb == "answer" and "x" not in cmd.args and "y" not in cmd.args:
         return False
     return cmd.verb in MUTATING | COORD_VERBS | SHOW_VERBS | {"inspect"}
-
-
-def _plain_reply(cmd: Command) -> bool:
-    return cmd.verb in {"say", "answer", "done"} and not requires_display_target(cmd)
 
 
 def target(cmd, frame):
@@ -373,78 +368,6 @@ async def _local_review(s, item, reply, frame, step, stopping):
     if result and result.get("ok") is False and result.get("error") == "local_ax_guard_confirm":
         return refused
     return result
-
-
-def _ordinary_field(el):
-    # Windows UIA Edit is reported as "field". Apply the same name, dialog
-    # and sensitive-field exclusions as the existing named-field path.
-    return bool(
-        el
-        and el.get("role") == "field"
-        and el.get("enabled") is not False
-        and not el.get("secure")
-        and not el.get("layer")
-        and not el.get("dialog")
-        and el.get("can_type") is not False
-        and not el.get("value")
-        and SafetyGate.fast_field(el, windows_edit=True)
-    )
-
-
-def _field_hit(table, matches):
-    if len(matches) == 1:
-        return matches[0]
-    # Some UIA providers expose the field's own caption as a separate Text
-    # rectangle. Only use this to SetFocus on the Edit, never click the label.
-    if len(matches) != 2:
-        return None
-    for n, other in (matches, matches[::-1]):
-        field, label = table.get(n), table.get(other)
-        if not _ordinary_field(field) or label.get("role") != "text":
-            continue
-        if set(label) - {"role", "title", "x", "y", "w", "h"}:
-            continue
-        if not label.get("title") or label["title"] not in (field.get("title"), field.get("placeholder")):
-            continue
-        if all(
-            field[k] <= label[k] and label[k] + label[d] <= field[k] + field[d] for k, d in (("x", "w"), ("y", "h"))
-        ):
-            return n
-    return None
-
-
-def _bind_windows_field(cmd, table, previous):
-    """Prefer re-readable UIA references over raw input. Never waive a pixel action."""
-    if table is None or table.truncated:
-        return None
-    a = cmd.args
-    if cmd.verb == "click" and a.get("button") == "left" and a.get("count") == 1:
-        matches = [
-            n
-            for n, e in table.elements.items()
-            if e["x"] <= a["x"] < e["x"] + e["w"] and e["y"] <= a["y"] < e["y"] + e["h"]
-        ]
-        n = _field_hit(table, matches)
-        if n is None:
-            return None
-    elif cmd.verb in ("el_press", "el_focus") and a.get("table") == table.table:
-        n = a["el"]
-    elif cmd.verb == "type" and previous and previous[0] is table and plain_line(a["text"]):
-        n = previous[1]
-    else:
-        return None
-    el = table.get(n)
-    if not _ordinary_field(el):
-        return None
-    # Focus uses SetFocus only. Never turn a permitted focus into Invoke or
-    # fall back to raw typing when ValuePattern is unavailable.
-    line = f"type #{n} {quote(a['text'])}" if cmd.verb == "type" else f"focus #{n}"
-    bound = parse_line(line, elements=table, index=cmd.index)
-    if not isinstance(bound, Command) or (cmd.verb == "type" and bound.args["text"] != a["text"]):
-        return None
-    cmd.source = cmd.as_written
-    cmd.verb, cmd.raw, cmd.args = bound.verb, bound.raw, bound.args
-    return (table, n) if cmd.verb == "el_focus" else None
 
 
 def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False):
@@ -732,7 +655,8 @@ class WireGate(SafetyGate):
         and cmd, so each name goes through normalize_key and loses its side
         (rightctrl is control). A report the gate cannot read counts as every
         modifier held."""
-        names = self.s.state.get("held") or []
+        state_dict = getattr(self.s, "state", None)
+        names = (state_dict.get("held") if isinstance(state_dict, dict) else None) or []
         if not isinstance(names, list) or not all(isinstance(k, str) for k in names):
             return set(MODIFIER_KEYS)
         return {_reported_name(k) for k in names}
@@ -779,7 +703,7 @@ class WireGate(SafetyGate):
     def _delegates_confirm_to_client(self) -> bool:
         return bool(
             self.live_step is not None
-            and getattr(self.s, "windows_dialogue_confirm_client", False)
+            and getattr(self.s, "dialogue_confirm_client", False)
             and (self.live_step.confirm_handoff is True or self.live_step.confirm_token is not None)
         )
 
@@ -1037,16 +961,16 @@ class LiveStep:
         # A caret blink elsewhere need not invalidate a click. The native
         # client checks the target region and process just before posting.
         latest = session.ring.newest()
-        windows_direct_drive = bool(getattr(session, "windows_direct_ws_drive_client", False))
+        direct_drive = bool(getattr(session, "direct_ws_drive_client", False))
         mismatch = _approval_mismatch(
             self.source,
             latest,
             session.clock.now(),
-            allow_scaled_surface=session.direct_live_client or windows_direct_drive,
+            allow_scaled_surface=session.direct_live_client or direct_drive,
         )
         return mismatch is None or (
             mismatch == "pixels"
-            and (session.direct_live_client or windows_direct_drive or (windows_open and windows_desktop_open(session)))
+            and (session.direct_live_client or direct_drive or (windows_open and windows_desktop_open(session)))
         )
 
 
@@ -1094,7 +1018,8 @@ class WireSink(Executor):
         """Mirror client.state for planning and cleanup. The gate reads the original report."""
         self.held.keys.clear()
         self.held.button = None
-        names = self.s.state.get("held")
+        state_dict = getattr(self.s, "state", None)
+        names = state_dict.get("held") if isinstance(state_dict, dict) else None
         if not isinstance(names, list):
             return
         for name in names:
@@ -1227,13 +1152,13 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="stale_target")
             outdated = await _stale_async(cmd, frame, s.ring.newest(), s.clock.now())
         else:
-            # A direct live client (macOS StarDive) or owner-proof Windows direct-WS
-            # Drive client performs native sub-millisecond pre-dispatch ROI & surface
-            # review in FinalReviewGate for click/double/drag/scroll/move; skip redundant
-            # server-side Pillow JPEG decoding only for those natively guarded verbs.
+            # A direct live client or owner-proof direct-WS Drive client performs
+            # native sub-millisecond pre-dispatch ROI & surface review in FinalReviewGate
+            # for click/double/drag/scroll/move; skip redundant server-side Pillow JPEG
+            # decoding only for those natively guarded verbs.
             skip_server_pixel_stale = bool(
                 self.live_step is not None
-                and (s.direct_live_client or getattr(s, "windows_direct_ws_drive_client", False))
+                and (s.direct_live_client or getattr(s, "direct_ws_drive_client", False))
                 and cmd.verb in ("click", "double", "drag", "scroll", "move")
             )
             outdated = not skip_server_pixel_stale and await self._stale_target(cmd, frame)
@@ -1426,7 +1351,8 @@ class WireSink(Executor):
             item["confirm_handoff"] = True
         pre_open_state_t = float(getattr(s, "state_t", 0.0) or 0.0)
         pre_open_state_seq = int(getattr(s, "state_seq", 0) or 0)
-        raw_pre_bundle = s.state.get("frontmost_bundle")
+        state_dict = getattr(s, "state", None) if native_open else None
+        raw_pre_bundle = state_dict.get("frontmost_bundle") if isinstance(state_dict, dict) else None
         pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
         ack_timeout = command_ack_timeout_s(cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None)
         reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
@@ -1524,16 +1450,13 @@ class WireSink(Executor):
                 and observed.get("text_target") == "bound"
             ):
                 step.text_target = item["cmd_id"]
-            elif step.after_click and s.direct_live_client and resolve_platform(s.platform) == "macos":
+            elif step.after_click and s.direct_live_client:
                 # Only a bound background type can carry after_click. Keep no field contents.
                 step.text_verified = _bound_text_verified(observed, cmd.args["text"])
             elif (
                 cmd.verb == "type"
                 and s.mode == "drive"
-                and (
-                    (s.direct_live_client and resolve_platform(s.platform) == "macos")
-                    or (s.owner and bool(s.owner_proof) and resolve_platform(s.platform) == "windows")
-                )
+                and (s.direct_live_client or getattr(s, "direct_ws_drive_client", False))
             ):
                 step.text_verified = _drive_text_verified(observed)
             elif (

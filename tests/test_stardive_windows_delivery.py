@@ -129,9 +129,8 @@ def test_windows_direct_ws_drive_survives_pixel_blink_and_scaled_inspect(monkeyp
         s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
         s.request = AsyncMock(return_value={"ok": True, "observed": {"via": "hid-events"}})
 
-        # WireGate remains non-direct on Windows while direct-WS Drive is enabled.
         assert s.direct_live_client is False
-        assert s.windows_direct_ws_drive_client is True
+        assert s.direct_ws_drive_client is True
         b = s.brain(planning=False, live_step=1)
         assert isinstance(b.gate, WireGate) and b.gate.direct is False
 
@@ -179,9 +178,9 @@ def test_windows_direct_ws_drive_fails_closed_on_security_boundaries(monkeypatch
         s.request = AsyncMock(return_value={"ok": True, "observed": {"via": "hid-events"}})
 
         if case in ("no_owner_proof", "background"):
-            assert s.windows_direct_ws_drive_client is False
+            assert s.direct_ws_drive_client is False
         else:
-            assert s.windows_direct_ws_drive_client is True
+            assert s.direct_ws_drive_client is True
 
         source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
         await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=1, display=1, scale=1.0))))
@@ -307,9 +306,8 @@ def test_windows_direct_ws_drive_delegates_deletion_confirm_to_client_dialogue_c
         s.brain = partial(s.brain, model=NoModel())
         s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
 
-        # Keep direct_live_client / WireGate.direct False on Windows while delegating confirm handoff.
         assert s.direct_live_client is False
-        assert s.windows_direct_ws_drive_client is True
+        assert s.direct_ws_drive_client is True
         assert s.stream_audio_live_client is True
 
         source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
@@ -422,8 +420,8 @@ def test_windows_direct_ws_drive_without_local_confirm_keeps_server_confirm_requ
         s.brain = partial(s.brain, model=NoModel())
         s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
 
-        assert s.windows_direct_ws_drive_client is True
-        assert s.windows_dialogue_confirm_client is False
+        assert s.direct_ws_drive_client is True
+        assert s.dialogue_confirm_client is False
 
         source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
         await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=1, display=1, scale=1.0))))
@@ -445,8 +443,8 @@ def test_windows_direct_ws_drive_without_local_confirm_keeps_server_confirm_requ
     asyncio.run(run())
 
 
-def test_windows_dialogue_confirm_client_covers_oss_qwen_and_excludes_background(monkeypatch):
-    """Canonical `windows_dialogue_confirm_client` aligns OSS BYOK `qwen-direct` in Drive mode
+def test_dialogue_confirm_client_covers_oss_qwen_and_excludes_background(monkeypatch):
+    """Canonical `dialogue_confirm_client` aligns OSS BYOK `qwen-direct` in Drive mode
     (including `stream_audio_live_client` + `semantic_vad_ec` parity) and stays synchronized
     with `dispatch._local_review_enabled`, while keeping Background sessions on single
     server-side confirmation."""
@@ -460,11 +458,11 @@ def test_windows_dialogue_confirm_client_covers_oss_qwen_and_excludes_background
     s.capabilities = {"live", "input.local_confirm"}
     s.mode = "drive"
     assert s.stream_audio_live_client is True
-    assert s.windows_dialogue_confirm_client is True
+    assert s.dialogue_confirm_client is True
     assert _local_review_enabled(s) is True
 
     # Switching to Background keeps streaming audio but disables client Gate 4 dialogue handoff.
     s.mode = "background"
     assert s.stream_audio_live_client is True
-    assert s.windows_dialogue_confirm_client is False
+    assert s.dialogue_confirm_client is False
     assert _local_review_enabled(s) is False

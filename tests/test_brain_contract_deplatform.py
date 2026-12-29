@@ -183,7 +183,7 @@ def test_dsl_to_stardive_line_uses_session_platform_not_host_sys_platform(monkey
 
 
 def test_no_win32_ctypes_foreground_polling_and_wire_state_tracks_windows_open(monkeypatch):
-    """P2: qwen_direct & seed_agent & windows_click have 0 Win32 GetForegroundWindow/user32 calls;
+    """P2: qwen_direct & seed_agent have 0 Win32 GetForegroundWindow/user32 calls;
     Windows open verification and focus tracking rely exclusively on wire ax.query + client.state."""
     import brain_host
 
@@ -191,16 +191,10 @@ def test_no_win32_ctypes_foreground_polling_and_wire_state_tracks_windows_open(m
     for rel in (
         "src/freefall/live/qwen_direct.py",
         "src/freefall/live/seed_agent.py",
-        "src/freefall/server/windows_click.py",
     ):
-        path = ROOT / rel
-        if not path.exists():
-            continue
-        src = path.read_text(encoding="utf-8")
+        src = (ROOT / rel).read_text(encoding="utf-8")
         for forbidden in ("GetForegroundWindow", "WinDLL", "windll", "WindowFromPhysicalPoint"):
             assert forbidden not in src, f"forbidden Win32 call {forbidden!r} found in {rel}"
-    for rel in ("src/freefall/live/qwen_direct.py", "src/freefall/live/seed_agent.py"):
-        assert "windows_click" not in (ROOT / rel).read_text(encoding="utf-8")
 
     async def run():
         sent_cmds: list[str] = []
@@ -954,3 +948,280 @@ def test_windows_open_rejects_focus_stealing_latch_and_inflight_pre_bundle(monke
 
     asyncio.run(run_scenario_a())
     asyncio.run(run_scenario_b())
+
+
+def test_wiresink_and_live_agents_tolerate_lightweight_session_without_state():
+    """Blocker 1: lightweight test session doubles lacking `.state` must never raise AttributeError."""
+    from freefall.capture.ring import FrameRing
+    from freefall.elements import ElementStore
+    from freefall.types import Frame
+
+    class NoStateSession:
+        local = False
+        platform = None
+        mode = "drive"
+        stopping = False
+        cmd_id = "c_wait_1"
+        sent_cmd_id = None
+        serial = 1
+        job = None
+        live = None
+
+        def __init__(self) -> None:
+            self.clock = SimpleNamespace(now=lambda: 1.0, sleep=AsyncMock())
+            self.ring = FrameRing(4)
+            self.elements = ElementStore()
+            self.acted: list[Any] = []
+            self.action_times: list[Any] = []
+            self.last_scroll = None
+
+        def validate_mode(self, _mode: str) -> None:
+            return None
+
+        def frame_hold(self, _frame: Any) -> None:
+            return None
+
+        def held_message(self) -> str:
+            return "held"
+
+        async def label(self, _text: str) -> None:
+            return None
+
+        async def request(self, _key: str, _kind: str, _timeout: float, **_payload: Any) -> dict[str, Any]:
+            return {"ok": True, "at": 1.0, "observed": {"via": "timer"}}
+
+    async def run() -> None:
+        s = NoStateSession()
+        assert not hasattr(s, "state")
+        frame = s.ring.push(
+            Frame(_jpeg_bytes(), 640, 400, s.clock.now(), meta={"display": 1, "scale": 1.0, "meta_received": True})
+        )
+        res = await WireSink(s).execute(parse_line("wait 100"), frame)
+        assert res.error is None
+
+    asyncio.run(run())
+
+
+def test_unified_session_live_and_drive_capabilities_have_zero_platform_forks(monkeypatch):
+    """P1: Session.direct_live_client, stream_audio_live_client, direct_ws_drive_client, and
+    dialogue_confirm_client are purely capability/mode driven with zero platform checks."""
+    import brain_host
+    from freefall.server.dispatch import LiveStep
+    from freefall.types import Frame
+
+    for legacy_prop in ("direct_ws_drive_client", "dialogue_confirm_client"):
+        assert not hasattr(Session, f"windows_{legacy_prop}")
+
+    for plat in ("macos", "windows"):
+        brain_host.as_brain_host(monkeypatch, "windows" if plat == "windows" else "macos")
+        s = Session(Config(stt="none", provider="fake", decider="local"), AsyncMock())
+        try:
+            s.platform = plat
+            s.owner = True
+            s.owner_proof = "a" * 64
+            s.mode = "drive"
+            s.modes = {"drive", "background"}
+            s.capabilities = {"live", "seed.direct", "seed.jev", "input.local_confirm"}
+
+            assert s.direct_live_client is True
+            assert s.stream_audio_live_client is True
+            assert s.direct_ws_drive_client is True
+            assert s.dialogue_confirm_client is True
+
+            frame = s.ring.push(
+                Frame(_jpeg_bytes(), 1280, 800, s.clock.now(), meta={"display": 1, "scale": 1.0, "meta_received": True})
+            )
+            step = LiveStep(frame, "drive", epoch=1, sensitive_intent=True, confirm_handoff=True)
+            b = s.brain(planning=False, live_step=step)
+            assert isinstance(b.gate, WireGate) and b.gate.direct is True
+
+            # Background mode without seed.direct / input.local_confirm stays non-direct and non-dialogue-confirm.
+            s.mode = "background"
+            s.capabilities = {"live"}
+            assert s.direct_live_client is False
+            assert s.direct_ws_drive_client is False
+            assert s.dialogue_confirm_client is False
+            assert s.stream_audio_live_client is True
+
+            # Unverified owner=False stays False across all four properties.
+            s.owner = False
+            s.mode = "drive"
+            s.capabilities = {"live", "seed.direct", "seed.jev", "input.local_confirm"}
+            assert s.direct_live_client is False
+            assert s.stream_audio_live_client is False
+            assert s.direct_ws_drive_client is False
+            assert s.dialogue_confirm_client is False
+        finally:
+            s.tasks.close()
+
+    # Windows Drive session with seed.direct delegates ordinary delete confirm to Gate 4
+    # while still enforcing hard system combos (win+r) and hard shell deny rules.
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def run_win_gate_checks() -> None:
+        s = Session(Config(stt="none", provider="fake", decider="local"), AsyncMock())
+        try:
+            s.local = False
+            s.platform = "windows"
+            s.owner = True
+            s.owner_proof = "a" * 64
+            s.mode = "drive"
+            s.modes = {"drive"}
+            s.capabilities = {"live", "seed.direct", "seed.jev", "input.local_confirm"}
+            frame = s.ring.push(
+                Frame(_jpeg_bytes(), 1280, 800, s.clock.now(), meta={"display": 1, "scale": 1.0, "meta_received": True})
+            )
+
+            seen: list[str] = []
+
+            async def handle_req(_key: str, kind: str, _timeout: float, **_payload: Any) -> Any:
+                seen.append(kind)
+                if kind == "confirm.request":
+                    return False
+                return {
+                    "ok": False,
+                    "error": "local_ax_guard_confirm",
+                    "observed": {
+                        "via": "none",
+                        "posted": "0",
+                        "confirm_token": "tok_win_direct_1",
+                        "confirm_summary": "确认执行删除？",
+                    },
+                }
+
+            s.request = handle_req
+
+            # 1. Ordinary delete -> delegated to client Gate 4 (no server confirm.request).
+            step_del = LiveStep(frame, "drive", epoch=1, sensitive_intent=True, confirm_handoff=True)
+            await s.live_act(["press delete"], step=step_del)
+            assert seen == ["computer.commands"]
+            assert step_del.confirm_pending == ("tok_win_direct_1", "确认执行删除？")
+
+            # 2. Hard system combo (win+r) -> still gated by server confirm.request and blocked on refusal.
+            seen.clear()
+            step_sys = LiveStep(frame, "drive", epoch=2, sensitive_intent=True, confirm_handoff=True)
+            await s.live_act(["press win+r"], step=step_sys)
+            assert "confirm.request" in seen
+            assert "computer.commands" not in seen
+            assert step_sys.sent is False
+
+            # 3. Hard shell deny -> blocked outright without reaching computer.commands.
+            seen.clear()
+            step_deny = LiveStep(frame, "drive", epoch=3, sensitive_intent=True, confirm_handoff=True)
+            await s.live_act(['type "cmd /c del /f /q C:\\\\secret.txt"'], step=step_deny)
+            assert "computer.commands" not in seen
+            assert step_deny.sent is False
+        finally:
+            await s.close()
+
+    asyncio.run(run_win_gate_checks())
+
+
+def test_windows_memory_global_store_cross_provider_migration_and_clear_cleanup(tmp_path, monkeypatch):
+    """R-PROD-08: windows_memory uses global ~/.stardive/memory.bin, migrates legacy memory-{p}.bin,
+    and unlinks legacy files on clear."""
+    from freefall.server import windows_memory as wm
+
+    def fake_dpapi(raw: bytes, *, protect: bool = True) -> bytes:
+        prefix = b"DPAPI:"
+        if protect:
+            return prefix + raw
+        if not raw.startswith(prefix):
+            raise ValueError("bad dpapi")
+        return raw[len(prefix) :]
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(wm, "_windows_session_bytes", fake_dpapi)
+
+    stardive_dir = tmp_path / ".stardive"
+    stardive_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed legacy provider-scoped files plus one corrupt file and one legacy pending file.
+    def write_legacy(prov: str, payload: dict[str, Any]) -> Path:
+        p = stardive_dir / f"memory-{prov}.bin"
+        tag = f"stardive-memory-{prov}-v1\0".encode()
+        p.write_bytes(fake_dpapi(tag + json.dumps(payload, ensure_ascii=False).encode(), protect=True))
+        return p
+
+    leg_raixis = write_legacy(
+        "raixis",
+        {
+            "enabled": True,
+            "tasks": ["打开飞书", "整理周报"],
+            "preferences": ["默认用中文"],
+            "_customMeta": "from-raixis",
+        },
+    )
+    leg_ark = write_legacy(
+        "ark",
+        {
+            "enabled": False,
+            "tasks": ["整理周报", "导出表格"],
+            "preferences": ["默认用中文", "回复简短"],
+            "_customMeta": "from-ark",
+        },
+    )
+    leg_ollama_corrupt = stardive_dir / "memory-ollama.bin"
+    leg_ollama_corrupt.write_bytes(b"not-valid-dpapi")
+    leg_ark_pending = stardive_dir / "memory-ark.pending.bin"
+    leg_ark_pending.write_bytes(b"stale-pending")
+
+    # 1. Requested provider ('deepseek') has no legacy file, while legacy ark had enabled=False -> enabled=False.
+    m_ds = wm.Memory("deepseek")
+    assert m_ds.path == stardive_dir / "memory.bin"
+    assert m_ds.tag == b"stardive-memory-global-v1\0"
+    assert m_ds.pending == stardive_dir / "memory.pending.bin"
+    assert m_ds.retry_tag == b"stardive-memory-global-pending-v1\0"
+    assert m_ds.enabled is False
+    assert m_ds.tasks == ["打开飞书", "整理周报", "导出表格"]
+    assert m_ds.preferences == ["默认用中文", "回复简短"]
+
+    # 2. Requested provider ('raixis') has its own legacy file with enabled=True -> honors provider's enabled=True
+    # and preserves unknown top-level metadata from first valid legacy file.
+    m_rx = wm.Memory()
+    assert m_rx.enabled is True
+    assert m_rx.tasks == ["打开飞书", "整理周报", "导出表格"]
+    assert m_rx.preferences == ["默认用中文", "回复简短"]
+    assert m_rx._data.get("_customMeta") == "from-raixis"
+
+    # 3. Cross-provider sharing via global memory.bin.
+    m_rx.record("我习惯深色主题")
+    assert m_rx.path.exists()
+    m_ark = wm.Memory("ark")
+    assert "我习惯深色主题" in m_ark.tasks
+    assert "我习惯深色主题" in m_ark.preferences
+
+    # 4. Clear wipes global memory and unlinks legacy memory-{p}.bin & memory-{p}.pending.bin so nothing resurrects.
+    m_ark.update({"action": "clear"})
+    assert not leg_raixis.exists()
+    assert not leg_ark.exists()
+    assert not leg_ollama_corrupt.exists()
+    assert not leg_ark_pending.exists()
+
+
+def test_server_dead_code_and_platform_audio_gate_forks_removed():
+    """Item 4: obsolete server click helper, legacy desktop store, unused field-binding helpers, and
+    duplicate platform audio gate constructors are removed in favor of _make_live_audio_gate."""
+    win_server_modules = {p.name for p in (ROOT / "src" / "freefall" / "server").glob("windows_*.py")}
+    assert win_server_modules == {"windows_memory.py", "windows_outcome.py", "windows_storage.py"}
+
+    assert hasattr(Session, "_make_live_audio_gate")
+    for plat in ("macos", "windows"):
+        assert not hasattr(Session, f"_make_{plat}_audio_gate")
+    legacy_mem_attr = "_".join(("desktop", "memory"))
+    assert not hasattr(Session, f"_record_{legacy_mem_attr}")
+
+    s = Session(Config(stt="none", provider="fake", decider="local"))
+    try:
+        assert not hasattr(s, legacy_mem_attr)
+    finally:
+        s.tasks.close()
+
+    dispatch_src = (ROOT / "src" / "freefall" / "server" / "dispatch.py").read_text(encoding="utf-8")
+    for dead_symbol in (
+        "_".join(("_bind", "windows", "field")),
+        "_ordinary_field",
+        "_field_hit",
+        "def " + "_".join(("_plain", "reply")),
+    ):
+        assert dead_symbol not in dispatch_src, f"{dead_symbol} still in dispatch.py"

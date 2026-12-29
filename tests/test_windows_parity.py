@@ -186,8 +186,7 @@ def test_visual_open_only_after_explicit_no_input(error, route, monkeypatch):
 def test_instant_followup_is_private_and_respects_memory(success, monkeypatch):
     async def run():
         s = session(monkeypatch)
-        s.desktop_memory = Mock()
-        s.desktop_memory.context.return_value = ""
+        s._client_memory_enabled = True
         s.emit = s.fresh = s.publish_tasks = s.label = AsyncMock()
         text = "打开飞书"
         task = s.tasks.add(text, activate=True)
@@ -210,7 +209,7 @@ def test_instant_followup_is_private_and_respects_memory(success, monkeypatch):
         prompt = "\n".join(b.private_hints)
         assert text in prompt and "private diagnostic" not in prompt
         assert ("focus_unverified" in prompt) == (not success)
-        s.desktop_memory = None
+        s._client_memory_enabled = False
         assert not s.history
 
     asyncio.run(run())

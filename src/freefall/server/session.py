@@ -743,7 +743,6 @@ class Session:
         # here; it reaches only the planner prompt.
         self.memory = ""
         self._client_memory_enabled: bool | None = None
-        self.desktop_memory = None
         self._fastbrain_task_seq = 0
         self._pending_fastbrain_purge = False
         self._retiring_live_agents: set = set()
@@ -2203,41 +2202,27 @@ class Session:
         return None
 
     @property
-    def direct_live_client(self):
-        return self.owner and self.platform != "windows" and "seed.direct" in self.capabilities
+    def direct_live_client(self) -> bool:
+        return bool(self.owner and "seed.direct" in self.capabilities)
 
     @property
-    def stream_audio_live_client(self):
-        """Whether fast-brain live sessions may stream 20 ms speech frames directly.
-
-        Decoupled from `direct_live_client` (which controls skipping per-step
-        `WireGate` risk scoring): owner-proof-verified Windows WS live sessions
-        enable `stream_audio_live=True` and `semantic_vad_ec` default (matching
-        macOS) while retaining server-side `WireGate` risk checks and deny rules.
-        """
+    def stream_audio_live_client(self) -> bool:
+        """Whether fast-brain live sessions may stream 20 ms speech frames directly."""
         if self.direct_live_client:
             return True
-        return bool(self.owner and self.owner_proof and self.platform == "windows" and "live" in self.capabilities)
+        return bool(self.owner and self.owner_proof and "live" in self.capabilities)
 
     @property
-    def windows_direct_ws_drive_client(self) -> bool:
-        """Owner-proof Windows resident WS client in Drive mode.
-
-        Keeps `direct_live_client` False so server-side `WireGate` risk checks and deny
-        rules stay enforced, while delegating Drive-mode local 64x64 ROI mutation and
-        cross-resolution `frame.inspect` checks to the native Windows `FinalReviewGate`.
-        """
-        return bool(self.owner and self.owner_proof and self.platform == "windows" and self.mode == "drive")
+    def direct_ws_drive_client(self) -> bool:
+        """Direct live client or owner-proof resident WS client in Drive mode."""
+        return bool(self.direct_live_client or (self.owner and self.owner_proof and self.mode == "drive"))
 
     @property
-    def windows_dialogue_confirm_client(self) -> bool:
-        """Canonical gate for Windows client-side Gate 4 Dialogue Consent handoff.
-
-        Requires BOTH `windows_direct_ws_drive_client` and explicit `"input.local_confirm"`
-        capability so older/non-Gate-4 clients and Background sessions keep
-        server-side `confirm.request` enforcement.
-        """
-        return self.windows_direct_ws_drive_client and "input.local_confirm" in self.capabilities
+    def dialogue_confirm_client(self) -> bool:
+        """Canonical gate for client-side Gate 4 Dialogue Consent handoff."""
+        return bool(
+            self.direct_live_client or (self.direct_ws_drive_client and "input.local_confirm" in self.capabilities)
+        )
 
     def _build_provider(self, spec: str, cfg):
         import inspect
@@ -2509,8 +2494,6 @@ class Session:
         safe_title = redact_memory_text(title.strip(), limit=200).strip()
         if not safe_title or "[redacted" in safe_title:
             return
-        if self.memory_on and self.desktop_memory is not None and outcome == "done":
-            await self._record_desktop_memory(safe_title)
         self._fastbrain_task_seq += 1
         task_id = f"fb_{self._fastbrain_task_seq}"
         await self.emit("task.updated", task_id=task_id, state="active", title=safe_title, origin="user")
@@ -2524,25 +2507,7 @@ class Session:
     def memory_on(self):
         if self._client_memory_enabled is not None:
             return self._client_memory_enabled
-        # A newly enabled Windows store can still be empty on the first voice turn.
-        return bool(self.memory) or self.desktop_memory is not None
-
-    async def _record_desktop_memory(self, title: str) -> None:
-        dm = self.desktop_memory
-        if dm is None or not self.memory_on:
-            return
-
-        def _write() -> str:
-            dm.record(title)
-            return dm.context()
-
-        try:
-            ctx = await asyncio.to_thread(_write)
-        except (OSError, ValueError):
-            _log.warning("desktop_memory_write_failed")
-        else:
-            if self.desktop_memory is dm and self.memory_on:
-                self.memory = ctx
+        return bool(self.memory)
 
     def mark_user_task(self, task):
         self.user_tasks.add(task.id)
@@ -3270,8 +3235,6 @@ class Session:
                         else f"not finished ({result.status})"
                     )
             self.remember(t, outcome)
-            if self.desktop_memory is not None and result.status == "done" and t.id in self.user_tasks:
-                await self._record_desktop_memory(t.title)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
@@ -3541,8 +3504,6 @@ class Session:
         if self.platform == "windows":
             outcome = "done" if status == "done" else f"not finished ({status}); {reason}"
             self.remember(t, outcome)
-            if self.desktop_memory is not None and status == "done" and t.id in self.user_tasks:
-                await self._record_desktop_memory(t.title)
         self.tasks.done(t.id)
         self.current = None
         self.finishing_job = asyncio.current_task()
@@ -3562,8 +3523,8 @@ class Session:
             log("Could not record instant command timings")
 
     # ------------------------------------------------------------- live mode
-    def _make_macos_audio_gate(self, settings):
-        """Construct macOS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
+    def _make_live_audio_gate(self, settings):
+        """Construct fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
         from freefall.audio.silero import SileroDetector
         from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 
@@ -3571,30 +3532,6 @@ class Session:
         if not detector.available or detector.backend != "firered":
             _log.warning(
                 "session_firered_vad_unavailable session_id=%s mode=%s reason=%s",
-                self.id,
-                getattr(self.mode, "value", self.mode),
-                detector.reason or detector.backend,
-            )
-            raise LiveStartError(
-                f"本地 FireRedVAD 语音检测未就绪（已禁止降级）：{detector.reason or '缺少模型或运行时'}。"
-                "请检查安装包或前往「设置 → 语音」重新准备语音模型。"
-            )
-        return AudioGate(
-            detector=detector,
-            profile=settings,
-            allow_fallback=False,
-            max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS,
-        )
-
-    def _make_windows_audio_gate(self, settings):
-        """Construct Windows WS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
-        from freefall.audio.silero import SileroDetector
-        from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
-
-        detector = SileroDetector(require_firered=True)
-        if not detector.available or detector.backend != "firered":
-            _log.warning(
-                "session_windows_firered_vad_unavailable session_id=%s mode=%s reason=%s",
                 self.id,
                 getattr(self.mode, "value", self.mode),
                 detector.reason or detector.backend,
@@ -3793,7 +3730,7 @@ class Session:
                         if loaded:
                             profile, encoder = loaded
                             speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
-                        gate = await asyncio.to_thread(self._make_macos_audio_gate, settings)
+                        gate = await asyncio.to_thread(self._make_live_audio_gate, settings)
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
@@ -3839,7 +3776,7 @@ class Session:
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         speaker_lock = _windows_lock(self.voice_session_id, loaded)
-                        gate = await asyncio.to_thread(self._make_windows_audio_gate, settings)
+                        gate = await asyncio.to_thread(self._make_live_audio_gate, settings)
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
@@ -4007,7 +3944,7 @@ class Session:
                             mic_uid=mic.mic_uid,
                         )
                         if loaded or mic.calibrated or mic.sensitivity_mode != "auto":
-                            gate = await asyncio.to_thread(self._make_windows_audio_gate, settings)
+                            gate = await asyncio.to_thread(self._make_live_audio_gate, settings)
                             candidate_agent.windows_filter = WindowsStreamFilter(
                                 gate, _windows_lock(self.voice_session_id, loaded)
                             )

@@ -3074,7 +3074,9 @@ class QwenDirectLiveAgent:
             return False
         if self._opened:
             await self._confirm_latched_windows_open()
-        app_name = self.s.state.get("frontmost_app") if isinstance(self.s.state.get("frontmost_app"), str) else None
+        st0 = getattr(self.s, "state", None)
+        raw_front_app = st0.get("frontmost_app") if isinstance(st0, dict) else None
+        app_name = raw_front_app if isinstance(raw_front_app, str) else None
         intent, match_ms = match_fast_lane(
             cleaned,
             mode=self.s.mode,
@@ -3172,7 +3174,7 @@ class QwenDirectLiveAgent:
             readonly_mode=True if (readonly or any(dec.wire_readonly_mode for dec in ro_decisions)) else None,
             sensitive_intent=True if (not readonly and is_sensitive_intent(cleaned)) else None,
             confirm_handoff=True
-            if (self.s.direct_live_client or getattr(self.s, "windows_dialogue_confirm_client", False))
+            if (self.s.direct_live_client or getattr(self.s, "dialogue_confirm_client", False))
             else None,
         )
         step.target_valid = lambda: (
@@ -3188,7 +3190,8 @@ class QwenDirectLiveAgent:
         began_ai_cmds: list[Command] = []
         pre_open_state_t = float(getattr(self.s, "state_t", 0.0) or 0.0)
         pre_open_state_seq = int(getattr(self.s, "state_seq", 0) or 0)
-        raw_pre_bundle = self.s.state.get("frontmost_bundle")
+        st_fast = getattr(self.s, "state", None)
+        raw_pre_bundle = st_fast.get("frontmost_bundle") if isinstance(st_fast, dict) else None
         pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
         for cmd in planned.commands:
             if self._begin_ai_pointer_move(cmd.verb, cmd.args, raw_frame):
@@ -7063,14 +7066,16 @@ class QwenDirectLiveAgent:
             # Background keeps focus elsewhere. The client binds the opened app.
             return True
         name, bundle = self._opened
+        state_dict = getattr(self.s, "state", None)
+        state_map = state_dict if isinstance(state_dict, dict) else {}
         if self._opened_windows_wire is not None:
             w = self._opened_windows_wire
             if w.get("lost") or getattr(self.s, "frames_held", None) is not None:
                 return False
             wire_bundle = w.get("bundle")
             wire_app = w.get("app")
-            cur_bundle_raw = self.s.state.get("frontmost_bundle")
-            cur_app_raw = self.s.state.get("frontmost_app")
+            cur_bundle_raw = state_map.get("frontmost_bundle")
+            cur_app_raw = state_map.get("frontmost_app")
             cur_bundle = cur_bundle_raw if isinstance(cur_bundle_raw, str) and cur_bundle_raw else None
             cur_app = cur_app_raw if isinstance(cur_app_raw, str) and cur_app_raw else None
             if isinstance(wire_bundle, str) and wire_bundle:
@@ -7098,8 +7103,8 @@ class QwenDirectLiveAgent:
             w["needs_ax_verify"] = True
             return True
         if bundle:
-            return self.s.state.get("frontmost_bundle") == bundle
-        front = self.s.state.get("frontmost_app")
+            return state_map.get("frontmost_bundle") == bundle
+        front = state_map.get("frontmost_app")
         return isinstance(front, str) and front.casefold() == name.casefold()
 
     async def _confirm_latched_windows_open(self) -> None:
@@ -7122,8 +7127,10 @@ class QwenDirectLiveAgent:
             w["needs_ax_verify"] = False
             return
         if (reply or {}).get("open_state") == "foreground":
-            cur_bundle = self.s.state.get("frontmost_bundle")
-            cur_app = self.s.state.get("frontmost_app")
+            st_cur = getattr(self.s, "state", None)
+            st_map = st_cur if isinstance(st_cur, dict) else {}
+            cur_bundle = st_map.get("frontmost_bundle")
+            cur_app = st_map.get("frontmost_app")
             still_same = (
                 getattr(self.s, "frames_held", None) is None
                 and (
@@ -7204,8 +7211,10 @@ class QwenDirectLiveAgent:
         wire_bundle: str | None = None
         wire_app: str | None = None
         if post_arrived:
-            wire_bundle_raw = self.s.state.get("frontmost_bundle")
-            wire_app_raw = self.s.state.get("frontmost_app")
+            st_post = getattr(self.s, "state", None)
+            st_post_map = st_post if isinstance(st_post, dict) else {}
+            wire_bundle_raw = st_post_map.get("frontmost_bundle")
+            wire_app_raw = st_post_map.get("frontmost_app")
             wire_bundle = wire_bundle_raw if isinstance(wire_bundle_raw, str) and wire_bundle_raw else None
             wire_app = wire_app_raw if isinstance(wire_app_raw, str) and wire_app_raw else None
             if wire_bundle is None and wire_app is None:
@@ -7871,7 +7880,7 @@ class QwenDirectLiveAgent:
                     True
                     if (
                         confirm_token is None
-                        and (self.s.direct_live_client or getattr(self.s, "windows_dialogue_confirm_client", False))
+                        and (self.s.direct_live_client or getattr(self.s, "dialogue_confirm_client", False))
                     )
                     else None
                 ),
@@ -7911,7 +7920,8 @@ class QwenDirectLiveAgent:
             self._awaiting_action_effect = True
             pre_open_state_t = float(getattr(self.s, "state_t", 0.0) or 0.0)
             pre_open_state_seq = int(getattr(self.s, "state_seq", 0) or 0)
-            raw_pre_bundle = self.s.state.get("frontmost_bundle")
+            st_pre = getattr(self.s, "state", None)
+            raw_pre_bundle = st_pre.get("frontmost_bundle") if isinstance(st_pre, dict) else None
             pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
             try:
                 began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)

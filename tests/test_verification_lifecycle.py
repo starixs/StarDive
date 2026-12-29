@@ -520,10 +520,7 @@ def test_background_mode_type_without_ax_still_warns_even_on_changed_frame(monke
 
 def test_windows_open_slow_launch_over_1_5s_passes_extended_budget_to_verify(monkeypatch):
     """Windows `open` taking 1.65s (> 1.5s heartbeat_s) must pass `open_obs_s` (4.0s) into `_verify_windows_open`."""
-    from freefall.server import windows_click
-
     brain_host.as_brain_host(monkeypatch, "windows")
-    monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
     desktop = _jpeg(640, 400, (240, 240, 240))
     notepad = _jpeg(640, 400, (40, 100, 220))
 

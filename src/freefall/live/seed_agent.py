@@ -307,7 +307,8 @@ class SeedAction:
             resolved_t = float(getattr(s, "state_t", 0.0) or 0.0) if pre_state_t is None else pre_state_t
             resolved_seq = int(getattr(s, "state_seq", 0) or 0) if pre_state_seq is None else pre_state_seq
             if pre_bundle is _UNSET:
-                raw_pre = s.state.get("frontmost_bundle")
+                st_pre = getattr(s, "state", None)
+                raw_pre = st_pre.get("frontmost_bundle") if isinstance(st_pre, dict) else None
                 resolved_pre_bundle = raw_pre if isinstance(raw_pre, str) and raw_pre else None
             else:
                 resolved_pre_bundle = pre_bundle if isinstance(pre_bundle, str) and pre_bundle else None
@@ -1799,8 +1800,10 @@ class SeedRealtimeAgent(LiveAgent):
             if getattr(self.s, "frames_held", None) is not None:
                 return False
             if _post_state_arrived():
-                cb_raw = self.s.state.get("frontmost_bundle")
-                ca_raw = self.s.state.get("frontmost_app")
+                st_cur = getattr(self.s, "state", None)
+                st_map = st_cur if isinstance(st_cur, dict) else {}
+                cb_raw = st_map.get("frontmost_bundle")
+                ca_raw = st_map.get("frontmost_app")
                 cb = cb_raw if isinstance(cb_raw, str) and cb_raw else None
                 ca = ca_raw if isinstance(ca_raw, str) and ca_raw else None
                 if cb is None and ca is None:
@@ -1816,8 +1819,10 @@ class SeedRealtimeAgent(LiveAgent):
 
         if not _post_state_arrived():
             return False
-        cb_raw = self.s.state.get("frontmost_bundle")
-        ca_raw = self.s.state.get("frontmost_app")
+        st_cur = getattr(self.s, "state", None)
+        st_map = st_cur if isinstance(st_cur, dict) else {}
+        cb_raw = st_map.get("frontmost_bundle")
+        ca_raw = st_map.get("frontmost_app")
         cb = cb_raw if isinstance(cb_raw, str) and cb_raw else None
         ca = ca_raw if isinstance(ca_raw, str) and ca_raw else None
         if ca is not None:
@@ -1852,13 +1857,15 @@ class SeedRealtimeAgent(LiveAgent):
             return "open " + quote(name), None
         if self._opening is not None:
             app, bundle = self._opening
-            front = self.s.state.get("frontmost_app")
+            st_open = getattr(self.s, "state", None)
+            st_open_map = st_open if isinstance(st_open, dict) else {}
+            front = st_open_map.get("frontmost_app")
             if self._opening_windows_wire is not None and windows_desktop_open(self.s):
                 matched = await self._verify_windows_opening(app, self._opening_windows_wire)
                 if not action.valid():
                     return None, "stale_view"
             elif bundle:
-                matched = self.s.state.get("frontmost_bundle") == bundle
+                matched = st_open_map.get("frontmost_bundle") == bundle
             else:
                 matched = isinstance(front, str) and front.casefold() == app.casefold().removesuffix(".app")
             if not matched:
