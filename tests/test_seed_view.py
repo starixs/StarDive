@@ -37,8 +37,8 @@ def decode(view):
 
 
 def test_visible_change_is_only_a_comparison_of_shared_pixels():
-    before = encode_view(capture(), DISPLAYS, private=True)
-    after = encode_view(capture(background="#10df22"), DISPLAYS, private=True)
+    before = encode_view(capture(), DISPLAYS)
+    after = encode_view(capture(background="#10df22"), DISPLAYS)
     assert visible_change(before, before) == {"changed_percent": 0}
     change = visible_change(before, after)
     assert 75 < change["changed_percent"] < 95
@@ -46,14 +46,13 @@ def test_visible_change_is_only_a_comparison_of_shared_pixels():
     assert green > 200 and red < 50 and blue < 50
     assert majority_rgb(base64.b64decode(after.image)) == [red, green, blue]
     assert majority_rgb(b"invalid") is None
-    assert not visible_change(before, replace(after, context_only=True))
     assert not visible_change(before, replace(after, image="not-a-jpeg"))
-    assert not visible_change(before, encode_view(capture((320, 240)), DISPLAYS, private=True))
+    assert not visible_change(before, encode_view(capture((320, 240)), DISPLAYS))
 
 
 def test_shared_screen_has_only_desktop_pixels():
     frame = capture((1920, 1080))
-    view = encode_view(frame, DISPLAYS, private=False)
+    view = encode_view(frame, DISPLAYS)
     assert view.frame_id == "frame_17"
     with decode(view) as image:
         assert image.format == "JPEG"
@@ -62,19 +61,18 @@ def test_shared_screen_has_only_desktop_pixels():
         assert image.getpixel((view.width - 1, view.height - 1))[0] > 190
 
 
-def test_private_has_no_layout_labels_pointer_or_client_clock():
+def test_view_has_no_layout_labels_pointer_or_client_clock():
     f = capture()
-    expected = encode_view(f, {}, private=True)
+    expected = encode_view(f, {})
     f.label = "OTHER APP"
     f.meta.update(display=9, client_ts=3981234567, pointer=[999, 999], title="SECRET")
-    assert encode_view(f, DISPLAYS, private=True).image == expected.image
-    assert encode_view(f, DISPLAYS, private=False).image == expected.image
+    assert encode_view(f, DISPLAYS).image == expected.image
 
 
 def test_scaled_crop_maps_to_source_jpeg():
     f = capture((1440, 1800))
     f.meta["region"] = [-1000, 0, 720, 900]
-    view = encode_view(f, DISPLAYS, private=True)
+    view = encode_view(f, DISPLAYS)
     assert (view.width, view.height) == (720, 900)
     assert view.to_source(120, 300) == (241, 601)
     assert view.to_source(719, 899) == (1439, 1799)
@@ -85,7 +83,7 @@ def test_scaled_crop_maps_to_source_jpeg():
 
 @pytest.mark.parametrize("size", [(1, 1), (1, 60000), (60000, 1)])
 def test_narrow_frames_have_bounded_output_and_no_clickable_padding(size):
-    view = encode_view(capture(size), DISPLAYS, private=False)
+    view = encode_view(capture(size), DISPLAYS)
     with decode(view) as image:
         assert min(image.size) <= 720 and max(image.size) <= 2560
         assert image.size == (view.width, view.height)
@@ -96,7 +94,7 @@ def test_narrow_frames_have_bounded_output_and_no_clickable_padding(size):
 
 def test_heartbeat_and_mutable_capture_metadata():
     f = capture()
-    view = encode_view(f, DISPLAYS, private=False)
+    view = encode_view(f, DISPLAYS)
     assert view.to_source(799, 499) == (799, 499)
     assert view.matches(f)
     assert view.matches(replace(f, seq=18, t=14, changed=False, meta=dict(f.meta, captured=13)))
@@ -109,7 +107,7 @@ def test_heartbeat_and_mutable_capture_metadata():
     f.meta["region"][0] += 1
     assert not view.matches(f)
     f.display = DisplayGeometry(7, -1440, -100, 1440, 900)
-    local = encode_view(f, {}, private=False)
+    local = encode_view(f, {})
     f.display.x = 0
     assert not local.matches(f)
 
@@ -131,17 +129,16 @@ def test_heartbeat_and_mutable_capture_metadata():
 )
 def test_invalid_frame(changes):
     with pytest.raises(ValueError):
-        encode_view(replace(capture(), **changes), {}, private=False)
+        encode_view(replace(capture(), **changes), {})
 
 
 def test_cursor_never_changes_action_pixels():
     f = capture((1440, 1800))
-    for private in (True, False):
-        plain = encode_view(f, DISPLAYS, private=private)
-        other = encode_view(f, DISPLAYS, private=private, cursor=(1440, 0))
-        here = encode_view(f, DISPLAYS, private=private, cursor=(420, 300))
-        assert other.image == plain.image
-        assert here.image == plain.image
+    plain = encode_view(f, DISPLAYS)
+    other = encode_view(f, DISPLAYS, cursor=(1440, 0))
+    here = encode_view(f, DISPLAYS, cursor=(420, 300))
+    assert other.image == plain.image
+    assert here.image == plain.image
 
 
 @pytest.mark.parametrize(
@@ -160,7 +157,7 @@ def test_scaled_lines(line, expected):
     from freefall.commands import parse_line
     from freefall.live.seed_view import source_line
 
-    view = encode_view(capture((1440, 1800)), DISPLAYS, private=True)
+    view = encode_view(capture((1440, 1800)), DISPLAYS)
     cmd = parse_line(line, width=view.width, height=view.height)
     assert source_line(view, cmd) == expected
 
@@ -171,18 +168,18 @@ def test_reused_pixels_keep_distinct_frame_ids_and_cannot_cross_geometry():
     encoder = ViewEncoder()
     a = capture((1600, 900))
     b = replace(a, seq=18, t=13.275)
-    first = encoder.encode(a, DISPLAYS, private=False)
-    second = encoder.encode(b, DISPLAYS, private=False)
+    first = encoder.encode(a, DISPLAYS)
+    second = encoder.encode(b, DISPLAYS)
     assert first.image == second.image
     assert second.frame_id == "frame_18"
-    assert second.image == encode_view(b, DISPLAYS, private=False).image
+    assert second.image == encode_view(b, DISPLAYS).image
     with pytest.raises(ValueError):
-        encoder.encode(replace(b, width=1601), DISPLAYS, private=False)
+        encoder.encode(replace(b, width=1601), DISPLAYS)
 
 
 @pytest.mark.parametrize("width,height", [(1280, 540), (720, 640), (1453, 863), (600, 1300)])
 def test_visual_coordinates_use_the_whole_wire_image_and_only_the_shared_area(width, height):
-    view = encode_view(capture((width, height)), {}, private=False)
+    view = encode_view(capture((width, height)), {})
     with decode(view) as image:
         assert image.size == (view.width, view.height)
     x, y = width * 3 // 4, height // 2
@@ -205,7 +202,7 @@ def test_retina_crop_marker_maps_from_full_canvas_to_capture():
         seq=17,
         meta={"display": 7, "region": [-750, 50, 800, 500], "scale": 2, "windows": 1},
     )
-    view = encode_view(frame, DISPLAYS, private=True)
+    view = encode_view(frame, DISPLAYS)
     with decode(view) as wire:
         # Locate the marker independently of the encoder's coordinate math.
         area = wire.crop((0, 0, wire.width, view.height)).convert("L")
@@ -226,7 +223,7 @@ def test_desktop_grid_hits_retina_marker(y):
     ImageDraw.Draw(image).rectangle((1502, y - 10, 1522, y + 10), fill="white")
     buf = BytesIO()
     image.save(buf, "JPEG")
-    view = encode_view(Frame(buf.getvalue(), *image.size, 1.0, seq=17), {}, private=False)
+    view = encode_view(Frame(buf.getvalue(), *image.size, 1.0, seq=17), {})
     line = view.grid_line(f"click 500 {round(y * 1000 / image.height)}")
     x_hit, y_hit = map(int, line.split()[1:3])
     assert abs(y_hit - y) <= 2 and abs(x_hit - 1512) <= 2

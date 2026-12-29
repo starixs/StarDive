@@ -96,30 +96,6 @@ import FreefallCore
         #expect(session.captureRestart == nil && errors == ["capture_start"])
     }
 
-    @Test func userRefusalStopsPrivateWindowRetriesEvenWhenPreflightStillSaysYes() {
-        var config = SessionConfig()
-        config.captureMode = .app
-        config.targetApp = "FixtureApp"
-        let session = ClientSession(config: config)
-        defer { session.close() }
-        let source = session.newCapturer()
-        session.capturer = source
-        session.watchTargetApp()
-        var errors: [ErrorEvent] = []
-        session.events.error = { errors.append($0) }
-        var interruptions: [ScreenCaptureInterruption] = []
-        session.events.captureInterrupted = { interruptions.append($0) }
-        session.captureStopped(source)
-        let denied = NSError(domain: SCStreamError.errorDomain, code: -3801)
-        session.captureStartFailed(source, error: denied, permitted: true)
-        session.captureStopped(source, error: denied)
-        session.screensWoke()
-        #expect(session.captureRestart == nil && session.captureRestarts == 0)
-        #expect(session.appObservers.isEmpty)
-        #expect(interruptions == [.permission])
-        #expect(errors == [ErrorEvent(code: "capture_start", message: "Check Screen Recording permission")])
-    }
-
     @Test func systemStopSharingIsNotAPermissionFailureAndNeedsAnExplicitReconnect() {
         let session = ClientSession(config: SessionConfig())
         defer { session.close() }
@@ -237,7 +213,7 @@ import FreefallCore
                 #expect(errors.count == (attempt < 6 ? outage - 1 : outage))
             }
             session.cancelCaptureRestart()
-            var frame = LinkedDisplayTests.frame(7)
+            var frame = LocalTestCaptureTests.sampleFrame(7)
             frame.seq = UInt32(outage)
             session.recordFrame(frame)
             #expect(session.lastFrameSeq == frame.seq)
@@ -263,7 +239,6 @@ import FreefallCore
 
     @Test func restartingKeepsTheScreenChosenByThePointerAtSessionStart() {
         var config = SessionConfig()
-        config.captureMode = .screen
         config.sharedDisplayID = nil
         let session = ClientSession(config: config)
         defer { session.close() }
@@ -275,18 +250,6 @@ import FreefallCore
 
         let afterWake = session.configCapture { 8 }
         #expect(afterWake.displayID == 7)
-    }
-
-    @Test func aLinkedDisplayNeverFallsBackToSingleDisplayRecovery() {
-        var config = SessionConfig()
-        config.sharedDisplayID = 7
-        config.linkedDisplays = LinkedDisplayTests.selection
-        let session = ClientSession(config: config)
-        defer { session.close() }
-        let c = session.newCapturer()
-        session.capturer = c
-        session.captureStopped(c)
-        #expect(session.captureRestart == nil && session.captureRestarts == 0)
     }
 
     @Test func stoppingTheSourceDuringBackoffPreventsItsRestart() throws {
@@ -326,7 +289,6 @@ import FreefallCore
     /// must be dropped without tearing down the session or forcing display review.
     @Test func inFlightFrameDuringLidCloseDoesNotEndSingleDisplaySharing() async throws {
         var config = SessionConfig()
-        config.captureMode = .screen
         config.sharedDisplayID = 7
         config.inputTap = false
         let session = ClientSession(config: config)
@@ -341,7 +303,7 @@ import FreefallCore
         let c = session.newCapturer()
         session.capturer = c
         session.capturing = true
-        let frame = LinkedDisplayTests.frame(7)
+        let frame = LocalTestCaptureTests.sampleFrame(7)
 
         // 1. All displays asleep / mid-reconfiguration (`inventory()` returns `nil`).
         c.onFrame(frame)

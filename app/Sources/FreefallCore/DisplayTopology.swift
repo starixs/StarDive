@@ -72,53 +72,8 @@ public struct DisplayTopology: Equatable, Sendable {
 
   public var geometries: [DisplayGeometry] { sources.compactMap { members[$0]?.geometry } }
 
-  /// A newly mirrored copy must not silently turn into a second capture grant.
+  /// Active mirror group for a source display.
   public func group(_ root: UInt32) -> [UInt32: ScreenEndpoint] {
     members.filter { roots[$0.key] == root }
   }
-}
-
-public struct ScreenLease: Hashable, Sendable {
-  public let source: UInt32
-  public let epoch: UInt64
-  // A numeric sequence may restart on a fresh controller or diverge across
-  // copies. Never admit a callback solely by matching its display and counter.
-  public let issuance = UUID()
-  fileprivate init(source: UInt32, epoch: UInt64) {
-    self.source = source
-    self.epoch = epoch
-  }
-}
-
-/// A producer takes its lease at capture. Reject it again at dispatch (and at
-/// each fragment boundary). Notification loss requires retiring all leases.
-public struct CaptureEpochs: Sendable {
-  private var counter: UInt64 = 0
-  private var live: [UInt32: ScreenLease] = [:]
-  private var topology: DisplayTopology?
-  private var grants: [UInt32: String] = [:]
-  public init() {}
-  public mutating func update(
-    _ next: DisplayTopology?, grants requested: [UInt32: String], invalidateAll: Bool = false
-  ) {
-    var fresh: [UInt32: ScreenLease] = [:]
-    for id in next?.sources ?? [] {
-      guard let token = requested[id], !token.isEmpty else { continue }
-      let same =
-        token == grants[id] && next?.generation == topology?.generation &&
-        next?.group(id) == topology?.group(id)
-      if !invalidateAll, same, let old = live[id] {
-        fresh[id] = old
-      } else {
-        counter &+= 1
-        fresh[id] = ScreenLease(source: id, epoch: counter)
-      }
-    }
-    topology = next
-    grants = requested
-    live = fresh
-  }
-  public func matches(_ layout: DisplayTopology) -> Bool { topology == layout }
-  public func issue(_ source: UInt32) -> ScreenLease? { live[source] }
-  public func admits(_ job: ScreenLease) -> Bool { live[job.source] == job }
 }

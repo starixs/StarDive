@@ -22,7 +22,6 @@ import Testing
         var config = SessionConfig()
         config.mode = mode
         config.recordInputOnly = true
-        config.captureMode = .screen
         config.captureEnabled = false
         config.inputTap = false
         let client = ClientSession(config: config)

@@ -15,7 +15,6 @@ from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.live.resolve import Resolver
 from freefall.live.seed_agent import SeedRealtimeAgent
 from freefall.live.seed_realtime import SeedRealtimeBackend
-from freefall.server import windows_ui
 from freefall.server.session import Session
 from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
 from freefall.types import Frame
@@ -588,105 +587,6 @@ def test_qwen_pause_preserves_queued_text_and_retiring_submit_text_falls_back():
             assert started_fallback == ["微信"]
             gate.set()
         finally:
-            await s.close()
-
-    asyncio.run(run())
-
-
-def test_windows_ui_live_audio_toggles_pause_without_dropping_live_state(monkeypatch):
-    async def run():
-        gate = asyncio.Event()
-        started = asyncio.Event()
-        adapter = _MultiStepQwenAdapter(gate, started)
-        s, ws, agent = _make_qwen_session(adapter)
-        s.desktop = windows_ui
-        await agent.start()
-        emitted: list[tuple[str, dict]] = []
-        monkeypatch.setattr(windows_ui, "send", lambda ev, **data: emitted.append((ev, data)))
-        monkeypatch.setattr(windows_ui, "_session", s)
-        monkeypatch.setenv("STARDIVE_LIVE", "1")
-        try:
-            agent._queue.put_nowait(("utterance", (bytes(640), False)))
-            await asyncio.wait_for(started.wait(), 2)
-
-            await windows_ui._set_live_audio(s, False)
-            assert agent.audio_paused is True
-            assert s.live is agent
-            assert ("live", {"kind": "audio_paused", "paused": True}) in emitted
-            # Must NOT emit live.state(on=False) on Windows bridge (which would close client.stdin).
-            assert not any(e["type"] == "live.state" for e in ws.events)
-
-            # Fast resume then mute again -> task completes while muted -> cleanly emits ended(muted).
-            await windows_ui._set_live_audio(s, True)
-            assert agent.audio_paused is False
-            assert ("live", {"kind": "audio_paused", "paused": False}) in emitted
-
-            await windows_ui._set_live_audio(s, False)
-            gate.set()
-            async with asyncio.timeout(3):
-                while s.live is not None:
-                    await asyncio.sleep(0)
-            assert ("live", {"kind": "ended", "reason": "muted"}) in emitted
-        finally:
-            monkeypatch.setattr(windows_ui, "_session", None)
-            monkeypatch.setattr(windows_ui, "_paused_live_spec", None)
-            monkeypatch.setattr(windows_ui, "_windows_muted_with_task", False)
-            await s.close()
-
-    asyncio.run(run())
-
-
-def test_windows_ui_idle_mute_ends_cleanly_and_failed_resume_keeps_task(monkeypatch, capsys):
-    def read_sdui() -> list[dict]:
-        out = capsys.readouterr().out
-        return [json.loads(line[5:]) for line in out.splitlines() if line.startswith("SDUI ")]
-
-    async def run():
-        # 1) Idle mute closes live immediately and emits ended(muted) (no 300s leak).
-        gate = asyncio.Event()
-        started = asyncio.Event()
-        adapter = _MultiStepQwenAdapter(gate, started)
-        s, _, agent = _make_qwen_session(adapter)
-        s.desktop = windows_ui
-        await agent.start()
-        monkeypatch.setattr(windows_ui, "_session", s)
-        monkeypatch.setenv("STARDIVE_LIVE", "1")
-        try:
-            await windows_ui._set_live_audio(s, False)
-            assert s.live is None
-            assert {"event": "live", "kind": "ended", "reason": "muted"} in read_sdui()
-
-            # 2) Failed resume after detached pause suppresses fatal live_off and keeps running job alive.
-            release = asyncio.Event()
-            s.job = asyncio.create_task(release.wait())
-            monkeypatch.setattr(windows_ui, "_paused_live_spec", "qwen-direct:qwen3.8-omni-flash-realtime")
-            monkeypatch.setattr(windows_ui, "_windows_muted_with_task", True)
-
-            async def fail_start(spec, speak=False):
-                # Emulating Session.live_start emitting live.state(on=False) on failure:
-                windows_ui.send("live", kind="state", on=False, error="auth failed")
-                raise RuntimeError("auth failed")
-
-            s.live_start = fail_start
-            read_sdui()
-            await windows_ui._set_live_audio(s, True)
-            events = read_sdui()
-            assert not s.job.cancelled()
-            assert not any(m.get("event") == "live" and m.get("kind") == "state" for m in events)
-            assert any(
-                m.get("event") == "live"
-                and m.get("kind") == "audio_paused"
-                and m.get("paused") is True
-                and m.get("error")
-                for m in events
-            )
-            assert windows_ui._paused_live_spec == "qwen-direct:qwen3.8-omni-flash-realtime"
-            release.set()
-            await s.job
-        finally:
-            monkeypatch.setattr(windows_ui, "_session", None)
-            monkeypatch.setattr(windows_ui, "_paused_live_spec", None)
-            monkeypatch.setattr(windows_ui, "_windows_muted_with_task", False)
             await s.close()
 
     asyncio.run(run())

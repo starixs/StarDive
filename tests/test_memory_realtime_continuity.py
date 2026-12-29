@@ -71,7 +71,7 @@ def test_seed_realtime_agent_receives_live_context(tmp_path):
             self.response_id = ""
 
     async def run():
-        async with client("background", platform="macos", target_app="Mail") as (ws, s):
+        async with client("background", platform="macos") as (ws, s):
             s.cfg.data_dir = str(tmp_path)
             AppNotes.in_data_dir(tmp_path).add("Mail", "Use Chinese greeting")
             await send(ws, "memory.set", text="Stated preferences: 我习惯简洁回答")

@@ -148,7 +148,7 @@ def test_readme_contrib_rocks_cache_buster_tracks_release_version(tmp_path):
     pattern = re.compile(
         r"https://contrib\.rocks/image\?repo=starixs/StarDive[^\"'\s]*&v=(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)"
     )
-    for name in ("README.md", "README.en.md"):
+    for name in ("README.md", "README.zh-CN.md"):
         matches = pattern.findall((ROOT / name).read_text(encoding="utf-8"))
         assert matches and all(v == VERSION or v.startswith(f"{VERSION}-") for v in matches), (name, matches)
 
@@ -194,7 +194,7 @@ def test_windows_desktop_version_tracks_independently_from_mainline(tmp_path):
         "clients/windows-app/src-tauri/Cargo.lock",
         "windows-ui/Setup.nsi",
         "README.md",
-        "README.en.md",
+        "README.zh-CN.md",
         "DOUBAO.zh-CN.md",
         "docs/llms.txt",
     ]
@@ -237,7 +237,7 @@ def test_windows_desktop_version_tracks_independently_from_mainline(tmp_path):
     )
     assert '!define CAPTION_VERSION "0.0.30.0"' in (tmp_path / "windows-ui/Setup.nsi").read_text(encoding="utf-8")
     assert "releases/tag/vwindows-0.0.30" in (tmp_path / "README.md").read_text(encoding="utf-8")
-    assert "releases/tag/vwindows-0.0.30" in (tmp_path / "README.en.md").read_text(encoding="utf-8")
+    assert "releases/tag/vwindows-0.0.30" in (tmp_path / "README.zh-CN.md").read_text(encoding="utf-8")
     lock2 = tomllib.loads((tmp_path / "clients/windows-app/src-tauri/Cargo.lock").read_text(encoding="utf-8"))
     assert [p["version"] for p in lock2["package"] if p.get("name") == "stardive-desktop"] == ["0.0.30"]
     assert all(

@@ -812,7 +812,7 @@ def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     line = f"{url} ok, {status}"
     if cleartext_remote(url):
         line += " (WARNING: ws:// to another host sends app frames unencrypted; use wss:// or an SSH tunnel)"
-    return line + ". Frames flow only from a client with a target app.", None
+    return line + ". Pointer lane is inactive in single-screen sessions.", None
 
 
 LOCAL_STT_START = (
@@ -2346,12 +2346,7 @@ def cmd_serve(args):
     for note in serve_notes(cfg):
         print(f"note: {note}", flush=True)
     if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-        if sys.platform == "win32" and os.environ.get("STARDIVE_DESKTOP_UI") == "1":
-            from .server import windows_ui
-
-            windows_ui.start()
-        else:
-            exit_with_app()
+        exit_with_app()
     from .audio import local_speech
 
     if local_speech.is_local(cfg.stt):
@@ -2363,8 +2358,7 @@ def cmd_serve(args):
 
         try:
             print(
-                f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} "
-                "(used only by clients with a target app)",
+                f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} (inactive in single-screen mode)",
                 flush=True,
             )
         except PointerError as exc:

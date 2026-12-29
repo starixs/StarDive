@@ -182,7 +182,7 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
         touched.append(WINDOWS_CARGO_LOCK_REL)
 
     # Bilingual docs checked by tests/test_site_facts.py.
-    for doc_rel in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
+    for doc_rel in ("README.md", "README.zh-CN.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
         doc_path = root / doc_rel
         if not doc_path.is_file():
             continue
@@ -221,7 +221,7 @@ def bump_windows(version: str, root: Path = ROOT) -> list[str]:
         _replace_once(nsi, r'!define CAPTION_VERSION "[^"]+"', f'!define CAPTION_VERSION "{version}.0"')
         touched.append(WINDOWS_NSI_REL)
 
-    for doc_rel in ("README.md", "README.en.md"):
+    for doc_rel in ("README.md", "README.zh-CN.md"):
         doc_path = root / doc_rel
         if not doc_path.is_file():
             continue
@@ -325,7 +325,7 @@ def check_versions(root: Path = ROOT) -> list[str]:
     ):
         problems.append(WINDOWS_NSI_REL)
 
-    for doc_rel in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
+    for doc_rel in ("README.md", "README.zh-CN.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
         doc_path = root / doc_rel
         if not doc_path.is_file():
             continue
@@ -333,7 +333,7 @@ def check_versions(root: Path = ROOT) -> list[str]:
         if ver not in doc_text:
             problems.append(doc_rel)
             continue
-        if doc_rel in ("README.md", "README.en.md"):
+        if doc_rel in ("README.md", "README.zh-CN.md"):
             badges = re.findall(r"Release[- ]v(\d+\.\d+\.\d+)", doc_text)
             if badges and any(b != ver for b in badges):
                 problems.append(doc_rel)

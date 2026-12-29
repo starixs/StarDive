@@ -1,7 +1,7 @@
 import Foundation
 
 /// Pure logic and data types for Raixis account authentication (`raixis:*` provider).
-/// Raixis is optional for source builds and required for official releases.
+/// Raixis account authentication is used exclusively by official releases.
 public enum RaixisAccount {
     public static let providerName = "Raixis"
     public static let testGateway = Bundle.main.object(forInfoDictionaryKey: "StarDiveTestGateway") as? Bool == true
@@ -354,7 +354,8 @@ public enum RaixisAccount {
         var env = BrainLaunch.childEnvironment(
             base: base,
             keys: [:],
-            providerSpec: BrainLaunch.spec(provider: providerName, model: defaultModel)
+            providerSpec: BrainLaunch.spec(provider: providerName, model: defaultModel, edition: .official),
+            edition: .official
         )
         env.removeValue(forKey: "FREEFALL_EXIT_WITH_APP")
         env.removeValue(forKey: "FREEFALL_APP_KEYS")
@@ -386,16 +387,17 @@ public enum RaixisAccount {
         return lower.contains("not signed in") || lower.contains("signed out") || lower.contains("session expired")
     }
 
-    /// Providers shown in the app UI: Raixis only in official builds; optional and listed last in source builds.
+    /// Providers shown in the app UI: Raixis only in official builds; BYOK / local providers only in source builds.
     public static func visibleProviders(edition: AppEdition = .current) -> [BrainLaunch.Provider] {
-        let raixis = BrainLaunch.provider(named: providerName, edition: edition)
-        if isRaixisOnly(edition: edition) { return [raixis] }
-        return BrainLaunch.providers(for: edition).filter { $0.name != providerName } + [raixis]
+        if isRaixisOnly(edition: edition) {
+            return [BrainLaunch.provider(named: providerName, edition: .official)]
+        }
+        return BrainLaunch.providers(for: edition)
     }
 
-    /// Open-source providers (empty in Raixis-only official builds).
+    /// Open-source providers (empty in Raixis-only official builds; excludes Raixis).
     public static func openSourceProviders(edition: AppEdition = .current) -> [BrainLaunch.Provider] {
         if isRaixisOnly(edition: edition) { return [] }
-        return BrainLaunch.providers(for: edition).filter { $0.name != providerName }
+        return BrainLaunch.providers(for: edition)
     }
 }

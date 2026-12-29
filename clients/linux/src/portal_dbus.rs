@@ -6,6 +6,7 @@
 //! portal backend (GNOME, KDE, wlroots, Hyprland) and, for frames, the
 //! `pipewire` feature.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -13,7 +14,7 @@ use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
 use freefall_client_core::plan::{Held, PlannedEvent};
-use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
+use freefall_client_core::privacy::{CapturePlan, TargetBinding};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::proxy::CacheProperties;
@@ -156,9 +157,9 @@ impl Portal {
         Self::session_handle(&r)
     }
 
-    /// Start a screencast (and, for drive mode, remote input in the same
-    /// session). Shows the compositor's picker.
-    pub fn start(mut self, private: bool, remote: bool) -> Result<PortalSession, String> {
+    /// Start a single-screen monitor screencast (and, for drive mode, remote
+    /// input in the same session). Shows the compositor's picker.
+    pub fn start(mut self, remote: bool) -> Result<PortalSession, String> {
         const SC: &str = "org.freedesktop.portal.ScreenCast";
         const RD: &str = "org.freedesktop.portal.RemoteDesktop";
         let session = self.create_session(if remote { RD } else { SC })?;
@@ -185,7 +186,7 @@ impl Portal {
             .and_then(|reply| reply.body().deserialize::<OwnedValue>().ok())
             .and_then(|value| u32::try_from(value).ok());
         let token = self.token();
-        let o = source_options(&token, private, modes);
+        let o = source_options(&token, modes);
         self.request(SC, "SelectSources", &token, &(&handle, o))?;
         let token = self.token();
         let mut o = Options::new();
@@ -193,8 +194,8 @@ impl Portal {
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
-        if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
-            return Err("Private mode needs a window, and a whole screen was picked".into());
+        if stream.source_type.is_some_and(|t| t != portal::SOURCE_MONITOR) {
+            return Err("the portal started a non-monitor stream; only single-screen sharing is supported".into());
         }
         let fd: OwnedFd = self
             .conn
@@ -214,14 +215,15 @@ impl Portal {
             handle: session,
             stream,
             fd: Some(fd),
+            last_frame_size: Cell::new(None),
         })
     }
 }
 
-fn source_options(token: &str, private: bool, cursor_modes: Option<u32>) -> Options<'_> {
+fn source_options(token: &str, cursor_modes: Option<u32>) -> Options<'_> {
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token));
-    o.insert("types", Value::from(portal::source_type(private)));
+    o.insert("types", Value::from(portal::SOURCE_MONITOR));
     o.insert("multiple", Value::from(false));
     if cursor_modes.is_some_and(|m| m & portal::CURSOR_EMBEDDED != 0) {
         o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
@@ -298,6 +300,7 @@ pub struct PortalSession {
     pub stream: Stream,
     /// The PipeWire remote; taken by the frame source.
     pub fd: Option<OwnedFd>,
+    last_frame_size: Cell<Option<[u32; 2]>>,
 }
 
 impl PortalSession {
@@ -350,35 +353,46 @@ pub trait FrameSource {
 pub struct PortalCapture {
     session: Rc<PortalSession>,
     frames: Box<dyn FrameSource>,
-    /// Private mode: the app instance the user picked the window for.
-    target: Option<TargetBinding>,
 }
 
 impl PortalCapture {
-    pub fn new(session: Rc<PortalSession>, frames: Box<dyn FrameSource>, target: Option<TargetBinding>) -> Self {
-        PortalCapture {
-            session,
-            frames,
-            target,
-        }
+    pub fn new(session: Rc<PortalSession>, frames: Box<dyn FrameSource>) -> Self {
+        PortalCapture { session, frames }
     }
 
     fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().ok().flatten().map(|f| [f.width, f.height])
+        match self.frames.latest() {
+            Ok(Some(f)) => {
+                let size = [f.width, f.height];
+                self.session.last_frame_size.set(Some(size));
+                Some(size)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                self.session.last_frame_size.set(None);
+                None
+            }
+        }
     }
 
     fn bounds(&self) -> Option<[f64; 4]> {
-        let b = self.session.stream.bounds(self.frame_size())?;
-        // A window stream is its own display: origin at 0,0.
-        Some(if self.target.is_some() {
-            [0.0, 0.0, b[2], b[3]]
-        } else {
-            b
-        })
+        self.session.stream.bounds(self.frame_size())
     }
 }
 
 impl Capture for PortalCapture {
+    fn selected_display(&self) -> Option<u32> {
+        Some(1)
+    }
+
+    fn verify_display(&self) -> Result<(), String> {
+        if let Err(err) = self.frames.latest() {
+            self.session.last_frame_size.set(None);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
         let Some(b) = self.bounds() else { return Vec::new() };
         let scale = self.frame_size().map(|f| f[0] as f64 / b[2]).unwrap_or(1.0);
@@ -395,16 +409,35 @@ impl Capture for PortalCapture {
         (display == 1).then(|| self.bounds()).flatten()
     }
 
-    fn windows(&self) -> Vec<WindowInfo> {
-        match self.target {
-            Some(t) => portal::private_window(&self.session.stream, t, self.frame_size()),
-            None => Vec::new(),
+    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        if display != 1 {
+            return Err("capture: display outside shared scope".into());
         }
-    }
-
-    fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = self.frames.latest()?.ok_or("no frame from the compositor yet")?;
-        let bounds = self.bounds().ok_or("unknown stream size")?;
+        let f = match self.frames.latest() {
+            Ok(Some(f)) => f,
+            Ok(None) => return Err("no frame from the compositor yet".into()),
+            Err(err) => {
+                self.session.last_frame_size.set(None);
+                return Err(err);
+            }
+        };
+        let frame_size = [f.width, f.height];
+        self.session.last_frame_size.set(Some(frame_size));
+        let bounds = self
+            .session
+            .stream
+            .bounds(Some(frame_size))
+            .ok_or("unknown stream size")?;
+        if !plan.region.iter().all(|v| v.is_finite())
+            || plan.region[2] <= 0.0
+            || plan.region[3] <= 0.0
+            || plan.region[0] < bounds[0]
+            || plan.region[1] < bounds[1]
+            || plan.region[0] + plan.region[2] > bounds[0] + bounds[2]
+            || plan.region[1] + plan.region[3] > bounds[1] + bounds[3]
+        {
+            return Err("capture: region outside shared display".into());
+        }
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         let full = Canvas {
             width: f.width,
@@ -421,18 +454,11 @@ impl Capture for PortalCapture {
         let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], [f.width, f.height]);
         let mut canvas = Canvas::black(r[2].max(1) as u32, r[3].max(1) as u32);
         canvas.paste(&full.rgb, full.width, full.height, -r[0], -r[1], [0, 0, r[2], r[3]]);
-        let owner = match (plan.keep.is_some(), self.target) {
-            (false, _) => None,
-            // The compositor streams only the picked window.
-            (true, Some(t)) if self.session.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
-            (true, _) => return Err("Private mode without a window stream".into()),
-        };
         let canvas = canvas.fit_width(pixels::frame_width());
         Ok(Frame {
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
             height: canvas.height,
-            owner,
         })
     }
 }
@@ -459,16 +485,23 @@ impl RemoteInput {
         let handle = ObjectPath::from(&s.handle);
         let origin = s.stream.position.unwrap_or([0, 0]);
         match op {
-            Op::Motion { x, y } => s.notify(
-                "NotifyPointerMotionAbsolute",
-                &(
-                    &handle,
-                    Options::new(),
-                    s.stream.node,
-                    x - origin[0] as f64,
-                    y - origin[1] as f64,
-                ),
-            ),
+            Op::Motion { x, y } => {
+                let rx = x - origin[0] as f64;
+                let ry = y - origin[1] as f64;
+                if !rx.is_finite() || !ry.is_finite() || rx < 0.0 || ry < 0.0 {
+                    return Err("off_target_window".into());
+                }
+                let Some([_, _, w, h]) = s.stream.bounds(s.last_frame_size.get()) else {
+                    return Err("off_target_window".into());
+                };
+                if rx >= w || ry >= h {
+                    return Err("off_target_window".into());
+                }
+                s.notify(
+                    "NotifyPointerMotionAbsolute",
+                    &(&handle, Options::new(), s.stream.node, rx, ry),
+                )
+            }
             Op::Button { button, press } => s.notify(
                 "NotifyPointerButton",
                 &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
@@ -1010,12 +1043,12 @@ mod tests {
     fn select_sources_only_requests_an_advertised_embedded_cursor() {
         // Missing on ScreenCast v1, hidden only, or hidden and metadata.
         for modes in [None, Some(1), Some(1 | 4)] {
-            let options = source_options("token", true, modes);
+            let options = source_options("token", modes);
             assert!(!options.contains_key("cursor_mode"));
-            assert_eq!(options["types"], Value::from(portal::SOURCE_WINDOW));
+            assert_eq!(options["types"], Value::from(portal::SOURCE_MONITOR));
             assert_eq!(options["multiple"], Value::from(false));
         }
-        let options = source_options("token", false, Some(1 | 2 | 4));
+        let options = source_options("token", Some(1 | 2 | 4));
         assert_eq!(options["cursor_mode"], Value::from(portal::CURSOR_EMBEDDED));
         assert_eq!(options["types"], Value::from(portal::SOURCE_MONITOR));
     }

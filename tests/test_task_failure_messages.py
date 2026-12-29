@@ -146,10 +146,10 @@ def test_timeout_is_logged(capsys):
     "code, hint",
     [
         ("open_not_found", "check app or folder name"),
-        ("off_target_app", "use the shared app"),
+        ("off_target_app", "check the shared screen"),
         ("off_target_window", "check the target window"),
         ("background_focus", "cannot focus in Background"),
-        ("no_target_app", "no target app"),
+        ("no_target_app", "target window unavailable"),
         (None, "step not approved"),
         ("unknown", "command failed or denied"),
     ],

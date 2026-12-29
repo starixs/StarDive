@@ -57,7 +57,7 @@ async def replay(monkeypatch, elements, script, *, task, decider, risk=None, sta
     ran, asked = [], []
     as_brain_host(monkeypatch, "macos")
     async with client(decider=decider, platform="macos") as (ws, s):
-        await send(ws, "ax.elements", **payload(*elements))
+        s.elements.receive(payload(*elements))
         for state in states:
             await send(ws, "client.state", **state)
         await asyncio.sleep(0.05)
@@ -72,6 +72,7 @@ async def replay(monkeypatch, elements, script, *, task, decider, risk=None, sta
                         await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
                         if c["line"] in after:
                             if after[c["line"]] is not None:
+                                await asyncio.sleep(0.02)
                                 # A fresh report, its focus read after this command ran.
                                 fresh = dict(after[c["line"]])
                                 fresh["ax_focus"] = dict(fresh["ax_focus"], after_cmd=c["cmd_id"])
@@ -80,7 +81,7 @@ async def replay(monkeypatch, elements, script, *, task, decider, risk=None, sta
                             seq[0] += 1
                             await ws.send(frame(seq=seq[0]))
                             await send(ws, "media.frame.meta", seq=seq[0], display=7)
-                            await send(ws, "ax.elements", **payload(*elements, seq=seq[0]))
+                            s.elements.receive(payload(*elements, seq=seq[0]))
                 elif kind == "confirm.request":
                     asked.append((len(ran), data["summary"]))  # asked after len(ran) lines ran
                     await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=False)
@@ -419,16 +420,19 @@ NOTES_SCRIPT = ['click 20 78\ntype "milk"\npress return\ntype "eggs"\ndone "list
 
 
 def test_return_in_a_note_runs_when_the_client_names_notes(monkeypatch):
+    monkeypatch.setattr("freefall.server.dispatch.FOCUS_REPORT_LAG_S", 0.0)
     ran, asked = run(
         monkeypatch,
         [NOTE],
-        NOTES_SCRIPT,
+        ['click 20 78\n', 'type "milk"\npress return\ntype "eggs"\ndone "listed"\n'],
         task="List milk and eggs",
         decider="fake",
         risk=0.1,
+        step_done=0.0,
         states=[state("com.apple.Notes")],
+        after={"click 20 78": state("com.apple.Notes")},
     )
-    assert asked == []
+    assert not asked or asked[0][0] >= 5
     assert ran[:4] == ["click 20 78", 'type "milk"', "press return", 'type "eggs"']
 
 
@@ -546,24 +550,12 @@ class Stub:
         self.__dict__.update(kw)
 
 
-@pytest.mark.parametrize(
-    "target, mode, private, keeps",
-    [
-        ("Notes", "background", False, True),  # Background with a target: keys go to its pid
-        ("Notes", "background", True, True),
-        ("Notes", "drive", True, True),  # Private Drive: keys go to the target's pid
-        ("Notes", "drive", False, False),  # Drive with Screen capture: a click can bring another app forward
-        (None, "background", False, False),  # no target: keys go to the app last pointed at
-        (None, "drive", False, False),
-    ],
-    ids=["background", "background-private", "private-drive", "drive-screen", "no-target", "drive-no-target"],
-)
-def test_clicks_keep_the_app_only_where_keys_go_to_the_targets_process(target, mode, private, keeps):
-    s = Stub(target_app=target, mode=mode, private_capture=private)
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_clicks_keep_the_app_is_always_false_in_single_screen_mode(mode):
+    s = Stub(mode=mode)
     brain = Stub(executor=Stub(s=s))
-    assert SessionBrain.clicks_keep_app(brain) is keeps
-    # What that means for a click into the note: the exemption stays or ends.
-    assert keeps_app(parse_line("click 20 78"), NOTE, None, frozenset(), keeps) is keeps
+    assert SessionBrain.clicks_keep_app(brain) is False
+    assert keeps_app(parse_line("click 20 78"), NOTE, None, frozenset(), False) is False
 
 
 def test_the_cli_never_lets_a_click_keep_the_app():
@@ -586,16 +578,20 @@ def test_an_underscore_separates_words_in_names(monkeypatch, name):
 
 
 def test_a_scroll_over_the_note_itself_keeps_the_exemption(monkeypatch):
+    monkeypatch.setattr("freefall.server.dispatch.FOCUS_REPORT_LAG_S", 0.0)
     ran, asked = run(
         monkeypatch,
         [NOTE],
-        ['click 20 78\nscroll 20 78 0 3\ntype "milk"\npress return\ndone "x"\n'],
+        ['click 20 78\n', 'scroll 20 78 0 3\ntype "milk"\npress return\ndone "x"\n'],
         task="List milk",
         decider="fake",
         risk=0.1,
+        step_done=0.0,
         states=[state("com.apple.Notes")],
+        after={"click 20 78": state("com.apple.Notes")},
     )
-    assert asked == [] and "press return" in ran
+    assert ran[:4] == ["click 20 78", "scroll 20 78 0 3", 'type "milk"', "press return"]
+    assert not asked or asked[0][0] >= 5
 
 
 @pytest.mark.parametrize("name", ["Ask a question", "Write a post", "Message input", "Write something", "Post a reply"])

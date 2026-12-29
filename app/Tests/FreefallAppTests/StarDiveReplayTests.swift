@@ -104,6 +104,15 @@ struct StarDiveReplayTests {
             #expect(!state.reviewingReplay && !state.live && state.replay == .idle)
         }
 
+        if edition == .openSource {
+            state.provider = RaixisAccount.providerName
+            #expect(!state.usesRaixis)
+            let ossVoice = labels(settings.voice)
+            #expect(!ossVoice.contains(tr("千问实时语音", "Qwen Live")))
+            #expect(!ossVoice.contains(tr("登录锐识网关", "Sign in to Raixis")))
+            continue
+        }
+
         state.provider = RaixisAccount.providerName
         state.model = RaixisAccount.defaultModel
         state.raixisStatus = .signedIn(.init(email: "", displayName: "", credits: 2, stardiveAvailable: true))
@@ -111,7 +120,7 @@ struct StarDiveReplayTests {
         let hosted = labels(settings.voice)
         #expect(hosted.contains(tr("千问实时语音", "Qwen Live")))
         #expect(hosted.contains(state.liveAudioNote))
-        #expect(hosted.contains(settings.cloudSpeechNote) == (edition == .openSource))
+        #expect(!hosted.contains(settings.cloudSpeechNote))
         state.wantsLive = true
         #expect(state.shownRecipients.contains(Disclosure.raixisStarDiveRecipient))
         #expect(state.disclosureText.contains(tr("阿里云千问", "Alibaba Cloud Qwen")))

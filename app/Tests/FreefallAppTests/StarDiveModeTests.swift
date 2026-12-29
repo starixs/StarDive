@@ -6,27 +6,6 @@ import Testing
 
 @MainActor
 struct StarDiveModeTests {
-    @Test(arguments: ["Local", Bailian.name])
-    func missingSharedTargetEndsStarDive(provider: String) throws {
-        let suite = "StarDiveModeTests.\(UUID().uuidString)"
-        let store = try #require(UserDefaults(suiteName: suite))
-        defer { store.removePersistentDomain(forName: suite) }
-        store.set(provider, forKey: "provider")
-        store.set(LiveProviders.qwenDirect, forKey: "liveProvider")
-        let state = AppState(store: store, edition: .openSource)
-        state.brainIsRunning = { false }
-        state.keyIsSaved = { $0 == Bailian.key }
-        state.captureMode = .screen
-        state.privateApp = ""
-        #expect(state.usesStarDive)
-        state.live = true
-        state.captureMode = .app
-        #expect(state.needsTarget)
-        #expect(!state.live)
-        state.privateApp = "FixtureApp"
-        #expect(!state.live)
-    }
-
     @Test(arguments: [true, false])
     func stardiveKeepsTheDoubaoPlannerAndItsVoicePreferences(realtime: Bool) throws {
         let suite = "StarDiveModeTests.\(UUID().uuidString)"
@@ -87,8 +66,21 @@ func raixisStarDiveFollowsAccountAndRequiresSeparateConsent(edition: AppEdition)
     }
     let state = AppState(store: store, microphones: EmptyAudioInputs(), edition: edition)
     state.brainIsRunning = { false }
+    if edition == .openSource {
+        // Open-source builds exclude Raixis sign-in and migrate legacy Raixis provider away.
+        var cliCalled = false
+        state.runRaixisCLI = { _, _, _ in
+            cliCalled = true
+            return {}
+        }
+        state.refreshRaixisAccount()
+        #expect(!cliCalled)
+        #expect(!state.usesRaixis && !state.hostedStarDive && !state.usesHostedJev)
+        #expect(state.provider != RaixisAccount.providerName)
+        return
+    }
     state.keyIsSaved = { _ in Issue.record("Account route read a local key"); return false }
-    store.set(edition == .openSource, forKey: RaixisAccount.jevPreference)
+    store.set(false, forKey: RaixisAccount.jevPreference)
     func capabilities() -> [String] {
         var config = SessionConfig()
         state.configureLiveCapabilities(&config)
@@ -98,7 +90,7 @@ func raixisStarDiveFollowsAccountAndRequiresSeparateConsent(edition: AppEdition)
     state.raixisStatus = .signedIn(legacy)
     #expect(state.selectedLiveProvider == LiveProviders.raixisRealtime)
     #expect(!capabilities().contains("seed.direct"))
-    #expect(capabilities().contains("seed.jev") == (edition == .openSource))
+    #expect(!capabilities().contains("seed.jev"))
     state.consent.accept(state.recipients(includeLive: true) + ["Alibaba Cloud"])
     let data = Data(#"{"ok":true,"authenticated":true,"credits":2,"jev_available":true,"realtime_available":true,"realtime_models":["qwen3.8-omni-flash-realtime"]}"#.utf8)
     var changes = 0

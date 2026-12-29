@@ -1,9 +1,8 @@
 //! xdg-desktop-portal rules for Wayland, pure so they are tested on any OS.
 //! The D-Bus calls are in `portal_dbus` (Linux only).
 //!
-//! - ScreenCast: full screen is a monitor source; Private mode a window
-//!   source, so the compositor streams that one window and nothing else.
-//!   The user picks the source in the compositor's dialog.
+//! - ScreenCast: single-screen monitor source. The user picks the monitor in
+//!   the compositor's dialog.
 //! - RemoteDesktop (drive mode): keyboard and pointer, in the same session
 //!   as the screencast so absolute pointer positions map to the stream.
 //! - GlobalShortcuts: the stop shortcut (see `monitor`).
@@ -11,14 +10,11 @@
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
-use freefall_client_core::privacy::{TargetBinding, WindowInfo};
-
 pub const DESTINATION: &str = "org.freedesktop.portal.Desktop";
 pub const OBJECT: &str = "/org/freedesktop/portal/desktop";
 
-/// ScreenCast source types.
+/// ScreenCast source type: single monitor.
 pub const SOURCE_MONITOR: u32 = 1;
-pub const SOURCE_WINDOW: u32 = 2;
 /// RemoteDesktop device types.
 pub const DEVICE_KEYBOARD: u32 = 1;
 pub const DEVICE_POINTER: u32 = 2;
@@ -26,10 +22,6 @@ pub const DEVICE_POINTER: u32 = 2;
 pub const CURSOR_EMBEDDED: u32 = 2;
 /// How long a started stream may take to deliver its first frame.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub fn source_type(private: bool) -> u32 {
-    if private { SOURCE_WINDOW } else { SOURCE_MONITOR }
-}
 
 /// The Request object a portal call will answer on: the sender's unique
 /// name without ':' and with '.' as '_', then the handle token.
@@ -71,20 +63,6 @@ impl Stream {
             _ => frame?.map(f64::from),
         };
         (w > 0.0 && h > 0.0).then_some([x as f64, y as f64, w, h])
-    }
-}
-
-/// The window list a Wayland session can offer: in Private mode the one
-/// window the user picked for the target, filling the stream. Wayland does
-/// not say which process owns that window; the binding is the user's pick.
-pub fn private_window(stream: &Stream, target: TargetBinding, frame: Option<[u32; 2]>) -> Vec<WindowInfo> {
-    match (stream.source_type, stream.bounds(frame)) {
-        (Some(SOURCE_WINDOW), Some(b)) => vec![WindowInfo {
-            owner: target,
-            rect: [0.0, 0.0, b[2], b[3]],
-            on_screen: true,
-        }],
-        _ => Vec::new(),
     }
 }
 
@@ -384,43 +362,6 @@ mod tests {
         assert!(err.contains("no frame from the compositor"), "{err}");
     }
 
-    /// KDE Plasma on Wayland: a window stream's portal properties carry no
-    /// size (or 0 x 0). Private mode has no window until the first frame,
-    /// and then the window fills the frame. A frame that arrives on the
-    /// PipeWire thread reaches the capture side through the shared slot.
-    #[test]
-    fn kde_window_stream_without_a_size_gets_its_window_from_the_first_frame() {
-        let t = TargetBinding { pid: 7, start_time: 8 };
-        for size in [None, Some([0, 0])] {
-            let kde = Stream {
-                node: 52,
-                position: None,
-                size,
-                source_type: Some(SOURCE_WINDOW),
-                serial: None,
-            };
-            let latest = std::sync::Arc::new(Mutex::new(None::<[u32; 2]>));
-            let (tx, rx) = mpsc::channel();
-            assert!(private_window(&kde, t, *latest.lock().unwrap()).is_empty());
-
-            let shared = latest.clone();
-            let worker = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
-                publish_frame(&shared, [750, 444], &tx);
-            });
-            wait_for_first_frame(&rx, FIRST_FRAME_TIMEOUT).unwrap();
-            worker.join().unwrap();
-            assert_eq!(
-                private_window(&kde, t, *latest.lock().unwrap()),
-                vec![WindowInfo {
-                    owner: t,
-                    rect: [0.0, 0.0, 750.0, 444.0],
-                    on_screen: true
-                }]
-            );
-        }
-    }
-
     #[test]
     fn paths_codes_and_streams() {
         assert_eq!(
@@ -430,7 +371,6 @@ mod tests {
         assert!(response(0).is_ok());
         assert!(response(1).unwrap_err().contains("cancelled"));
         assert!(response(2).is_err());
-        assert_eq!(source_type(true), SOURCE_WINDOW);
         let monitor = Stream {
             node: 40,
             position: Some([1920, 0]),
@@ -439,34 +379,15 @@ mod tests {
             serial: None,
         };
         assert_eq!(monitor.bounds(None), Some([1920.0, 0.0, 2560.0, 1440.0]));
-        let t = TargetBinding { pid: 5, start_time: 6 };
-        assert!(
-            private_window(&monitor, t, None).is_empty(),
-            "a monitor stream is never a Private-mode window"
-        );
-        let window = Stream {
+        let empty = Stream {
             node: 41,
             position: None,
-            size: None,
-            source_type: Some(SOURCE_WINDOW),
-            serial: None,
-        };
-        assert_eq!(window.bounds(None), None);
-        let empty = Stream {
             size: Some([0, 0]),
-            ..window.clone()
+            source_type: Some(SOURCE_MONITOR),
+            serial: None,
         };
         assert_eq!(empty.bounds(None), None, "a 0 x 0 size is no size");
         assert_eq!(empty.bounds(Some([800, 600])), Some([0.0, 0.0, 800.0, 600.0]));
-        let w = private_window(&window, t, Some([800, 600]));
-        assert_eq!(
-            w,
-            vec![WindowInfo {
-                owner: t,
-                rect: [0.0, 0.0, 800.0, 600.0],
-                on_screen: true
-            }]
-        );
     }
 
     #[test]

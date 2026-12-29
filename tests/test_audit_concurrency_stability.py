@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import threading
 import time
@@ -22,8 +21,6 @@ from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.live.qwen_duplex import QwenDuplex, _await_probe_bounded
 from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.server import dispatch
-from freefall.server.display_stream import CAPABILITY as DISPLAY_SEGMENTS
-from freefall.server.display_stream import FOREGROUND, SEGMENT
 from freefall.server.session import HEADER, Session
 from freefall.stardive.adapters.base import TurnTelemetry
 from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
@@ -49,83 +46,6 @@ class _FakeWS:
     async def send(self, raw) -> None:
         if isinstance(raw, str):
             self.sent.append(json.loads(raw))
-
-
-def _make_display_segment_packet(
-    display_id: int,
-    seq: int,
-    source_seq: int,
-    jpeg: bytes,
-    *,
-    w: int = 32,
-    h: int = 24,
-    priority: int = FOREGROUND,
-    ts: float = 1.0,
-) -> bytes:
-    meta = json.dumps({"seq": seq, "display": display_id, "width": w, "height": h, "scale": 1.0}).encode("utf-8")
-    body = len(meta).to_bytes(2, "big") + meta + jpeg
-    digest = hashlib.sha256(body).digest()
-    seg = SEGMENT.pack(display_id, 0, len(body), priority, source_seq) + digest + body
-    return HEADER.pack(4, ts, seq) + seg
-
-
-def test_p1_display_segments_verify_and_decode_runs_off_event_loop():
-    """[P-1] Multi-display kind==4 SHA-256 + Pillow decode runs via asyncio.to_thread and drops on clear."""
-
-    async def run():
-        main_tid = threading.get_ident()
-        decode_threads: list[int] = []
-
-        s = Session(Config(stt="none", provider="fake:scripted", decider="local"), _FakeWS())
-        s.owner = True
-        s.owner_proof = "proof"
-        await s.create(
-            {
-                "modes": ["drive"],
-                "mode": "drive",
-                "capture": "screen",
-                "capabilities": [DISPLAY_SEGMENTS, "live.shared-displays"],
-                "displays": [
-                    {"id": 1, "origin": [0, 0], "scale": 1.0, "width_pt": 100, "height_pt": 100},
-                    {"id": 2, "origin": [100, 0], "scale": 1.0, "width_pt": 100, "height_pt": 100},
-                ],
-            }
-        )
-        assert s.display_inbox is not None
-        orig_verify = s.display_inbox._verify_and_decode
-
-        def spy_verify(p, source, generation):
-            decode_threads.append(threading.get_ident())
-            return orig_verify(p, source, generation)
-
-        s.display_inbox._verify_and_decode = spy_verify
-        pkt = _make_display_segment_packet(1, seq=1, source_seq=1, jpeg=_make_jpeg(), ts=s.clock.now())
-        await s.receive(pkt)
-        assert decode_threads and decode_threads[0] != main_tid
-        assert s.ring.newest() is not None and s.ring.newest().seq == 1
-
-        # Clearing display_inbox while worker decode is in flight must drop the stale frame.
-        entered = threading.Event()
-        release = threading.Event()
-
-        def blocking_verify(p, source, generation):
-            entered.set()
-            release.wait(timeout=2.0)
-            return orig_verify(p, source, generation)
-
-        s.display_inbox._verify_and_decode = blocking_verify
-        pkt2 = _make_display_segment_packet(
-            1, seq=2, source_seq=2, jpeg=_make_jpeg(color=(10, 20, 30)), ts=s.clock.now()
-        )
-        recv_task = asyncio.create_task(s.receive(pkt2))
-        await asyncio.to_thread(entered.wait, 2.0)
-        s.display_inbox.clear()
-        release.set()
-        await recv_task
-        assert s.ring.newest().seq == 1
-        await s.close()
-
-    asyncio.run(run())
 
 
 def test_p1_dispatch_crop_png_runs_off_event_loop(monkeypatch):
