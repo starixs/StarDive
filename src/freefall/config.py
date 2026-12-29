@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from .edition import is_official_build
-from .first_model import LOCAL_DEFAULT
+from freefall import secrets_store
+from freefall.edition import is_official_build
+from freefall.first_model import LOCAL_DEFAULT
 
 ARK_SEED = "ark:coze-2-2-turbo-261215"
 RAIXIS_TEST = os.environ.get("FREEFALL_RAIXIS_TEST") == "1"
@@ -162,6 +163,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "app_notes",
         # User-level instructions go into the planner prompt too.
         "instructions",
+        # Local MCP control channel must never be turned on by a cloned repo.
+        "external_control",
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
@@ -320,6 +323,10 @@ class Config:
     # ws:// to a host that is not this Mac is refused unless this is set.
     dexter_allow_cleartext: bool = False
 
+    # External local MCP/CLI control channel. None: disabled by default when
+    # the brain is app-managed (owner_only) and enabled for manual CLI `serve`.
+    external_control: bool | None = None
+
     # voice
     stt: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else "off")
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
@@ -400,18 +407,18 @@ class Config:
             return bailian_host(self.bailian_workspace)
         raise ValueError("FREEFALL_BAILIAN_PLATFORM must be beijing or qianwen")
 
-    # ---- secrets (never stored, read from env at call time) ----
+    # ---- secrets (never stored on disk; check stdin memory store first, then env) ----
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
-            value = os.environ.get(name)
+            value = secrets_store.get_api_key(name) or os.environ.get(name)
             if value:
                 return value
         return None
 
     def api_key_source(self, vendor: str) -> str | None:
-        """Name of the env var that supplies the key (never the value)."""
+        """Name of the secret/env var that supplies the key (never the value)."""
         for name in self.key_envs.get(vendor, []):
-            if os.environ.get(name):
+            if secrets_store.has_api_key(name) or os.environ.get(name):
                 return name
         return None
 
@@ -520,7 +527,7 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     risk >= threshold). Ints are allowed for float fields: TOML users write
     fps = 4, not 4.0.
     """
-    if isinstance(current, bool):
+    if isinstance(current, bool) or (current is None and key == "external_control"):
         expected, ok = "a boolean", isinstance(value, bool)
     elif isinstance(current, int):
         expected, ok = "an integer", isinstance(value, int) and not isinstance(value, bool)
@@ -585,7 +592,7 @@ def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
 
 
 def _coerce(current: Any, raw: str, env: str = "") -> Any:
-    if isinstance(current, bool):
+    if isinstance(current, bool) or (current is None and env == "FREEFALL_EXTERNAL_CONTROL"):
         return raw.lower() in {"1", "true", "yes", "on"}
     if isinstance(current, int):
         try:

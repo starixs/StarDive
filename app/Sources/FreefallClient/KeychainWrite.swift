@@ -150,6 +150,51 @@ public enum KeychainStore {
         return status == errSecSuccess
     }
 
+    /// Replaces any existing Keychain item via delete + `SecItemAdd` so items
+    /// originally created by `/usr/bin/security` lose the `/usr/bin/security`
+    /// ACL and are owned strictly by this signed app bundle.
+    @discardableResult
+    public static func replaceWithAppOwnedACL(_ value: String, account: String) -> Bool {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service, kSecAttrAccount as String: account]
+        let attributes: [String: Any] = [kSecValueData as String: Data(value.utf8),
+                                         kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        let ok = KeychainWrite.replace(
+            delete: { SecItemDelete(query as CFDictionary) },
+            insert: { SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil) }
+        )
+        recordStatus(ok ? errSecSuccess : errSecAuthFailed, operation: "SecItemReplaceAppOwned")
+        return ok
+    }
+
+    /// Migrates a legacy item (e.g. written by `/usr/bin/security`) to an
+    /// app-owned ACL on first access and returns its value.
+    public static func migrateToAppOwnedACL(account: String) -> String? {
+        guard let value = read(account: account), !value.isEmpty else { return nil }
+        _ = replaceWithAppOwnedACL(value, account: account)
+        return value
+    }
+
+    public static let memoryKeyAccount = "STARDIVE_MEMORY_KEY"
+
+    /// Returns the 32-byte base64 memory encryption key owned by this app,
+    /// migrating any legacy entry or generating a fresh CSPRNG key if absent.
+    public static func ensureMemoryKey(migrate: Bool = false) -> String? {
+        if let existing = migrate ? migrateToAppOwnedACL(account: memoryKeyAccount) : read(account: memoryKeyAccount),
+           !existing.isEmpty {
+            return existing
+        }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            return nil
+        }
+        let encoded = Data(bytes).base64EncodedString()
+        guard save(encoded, account: memoryKeyAccount, replaceExisting: false) else {
+            return read(account: memoryKeyAccount)
+        }
+        return encoded
+    }
+
     /// The account names saved under this app's service (never the values).
     public static func accounts() -> [String] {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,

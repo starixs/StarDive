@@ -669,6 +669,12 @@ def load_or_create_local_key(
     keychain_service: str | None = None,
     security_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> bytes:
+    from freefall import secrets_store
+
+    mem_key = secrets_store.get_memory_key()
+    if mem_key is not None and len(mem_key) >= 32:
+        return mem_key[:32]
+
     env_key = os.environ.get("STARDIVE_MEMORY_KEY", "").strip()
     if env_key:
         return hashlib.sha256(env_key.encode("utf-8")).digest()

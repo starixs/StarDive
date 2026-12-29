@@ -1662,6 +1662,11 @@ final class AppState: ObservableObject {
         self.defaults = store
         self.edition = edition
         self.brain = BrainProcess(edition: edition)
+        if store === UserDefaults.standard {
+            self.brain.readAppSecrets = {
+                AppState.readAppOwnedKeychainSecrets()
+            }
+        }
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
@@ -4576,6 +4581,43 @@ final class AppState: ObservableObject {
 
     /// Runs a `stardive` CLI subcommand asynchronously using the bundled or installed brain Python.
     /// Returns a cancel closure that terminates the subprocess cleanly.
+    private static let keychainMigrationLock = NSLock()
+    private static var migratedKeychainAccounts: Set<String> = []
+
+    static var raixisSessionAccount: String {
+        RaixisAccount.testGateway ? "RAIXIS_TEST_SESSION" : "RAIXIS_SESSION"
+    }
+
+    static func readMigratedKeychainAccount(_ account: String) -> String? {
+        let needsMigrate = keychainMigrationLock.withLock {
+            migratedKeychainAccounts.insert(account).inserted
+        }
+        return needsMigrate
+            ? KeychainStore.migrateToAppOwnedACL(account: account)
+            : KeychainStore.read(account: account)
+    }
+
+    static func readAppOwnedKeychainSecrets() -> (raixisSession: String?, memoryKey: String?) {
+        let session = readMigratedKeychainAccount(raixisSessionAccount)
+        let needsMemMigrate = keychainMigrationLock.withLock {
+            migratedKeychainAccounts.insert(KeychainStore.memoryKeyAccount).inserted
+        }
+        let memoryKey = KeychainStore.ensureMemoryKey(migrate: needsMemMigrate)
+        return (session, memoryKey)
+    }
+
+    static func consumeAppOwnedSession(from stdout: Data, save: (String) -> Void) -> Data {
+        guard !stdout.isEmpty,
+              var obj = (try? JSONSerialization.jsonObject(with: stdout)) as? [String: Any],
+              let encoded = obj.removeValue(forKey: "_raixis_session") as? String
+        else { return stdout }
+        let clean = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty {
+            save(clean)
+        }
+        return (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? stdout
+    }
+
     static func runBrainTool(arguments: [String], stdin: Data? = nil, timeout: TimeInterval,
                              done: @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void {
         let cmd: BrainLaunch.Command
@@ -4585,13 +4627,40 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async { done(nil, Data(), Data(BrainLaunch.notInstalledMessage.utf8), false) }
             return {}
         }
+        var env = RaixisAccount.cliEnvironment(base: ProcessInfo.processInfo.environment)
+        var effectiveStdin = stdin
+        let subcommand = arguments.first ?? ""
+        let isAuthTool = ["whoami", "login", "logout", "recharge-url"].contains(subcommand)
+        let sessionAccount = raixisSessionAccount
+        if isAuthTool && effectiveStdin == nil {
+            let currentSession = readMigratedKeychainAccount(sessionAccount)
+            env[BrainLaunch.keychainOwnerEnv] = "app"
+            env[BrainLaunch.secretsStdinEnv] = "1"
+            effectiveStdin = BrainLaunch.secretsPayload(
+                ownerToken: nil,
+                keys: [:],
+                raixisSession: currentSession,
+                memoryKey: nil
+            )
+        }
         return runProcess(
             executable: cmd.executable,
             arguments: cmd.arguments,
-            environment: RaixisAccount.cliEnvironment(base: ProcessInfo.processInfo.environment),
-            stdin: stdin,
+            environment: env,
+            stdin: effectiveStdin,
             timeout: timeout,
-            done: done
+            done: { code, stdout, stderr, timedOut in
+                var cleanStdout = stdout
+                if isAuthTool {
+                    cleanStdout = consumeAppOwnedSession(from: stdout) { encoded in
+                        _ = KeychainStore.replaceWithAppOwnedACL(encoded, account: sessionAccount)
+                    }
+                    if subcommand == "logout" && code == 0 {
+                        _ = KeychainStore.delete(account: sessionAccount)
+                    }
+                }
+                done(code, cleanStdout, stderr, timedOut)
+            }
         )
     }
 

@@ -78,7 +78,9 @@ class OpenAIDecisions:
                 "input": [{"role": "user", "content": parts}],
                 "questions": [question(q) for q in questions],
             }
-            key = self.api_key or os.environ["OPENAI_API_KEY"]
+            from freefall import secrets_store
+
+            key = self.api_key or secrets_store.get_api_key("OPENAI_API_KEY") or os.environ["OPENAI_API_KEY"]
             if ticket is not None:
                 self._pending = ticket
             # Pooled per base URL: risk, step_done and replan questions reuse one
