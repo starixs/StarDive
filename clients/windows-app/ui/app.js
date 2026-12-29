@@ -3120,10 +3120,18 @@ function island(){
       pendingCornerCard=undefined;
       present(queued);
     }else{
+      // A stop may have arrived before the reading window finished registering.
+      const missed=pendingCornerCard;
       pendingCornerCard=undefined;
       if(!cornerEnabled){
         corner=null;
         if(islandSurfaceStore?.ephemeral)renderIslandSurface();
+        else if(missed?.kind==="problem"&&missed.text.startsWith("已停止：")&&
+                lastOutput?.revision===answerRevision&&(!busy&&!live||generation===cancelledGeneration)&&
+                !recording&&!editing&&!activeConfirmId){
+          say("已停止",missed.text.slice(4),"failure_visible");
+          return;
+        }
         view?.render();
       }
     }
@@ -3281,7 +3289,11 @@ function island(){
   const say=(title,note,stage="",question=false)=>{
     if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
     if(stage==="answer_visible"&&showOutput("reply",note,question))return;
-    if(stage==="failure_visible"&&showOutput("problem",note))return;
+    if(stage==="failure_visible"){
+      // The reading window shows only the message, unlike the two-line island.
+      const message=title==="已停止"&&note&&!note.startsWith("已停止")?title+"："+note:note;
+      if(showOutput("problem",message))return;
+    }
     if(stage==="transcript_visible"&&corner?.kind!=="problem")clearOutput();
     ++paint;
     if(!view){
@@ -3920,7 +3932,7 @@ function island(){
           bumpAnswerRevision();
           if(e?.name==="OverconstrainedError"&&p.micDevice&&!mic)
             say("需要你处理","所选麦克风不可用。请重新连接设备，或在设置 → "+voiceSectionTitle()+" → 语音中选择系统默认。","failure_visible");
-          else if(msg.startsWith("已停止："))say("需要你处理",msg.slice(4),"failure_visible");
+          else if(msg.startsWith("已停止："))say("已停止",msg.slice(4),"failure_visible");
           else say("需要你处理",msg,"failure_visible");
         }
       }
