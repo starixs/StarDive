@@ -214,7 +214,14 @@ def test_desktop_files_follow_the_executable_not_a_stale_loader(tmp_path, capsys
 
     exe.write_bytes(pe(["KERNEL32.dll", "WEBVIEW2LOADER.dll"]))
     assert check_msi.main(args) == 0
-    assert capsys.readouterr().out.splitlines() == [exe.name, loader.name]
+    files = capsys.readouterr().out.splitlines()
+    assert files == [exe.name, loader.name]
+
+    # The NSIS stage accepts the same desktop files, without admitting arbitrary DLLs.
+    package = (ROOT / "windows-ui/package.ps1").read_text(encoding="utf-8")
+    allowed = re.search(r"\$relative -notmatch '([^']+)'", package).group(1)
+    assert all(re.fullmatch(allowed, name) for name in files)
+    assert not re.fullmatch(allowed, "Other.dll")
 
 
 def test_desktop_files_reject_a_missing_loader(tmp_path, capsys):
