@@ -159,6 +159,12 @@ def test_windows_bridge_recharge_opens_handoff_url_and_rejects_untrusted_host(mo
 
     handoff = "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=win_ticket_1234567890"
     monkeypatch.setattr(raixis_auth, "request_recharge_url", lambda: handoff)
+    monkeypatch.setenv("STARDIVE_EDITION", "opensource")
+    with pytest.raises(bridge.Failure, match="开源自编译版"):
+        bridge.run({"op": "recharge"})
+    assert opened == []
+
+    monkeypatch.setenv("STARDIVE_EDITION", "official")
     assert bridge.run({"op": "recharge"}) == {}
     assert opened[-1] == handoff
 

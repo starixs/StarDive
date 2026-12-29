@@ -894,12 +894,18 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     if op == "apps" {
         return desktop_enum::apps_json();
     }
+    if !official_build() && matches!(op, "login" | "logout" | "whoami" | "recharge" | "funnel") {
+        return Err("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。".into());
+    }
     if op == "voice" {
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
         let host = app.state::<session_host::SessionHost>();
         if req["speech"] == "raixis" {
+            if !official_build() {
+                return Err("开源自编译版不提供锐识云端语音，请使用本机转写或本机 Whisper。".into());
+            }
             let val = execute(app.clone(), json!({"op": "whoami"}), None)?;
             let profile = session_host::RaixisProfile::from_bridge_value(&val);
             host.update_raixis_profile(Some(profile));
@@ -910,7 +916,8 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
-        if req["provider"].as_str().unwrap_or("raixis") == "raixis"
+        if official_build()
+            && req["provider"].as_str().unwrap_or("raixis") == "raixis"
             && app
                 .state::<session_host::SessionHost>()
                 .cached_raixis_profile()
@@ -933,6 +940,9 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         return res;
     }
     if op == "live" {
+        if !official_build() {
+            return Err("开源自编译版不提供锐识连续语音，请使用本机单次语音或打字。".into());
+        }
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }

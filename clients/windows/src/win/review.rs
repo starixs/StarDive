@@ -4,7 +4,7 @@ use crate::draw::RectF;
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::{
-    Foundation::{POINT, RECT},
+    Foundation::{HWND, POINT, RECT},
     System::{
         Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},
@@ -13,8 +13,8 @@ use windows::Win32::{
     UI::{
         Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_IsPasswordPropertyId},
         WindowsAndMessaging::{
-            GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId,
-            WindowFromPoint,
+            GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
+            GetWindowThreadProcessId, WindowFromPoint,
         },
     },
 };
@@ -54,10 +54,24 @@ fn query<T: Send + 'static>(ms: u64, f: impl FnOnce(&IUIAutomation) -> Option<T>
     rx.recv_timeout(budget).ok()?
 }
 
-pub(super) fn focus(point: Option<(i32, i32)>) -> Option<(Vec<u8>, (i32, i32))> {
+pub(super) fn focus(point: Option<(i32, i32)>, display_spec: Option<String>) -> Option<(Vec<u8>, (i32, i32))> {
     // SAFETY: read-only queries, with owned runtime ID array released on every outcome.
     query(150, move |uia| unsafe {
+        if let Some(spec) = display_spec.as_deref()
+            && let Some((px, py)) = point
+            && super::input::selected_monitor_for(HWND::default(), Some(POINT { x: px, y: py }), Some(spec)).is_none()
+        {
+            return None;
+        }
         let front = GetForegroundWindow();
+        if front.is_invalid() {
+            return None;
+        }
+        if let Some(spec) = display_spec.as_deref() {
+            let root = GetAncestor(front, GA_ROOT);
+            let target_hwnd = if root.0.is_null() { front } else { root };
+            super::input::selected_monitor_for(target_hwnd, None, Some(spec))?;
+        }
         let pid = probe::pid_of(front);
         let thread = GetWindowThreadProcessId(front, None);
         let mut info = GUITHREADINFO {
@@ -65,7 +79,7 @@ pub(super) fn focus(point: Option<(i32, i32)>) -> Option<(Vec<u8>, (i32, i32))> 
             ..Default::default()
         };
         GetGUIThreadInfo(thread, &mut info).ok()?;
-        if front.is_invalid() || info.hwndFocus.is_invalid() || info.hwndActive != front {
+        if info.hwndFocus.is_invalid() || info.hwndActive != front {
             return None;
         }
         let mut rect = RECT::default();

@@ -1,31 +1,21 @@
 //! End to end on a real Windows desktop (the windows-latest runner): the real
-//! backends against the Win32 fixture app and the real brain with a scripted
-//! fake model. Private mode, background mode: the client reads the fixture's
-//! UI Automation tree, the scripted planner types into the Name field and
-//! presses the button by element number, and the fixture reports the press.
-//! Also: a full-screen frame, and the hooks seeing Esc twice.
+//! backends against the Win32 fixture app. Single-screen full-screen capture,
+//! desktop guard, native UIA inspection/actions, and the hooks seeing Esc twice.
 //!
 //! These inject input and capture the screen, so they only run when
-//! FREEFALL_WINDOWS_E2E=1 (CI sets it); elsewhere they return at once. With
-//! it set, the Private-mode test needs FREEFALL_PYTHON pointing at a Python
-//! with the brain installed, and fails without it rather than skipping.
+//! FREEFALL_WINDOWS_E2E=1 (CI sets it); elsewhere they return at once.
 #![cfg(windows)]
 
-use std::cell::RefCell;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Accessibility, AxAction, Capture, Frame};
-use freefall_client_core::privacy::{self, AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
-use freefall_client_core::protocol::{AxElement, BrainEvent, DisplayInfo, Mode};
+use freefall_client_core::backend::AxAction;
+use freefall_client_core::privacy::{self, CaptureScope, TargetBinding};
+use freefall_client_core::protocol::Mode;
 use freefall_client_core::safety::{Decision, InputArbiter};
-use freefall_client_core::transport::WsTransport;
-use freefall_client_core::{Client, ClientConfig};
-use freefall_windows::{CLIENT_NAME, win};
+use freefall_windows::win;
 
 const SECRET: &str = "fixture-secret-7f3a";
 
@@ -35,10 +25,6 @@ fn enabled() -> bool {
         return false;
     }
     true
-}
-
-fn repo() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
 struct Proc(Child);
@@ -62,43 +48,6 @@ fn lines(child: &mut Child) -> Receiver<String> {
         }
     });
     rx
-}
-
-/// The real brain with the scripted fake model, reading its replies from `script`.
-/// Only called once `enabled()`: with FREEFALL_WINDOWS_E2E=1 a missing
-/// FREEFALL_PYTHON fails the test, so a CI step without it cannot pass by
-/// skipping.
-fn brain(script: &PathBuf) -> (Proc, String) {
-    let python = std::env::var("FREEFALL_PYTHON")
-        .expect("FREEFALL_WINDOWS_E2E=1 needs FREEFALL_PYTHON: a Python with the brain installed");
-    let root = repo();
-    let data = root.join(".scratch").join("fake-brain-windows");
-    std::fs::create_dir_all(&data).unwrap();
-    let mut child = Command::new(python)
-        .arg(root.join("clients").join("scripts").join("fake_brain.py"))
-        .args(["--provider", "fake:scripted", "--data-dir"])
-        .arg(&data)
-        .current_dir(&root)
-        .env("FREEFALL_FAKE_SCRIPT_FILE", script)
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("GEMINI_API_KEY")
-        .env_remove("OPENROUTER_API_KEY")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("start the fake brain");
-    let rx = lines(&mut child);
-    let line = rx
-        .recv_timeout(Duration::from_secs(30))
-        .expect("fake brain printed no port");
-    let port = line
-        .trim()
-        .strip_prefix("PORT ")
-        .unwrap_or_else(|| panic!("fake brain said {line:?}"))
-        .to_string();
-    (Proc(child), format!("ws://127.0.0.1:{port}/v1/session"))
 }
 
 struct Fixture {
@@ -199,19 +148,15 @@ fn check_desktop_loss(background: bool) {
         pid: fx.pid,
         start_time: win::probe::start_time(fx.pid).unwrap(),
     };
-    let mut b = win::backends(Some(target), background).unwrap();
-    let scope = CaptureScope::Private {
-        display: 1,
-        binding: target,
-        name: "stardive-fixture".into(),
-    };
+    let mut b = win::backends(background).unwrap();
+    let scope = CaptureScope::FullScreen { display: 1 };
     let bounds = b.capture.display_bounds(1).unwrap();
-    let plan = privacy::plan_capture(&scope, bounds, &b.capture.windows()).unwrap();
+    let plan = privacy::plan_capture(&scope, bounds);
     let monitor = Monitor::start().unwrap();
     let guard = monitor.guard();
     guard.check().unwrap();
     let frame = b.capture.grab(1, &plan).unwrap();
-    assert_eq!(frame.owner, Some(target));
+    assert_eq!(&frame.jpeg[..2], &[0xFF, 0xD8]);
     let size = [frame.width, frame.height];
     let tree = b.ax.tree(target, plan.region, size).unwrap();
     let (table, _) = privacy::element_table(&tree, target, size);
@@ -254,7 +199,7 @@ fn check_desktop_loss(background: bool) {
     b.ax.act(target, button, &AxAction::Press).unwrap();
     assert_eq!(receive(), "pressed name=safe-new");
     assert!(fx.out.try_recv().is_err());
-    assert_eq!(b.capture.grab(1, &plan).unwrap().owner, Some(target));
+    assert_eq!(&b.capture.grab(1, &plan).unwrap().jpeg[..2], &[0xFF, 0xD8]);
     eprintln!(
         "pid={} background={background} initial=safe stopped=Desktop late_writes=0 late_grabs=0 fresh=safe-new",
         fx.pid
@@ -328,203 +273,6 @@ fn launch_fixture(args: &[&str]) -> Fixture {
     }
 }
 
-/// Records every tree the real backend returns.
-struct RecordingAx {
-    inner: Box<dyn Accessibility>,
-    trees: Rc<RefCell<Vec<Vec<AxNode>>>>,
-    reads: Rc<RefCell<Vec<TargetBinding>>>,
-}
-
-impl Accessibility for RecordingAx {
-    fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        self.reads.borrow_mut().push(target);
-        let t = self.inner.tree(target, region, frame)?;
-        self.trees.borrow_mut().push(t.clone());
-        Ok(t)
-    }
-    fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
-        self.inner.act(target, element, action)
-    }
-}
-
-/// Owner, width and height of one captured frame.
-type FrameRecord = (Option<TargetBinding>, u32, u32);
-
-/// Records the owner and size of every frame.
-struct RecordingCapture {
-    inner: Box<dyn Capture>,
-    frames: Rc<RefCell<Vec<FrameRecord>>>,
-}
-
-impl Capture for RecordingCapture {
-    fn displays(&self) -> Vec<DisplayInfo> {
-        self.inner.displays()
-    }
-    fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
-        self.inner.display_bounds(display)
-    }
-    fn windows(&self) -> Vec<WindowInfo> {
-        self.inner.windows()
-    }
-    fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = self.inner.grab(display, plan)?;
-        assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8], "a JPEG");
-        self.frames.borrow_mut().push((f.owner, f.width, f.height));
-        Ok(f)
-    }
-}
-
-fn values(nodes: &[AxNode], out: &mut Vec<String>) {
-    for n in nodes {
-        out.extend(n.value.clone());
-        out.extend(n.title.clone());
-        out.extend(n.label.clone());
-        values(&n.children, out);
-    }
-}
-
-#[test]
-fn private_background_session_types_and_presses_through_ui_automation() {
-    if !enabled() {
-        return;
-    }
-    let script = repo().join(".scratch").join("windows-e2e-script.txt");
-    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
-    std::fs::write(&script, "done \"nothing yet\"\n").unwrap();
-    let (_brain, url) = brain(&script);
-    let _com_apartment = win::init().unwrap();
-    let fx = fixture();
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let target = loop {
-        match win::find_target("stardive-fixture") {
-            Ok(t) => break t,
-            Err(e) if Instant::now() > deadline => panic!("{e}"),
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
-        }
-    };
-    assert_eq!(target.pid, fx.pid);
-
-    // A Background session: focus-stealing UIA actions are refused (#747);
-    // typing (SetValue) and pressing (Invoke) still run.
-    let mut b = win::backends(Some(target), true).unwrap();
-    let trees = Rc::new(RefCell::new(Vec::new()));
-    let reads = Rc::new(RefCell::new(Vec::new()));
-    let frames = Rc::new(RefCell::new(Vec::new()));
-    b.ax = Box::new(RecordingAx {
-        inner: b.ax,
-        trees: trees.clone(),
-        reads: reads.clone(),
-    });
-    b.capture = Box::new(RecordingCapture {
-        inner: b.capture,
-        frames: frames.clone(),
-    });
-
-    let mut cfg = ClientConfig::new(CLIENT_NAME);
-    cfg.mode = Mode::Background;
-    cfg.scope = CaptureScope::Private {
-        display: 1,
-        binding: target,
-        name: "stardive-fixture".into(),
-    };
-    assert_eq!(cfg.platform.as_deref(), Some("windows"));
-    let t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
-    let monitor = win::monitor::Monitor::start().unwrap();
-    let guard = monitor.guard();
-    guard.check().unwrap();
-    let mut c = Client::new(cfg, t, b);
-    c.set_user_monitor(Box::new(move || monitor.drain()));
-    c.start(Duration::from_secs(10)).unwrap();
-    assert!(c.capture_once().unwrap(), "first Private-mode frame: {:?}", c.log);
-
-    // Number the elements exactly as the client did, then script the planner.
-    let (owner, w, h) = *frames.borrow().last().unwrap();
-    assert_eq!(owner, Some(target), "Private-mode frames come from the target only");
-    let tree = trees.borrow().last().unwrap().clone();
-    let (table, _) = privacy::element_table(&tree, target, [w, h]);
-    let field = table
-        .iter()
-        .find(|e| e.role == "field")
-        .unwrap_or_else(|| panic!("no field in {table:?}"));
-    let button = table
-        .iter()
-        .find(|e| e.title.as_deref() == Some("Press me"))
-        .unwrap_or_else(|| panic!("no button in {table:?}"));
-    assert_eq!(
-        table.iter().filter(|e| e.role == "field").count(),
-        1,
-        "the password field is never listed: {table:?}"
-    );
-    std::fs::write(
-        &script,
-        format!(
-            "type #{} \"hello from freefall\"\npress #{}\ndone \"typed and pressed\"\n",
-            field.n.unwrap(),
-            button.n.unwrap()
-        ),
-    )
-    .unwrap();
-
-    c.send_text("fill in the name and press the button").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(40);
-    let mut last = Instant::now();
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "task did not finish: {:?} {:?}",
-            c.results,
-            c.log
-        );
-        if let Some(BrainEvent::TaskUpdated(t)) = c.pump(Duration::from_millis(100)).unwrap()
-            && t.state == "done"
-        {
-            break;
-        }
-        if last.elapsed() > Duration::from_millis(500) {
-            c.capture_once().unwrap();
-            last = Instant::now();
-        }
-    }
-    let via: Vec<String> = c
-        .results
-        .iter()
-        .map(|r| r.observed.as_ref().map(|o| o["via"].to_string()).unwrap_or_default())
-        .collect();
-    assert!(c.results.iter().all(|r| r.ok), "{:?}", c.results);
-    assert!(via.iter().any(|v| v.contains("ax-value")), "{via:?}");
-    assert!(via.iter().any(|v| v.contains("ax-press")), "{via:?}");
-    let pressed = fx
-        .out
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the fixture saw no press");
-    assert_eq!(pressed, "pressed name=hello from freefall");
-
-    // Privacy: the secret never left the client, nothing else was read.
-    let mut seen = Vec::new();
-    for t in trees.borrow().iter() {
-        values(t, &mut seen);
-    }
-    assert!(
-        !seen.iter().any(|v| v.contains(SECRET)),
-        "the password field was read: {seen:?}"
-    );
-    assert!(reads.borrow().iter().all(|r| *r == target));
-    assert!(frames.borrow().iter().all(|(o, _, _)| *o == Some(target)));
-
-    let sent = frames.borrow().len();
-    lose_input_desktop(guard.clone());
-    assert_eq!(c.poll_user().unwrap(), Decision::KillAll);
-    assert!(c.stopped());
-    assert!(!c.capture_once().unwrap());
-    assert_eq!(frames.borrow().len(), sent);
-    assert_eq!(guard.reason(), Some(win::desktop_guard::Reason::Desktop));
-    eprintln!(
-        "private pid={} verified UIA receipt, KillAll, held stop, no next frame",
-        fx.pid
-    );
-}
-
 #[test]
 fn full_screen_capture_sends_the_primary_display() {
     if !enabled() {
@@ -533,14 +281,13 @@ fn full_screen_capture_sends_the_primary_display() {
     // Each step is logged first, so a crash in native code names its call.
     eprintln!("capture e2e: backends");
     let _com_apartment = win::init().unwrap();
-    let mut b = win::backends(None, false).unwrap();
+    let mut b = win::backends(false).unwrap();
     let bounds = b.capture.display_bounds(1).unwrap();
     eprintln!("capture e2e: display 1 is {bounds:?}, grabbing");
-    let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+    let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds);
     let f = b.capture.grab(1, &plan).unwrap();
     eprintln!("capture e2e: frame {}x{}", f.width, f.height);
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
-    assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
 }
 
@@ -552,7 +299,7 @@ fn activate_windows_calculator() {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     assert!(std::env::var_os("STARDIVE_DISPLAY").is_some());
     let _com = win::init().unwrap();
-    let mut b = win::backends(None, false).unwrap();
+    let mut b = win::backends(false).unwrap();
     let display = b
         .capture
         .displays()
@@ -584,150 +331,12 @@ fn activate_windows_calculator() {
 }
 
 #[test]
-#[ignore = "read-only inspection of a running Windows Calculator"]
-fn calculator_window_controls() {
-    let _com = win::init().unwrap();
-    let target = win::find_target("CalculatorApp.exe")
-        .map_err(|_| "calculator unavailable")
-        .unwrap();
-    let mut b = win::backends(Some(target), false).unwrap();
-    let display = b
-        .capture
-        .displays()
-        .into_iter()
-        .find(|d| d.origin == [0., 0.])
-        .unwrap()
-        .id;
-    let region = b.capture.display_bounds(display).unwrap();
-    for _ in 0..2 {
-        let info = b.ax.inspect(Some(target), region, [1280, 720]).unwrap();
-        eprintln!(
-            "windows={} controls={} buttons={}",
-            info.windows.len(),
-            info.elements.len(),
-            info.elements.iter().filter(|e| e.role == "button").count()
-        );
-        assert_eq!(info.windows.len(), 1);
-        assert!(info.elements.iter().any(|e| e.id.as_deref() == Some("num7Button")));
-        assert!(info.elements.iter().any(|e| e.id.as_deref() == Some("equalButton")));
-    }
-}
-
-#[test]
-#[ignore = "only on a dedicated blank Calculator window with explicit test inputs"]
-fn calculator_native_result() {
-    use freefall_client_core::{lines, plan};
-    let _com = win::init().unwrap();
-    let target = win::find_target("CalculatorApp.exe")
-        .map_err(|_| "calculator unavailable")
-        .unwrap();
-    let mut b = win::backends(Some(target), true).unwrap();
-    let display = b
-        .capture
-        .displays()
-        .into_iter()
-        .find(|d| d.origin == [0., 0.])
-        .unwrap()
-        .id;
-    let region = b.capture.display_bounds(display).unwrap();
-    let frame = [region[2] as u32, region[3] as u32];
-    let mapping = plan::Mapping { region, frame };
-    let sequence = std::env::var("STARDIVE_CALC_CASE").unwrap();
-    let expected = match sequence.as_str() {
-        "C23+19=" => "42",
-        "C16+21=" => "37",
-        _ => panic!("unsupported test case"),
-    };
-    for key in sequence.chars() {
-        let id = match key {
-            'C' => "clearButton".into(),
-            '+' => "plusButton".into(),
-            '=' => "equalButton".into(),
-            digit => format!("num{digit}Button"),
-        };
-        let info = b.ax.inspect(Some(target), region, frame).unwrap();
-        assert_eq!(info.windows.len(), 1);
-        let mut buttons = info
-            .elements
-            .iter()
-            .filter(|e| e.id.as_ref() == Some(&id) && e.role == "button");
-        let item = buttons.next().expect("missing calculator button");
-        assert!(buttons.next().is_none());
-        let line = lines::parse(&format!("click {} {}", item.x + item.w / 2, item.y + item.h / 2)).unwrap();
-        let via = b
-            .input
-            .post(&plan::plan(&line, &mapping).unwrap(), Mode::Background, Some(target))
-            .unwrap();
-        eprintln!("calculator button={key} channel={via}");
-        assert_eq!(via, "ax-press");
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    let mut verified = false;
-    for _ in 0..8 {
-        let info = b.ax.inspect(Some(target), region, frame).unwrap();
-        if info.elements.iter().any(|e| {
-            e.id.as_deref() == Some("CalculatorResults")
-                && e.title
-                    .as_ref()
-                    .is_some_and(|t| t.split_whitespace().last() == Some(expected))
-        }) {
-            verified = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(120));
-    }
-    assert!(verified, "result not observed");
-    eprintln!("verified CalculatorResults={expected}");
-}
-
-#[test]
-fn guarded_arrow_requires_non_editable_focus() {
-    if !enabled() {
-        return;
-    }
-    use freefall_client_core::{lines, plan};
-    let _com = win::init().unwrap();
-    for flag in ["--arrow-button", "--arrow-edit", "--arrow-button", "--arrow-edit"] {
-        let fx = launch_fixture(&[flag]);
-        let target = TargetBinding {
-            pid: fx.pid,
-            start_time: win::probe::start_time(fx.pid).unwrap(),
-        };
-        let mut b = win::backends(Some(target), true).unwrap();
-        let region = b.capture.display_bounds(1).unwrap();
-        let keys = plan::plan(
-            &lines::parse("press right").unwrap(),
-            &plan::Mapping {
-                region,
-                frame: [1280, 720],
-            },
-        )
-        .unwrap();
-        foreground_fixture(&fx, Some(if flag == "--arrow-button" { 3 } else { 1 }));
-        b.input.observe_receiver(target, region);
-        let reply = b.input.guarded_arrow(&keys, target);
-        eprintln!("receiver={flag} result={reply:?}");
-        if flag == "--arrow-button" {
-            assert!(reply.is_ok());
-            assert_eq!(fx.out.recv_timeout(Duration::from_secs(1)).unwrap(), "arrow right");
-            assert!(
-                b.input.guarded_arrow(&keys, target).is_err(),
-                "proof cannot be replayed"
-            );
-        } else {
-            assert!(reply.is_err());
-        }
-        assert!(fx.out.recv_timeout(Duration::from_millis(80)).is_err());
-    }
-}
-
-#[test]
 fn inspect_visible_native_controls() {
     if !enabled() {
         return;
     }
     let _com = win::init().unwrap();
-    let mut b = win::backends(None, false).unwrap();
+    let mut b = win::backends(false).unwrap();
     let display = b
         .capture
         .displays()
@@ -780,7 +389,7 @@ fn whole_screen_fixture_clicks() {
         return;
     }
     let _com = win::init().unwrap();
-    let mut b = win::backends(None, false).unwrap();
+    let mut b = win::backends(false).unwrap();
     let display = b
         .capture
         .displays()
@@ -792,9 +401,9 @@ fn whole_screen_fixture_clicks() {
     let fx = launch_fixture(&["--fullscreen-fixture"]);
     std::thread::sleep(Duration::from_millis(350));
     let scope = CaptureScope::FullScreen { display };
-    let capture = privacy::plan_capture(&scope, region, &[]).unwrap();
+    let capture = privacy::plan_capture(&scope, region);
     let frame = b.capture.grab(display, &capture).unwrap();
-    assert!(frame.owner.is_none() && frame.jpeg.starts_with(&[0xff, 0xd8]));
+    assert!(frame.jpeg.starts_with(&[0xff, 0xd8]));
     let mapping = plan::Mapping {
         region,
         frame: [frame.width, frame.height],
@@ -908,7 +517,7 @@ fn capture_opens_on_a_second_thread() {
     let open = || {
         std::thread::spawn(|| {
             let _com_apartment = win::init().unwrap();
-            win::backends(None, false).map(|_| ()).unwrap();
+            win::backends(false).map(|_| ()).unwrap();
         })
     };
     open().join().unwrap();
@@ -969,16 +578,11 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     let _com_apartment = win::init().unwrap();
     let fx = fixture();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let target = loop {
-        match win::find_target("stardive-fixture") {
-            Ok(t) => break t,
-            Err(e) if Instant::now() > deadline => panic!("{e}"),
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
-        }
+    let target = TargetBinding {
+        pid: fx.pid,
+        start_time: win::probe::start_time(fx.pid).unwrap(),
     };
-    assert_eq!(target.pid, fx.pid);
-    let mut b = win::backends(Some(target), false).unwrap();
+    let mut b = win::backends(false).unwrap();
     // SAFETY: reads key state only.
     let lshift_down = || unsafe { GetAsyncKeyState(0xA0) } < 0;
 
@@ -1019,19 +623,14 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
 #[test]
 #[ignore = "real Windows desktop latency and frame benchmark"]
 fn benchmark_frame_edge_placement_and_change_detection() {
-    use freefall_windows::{frame, win::jpeg::Jpeg, winlist};
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_MINIMIZE, ShowWindowAsync};
+    use freefall_windows::{frame, win::jpeg::Jpeg};
 
     let _com = win::init().unwrap();
 
     // 1. Compare 1920 vs 1280 downscale + WIC JPEG encode on a real 1920x1080 BGRA frame.
-    let mut b_screen = win::backends(None, false).unwrap();
+    let mut b_screen = win::backends(false).unwrap();
     let bounds = b_screen.capture.display_bounds(1).unwrap();
-    let plan = CapturePlan {
-        region: bounds,
-        keep: None,
-        windows: None,
-    };
+    let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds);
     let t_grab = Instant::now();
     let f1280 = b_screen.capture.grab(1, &plan).unwrap();
     let grab_ms = t_grab.elapsed().as_secs_f64() * 1000.0;
@@ -1078,96 +677,33 @@ fn benchmark_frame_edge_placement_and_change_detection() {
         bytes_1280 as f64 / 1024.0,
     );
 
-    // 2. Local window placement check (< 1 ms) + minimize/restore + WGC change detection on real fixture.
+    // 2. Real WGC change-gated frame detection latency on full screen after a UIA SetValue paint.
     let fx = launch_fixture(&[]);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let target = loop {
-        match win::find_target("stardive-fixture") {
-            Ok(t) => break t,
-            Err(e) if Instant::now() > deadline => panic!("{e}"),
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
-        }
+    let target = TargetBinding {
+        pid: fx.pid,
+        start_time: win::probe::start_time(fx.pid).unwrap(),
     };
-    let mut front_us = 0.0;
-    for _ in 0..10 {
-        let s = Instant::now();
-        let _ = win::probe::frontmost();
-        front_us += s.elapsed().as_secs_f64() * 1_000_000.0;
-    }
-    let s = Instant::now();
-    let raws = win::probe::raw_windows();
-    let fg = unsafe { GetForegroundWindow() }.0 as isize;
-    let memo = win::probe::memo_start_time();
-    let placement_before = winlist::classify_placement(&raws, target, fg, &memo);
-    let placement_ms = s.elapsed().as_secs_f64() * 1000.0;
-
-    // Minimize the fixture, verify Minimized state, then restore via prepare_target (Drive mode).
-    let fx_hwnd = raws
-        .iter()
-        .find(|w| w.pid == fx.pid && w.on_screen())
-        .map(|w| w.hwnd)
-        .unwrap();
-    unsafe {
-        let _ = ShowWindowAsync(win::probe::hwnd(fx_hwnd), SW_MINIMIZE);
-    }
-    std::thread::sleep(Duration::from_millis(150));
-    let raws_min = win::probe::raw_windows();
-    let fg_min = unsafe { GetForegroundWindow() }.0 as isize;
-    let placement_min = winlist::classify_placement(&raws_min, target, fg_min, &win::probe::memo_start_time());
-    assert_eq!(placement_min, winlist::WindowPlacement::Minimized);
-
-    let t_restore = Instant::now();
-    let restored = win::prepare_target("stardive-fixture", Some(target), false).unwrap();
-    let restore_ms = t_restore.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(restored, target);
-    let raws_after = win::probe::raw_windows();
-    let fg_after = unsafe { GetForegroundWindow() }.0 as isize;
-    let placement_after = winlist::classify_placement(&raws_after, target, fg_after, &win::probe::memo_start_time());
-
-    eprintln!(
-        "BENCH_PLACEMENT frontmost_avg_us={:.1} classify_ms={:.2} | before={:?} -> minimized={:?} -> after_drive_prepare={:?} (restore_ms={:.1})",
-        front_us / 10.0,
-        placement_ms,
-        placement_before,
-        placement_min,
-        placement_after,
-        restore_ms,
-    );
-
-    // 3. Real WGC change-gated frame detection latency after a UIA SetValue paint.
-    let mut b_priv = win::backends(Some(target), true).unwrap();
-    let d_bounds = b_priv.capture.display_bounds(1).unwrap();
-    let p_plan = privacy::plan_capture(
-        &CaptureScope::Private {
-            display: 1,
-            binding: target,
-            name: "stardive-fixture".into(),
-        },
-        d_bounds,
-        &b_priv.capture.windows(),
-    )
-    .unwrap();
-    let first = b_priv.capture.grab(1, &p_plan).unwrap();
-    let tree = b_priv
+    let first = b_screen.capture.grab(1, &plan).unwrap();
+    let tree = b_screen
         .ax
-        .tree(target, p_plan.region, [first.width, first.height])
+        .tree(target, plan.region, [first.width, first.height])
         .unwrap();
     let (table, _) = privacy::element_table(&tree, target, [first.width, first.height]);
     let field = table.iter().find(|e| e.role == "field").unwrap();
     // Drain any initial compositor settle frames, then mutate the UI via UIA and time has_pending_frame().
     std::thread::sleep(Duration::from_millis(200));
-    let _ = b_priv.capture.grab(1, &p_plan).unwrap();
-    let idle_pending = b_priv.capture.has_pending_frame();
+    let _ = b_screen.capture.grab(1, &plan).unwrap();
+    let idle_pending = b_screen.capture.has_pending_frame();
 
     let t_mutate = Instant::now();
-    b_priv
+    b_screen
         .ax
         .act(target, field, &AxAction::Insert("fast-frame-check".into()))
         .unwrap();
     let mut detected_ms = None;
     let wait_until = Instant::now() + Duration::from_secs(1);
     while Instant::now() < wait_until {
-        if b_priv.capture.has_pending_frame() {
+        if b_screen.capture.has_pending_frame() {
             detected_ms = Some(t_mutate.elapsed().as_secs_f64() * 1000.0);
             break;
         }

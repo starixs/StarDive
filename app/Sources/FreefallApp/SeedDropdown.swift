@@ -1320,10 +1320,10 @@ struct SeedSelectShowcase: View {
         let menuSections = [
             SeedMenuSection([
                 SeedMenuItem(title: tr("前台", "Drive"), detail: tr("在前台操作当前桌面，你随时可以接管。", "Acts on screen directly; take over any time."), symbol: "cursorarrow.click", isSelected: true, action: {}),
-                SeedMenuItem(title: tr("后台", "Background"), detail: tr("在共享应用内操作，鼠标留给你。", "Acts in the shared app without moving your pointer."), symbol: "square.on.square", action: {}),
+                SeedMenuItem(title: tr("后台", "Background"), detail: tr("在共享屏幕的应用内操作，鼠标留给你。", "Acts on apps on the shared screen without moving your pointer."), symbol: "square.on.square", action: {}),
             ]),
             SeedMenuSection([
-                SeedMenuItem(title: tr("共享范围：整个屏幕", "Scope: Entire screen"), symbol: "display", action: {}),
+                SeedMenuItem(title: tr("共享范围：共享一个屏幕", "Scope: Share one screen"), symbol: "display", action: {}),
             ]),
             SeedMenuSection([
                 SeedMenuItem(title: tr("设置…", "Settings…"), symbol: "slider.horizontal.3", action: {}),

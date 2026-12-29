@@ -90,12 +90,14 @@ final class ScreenDirectory {
     let gesture: String
     let backend: Executor
     let point: CGPoint
+    let isTargetValid: () -> Bool
     private var selected = false
     private var consumed = false
     private var previousWindows: [AXNode]?
 
     init(target: ProcessIdentity, window: AXNode, number: Int, row: ElementEntry<AXNode>, url: URL,
-         mapping: Mapping, gesture: String, point: CGPoint, backend: Executor, allowLocal: Bool) {
+         mapping: Mapping, gesture: String, point: CGPoint, backend: Executor, allowLocal: Bool,
+         isTargetValid: @escaping () -> Bool = { true }) {
         originalFront = Apps.frontmost?.processIdentifier
         localID = allowLocal ? Self.localDirectoryID(url, pid: target.pid) : nil
         token = (localID == nil ? "dir_" : "dir_local-") + UUID().uuidString
@@ -108,6 +110,7 @@ final class ScreenDirectory {
         self.gesture = gesture
         self.point = point
         self.backend = backend
+        self.isTargetValid = isTargetValid
     }
 
     static func permits(_ command: Command, mode: InputMode, gesture: String, selected: Bool) -> Bool {
@@ -233,7 +236,7 @@ final class ScreenDirectory {
         }
     }
 
-    private var positionValid: () -> Bool = { true }
+    var positionValid: () -> Bool = { true }
 
     /// Limit traversal to lists in on-screen, standard directory windows.
     /// Only hit-tested, visible rows may supply a local suggestion or input.
@@ -264,7 +267,7 @@ final class ScreenDirectory {
                   pid != own, bound == nil || bound?.pid == pid, let number = w[kCGWindowNumber as String] as? Int,
                   let dict = w[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: dict), bounds.intersects(area),
-                  let app = NSRunningApplication(processIdentifier: pid), let identifier = app.bundleIdentifier,
+                  let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier != nil,
                   let identity = ProcessIdentity.of(pid), bound == nil || bound == identity else { continue }
             guard valid(), ProcessInfo.processInfo.systemUptime - start < 1.8 else { return (nil, "stale") }
             if let appName {
@@ -328,13 +331,14 @@ final class ScreenDirectory {
                                      label: label) else { continue }
                     let info = AXElementInfo(role: role, value: name, x: pixel.x, y: pixel.y, w: 1, h: 1, n: 1)
                     let entry = ElementEntry(info: info, actionable: true, snapshot: snap, ref: node)
-                    let scoped = Executor(mode: backend.mode, targetApp: identifier, poster: backend.poster, clock: backend.clock)
-                    scoped.boundTarget = {
-                        guard valid(), ProcessIdentity.of(pid) == identity else { return nil }
-                        return identity
-                    }
+                    let scoped = Executor(mode: backend.mode, poster: backend.poster, clock: backend.clock)
+                    scoped.sharedDisplay = backend.sharedDisplay
+                    scoped.requireSharedDisplay = backend.requireSharedDisplay
+                    scoped.lastPID = pid
+                    let targetValid: () -> Bool = { valid() && ProcessIdentity.of(pid) == identity }
                     match = ScreenDirectory(target: identity, window: win, number: number, row: entry, url: url,
-                                            mapping: mapping, gesture: gesture, point: center, backend: scoped, allowLocal: allowLocal)
+                                            mapping: mapping, gesture: gesture, point: center, backend: scoped,
+                                            allowLocal: allowLocal, isTargetValid: targetValid)
                     match?.positionValid = inPosition
                 } else { queue += listChildren(node, role: role) }
             }
@@ -406,7 +410,7 @@ final class ScreenDirectory {
     }
 
     func readback() -> String {
-        guard backend.boundTarget() == target, let rect = window.frame,
+        guard isTargetValid(), let rect = window.frame,
               let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number)) as? [[String: Any]],
               let w = info.first, w[kCGWindowOwnerPID as String] as? Int32 == target.pid,
               let bounds = w[kCGWindowBounds as String] as? NSDictionary,
@@ -442,15 +446,15 @@ final class ScreenDirectory {
                   let active = AXNode.application(pid: target.pid).node(kAXFocusedWindowAttribute) else { return false }
             return CFEqual(active.element, window.element)
         }, valid: {
-            !backend.cancelled && backend.boundTarget() == target && FolderMenu.modifiersClear()
+            !backend.cancelled && isTargetValid() && FolderMenu.modifiersClear()
                 && backend.activePreDispatchCheck?() == nil
         }, activate: {
             guard localID != nil, let originalFront, Apps.frontmost?.processIdentifier == originalFront,
                   let app = NSRunningApplication(processIdentifier: target.pid),
-                  !backend.cancelled, backend.boundTarget() == target,
+                  !backend.cancelled, isTargetValid(),
                   backend.activePreDispatchCheck?() == nil else { return false }
             _ = app.activate(options: [])
-            guard !backend.cancelled, backend.boundTarget() == target,
+            guard !backend.cancelled, isTargetValid(),
                   backend.activePreDispatchCheck?() == nil else { return false }
             _ = window.perform(kAXRaiseAction)
             return true
@@ -470,7 +474,7 @@ final class ScreenDirectory {
         defer { backend.activePreDispatchCheck = outerCheck }
         let refused = ExecOutcome(ok: false, error: "stale_target", via: "none")
         guard !consumed, positionValid(), Self.permits(command, mode: backend.mode, gesture: gesture, selected: selected),
-              backend.boundTarget() == target, Executor.folderReceiver(point, target: target.pid) == number,
+              isTargetValid(), Executor.folderReceiver(point, target: target.pid) == number,
               row.ref.attr(kAXURLAttribute) as? URL == url, let hit = Executor.boundFolderHit(row, pid: target.pid, point: point),
               let current = row.ref.node(kAXWindowAttribute), CFEqual(current.element, window.element),
               sameDirectory(), !backend.cancelled else { return refused }
@@ -481,7 +485,7 @@ final class ScreenDirectory {
         // Activation is an action, never part of the lookup. Recheck the
         // original receiver and row after changing focus; do not click to focus.
         guard (backend.mode != .background || FolderMenu.modifiersClear()),
-              focusForDrive(), !backend.cancelled, backend.boundTarget() == target, sameDirectory(),
+              focusForDrive(), !backend.cancelled, isTargetValid(), sameDirectory(),
               Executor.folderReceiver(point, target: target.pid) == number, hit.stillMatches() else { return refused }
         consumed = true
         if gesture == "shortcut", !selected {
@@ -495,7 +499,7 @@ final class ScreenDirectory {
             AXUIElementSetMessagingTimeout(app.element, 0.1)
             let previous = app.windows
             guard previous.contains(where: { CFEqual($0.element, window.element) }),
-                  backend.boundTarget() == target, !backend.cancelled, hit.stillMatches(),
+                  isTargetValid(), !backend.cancelled, hit.stillMatches(),
                   sameDirectory(), !backend.cancelled else { return refused }
             previousWindows = previous
             if let veto = preDispatchCheck() { return ExecOutcome(ok: false, error: veto, via: "none") }
@@ -504,6 +508,12 @@ final class ScreenDirectory {
             return ExecOutcome(ok: error == nil, error: error, via: "workspace", postedAt: sent)
         }
         let native = backend.mode == .drive
-        return backend.execute(command, mapping: mapping, folder: native && Executor.isFolderGesture(command) ? row : nil)
+        let recipient = gesture == "shortcut" && backend.mode == .drive ? target : nil
+        return backend.execute(
+            command,
+            mapping: mapping,
+            folder: native && Executor.isFolderGesture(command) ? row : nil,
+            frameRecipient: recipient
+        )
     }
 }

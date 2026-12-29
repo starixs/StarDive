@@ -353,63 +353,6 @@ extension LocalAXGuardTests {
 }
 
 extension LocalAXGuardTests {
-    @MainActor @Test(arguments: ["ordinary", "canvas", "approve", "deny", "rebound", "unbound"])
-    func privateClick(_ scenario: String) async throws {
-        var config = SessionConfig()
-        config.mode = .background
-        config.captureMode = .app
-        config.targetApp = "SyntheticCanvas"
-        config.captureEnabled = false
-        let poster = RecordingPoster()
-        let overlay = OverlayController()
-        let session = ClientSession(config: config, overlay: overlay, poster: poster)
-        let bound = ProcessIdentity(pid: 2147483647, startSec: 1, startUsec: 0)
-        var current: ProcessIdentity? = scenario == "unbound" ? nil : bound
-        session.executor.boundTarget = { current }
-        session.executor.targetAlive = { $0 == current }
-        session.executor.preferAX = false
-        var systemReads = 0
-        var appReads: [pid_t] = []
-        session.readClickTarget = { _ in systemReads += 1; return nil }
-        session.readAppClickTarget = { pid, _ in
-            appReads.append(pid)
-            if scenario == "canvas" { return nil }
-            return AXTargetSnapshot(role: "AXButton", title: scenario == "ordinary" ? "保存草稿" : "删除")
-        }
-        session.bindOverlay()
-        session.handle(Envelope(type: EventType.liveState, ts: 0,
-                                data: ["on": true, "provider": .string(LiveProviders.qwenDirect)]))
-        let map = Mapping(shotW: 100, shotH: 100, display: PointerDispatchTests.display)
-        session.latest = map
-        session.frames[1] = map
-        session.history.record(seq: 1, ts: session.clock.now(), changedRect: nil)
-        let item: [String: JSONValue] = [
-            "cmd_id": "private", "line": "click 10 10", "mode": "background", "frame_seq": 1, "confirm_handoff": true
-        ]
-        let first = try await sendReviewCommand(item, to: session)
-        if ["approve", "deny", "rebound"].contains(scenario) {
-            #expect(poster.log.isEmpty)
-            let token = try #require(first.observed["confirm_token"])
-            if scenario == "rebound" {
-                current = ProcessIdentity(pid: bound.pid, startSec: 2, startUsec: 0)
-            }
-            if scenario != "deny" {
-                let resumed = try await sendReviewCommand(item, to: session, token: token)
-                #expect(resumed.ok == (scenario == "approve"))
-            }
-        }
-        let downs = poster.log.filter { $0.0.kind == .mouseDown }.count
-        print("sky-ax private \(scenario) system=\(systemReads) app=\(appReads) downs=\(downs)")
-        #expect(systemReads == 0)
-        #expect(appReads == Array(repeating: bound.pid, count: scenario == "approve" ? 2 : scenario == "unbound" ? 0 : 1))
-        #expect(poster.log.allSatisfy { $0.1 == .process(bound.pid) })
-        if ["ordinary", "canvas", "approve"].contains(scenario) {
-            #expect(downs == 1)
-        } else {
-            #expect(poster.log.isEmpty)
-        }
-    }
-
     @MainActor @Test(arguments: [
         "icon_sensitive_approve", "icon_sensitive_deny", "named_safe_sensitive",
         "key_chord_deny", "key_chord_approve",

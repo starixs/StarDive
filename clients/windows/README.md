@@ -10,43 +10,25 @@ WebSocket like the macOS app does.
 ```
 stardive-windows [--brain ws://127.0.0.1:8765/v1/session]
                  [--text "..." | --stay SECONDS] [--seconds N]
-                 [--mode drive|background] [--private APP]
+                 [--mode drive|background]
 stardive-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
-`drive` (foreground) is the default. Full screen is the default capture scope; `--private
-APP` (the executable name, e.g. `notepad`) binds the session to the topmost
-running instance of that app (pid plus process creation time). Background
-mode needs `--private APP`: it only acts on the bound app, and a full-screen
-session binds none. When a usable name is available, the Background planner
-gets the bound app's file name as an untrusted hint, even when another window
-is in front. The run log omits this hint.
+`drive` (foreground) is the default. Every session shares one single screen
+with strict isolation of any other displays. `background` acts on windows
+within the selected screen without moving the user's pointer.
 
 The client prints what it shares before the first
 frame, and Windows draws its yellow capture border around it while the run
-lasts. `--private WindowsTerminal` is refused: its tabs can hold other
-programs, so the agent could see or type into the wrong one. Start a shell in
-a console window of its own (`conhost.exe powershell`) and name the shell.
-A Store app is found by its own executable (`Notepad`, `CalculatorApp`), not by
-ApplicationFrameHost, which draws every Store app's frame:
-`--private ApplicationFrameHost` is refused for that reason. When no window
-matches, the error lists the visible windows it considered (title, executable
-file name, and why each did not count); titles can name your files, so edit
-them before sharing that list.
-On the normal desktop, press Esc twice to stop everything.
+lasts. On the normal desktop, press Esc twice to stop everything.
 
 Background refuses explicit focus requests and disables automatic focus
 before UI Automation pattern actions. If StarDive cannot verify that setting,
 the session stops before running any actions. A control may still take focus
-while handling a click.
-
-In Background mode, if Windows reports that an element takes no text
-before an insert starts, StarDive waits up to five seconds for a newer
-frame and an updated or reconfirmed element list. If either is missing,
-the task stops. Otherwise the planner can choose a different field on
-its next turn. The client never automatically resends
-the text. An error during the write still stops the task because some
-text may already have reached the app.
+while handling a click. CLI `--mode background` runs with `--text` or `--stay`
+require real Windows backends (not `--fake`) and an owner-verified brain (the
+bundled brain launched automatically by `stardive-windows`, or both
+`FREEFALL_OWNER_TOKEN` and `FREEFALL_OWNER_BRAIN` matching `--brain`).
 
 For a connection check without screen capture, omit both `--text` and
 `--stay`. A zero `--stay` duration is the same as omitting it.
@@ -54,7 +36,7 @@ For a connection check without screen capture, omit both `--text` and
 A positive `--stay` duration keeps capture active. Use
 `--fake` for synthetic frames. The client sends no task of its own, so an
 external driver can use the session. The MCP tool `freefall_observe`
-returns the newest frame and accessibility element table (`#N` ids).
+returns the newest frame of the shared screen.
 `freefall_act` sends commands down the same socket. Frames refresh about
 once a second. You cannot combine a positive `--stay` with `--text`.
 
@@ -80,12 +62,11 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Part | Windows API | Decisions (tested on any OS) |
 |---|---|---|
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
-| Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, fit the longer edge to 1920) |
-| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
-| Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
-| Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
-| Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
-| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
+| Capture, single screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG (strictly isolated to the single chosen display) | `frame.rs` (fit the longer edge to 1920) |
+| Accessibility | `IUIAutomation` single-screen `WinAx` foreground-window `inspect` (clipped to the selected display) and `WinRiskProbe` local safety guard | `ax.rs`, `ax_guard.rs` |
+| Secure fields | `IsPassword` checked before reading values; password fields and controls under them are never exposed or read | `ax.rs`, `ax_guard.rs` |
+| Act, background | `WindowFromPoint` hit-tested on the selected display; `ax::background_press` (`InvokePattern`, `TogglePattern`, `SelectionItemPattern`) or `PostMessageW` to the clicked window on the selected display, with subsequent keys and modifier chords (`post_background_chord`) scoped strictly to that clicked window without moving the pointer | `win/input.rs`, `ax.rs` |
+| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); every point and press must lie on the shared display and keys go out only while the foreground window is on the shared display; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
 
@@ -114,23 +95,13 @@ Shift+Delete and checks other combos for risk, and typed text goes through
 the Windows shell deny rules.
 
 Coordinates: the client is per-monitor DPI aware (v2), so global points are
-physical pixels and every display reports scale 1. Full-screen capture uses
-the primary monitor (display 1). At startup, `--private APP` picks the monitor
-showing the largest part of the app's topmost visible window. It stays on
-that monitor for the session. If you move the app to another monitor, start
-a new session there. If the selected display moves, changes size or disappears
-during a capture, StarDive stops before sending that frame. Retry the task
-after the display layout settles.
-
-A `window item` error means Windows could not create a capture item for
-one of the target's windows. The number counts the windows selected for
-that frame from back to front. Overlapping regions count once per window.
-`foreground just after failure` reports whether that exact window was in
-front when checked immediately afterward (`yes`, `no` or `unknown`).
-Focus can change between the failure and the check.
-With `--text`, an `initial capture` error means the request was never sent.
-A `capture refresh` error means it was sent. Check the app before retrying.
-With `--stay`, the client labels both stages separately and sends no task text of its own.
+physical pixels and every display reports scale 1. Each session captures a
+single chosen monitor (defaulting to the monitor under the pointer or the
+primary monitor). Any other monitors are strictly isolated: off-display
+pointers are omitted, unshared foreground context is suppressed, and input is
+refused outside the shared display. If the selected display moves, changes size
+or disappears during a capture, StarDive stops before sending that frame. Retry
+the task after the display layout settles.
 
 ## Tests
 
@@ -143,12 +114,9 @@ make test-clients      # plus the real brain: tests/brain_platform.rs checks ctr
 `tests/e2e_windows.rs` runs on a real Windows desktop only (the
 `windows-latest` CI job sets `FREEFALL_WINDOWS_E2E=1`): it starts the brain
 with a scripted fake model and the fixture app (`src/bin/fixture.rs`: a Name
-field, a Password field holding a known secret, a button), binds to the
-fixture in Private mode, types into the field and presses the button through
-UI Automation, and checks that the fixture saw the press, the secret never
-appeared in any tree, every read and frame was the fixture's, a full-screen
-frame is a JPEG of the primary display, and the hooks turn the user's Esc
-twice into a stop while ignoring the agent's own tagged Esc.
+field, a Password field holding a known secret, a button), exercises
+single-screen capture, input isolation, desktop guards, and double-Esc stop
+hooks while ignoring the agent's own tagged Esc.
 
 ## Windows CI coverage
 
@@ -204,7 +172,7 @@ and `stardive-windows` both work by name in a new terminal (public #1105).
   nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce) in
   `session.create` and needs HMAC-SHA256(token, "freefall owner brain\n" +
   nonce) back in `session.created`: the Mac app's handshake. Until then the
-  client acts on nothing the brain sends (no command, element table or
+  client acts on nothing the brain sends (no command or
   confirmation reply), and without it the run stops with "brain not
   verified" before any frame. The token never crosses the socket. If another
   program (not a StarDive brain) holds the asked port, the client starts its

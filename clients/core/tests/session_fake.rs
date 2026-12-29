@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Input};
+use freefall_client_core::backend::Input;
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
@@ -51,28 +51,62 @@ impl Brain {
     }
 }
 
-fn session(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandles) {
-    platform_session(mode, private, None)
+/// Input wrapper that opts into single-screen Background mode (like `WinInput`).
+struct ScreenBackgroundInput(Box<dyn Input>);
+
+impl Input for ScreenBackgroundInput {
+    fn screen_background(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        self.0.post(events, mode, target)
+    }
+    fn held(&self) -> Vec<String> {
+        self.0.held()
+    }
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.0.release_all()
+    }
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.0.let_go()
+    }
 }
 
-fn platform_session(mode: Mode, private: bool, platform: Option<&str>) -> (Client<MemTransport>, Brain, FakeHandles) {
+fn session(mode: Mode) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
-    let (backends, handles) = fakes::backends(private.then_some(APP));
+    let (mut backends, handles) = fakes::backends();
     let mut cfg = ClientConfig::new("freefall-test/0.1");
     cfg.mode = mode;
-    cfg.platform = platform.map(str::to_owned);
-    if private {
-        cfg.scope = CaptureScope::Private {
-            display: 1,
-            binding: APP,
-            name: "FixtureApp".into(),
-        };
+    if mode == Mode::Background {
+        backends.input = Box::new(ScreenBackgroundInput(backends.input));
+        cfg.owner_token = Some("owner-secret".into());
     }
     let mut brain = Brain(brain_end);
-    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let token = cfg.owner_token.clone();
     let mut c = Client::new(cfg, client_end, backends);
+    let handle = std::thread::spawn(move || {
+        let create = brain.expect("session.create");
+        let mut created = json!({"session": "s_1", "brain": "freefall/0.2"});
+        if let (Some(tok), Some(nonce)) = (token.as_deref(), create["owner_nonce"].as_str()) {
+            created["owner_proof"] = json!(freefall_client_core::owner::proof(
+                tok,
+                freefall_client_core::owner::Role::Brain,
+                nonce
+            ));
+        }
+        brain.say("session.created", created);
+        (brain, create)
+    });
     c.start(Duration::from_secs(1)).unwrap();
-    let create = brain.expect("session.create");
+    let (brain, create) = handle.join().unwrap();
     assert_eq!(create["mode"], json!(mode.as_str()));
     (c, brain, handles)
 }
@@ -101,7 +135,7 @@ fn button(title: &str, rect: [i64; 4], enabled: bool) -> AxNode {
 fn frames_say_they_were_captured_after_the_inputs_before_them() {
     // The brain's settle counts a frame captured after a command's `at` as
     // showing that command, even when the frame beats the acknowledgement.
-    let (mut c, mut brain, _h) = session(Mode::Drive, false);
+    let (mut c, mut brain, _h) = session(Mode::Drive);
     assert!(c.capture_once().unwrap());
     brain.expect("media");
     let first = brain.expect("media.frame.meta")["captured"].as_f64().unwrap();
@@ -121,7 +155,7 @@ fn frames_say_they_were_captured_after_the_inputs_before_them() {
 
 #[test]
 fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
-    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    let (mut c, mut brain, h) = session(Mode::Drive);
     assert!(c.capture_once().unwrap());
     assert_eq!(brain.expect("media")["seq"], 1);
     brain.expect(ev::FRAME_META);
@@ -159,7 +193,7 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
 
 #[test]
 fn full_screen_drive_dispatches_and_validates_modes() {
-    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    let (mut c, mut brain, h) = session(Mode::Drive);
     assert!(c.capture_once().unwrap());
     assert_eq!(brain.expect("media")["seq"], json!(1));
     let meta = brain.expect("media.frame.meta");
@@ -199,7 +233,7 @@ fn full_screen_drive_dispatches_and_validates_modes() {
 
 #[test]
 fn confirmations_are_denied_and_queries_never_read_other_apps() {
-    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    let (mut c, mut brain, h) = session(Mode::Drive);
     assert_eq!(c.cfg.confirm, ConfirmPolicy::Deny);
     brain.say(
         "confirm.request",
@@ -219,236 +253,6 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
     assert!(h.ax_reads.borrow().is_empty());
 }
 
-#[test]
-fn unsupported_single_window_commands_never_become_plain_keystrokes() {
-    assert!(!CAPABILITIES.contains(&"input.single_window"));
-    let (mut c, mut brain, h) = session(Mode::Background, true);
-    assert!(c.capture_once().unwrap());
-    brain.expect("media");
-    assert_eq!(brain.expect(ev::FRAME_META)["windows"], 1);
-    brain.expect(ev::AX_ELEMENTS);
-
-    let plain = json!({"cmd_id": "plain", "line": "press left", "frame_seq": 1, "mode": "background"});
-    for value in [json!(true), json!(false), Value::Null, json!("true"), json!(1)] {
-        let mut guarded = plain.clone();
-        guarded["single_window"] = value;
-        guarded["cmd_id"] = json!("guarded");
-        let r = command(&mut brain, &mut c, json!([guarded]));
-        assert_eq!(r[0]["ok"], false);
-        assert_eq!(r[0]["error"], "stale_target");
-        assert!(h.posted.borrow().is_empty());
-    }
-
-    // Even an invalid guarded wait is rejected before it can delay the queue.
-    let wait = json!({"cmd_id": "wait", "line": "wait 10000", "single_window": true});
-    let r = command(&mut brain, &mut c, json!([wait, plain]));
-    assert_eq!(r[0]["error"], "stale_target");
-    assert_eq!(r[1]["cmd_id"], "plain");
-    assert_eq!(r[1]["ok"], true);
-    assert_eq!(h.posted.borrow().len(), 2);
-}
-
-#[test]
-fn windows_folder_requires_a_matching_surface_and_never_downgrades_to_clicks() {
-    let (mut c, mut brain, h) = platform_session(Mode::Background, true, Some("windows"));
-    let mut row = button("ProofFolder", [100, 100, 80, 30], true);
-    row.role = "row".into();
-    row.id = Some("explorer-child-1234567890abcdef".into());
-    h.tree.borrow_mut().push(row);
-    assert!(c.capture_once().unwrap());
-    brain.expect("media");
-    brain.expect("media.frame.meta");
-    let table = brain.expect("ax.elements");
-    let check = |id: &str, line: &str, display: u32| {
-        json!({
-            "cmd_id":id,"line":line,"mode":"background","frame_seq":1,
-            "target":{"x":120,"y":115,"display":display},
-            "open_folder":{"table":table["table"],"n":1}
-        })
-    };
-    let results = command(
-        &mut brain,
-        &mut c,
-        json!([
-            check("correct", "double 120 115", 1),
-            check("other_display", "double 120 115", 2),
-            check("wrong_point", "double 123 115", 1),
-            check("ordinary", "click 120 115", 1)
-        ]),
-    );
-    assert_eq!(results[0]["ok"], true, "{:?}", results);
-    for r in &results[1..] {
-        assert_eq!(r["error"], "stale_target");
-    }
-    h.tree.borrow_mut()[0].id = Some("explorer-child-ffffffffffffffff".into());
-    let r = command(&mut brain, &mut c, json!([check("new_parent", "double 120 115", 1)]));
-    assert_eq!(r[0]["error"], "stale_target");
-}
-
-#[test]
-fn private_background_session_acts_on_the_target_without_the_pointer() {
-    let (mut c, mut brain, h) = session(Mode::Background, true);
-    h.tree.borrow_mut().extend([
-        button("Search", [600, 300, 80, 30], true),
-        button("Later", [100, 100, 80, 30], false),
-    ]);
-    assert!(c.capture_once().unwrap());
-    brain.expect("media");
-    let meta = brain.expect("media.frame.meta");
-    assert_eq!(meta["region"], json!([92.0, 92.0, 816.0, 516.0]));
-    assert_eq!(meta["windows"], json!(1));
-    let table = brain.expect("ax.elements");
-    assert_eq!(table["table"], json!("t1"));
-    assert_eq!(table["elements"][0]["title"], json!("Search"));
-    assert_eq!(table["elements"][1]["enabled"], json!(false));
-    assert!(c.capture_once().unwrap());
-    brain.expect("media");
-    brain.expect("media.frame.meta");
-    assert_eq!(brain.expect("ax.elements")["unchanged"], json!(true));
-
-    let el = |n| json!({"table": "t1", "n": n});
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([
-            {"cmd_id": "c1", "line": "press #1", "frame_seq": 2, "mode": "background", "element": el(1)},
-            {"cmd_id": "c2", "line": "type #1 \"Jev\"", "frame_seq": 2, "mode": "background", "element": el(1)},
-            {"cmd_id": "c3", "line": "press #2", "frame_seq": 2, "mode": "background", "element": el(2)},
-            {"cmd_id": "c4", "line": "press #1", "frame_seq": 2, "mode": "background", "element": {"table": "t9", "n": 1}},
-            {"cmd_id": "c5", "line": "click 10 10", "frame_seq": 2, "mode": "background"},
-        ]),
-    );
-    assert_eq!(r[0]["observed"]["via"], json!("ax-press"));
-    assert_eq!(r[1]["observed"]["via"], json!("ax-insert"));
-    assert_eq!(r[2]["error"], json!("element_disabled"));
-    assert_eq!(r[3]["error"], json!("stale_target"));
-    assert_eq!(r[4]["observed"]["via"], json!("pid-events"));
-    assert_eq!(h.acted.borrow().len(), 2);
-    assert!(h.posted.borrow().iter().all(|(m, _)| *m == Mode::Background));
-
-    // The element moved: the old table no longer holds.
-    h.tree.borrow_mut()[0].rect = [10, 10, 80, 30];
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([{"cmd_id": "c6", "line": "press #1", "frame_seq": 2, "mode": "background", "element": el(1)}]),
-    );
-    assert_eq!(r[0]["error"], json!("stale_target"));
-    // Queries answer with the target's elements only.
-    brain.say("ax.query", json!({"query_id": "q1"}));
-    c.pump(T).unwrap();
-    let res = brain.expect("ax.result");
-    assert_eq!(res["app"], json!("FixtureApp"));
-    assert_eq!(res["elements"].as_array().unwrap().len(), 2);
-    assert!(h.ax_reads.borrow().iter().all(|b| *b == APP));
-}
-
-#[test]
-fn an_element_command_cannot_follow_an_ok_button_into_another_dialog() {
-    let tree = |dialog: Option<&str>, x| {
-        let ok = button("OK", [x, 300, 80, 30], true);
-        match dialog {
-            Some(title) => AxNode {
-                role: "window".into(),
-                title: Some(title.into()),
-                owner: Some(APP),
-                rect: [0, 0, 800, 480],
-                dialog: true,
-                children: vec![ok],
-                ..Default::default()
-            },
-            None => ok,
-        }
-    };
-    let open = Some("Open document?");
-    let discard = Some("Discard changes?");
-    for (before, after, x, stale) in [
-        (open, open, 600, false),
-        (open, open, 605, true),
-        (open, discard, 600, true),
-        (None, discard, 600, true),
-        (open, None, 600, true),
-    ] {
-        let (mut c, mut brain, h) = session(Mode::Background, true);
-        h.tree.borrow_mut().push(tree(before, 600));
-        assert!(c.capture_once().unwrap());
-        brain.expect("media");
-        brain.expect("media.frame.meta");
-        let table = brain.expect("ax.elements");
-        assert_eq!(table["elements"][0]["dialog"], json!(before));
-
-        h.tree.borrow_mut()[0] = tree(after, x);
-        let result = command(
-            &mut brain,
-            &mut c,
-            json!([{"cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
-                    "element": {"table": table["table"], "n": 1}}]),
-        );
-        if stale {
-            assert_eq!(result[0]["error"], "stale_target", "{before:?} -> {after:?}");
-            assert!(h.acted.borrow().is_empty());
-            assert!(h.posted.borrow().is_empty());
-            assert!(!c.stopped());
-        } else {
-            assert_eq!(result[0]["observed"]["via"], "ax-press");
-            assert_eq!(h.acted.borrow().len(), 1);
-        }
-    }
-}
-
-#[test]
-fn background_refuses_focus_stealing_element_lines_and_says_why() {
-    // #747: in Background mode a focus line, or a press on a text field (which
-    // focuses it), would pull the target to the front. The client refuses it
-    // before the backend is called, and the refusal goes back to the brain as
-    // a failed result with a reason, never dropped.
-    let (mut c, mut brain, h) = session(Mode::Background, true);
-    let field = AxNode {
-        role: "field".into(),
-        title: Some("Name".into()),
-        enabled: true,
-        owner: Some(APP),
-        rect: [300, 400, 200, 30],
-        ..Default::default()
-    };
-    h.tree
-        .borrow_mut()
-        .extend([button("Search", [600, 300, 80, 30], true), field]);
-    assert!(c.capture_once().unwrap());
-    brain.expect("media");
-    brain.expect("media.frame.meta");
-    let table = brain.expect("ax.elements");
-    assert_eq!(table["elements"][0]["title"], json!("Search"));
-    assert_eq!(table["elements"][1]["role"], json!("field"));
-
-    let el = |n| json!({"table": "t1", "n": n});
-    let r = command(
-        &mut brain,
-        &mut c,
-        json!([
-            {"cmd_id": "c1", "line": "focus #1", "frame_seq": 1, "mode": "background", "element": el(1)},
-            {"cmd_id": "c2", "line": "press #2", "frame_seq": 1, "mode": "background", "element": el(2)},
-            {"cmd_id": "c3", "line": "focus #2", "frame_seq": 1, "mode": "background", "element": el(2)},
-            {"cmd_id": "c4", "line": "press #1", "frame_seq": 1, "mode": "background", "element": el(1)},
-            {"cmd_id": "c5", "line": "type #2 \"Ada\"", "frame_seq": 1, "mode": "background", "element": el(2)},
-        ]),
-    );
-    assert_eq!(r.len(), 5, "every line gets a result: {r:?}");
-    for (i, id) in ["c1", "c2", "c3"].iter().enumerate() {
-        assert_eq!(r[i]["cmd_id"], json!(id));
-        assert_eq!(r[i]["ok"], json!(false), "{id} is refused: {}", r[i]);
-        let why = r[i]["error"].as_str().expect("a refusal carries its reason");
-        assert!(why.starts_with("background_focus: "), "{why}");
-        assert!(why.contains("Drive mode"), "the reason says what to do instead: {why}");
-    }
-    // Pressing a button and typing into a field still run in Background.
-    assert_eq!(r[3]["observed"]["via"], json!("ax-press"));
-    assert_eq!(r[4]["observed"]["via"], json!("ax-insert"));
-    let acted = h.acted.borrow();
-    assert_eq!(acted.len(), 2, "the refused lines never reached the backend: {acted:?}");
-    assert!(acted.iter().all(|(_, a)| *a != AxAction::Focus));
-}
-
 fn item_row(id: Option<&str>) -> AxNode {
     let mut remove = button("Remove", [450, 120, 100, 26], true);
     remove.id = Some("remove".into());
@@ -461,74 +265,6 @@ fn item_row(id: Option<&str>) -> AxNode {
         rect: [20, 100, 550, 60],
         children: vec![remove],
         ..Default::default()
-    }
-}
-
-#[test]
-fn numbered_button_rechecks_its_enclosing_row() {
-    for (before, after, child_id, stale) in [
-        (Some("A"), Some("B"), "remove", true),
-        (Some("A"), None, "remove", true),
-        (Some("A"), Some("A"), "remove", false),
-        (Some("A"), Some("A"), "other", true),
-        (None, Some("B"), "remove", false),
-    ] {
-        let (mut c, mut brain, h) = session(Mode::Background, true);
-        h.tree.borrow_mut().push(item_row(before));
-        assert!(c.capture_once().unwrap());
-        brain.expect("media");
-        brain.expect("media.frame.meta");
-        let table = brain.expect("ax.elements");
-        assert_eq!(table["elements"][0]["id"], json!(before));
-        assert_eq!(table["elements"][1]["title"], "Remove");
-
-        let mut row = item_row(after);
-        row.children[0].id = Some(child_id.into());
-        h.tree.borrow_mut()[0] = row;
-        let result = command(
-            &mut brain,
-            &mut c,
-            json!([{"cmd_id":"c1", "line":"press #2", "frame_seq":1, "mode":"background", "element":{"table":"t1","n":2}}]),
-        );
-        assert_eq!(h.ax_reads.borrow().len(), 2);
-        if stale {
-            assert_eq!(result[0]["error"], "stale_target", "{before:?} -> {after:?}");
-            assert!(h.acted.borrow().is_empty());
-        } else {
-            assert_eq!(result[0]["observed"]["via"], "ax-press");
-            assert_eq!(h.acted.borrow().len(), 1);
-        }
-    }
-}
-
-#[test]
-fn nested_button_uses_the_nearest_row_with_an_id() {
-    for (inner_id, stale) in [(Some("child"), false), (None, true), (Some(""), true)] {
-        let (mut c, mut brain, h) = session(Mode::Background, true);
-        let mut outer = item_row(Some("A"));
-        outer.rect = [10, 80, 580, 100];
-        outer.children = vec![item_row(inner_id)];
-        h.tree.borrow_mut().push(outer);
-        assert!(c.capture_once().unwrap());
-        brain.expect("media");
-        brain.expect("media.frame.meta");
-        let table = brain.expect("ax.elements");
-        assert_eq!(table["elements"][2]["title"], "Remove");
-
-        h.tree.borrow_mut()[0].id = Some("B".into());
-        let result = command(
-            &mut brain,
-            &mut c,
-            json!([{"cmd_id":"c1", "line":"press #3", "frame_seq":1, "mode":"background", "element":{"table":"t1","n":3}}]),
-        );
-        assert_eq!(h.ax_reads.borrow().len(), 2);
-        if stale {
-            assert_eq!(result[0]["error"], "stale_target", "inner ID {inner_id:?}");
-            assert!(h.acted.borrow().is_empty());
-        } else {
-            assert_eq!(result[0]["observed"]["via"], "ax-press");
-            assert_eq!(h.acted.borrow().len(), 1);
-        }
     }
 }
 
@@ -549,124 +285,17 @@ fn a_private_row_id_never_crosses_the_wire() {
 }
 
 #[test]
-fn changing_only_a_local_row_id_issues_a_fresh_table() {
-    let (mut c, mut brain, h) = session(Mode::Background, true);
-    let mut row = item_row(Some("local-row-A"));
-    // Only the button is in frame. Its row's centre is outside the capture.
-    row.rect = [20, 100, 4000, 60];
-    h.tree.borrow_mut().push(row);
-    let mut capture = || {
-        assert!(c.capture_once().unwrap());
-        brain.expect("media");
-        brain.expect("media.frame.meta");
-        brain.expect("ax.elements")
-    };
-    let first = capture();
-    assert_eq!(first["elements"].as_array().unwrap().len(), 1);
-    assert_eq!(first["elements"][0]["title"], "Remove");
-    assert!(!first.to_string().contains("local-row-A"));
-    assert_eq!(capture()["unchanged"], true);
-    h.tree.borrow_mut()[0].id = Some("B".into());
-    let next = capture();
-    assert_ne!(first["table"], next["table"]);
-    assert_eq!(first["elements"], next["elements"]);
-    assert_eq!(capture()["unchanged"], true);
-}
-
-#[test]
-fn typing_requires_a_fresh_table_after_a_field_value_changes() {
-    let (mut c, mut brain, h) = session(Mode::Background, true);
-    h.tree.borrow_mut().push(AxNode {
-        role: "field".into(),
-        value: Some("1".into()),
-        ..button("Quantity", [20, 20, 80, 30], true)
-    });
-    for (seq, value) in [(1, "1"), (2, "10")] {
-        assert!(c.capture_once().unwrap());
-        brain.expect("media");
-        brain.expect("media.frame.meta");
-        let table = brain.expect("ax.elements");
-        assert_eq!(table["elements"][0]["value"], value);
-        // Only the value changes between capture and the first insert.
-        h.tree.borrow_mut()[0].value = Some("10".into());
-        let r = command(
-            &mut brain,
-            &mut c,
-            json!([{"cmd_id": format!("c{seq}"), "line": "type #1 \"0\"", "frame_seq": seq,
-                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
-        );
-        if seq == 1 {
-            assert_eq!(r[0]["error"], "stale_target");
-            assert!(h.acted.borrow().is_empty());
-        } else {
-            assert_eq!(r[0]["observed"]["via"], "ax-insert");
-            assert_eq!(h.acted.borrow().len(), 1);
-        }
-    }
-}
-
-#[test]
-fn an_insert_must_reconfirm_a_value_the_planner_saw() {
-    for before in [Some("1"), Some(""), None] {
-        let (mut c, mut brain, h) = session(Mode::Background, true);
-        h.tree.borrow_mut().push(AxNode {
-            role: "field".into(),
-            value: before.map(str::to_owned),
-            ..button("Quantity", [20, 20, 80, 30], true)
-        });
-        assert!(c.capture_once().unwrap());
-        brain.expect("media");
-        brain.expect("media.frame.meta");
-        let table = brain.expect("ax.elements");
-        h.tree.borrow_mut()[0].value = None;
-        let r = command(
-            &mut brain,
-            &mut c,
-            json!([{"cmd_id": "c1", "line": "type #1 \"0\"", "frame_seq": 1,
-                    "mode": "background", "element": {"table": table["table"], "n": 1}}]),
-        );
-        assert_eq!(h.ax_reads.borrow().len(), 2);
-        if before.is_some() {
-            assert_eq!(r[0]["error"], "stale_target");
-            assert!(h.acted.borrow().is_empty());
-        } else {
-            assert_eq!(r[0]["observed"]["via"], "ax-insert");
-            assert_eq!(h.acted.borrow().len(), 1);
-        }
-    }
-}
-
-#[test]
-fn private_capture_stops_for_good_when_the_pid_is_reused() {
-    let (mut c, mut brain, h) = session(Mode::Background, true);
-    assert!(c.capture_once().unwrap());
-    while !brain.idle() {}
-    h.alive.borrow_mut().insert(APP.pid, 999); // same pid, another process
-    assert!(!c.capture_once().unwrap());
-    h.alive.borrow_mut().insert(APP.pid, APP.start_time);
-    assert!(!c.capture_once().unwrap(), "latched");
-    assert!(brain.idle(), "nothing sent after the guard tripped");
-    assert_eq!(*h.grabs.borrow(), 2);
-    assert!(c.log.iter().any(|l| l.contains("pid was reused")));
-}
-
-#[test]
 fn stop_during_a_refresh_discards_only_what_has_not_been_sent() {
-    for stage in ["before", "grab", "tree"] {
-        let (mut c, mut brain, h) = session(Mode::Background, true);
+    for stage in ["before", "grab"] {
+        let (mut c, mut brain, h) = session(Mode::Drive);
         assert!(c.capture_once().unwrap());
         brain.expect("media");
         brain.expect("media.frame.meta");
-        brain.expect("ax.elements");
 
         let grabs = h.grabs.clone();
-        let reads = h.ax_reads.clone();
         let mut stop = vec![esc(1.0), esc(1.1)];
         c.set_user_monitor(Box::new(move || {
-            if stage == "before"
-                || (stage == "grab" && *grabs.borrow() == 2)
-                || (stage == "tree" && reads.borrow().len() == 2)
-            {
+            if stage == "before" || (stage == "grab" && *grabs.borrow() == 2) {
                 std::mem::take(&mut stop)
             } else {
                 vec![]
@@ -674,13 +303,8 @@ fn stop_during_a_refresh_discards_only_what_has_not_been_sent() {
         }));
         let sent = c.capture_once().unwrap();
         assert!(c.stopped(), "{stage}");
-        assert_eq!(sent, stage == "tree");
+        assert!(!sent);
         assert_eq!(*h.grabs.borrow(), if stage == "before" { 1 } else { 2 });
-        assert_eq!(h.ax_reads.borrow().len(), if sent { 2 } else { 1 });
-        if sent {
-            assert_eq!(brain.expect("media")["seq"], 2);
-            assert_eq!(brain.expect("media.frame.meta")["seq"], 2);
-        }
         assert_eq!(brain.expect("computer.input.nack")["scope"], "escape");
         assert!(!c.capture_once().unwrap());
         assert!(brain.0.recv(Duration::ZERO).unwrap().is_none());
@@ -688,42 +312,19 @@ fn stop_during_a_refresh_discards_only_what_has_not_been_sent() {
 }
 
 #[test]
-fn a_stop_while_reading_a_query_keeps_the_result_local() {
-    let (mut c, mut brain, h) = session(Mode::Background, true);
-    assert!(c.capture_once().unwrap());
-    brain.expect("media");
-    brain.expect("media.frame.meta");
-    brain.expect("ax.elements");
-    let mut stop = vec![esc(1.0), esc(1.1)];
-    c.set_user_monitor(Box::new(move || {
-        if h.ax_reads.borrow().len() == 2 {
-            std::mem::take(&mut stop)
-        } else {
-            vec![]
-        }
-    }));
-    brain.say("ax.query", json!({"query_id":"q1"}));
-    c.pump(T).unwrap();
-    assert!(c.stopped());
-    assert_eq!(brain.expect("computer.input.nack")["scope"], "escape");
-    assert!(brain.0.recv(Duration::ZERO).unwrap().is_none());
-}
-
-#[test]
 fn a_single_escape_between_frames_keeps_sharing() {
-    let (mut c, mut brain, _) = session(Mode::Background, true);
+    let (mut c, mut brain, _) = session(Mode::Drive);
     c.set_user_monitor(monitor(vec![vec![esc(1.0)]]));
     assert!(c.capture_once().unwrap());
     assert!(!c.stopped());
     brain.expect("media");
     brain.expect("media.frame.meta");
-    brain.expect("ax.elements");
     assert!(brain.0.recv(Duration::ZERO).unwrap().is_none());
 }
 
 #[test]
 fn escape_twice_nacks_and_stops_every_later_command() {
-    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let (mut c, mut brain, h) = session(Mode::Drive);
     c.capture_once().unwrap();
     while !brain.idle() {}
     let esc = |t| UserEvent {
@@ -741,7 +342,7 @@ fn escape_twice_nacks_and_stops_every_later_command() {
     let r = command(
         &mut brain,
         &mut c,
-        json!([{"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": "background"}]),
+        json!([{"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": "drive"}]),
     );
     assert_eq!(r[0]["ok"], json!(false));
     assert!(h.posted.borrow().is_empty());
@@ -749,9 +350,9 @@ fn escape_twice_nacks_and_stops_every_later_command() {
 }
 
 #[test]
-fn windows_private_session_announces_the_selected_display_before_the_first_frame() {
+fn windows_session_announces_only_the_selected_display_before_the_first_frame() {
     use freefall_client_core::backend::{Capture, Frame};
-    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+    use freefall_client_core::privacy::CapturePlan;
 
     struct Screens(fakes::FakeCapture);
 
@@ -772,13 +373,6 @@ fn windows_private_session_announces_the_selected_display_before_the_first_frame
             let d = self.displays().into_iter().find(|d| d.id == display)?;
             Some([d.origin[0], d.origin[1], d.width_pt, d.height_pt])
         }
-        fn windows(&self) -> Vec<WindowInfo> {
-            vec![WindowInfo {
-                owner: APP,
-                rect: [-1280.0, -200.0, 1280.0, 800.0],
-                on_screen: true,
-            }]
-        }
         fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
             self.0.grab(display, plan)
         }
@@ -787,27 +381,19 @@ fn windows_private_session_announces_the_selected_display_before_the_first_frame
     let (client_end, brain_end) = mem_pair();
     let mut brain = Brain(brain_end);
     brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
-    let (mut backends, h) = fakes::backends(Some(APP));
-    backends.capture = Box::new(Screens(fakes::FakeCapture {
-        owner: Some(APP),
-        ..Default::default()
-    }));
+    let (mut backends, h) = fakes::backends();
+    backends.capture = Box::new(Screens(fakes::FakeCapture::new()));
     let mut cfg = ClientConfig::new("stardive-windows/0.1");
-    cfg.scope = CaptureScope::Private {
-        display: 7,
-        binding: APP,
-        name: "FixtureApp".into(),
-    };
+    cfg.scope = CaptureScope::FullScreen { display: 7 };
     let mut c = Client::new(cfg, client_end, backends);
     c.start(T).unwrap();
     let create: SessionCreate = serde_json::from_value(brain.expect("session.create")).unwrap();
-    assert_eq!(create.displays.iter().map(|d| d.id).collect::<Vec<_>>(), [7, 1, 3]);
+    assert_eq!(create.displays.iter().map(|d| d.id).collect::<Vec<_>>(), [7]);
     assert!(c.capture_once().unwrap());
     brain.expect("media");
     let meta = brain.expect("media.frame.meta");
     assert_eq!(meta["display"], 7);
-    assert_eq!(meta["region"], json!([-1280.0, -200.0, 1280.0, 800.0]));
-    brain.expect("ax.elements");
+    assert!(meta.get("region").is_none());
     let r = command(
         &mut brain,
         &mut c,
@@ -820,11 +406,10 @@ fn windows_private_session_announces_the_selected_display_before_the_first_frame
 #[test]
 fn each_capture_cycle_reads_the_live_display_layout() {
     // Public #748: a monitor moved after startup. The session refreshes the
-    // layout before it reads bounds, so the frame's region follows the
-    // monitor instead of the startup coordinates (Private mode found no
-    // target window there before).
+    // layout before it reads bounds, so pointer coordinates follow the monitor
+    // instead of startup coordinates.
     use freefall_client_core::backend::{Capture, Frame};
-    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+    use freefall_client_core::privacy::CapturePlan;
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -849,15 +434,6 @@ fn each_capture_cycle_reads_the_live_display_layout() {
             let d = &self.inner.display;
             Some([self.live[0], self.live[1], d.width_pt, d.height_pt])
         }
-        fn windows(&self) -> Vec<WindowInfo> {
-            // Windows are always read live, as on Windows.
-            let o = self.os.get();
-            vec![WindowInfo {
-                owner: APP,
-                rect: [o[0] + 10.0, o[1] + 10.0, 400.0, 300.0],
-                on_screen: true,
-            }]
-        }
         fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
             self.inner.grab(display, plan)
         }
@@ -867,42 +443,32 @@ fn each_capture_cycle_reads_the_live_display_layout() {
     let (client_end, brain_end) = mem_pair();
     let mut brain = Brain(brain_end);
     brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
-    let (mut backends, _h) = fakes::backends(Some(APP));
+    let (mut backends, h) = fakes::backends();
     backends.capture = Box::new(Moving {
-        inner: fakes::FakeCapture {
-            owner: Some(APP),
-            ..Default::default()
-        },
+        inner: fakes::FakeCapture::new(),
         os: os.clone(),
         live: [0.0, 0.0],
     });
-    let mut cfg = ClientConfig::new("stardive-windows/0.1");
-    cfg.scope = CaptureScope::Private {
-        display: 1,
-        binding: APP,
-        name: "FixtureApp".into(),
-    };
+    let cfg = ClientConfig::new("stardive-windows/0.1");
     let mut c = Client::new(cfg, client_end, backends);
     c.start(T).unwrap();
     brain.expect("session.create");
     assert!(c.capture_once().unwrap());
     brain.expect("media");
-    assert_eq!(
-        brain.expect("media.frame.meta")["region"],
-        json!([2.0, 2.0, 416.0, 316.0])
-    );
-    brain.expect("ax.elements");
+    brain.expect("media.frame.meta");
 
-    // The user moves the monitor 1280 points right and 200 down. The
-    // window keeps its place on it; the region (8 points of padding)
-    // follows.
+    // The user moves the monitor 1280 points right and 200 down.
     os.set([1280.0, 200.0]);
     assert!(c.capture_once().unwrap());
     brain.expect("media");
-    assert_eq!(
-        brain.expect("media.frame.meta")["region"],
-        json!([1282.0, 202.0, 416.0, 316.0])
+    brain.expect("media.frame.meta");
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "p", "line": "click 10 10", "frame_seq": 2, "mode": "drive"}]),
     );
+    assert_eq!(r[0]["ok"], true);
+    assert_eq!(h.posted.borrow()[0].1.to_string(), "mouse_move 1290.5 210.5");
 }
 
 #[test]
@@ -913,7 +479,7 @@ fn session_create_carries_the_platform() {
     let mut c = Client::new(
         ClientConfig::new("stardive-windows/0.1"),
         client_end,
-        fakes::backends(None).0,
+        fakes::backends().0,
     );
     c.start(Duration::from_secs(1)).unwrap();
     assert_eq!(brain.expect("session.create")["platform"], json!("windows"));
@@ -924,7 +490,7 @@ fn session_create_carries_the_platform() {
         let mut c = Client::new(
             ClientConfig::new("freefall-test/0.1"),
             client_end,
-            fakes::backends(None).0,
+            fakes::backends().0,
         );
         c.start(Duration::from_secs(1)).unwrap();
         (c, b)
@@ -944,7 +510,7 @@ fn drive_session_with(
     wrap: impl FnOnce(Box<dyn Input>) -> Box<dyn Input>,
 ) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
-    let (mut backends, handles) = fakes::backends(None);
+    let (mut backends, handles) = fakes::backends();
     backends.input = wrap(backends.input);
     let mut cfg = ClientConfig::new("freefall-test/0.1");
     cfg.mode = Mode::Drive;
@@ -1187,7 +753,7 @@ fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
 #[test]
 fn escape_twice_mid_batch_stops_before_the_next_command_in_any_mode() {
     // Background: takeover is off, Esc twice still stops the batch at once.
-    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let (mut c, mut brain, h) = session(Mode::Background);
     c.capture_once().unwrap();
     while !brain.idle() {}
     c.set_user_monitor(monitor(vec![vec![], vec![esc(1.0), esc(1.2)]]));
@@ -1233,7 +799,7 @@ fn the_runner_loop_sees_takeover_while_the_agent_holds_a_key() {
 
 #[test]
 fn background_mode_never_takes_over_but_esc_twice_still_stops() {
-    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let (mut c, mut brain, h) = session(Mode::Background);
     c.capture_once().unwrap();
     while !brain.idle() {}
     c.set_user_monitor(monitor(vec![vec![], vec![CLICK], vec![CLICK]]));
@@ -1280,24 +846,16 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
 
 #[test]
 fn windows_open_capability_requires_native_input_and_owner_full_screen_drive() {
-    for (mode, private, owner, native, offered) in [
-        (Mode::Drive, false, true, true, true),
-        (Mode::Background, false, true, true, false),
-        (Mode::Drive, true, true, true, false),
-        (Mode::Drive, false, false, true, false),
-        (Mode::Drive, false, true, false, false),
+    for (mode, owner, native, offered) in [
+        (Mode::Drive, true, true, true),
+        (Mode::Background, true, true, false),
+        (Mode::Drive, false, true, false),
+        (Mode::Drive, true, false, false),
     ] {
         let mut cfg = ClientConfig::new("stardive-windows/test");
         cfg.mode = mode;
         cfg.owner_token = owner.then(|| "owner-secret".into());
-        if private {
-            cfg.scope = CaptureScope::Private {
-                display: 1,
-                binding: APP,
-                name: "FixtureApp".into(),
-            };
-        }
-        let (mut b, _) = fakes::backends(private.then_some(APP));
+        let (mut b, _) = fakes::backends();
         if native {
             b.input = Box::new(OffTargetInput {
                 inner: b.input,
@@ -1317,8 +875,8 @@ fn windows_open_capability_requires_native_input_and_owner_full_screen_drive() {
 
 #[test]
 fn windows_open_only_reaches_backend_for_owner_drive_on_full_display() {
-    for (private, owner, reaches_backend) in [(false, true, true), (false, false, false), (true, true, false)] {
-        let (mut c, mut brain, h) = session(Mode::Drive, private);
+    for (owner, reaches_backend) in [(true, true), (false, false)] {
+        let (mut c, mut brain, h) = session(Mode::Drive);
         c.cfg.platform = Some("windows".into());
         c.cfg.owner_token = owner.then(|| "test".into());
         let open = json!([{"cmd_id":"c1","line":"open \"FixtureApp\"","frame_seq":1,"mode":"drive"}]);
@@ -1332,57 +890,18 @@ fn windows_open_only_reaches_backend_for_owner_drive_on_full_display() {
 }
 
 #[test]
-fn open_never_leaves_the_private_target() {
-    let open = |name: &str, mode: &str| json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
-    let (mut c, mut brain, h) = session(Mode::Background, true);
-    let r = command(&mut brain, &mut c, open("Notepad", "background"));
-    assert_eq!(r[0]["error"], json!("off_target_app"));
-    let r = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
-    assert_eq!(
-        r[0]["error"],
-        json!("bad_command: this client cannot open apps or folders yet")
-    );
-    assert!(h.posted.borrow().is_empty());
-}
-
-#[test]
 fn client_state_never_names_another_app() {
-    let (mut c, mut brain, _) = session(Mode::Background, true);
+    let (mut c, mut brain, _) = session(Mode::Drive);
     let other = TargetBinding { pid: 7, start_time: 7 };
     c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(other)).unwrap();
     assert_eq!(brain.expect("client.state")["frontmost_app"], Value::Null);
     c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(APP)).unwrap();
-    assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
-}
-
-#[test]
-fn capture_auto_reports_frontmost_changes_and_deduplicates_in_private_mode() {
-    let (mut c, mut brain, h) = session(Mode::Background, true);
-    let other = TargetBinding { pid: 7, start_time: 7 };
-    *h.frontmost.borrow_mut() = Some(Some(APP));
-    assert!(c.capture_once().unwrap());
-    brain.expect("media");
-    brain.expect("media.frame.meta");
-    brain.expect("ax.elements");
-    assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
-    // Unchanged frontmost: no duplicate client.state.
-    assert!(c.capture_once().unwrap());
-    brain.expect("media");
-    brain.expect("media.frame.meta");
-    brain.expect("ax.elements");
-    assert!(brain.idle());
-    // Another app moves to front: frontmost_app transitions to null (never leaks its name).
-    *h.frontmost.borrow_mut() = Some(Some(other));
-    assert!(c.capture_once().unwrap());
-    brain.expect("media");
-    brain.expect("media.frame.meta");
-    brain.expect("ax.elements");
     assert_eq!(brain.expect("client.state")["frontmost_app"], Value::Null);
 }
 
 #[test]
 fn a_wait_holds_back_later_commands_and_the_session_stays_responsive() {
-    let (mut c, mut brain, _) = session(Mode::Drive, false);
+    let (mut c, mut brain, _) = session(Mode::Drive);
     let ids = |v: Value| -> Vec<Value> {
         let results = v["results"].as_array().unwrap();
         results.iter().map(|r| r["cmd_id"].clone()).collect()
@@ -1468,7 +987,7 @@ fn emergency_latches_before_poll_rejects_late_actions_and_allows_a_fresh_run() {
 
 #[test]
 fn explicit_task_stop_nacks_even_in_idle_background_and_leaves_audio_alone() {
-    let (mut c, mut brain, _) = session(Mode::Background, true);
+    let (mut c, mut brain, _) = session(Mode::Background);
     c.stop_live_task().unwrap();
     assert_eq!(brain.expect("computer.input.nack")["scope"], "user-input");
     assert!(brain.idle());
@@ -1511,6 +1030,10 @@ struct OffTargetInput {
 }
 
 impl Input for OffTargetInput {
+    fn screen_background(&self) -> bool {
+        true
+    }
+
     fn supports_open_app(&self) -> bool {
         true
     }
@@ -1574,24 +1097,15 @@ fn foreground_readback_binds_latest_activation_and_never_returns_controls() {
 }
 
 fn off_target_session(client: &str, mode: Mode, error: &'static str) -> (Client<MemTransport>, Brain, FakeHandles) {
-    let (client_end, brain_end) = mem_pair();
-    let (mut backends, h) = fakes::backends(Some(APP));
+    let (mut backends, h) = fakes::backends();
     backends.input = Box::new(OffTargetInput {
         inner: backends.input,
         error,
     });
     let mut cfg = ClientConfig::new(client);
     cfg.mode = mode;
-    cfg.scope = CaptureScope::Private {
-        display: 1,
-        binding: APP,
-        name: "FixtureApp".into(),
-    };
-    let mut brain = Brain(brain_end);
-    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
-    let mut c = Client::new(cfg, client_end, backends);
-    c.start(T).unwrap();
-    brain.expect("session.create");
+    cfg.owner_token = Some("owner-secret".into());
+    let (mut c, mut brain, _) = start_with_owner(cfg, backends);
     assert!(c.capture_once().unwrap());
     while !brain.idle() {}
     (c, brain, h)
@@ -1617,7 +1131,7 @@ fn background_off_target_window_refusals_get_distinct_local_hints() {
         assert_eq!(res["cmd_id"], id);
         assert_eq!(res["ok"], id == "ok");
         if id == "ok" {
-            assert_eq!(res["observed"]["via"], "pid-events");
+            assert_eq!(res["observed"]["via"], "hid-events");
         } else {
             assert_eq!(res["error"], "off_target_window");
             assert!(res.get("observed").is_none());
@@ -1672,10 +1186,10 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
         ]),
     );
     assert_eq!(r[0]["error"], "no_frame_mapping");
-    assert_eq!(r[1]["error"], "stale_target");
+    assert_eq!(r[1]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 
-    c.cfg.scope = CaptureScope::FullScreen { display: 1 };
+    c.cfg.owner_token = None;
     let r = command(
         &mut brain,
         &mut c,
@@ -1686,13 +1200,12 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
 }
 
 #[test]
-fn unsupported_directory_queries_do_not_expand_to_a_private_tree() {
+fn unsupported_directory_queries_do_not_expand_to_a_tree() {
     assert!(!CAPABILITIES.contains(&"ax.directory"));
-    let (mut c, mut brain, h) = session(Mode::Background, true);
+    let (mut c, mut brain, h) = session(Mode::Drive);
     assert!(c.capture_once().unwrap());
     brain.expect("media");
     brain.expect(ev::FRAME_META);
-    brain.expect(ev::AX_ELEMENTS);
     let count = h.ax_reads.borrow().len();
     for query in [
         json!({"query_id":"q3", "directory_side":"right"}),
@@ -1704,80 +1217,6 @@ fn unsupported_directory_queries_do_not_expand_to_a_private_tree() {
         let reply = brain.expect("ax.result");
         assert_eq!(reply["elements"], json!([]));
         assert_eq!(h.ax_reads.borrow().len(), count);
-    }
-}
-
-#[test]
-fn a_nearby_twin_on_either_read_refuses_the_element_action() {
-    let one = button("Next", [10, 20, 30, 40], true);
-    let twin = button("Next", [11, 20, 30, 40], true);
-    for appeared in [false, true] {
-        let (mut c, mut brain, h) = session(Mode::Background, true);
-        let lone = vec![one.clone()];
-        let both = vec![one.clone(), twin.clone()];
-        let (before, after) = if appeared { (lone, both) } else { (both, lone) };
-        *h.tree.borrow_mut() = before;
-        assert!(c.capture_once().unwrap());
-        brain.expect("media");
-        brain.expect("media.frame.meta");
-        let table = brain.expect("ax.elements");
-        *h.tree.borrow_mut() = after;
-        let cmd = json!({"cmd_id":"c1","line":"press #1","frame_seq":1,"mode":"background",
-            "element":{"table":table["table"],"n":1}});
-        let result = command(&mut brain, &mut c, json!([cmd]));
-        assert_eq!(result[0]["error"], "off_target_element: more than one element matches");
-        assert!(h.acted.borrow().is_empty() && h.posted.borrow().is_empty());
-    }
-}
-
-type ObservedFrames = std::rc::Rc<std::cell::RefCell<Vec<(TargetBinding, [f64; 4], u32)>>>;
-type GuardedCalls = std::rc::Rc<std::cell::RefCell<Vec<(TargetBinding, u32, u32)>>>;
-
-struct PrivateClickSupportInput {
-    inner: Box<dyn Input>,
-    observed: ObservedFrames,
-    guarded: GuardedCalls,
-}
-
-impl Input for PrivateClickSupportInput {
-    fn supports_private_click(&self) -> bool {
-        true
-    }
-
-    fn observe_private_frame(&mut self, target: TargetBinding, region: [f64; 4], seq: u32) {
-        self.observed.borrow_mut().push((target, region, seq));
-    }
-
-    fn guarded_click(
-        &mut self,
-        _events: &[PlannedEvent],
-        target: TargetBinding,
-        source: u32,
-        latest: u32,
-    ) -> Result<&'static str, String> {
-        self.guarded.borrow_mut().push((target, source, latest));
-        Ok("pid-events")
-    }
-
-    fn name(&self) -> &'static str {
-        self.inner.name()
-    }
-
-    fn post(
-        &mut self,
-        events: &[PlannedEvent],
-        mode: Mode,
-        target: Option<TargetBinding>,
-    ) -> Result<&'static str, String> {
-        self.inner.post(events, mode, target)
-    }
-
-    fn held(&self) -> Vec<String> {
-        self.inner.held()
-    }
-
-    fn release_all(&mut self) -> Result<Vec<String>, String> {
-        self.inner.release_all()
     }
 }
 
@@ -1808,165 +1247,8 @@ fn start_with_owner(
 }
 
 #[test]
-fn unsupported_private_click_commands_never_downgrade_or_wait() {
-    assert!(!CAPABILITIES.contains(&"input.private_click"));
-    let (backends, h) = fakes::backends(Some(APP));
-    let mut cfg = ClientConfig::new("stardive-windows/0.1");
-    cfg.mode = Mode::Background;
-    cfg.owner_token = Some("owner-secret".into());
-    cfg.scope = CaptureScope::Private {
-        display: 1,
-        binding: APP,
-        name: "FixtureApp".into(),
-    };
-    let (mut c, mut brain, create) = start_with_owner(cfg, backends);
-    let caps = create["capabilities"].as_array().unwrap();
-    assert!(!caps.contains(&json!("input.private_click")));
-
-    for _ in 0..2 {
-        assert!(c.capture_once().unwrap());
-        brain.expect("media");
-        brain.expect(ev::FRAME_META);
-        brain.expect(ev::AX_ELEMENTS);
-    }
-
-    let plain = json!({"cmd_id": "plain", "line": "click 640 400", "seq": 1, "frame_seq": 1, "mode": "background"});
-    for value in [
-        json!(2),
-        json!(1),
-        json!(0),
-        json!(-1),
-        json!(false),
-        json!(true),
-        Value::Null,
-        json!("2"),
-        json!(2.0),
-        json!(4_294_967_296_u64),
-    ] {
-        let mut guarded = plain.clone();
-        guarded["cmd_id"] = json!("guarded");
-        guarded["private_click_seq"] = value;
-        let r = command(&mut brain, &mut c, json!([guarded]));
-        assert_eq!(r[0]["ok"], false);
-        assert_eq!(r[0]["error"], "stale_target");
-        assert!(h.posted.borrow().is_empty());
-    }
-
-    // Even an invalid guarded wait is rejected immediately without delaying the queue.
-    for value in [json!(2), Value::Null, json!(false)] {
-        let wait = json!({
-            "cmd_id": "wait",
-            "line": "wait 10000",
-            "seq": 1,
-            "frame_seq": 1,
-            "private_click_seq": value,
-            "mode": "background"
-        });
-        let r = command(&mut brain, &mut c, json!([wait, plain]));
-        assert_eq!(r[0]["ok"], false);
-        assert_eq!(r[0]["error"], "stale_target");
-        assert_eq!(r[1]["cmd_id"], "plain");
-        assert_eq!(r[1]["ok"], true);
-    }
-    assert_eq!(h.posted.borrow().len(), 9);
-}
-
-#[test]
-fn private_click_capability_requires_windows_owner_private_background_and_backend() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    for (platform, token, private, mode, supported, want) in [
-        (
-            Some("windows"),
-            Some("owner-secret"),
-            true,
-            Mode::Background,
-            true,
-            true,
-        ),
-        (Some("linux"), Some("owner-secret"), true, Mode::Background, true, false),
-        (None, Some("owner-secret"), true, Mode::Background, true, false),
-        (Some("windows"), None, true, Mode::Background, true, false),
-        (Some("windows"), Some(""), true, Mode::Background, true, false),
-        (Some("windows"), Some("   "), true, Mode::Background, true, false),
-        (
-            Some("windows"),
-            Some("owner-secret"),
-            false,
-            Mode::Background,
-            true,
-            false,
-        ),
-        (Some("windows"), Some("owner-secret"), true, Mode::Drive, true, false),
-        (
-            Some("windows"),
-            Some("owner-secret"),
-            true,
-            Mode::Background,
-            false,
-            false,
-        ),
-    ] {
-        let (mut backends, h) = fakes::backends(private.then_some(APP));
-        let observed = Rc::new(RefCell::new(Vec::new()));
-        let guarded = Rc::new(RefCell::new(Vec::new()));
-        if supported {
-            backends.input = Box::new(PrivateClickSupportInput {
-                inner: backends.input,
-                observed: observed.clone(),
-                guarded: guarded.clone(),
-            });
-        }
-        let mut cfg = ClientConfig::new("freefall-test/0.1");
-        cfg.platform = platform.map(str::to_owned);
-        cfg.owner_token = token.map(str::to_owned);
-        cfg.mode = mode;
-        if private {
-            cfg.scope = CaptureScope::Private {
-                display: 1,
-                binding: APP,
-                name: "FixtureApp".into(),
-            };
-        }
-        let (mut c, mut brain, create) = start_with_owner(cfg, backends);
-        let caps = create["capabilities"].as_array().unwrap();
-        assert_eq!(
-            caps.contains(&json!("input.private_click")),
-            want,
-            "platform={platform:?} token={token:?} private={private} mode={mode:?} supported={supported}"
-        );
-        assert_eq!(create.get("capture"), want.then_some(&json!("app")));
-        if want {
-            // Without an active Raixis-Qwen live route, captures never observe private frames
-            // and private_click_seq commands are still refused while ordinary clicks keep working.
-            for _ in 0..2 {
-                assert!(c.capture_once().unwrap());
-                brain.expect("media");
-                brain.expect(ev::FRAME_META);
-                brain.expect(ev::AX_ELEMENTS);
-            }
-            assert!(observed.borrow().is_empty());
-            let r = command(
-                &mut brain,
-                &mut c,
-                json!([
-                    {"cmd_id": "g", "line": "click 640 400", "seq": 1, "frame_seq": 1, "private_click_seq": 2, "mode": "background"},
-                    {"cmd_id": "p", "line": "click 640 400", "seq": 2, "frame_seq": 2, "mode": "background"}
-                ]),
-            );
-            assert_eq!(r[0]["ok"], false);
-            assert_eq!(r[0]["error"], "stale_target");
-            assert_eq!(r[1]["ok"], true);
-            assert!(guarded.borrow().is_empty());
-            assert_eq!(h.posted.borrow().len(), 3);
-        }
-    }
-}
-
-#[test]
 fn readonly_mode_refuses_mutating_and_move_commands_but_allows_noop() {
-    let (backends, h) = fakes::backends(None);
+    let (backends, h) = fakes::backends();
     let mut cfg = ClientConfig::new("freefall-test/0.1");
     cfg.mode = Mode::Drive;
     let (mut c, mut brain, _) = start_with_owner(cfg, backends);
@@ -2097,7 +1379,7 @@ fn newer_epoch_ink_draw_preempts_queued_wait_and_releases_held_shift() {
 
 #[test]
 fn wait_deducts_elapsed_credit_ms() {
-    let (backends, _) = fakes::backends(None);
+    let (backends, _) = fakes::backends();
     let mut cfg = ClientConfig::new("freefall-test/0.1");
     cfg.mode = Mode::Drive;
     let (mut c, mut brain, _) = start_with_owner(cfg, backends);
@@ -2117,7 +1399,7 @@ fn wait_deducts_elapsed_credit_ms() {
 fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_risky() {
     use freefall_client_core::ax_guard::{AxReadOutcome, AxTargetSnapshot};
     use freefall_client_core::backend::{Accessibility, Backends, Capture, Overlay};
-    use freefall_client_core::privacy::{AxNode, CapturePlan, TargetBinding, WindowInfo};
+    use freefall_client_core::privacy::{AxNode, CapturePlan, TargetBinding};
     use freefall_client_core::protocol::{AxElement, DisplayInfo, InkDraw};
     use freefall_client_core::tile_diff::{TileDiffBackendKind, TileDiffSummary};
     use std::cell::RefCell;
@@ -2172,9 +1454,6 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
         fn display_bounds(&self, d: u32) -> Option<[f64; 4]> {
             self.inner.display_bounds(d)
         }
-        fn windows(&self) -> Vec<WindowInfo> {
-            self.inner.windows()
-        }
         fn grab(&mut self, d: u32, p: &CapturePlan) -> Result<freefall_client_core::backend::Frame, String> {
             self.inner.grab(d, p)
         }
@@ -2223,7 +1502,7 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
         }
     }
 
-    let (mut b, h) = fakes::backends(None);
+    let (mut b, h) = fakes::backends();
     let drawn = Rc::new(RefCell::new(Vec::new()));
     let pointer = Rc::new(RefCell::new(Vec::new()));
     let cleared = Rc::new(RefCell::new(0));

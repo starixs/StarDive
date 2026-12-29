@@ -451,7 +451,6 @@ extension Executor {
     func directoryVetoBeforeEachNativeWrite(_ phase: String) {
         let ex = Executor(mode: .background, poster: RecordingPoster())
         let target = ProcessIdentity(pid: 2111111111, startSec: 2, startUsec: 3)
-        ex.boundTarget = { target }
         ex.targetAlive = { $0 == target }
         ex.frontmostPID = { nil }
         var selected = 0, pressed = 0

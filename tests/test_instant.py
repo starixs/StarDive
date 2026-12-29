@@ -827,7 +827,7 @@ def test_linux_background_instant_commands_go_to_the_planner(monkeypatch):
         # stop stays an app, and a host keeps its https link.
         ("Open Notes.", 'open "Notes"', "open_not_found", "no app or folder"),
         ("Open Amazon.com.", 'open "https://Amazon.com"', "open_not_found", "no app or folder"),
-        ("open YouTube", 'open "YouTube"', "off_target_app", "only acts in its target app"),
+        ("open YouTube", 'open "YouTube"', "off_target_app", "only acts on the shared screen"),
     ],
 )
 def test_open_refusals_stay_instant_and_never_call_planner(

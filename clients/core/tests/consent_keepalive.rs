@@ -32,7 +32,7 @@ fn run(
         prompt.recv_timeout(LIMIT).unwrap();
         brain(ws, finish);
     });
-    let (backends, handles) = fakes::backends(None);
+    let (backends, handles) = fakes::backends();
     let grabs = handles.grabs.clone();
     let mut hooks = RunHooks::fake();
     hooks.consent = Some(Gate::new(

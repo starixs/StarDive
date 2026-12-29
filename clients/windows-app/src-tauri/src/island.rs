@@ -74,15 +74,11 @@ fn should_remember_style(ex_style: isize) -> bool {
     ex_style & skip == 0
 }
 
-/// Returns `Some(None)` for full-screen scope, `Some(Some(pid))` for a valid
-/// single-app target, or `None` when focus handback should be skipped.
+/// Returns `Some(None)` for single-screen scope, or `None` when focus handback
+/// should be skipped.
 pub(crate) fn restore_target_pid(req: &Value) -> Option<Option<u32>> {
     match req["scope"].as_str()? {
         "screen" => Some(None),
-        "app" => {
-            let pid = req["target"].as_str()?.split(',').next()?.trim().parse::<u32>().ok()?;
-            (pid > 0).then_some(Some(pid))
-        }
         _ => None,
     }
 }
@@ -435,10 +431,8 @@ mod tests {
         );
         assert_eq!(
             restore_target_pid(&json!({"scope":"app","target":"1234,56789"})),
-            Some(Some(1234))
+            None
         );
-        assert_eq!(restore_target_pid(&json!({"scope":"app","target":"0,56789"})), None);
-        assert_eq!(restore_target_pid(&json!({"scope":"app","target":"bad"})), None);
         assert_eq!(restore_target_pid(&json!({"scope":"unknown"})), None);
     }
     const SMALL: Shape = Shape {

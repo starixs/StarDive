@@ -62,7 +62,7 @@ fn brain() -> Option<(Brain, String)> {
 #[test]
 fn the_brain_plans_ctrl_for_the_windows_client() {
     let Some((_b, url)) = brain() else { return };
-    let (backends, h) = fakes::backends(None);
+    let (backends, h) = fakes::backends();
     let cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
     assert_eq!(cfg.platform.as_deref(), Some("windows"));
     let t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();

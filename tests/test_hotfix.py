@@ -813,7 +813,7 @@ def test_bump_version_monotonic_bundle_build_number_and_full_check(tmp_path):
         "clients/windows-app/src-tauri/Cargo.lock",
         "windows-ui/Setup.nsi",
         "README.md",
-        "README.en.md",
+        "README.zh-CN.md",
         "DOUBAO.zh-CN.md",
         "docs/llms.txt",
     ]
@@ -832,7 +832,7 @@ def test_bump_version_monotonic_bundle_build_number_and_full_check(tmp_path):
     assert plist["CFBundleShortVersionString"] == "0.1.0"
     assert plist["CFBundleVersion"] == "100"
     assert "Release-v0.1.0" in (tmp_path / "README.md").read_text(encoding="utf-8")
-    assert "Release-v0.1.0" in (tmp_path / "README.en.md").read_text(encoding="utf-8")
+    assert "Release-v0.1.0" in (tmp_path / "README.zh-CN.md").read_text(encoding="utf-8")
 
     # Drift in any tracked file (e.g. __init__.py or README badge) must be caught by check_versions.
     init_file = tmp_path / "src/freefall/__init__.py"

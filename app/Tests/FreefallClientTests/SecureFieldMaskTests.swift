@@ -183,26 +183,25 @@ import Testing
     /// SwiftUI children could wait for main while holding the Accessibility
     /// lock the next focus check needs), in both capture modes. The focused
     /// field is masked on every frame meanwhile; other apps stay in the background.
-    @Test func ownWindowsAreScannedOnMainInBothCaptureModes() async {
+    @Test func ownWindowsAreScannedOnMain() async {
         let pid = getpid()
         let other = CGRect(x: 50, y: 90, width: 80, height: 20)
-        for scope in [SecureFieldMask.Scope.screen(front: pid), .app(pid)] {
-            let (m, box) = mask { _ in .secure(Self.secureField) }
-            m.scan = { target in
-                #expect(target == pid)
-                #expect(Thread.isMainThread)
-                return .init(rects: [other])
-            }
-            let first = await Task.detached { m.verdict(scope) }.value
-            #expect(first == .mask([Self.secureField]))
-            // Wait behind the queued refresh without guessing how long it takes.
-            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
-            #expect(box.queued.isEmpty)
-            #expect(m.verdict(scope) == .mask([Self.secureField, other]))
-            // A different process keeps its background scan and its own mask.
-            #expect(m.verdict(.app(pid + 1)) == .mask([Self.secureField]))
-            #expect(box.queued.count == 1)
+        let scope = SecureFieldMask.Scope.screen(front: pid)
+        let (m, box) = mask { _ in .secure(Self.secureField) }
+        m.scan = { target in
+            #expect(target == pid)
+            #expect(Thread.isMainThread)
+            return .init(rects: [other])
         }
+        let first = await Task.detached { m.verdict(scope) }.value
+        #expect(first == .mask([Self.secureField]))
+        // Wait behind the queued refresh without guessing how long it takes.
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        #expect(box.queued.isEmpty)
+        #expect(m.verdict(scope) == .mask([Self.secureField, other]))
+        // A different process keeps its background scan and its own mask.
+        #expect(m.verdict(.screen(front: pid + 1)) == .mask([Self.secureField]))
+        #expect(box.queued.count == 1)
     }
 
     /// The holds do not change for our own app: no Accessibility, or a focus
@@ -211,7 +210,7 @@ import Testing
         let pid = getpid()
         let (m, box) = mask { _ in .unknown }
         m.scan = { _ in Issue.record("no scan before a hold"); return .init(rects: []) }
-        #expect(m.verdict(.app(pid)) == .hold(.focusedUnknown))
+        #expect(m.verdict(.screen(front: pid)) == .hold(.focusedUnknown))
         box.trusted = false
         let (n, nbox) = mask { _ in .none }
         nbox.trusted = false
@@ -231,7 +230,7 @@ import Testing
         _ = m.verdict(.screen(front: 42))
         #expect(box.queued.count == 1)  // stale: rescans in the background, old result meanwhile
         box.queued.removeAll()
-        #expect(m.verdict(.app(7)) == .mask([CGRect(x: 1, y: 1, width: 5, height: 5)]))  // never another app's fields
+        #expect(m.verdict(.screen(front: 7)) == .mask([CGRect(x: 1, y: 1, width: 5, height: 5)]))  // never another app's fields
     }
 
     @Test func wholeScreenAsksSystemWideFocusEvenWithoutAFrontApp() {
@@ -249,7 +248,6 @@ import Testing
         for (focused, hold) in cases {
             let (m, box) = mask { _ in focused }
             #expect(m.verdict(.screen(front: 42)) == .hold(hold))
-            #expect(m.verdict(.app(42)) == .hold(hold))
             #expect(box.queued.isEmpty)  // nothing else is read for a held frame
         }
     }
@@ -259,7 +257,6 @@ import Testing
         let (m, box) = mask { _ in probes += 1; return .none }
         box.trusted = false
         #expect(m.verdict(.screen(front: 42)) == .hold(.noAccess))
-        #expect(m.verdict(.app(42)) == .hold(.noAccess))
         #expect(probes == 0)
         // Allowed later: frames flow once the cached answer is a second old.
         box.trusted = true
@@ -356,7 +353,7 @@ import Testing
         let clock = NSLock()
         var now = DispatchTime.now()
         let prober = Prober(now: { clock.withLock { now } })
-        let stopped: SecureFieldMask.Scope = .app(42)
+        let stopped: SecureFieldMask.Scope = .screen(front: 42)
         var calls = 0
 
         // Late `.success` past `limit`: even `.none` is rejected as `.unknown` and arms a `limit` hold.
@@ -373,7 +370,7 @@ import Testing
         }
         for _ in 0..<10 { #expect(mask.verdict(stopped) == .hold(.focusedUnknown)) }
         #expect(calls == 1)
-        #expect(prober.run(limit: SecureFieldMask.focusWait, scope: .app(99)) { .secure(Self.secureField) } == .secure(Self.secureField))
+        #expect(prober.run(limit: SecureFieldMask.focusWait, scope: .screen(front: 99)) { .secure(Self.secureField) } == .secure(Self.secureField))
 
         let (noAccess, noAccessBox) = self.mask(focused: mask.focused)
         noAccessBox.trusted = false

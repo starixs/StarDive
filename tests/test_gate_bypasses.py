@@ -56,7 +56,7 @@ async def replay(monkeypatch, elements, script, task="Tidy up.", focus=None, mod
     ran, asked = [], []
     as_brain_host(monkeypatch, platform)
     async with client(decider="fake", mode=mode, platform=platform) as (ws, s):
-        await send(ws, "ax.elements", **payload(*elements))
+        s.elements.receive(payload(*elements))
         if focus is not None:
             await send(ws, "client.state", held=[], frontmost_app="FixtureApp", pointer=dict(x=1, y=1), ax_focus=focus)
         await asyncio.sleep(0.05)

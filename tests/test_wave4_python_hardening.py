@@ -659,7 +659,7 @@ def test_p2_windows_speaker_init_failure_logs_redacted_warning(monkeypatch, tmp_
         s.capabilities.update({"ax.query", "live", "voice.out"})
         monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
 
-        def fail_speaker(_store, *, data_dir=None):
+        def fail_speaker(_store, *, data_dir=None, mic_uid=None):
             raise sp.SpeakerProfileError("SENSITIVE_SECRET_TOKEN_SHOULD_NOT_APPEAR")
 
         monkeypatch.setattr(session_mod, "_windows_speaker_encoder", fail_speaker)

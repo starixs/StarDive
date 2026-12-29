@@ -159,8 +159,7 @@ struct LaneBEvaluationTests {
                     finderOpenCount += 1
                     finderTrials += 1
                     let target = ProcessIdentity(pid: 55000 + Int32(round), startSec: 1, startUsec: 0)
-                    let exec = Executor(mode: .background, targetApp: "Finder")
-                    exec.boundTarget = { target }
+                    let exec = Executor(mode: .background)
                     exec.targetAlive = { $0 == target }
                     exec.frontmostPID = { 999 }
                     exec.folderMenuSettleTimeout = 0.25
@@ -385,8 +384,7 @@ struct LaneBEvaluationTests {
         #expect(!recPoster.log.isEmpty)
 
         let target = ProcessIdentity(pid: 61001, startSec: 1, startUsec: 0)
-        let bgExec = Executor(mode: .background, targetApp: "Finder")
-        bgExec.boundTarget = { target }
+        let bgExec = Executor(mode: .background)
         bgExec.targetAlive = { $0 == target }
         bgExec.frontmostPID = { 999 }
         var presses = 0

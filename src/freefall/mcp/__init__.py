@@ -350,9 +350,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_observe():
-        """Return the latest JPEG, frame sequence, mode, label, task states and the
-        accessibility element table (`#N role "name" @x,y` — the ids freefall_act's
-        element commands take in modes that need them). Official builds require `stardive login`."""
+        """Return the latest JPEG of the shared screen, frame sequence, mode, label, and task states.
+        Official builds require `stardive login`."""
         await _check_raixis_login()
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
@@ -472,9 +471,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_point(instruction: str) -> list[str]:
-        """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
-        Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
-        and a client capturing one target app."""
+        """Legacy pointer-lane tool (disabled in single-screen-only sessions; use freefall_act with click/move/scroll lines instead)."""
         await _check_raixis_login()
         instruction = instruction.strip()
         if not instruction:

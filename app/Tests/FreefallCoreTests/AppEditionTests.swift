@@ -52,7 +52,9 @@ import Testing
         #expect(AppEdition.openSource.supportsChatGPTPlan)
         #expect(AppEdition.openSource.supportsOpenAI)
         #expect(AppEdition.openSource.supportsLocalAgentAccounts)
-        #expect(openProviders.contains(RaixisAccount.providerName))
+        #expect(!openProviders.contains(RaixisAccount.providerName))
+        #expect(!AppEdition.openSource.allows(providerName: RaixisAccount.providerName))
+        #expect(BrainLaunch.provider(named: RaixisAccount.providerName, edition: .openSource).name == AppEdition.openSource.fallbackProvider)
         #expect(openProviders.contains("OpenAI"))
         #expect(openProviders.contains(ChatGPTPlan.providerName))
         for kept in ["Doubao", Bailian.name, "DeepSeek", "OpenRouter", "Anthropic", "Gemini", "Local", "Demo"] {

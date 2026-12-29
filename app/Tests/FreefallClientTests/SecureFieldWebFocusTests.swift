@@ -74,15 +74,6 @@ import FreefallCore
         #expect(Array(t.log.prefix(4)) == ["focusedApp", "timeout 1", "focused 1", "timeout 10"])
     }
 
-    @Test func privateModeAsksTheSharedAppWithTheTimeoutSetFirst() {
-        let t = Tree()
-        t.focused[42] = .value(10)
-        t.field(10, secure: true)
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .secure(Self.box))
-        #expect(Array(t.log.prefix(4)) == ["app 42", "timeout 42", "focused 42", "timeout 10"])
-        #expect(!t.log.contains("focusedApp"))
-    }
-
     @Test func eachFocusedAppAnswerIsClassified() {
         let cases: [(Read<Int>, SecureFieldMask.FocusedField)] = [
             (.absent, .none), (.failed(.cannotComplete), .unknown), (.failed(.apiDisabled), .noAccess),
@@ -169,12 +160,6 @@ import FreefallCore
         off.focusedApp = .failed(.apiDisabled)
         off.topOwner = 42
         #expect(SecureFieldMask.focusedField(.screen(front: 42), off.ops) == .noAccess)
-        // Private mode never asks the system-wide element or the windows.
-        let shared = cannotComplete()
-        shared.focused[42] = .value(10)
-        shared.field(10, secure: false)
-        #expect(SecureFieldMask.focusedField(.app(42), shared.ops) == SecureFieldMask.FocusedField.none)
-        #expect(!shared.log.contains("frontOnTop") && !shared.log.contains("focusedApp"))
     }
 
     @Test func onlyTheFrontAppsOwnWindowOnTopAllowsTheFallback() {
@@ -322,6 +307,7 @@ import FreefallCore
 
     func page() -> Tree {
         let t = Tree()
+        t.focusedApp = .value(42)
         t.focused[42] = .value(2)
         t.role[2] = .value("AXWebArea")
         return t
@@ -331,7 +317,7 @@ import FreefallCore
         let t = page()
         t.focused[2] = .value(10)
         t.field(10, secure: true)
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .secure(Self.box))
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .secure(Self.box))
         #expect(!t.log.contains("caret 2"))  // its focus answered
     }
 
@@ -340,7 +326,7 @@ import FreefallCore
         t.focused[2] = .value(2)
         t.caret[2] = .value(10)
         t.field(10, secure: true)
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .secure(Self.box))
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .secure(Self.box))
     }
 
     @Test func aCaretInsideAPasswordFieldCountsAsTheField() {
@@ -352,7 +338,7 @@ import FreefallCore
         t.role[12] = .value("AXGroup")
         t.parent[12] = .value(10)
         t.field(10, secure: true)
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .secure(Self.box))
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .secure(Self.box))
     }
 
     @Test func aCaretInAnOrdinaryFieldIsNotMasked() {
@@ -362,7 +348,7 @@ import FreefallCore
         t.parent[11] = .value(10)
         t.field(10, secure: false)
         t.parent[10] = .value(2)  // the walk stops at the page
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .none)
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .none)
     }
 
     @Test func aFramesPageIsAskedInTurn() {
@@ -371,7 +357,7 @@ import FreefallCore
         t.role[3] = .value("AXWebArea")
         t.focused[3] = .value(10)
         t.field(10, secure: true)
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .secure(Self.box))
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .secure(Self.box))
     }
 
     @Test func aPageThatAnswersButNeverSaysWhereIsReportedWithItsIdentity() {
@@ -379,14 +365,14 @@ import FreefallCore
             let t = page()
             t.focused[2] = focus
             t.caret[2] = caret
-            #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .webArea(page: 2))
+            #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .webArea(page: 2))
             #expect(t.log.contains("page 2") && !t.log.contains { $0.hasPrefix("emptyPage") })
         }
         // In a frame: the innermost page that answered.
         let t = page()
         t.focused[2] = .value(3)
         t.role[3] = .value("AXWebArea")
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .webArea(page: 3))
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .webArea(page: 3))
     }
 
     /// N2: any read on the web path that fails (not merely absent) cannot
@@ -406,11 +392,11 @@ import FreefallCore
         for (what, broken) in failures {
             let t = page()
             broken(t)
-            #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .unknown, "\(what)")
+            #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .unknown, "\(what)")
         }
         let t = page()
         t.focused[2] = .failed(.apiDisabled)
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .noAccess)
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .noAccess)
     }
 
     /// A page with no children: its web content is not exposed (the
@@ -419,7 +405,7 @@ import FreefallCore
         for empty in [Read<Int>.value(0), .absent] {
             let t = page()
             t.children[2] = empty
-            #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .hiddenPage)
+            #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .hiddenPage)
             #expect(!t.log.contains("focused 2"))  // nothing more is asked of it
             #expect(t.log.contains("emptyPage 42"))  // S3: its app is asked for its tree
         }
@@ -428,11 +414,11 @@ import FreefallCore
         t.focused[2] = .value(3)
         t.role[3] = .value("AXWebArea")
         t.children[3] = .value(0)
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .hiddenPage)
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .hiddenPage)
         // Its own hold, which says StarDive cannot see the page, not "click into the app".
         let (m, _) = mask()
         m.focused = { _ in .hiddenPage }
-        #expect(m.verdict(.app(42)) == .hold(.webPageHidden))
+        #expect(m.verdict(.screen(front: 42)) == .hold(.webPageHidden))
         #expect(m.verdict(.screen(front: nil)) == .hold(.webPageHidden))
         let text = SecureFieldMask.Hold.webPageHidden.overlayText
         #expect(text.contains("can't see this page's content") && !text.contains("Click into"))
@@ -444,14 +430,15 @@ import FreefallCore
             t.role[id] = .value("AXWebArea")
             t.focused[id] = .value(id + 1)
         }
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .unknown)
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .unknown)
     }
 
     @Test func aNonWebFocusIsNeverAskedForACaret() {
         let t = Tree()
+        t.focusedApp = .value(42)
         t.focused[42] = .value(10)
         t.field(10, secure: false)
-        #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .none)
+        #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .none)
         #expect(!t.log.contains { $0.hasPrefix("caret") })
     }
 
@@ -480,36 +467,36 @@ import FreefallCore
 
     @Test func aPageFlowsOnlyOnceACheckOfThatPageFoundItClean() {
         let (m, c) = mask()
-        #expect(m.verdict(.app(42)) == .hold(.webFieldUnknown))  // first frames of the page: not checked yet
+        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))  // first frames of the page: not checked yet
         runAll(c)
         #expect(c.checked == [2])
         // Clean: sent, with the app's other password fields masked.
-        #expect(m.verdict(.app(42)) == .mask([CGRect(x: 1, y: 2, width: 30, height: 10)]))
+        #expect(m.verdict(.screen(front: 42)) == .mask([CGRect(x: 1, y: 2, width: 30, height: 10)]))
         #expect(m.verdict(.screen(front: nil)) == .mask([]))  // no app to scan, but the page is clean
     }
 
     @Test func aCleanPageKeepsFlowingWhileItIsCheckedAgain() {
         let (m, c) = mask()
-        _ = m.verdict(.app(42))
+        _ = m.verdict(.screen(front: 42))
         runAll(c)
         c.t = 0.3
-        _ = m.verdict(.app(42))
+        _ = m.verdict(.screen(front: 42))
         runAll(c)
         #expect(c.checked == [2])  // fresh: not checked again
         c.t = 0.6
-        guard case .mask = m.verdict(.app(42)) else { Issue.record("held while re-checked"); return }
+        guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("held while re-checked"); return }
         #expect(c.checked == [2])
         runAll(c)
         #expect(c.checked == [2, 2])  // checked again in the background
         // A check older than a second no longer counts (none came back).
         let (late, lc) = mask()
-        _ = late.verdict(.app(42))
+        _ = late.verdict(.screen(front: 42))
         runAll(lc)
         lc.t = 0.6
-        _ = late.verdict(.app(42))
+        _ = late.verdict(.screen(front: 42))
         lc.queued.removeAll()  // the re-check never comes back
         lc.t = 1.1
-        #expect(late.verdict(.app(42)) == .hold(.webFieldUnknown))
+        #expect(late.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
     }
 
     @Test func eachPageCheckOutcomeHolds() {
@@ -519,9 +506,9 @@ import FreefallCore
         for (result, hold) in cases {
             let (m, c) = mask()
             c.result = result
-            _ = m.verdict(.app(42))
+            _ = m.verdict(.screen(front: 42))
             runAll(c)
-            #expect(m.verdict(.app(42)) == .hold(hold), "\(result)")
+            #expect(m.verdict(.screen(front: 42)) == .hold(hold), "\(result)")
             #expect(m.verdict(.screen(front: nil)) == .hold(hold))
         }
     }
@@ -532,14 +519,14 @@ import FreefallCore
         var page = 2
         let (m, c) = mask()
         m.focused = { _ in .webArea(page: page) }
-        _ = m.verdict(.app(42))
+        _ = m.verdict(.screen(front: 42))
         runAll(c)
-        guard case .mask = m.verdict(.app(42)) else { Issue.record("held"); return }
+        guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("held"); return }
         page = 9
-        #expect(m.verdict(.app(42)) == .hold(.webFieldUnknown))
+        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
         runAll(c)
         #expect(c.checked == [2, 9])
-        guard case .mask = m.verdict(.app(42)) else { Issue.record("held"); return }
+        guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("held"); return }
     }
 
     @Test func theHoldReasonsFitTheBrainsLimit() {
