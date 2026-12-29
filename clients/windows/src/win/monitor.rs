@@ -152,50 +152,121 @@ unsafe extern "system" fn switched(
 
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        };
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        let msg = wparam.0 as u32;
+        let injected = (k.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0)) != 0;
+        let is_down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let is_up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+        // Exempt StarDive's own global voice/task shortcut prefix (350 ms) and release (800 ms)
+        // from triggering Drive takeover (1:1 with macOS ClientSession.exemptShortcuts).
+        let exempt =
+            !injected && (is_down || is_up) && crate::voice_shortcut::should_exempt_drive_key(k.vkCode, is_down);
+        if !exempt {
+            forward(hooks::keyboard(msg, k.vkCode, k.dwExtraInfo, now()));
+        }
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-// Only a left click on our nonactivating confirmation or answer surface belongs to
-// the card. All other physical input continues to advance the epoch fence.
+// Pointer moves and clicks over our own non-activating floating windows
+// (Agent Island, CornerAnswer, Pinned widgets, confirmation surface) belong to
+// StarDive's UI controls and must never trigger a Drive physical takeover
+// (1:1 parity with macOS ClientSession.isOwnIslandInteraction).
+static ISLAND_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static CONFIRM_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ANSWER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static PINNED_HWNDS: [std::sync::atomic::AtomicIsize; 8] = [
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+];
+pub fn set_island_window(hwnd: isize) {
+    ISLAND_HWND.store(hwnd, Ordering::Release);
+}
 pub fn set_confirm_window(hwnd: isize) {
     CONFIRM_HWND.store(hwnd, Ordering::Release);
 }
 pub fn set_answer_window(hwnd: isize) {
     ANSWER_HWND.store(hwnd, Ordering::Release);
 }
+pub fn set_pinned_window(hwnd: isize) {
+    PINNED_HWNDS[0].store(hwnd, Ordering::Release);
+}
+pub fn add_pinned_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    for slot in &PINNED_HWNDS {
+        if slot.load(Ordering::Acquire) == hwnd {
+            return;
+        }
+    }
+    for slot in &PINNED_HWNDS {
+        if slot
+            .compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+pub fn remove_pinned_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    for slot in &PINNED_HWNDS {
+        let _ = slot.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+fn is_own_overlay_point(pt: windows::Win32::Foundation::POINT) -> bool {
+    let island = ISLAND_HWND.load(Ordering::Acquire);
+    let confirm = CONFIRM_HWND.load(Ordering::Acquire);
+    let answer = ANSWER_HWND.load(Ordering::Acquire);
+    let any_pinned = PINNED_HWNDS.iter().any(|s| s.load(Ordering::Acquire) != 0);
+    if island == 0 && confirm == 0 && answer == 0 && !any_pinned {
+        return false;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+    // SAFETY: read-only Win32 hit-test on the cursor coordinate from MSLLHOOKSTRUCT.
+    let root = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) }.0 as isize;
+    root != 0
+        && (root == island
+            || root == confirm
+            || root == answer
+            || PINNED_HWNDS.iter().any(|s| s.load(Ordering::Acquire) == root))
+}
 
 unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        if m.dwExtraInfo == crate::keys::EXTRA_INFO {
-            use freefall_client_core::timing::mark;
-            match wparam.0 as u32 {
-                hooks::WM_MOUSEMOVE => mark("move_seen"),
-                hooks::WM_LBUTTONDOWN | hooks::WM_RBUTTONDOWN | hooks::WM_MBUTTONDOWN => mark("button_down_seen"),
-                hooks::WM_LBUTTONUP | hooks::WM_RBUTTONUP | hooks::WM_MBUTTONUP => mark("button_up_seen"),
-                _ => {}
-            }
+        let msg = wparam.0 as u32;
+        let is_own_ui_msg = matches!(
+            msg,
+            hooks::WM_MOUSEMOVE
+                | hooks::WM_LBUTTONDOWN
+                | hooks::WM_LBUTTONUP
+                | hooks::WM_RBUTTONDOWN
+                | hooks::WM_RBUTTONUP
+                | hooks::WM_MOUSEWHEEL
+                | hooks::WM_MOUSEHWHEEL
+        );
+        if is_own_ui_msg && m.dwExtraInfo != crate::keys::EXTRA_INFO && is_own_overlay_point(m.pt) {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
-        let island = CONFIRM_HWND.load(Ordering::Acquire);
-        let answer = ANSWER_HWND.load(Ordering::Acquire);
-        if (island != 0 || answer != 0) && wparam.0 as u32 == hooks::WM_LBUTTONDOWN {
-            use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
-            // SAFETY: point belongs to the hook structure. Always pass the event to Windows.
-            let root = unsafe { GetAncestor(WindowFromPoint(m.pt), GA_ROOT) }.0 as isize;
-            if root != 0 && (root == island || root == answer) {
-                return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-            }
-        }
-        let mut event = hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now());
-        if wparam.0 as u32 == hooks::WM_MOUSEMOVE
+        let mut event = hooks::mouse(msg, m.dwExtraInfo, now());
+        if msg == hooks::WM_MOUSEMOVE
             && let Some(e) = &mut event
         {
             e.kind = freefall_client_core::safety::UserEventKind::PointerMove { x: m.pt.x, y: m.pt.y };
@@ -386,8 +457,13 @@ mod channel_tests {
     #[test]
     fn restriction_ends_both_modes_including_late_commands_and_frames() {
         use freefall_client_core::{
-            Client, ClientConfig, backend::Input, fakes, owner, plan::PlannedEvent, privacy::TargetBinding,
-            protocol::Mode, transport::{Incoming, Transport, mem_pair},
+            Client, ClientConfig,
+            backend::Input,
+            fakes, owner,
+            plan::PlannedEvent,
+            privacy::TargetBinding,
+            protocol::Mode,
+            transport::{Incoming, Transport, mem_pair},
         };
         use serde_json::json;
 
@@ -467,9 +543,7 @@ mod channel_tests {
                         .unwrap()
                 };
                 assert!(client.capture_once().unwrap());
-                let command = |id: &str| {
-                    json!({"cmds":[{"cmd_id":id,"line": if mode == Mode::Background {"click 10 10"} else {"hold control"},"frame_seq":1,"mode":mode.as_str()}]})
-                };
+                let command = |id: &str| json!({"cmds":[{"cmd_id":id,"line": if mode == Mode::Background {"click 10 10"} else {"hold control"},"frame_seq":1,"mode":mode.as_str()}]});
                 say("computer.commands", command("normal"));
                 client.pump(timeout).unwrap();
                 assert!(!h.posted.borrow().is_empty());

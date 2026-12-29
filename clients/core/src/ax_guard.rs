@@ -10,8 +10,12 @@ use crate::lines::Line;
 
 /// Default manual confirmation countdown (seconds) when a high-risk target matches.
 pub const DEFAULT_COUNTDOWN_SECS: f64 = 3.0;
-/// Strict local UIA/AX single-point query budget (50 ms).
+/// Strict local UIA/AX single-point query budget (50 ms) for ordinary clicks.
 pub const QUERY_BUDGET_MS: u64 = 50;
+/// Extended local UIA/AX query budget (200 ms) used for sensitive-intent prompts
+/// and post-approval `confirm_token` re-verification so slow Windows Electron/Office/UWP
+/// UIA providers do not falsely time out right after the user verbally approves.
+pub const APPROVED_QUERY_BUDGET_MS: u64 = 200;
 
 /// Lightweight local snapshot of the native accessibility control under a click point
 /// or keyboard focus. Never serialized or transmitted over the wire.
@@ -323,6 +327,13 @@ pub const DEFAULT_RISK_KEYWORDS: &[&str] = &[
     "卸載",
     "注销账号",
     "註銷帳號",
+    "清除",
+    "重置",
+    "解散",
+    "作废",
+    "作廢",
+    "注销",
+    "註銷",
     "移到废纸篓",
     "移至废纸篓",
     "移到回收站",
@@ -350,8 +361,137 @@ pub const DEFAULT_RISK_KEYWORDS: &[&str] = &[
     "shutdown",
     "sign out",
     "log out",
+    // Outbound send actions (buttons/menu items; editable inputs only prompt on Return submit)
+    "发送",
+    "發送",
+    "立即发送",
+    "立即發送",
+    "确认发送",
+    "確認發送",
+    "发送消息",
+    "發送消息",
+    "发送邮件",
+    "發送郵件",
+    "发出",
+    "發出",
+    "传送",
+    "傳送",
+    "传送消息",
+    "傳送訊息",
+    "send",
+    "resend",
+    "send now",
+    "send message",
+    "send email",
+    "send mail",
+    "send reply",
+    "post reply",
     // Exact-name tokens
     "pay",
+];
+
+const SEND_RISK_KEYWORDS: &[&str] = &[
+    "发送",
+    "發送",
+    "立即发送",
+    "立即發送",
+    "确认发送",
+    "確認發送",
+    "发送消息",
+    "發送消息",
+    "发送邮件",
+    "發送郵件",
+    "发出",
+    "發出",
+    "传送",
+    "傳送",
+    "传送消息",
+    "傳送訊息",
+    "send",
+    "resend",
+    "send now",
+    "send message",
+    "send email",
+    "send mail",
+    "send reply",
+    "post reply",
+];
+
+const SEARCH_OR_ADDRESS_HINTS: &[&str] = &[
+    "搜索",
+    "查找",
+    "筛选",
+    "过滤",
+    "地址",
+    "百度搜索",
+    "百度一下",
+    "search",
+    "find",
+    "filter",
+    "address",
+    "url",
+    "location",
+];
+
+const CHAT_OR_MAIL_COMPOSER_HINTS: &[&str] = &[
+    "消息", "聊天", "回复", "回覆", "评论", "評論", "私信", "发给", "發給", "发送", "發送", "传送", "傳送", "邮件",
+    "郵件", "写信", "寫信", "群聊", "chat", "message", "reply", "comment", "composer", "send", "mail", "imessage",
+    "dm",
+];
+
+const DOCUMENT_FILE_EXTENSIONS: &[&str] = &[
+    ".md", ".txt", ".doc", ".docx", ".rtf", ".pages", ".tex", ".csv", ".py", ".swift", ".rs", ".js", ".ts", ".tsx",
+    ".jsx", ".json", ".yaml", ".yml", ".html", ".css",
+];
+
+const SAFE_EXACT_SEND_LABELS: &[&str] = &[
+    "已发送",
+    "已發送",
+    "已发出",
+    "已發出",
+    "已传送",
+    "已傳送",
+    "发件箱",
+    "發件箱",
+    "发送箱",
+    "發送箱",
+    "发送人",
+    "發送人",
+    "发送者",
+    "發送者",
+    "发送方",
+    "發送方",
+    "send history",
+    "send settings",
+    "send status",
+    "send log",
+    "send logs",
+    "auto send settings",
+];
+
+const SAFE_SEND_NAVIGATION_SUFFIXES: &[&str] = &[
+    "记录",
+    "記錄",
+    "历史",
+    "歷史",
+    "设置",
+    "設置",
+    "状态",
+    "狀態",
+    "时间",
+    "時間",
+    "方式",
+    "失败",
+    "失敗",
+    "成功",
+    "明细",
+    "明細",
+    "列表",
+    "偏好",
+    "history",
+    "settings",
+    "preferences",
+    "status",
 ];
 
 pub const DEFAULT_SAFE_PHRASES: &[&str] = &[
@@ -381,6 +521,36 @@ fn safe_compound_exclusions(keyword: &str) -> &'static [&'static str] {
     match keyword {
         "支付" => &["支付设置", "支付方式", "支付记录", "支付宝", "支付寶"],
         "清空" => &["清空搜索", "清空搜尋", "清空筛选", "清空篩選", "清空过滤", "清空過濾"],
+        "清除" => &[
+            "清除搜索",
+            "清除搜尋",
+            "清除筛选",
+            "清除篩選",
+            "清除过滤",
+            "清除過濾",
+            "清除格式",
+            "清除缓存",
+            "清除快取",
+        ],
+        "重置" => &[
+            "重置筛选",
+            "重置篩選",
+            "重置过滤",
+            "重置過濾",
+            "重置搜索",
+            "重置搜尋",
+            "重置缩放",
+            "重置縮放",
+            "重置视图",
+            "重置視圖",
+            "重置排序",
+        ],
+        "发送" => &["已发送", "发送箱", "发件箱", "定时发送设置", "自动发送设置"],
+        "發送" => &["已發送", "發送箱", "發件箱", "定時發送設置", "自動發送設置"],
+        "发出" => &["已发出"],
+        "發出" => &["已發出"],
+        "传送" => &["已传送"],
+        "傳送" => &["已傳送"],
         "payment" => &[
             "payment details",
             "payment method",
@@ -646,13 +816,78 @@ fn strip_safe_compounds(text: &str, keyword: &str) -> String {
     out
 }
 
-fn match_keyword_in_text(raw_text: &str, title: &str, label: &str) -> Option<&'static str> {
+fn is_send_keyword(kw: &str) -> bool {
+    let lower = kw.to_lowercase();
+    SEND_RISK_KEYWORDS.iter().any(|s| s.to_lowercase() == lower)
+}
+
+pub fn is_search_or_address_field(snap: &AxTargetSnapshot) -> bool {
+    if snap.role == "AXSearchField" {
+        return true;
+    }
+    if !snap.is_text_role() {
+        return false;
+    }
+    let lower = snap.name_text().trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    SEARCH_OR_ADDRESS_HINTS.iter().any(|hint| {
+        if hint.is_ascii() {
+            ascii_word_contains(&lower, hint)
+        } else {
+            lower.contains(hint)
+        }
+    })
+}
+
+fn is_safe_send_navigation_label(raw: &str) -> bool {
+    let lower = raw.trim().to_lowercase().replace(['-', '_'], " ");
+    if lower.is_empty() {
+        return false;
+    }
+    if SAFE_EXACT_SEND_LABELS.iter().any(|exact| *exact == lower) {
+        return true;
+    }
+    SAFE_SEND_NAVIGATION_SUFFIXES.iter().any(|suffix| {
+        if suffix.is_ascii() {
+            lower == *suffix || lower.ends_with(&format!(" {suffix}"))
+        } else {
+            lower.ends_with(suffix)
+        }
+    })
+}
+
+pub fn is_chat_or_mail_composer(snap: &AxTargetSnapshot) -> bool {
+    if !snap.is_text_role() || is_search_or_address_field(snap) {
+        return false;
+    }
+    let lower = snap.name_text().trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if DOCUMENT_FILE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        return false;
+    }
+    CHAT_OR_MAIL_COMPOSER_HINTS.iter().any(|hint| {
+        if hint.is_ascii() {
+            ascii_word_contains(&lower, hint)
+        } else {
+            lower.contains(hint)
+        }
+    })
+}
+
+fn match_keyword_in_text(raw_text: &str, title: &str, label: &str, include_send: bool) -> Option<&'static str> {
     let lower = raw_text.trim().to_lowercase();
     if lower.is_empty() {
         return None;
     }
     let ascii_norm = lower.replace(['-', '_'], " ");
     for &kw in DEFAULT_RISK_KEYWORDS {
+        if !include_send && is_send_keyword(kw) {
+            continue;
+        }
         let k = kw.to_lowercase();
         let is_ascii = k.is_ascii();
         let base = if is_ascii { ascii_norm.as_str() } else { lower.as_str() };
@@ -690,11 +925,11 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
             ..Default::default()
         };
         if !is_backs_out(&btn) {
-            if let Some(m) = match_keyword_in_text(&snap.default_button, &snap.default_button, "") {
+            if let Some(m) = match_keyword_in_text(&snap.default_button, &snap.default_button, "", true) {
                 return Some(m);
             }
             if is_generic_or_empty(Some(&btn), false)
-                && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "")
+                && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", true)
             {
                 return Some(m);
             }
@@ -703,17 +938,30 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
     if is_backs_out(snap) {
         return None;
     }
-    // Never treat user-typed text inside a text field as a high-risk button caption.
-    let own_text = if snap.is_text_role() {
-        snap.name_text()
-    } else {
-        snap.combined_text()
-    };
-    if let Some(m) = match_keyword_in_text(&own_text, &snap.title, &snap.label) {
+    if snap.is_text_role() {
+        if for_return_submit && is_chat_or_mail_composer(snap) {
+            return Some("发送");
+        }
+        let lower_name = snap.name_text().trim().to_lowercase();
+        let is_doc_file = DOCUMENT_FILE_EXTENSIONS.iter().any(|ext| lower_name.ends_with(ext));
+        let include_send = for_return_submit && !is_search_or_address_field(snap) && !is_doc_file;
+        if let Some(m) = match_keyword_in_text(&snap.name_text(), &snap.title, &snap.label, include_send) {
+            return Some(m);
+        }
+        if !snap.dialog.is_empty()
+            && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", include_send)
+        {
+            return Some(m);
+        }
+        return None;
+    }
+    let own_text = snap.combined_text();
+    let include_send = !is_safe_send_navigation_label(&own_text);
+    if let Some(m) = match_keyword_in_text(&own_text, &snap.title, &snap.label, include_send) {
         return Some(m);
     }
     if !snap.dialog.is_empty()
-        && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "")
+        && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", true)
     {
         return Some(m);
     }
@@ -762,6 +1010,70 @@ pub fn match_risk_key_chord(keys: &[String], held: &[String]) -> Option<&'static
     None
 }
 
+/// Returns a human-readable label when a command presses/holds a delete or
+/// backspace key while `sensitive_intent` is active (e.g. deleting text or
+/// items in a document/list where the control may have a non-generic title).
+/// Non-sensitive typo edits never invoke this gate.
+pub fn match_sensitive_delete_key(line: &Line, held: &[String]) -> Option<&'static str> {
+    let keys: Vec<&str> = match line {
+        Line::Press { keys } => keys.iter().map(String::as_str).collect(),
+        Line::Hold { key } => vec![key.as_str()],
+        _ => return None,
+    };
+    let mut norm: Vec<String> = keys
+        .into_iter()
+        .chain(held.iter().map(String::as_str))
+        .map(normalize_key_name)
+        .collect();
+    norm.sort();
+    norm.dedup();
+    let has = |k: &str| norm.iter().any(|x| x == k);
+    if has("forwarddelete") {
+        return Some(if has("control") { "Ctrl+Delete" } else { "Delete" });
+    }
+    if has("backspace") {
+        return Some(if has("control") { "Ctrl+Backspace" } else { "Backspace" });
+    }
+    None
+}
+
+/// Returns a human-readable label when `keys` combined with `held` forms an outbound
+/// send shortcut (`Ctrl+Return` or `Cmd+Return` in chat/mail/web forms), excluding `Alt+Return`.
+pub fn match_send_key_chord(keys: &[String], held: &[String]) -> Option<&'static str> {
+    let mut norm: Vec<String> = keys.iter().chain(held.iter()).map(|s| normalize_key_name(s)).collect();
+    norm.sort();
+    norm.dedup();
+    let has = |k: &str| norm.iter().any(|x| x == k);
+    if !has("return") || has("option") {
+        return None;
+    }
+    if has("cmd") {
+        return Some("Cmd+Return");
+    }
+    if has("control") {
+        return Some("Ctrl+Return");
+    }
+    None
+}
+
+/// True when a dialog description contains high-risk keywords (used to keep
+/// Gate 4 fail-closed on AX timeouts when a dangerous dialog was recently seen,
+/// matching macOS `LocalAXGuard.shouldFailClosedOnAXFailure`).
+pub fn is_high_risk_dialog_text(dialog: &str) -> bool {
+    let trimmed = dialog.trim();
+    !trimmed.is_empty() && match_keyword_in_text(trimmed, trimmed, "", true).is_some()
+}
+
+/// True when a pointer command presses down or drags on a target control
+/// (`click`, `double`, `drag`, `hold mouse_*`) and must undergo Gate 4 review.
+pub fn needs_pointer_review(line: &Line) -> bool {
+    match line {
+        Line::Click { .. } | Line::Double { .. } | Line::Drag { .. } => true,
+        Line::Hold { key } => normalize_key_name(key).starts_with("mouse_"),
+        _ => false,
+    }
+}
+
 /// True when a keyboard command triggers Return/Enter submission.
 pub fn is_return_submit(line: &Line, held: &[String]) -> bool {
     match line {
@@ -794,6 +1106,14 @@ pub fn needs_focus_review(line: &Line, held: &[String]) -> bool {
     match line {
         Line::Press { keys } => {
             let all: Vec<String> = keys.iter().chain(held.iter()).map(|s| normalize_key_name(s)).collect();
+            let has_mod = all.iter().any(|k| matches!(k.as_str(), "cmd" | "control" | "option"));
+            all.iter().any(|k| k == "space") && !has_mod
+        }
+        Line::Hold { key } => {
+            let all: Vec<String> = std::iter::once(key)
+                .chain(held.iter())
+                .map(|s| normalize_key_name(s))
+                .collect();
             let has_mod = all.iter().any(|k| matches!(k.as_str(), "cmd" | "control" | "option"));
             all.iter().any(|k| k == "space") && !has_mod
         }
@@ -975,6 +1295,122 @@ mod tests {
                 refusal_error: "local_ax_guard_timeout",
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn mac_parity_chinese_destructive_send_keywords_and_composer_chords() {
+        // Missing Chinese destructive keywords now match.
+        for label in ["清除数据", "重置设置", "解散群聊", "作废发票", "注销账号"] {
+            let snap = AxTargetSnapshot {
+                role: "Button".into(),
+                title: label.into(),
+                ..Default::default()
+            };
+            assert!(match_risk_keyword(&snap, false).is_some(), "{label}");
+        }
+        // Safe navigation send labels do not trigger; composer send buttons and Ctrl+Return do.
+        let nav = AxTargetSnapshot {
+            role: "Button".into(),
+            title: "发件箱".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&nav, false), None);
+
+        let send_btn = AxTargetSnapshot {
+            role: "Button".into(),
+            title: "发送".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&send_btn, false), Some("发送"));
+
+        let composer = AxTargetSnapshot {
+            role: "Edit".into(),
+            title: "输入消息".into(),
+            ..Default::default()
+        };
+        assert!(is_chat_or_mail_composer(&composer));
+        assert!(!is_search_or_address_field(&composer));
+        assert_eq!(
+            match_send_key_chord(&["ctrl".into(), "return".into()], &[]),
+            Some("Ctrl+Return")
+        );
+
+        let search = AxTargetSnapshot {
+            role: "Edit".into(),
+            title: "地址栏和搜索栏".into(),
+            ..Default::default()
+        };
+        assert!(is_search_or_address_field(&search));
+        assert_eq!(match_risk_keyword(&search, true), None);
+    }
+
+    #[test]
+    fn sensitive_delete_key_triggers_only_for_delete_and_backspace() {
+        assert_eq!(
+            match_sensitive_delete_key(
+                &Line::Press {
+                    keys: vec!["backspace".into()]
+                },
+                &[]
+            ),
+            Some("Backspace")
+        );
+        assert_eq!(
+            match_sensitive_delete_key(
+                &Line::Press {
+                    keys: vec!["delete".into()]
+                },
+                &[]
+            ),
+            Some("Delete")
+        );
+        assert_eq!(
+            match_sensitive_delete_key(
+                &Line::Press {
+                    keys: vec!["ctrl".into(), "backspace".into()]
+                },
+                &[]
+            ),
+            Some("Ctrl+Backspace")
+        );
+        assert_eq!(
+            match_sensitive_delete_key(
+                &Line::Press {
+                    keys: vec!["ctrl".into(), "delete".into()]
+                },
+                &[]
+            ),
+            Some("Ctrl+Delete")
+        );
+        assert_eq!(
+            match_sensitive_delete_key(
+                &Line::Press {
+                    keys: vec!["ctrl".into(), "c".into()]
+                },
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            match_sensitive_delete_key(&Line::Type { text: "delete".into() }, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn hold_mouse_and_hold_space_require_gate4_review() {
+        assert!(needs_pointer_review(&Line::Hold {
+            key: "mouse_left".into()
+        }));
+        assert!(needs_pointer_review(&Line::Hold {
+            key: "mouse_right".into()
+        }));
+        assert!(!needs_pointer_review(&Line::Hold { key: "shift".into() }));
+        assert!(needs_focus_review(&Line::Hold { key: "space".into() }, &[]));
+        assert!(!needs_focus_review(
+            &Line::Hold { key: "space".into() },
+            &["control".into()]
         ));
     }
 }

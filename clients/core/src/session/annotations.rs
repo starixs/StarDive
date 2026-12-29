@@ -35,6 +35,16 @@ impl<T: Transport> Client<T> {
         if c.element.is_some() {
             return Err("no_target_app".into());
         }
+        let verb = c
+            .line
+            .trim()
+            .split(|ch: char| !(ch.is_ascii_alphabetic() || ch == '_'))
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if verb != "copy" && !draw::is_draw_verb(&draw::alias(&verb)) {
+            return Err(original);
+        }
         if c.target
             .as_ref()
             .and_then(|t| t.display)
@@ -43,6 +53,9 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         let seq = c.frame_seq.or(c.seq).ok_or_else(|| original.clone())?;
+        if self.frames_held.is_some() {
+            return Err("stale_target".into());
+        }
         let Some((_, mapping)) = self.frames.iter().find(|(s, _)| *s == seq) else {
             return Err("no_frame_mapping".into());
         };

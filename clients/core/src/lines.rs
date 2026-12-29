@@ -93,6 +93,73 @@ pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
 pub const MAX_OPEN_CHARS: usize = 200;
 
+/// Platform-aware classification of foreground close/quit shortcuts (`#632`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseChord {
+    /// Closes the active window or tab (`Ctrl+W` / `Ctrl+F4` on Windows, `Cmd+W` on macOS).
+    Window,
+    /// Closes/quits the foreground window or application (`Alt+F4` on Windows, `Cmd+Q` on macOS).
+    Quit,
+}
+
+fn normalize_chord_key(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let stripped = if lower != "right" && lower.starts_with("right") {
+        lower.trim_start_matches("right").trim_start_matches(['_', '-'])
+    } else if lower != "left" && lower.starts_with("left") {
+        lower.trim_start_matches("left").trim_start_matches(['_', '-'])
+    } else {
+        lower.as_str()
+    };
+    let canonical = match stripped {
+        "ctrl" | "control" | "lctrl" | "rctrl" | "lcontrol" | "rcontrol" => "ctrl",
+        "alt" | "option" | "opt" | "menu" | "lalt" | "ralt" | "lmenu" | "rmenu" => "alt",
+        "cmd" | "command" | "meta" | "super" | "win" | "lwin" | "rwin" => "cmd",
+        "shift" | "lshift" | "rshift" => "shift",
+        "fn" | "globe" => return None,
+        other => other,
+    };
+    Some(canonical.to_string())
+}
+
+/// Classify whether `line` (combined with currently `held` keys) triggers a
+/// close-window or quit shortcut on `platform` (`#632`, 1:1 with macOS `Executor.closeChord`).
+pub fn close_chord(line: &Line, held: &[String], platform: Option<&str>) -> Option<CloseChord> {
+    let mut keys: Vec<String> = held.iter().filter_map(|k| normalize_chord_key(k)).collect();
+    match line {
+        Line::Press { keys: stroke } => {
+            keys.extend(stroke.iter().filter_map(|k| normalize_chord_key(k)));
+        }
+        Line::Hold { key } => {
+            if let Some(k) = normalize_chord_key(key) {
+                keys.push(k);
+            }
+        }
+        _ => return None,
+    }
+    let has = |target: &str| keys.iter().any(|k| k == target);
+    if platform == Some("windows") {
+        if has("alt") && has("f4") {
+            return Some(CloseChord::Quit);
+        }
+        if has("ctrl") && (has("w") || has("f4")) {
+            return Some(CloseChord::Window);
+        }
+        None
+    } else {
+        if has("cmd") && has("q") {
+            return Some(CloseChord::Quit);
+        }
+        if has("cmd") && has("w") {
+            return Some(CloseChord::Window);
+        }
+        None
+    }
+}
+
 impl Line {
     pub fn is_element(&self) -> bool {
         matches!(

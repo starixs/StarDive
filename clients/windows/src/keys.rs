@@ -151,7 +151,7 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
         return Ok(Vk::Code(*vk));
     }
     if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u16>().ok())
-        && (1..=12).contains(&n)
+        && (1..=24).contains(&n)
     {
         return Ok(Vk::Code(0x70 + n - 1));
     }
@@ -516,6 +516,12 @@ pub fn drive_checked(
             if !release.is_empty() {
                 send(&release);
             }
+            if sent == 0 {
+                return Err(
+                    "post_permission_denied: SendInput was blocked (UIPI or a secure desktop); held keys released"
+                        .into(),
+                );
+            }
             return Err("input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into());
         }
         i = end;
@@ -732,8 +738,10 @@ mod tests {
         assert_eq!(virtual_key("a").unwrap(), Vk::Code(0x41));
         assert_eq!(virtual_key("7").unwrap(), Vk::Code(0x37));
         assert_eq!(virtual_key("F12").unwrap(), Vk::Code(0x7B));
+        assert_eq!(virtual_key("f13").unwrap(), Vk::Code(0x7C));
+        assert_eq!(virtual_key("F24").unwrap(), Vk::Code(0x87));
         assert_eq!(virtual_key(";").unwrap(), Vk::NeedsLayout(';'));
-        assert!(virtual_key("f13").is_err());
+        assert!(virtual_key("f25").is_err());
         assert!(virtual_key("hyper").is_err());
         assert!(is_extended("left") && !is_extended("a"));
         assert_eq!(virtual_key("ArrowLeft").unwrap(), Vk::Code(0x25));

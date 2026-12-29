@@ -326,6 +326,9 @@ impl Accessibility for WinAx {
                 e.dialog = None;
                 e.id = None;
                 e.label = None;
+                e.help = None;
+                e.ancestor = None;
+                e.layer = None;
                 // Full-screen hints are read-only. Omit obscured controls and edit contents.
                 if matches!(e.role.as_str(), "field" | "combobox") {
                     e.title = None;
@@ -551,8 +554,26 @@ impl Accessibility for WinAx {
         self.risk_probe.review_point(x, y, target)
     }
 
+    fn review_point_with_budget(
+        &mut self,
+        x: f64,
+        y: f64,
+        target: Option<TargetBinding>,
+        budget_ms: u64,
+    ) -> freefall_client_core::ax_guard::AxReadOutcome {
+        self.risk_probe.review_point_with_budget(x, y, target, budget_ms)
+    }
+
     fn review_focused(&mut self, target: Option<TargetBinding>) -> freefall_client_core::ax_guard::AxReadOutcome {
         self.risk_probe.review_focused(target)
+    }
+
+    fn review_focused_with_budget(
+        &mut self,
+        target: Option<TargetBinding>,
+        budget_ms: u64,
+    ) -> freefall_client_core::ax_guard::AxReadOutcome {
+        self.risk_probe.review_focused_with_budget(target, budget_ms)
     }
 }
 
