@@ -47,6 +47,7 @@ from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
+from freefall.act.keys import normalize_key
 from freefall.providers.raixis import step_request_context
 from ..redact import error_text
 from ..safety.gate import (
@@ -997,6 +998,9 @@ class Brain:
         app, focus_before = self._plan_app, self._focus
         out: list[dict | None] = []
         focus_key = (v == "press" and bool(set(a["keys"]) & FOCUS_KEYS)) or (v == "hold" and a.get("key") in FOCUS_KEYS)
+        delete_key = (
+            v == "press" and bool({normalize_key(k) or k for k in a["keys"]} & {"delete", "forwarddelete"})
+        ) or (v == "hold" and (normalize_key(str(a.get("key") or "")) or a.get("key")) in {"delete", "forwarddelete"})
         if v in ("click", "double") and "x" in a:
             out.append(self._hit(a["x"], a["y"]))
         elif v == "drag":
@@ -1007,7 +1011,7 @@ class Brain:
             and self._pointer_at is not None
         ):
             out.append(self._hit(*self._pointer_at))
-        elif focus_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
+        elif focus_key or delete_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
             out += self._focused()
         targets = [e for e in out if e]
         # Planned state after this line.
@@ -1035,9 +1039,17 @@ class Brain:
                 self._focus = a.get("element")
             elif v == "type":
                 pass  # typing stays in the focused element
-            elif v in ("el_press", "click", "double") or focus_key:
-                # A text field keeps focus once clicked; a button may open a
-                # dialog whose default button takes it.
+            elif (
+                v in ("el_press", "click", "double")
+                or focus_key
+                or (
+                    delete_key
+                    and "cmd" not in held
+                    and not (v == "press" and "cmd" in {normalize_key(k) or k for k in a["keys"]})
+                )
+            ):
+                # A text field keeps focus once clicked or edited with Backspace/Delete;
+                # a button may open a dialog whose default button takes it.
                 el = a.get("element") if v == "el_press" else (targets[0] if targets else None)
                 self._focus = el if el and el.get("role") in TEXT_ROLES else None
             else:
@@ -2729,6 +2741,8 @@ class Brain:
                 hit = self.table.at(x, y)
                 if isinstance(hit, dict):
                     elements = [hit]
+        elif {normalize_key(k) or k for k in keys} & {"delete", "forwarddelete"}:
+            elements = self._focused()
         under = ""
         context = f"Task: {self.task}\nRecent: "
         if needs_approval(cmd, context, under, elements, keys):
