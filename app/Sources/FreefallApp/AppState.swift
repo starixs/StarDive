@@ -788,7 +788,9 @@ final class AppState: ObservableObject {
             if !pendingText.isEmpty && draft != oldValue { editedWhilePending = true }
         }
     }
-    @Published var listening = false
+    @Published var listening = false {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     private var answerOwnedQuestion = false
     @Published var turnProgress: TurnProgress = .idle {
         didSet {
@@ -957,14 +959,14 @@ final class AppState: ObservableObject {
         [0, 1, 3, 5, 10].contains(raw) ? raw : defaultIdlePauseMinutes
     }
 
-    static let defaultTaskTokenLimit = 250_000
-    static let validTaskTokenLimits: [Int] = [250_000, 500_000, 1_000_000, 0]
+    static let defaultTaskTokenLimit = 0
+    static let validTaskTokenLimits: [Int] = [0, 1_000_000, 2_000_000, 5_000_000]
     static var taskTokenLimitOptions: [(tokens: Int, title: String)] {
         [
-            (250_000, tr("25 万 Token（默认）", "250K tokens (default)")),
-            (500_000, tr("50 万 Token", "500K tokens")),
+            (0, tr("无限制（默认）", "Unlimited (default)")),
             (1_000_000, tr("100 万 Token", "1M tokens")),
-            (0, tr("无限制", "Unlimited")),
+            (2_000_000, tr("200 万 Token", "2M tokens")),
+            (5_000_000, tr("500 万 Token", "5M tokens")),
         ]
     }
 
@@ -977,9 +979,23 @@ final class AppState: ObservableObject {
     }
 
     private var pendingTaskTokenLimitApply = false
+    private var lastCommittedTaskTokenLimit: Int
+
+    var showsTaskTokenLimitSetting: Bool {
+        edition == .official || usesStarDive
+    }
+
+    private var isPendingLiveConfirmation: Bool {
+        if case .pending = liveConfirmation { return true }
+        return false
+    }
 
     var canApplyTaskTokenLimitNow: Bool {
-        !hasActiveTask && turnProgress != .question
+        !hasActiveTask
+            && turnProgress != .question
+            && !listening
+            && !awaitingLiveStart
+            && !isPendingLiveConfirmation
     }
 
     func flushPendingTaskTokenLimitApply() {
@@ -995,7 +1011,8 @@ final class AppState: ObservableObject {
                 taskTokenLimit = normalized
                 return
             }
-            guard taskTokenLimit != oldValue else { return }
+            guard taskTokenLimit != lastCommittedTaskTokenLimit else { return }
+            lastCommittedTaskTokenLimit = taskTokenLimit
             defaults.set(taskTokenLimit, forKey: "taskTokenLimit")
             if canApplyTaskTokenLimitNow {
                 pendingTaskTokenLimitApply = false
@@ -1113,7 +1130,9 @@ final class AppState: ObservableObject {
 
     // Ephemeral feedback for Live actions without a task in Recent. Never retain the prompt text.
     private enum LiveConfirmation: Equatable { case pending(String), unconfirmed }
-    @Published private var liveConfirmation: LiveConfirmation?
+    @Published private var liveConfirmation: LiveConfirmation? {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
 
     var liveConfirmationNote: String? {
         guard live, status == .connected, current == nil, !answerIsProblem,
@@ -1739,17 +1758,20 @@ final class AppState: ObservableObject {
         idlePauseMinutes = d.object(forKey: "idlePauseMinutes") != nil
             ? Self.normalizedIdlePauseMinutes(d.integer(forKey: "idlePauseMinutes"))
             : Self.defaultIdlePauseMinutes
+        let initialTaskTokenLimit: Int
         if d.object(forKey: "taskTokenLimit") != nil {
             let storedLimit = d.integer(forKey: "taskTokenLimit")
             if Self.isValidTaskTokenLimit(storedLimit) {
-                taskTokenLimit = storedLimit
+                initialTaskTokenLimit = storedLimit
             } else {
                 d.removeObject(forKey: "taskTokenLimit")
-                taskTokenLimit = Self.defaultTaskTokenLimit
+                initialTaskTokenLimit = Self.defaultTaskTokenLimit
             }
         } else {
-            taskTokenLimit = Self.defaultTaskTokenLimit
+            initialTaskTokenLimit = Self.defaultTaskTokenLimit
         }
+        taskTokenLimit = initialTaskTokenLimit
+        lastCommittedTaskTokenLimit = initialTaskTokenLimit
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
         stardiveForArk = d.bool(forKey: "stardiveForArk")
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
@@ -3550,7 +3572,9 @@ final class AppState: ObservableObject {
 
     // Only an explicit island invocation can arm this. A new connection,
     // disclosure or user action must never inherit permission to start audio.
-    @Published private var liveStartDeadline: TimeInterval?
+    @Published private var liveStartDeadline: TimeInterval? {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     var awaitingLiveStart: Bool { liveStartDeadline != nil }
     private var liveStartTimeout: DispatchWorkItem?
 

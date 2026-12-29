@@ -1,12 +1,13 @@
 import Foundation
 import Testing
 @testable import FreefallApp
+@testable import FreefallClient
 import FreefallCore
 
 @MainActor
 struct TaskTokenLimitTests {
     @Test(arguments: [AppEdition.official, .openSource])
-    func taskTokenLimitDefaultsTo250kPersistsSupportsUnlimitedAndExportsEnv(edition: AppEdition) throws {
+    func taskTokenLimitDefaultsToUnlimitedPersistsFiniteBudgetsAndExportsEnv(edition: AppEdition) throws {
         let suite = "TaskTokenLimitTests.\(UUID().uuidString)"
         let store = try #require(UserDefaults(suiteName: suite))
         defer { store.removePersistentDomain(forName: suite) }
@@ -15,24 +16,25 @@ struct TaskTokenLimitTests {
         var settingsApplied = 0
         state.applyBrainSettings = { settingsApplied += 1 }
 
-        // Default is 250,000 tokens and untouched brainEnvironment has no override key.
-        #expect(state.taskTokenLimit == 250_000)
+        // Default is Unlimited (0) and untouched brainEnvironment has no override key.
+        #expect(state.taskTokenLimit == 0)
         #expect(state.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == nil)
-        #expect(AppState.taskTokenLimitOptions.map(\.tokens) == [250_000, 500_000, 1_000_000, 0])
+        #expect(AppState.taskTokenLimitOptions.map(\.tokens) == [0, 1_000_000, 2_000_000, 5_000_000])
 
-        // Adjustable to 500K, 1M, and Unlimited (0).
-        state.taskTokenLimit = 500_000
-        #expect(state.taskTokenLimit == 500_000)
-        #expect(state.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == "500000")
+        // Adjustable to 1M, 2M, 5M, and back to Unlimited (0).
+        state.taskTokenLimit = 1_000_000
+        #expect(state.taskTokenLimit == 1_000_000)
+        #expect(state.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == "1000000")
         #expect(settingsApplied == 1)
 
-        state.taskTokenLimit = 1_000_000
-        #expect(state.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == "1000000")
+        state.taskTokenLimit = 2_000_000
+        #expect(state.taskTokenLimit == 2_000_000)
+        #expect(state.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == "2000000")
         #expect(settingsApplied == 2)
 
-        state.taskTokenLimit = 0
-        #expect(state.taskTokenLimit == 0)
-        #expect(state.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == "0")
+        state.taskTokenLimit = 5_000_000
+        #expect(state.taskTokenLimit == 5_000_000)
+        #expect(state.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == "5000000")
         #expect(settingsApplied == 3)
 
         // Passed through BrainLaunch.childEnvironment in both official and open-source editions.
@@ -43,16 +45,16 @@ struct TaskTokenLimitTests {
             extraEnv: state.brainEnvironment,
             edition: edition
         )
-        #expect(childEnv["FREEFALL_LIVE_MAX_TOKENS"] == "0")
+        #expect(childEnv["FREEFALL_LIVE_MAX_TOKENS"] == "5000000")
 
-        // Persisted across relaunch; invalid stored value falls back to 250,000.
+        // Persisted across relaunch; invalid stored value falls back to default Unlimited (0).
         let reloaded = AppState(store: store, edition: edition)
-        #expect(reloaded.taskTokenLimit == 0)
-        #expect(reloaded.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == "0")
+        #expect(reloaded.taskTokenLimit == 5_000_000)
+        #expect(reloaded.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == "5000000")
 
         store.set(-99, forKey: "taskTokenLimit")
         let normalized = AppState(store: store, edition: edition)
-        #expect(normalized.taskTokenLimit == 250_000)
+        #expect(normalized.taskTokenLimit == 0)
 
         // Changing taskTokenLimit while awaiting a checkpoint/confirmation reply (`turnProgress == .question`)
         // defers restarting the brain until the question/turn concludes so in-flight state is never wiped.
@@ -76,7 +78,7 @@ struct TaskTokenLimitTests {
         normalized.taskUpdated(TaskUpdated(taskID: "1", state: "active", title: "长任务", notes: nil, origin: "user"))
         #expect(!normalized.canApplyTaskTokenLimitNow)
 
-        normalized.taskTokenLimit = 500_000
+        normalized.taskTokenLimit = 2_000_000
         #expect(deferredApplies == 1)
 
         normalized.taskUpdated(TaskUpdated(taskID: "1", state: "stopped", title: "长任务", notes: nil, origin: "user"))
@@ -84,5 +86,77 @@ struct TaskTokenLimitTests {
         normalized.label = .idle
         #expect(normalized.canApplyTaskTokenLimitNow)
         #expect(deferredApplies == 2)
+    }
+
+    @Test func settingVisibilityRespectsOfficialAndStarDiveModes() throws {
+        let officialSuite = "TaskTokenLimitTests.vis.official.\(UUID().uuidString)"
+        let officialStore = try #require(UserDefaults(suiteName: officialSuite))
+        defer { officialStore.removePersistentDomain(forName: officialSuite) }
+        let official = AppState(store: officialStore, edition: .official)
+        // Official edition always runs StarDive and must expose the setting even before sign-in.
+        #expect(official.showsTaskTokenLimitSetting)
+
+        let ossSuite = "TaskTokenLimitTests.vis.oss.\(UUID().uuidString)"
+        let ossStore = try #require(UserDefaults(suiteName: ossSuite))
+        defer { ossStore.removePersistentDomain(forName: ossSuite) }
+        let oss = AppState(store: ossStore, edition: .openSource)
+        oss.applyBrainSettings = {}
+
+        oss.provider = "Demo"
+        #expect(!oss.usesStarDive)
+        #expect(!oss.showsTaskTokenLimitSetting)
+
+        oss.provider = "OpenAI"
+        oss.liveProvider = LiveProviders.appDefault
+        #expect(!oss.usesStarDive)
+        #expect(!oss.showsTaskTokenLimitSetting)
+
+        oss.liveProvider = LiveProviders.qwenDirect
+        #expect(oss.usesStarDive)
+        #expect(oss.showsTaskTokenLimitSetting)
+    }
+
+    @Test func invalidWriteOnDefaultDoesNotRestartAndVoiceBusyDefersApply() throws {
+        let suite = "TaskTokenLimitTests.guard.\(UUID().uuidString)"
+        let store = try #require(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let state = AppState(store: store, edition: .official)
+        var applies = 0
+        state.applyBrainSettings = { applies += 1 }
+
+        // Assigning an invalid value while already at the default must not persist or restart the brain.
+        state.taskTokenLimit = -99
+        #expect(state.taskTokenLimit == AppState.defaultTaskTokenLimit)
+        #expect(store.object(forKey: "taskTokenLimit") == nil)
+        #expect(applies == 0)
+
+        // Active push-to-talk listening defers restarting the brain until listening stops.
+        state.listening = true
+        #expect(!state.canApplyTaskTokenLimitNow)
+        state.taskTokenLimit = 1_000_000
+        #expect(applies == 0)
+
+        state.listening = false
+        #expect(state.canApplyTaskTokenLimitNow)
+        #expect(applies == 1)
+
+        // Pending voice-only high-risk confirmation also defers brain restart until answered.
+        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        state.status = .connected
+        state.brainSession = "s-confirm"
+        state.live = true
+        state.session = client
+        state.wire(client)
+        client.events.confirmationShown(ConfirmRequest(
+            confirmID: "cf-1", cmdID: "c1", summary: "删除文件", countdown: 30
+        ))
+        #expect(!state.canApplyTaskTokenLimitNow)
+        state.taskTokenLimit = 2_000_000
+        #expect(applies == 1)
+
+        client.events.confirmationAnswered("cf-1", false)
+        #expect(state.canApplyTaskTokenLimitNow)
+        #expect(applies == 2)
     }
 }

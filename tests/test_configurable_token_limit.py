@@ -110,12 +110,12 @@ def _make_session(ws: _SteppingWS, cfg: Config) -> Session:
     return s
 
 
-def test_default_config_uses_250k_token_budget_and_no_fixed_step_or_time_cap():
+def test_default_config_is_unlimited_with_no_fixed_step_time_or_token_cap():
     cfg = Config()
-    assert LIVE_DEFAULT_MAX_TOKENS == 250_000
+    assert LIVE_DEFAULT_MAX_TOKENS == 0
     assert LIVE_DEFAULT_MAX_STEPS == 0
     assert LIVE_DEFAULT_MAX_SECONDS == 0.0
-    assert cfg.live_max_tokens == 250_000
+    assert cfg.live_max_tokens == 0
     assert cfg.live_max_steps == 0
     assert cfg.live_max_seconds == 0.0
 
@@ -123,18 +123,18 @@ def test_default_config_uses_250k_token_budget_and_no_fixed_step_or_time_cap():
 def test_cwd_untrusted_config_cannot_override_live_token_or_step_limits(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "stardive.toml").write_text(
-        "live_max_tokens = 0\nlive_max_steps = 9999\nlive_max_seconds = 99999\n",
+        "live_max_tokens = 12345\nlive_max_steps = 9999\nlive_max_seconds = 99999\n",
         encoding="utf-8",
     )
     cfg = load_config()
-    assert cfg.live_max_tokens == 250_000
+    assert cfg.live_max_tokens == 0
     assert cfg.live_max_steps == 0
     assert cfg.live_max_seconds == 0.0
     err = capsys.readouterr().err
     assert "live_max_tokens" in err
 
 
-def test_long_75_step_task_runs_past_old_64_step_limit_within_250k_tokens(monkeypatch):
+def test_long_75_step_task_runs_past_old_64_step_and_250k_token_limits_by_default(monkeypatch):
     brain_host.as_brain_host(monkeypatch, "macos")
 
     async def run():
@@ -142,12 +142,12 @@ def test_long_75_step_task_runs_past_old_64_step_limit_within_250k_tokens(monkey
         s = _make_session(ws, Config(stt="off"))
         replies = [f"note 进展 {i + 1}\nclick {80 + (i % 10) * 50} {80 + ((i // 10) % 5) * 55}\n" for i in range(74)]
         replies.append("done 已完成 74 步长程任务。\n")
-        # 75 * 1,050 = 78,750 tokens < 250,000 default budget
-        adapter = _TokenStepAdapter(replies, input_tokens=1000, output_tokens=50)
+        # 75 * 10,050 = 753,750 total tokens (> old 250K cap & > old 64 step cap) completes seamlessly by default
+        adapter = _TokenStepAdapter(replies, input_tokens=10_000, output_tokens=50)
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, milestone_interval=0)
         assert agent.max_steps == 0
         assert agent.max_turn_seconds == 0.0
-        assert agent.max_turn_tokens == 250_000
+        assert agent.max_turn_tokens == 0
         await agent.start()
         try:
             await agent._run_utterance(None, "连续处理 74 步长程整理任务", text_input=True)
@@ -221,3 +221,44 @@ def test_unlimited_token_budget_still_halts_real_stuck_loop(monkeypatch):
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_zero_usage_adapter_uses_conservative_token_estimate_unless_unlimited(monkeypatch):
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run_capped():
+        ws = _SteppingWS(_distinct_jpeg)
+        # Modest finite cap with an adapter that omits usage telemetry (0/0 tokens per step).
+        s = _make_session(ws, Config(stt="off", live_max_tokens=4_000))
+        replies = [f"note 进展 {i + 1}\nclick {80 + (i % 8) * 50} 150\n" for i in range(15)]
+        adapter = _TokenStepAdapter(replies, input_tokens=0, output_tokens=0)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, milestone_interval=0)
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "无 usage 回报适配器预算兜底测试", text_input=True)
+            assert 1 <= len(ws.commands) < 15
+            say_msgs = [m["data"] for m in ws.messages if m.get("type") == "say"]
+            assert len(say_msgs) == 1
+            assert "说「继续」" in say_msgs[0]["text"]
+            assert "tokens" in say_msgs[0]["text"]
+        finally:
+            await agent.close()
+
+    async def run_unlimited():
+        ws = _SteppingWS(_distinct_jpeg)
+        s = _make_session(ws, Config(stt="off", live_max_tokens=0))
+        replies = [f"note 进展 {i + 1}\nclick {80 + (i % 8) * 50} 150\n" for i in range(6)]
+        replies.append("done 无 usage 适配器无限制完赛\n")
+        adapter = _TokenStepAdapter(replies, input_tokens=0, output_tokens=0)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, milestone_interval=0)
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "无 usage 适配器无限制测试", text_input=True)
+            assert len(ws.commands) == 6
+            say_texts = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
+            assert any("无 usage 适配器无限制完赛" in t for t in say_texts)
+        finally:
+            await agent.close()
+
+    asyncio.run(run_capped())
+    asyncio.run(run_unlimited())
