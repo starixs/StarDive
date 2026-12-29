@@ -2095,6 +2095,7 @@ function settings(){
   addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh"&&p.provider==="raixis")accountAction("whoami");});
   // Keys are submitted only to the native settings channel. Never store them in preferences or task requests.
   let keyBusy=false, keySaved=false, keyStatusProvider="", lastCustomProvider="ollama";
+  let providerRevision=0;
   function clearKey(){
     $("providerKey").value="";
     $("providerKey").oninput();
@@ -2177,6 +2178,7 @@ function settings(){
       if(next!=="raixis")lastCustomProvider=next;
       keySaved=false;keyStatusProvider="";box.placeholder="";clearKey();
       p.provider=next;
+      providerRevision++;
       if(p.provider!=="raixis"&&p.speech!=="whisper-local")p.speech="local";
       save(p);render();
       if(p.provider==="raixis")accountAction("whoami");
@@ -2522,19 +2524,28 @@ function settings(){
   });
   updateFeedbackUiVisibility();
   async function diagnosticPayload(){
+    // The history tab may retain an older list after an error. Only report this request's snapshot.
+    const version=historyVersion, listed=historyItems;
+    let latest=null;
     try{
       const hr=await request("history",{action:"list"});
-      if(Array.isArray(hr?.items))historyItems=hr.items;
+      if(Array.isArray(hr?.items))latest=hr.items[0];
     }catch{}
-    let directSaved=keySaved;
-    if(!official&&isDirect(p.provider)&&keyStatusProvider!==p.provider){
+    const provider=p.provider, revision=providerRevision;
+    if(!official&&isDirect(provider)&&keyStatusProvider!==provider){
       try{
-        const kr=await request(p.provider+"_status",{});
-        if(typeof kr?.saved==="boolean"){directSaved=kr.saved;keySaved=kr.saved;keyStatusProvider=p.provider;}
+        const kr=await request(provider+"_status",{});
+        // A later panel result owns its provider's status, including after selecting it again.
+        if(revision===providerRevision&&provider===p.provider&&!keyBusy&&
+           keyStatusProvider!==provider&&typeof kr?.saved==="boolean"){
+          keySaved=kr.saved;
+          keyStatusProvider=provider;
+        }
       }catch{}
     }
-    const latest=historyItems[0];
-    const modelKey=!isDirect(p.provider)?"not-needed":(directSaved?"saved":(keyOptional(p.provider)?"not-needed":"missing"));
+    if(version!==historyVersion||listed!==historyItems)latest=null;
+    const modelKey=!isDirect(p.provider)?"not-needed":keyStatusProvider!==p.provider?"none":
+      keySaved?"saved":keyOptional(p.provider)?"not-needed":"missing";
     return {
       mode:p.mode,
       provider:p.provider,

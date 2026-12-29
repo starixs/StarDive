@@ -75,6 +75,9 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       calls.push(req.op);
       if(/^(ark|deepseek|bailian|openai|anthropic|gemini|openrouter|openai-compatible)_(status|save|verify|remove)$/.test(req.op)){
         const [provider,op]=req.op.split("_");
+        if(req.op==="ark_status"&&window.deferArk){
+          return new Promise(resolve=>window.deferArk.push(saved=>resolve({saved})));
+        }
         const store=window.keysSaved??={};
         if(op==="save"){
           if(req.key!=="synthetic")throw Error("unexpected key");
@@ -131,6 +134,11 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         if(req.action==="remove")m[req.kind]=m[req.kind].filter(t=>t!==req.text);
         if(req.action==="clear"){m.tasks=[];m.preferences=[];}
         return structuredClone(m);
+      }
+      if(req.op==="diagnostic_report"){
+        window.diagnosticTask=req.lastTask;
+        window.diagnosticModel=[req.provider,req.modelKey];
+        return {report:"fixture"};
       }
       if(req.op==="notes"){
         const notes=window.notes??={};
@@ -813,6 +821,24 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.deepEqual(await page.evaluate(()=>samples),[["two",1],"cancel"]);
   await page.uncheck("#read");
   await page.click("#tabs button:first-child");
+  // The panel may switch providers before the older diagnostic lookup finishes.
+  await page.evaluate(()=>{window.deferArk=[];});
+  await page.click('[data-provider="ark"]');
+  await page.waitForFunction(()=>deferArk.length===1);
+  await page.evaluate(()=>{window.reportPending=handlers["copy-diagnostic"]();});
+  await page.waitForFunction(()=>deferArk.length===2);
+  await page.evaluate(()=>deferArk[0](false));
+  await page.click('[data-provider="deepseek"]');
+  await page.waitForSelector("#providerKey:enabled");
+  const reports=await page.evaluate(async()=>{
+    deferArk[1](true);
+    await reportPending;
+    const first=window.diagnosticModel;
+    window.deferArk=null;
+    await handlers["copy-diagnostic"]();
+    return [first,window.diagnosticModel];
+  });
+  assert.deepEqual(reports,[["deepseek","missing"],["deepseek","missing"]],"an older lookup changed the current provider");
   // OpenAI-compatible supports keyless verification once Base URL is configured.
   await page.click('[data-provider="openai-compatible"]');
   assert.equal(await page.isDisabled("#keyVerify"),true);
@@ -1091,10 +1117,17 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       await page.waitForFunction(()=>document.querySelector("#historyStats").textContent.includes("没有权限"));
       assert.equal(await page.innerText("#historyList"),old);
       assert.equal(await page.isDisabled("#historyClear"),true);
+      const diagnosticTask=()=>page.evaluate(async()=>{
+        await window.handlers["copy-diagnostic"]();
+        return window.diagnosticTask;
+      });
+      assert.equal(await diagnosticTask(),null,"do not report the cached success after a failed read");
+      assert.equal(await page.innerText("#historyList"),old);
       await snap("history-denied");
       await page.evaluate(()=>{window.denyStorage=false;});
       await page.click("#historyRefresh");
       await page.waitForSelector("#historyClear:enabled");
+      assert.deepEqual(await diagnosticTask(),{state:"done",mode:"drive",steps:2,seconds:8.6});
     }
     await page.evaluate(()=>document.querySelector("article").scrollTop=0);
     await snap("page-"+name);
