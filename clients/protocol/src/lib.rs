@@ -241,6 +241,8 @@ pub struct FrameMeta {
     pub diff_tile_overflow: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop_region: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspect_id: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -557,6 +559,8 @@ pub struct TaskUpdated {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_input: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -601,6 +605,8 @@ pub struct FrameRequest {
     pub max_edge: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<[u32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspect_id: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -735,7 +741,13 @@ impl BrainEvent {
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
-            ev::FRAME_REQUEST => BrainEvent::FrameRequest(data(&env)?),
+            ev::FRAME_REQUEST => {
+                let request: FrameRequest = data(&env)?;
+                if env.data.get("inspect_id").is_some() && (request.inspect_id.is_none() || request.region.is_none()) {
+                    return Err("frame.request: inspect_id requires region".into());
+                }
+                BrainEvent::FrameRequest(request)
+            }
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
             ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),

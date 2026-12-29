@@ -2146,6 +2146,7 @@ import Testing
         defer { session.close() }
         #expect(session.capabilities.contains("frame.inspect"))
         #expect(session.capabilities.contains("frame.inspect.region"))
+        #expect(session.capabilities.contains("frame.inspect.id"))
 
         let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
         let full = CapturedFrame(jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), seq: 1, ts: 1.0, width: 1088, height: 704,
@@ -2191,6 +2192,7 @@ import Testing
         let linkedSession = ClientSession(config: linkedConfig)
         defer { linkedSession.close() }
         #expect(!linkedSession.capabilities.contains("frame.inspect.region"))
+        #expect(!linkedSession.capabilities.contains("frame.inspect.id"))
     }
 
     @Test func queuedROIInspectPreservesDisplacedTrailingAndSamplingDisableKeepsInspect() throws {
@@ -2232,11 +2234,11 @@ import Testing
         #expect(c.queue.sync { c.hasPending })
 
         // Start ROI #1, then while it is in flight, queue ROI #2 and trigger trailing flush.
-        c.requestInspectSnapshot(maxEdge: 1280, region: [100, 100, 300, 300])
+        c.requestInspectSnapshot(maxEdge: 1280, region: [100, 100, 300, 300], inspectID: 10)
         c.queue.sync {}
         #expect(snapshotCallbacks.count == 1)
 
-        c.requestInspectSnapshot(maxEdge: 1280, region: [200, 200, 300, 300])
+        c.requestInspectSnapshot(maxEdge: 1280, region: [200, 200, 300, 300], inspectID: 11)
         c.queue.sync { c.flushPending(bypassPace: true) }
         c.queue.sync {}
 
@@ -2255,6 +2257,8 @@ import Testing
         c.queue.sync {}
         #expect(c.queue.sync { !c.hasPending })
         #expect(sent.filter { $0.cropRegion != nil }.count == 2)
+        #expect(sent.compactMap { $0.meta.inspect_id } == [10, 11])
+        #expect(sent.filter { $0.cropRegion == nil }.allSatisfy { $0.meta.inspect_id == nil })
 
         // P2 #4: setStarDiveSampling(false) preserves a queued full-screen inspect snapshot.
         c.requestInspectSnapshot(maxEdge: 1280)

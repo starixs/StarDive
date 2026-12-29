@@ -304,6 +304,23 @@ hard stop). Older clients ignore these optional fields; omitting `keep_task`
 (or setting it false) preserves the full stop for provider changes, sleep,
 scope revocation, and Escape emergency stops.
 
+### Matching native region snapshots
+
+A single-surface client supporting `frame.inspect.region` can also advertise
+`frame.inspect.id`. The brain then assigns each region request a positive
+32-bit `inspect_id` unique within the connection, including across live restarts.
+The client carries it through snapshot queuing and returns it unchanged on the
+corresponding `media.frame.meta` alongside the actual `crop_region`. Full frames
+never carry this field. Only the outstanding request with the same ID may consume
+the crop. Cancellation or timeout retires the ID. A crop remains read-only and
+cannot replace the last full-frame input mapping.
+
+Older brains can omit the ID. For clients without the ID capability the brain
+allows only one untagged region request at a time. If its reply becomes ambiguous
+after cancellation or timeout, use full-frame inspection for that connection.
+
+### Frame differences
+
 Clients that advertise `vision.tile_grid` attach an optional 32x32 RGB tile
 summary (`tile_grid`, base64-encoded 3072 raw bytes) and frame-to-frame change
 ratios (`tile_diff_ratio` for luma, `tile_rgb_diff_ratio` for max-channel RGB)

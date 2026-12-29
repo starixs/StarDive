@@ -184,7 +184,8 @@ extension HeadlessLiveTests {
         s.speakLive = true
         s.startLive(provider: LiveProviders.seedRealtime)
         s.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(LiveProviders.seedRealtime)]))
-        s.talk.begin(keeping: true)
+        var sentPCM = Data()
+        s.connection.mediaTap = { sentPCM.append($0.payload) }
         let playback = (0..<1920).map { Int16(3000 * sin(Double($0 * $0) * 0.0002)) * 4 }
         let echo = playback[317..<1277].map { $0 / 4 }
         let user = (0..<960).map { Int16(8000 * sin(Double($0) * 0.09)) }
@@ -199,7 +200,7 @@ extension HeadlessLiveTests {
         s.sendLiveMicrophone(pcm(zip(user, echo).map(+)), seq: 3, capturedAt: now + 0.14)
         s.sendLiveMicrophone(pcm(user), seq: 4, capturedAt: now + 0.18)
         s.sendLiveMicrophone(pcm(echo), seq: 5, capturedAt: now + 2)
-        #expect(s.talkPCM == silence + silence + pcm(zip(user, echo).map(+)) + pcm(user) + pcm(echo))
+        #expect(sentPCM == silence + silence + pcm(zip(user, echo).map(+)) + pcm(user) + pcm(echo))
     }
 
     @Test func quietBargeInSurvivesDominantEcho() {
@@ -277,9 +278,10 @@ extension HeadlessLiveTests {
         let capture = BuddyModel.now + 0.1
         s.handle(Envelope(type: EventType.liveActivity, ts: 2, data: ["who": "agent", "active": false, "interrupted": true]))
         #expect(output.queued.isEmpty)
-        s.talk.begin(keeping: true)
+        var sentPCM = Data()
+        s.connection.mediaTap = { sentPCM.append($0.payload) }
         s.sendLiveMicrophone(frame.payload, seq: 1, capturedAt: capture)
-        #expect(s.talkPCM == frame.payload)
+        #expect(sentPCM == frame.payload)
         s.handle(Envelope(type: EventType.confirmRequest, ts: 3, data: [
             "confirm_id": "manual", "summary": "Send?", "countdown_s": 60, "voice": true
         ]))

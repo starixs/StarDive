@@ -99,6 +99,15 @@ struct DisclosureView: View {
     @ObservedObject var state: AppState
     var done: () -> Void = {}
 
+    var nextStep: String? {
+        guard state.needsDisclosure, !state.wantsLive, !state.live, state.pendingText.isEmpty,
+              !state.reviewingReplay, !state.firstLook, state.demo != .running else { return nil }
+        if !state.draft.isEmpty {
+            return tr("草稿已保留。确认后请再点发送。", "Your draft is saved. Send it after confirming.")
+        }
+        return tr("确认后请再次开麦或发送指令。", "After confirming, unmute or send a request.")
+    }
+
     @ViewState private var apps: [String] = []
     @Environment(\.onboardingStatic) private var isStatic
 
@@ -114,16 +123,16 @@ struct DisclosureView: View {
                         }
                     }
                     PreferenceGroup(tr("数据接收方", "Recipients"), icon: "lock.shield") {
-                        HStack(spacing: 8) {
-                            StatusTag(
-                                text: state.shownRecipients.isEmpty ? tr("仅这台 Mac", "Only this Mac") : state.recipientNames,
-                                color: state.shownRecipients.isEmpty ? P.success : P.accent,
-                                pillFill: state.shownRecipients.isEmpty ? P.positive : P.tint
-                            )
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(state.shownRecipients.isEmpty ? tr("仅这台 Mac", "Only this Mac") : state.recipientNames)
+                                .font(T.label)
+                                .foregroundStyle(state.shownRecipients.isEmpty ? P.success : P.accent)
                             if let new = state.disclosureNewLine {
-                                StatusTag(text: new, color: P.hold, symbol: "plus.circle", pillFill: P.warning)
+                                Label(new, systemImage: "plus.circle")
+                                    .font(T.callout).foregroundStyle(P.hold)
                             }
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                         Text(state.disclosureText).font(T.callout).lineSpacing(Theme.Leading.callout).foregroundStyle(P.ink2)
                             .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }
@@ -131,15 +140,21 @@ struct DisclosureView: View {
             }.scrollBounceBehavior(.basedOnSize)
             SeedInsetDivider()
             HStack(spacing: 16) {
-                if state.needsTarget {
-                    StatusTag(text: state.sharingScope, color: P.hold, pillFill: P.warning)
-                } else {
-                    Text(state.sharingScope).font(T.callout).lineLimit(2).truncationMode(.middle)
-                        .foregroundStyle(P.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    if state.needsTarget {
+                        StatusTag(text: state.sharingScope, color: P.hold, pillFill: P.warning)
+                    } else {
+                        Text(state.sharingScope).font(T.callout).lineLimit(2).truncationMode(.middle)
+                            .foregroundStyle(P.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let nextStep {
+                            Text(nextStep).font(T.callout).foregroundStyle(P.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
                 Spacer(minLength: 0)
-                Button(tr("确认共享并继续", "Confirm sharing")) {
+                Button(state.wantsLive ? tr("确认共享并开麦", "Confirm and unmute") : tr("确认共享", "Confirm sharing")) {
                     state.acceptDisclosure()
                     done()
                 }.buttonStyle(SeedPrimaryButton(large: true))

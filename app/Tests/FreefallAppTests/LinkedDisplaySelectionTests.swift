@@ -42,15 +42,21 @@ import Testing
         state.wire(session)
         state.wire(old)
         state.session = session
-        state.pendingText = ["discard this"]
+        state.pendingText = ["hold as draft"]
         old.events.sharingEnded("display_changed")
         #expect(!state.reviewDisplays)
         session.events.sharingEnded("display_changed")
         #expect(state.reviewDisplays && state.needsTarget && state.linkedDisplays == nil)
         #expect(state.session == nil && state.pendingText.isEmpty)
+        #expect(state.draft == "hold as draft")
         state.connect()
         #expect(state.session == nil)
+        state.draft = "synthetic"
+        state.ask(state.draft)
+        #expect(state.draft == "synthetic" && state.awaitingTargetRequest == nil)
+        #expect(state.answer?.contains(tr("显示器", "display")) == true)
         state.selectDisplays(layout, active: 11, references: [])
+        #expect(state.draft == "synthetic" && state.pendingText.isEmpty && state.awaitingTargetRequest == nil)
         #expect(!state.reviewDisplays && state.linkedDisplays == nil)
     }
 

@@ -7,11 +7,12 @@ const path=require("node:path");
   try{
     for(const via of ["reply","cancel"])for(const mode of ["drive","background"]){
       const page=await browser.newPage({viewport:{width:540,height:82}});
+      page.setDefaultTimeout(5000);
       const errors=[];
       page.on("pageerror",e=>errors.push(e.message));
       await page.route("**/*",route=>{
         const u=new URL(route.request().url());
-        if(u.hostname!=="island.invalid"||!["/island.html","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+        if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
         return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
       });
       await page.addInitScript(({mode,via})=>{
@@ -47,7 +48,7 @@ const path=require("node:path");
         }
         await page.waitForFunction(op=>document.querySelector("#caption").title.includes(op==="task"?"权限较高":"切换或锁定"),op);
         await page.mouse.move(0,0);
-        await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70&&localStorage.state==="待命");
+        await page.waitForFunction(()=>localStorage.state==="待命"&&!document.querySelector("#keyboard").disabled);
         assert.match(await page.innerText("#caption"),/已停止[\s\S]*重新提交/);
         assert.equal(await page.isEnabled("#keyboard"),true);
         if(process.argv[2])await page.screenshot({path:path.resolve(process.argv[2],mode+"-"+op+"-"+via+".png")});
