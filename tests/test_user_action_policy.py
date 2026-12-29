@@ -182,7 +182,8 @@ def test_sensitive_target_still_asks_when_task_only_mentions_sending(target):
 def windows_desktop_gate(mode="drive", *, live_step=None, **changes):
     session = dict(
         owner=True,
-        desktop=SimpleNamespace(),
+        owner_proof="a" * 64,
+        desktop=None,
         private_capture=False,
         mode=mode,
         current=1,

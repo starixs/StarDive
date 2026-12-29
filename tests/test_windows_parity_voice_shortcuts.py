@@ -164,7 +164,7 @@ def test_windows_live_start_propagates_resolved_mic_uid_to_speaker_encoder(monke
         s.capabilities.update({"live", "voice.out"})
         monkeypatch.setattr("freefall.live.qwen_direct.QwenDirectLiveAgent", _FakeQwenDirect)
         monkeypatch.setattr(session_mod, "_windows_speaker_encoder", spy_encoder)
-        monkeypatch.setattr(s, "_make_windows_audio_gate", lambda _settings: _FakeGate())
+        monkeypatch.setattr(s, "_make_live_audio_gate", lambda _settings: _FakeGate())
         try:
             await s.live_start("raixis-realtime:qwen3.8-omni-flash-realtime", speak=False)
         finally:

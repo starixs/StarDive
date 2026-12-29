@@ -95,42 +95,35 @@ def test_instant_pointer_keeps_its_frame_mapping(phase, change):
     [
         ("same", None),
         ("changed", "no_frame_mapping"),
-        ("approval_changed", "approval_stale"),
-        ("approval_late_crop", "approval_stale"),
         ("late_crop", "stale_target"),
     ],
 )
 def test_instant_pointer_preserves_windows_approval_and_mapping_checks(case, expected):
-    from unittest.mock import Mock
-
     from freefall.server.dispatch import WireSink
 
     async def run():
         s = Session(Config(provider="fake", decider="fake", grounder=""), ws=AsyncMock())
         try:
-            s.desktop = Mock()
-            s.owner, s.platform, s.mode = True, "windows", "drive"
+            s.owner, s.owner_proof = True, "a" * 64
+            s.platform, s.mode = "windows", "drive"
             s.modes, s.cmd_id = {"drive"}, "c_1"
             s.request = AsyncMock(return_value={"ok": True})
             s.media(frame(17))
             original = s.ring.newest()
-            original.meta.update(display=7, scale=2)
+            original.meta.update(display=7, scale=2, meta_received=True)
             sink = WireSink(s)
             sink.instant_mapping = sink.pointer_mapping(original)
-            approved = case.startswith("approval_")
-            s.desktop_approval = (s.cmd_id, original) if approved else None
-            if case.endswith("late_crop"):
+            if case == "late_crop":
                 # Metadata can arrive on the same frame after the pointer was mapped.
                 original.meta["region"] = [100, 50, 64, 48]
                 seq = 17
             else:
                 s.mapping_floor = 18
                 s.media(frame(18, "white" if case == "same" else "red"))
-                s.ring.newest().meta.update(display=7, scale=2)
+                s.ring.newest().meta.update(display=7, scale=2, meta_received=True)
                 seq = 18
             result = await sink.execute(parse_line("click 20 20"), original)
             assert result.error == expected
-            assert s.desktop_approval is None
             if expected is None:
                 s.request.assert_awaited_once()
                 item = s.request.await_args.kwargs["cmds"][0]
@@ -722,34 +715,29 @@ def test_desktop_step_matches_the_dispatched_pointer(arrival):
 
 
 @pytest.mark.parametrize(
-    ("moved", "approved", "floor", "error"),
+    ("moved", "floor", "error"),
     [
-        (False, True, None, None),
-        (True, True, None, "approval_stale"),
-        (True, False, 17, "stale_target"),
-        (True, False, 18, "no_frame_mapping"),
+        (False, 18, None),
+        (True, 17, "stale_target"),
+        (True, 18, "no_frame_mapping"),
     ],
 )
-def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, floor, error):
+def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, floor, error):
     as_brain_host(monkeypatch, "windows")
 
     async def run():
         s = Session(Config(decider="fake"), ws=AsyncMock())
         s.modes.add("drive")
         s.platform, s.mode = "windows", "drive"
-        s.owner = True
+        s.owner, s.owner_proof = True, "a" * 64
         s.cmd_id = "test"
         s.mapping_floor = floor
         s.request = AsyncMock(return_value={"ok": True})
-        s.desktop = SimpleNamespace()
 
         try:
             s.media(frame(17))
             old = s.ring.newest()
-            old.meta.update(display=7, region=[300, 0, 128, 96], scale=1)
-            s.desktop_approval = (s.cmd_id, old) if approved else None
-            if not approved:
-                old.meta["meta_received"] = True
+            old.meta.update(display=7, region=[300, 0, 128, 96], scale=1, meta_received=True)
 
             async def during_label(value):
                 assert value == "Working"
@@ -759,11 +747,9 @@ def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, f
                 latest.meta.update(display=7, region=[400 if moved else 300, 0, 128, 96], scale=1, meta_received=True)
 
             s.label = during_label
-            # The approval can outlive the original frame's separate metadata notification.
             s.wait_for_frame_meta = AsyncMock(return_value=False)
             result = await WireSink(s).execute(parse_line("click 5 5"), old)
             s.wait_for_frame_meta.assert_not_awaited()
-            assert s.desktop_approval is None
             assert result.error == error
             if error:
                 s.request.assert_not_awaited()

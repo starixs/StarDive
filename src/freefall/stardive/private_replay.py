@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from freefall.raixis_auth import _while_shared
 from freefall.redact import MAX_SCAN, batch_redactor
 from freefall.stardive.audio import SAMPLE_RATE
 from freefall.stardive.flywheel import FlywheelRecorder
@@ -403,7 +404,8 @@ class PrivateReplay(FlywheelRecorder):
         tmp = directory / "index.tmp"
         tmp.write_text(template.replace("TRACE_DATA_HERE", raw), encoding="utf-8")
         tmp.chmod(0o600)
-        os.replace(tmp, directory / name)
+        # Windows readers can briefly hold the index open. Never replay the media batch.
+        _while_shared(lambda: os.replace(tmp, directory / name))
         if self._part > self._published:
             self._publish_contents()
         self._last_save = time.monotonic()
@@ -419,7 +421,7 @@ class PrivateReplay(FlywheelRecorder):
                 out.write(f'<li><a href="{link}">第 {part} 卷</a></li>')
             out.write("</ol>")
         tmp.chmod(0o600)
-        os.replace(tmp, self.dir / "index.html")
+        _while_shared(lambda: os.replace(tmp, self.dir / "index.html"))
         self._published = self._part
 
     def _finish_buffers(self, kind):

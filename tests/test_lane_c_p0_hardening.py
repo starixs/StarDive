@@ -462,16 +462,37 @@ def test_fast_lane_rejects_url_open_ambiguous_recall_and_non_browser_next_page()
         ("下一页", "Keynote"),
         ("上一页", "Microsoft PowerPoint"),
     ]:
-        intent, _ = match_fast_lane(
-            text, mode="drive", platform="macos", app=app, last_scroll=None, now=now
-        )
+        intent, _ = match_fast_lane(text, mode="drive", platform="macos", app=app, last_scroll=None, now=now)
         assert intent is None, f"should fall back to cloud model: {text!r} in {app!r}"
 
     # "下一页" inside a browser stays fast-lane!
-    intent_ok, _ = match_fast_lane(
-        "下一页", mode="drive", platform="macos", app="Safari", last_scroll=None, now=now
-    )
+    intent_ok, _ = match_fast_lane("下一页", mode="drive", platform="macos", app="Safari", last_scroll=None, now=now)
     assert intent_ok is not None
+
+    # Polite lead-ins must not smuggle ambiguous recall / non-browser pagination
+    # past the guards: fast_lane checks the same phrase instant.match sees.
+    polite = ["请", "请你", "请您", "麻烦", "麻烦你", "麻烦您", "麻烦您，", "请你帮我", "豆包，"]
+    for prefix in polite:
+        for text, app in [
+            (f"{prefix}撤回", "微信"),
+            (f"{prefix}撤回", "飞书"),
+            (f"{prefix}下一页", "Keynote"),
+            (f"{prefix}上一页", "Microsoft PowerPoint"),
+        ]:
+            intent, _ = match_fast_lane(text, mode="drive", platform="macos", app=app, last_scroll=None, now=now)
+            assert intent is None, f"should fall back to cloud model: {text!r} in {app!r}"
+
+    # Explicit 撤销, polite undo requests, and browser pagination still run locally.
+    for text, app in [
+        ("撤销", "微信"),
+        ("请你撤销", "微信"),
+        ("麻烦您，撤销", "飞书"),
+        ("下一页", "Safari"),
+        ("请你下一页", "Safari"),
+        ("麻烦您，上一页", "Google Chrome"),
+    ]:
+        intent, _ = match_fast_lane(text, mode="drive", platform="macos", app=app, last_scroll=None, now=now)
+        assert intent is not None, f"should stay fast-lane: {text!r} in {app!r}"
 
 
 def test_fast_lane_denial_feedback_context_sync_roi_guard_and_zero_double_dial(monkeypatch):

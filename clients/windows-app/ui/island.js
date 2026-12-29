@@ -815,8 +815,8 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
       if(vk){
         const keyEl=document.createElement("kbd");
         keyEl.textContent=vk;
-        if(isEn())head.append("Hold ",keyEl);
-        else head.append(keyEl," 按住说话");
+        if(isEn())head.append("Press ",keyEl);
+        else head.append(keyEl," 开始说话");
         pill.style.setProperty("--ready-width",Math.min(500,Math.max(368,Math.ceil(237+keyEl.getBoundingClientRect().width+26+62)))+"px");
       }else{
         head.textContent=tr("点麦克风说话","Click mic to talk");
