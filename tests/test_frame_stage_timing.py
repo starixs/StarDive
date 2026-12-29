@@ -421,32 +421,6 @@ def test_qwen_direct_records_timing_on_error_without_stale_telemetry_and_omits_f
         assert key not in records[2]
 
 
-def test_windows_bound_field_uses_os_posted_time_not_focus_ready_at(monkeypatch):
-    """F2: StepDispatchClock must record raw reply['at'], not WindowsField.ready_at."""
-    from test_windows_private_click import _field_session
-
-    async def _run():
-        s, _ws = await _field_session(monkeypatch, click_envelope={"ts": 100.15})
-        frame = s.ring.newest()
-        assert frame is not None
-        dc = StepDispatchClock()
-        await s.live._dispatch_dsl(
-            parse_dsl_line("click 235 265"),
-            frame,
-            100.0,
-            readonly=False,
-            display_readonly=False,
-            sensitive_intent=False,
-            text_input=True,
-            dispatch_clock=dc,
-        )
-        return dc, s.clock.t
-
-    dc, posted_t = asyncio.run(_run())
-    assert dc.first_client_at == posted_t
-    assert dc.first_client_at != 100.15
-
-
 def test_duplex_preview_anchors_preview_frame_and_preserves_model_latency():
     """M1: duplex preview must anchor to c.frame (not later heartbeat) and record non-zero submit_tok_ms."""
 

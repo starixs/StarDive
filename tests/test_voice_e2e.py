@@ -245,8 +245,6 @@ def wire(cfg, body, monkeypatch):
                     "session.create",
                     mode="background",
                     modes=["drive", "background"],
-                    target_app="FixtureApp",
-                    capture="app",
                     platform="macos",
                 )
                 await ws.send(HEADER.pack(1, 0.5, 1) + buf.getvalue())

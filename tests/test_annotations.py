@@ -168,7 +168,7 @@ def test_reply_on_an_invalidated_frame_does_not_complete(monkeypatch, edge):
         s = Session(Config(provider="fake", decider="fake", log_sessions=False), ws=AsyncMock())
         try:
             await s.create(
-                dict(mode="drive", modes=["drive"], target_app="Fixture", capture="app", capabilities=["draw"])
+                dict(mode="drive", modes=["drive"], capture="screen", capabilities=["draw"])
             )
             s.ring.push(Frame(b"synthetic", 64, 48, 0))
             s.request = AsyncMock(return_value={"ok": True})
@@ -217,7 +217,7 @@ def test_discard_at_approval_drops_only_that_utterance(monkeypatch):
     audio = HEADER.pack(2, 0, 1) + b"\x00\x10\x00\xf0" * 40
 
     async def run():
-        async with draw_client(target=None) as (ws, s):
+        async with draw_client() as (ws, s):
             recordings = []
 
             async def transcribe(pcm):

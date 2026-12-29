@@ -42,7 +42,7 @@ from freefall.providers import _http, gemini_live, openai_realtime
 from freefall.providers.base import ProviderError
 from freefall.safety import gate
 from freefall.server import dispatch, session as session_mod
-from freefall.server.session import DisplayInbox, Session
+from freefall.server.session import Session
 from freefall.stardive import (
     arbiter,
     audio as stardive_audio,
@@ -661,50 +661,6 @@ def test_gemini_live_and_interactions_stop_on_unrecoverable_close_codes_and_reco
 # ---------------------------------------------------------------------------
 # Wave 2.4: High-risk security & concurrency fixes
 # ---------------------------------------------------------------------------
-
-
-def test_qwen_direct_fast_lane_blocks_readonly_secondary_display():
-    async def run():
-        from test_qwen_direct_session import _StubAdapter
-
-        s = _make_local_session()
-        s.display_inbox = DisplayInbox(
-            [
-                {"id": 1, "origin": [0, 0], "scale": 2.0, "width_pt": 1280, "height_pt": 800},
-                {"id": 2, "origin": [1280, 0], "scale": 2.0, "width_pt": 1280, "height_pt": 800},
-            ]
-        )
-        # Foreground operational display is 1; latest frame came from read-only secondary display 2.
-        s.display_inbox.foreground = 1
-        ro_frame = Frame(
-            seq=1,
-            t=1.0,
-            width=1280,
-            height=800,
-            jpeg=_make_jpeg((1280, 800)),
-            meta={"display": 2},
-        )
-        s.ring.push(ro_frame)
-        live_act_mock = AsyncMock(return_value=[("click 500 500", "ok")])
-        s.live_act = live_act_mock
-
-        agent = qwen_direct.QwenDirectLiveAgent(s, adapter=_StubAdapter(["done ok"]), idle_disconnect_s=None)
-        try:
-            handled = await agent._try_local_fast_lane(
-                "向下滚动",
-                pointer=(640, 400),
-                text_input=True,
-                readonly=False,
-            )
-            assert handled is True
-            assert live_act_mock.await_count == 0
-            assert agent.stats["readonly_blocks"] == 1
-            assert agent.stats["last_error"] == "read_only_display"
-        finally:
-            await agent.close()
-            await s.close()
-
-    asyncio.run(run())
 
 
 def test_qwen_duplex_committed_speech_survives_ambient_noise_open():

@@ -1634,7 +1634,7 @@ def test_replay_pins_actual_model_view_and_evidence_when_diff_skips_both(tmp_pat
     assert (episode / "frames/evidence_000001.jpg").read_bytes() == evidence
 
 
-@pytest.mark.parametrize("case", ["whole", "cropped", "app", "unknown", "invalid", "outside"])
+@pytest.mark.parametrize("case", ["whole", "cropped", "unknown", "invalid", "outside"])
 def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry(case):
     views = []
 
@@ -1653,11 +1653,8 @@ def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry
         client.frame(1)
         frame = s.ring.newest()
         frame.meta["display"] = 8 if case == "unknown" else 7
-        if case in ("cropped", "app", "invalid"):
+        if case in ("cropped", "invalid"):
             frame.meta["region"] = [-1500, 50, 960 if case != "invalid" else 0, 600]
-        if case == "app":
-            s.capture_mode = "app"
-            s.target_app = "FixtureApp"
         agent.update_pointer(500 if case == "outside" else -1440, 200, vx=9, vy=-4, display_size=(800, 600))
         try:
             await agent._run_utterance(None)
@@ -1679,7 +1676,7 @@ def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["moved", "outside", "no_frame", "missing", "stale", "app", "switched"])
+@pytest.mark.parametrize("case", ["moved", "outside", "no_frame", "missing", "stale", "switched"])
 def test_audio_samples_shared_cursor_at_speech_end(case):
     from freefall.stardive.audio import VADUtterance
 
@@ -1702,9 +1699,6 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
         client = Client("success")
         s = client.session
         s.displays = {7: dict(origin=[-1600, 0], width_pt=1600, height_pt=800)}
-        if case == "app":
-            s.capture_mode = "app"
-            s.target_app = "FixtureApp"
         agent = s.live = QwenDirectLiveAgent(s, adapter=Model(["click 500 500\n", "done ok\n"]))
 
         async def report(x):

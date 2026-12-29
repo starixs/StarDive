@@ -412,7 +412,8 @@ def test_every_frame_of_a_fake_session_validates(brain_os, monkeypatch):
         ws = FakeWS()
         s = Session(Config(provider="fake:demo", decider="fake", stt="fake:search"), ws)
         sent: list = []
-        create = DEFS["SessionCreate"]["examples"][0]
+        create = dict(DEFS["SessionCreate"]["examples"][0])
+        create["capabilities"] = [c for c in create.get("capabilities", []) if c != "ax.elements"]
         assert not errors(envelope("session.create", create))
         await s.create(create)
         s.media(HEADER.pack(1, 0.5, 17) + jpeg())
@@ -422,26 +423,16 @@ def test_every_frame_of_a_fake_session_validates(brain_os, monkeypatch):
         await client_says(s, "client.state", sent, held=[], frontmost_app=None, pointer={"x": 10, "y": 10})
         await client_says(s, "input.text.append", sent, text="find the search button")
         await drive(s, ws, sent, lambda ev: ev["type"] == "task.updated" and ev["data"]["state"] in ("done", "stopped"))
-        # A gated action in background mode for a target-bound client: confirm.request, then denial.
+        # A gated action in background mode: confirm.request, then denial.
         # (Deleting asks; holding keys no longer does.)
-        s.mode, s.modes, s.target_app = (
+        s.mode, s.modes = (
             ExecutionMode.BACKGROUND,
             {ExecutionMode.DRIVE, ExecutionMode.BACKGROUND},
-            "FixtureApp",
         )
         used.append(confirmed_combo(s))
         work = asyncio.create_task(s.call("act", lines=[used[-1]]))
         await drive(s, ws, sent, lambda ev: ev["type"] == "confirm.request")
         await asyncio.wait_for(work, 15)
-        await client_says(
-            s,
-            "ax.elements",
-            sent,
-            table="t1",
-            frame_seq=17,
-            frame=[128, 96],
-            elements=[{"n": 1, "role": "button", "title": "Search", "x": 10, "y": 10, "w": 20, "h": 10}],
-        )
         await client_says(s, "computer.input.nack", sent, scope="escape", cmd_ids=[], released=[])
         await s.close()
         return ws.text

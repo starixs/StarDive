@@ -93,8 +93,6 @@ def windows_desktop_open(session, mode=None) -> bool:
         not getattr(session, "local", True)
         and getattr(session, "platform", None) == "windows"
         and (mode or session.mode) == "drive"
-        and session.capture_mode == "screen"
-        and not session.target_app
         and bool(getattr(session, "owner", False))
         and bool(getattr(session, "owner_proof", None))
         and "input.open_app" in session.capabilities
@@ -117,8 +115,6 @@ def offers_open(session) -> bool:
         not getattr(session, "local", True)
         and live_platform(session) == "macos"
         and session.mode in ("background", "drive")
-        and session.capture_mode == "screen"
-        and not session.target_app
     )
 
 
@@ -614,15 +610,39 @@ class LiveAgent:
             f = ring.newest()
             if f is None:
                 continue
+            displays = getattr(self.s, "displays", None)
+            has_displays = isinstance(displays, dict) and bool(displays)
+            if has_displays and not f.meta.get("meta_received"):
+                ready = await ring.wait_for(
+                    lambda fr, n=f.seq: fr.seq >= n
+                    and bool(fr.meta.get("meta_received"))
+                    and not fr.meta.get("discarded"),
+                    timeout=0.1,
+                )
+                newest = ring.newest()
+                if newest is not None and newest.meta.get("meta_received") and not newest.meta.get("discarded"):
+                    f = newest
+                else:
+                    f = ready
+            if f is None or (not keepalive and f.seq <= last_seq):
+                continue
             last_seq = f.seq
-            if self.frame_held(f) or (keepalive and getattr(self.s, "frames_held", None) is not None):
+            rejected = bool(
+                f.meta.get("discarded")
+                or (has_displays and (not f.meta.get("meta_received") or f.meta.get("display") not in displays))
+            )
+            if rejected or self.frame_held(f) or (keepalive and getattr(self.s, "frames_held", None) is not None):
                 self.metrics.frames_skipped += 1
                 continue
             try:
                 update = await self._frame_update(f, prev, keepalive)
             except (OSError, ValueError, Image.DecompressionBombError):
                 continue
-            if update is None or self.frame_held(f):
+            rejected_after = bool(
+                f.meta.get("discarded")
+                or (has_displays and (not f.meta.get("meta_received") or f.meta.get("display") not in displays))
+            )
+            if update is None or rejected_after or self.frame_held(f):
                 self.metrics.frames_skipped += 1
                 continue
             send, note, screen = update
@@ -1158,9 +1178,16 @@ class LiveAgent:
     async def tool_check(self, question: str = "") -> dict:
         if self.last_act_t is not None:
             # look at a frame taken after the last action
-            await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=1.2)
-        frame = self.s.ring.newest()
-        if frame is None:
+            await self.s.ring.wait_for(
+                lambda f: not (isinstance(getattr(f, "meta", None), dict) and f.meta.get("discarded"))
+                and f.t > self.last_act_t + 0.15,
+                timeout=1.2,
+            )
+        if hasattr(self.s, "_verified_frame"):
+            frame = await self.s._verified_frame()
+        else:
+            frame = self.s.ring.newest()
+        if frame is None or frame.meta.get("discarded"):
             return {"ok": False, "error": "no screen frame"}
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
         async with asyncio.timeout(8):

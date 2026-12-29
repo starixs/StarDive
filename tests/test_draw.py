@@ -288,7 +288,7 @@ def test_prompts_offer_drawing_only_to_clients_that_draw():
 
 # ----------------------------------------------------------------- server
 @asynccontextmanager
-async def client(mode="drive", capabilities=("ax.query", "ax.elements", "draw", "draw.visible"), target="FixtureApp"):
+async def client(mode="drive", capabilities=("ax.query", "draw", "draw.visible")):
     hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
@@ -299,8 +299,6 @@ async def client(mode="drive", capabilities=("ax.query", "ax.elements", "draw", 
                 capabilities=list(capabilities),
                 platform="macos",
             )
-            if target:
-                create["target_app"] = target
             await send(ws, "session.create", **create)
             await until(ws, "session.created")
             await ws.send(frame())
@@ -372,7 +370,7 @@ def test_answers_in_writing_and_draws(monkeypatch):
 
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND, RESULT))
+            s.elements.receive(payload(FIELD, SEARCH, SEND, RESULT))
             await asyncio.sleep(0.05)
             await send(ws, "input.text.append", text="how do I search")
             lines = await answer_all(ws, 5)
@@ -396,7 +394,7 @@ def test_a_client_without_draw_gets_only_v1_lines(monkeypatch):
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
     async def run():
-        async with client(capabilities=("ax.query",), target=None) as (ws, s):
+        async with client(capabilities=("ax.query",)) as (ws, s):
             await send(ws, "input.text.append", text="where is it")
             lines = await answer_all(ws, 3)
             await until(ws, "task.updated", state="done")
@@ -413,7 +411,7 @@ def test_a_refused_drawing_does_not_stop_the_run(monkeypatch):
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
     async def run():
-        async with client(target=None) as (ws, s):
+        async with client() as (ws, s):
             await send(ws, "input.text.append", text="show me")
             lines = await answer_all(
                 ws, 4, results={'box 4 10 80 16 "Password"': "draw_secure_field: never drawn over a password field"}
@@ -430,7 +428,7 @@ def test_over_the_limit_lines_never_reach_the_client(monkeypatch):
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
     async def run():
-        async with client(target=None) as (ws, s):
+        async with client() as (ws, s):
             await send(ws, "input.text.append", text="mark them")
             lines = await answer_all(ws, 10)  # 8 kept boxes, say, done
             await until(ws, "task.updated", state="done")
@@ -449,7 +447,7 @@ def test_draw_events_become_feedback(monkeypatch):
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
 
     async def run():
-        async with client(target=None) as (ws, s):
+        async with client() as (ws, s):
             await send(ws, "input.text.append", text="show and wait")
             await answer_all(ws, 1)
             await draw_event(ws, kind="cleared", ids=["a"], by="user")
@@ -477,7 +475,7 @@ def test_draw_events_become_feedback(monkeypatch):
 )
 def test_bad_draw_events_are_refused(bad):
     async def run():
-        async with client(target=None) as (ws, s):
+        async with client() as (ws, s):
             with pytest.raises(ValueError):
                 s.draw_event(bad)
 

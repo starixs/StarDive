@@ -320,7 +320,7 @@ def test_windows_direct_ws_drive_survives_pixel_blink_and_scaled_inspect(monkeyp
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["no_owner_proof", "background", "private_capture", "display_changed", "held"])
+@pytest.mark.parametrize("case", ["no_owner_proof", "background", "display_changed", "held"])
 def test_windows_direct_ws_drive_fails_closed_on_security_boundaries(monkeypatch, case):
     as_brain_host(monkeypatch, "windows")
 
@@ -329,15 +329,12 @@ def test_windows_direct_ws_drive_fails_closed_on_security_boundaries(monkeypatch
         s.platform, s.owner, s.desktop = "windows", True, None
         s.owner_proof = None if case == "no_owner_proof" else "a" * 64
         s.mode = "background" if case == "background" else "drive"
-        if case == "private_capture":
-            s.target_app = "Excel"
-            s.capture_mode = "app"
         s.cfg.provider = "raixis:test"
         s.brain = partial(s.brain, model=NoModel())
         s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
         s.request = AsyncMock(return_value={"ok": True, "observed": {"via": "hid-events"}})
 
-        if case in ("no_owner_proof", "background", "private_capture"):
+        if case in ("no_owner_proof", "background"):
             assert s.windows_direct_ws_drive_client is False
         else:
             assert s.windows_direct_ws_drive_client is True

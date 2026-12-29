@@ -158,8 +158,7 @@ def test_three_consecutive_held_turns_fail_immediately_without_calling_model_or_
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["app_no_target", "app_no_target_with_old_frame", "guard_tripped"])
-def test_sharing_disabled_or_guard_tripped_fails_immediately_without_leaking(case):
+def test_guard_tripped_fails_immediately_without_leaking():
     secret = "PRIVATE_GUARD_TOKEN_99"
 
     async def run():
@@ -169,31 +168,21 @@ def test_sharing_disabled_or_guard_tripped_fails_immediately_without_leaking(cas
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=1.5)
         await agent.start()
         try:
-            if case == "app_no_target":
-                s.capture_mode = "app"
-                s.target_app = None
-            elif case == "app_no_target_with_old_frame":
-                s.owner = True
-                client.frame(1)
-                assert s.ring.newest() is not None and agent._latest_frame is not None
-                await s.create({"modes": ["drive"], "mode": "drive", "capture": "app"})
-            else:
-                client.frame(1)
-                s.frame_guard = SimpleNamespace(tripped=secret)
+            client.frame(1)
+            s.frame_guard = SimpleNamespace(tripped=secret)
 
             started = time.monotonic()
             await agent._run_utterance(bytes(640))
             elapsed = time.monotonic() - started
 
-            assert elapsed < 0.5, f"{case} stalled for {elapsed:.2f}s"
+            assert elapsed < 0.5, f"guard_tripped stalled for {elapsed:.2f}s"
             assert adapter.calls == []
             assert adapter.closes >= 1
             assert client.commands == []
             assert len(client.answers) == 1
             assert "屏幕" in client.answers[0] or "共享" in client.answers[0]
             assert secret not in client.answers[0]
-            expected_err = "sharing_disabled" if case.startswith("app_no_target") else "frame_held"
-            assert agent.stats["last_error"] == expected_err
+            assert agent.stats["last_error"] == "frame_held"
         finally:
             await agent.close()
 
@@ -244,7 +233,7 @@ def test_online_and_same_scope_temporary_recovery_preserve_valid_tasks():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("change", ["mode", "capture_mode", "target_app", "display", "displays"])
+@pytest.mark.parametrize("change", ["mode", "display", "displays"])
 def test_scope_change_during_recovery_blocks_old_request_in_new_scope(change):
     async def run():
         client = Client("success")
@@ -252,12 +241,9 @@ def test_scope_change_during_recovery_blocks_old_request_in_new_scope(change):
         s.modes = {"drive", "background"}
         if change == "mode":
             s.mode = "background"
-        elif change in ("capture_mode", "target_app"):
-            s.capture_mode = "app"
-            s.target_app = "Notes"
         elif change in ("display", "displays"):
             s.display = 1
-            s.displays = {1: {"id": 1}, 2: {"id": 2}}
+            s.displays = {1: {"id": 1}}
 
         adapter = _CountingRealtimeAdapter(["click 500 500\n", "done new_scope\n"])
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=1.5)
@@ -271,15 +257,10 @@ def test_scope_change_during_recovery_blocks_old_request_in_new_scope(change):
                 await asyncio.sleep(0.02)
                 if change == "mode":
                     s.mode = "drive"
-                elif change == "capture_mode":
-                    s.capture_mode = "screen"
-                    s.target_app = None
-                elif change == "target_app":
-                    s.target_app = "Mail"
                 elif change == "display":
                     s.display = 2
                 elif change == "displays":
-                    s.displays = {1: {"id": 1}, 3: {"id": 3}}
+                    s.displays = {2: {"id": 2}}
                 client.frame(2)
 
             feeder = asyncio.create_task(mutate_scope_and_send_frame())
@@ -449,7 +430,7 @@ def test_hold_or_scope_change_between_steps_stops_immediately_without_resending(
 
 @pytest.mark.parametrize(
     "change",
-    ["mode", "capture_mode", "target_app", "display", "displays", "new_generation"],
+    ["mode", "display", "displays", "new_generation"],
 )
 def test_vad_speech_captures_scope_at_onset_and_blocks_post_onset_change(change):
     async def run():
@@ -457,10 +438,8 @@ def test_vad_speech_captures_scope_at_onset_and_blocks_post_onset_change(change)
         s = client.session
         if change == "mode":
             await _create_scope(s, mode="background")
-        elif change in ("capture_mode", "target_app"):
-            await _create_scope(s, capture="app", target_app="Notes")
         elif change in ("display", "displays"):
-            await _create_scope(s, displays=[{"id": 1}, {"id": 2}])
+            await _create_scope(s, displays=[{"id": 1}])
         else:
             await _create_scope(s)
 
@@ -479,14 +458,10 @@ def test_vad_speech_captures_scope_at_onset_and_blocks_post_onset_change(change)
             # Mutate scope / generation AFTER speech onset via real Session messages.
             if change == "mode":
                 await s.call("set_mode", mode="drive")
-            elif change == "capture_mode":
-                await _create_scope(s, capture="screen")
-            elif change == "target_app":
-                await _create_scope(s, capture="app", target_app="Mail")
             elif change == "display":
                 s.display = 2
             elif change == "displays":
-                await _create_scope(s, displays=[{"id": 1}, {"id": 3}])
+                await _create_scope(s, displays=[{"id": 2}])
             elif change == "new_generation":
                 await s.receive(json.dumps({"type": "client.state", "data": {"frames_held": "secure"}}))
                 await s.receive(json.dumps({"type": "client.state", "data": {}}))
@@ -524,7 +499,7 @@ def test_scope_change_while_queued_or_pending_recognition_blocks_execution(stage
     async def run():
         client = Client("success")
         s = client.session
-        await _create_scope(s, capture="app", target_app="Notes")
+        await _create_scope(s, mode="background")
         turn1_started, release_turn1, checking, release_rec = (asyncio.Event() for _ in range(4))
 
         if stage == "pending_recognition":
@@ -566,7 +541,7 @@ def test_scope_change_while_queued_or_pending_recognition_blocks_execution(stage
 
                     agent._enqueue_utterance(VADUtterance(bytes(3200), 0, 100, 100), seq)
                     assert not agent._queue.empty()
-                    await _create_scope(s, capture="app", target_app="Mail")
+                    await _create_scope(s, mode="drive")
                     release_turn1.set()
                     await turn1
                     while agent.turn is turn1:
@@ -575,7 +550,7 @@ def test_scope_change_while_queued_or_pending_recognition_blocks_execution(stage
                 else:
                     await _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=seq)
                     await checking.wait()
-                    await _create_scope(s, capture="app", target_app="Mail")
+                    await _create_scope(s, mode="drive")
                     release_turn1.set()
                     release_rec.set()
                     await asyncio.gather(turn1, return_exceptions=True)
@@ -593,12 +568,12 @@ def test_scope_change_while_queued_or_pending_recognition_blocks_execution(stage
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["background_to_drive", "new_generation", "sharing_disabled", "before_live_act_send"])
+@pytest.mark.parametrize("case", ["background_to_drive", "new_generation", "display_changed", "before_live_act_send"])
 def test_scope_or_generation_change_during_stream_turn_blocks_dispatch(case, monkeypatch):
     async def run():
         client = Client("success")
         s = client.session
-        await _create_scope(s, mode="background" if case == "background_to_drive" else "drive")
+        await _create_scope(s, mode="background" if case == "background_to_drive" else "drive", displays=[{"id": 1}])
         mutated = False
 
         async def mutate_mid_stream(ev: dict) -> None:
@@ -612,8 +587,8 @@ def test_scope_or_generation_change_during_stream_turn_blocks_dispatch(case, mon
                 await s.receive(json.dumps({"type": "client.state", "data": {"frames_held": "secure"}}))
                 await s.receive(json.dumps({"type": "client.state", "data": {}}))
                 client.frame(2)
-            elif case == "sharing_disabled":
-                await _create_scope(s, capture="app")
+            elif case == "display_changed":
+                await _create_scope(s, displays=[{"id": 2}])
 
         if case == "before_live_act_send":
             orig_fresh = s.fresh

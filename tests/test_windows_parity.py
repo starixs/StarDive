@@ -27,7 +27,7 @@ def listing(key, title, *rows):
 
 @pytest.mark.parametrize(
     "change",
-    ["ready", "missing_cap", "missing_owner", "missing_proof", "background", "private", "app_only", "target_only"],
+    ["ready", "missing_cap", "missing_owner", "missing_proof", "background"],
 )
 def test_native_open_requires_verified_full_screen_drive(monkeypatch, change):
     from freefall.commands import Command, quote
@@ -41,10 +41,6 @@ def test_native_open_requires_verified_full_screen_drive(monkeypatch, change):
         if change == "background":
             s.mode = "background"
         s.modes = {s.mode}
-        if change in ("private", "app_only"):
-            s.capture_mode = "app"
-        if change in ("private", "target_only"):
-            s.target_app = "Fixture"
         s.request = AsyncMock()
         s._require_key_async = AsyncMock(side_effect=ValueError("planner"))
         s.start_instant = Mock(return_value="instant")

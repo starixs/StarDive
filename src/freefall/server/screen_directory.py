@@ -35,7 +35,7 @@ class ScreenDirectory:
 
     def current_scope(self):
         s = self.s
-        return (s.mode, s.capture_mode, s.target_app, s._frame_generation, s.job, s.current)
+        return (s.mode, s._frame_generation, s.job, s.current)
 
     def valid(self):
         return (

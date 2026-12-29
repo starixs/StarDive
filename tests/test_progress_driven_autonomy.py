@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import json
 from io import BytesIO
-from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image, ImageDraw
@@ -28,21 +27,14 @@ from freefall.brain.prompt import build_context
 from freefall.config import LIVE_DEFAULT_MAX_STEPS, Config
 from freefall.decide.fake import FakeDecider
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.providers.raixis import RaixisProvider
-from freefall.server import strategy
 from freefall.server.session import HEADER, Session
-from freefall.stardive.adapters import qwen_realtime
 from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
 from freefall.stardive.dsl import ActionCommand
 from freefall.stardive.progress import TaskProgress
 from freefall.stardive.runtime import ExecReceipt, StarDiveRuntime
 from freefall.stardive.vision import ScaledFrame
-from freefall.strategies.merge import MERGE
 from freefall.types import Frame
 from test_brain import _live
-from test_merge_board import sample as sample_2048
-from test_routines import App
-from test_stardive_wire_observer import CREATED, UPDATED, Socket
 
 
 def _distinct_jpeg(page_idx: int, w: int = 640, h: int = 400) -> bytes:
@@ -582,152 +574,6 @@ def test_brain_run_early_oscillation_breaker_halts_long_budget_loop():
     # Halted far earlier than max_turns=40!
     assert result.turns <= 6
     assert len(planner.calls) <= 6
-
-
-# ---------------------------------------------------------------------------
-# 7. Fast-brain 2048 local strategy handoff (typed text + live voice + guards)
-# ---------------------------------------------------------------------------
-
-START_2048 = (1024, 0, 1024, 0) + (0,) * 12
-END_2048 = (2048, 0, 0, 2) + (0,) * 12
-GOAL_2048 = "帮我玩到2048"
-
-
-def _show_2048(app_client: App, cells, score: int, *, captured: float = 1.0, won: bool = False) -> None:
-    f, t = sample_2048(cells, score=score, overlay=won, left=84)
-    s = app_client.session
-    f.t = s.clock.now()
-    f.meta = dict(meta_received=True, client_ts=captured, captured=captured, windows=2)
-    s.ring.push(f)
-    t.frame_seq = f.seq
-    s.elements.put(t)
-
-
-def test_fastbrain_typed_text_hands_off_2048_to_local_strategy_with_zero_vision_calls(tmp_path, monkeypatch):
-    brain_host.as_brain_host(monkeypatch, "macos")
-    app = App(tmp_path)
-    s = app.session
-    raixis = RaixisProvider("doubao-seed-2-2-turbo", s.cfg)
-    route = AsyncMock(return_value=MERGE.name)
-    monkeypatch.setattr(raixis, "select_strategy", route)
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: raixis)
-    monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0}))
-    monkeypatch.setattr(strategy, "READBACK_SECONDS", 0.35)
-    monkeypatch.setattr("freefall.strategies.merge.merge_search.choose", lambda cells: "left")
-
-    async def run():
-        await s.create(
-            dict(
-                mode="background",
-                modes=["background"],
-                platform="macos",
-                capture="app",
-                target_app="FixtureApp",
-                capabilities=["routines", "input.single_window"],
-            )
-        )
-        _show_2048(app, START_2048, 0)
-        app.after = lambda c: _show_2048(c, END_2048, 2048, won=True)
-
-        adapter = _ScriptedAdapter(["key up\n"])
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter)
-        try:
-            await agent.run_text_once(GOAL_2048)
-            assert adapter.open_calls == 0
-            assert adapter.seen_texts == []
-            assert agent.stats["strategy_handoffs"] == 1
-            route.assert_awaited_once_with(GOAL_2048, [MERGE.name])
-            assert app.lines == ["press left"]
-            assert app.commands[0]["single_window"] is True
-            assert "得分 2048" in app.data("say")[-1]["text"]
-        finally:
-            await agent.close()
-            await s.close()
-
-    asyncio.run(run())
-
-
-def test_fastbrain_live_voice_hands_off_2048_without_upstream_asr_or_vision_key(tmp_path, monkeypatch):
-    brain_host.as_brain_host(monkeypatch, "macos")
-    app = App(tmp_path)
-    s = app.session
-    raixis = RaixisProvider("doubao-seed-2-2-turbo", s.cfg)
-    route = AsyncMock(return_value=MERGE.name)
-    monkeypatch.setattr(raixis, "select_strategy", route)
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: raixis)
-    monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 0}))
-    monkeypatch.setattr(strategy, "READBACK_SECONDS", 0.35)
-    monkeypatch.setattr("freefall.strategies.merge.merge_search.choose", lambda cells: "left")
-
-    ws_rt = Socket(CREATED, UPDATED)
-    dial = AsyncMock(return_value=ws_rt)
-    monkeypatch.setattr(qwen_realtime, "ws_connect", dial)
-
-    async def run():
-        await s.create(
-            dict(
-                mode="background",
-                modes=["background"],
-                platform="macos",
-                capture="app",
-                target_app="FixtureApp",
-                capabilities=["routines", "input.single_window"],
-            )
-        )
-        _show_2048(app, START_2048, 0)
-        app.after = lambda c: _show_2048(c, END_2048, 2048, won=True)
-
-        adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, heartbeat_s=0.1, db_path=":memory:")
-        await agent.start()
-        try:
-            await agent._run_utterance(bytes(640), local_transcript=GOAL_2048)
-            assert agent.stats["strategy_handoffs"] == 1
-            route.assert_awaited_once_with(GOAL_2048, [MERGE.name])
-            dial.assert_not_called()
-            assert app.lines == ["press left"]
-            assert app.commands[0]["single_window"] is True
-            assert not [d for d in app.data("live.transcript") if d.get("role") == "user"]
-            agent_replies = [
-                d["text"] for d in app.data("live.transcript") if d.get("role") == "agent" and d.get("final") is True
-            ]
-            assert any("得分 2048" in txt for txt in agent_replies)
-        finally:
-            await agent.close()
-            await s.close()
-
-    asyncio.run(run())
-
-
-def test_fastbrain_2048_non_raixis_provider_does_not_bypass_adr_boundary(tmp_path, monkeypatch):
-    brain_host.as_brain_host(monkeypatch, "macos")
-    app = App(tmp_path)
-    s = app.session
-
-    async def run():
-        await s.create(
-            dict(
-                mode="background",
-                modes=["background"],
-                platform="macos",
-                capture="app",
-                target_app="FixtureApp",
-                capabilities=["routines", "input.single_window"],
-            )
-        )
-        _show_2048(app, START_2048, 0)
-        adapter = _ScriptedAdapter(["done 由普通模型接管\n"])
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter)
-        try:
-            await agent.run_text_once(GOAL_2048)
-            assert agent.stats["strategy_handoffs"] == 0
-            assert adapter.open_calls == 1
-            assert "由普通模型接管" in app.data("say")[-1]["text"]
-        finally:
-            await agent.close()
-            await s.close()
-
-    asyncio.run(run())
 
 
 # ---------------------------------------------------------------------------

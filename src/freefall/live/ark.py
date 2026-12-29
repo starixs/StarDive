@@ -145,7 +145,7 @@ class ArkConversation:
 
     def _scope(self):
         s = self.s
-        return s.mode, s.target_app, s.capture_mode, s.display
+        return s.mode, s.display
 
     def _current(self, generation):
         s = self.s

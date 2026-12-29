@@ -257,12 +257,12 @@ def test_fast_lane_match_latency_under_2ms_and_boundaries():
     ]
     # Warm up
     for txt, app in samples:
-        match_fast_lane(txt, mode="drive", capture_mode="screen", platform="macos", app=app, last_scroll=None, now=now)
+        match_fast_lane(txt, mode="drive", platform="macos", app=app, last_scroll=None, now=now)
 
     t0 = time.perf_counter()
     for txt, app in samples:
         intent, elapsed_ms = match_fast_lane(
-            txt, mode="drive", capture_mode="screen", platform="macos", app=app, last_scroll=None, now=now
+            txt, mode="drive", platform="macos", app=app, last_scroll=None, now=now
         )
         assert intent is not None, f"expected fast-lane match for {txt!r}"
         assert elapsed_ms < 2.0, f"fast-lane match took {elapsed_ms:.3f} ms"
@@ -271,7 +271,7 @@ def test_fast_lane_match_latency_under_2ms_and_boundaries():
 
     # Browser-only shortcut ("刷新页面") must NOT match outside a browser.
     intent_non_browser, _ = match_fast_lane(
-        "刷新页面", mode="drive", capture_mode="screen", platform="macos", app="Notes", last_scroll=None, now=now
+        "刷新页面", mode="drive", platform="macos", app="Notes", last_scroll=None, now=now
     )
     assert intent_non_browser is None
 
@@ -281,12 +281,11 @@ def test_fast_lane_match_latency_under_2ms_and_boundaries():
         dict(text="只看不要点", mode="drive"),
         dict(text="微信", pending_ask_options=["微信", "飞书"]),
         dict(text="打开飞书给张三发周报", mode="drive"),
-        dict(text="打开飞书", capture_mode="app", allow_open=False),
+        dict(text="打开飞书", allow_open=False),
     ]:
         intent, _ = match_fast_lane(
             kw.pop("text"),
             mode=kw.pop("mode", "drive"),
-            capture_mode=kw.pop("capture_mode", "screen"),
             platform="macos",
             app="Safari",
             last_scroll=None,
@@ -297,7 +296,7 @@ def test_fast_lane_match_latency_under_2ms_and_boundaries():
 
     # `plan_fast_lane` refuses bare click when no verified human pointer is present.
     click_intent, _ = match_fast_lane(
-        "点一下", mode="drive", capture_mode="screen", platform="macos", app="Safari", last_scroll=None, now=now
+        "点一下", mode="drive", platform="macos", app="Safari", last_scroll=None, now=now
     )
     assert click_intent is not None
     f = _frame(seq=1)
