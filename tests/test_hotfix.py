@@ -239,7 +239,7 @@ def test_extract_brain_archive_refuses_unsafe_entries(tmp_path, kind, name):
         hotfix.extract_brain_archive(tar_path, tmp_path / "dest")
 
 
-def test_end_to_end_hotfix_check_apply_fallback_and_health_rollback(tmp_path):
+def test_end_to_end_hotfix_check_apply_fallback_and_health_rollback(tmp_path, monkeypatch):
     signer = _load_module("sign_update_manifest", "scripts/sign_update_manifest.py")
     key_path, keys_file = _make_keypair(tmp_path)
     out_dir = tmp_path / "dist-hotfix"
@@ -376,6 +376,7 @@ def test_end_to_end_hotfix_check_apply_fallback_and_health_rollback(tmp_path):
         st = hotfix.runtime_status(patch_root=patch_root, brain_dir=brain_dir)
         assert st["patch_version"] == "0.0.12.1" and st["effective_version"] == "0.0.12.1"
         boot_mod = _load_module("brain_boot_e2e", "scripts/brain_boot.py")
+        monkeypatch.setattr(boot_mod, "_platform_prefix", lambda: "macos-")
         overlay_path, active_meta = boot_mod.select_overlay(patch_root, "0.0.12", mac_sha, keys_file=keys_file)
         assert overlay_path is not None and active_meta is not None
         assert active_meta["patch_version"] == "0.0.12.1"
@@ -518,10 +519,10 @@ def test_brain_boot_loads_verified_overlay_and_falls_back_on_broken_patch(tmp_pa
     evil_bin.unlink()
 
     # Tampering an extracted .py file (1 byte changed) causes boot.py to refuse the overlay.
-    orig_init = (overlay / "__init__.py").read_text(encoding="utf-8")
-    (overlay / "__init__.py").write_text(orig_init + "# tampered\n", encoding="utf-8")
+    orig_init = (overlay / "__init__.py").read_bytes()
+    (overlay / "__init__.py").write_bytes(orig_init + b"# tampered\n")
     assert run_boot().stdout.strip() == bundled_ver
-    (overlay / "__init__.py").write_text(orig_init, encoding="utf-8")
+    (overlay / "__init__.py").write_bytes(orig_init)
     assert run_boot().stdout.strip() == f"{patch_ver} {patch_ver}"
 
     # Planting an extra .py file outside the signed archive causes boot.py to refuse the overlay.
