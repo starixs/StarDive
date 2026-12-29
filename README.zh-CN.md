@@ -8,7 +8,7 @@
 
 <p align="center"><b>一句话，解放双手</b><br />对标 <b>OpenAI Skydive</b> 的 <b>macOS · Windows</b> 原生语音桌面 AI Agent（支持中英文）。<br />问它按钮在哪儿，请它预演步骤，或授权让它帮你点击和输入。</p>
 
-<p align="center"><b><a href="https://www.starixs.com/downloads/stardive">打开 StarDive 官方下载页</a></b> · <a href="#why-stardive">核心优势</a> · <a href="#editions">版本对比</a> · <a href="#modes">工作方式</a> · <a href="#install">下载指南</a> · <a href="#community">社区交流</a></p>
+<p align="center"><b><a href="https://www.starixs.com/downloads/stardive">打开 StarDive 官方下载页</a></b> · <a href="#demos">实拍演示</a> · <a href="#why-stardive">核心优势</a> · <a href="#editions">版本对比</a> · <a href="#modes">工作方式</a> · <a href="#install">下载指南</a> · <a href="#community">社区交流</a></p>
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
@@ -18,10 +18,29 @@
 
 <p align="center"><sub>Mac v0.0.30 · macOS 14+（Apple 芯片） · Windows 10 / 11 x64（v0.0.29） · 独立发行版<br />macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac 2027.01 适配中</sub></p>
 
+<a id="demos"></a>
+
+<p align="center">
+  <a href="assets/readme/demo-keynote.mp4">
+    <img src="assets/readme/demo-keynote.webp" width="820" alt="StarDive 语音操控 macOS Keynote 演示：调整页序、修改标题并开始播放" />
+  </a><br />
+  <sub><b>语音操控 Keynote 演示（20 秒）：</b>「把极光那一页移到最前面」→「标题改成『追光之旅』，然后播放」 · <a href="assets/readme/demo-keynote.mp4">720p 原画 MP4</a></sub>
+</p>
+
+<p align="center">
+  <a href="assets/readme/demo-notes.mp4">
+    <img src="assets/readme/demo-notes.webp" width="820" alt="StarDive 六步完整流程演示：用语音将备忘录转为核对清单" />
+  </a><br />
+  <sub><b>六步端到端流程演示（38 秒）：</b>选择共享范围 → 语音下达指令 → 选中转为核对清单 → 随时补充与叫停 · <a href="assets/readme/demo-notes.mp4">720p 原画 MP4</a></sub>
+</p>
+
+<details>
+<summary>查看 StarDive 通用与快捷键设置界面</summary>
 <p align="center">
   <img src="assets/readme-introduction/general-settings.png" width="760" alt="StarDive 通用与快捷键设置" /><br />
   <sub>StarDive 随行小岛与操作设置</sub>
 </p>
+</details>
 
 <br />
 

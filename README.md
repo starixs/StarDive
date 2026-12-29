@@ -8,7 +8,7 @@
 
 <p align="center"><b>One sentence. Hands free.</b><br />Open-source alternative to <b>OpenAI Skydive</b> for <b>macOS &amp; Windows</b> — control your desktop with voice or text (English &amp; Mandarin).<br />Ask StarDive to point out a button, walk you through the steps, or click and enter text with your permission.</p>
 
-<p align="center"><b><a href="https://www.starixs.com/downloads/stardive/en">Open the Official StarDive Download Page</a></b> · <a href="#why-stardive">Why StarDive</a> · <a href="#editions">Compare Editions</a> · <a href="#modes">How It Works</a> · <a href="#install">Download Guide</a> · <a href="#community">Community</a></p>
+<p align="center"><b><a href="https://www.starixs.com/downloads/stardive/en">Open the Official StarDive Download Page</a></b> · <a href="#demos">Live Demos</a> · <a href="#why-stardive">Why StarDive</a> · <a href="#editions">Compare Editions</a> · <a href="#modes">How It Works</a> · <a href="#install">Download Guide</a> · <a href="#community">Community</a></p>
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
@@ -18,10 +18,29 @@
 
 <p align="center"><sub>Mac v0.0.30 · macOS 14+ (Apple silicon) · Windows 10 / 11 x64 (v0.0.29) · Separate release<br />macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac support starting Jan 2027</sub></p>
 
+<a id="demos"></a>
+
+<p align="center">
+  <a href="assets/readme/demo-keynote.mp4">
+    <img src="assets/readme/demo-keynote.webp" width="820" alt="StarDive voice control demo on macOS Keynote: reorder slides, edit title, and start presentation" />
+  </a><br />
+  <sub><b>Voice-Controlled Keynote (20s):</b> "Move the aurora slide to the front" → "Change the title to 'Chasing the Light', then play" · <a href="assets/readme/demo-keynote.mp4">720p MP4</a></sub>
+</p>
+
+<p align="center">
+  <a href="assets/readme/demo-notes.mp4">
+    <img src="assets/readme/demo-notes.webp" width="820" alt="StarDive 6-step end-to-end desktop workflow demo: turn notes into a checklist by voice" />
+  </a><br />
+  <sub><b>6-Step End-to-End Flow (38s):</b> Select shared scope → voice instruction → convert notes into a checklist → follow up &amp; stop anytime · <a href="assets/readme/demo-notes.mp4">720p MP4</a></sub>
+</p>
+
+<details>
+<summary>Preview StarDive General &amp; Shortcuts settings</summary>
 <p align="center">
   <img src="assets/readme-introduction/general-settings.png" width="760" alt="StarDive General and Shortcuts settings" /><br />
   <sub>StarDive Agent Island and input settings</sub>
 </p>
+</details>
 
 <br />
 
