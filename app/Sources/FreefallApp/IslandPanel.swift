@@ -180,6 +180,9 @@ final class IslandPanel: NSPanel {
     private let answerPanel: CornerAnswerPanel
     private var transitionID = 0
     private var screenObserver: NSObjectProtocol?
+    private var resignActiveObserver: NSObjectProtocol?
+    private var activeSpaceObserver: NSObjectProtocol?
+    private var dragEventMonitor: Any?
     private var dragStartMouse: CGPoint?
     private var dragStartOrigin: CGPoint?
 
@@ -224,10 +227,29 @@ final class IslandPanel: NSPanel {
                 self.transition(to: self.session.phase)
             }
         }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.session.isPanelDragging else { return }
+                self.endPanelDrag()
+            }
+        }
+        activeSpaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.session.isPanelDragging else { return }
+                self.endPanelDrag()
+            }
+        }
     }
 
     deinit {
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
+        if let activeSpaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(activeSpaceObserver) }
+        if let dragEventMonitor { NSEvent.removeMonitor(dragEventMonitor) }
         OwnWindows.setIslandFrame(nil)
     }
 
@@ -239,6 +261,7 @@ final class IslandPanel: NSPanel {
     }
 
     override func orderOut(_ sender: Any?) {
+        stopDragEventMonitor()
         dragStartMouse = nil
         dragStartOrigin = nil
         session.setPanelDragging(false)
@@ -269,10 +292,37 @@ final class IslandPanel: NSPanel {
     }
 
     private func displayForPoint(_ point: CGPoint) -> NSScreen? {
-        NSScreen.screens.first { s in
-            let f = s.frame
-            return point.x >= f.minX && point.x <= f.maxX && point.y >= f.minY && point.y <= f.maxY
-        } ?? screen ?? NSScreen.main
+        NSScreen.screens.first { $0.frame.contains(point) }
+            ?? NSScreen.screens.first { s in
+                let f = s.frame
+                return point.x >= f.minX && point.x <= f.maxX && point.y >= f.minY && point.y <= f.maxY
+            }
+            ?? screen
+            ?? NSScreen.main
+    }
+
+    private func startDragEventMonitor() {
+        stopDragEventMonitor()
+        dragEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .keyDown]) { [weak self] event in
+            if InjectedInput.isOurs(event.cgEvent) { return event }
+            let shouldEnd = event.type == .leftMouseUp || (event.type == .keyDown && event.keyCode == 53)
+            if shouldEnd {
+                // Defer to next main runloop tick so SwiftUI's normal DragGesture.onEnded runs first;
+                // if SwiftUI dropped the gesture end (e.g. Esc or interrupted drag), finalize cleanly here.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.session.isPanelDragging else { return }
+                    self.endPanelDrag()
+                }
+            }
+            return event
+        }
+    }
+
+    private func stopDragEventMonitor() {
+        if let monitor = dragEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            dragEventMonitor = nil
+        }
     }
 
     private func beginPanelDrag() {
@@ -285,6 +335,7 @@ final class IslandPanel: NSPanel {
         dragStartMouse = NSEvent.mouseLocation
         dragStartOrigin = current.origin
         session.setPanelDragging(true)
+        startDragEventMonitor()
     }
 
     private func movePanelDrag(to mouse: CGPoint) {
@@ -302,7 +353,8 @@ final class IslandPanel: NSPanel {
         answerPanel.sync(visible: display.visibleFrame, pill: clamped)
     }
 
-    private func endPanelDrag() {
+    private func endPanelDrag(animate: Bool = true) {
+        stopDragEventMonitor()
         guard dragStartMouse != nil || session.isPanelDragging else { return }
         dragStartMouse = nil
         dragStartOrigin = nil
@@ -316,7 +368,7 @@ final class IslandPanel: NSPanel {
         session.updateCustomPosition(placement.hasCustomOffset(for: key))
         answerPanel.sync(visible: display.visibleFrame, pill: target)
         OwnWindows.setIslandFrame(Displays.toQuartz(target))
-        if target != frame {
+        if animate, target != frame {
             let reduce = Theme.Motion.reduce
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = reduce ? 0 : 0.18
@@ -346,7 +398,7 @@ final class IslandPanel: NSPanel {
         Self.log.debug("transition phase=\(next.rawValue, privacy: .public)")
         if session.isPanelDragging {
             if next == .typing {
-                endPanelDrag()
+                endPanelDrag(animate: false)
             } else if next != .hidden {
                 if let display = displayForPoint(CGPoint(x: frame.midX, y: frame.midY)) {
                     answerPanel.sync(visible: display.visibleFrame, pill: frame)
@@ -358,6 +410,7 @@ final class IslandPanel: NSPanel {
         let request = transitionID
         let reduce = Theme.Motion.reduce
         if next == .hidden {
+            stopDragEventMonitor()
             dragStartMouse = nil
             dragStartOrigin = nil
             session.setPanelDragging(false)

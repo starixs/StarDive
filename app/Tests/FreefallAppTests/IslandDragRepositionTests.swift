@@ -5,8 +5,43 @@ import Testing
 @testable import FreefallClient
 import FreefallCore
 
+private final class IslandDragTestMic: MicrophoneStreaming {
+    var deviceID: UInt32?
+    var onChunk: ((Data) -> Void)?
+    var onLevel: ((Double) -> Void)?
+    var hasInputDevice = true
+    func start() throws {}
+    func stop() {}
+}
+
 @MainActor
 struct IslandDragRepositionTests {
+    private func makeOfflineIsland(store: UserDefaults) -> (IslandSession, AppState, ClientSession) {
+        let state = AppState(store: store, mic: IslandDragTestMic(), edition: .official)
+        state.onboarded = true
+        state.quietSessions = true
+        state.raixisStatus = .signedIn(RaixisAccount.Profile(
+            email: "u@example.com", displayName: "User", credits: 100,
+            realtimeAvailable: true, stardiveAvailable: true
+        ))
+        state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+        state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+        state.recordReadiness = { _ in }
+        state.startAudioWatch = { _ in { } }
+        state.ensureBrain = { _, _ in }
+
+        var cfg = SessionConfig()
+        cfg.mode = .drive
+        cfg.recordInputOnly = true
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        let client = ClientSession(config: cfg, overlay: state.overlay)
+        state.session = client
+        state.wire(client)
+        state.status = .connected
+        state.arkFrameReady = true
+        return (IslandSession(state: state), state, client)
+    }
     @Test func placementDefaultsToTopCenterAndPersistsPerDisplay() {
         let suite = "IslandDragRepositionTests.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suite)!
@@ -111,18 +146,8 @@ struct IslandDragRepositionTests {
         let store = UserDefaults(suiteName: suite)!
         defer { store.removePersistentDomain(forName: suite) }
 
-        let state = AppState(store: store, edition: .official)
-        state.onboarded = true
-        state.raixisStatus = .signedIn(RaixisAccount.Profile(
-            email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, stardiveAvailable: true
-        ))
-        state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
-        state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
-        state.recordReadiness = { _ in }
-        state.startAudioWatch = { _ in { } }
-
-        let island = IslandSession(state: state)
+        let (island, _, client) = makeOfflineIsland(store: store)
+        defer { client.close() }
         island.send(.invoke)
         island.toggleLive()
         #expect(island.phase == .listening)
@@ -140,18 +165,8 @@ struct IslandDragRepositionTests {
         let store = UserDefaults(suiteName: suite)!
         defer { store.removePersistentDomain(forName: suite) }
 
-        let state = AppState(store: store, edition: .official)
-        state.onboarded = true
-        state.raixisStatus = .signedIn(RaixisAccount.Profile(
-            email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, stardiveAvailable: true
-        ))
-        state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
-        state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
-        state.recordReadiness = { _ in }
-        state.startAudioWatch = { _ in { } }
-
-        let island = IslandSession(state: state)
+        let (island, _, client) = makeOfflineIsland(store: store)
+        defer { client.close() }
         let panel = IslandPanel(session: island)
         defer { panel.orderOut(nil) }
 
@@ -165,6 +180,44 @@ struct IslandDragRepositionTests {
         // Switching to typing mid-drag must end the active drag cleanly and resize for typing.
         island.send(.edit)
         #expect(island.phase == .typing)
+        #expect(!island.isPanelDragging)
+    }
+
+    @Test func appResignActiveAndSpaceChangeEndInterruptedDragWithoutWedgingPanel() {
+        let suite = "IslandDragRepositionTests.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let (island, _, client) = makeOfflineIsland(store: store)
+        defer { client.close() }
+        let panel = IslandPanel(session: island)
+        defer { panel.orderOut(nil) }
+
+        island.send(.invoke)
+        island.toggleLive()
+        #expect(island.phase == .listening)
+
+        // Resigning active mid-drag (e.g. system alert / app switch drops DragGesture.onEnded)
+        // must cleanly release dragging and re-enable auto-dismiss timeout.
+        island.dragBegin?()
+        #expect(island.isPanelDragging)
+        #expect(island.isTimeoutSuppressed)
+
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        #expect(!island.isPanelDragging)
+        #expect(!island.isTimeoutSuppressed)
+
+        // Space switch mid-drag must also release dragging cleanly.
+        island.dragBegin?()
+        #expect(island.isPanelDragging)
+
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: NSWorkspace.shared)
+        #expect(!island.isPanelDragging)
+        #expect(!island.isTimeoutSuppressed)
+
+        // When panel ignores mouse events, dragBegin must not mark dragging active.
+        panel.ignoresMouseEvents = true
+        island.dragBegin?()
         #expect(!island.isPanelDragging)
     }
 }

@@ -525,8 +525,9 @@ struct AgentIsland: View {
             .onChanged { _ in
                 guard phase != .typing, phase != .hidden else { return }
                 if !panelDragActive {
-                    panelDragActive = true
                     session.dragBegin?()
+                    guard session.isPanelDragging else { return }
+                    panelDragActive = true
                 }
                 session.dragMove?(NSEvent.mouseLocation)
             }
