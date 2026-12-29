@@ -23,11 +23,17 @@ import Foundation
 /// `click(10, 20)` and smart quotes are accepted; prose returns nil.
 public enum MouseButton: String, Codable, Sendable { case left, right, middle }
 
+public struct DragPoint: Equatable, Sendable {
+    public let x: Int
+    public let y: Int
+    public init(x: Int, y: Int) { self.x = x; self.y = y }
+}
+
 public enum Command: Equatable, Sendable {
     case move(x: Int, y: Int)
     case click(x: Int, y: Int, button: MouseButton, count: Int)
     case double(x: Int, y: Int)
-    case drag(x1: Int, y1: Int, x2: Int, y2: Int)
+    case drag(x1: Int, y1: Int, x2: Int, y2: Int, waypoints: [DragPoint] = [])
     case scroll(x: Int, y: Int, dx: Int, dy: Int)
     case type(text: String)
     case press(keys: [String])
@@ -113,7 +119,7 @@ public enum Command: Equatable, Sendable {
         switch self {
         case .move(let x, let y), .click(let x, let y, _, _), .double(let x, let y), .scroll(let x, let y, _, _):
             return (x, y)
-        case .drag(let x1, let y1, _, _): return (x1, y1)
+        case .drag(let x1, let y1, _, _, _): return (x1, y1)
         case .inspect(let x, let y, let w, let h): return (x + w / 2, y + h / 2)
         case .pointAt(let x, let y, _): return (x, y)
         default: return nil
@@ -361,9 +367,20 @@ public enum CommandParser {
             if !(1...3).contains(count) { return bad("click count must be 1-3") }
             return ok(.click(x: xy[0], y: xy[1], button: button, count: count))
         case "drag":
-            guard let v = nums(tokens, 4) else { return bad("drag needs X1 Y1 X2 Y2") }
-            if !(inBounds(v[0], v[1]) && inBounds(v[2], v[3])) { return bad("drag point outside screenshot") }
-            return ok(.drag(x1: v[0], y1: v[1], x2: v[2], y2: v[3]))
+            var lead = 0
+            while lead < tokens.count && isNumber(tokens[lead]) { lead += 1 }
+            guard lead >= 4, lead % 2 == 0, lead <= 80,
+                  let v = nums(tokens, lead) else { return bad("drag needs X1 Y1 X2 Y2") }
+            for i in stride(from: 0, to: v.count, by: 2) {
+                if !inBounds(v[i], v[i + 1]) { return bad("drag point outside screenshot") }
+            }
+            var waypoints: [DragPoint] = []
+            if v.count > 4 {
+                for i in stride(from: 2, to: v.count - 2, by: 2) {
+                    waypoints.append(DragPoint(x: v[i], y: v[i + 1]))
+                }
+            }
+            return ok(.drag(x1: v[0], y1: v[1], x2: v[v.count - 2], y2: v[v.count - 1], waypoints: waypoints))
         case "scroll":
             guard let v = nums(tokens, 4) else { return bad("scroll needs X Y DX DY") }
             if !inBounds(v[0], v[1]) { return bad("scroll point outside screenshot") }

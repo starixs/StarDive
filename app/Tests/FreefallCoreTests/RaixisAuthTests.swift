@@ -125,7 +125,17 @@ import Testing
         #expect(env["HTTP_PROXY"] == nil)
         #expect(env["FREEFALL_APP_KEYS"] == "")
         #expect(env["FREEFALL_EXIT_WITH_APP"] == "1")
-        #expect(env[BrainLaunch.ownerTokenEnv] == "abcdef0123456789")
+        #expect(env[BrainLaunch.ownerTokenEnv] == nil)
+        #expect(env[BrainLaunch.secretsStdinEnv] == "1")
+        let payload = try? JSONSerialization.jsonObject(
+            with: BrainLaunch.secretsPayload(
+                ownerToken: "abcdef0123456789",
+                keys: ["OPENAI_API_KEY": "sk-from-keychain", "ARK_API_KEY": "ark-from-keychain"],
+                providerSpec: "raixis:doubao-seed-2-2-turbo"
+            )
+        ) as? [String: Any]
+        #expect(payload?["owner_token"] as? String == "abcdef0123456789")
+        #expect(payload?["keys"] == nil)
 
         // Inherited Raixis secrets/overrides are also stripped for non-raixis providers.
         let other = BrainLaunch.childEnvironment(base: base, keys: [:], providerSpec: "openai:gpt-6-luna")

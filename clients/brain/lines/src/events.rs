@@ -250,6 +250,33 @@ pub fn plan_events(
         }
         "drag" => {
             let m = m.unwrap();
+            if let Some(pts) = a.get("points").and_then(Value::as_array).filter(|p| p.len() > 2) {
+                let mut gpts: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+                for p in pts {
+                    let arr = p.as_array().ok_or(PlanError::Invalid)?;
+                    let x = arr.first().and_then(Value::as_f64).ok_or(PlanError::Invalid)?;
+                    let y = arr.get(1).and_then(Value::as_f64).ok_or(PlanError::Invalid)?;
+                    gpts.push(m.to_global(x, y));
+                }
+                let p0 = gpts[0];
+                let mut evs = vec![
+                    OsEvent::at("mouse_move", p0, f),
+                    OsEvent::at("mouse_down", p0, f),
+                    OsEvent::sleep(50),
+                ];
+                let substeps = 2;
+                for seg in gpts.windows(2) {
+                    let (ax, ay) = seg[0];
+                    let (bx, by) = seg[1];
+                    for i in 1..=substeps {
+                        let t = i as f64 / substeps as f64;
+                        evs.push(OsEvent::at("mouse_drag", (ax + (bx - ax) * t, ay + (by - ay) * t), f));
+                        evs.push(OsEvent::sleep(8));
+                    }
+                }
+                evs.push(OsEvent::at("mouse_up", *gpts.last().unwrap(), f));
+                return Ok(evs);
+            }
             let (x1, y1) = m.to_global(num(a, "x1")?, num(a, "y1")?);
             let (x2, y2) = m.to_global(num(a, "x2")?, num(a, "y2")?);
             let mut evs = vec![
@@ -257,12 +284,13 @@ pub fn plan_events(
                 OsEvent::at("mouse_down", (x1, y1), f),
                 OsEvent::sleep(50),
             ];
-            let steps = 8;
+            let steps = (((x2 - x1).hypot(y2 - y1) / 24.0) as usize).clamp(8, 32);
+            let step_ms = if steps > 8 { 8 } else { 12 };
             for i in 1..=steps {
                 let t = i as f64;
                 let p = (x1 + (x2 - x1) * t / steps as f64, y1 + (y2 - y1) * t / steps as f64);
                 evs.push(OsEvent::at("mouse_drag", p, f));
-                evs.push(OsEvent::sleep(12));
+                evs.push(OsEvent::sleep(step_ms));
             }
             evs.push(OsEvent::at("mouse_up", (x2, y2), f));
             Ok(evs)

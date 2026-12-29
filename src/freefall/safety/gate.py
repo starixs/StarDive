@@ -244,7 +244,7 @@ DENY_TEXT = re.compile(
 _WIN_COMMANDS = (
     r"(?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|"
     r"initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|stop-process|"
-    r"invoke-expression|iex|format|sc|reg|vssadmin|wmic)(?:\.exe|\.com)?\b"
+    r"invoke-expression|iex|mshta|certutil|bitsadmin|format|sc|reg|vssadmin|wmic)(?:\.exe|\.com)?\b"
 )
 # PowerShell reads a switch after -, / or a dash look-alike (en dash, em
 # dash, horizontal bar). Some of its switches take a value
@@ -319,10 +319,12 @@ WINDOWS_DENY_TEXT = re.compile(
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;"']|$)
           | (?:invoke-expression|iex)\s*+\(
           | \[scriptblock\]::create\s*+\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -522,9 +524,11 @@ _WIN_COMMAND = r"""
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;&"']|,(?=[a-z]:|[\\/.%"'])|$)
           | (?:invoke-expression|iex)\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -664,7 +668,7 @@ WINDOWS_DENY_LAUNCH = re.compile(
 WIN_COMMAND_WORD = re.compile(
     r"del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|"
     r"initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|"
-    r"stop-process|invoke-expression|iex|format|sc|reg|vssadmin|[-/–—―]e",
+    r"stop-process|invoke-expression|iex|mshta|certutil|bitsadmin|format|sc|reg|vssadmin|[-/–—―]e",
     re.I,
 )
 WIN_SHELL_WORD = re.compile(r"cmd|comspec|powershell|pwsh", re.I)
@@ -1569,6 +1573,127 @@ CHAT_LIKE = re.compile(
 # A terminal view (an editor's built-in terminal, a debug console): Return
 # runs the line, as in Terminal.app.
 TERMINAL_LIKE = re.compile(r"(?i)\b(terminal|console|shell|bash|zsh|fish|powershell|pwsh|cmd|ssh|tty)\b")
+TERMINAL_EXEC_REASON = "terminal command execution: "
+
+_TERMINAL_BUNDLES = frozenset(
+    {
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.warp-stable",
+        "dev.warp.warp",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+        "io.alacritty",
+        "com.github.wez.wezterm",
+        "com.mitchellh.ghostty",
+        "co.zeit.hyper",
+        "org.tabby",
+        "com.raphaelamorim.rio",
+        "com.termius-dmg.mac",
+    }
+)
+_TERMINAL_APPS = frozenset(
+    {
+        "terminal",
+        "终端",
+        "iterm",
+        "iterm2",
+        "warp",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "wezterm-gui",
+        "ghostty",
+        "hyper",
+        "tabby",
+        "rio",
+        "konsole",
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "xfce4-terminal",
+        "xterm",
+        "urxvt",
+        "foot",
+        "tilix",
+        "terminator",
+        "windowsterminal",
+        "windows terminal",
+        "wt",
+        "cmd",
+        "command prompt",
+        "命令提示符",
+        "powershell",
+        "windows powershell",
+        "pwsh",
+        "conhost",
+        "openconsole",
+        "mintty",
+        "git bash",
+        "wsl",
+    }
+)
+_IDE_APP_NAMES = frozenset(
+    {
+        "code",
+        "visual studio code",
+        "cursor",
+        "windsurf",
+        "xcode",
+        "zed",
+        "intellij idea",
+        "pycharm",
+        "webstorm",
+        "goland",
+        "clion",
+        "rustrover",
+        "rider",
+        "datagrip",
+        "android studio",
+    }
+)
+_RUN_DIALOG_TITLES = frozenset({"run", "运行"})
+_TERMINAL_ELEMENT_ROLES = TEXT_INPUT_ROLES | {"AXGroup", "AXScrollArea", "AXUnknown", "pane", "terminal", ""}
+
+
+def _norm_app_token(name: str | None) -> str:
+    if not isinstance(name, str):
+        return ""
+    s = name.strip().lower()
+    if s.endswith(".exe"):
+        s = s[:-4]
+    elif s.endswith(".app"):
+        s = s[:-4]
+    return s
+
+
+def is_terminal_context(
+    frontmost_bundle: str | None = None,
+    frontmost_app: str | None = None,
+    targets: Sequence[dict] = (),
+) -> bool:
+    """True when keyboard submission would execute a shell/command line."""
+    bundle = (frontmost_bundle or "").strip().lower()
+    if bundle in _TERMINAL_BUNDLES:
+        return True
+    app = _norm_app_token(frontmost_app)
+    if app in _TERMINAL_APPS:
+        return True
+    in_ide = bundle in CODE_EDITOR_APPS or app in _IDE_APP_NAMES
+    for el in targets:
+        if not isinstance(el, dict):
+            continue
+        dialog = element_dialog(el).strip().lower()
+        if dialog in _RUN_DIALOG_TITLES:
+            return True
+        role = str(el.get("role") or "")
+        own_names = [n.replace("_", " ") for n in element_names(el)]
+        if role in _TERMINAL_ELEMENT_ROLES and any(TERMINAL_LIKE.search(n) for n in own_names):
+            return True
+        if in_ide:
+            around = [n.replace("_", " ") for n in element_surroundings(el)]
+            if any(TERMINAL_LIKE.search(n) for n in around):
+                return True
+    return False
 
 
 def element_surroundings(el: dict) -> list[str]:

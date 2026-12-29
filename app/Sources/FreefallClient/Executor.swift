@@ -800,13 +800,21 @@ public final class Executor {
                 guard acceptsSharedDisplayPoint(cursor) else {
                     return ExecOutcome(ok: false, error: "off_target_window", via: "none")
                 }
-            case .drag(_, _, let x2, let y2):
+            case .drag(_, _, let x2, let y2, let waypoints):
                 let drop = mapping.map { m -> CGPoint in
                     let g = m.toGlobal(Double(x2), Double(y2))
                     return CGPoint(x: g.x, y: g.y)
                 }
                 guard acceptsSharedDisplayPoint(cursor), acceptsSharedDisplayPoint(drop) else {
                     return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                }
+                if let m = mapping {
+                    for wp in waypoints {
+                        let g = m.toGlobal(Double(wp.x), Double(wp.y))
+                        guard acceptsSharedDisplayPoint(CGPoint(x: g.x, y: g.y)) else {
+                            return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                        }
+                    }
                 }
             default:
                 break
@@ -826,7 +834,7 @@ public final class Executor {
                 if let pt { reviewPoints.append(pt) }
             } else {
                 if let pt = cursor { reviewPoints.append(pt) }
-                if case .drag(_, _, let x2, let y2) = cmd, let m = mapping {
+                if case .drag(_, _, let x2, let y2, _) = cmd, let m = mapping {
                     let drop = m.toGlobal(Double(x2), Double(y2))
                     reviewPoints.append(CGPoint(x: drop.x, y: drop.y))
                 }

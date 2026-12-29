@@ -370,6 +370,19 @@ struct SettingsView: View {
                     .accessibilityLabel(tr("执行速度", "Speed"))
                 Text(tr("快速", "Fast")).font(T.caption).foregroundStyle(P.ink3)
             }
+            if state.showsTaskTokenLimitSetting {
+                PreferenceRow(tr("单次任务上限", "Task token limit")) {
+                    SeedSelect(
+                        tr("单次任务上限", "Task token limit"),
+                        selection: $state.taskTokenLimit,
+                        options: AppState.taskTokenLimitOptions.map { SeedSelectOption($0.tokens, title: $0.title) }
+                    )
+                    .frame(width: 212)
+                    .disabled(!state.canApplyTaskTokenLimitNow)
+                }
+                PreferenceHint(tr("默认无限制（不设固定步数、时长或总 Token 截断，仅在检测到重复死循环时自动暂停）；若需控制单次总消耗，可设累计 Token 上限，达到后保存进度并暂停，说「继续」即可接着执行。",
+                                  "Unlimited by default (no fixed step, time, or total token cap; halts only on stuck loops). Set a total token budget to save progress and pause when reached—say “Continue” to resume."))
+            }
         }
         PreferenceGroup(tr("界面语言", "Interface language"), icon: "globe") {
             let choice = Binding<SeedLanguage.Choice>(

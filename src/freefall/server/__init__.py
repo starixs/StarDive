@@ -8,6 +8,7 @@ user profile's ACLs, and every request must carry that token.
 
 import asyncio
 import contextlib
+import ctypes
 import errno
 import functools
 import hashlib
@@ -22,12 +23,14 @@ import stat
 import struct
 import sys
 import tempfile
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from freefall import secrets_store
 from freefall.redact import error_text, redact_provider_text
 from freefall.server.dispatch import MissingKey
 from freefall.server.session import Session
@@ -156,8 +159,59 @@ OWNER_BRAIN_ROLE = b"freefall owner brain\n"
 
 
 def take_owner_token() -> str | None:
+    token = secrets_store.take_owner_token()
+    if token is not None:
+        return token
     token = os.environ.pop(OWNER_TOKEN_ENV, None)
     return token if token and len(token) >= 32 else None
+
+
+def _proc_path_for_pid(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    if sys.platform == "darwin":
+        try:
+            libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+            buf = ctypes.create_string_buffer(4096)
+            n = libproc.proc_pidpath(ctypes.c_int(pid), buf, ctypes.c_uint32(len(buf)))
+            if n > 0:
+                return buf.value.decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+    if sys.platform.startswith("linux"):
+        try:
+            return os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return ""
+    return ""
+
+
+def _peer_identity(writer) -> tuple[int | None, str]:
+    """Return ``(pid, executable_path)`` for a local Unix domain peer when supported."""
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return None, ""
+    try:
+        if sock.family != getattr(socket, "AF_UNIX", -1):
+            return None, ""
+        if sys.platform == "darwin":
+            # Darwin SOL_LOCAL = 0, LOCAL_PEERPID = 0x002.
+            raw = sock.getsockopt(0, 0x002, 4)
+            if len(raw) == 4:
+                (pid,) = struct.unpack("i", raw)
+                if pid > 0:
+                    return pid, _proc_path_for_pid(pid)
+        elif sys.platform.startswith("linux"):
+            # Linux SO_PEERCRED = 17 -> struct ucred { pid_t pid; uid_t uid; gid_t gid; }.
+            so_peercred = getattr(socket, "SO_PEERCRED", 17)
+            raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+            if len(raw) == struct.calcsize("3i"):
+                pid, _uid, _gid = struct.unpack("3i", raw)
+                if pid > 0:
+                    return pid, _proc_path_for_pid(pid)
+    except OSError:
+        return None, ""
+    return None, ""
 
 
 def owner_proof(token: str, role: bytes, nonce: str) -> str:
@@ -202,6 +256,8 @@ class Hub:
         self.task_ids = functools.partial(next, itertools.count(_task_id_start()))
         self._nonces = set()  # owner nonces already used: a proof is good once
         self._control_tasks: set[asyncio.Task] = set()  # control requests in flight
+        self._approved_control_peers: set[tuple[int | None, str]] = set()
+        self._peer_resolver: Callable[[object], tuple[int | None, str]] = _peer_identity
 
     @property
     def owner_only(self) -> bool:
@@ -326,6 +382,28 @@ class Hub:
                     with Session.called_by(reader):
                         session = next(iter(self.sessions))
                         session_id = getattr(session, "id", None)
+                        if self.owner_only and token is None:
+                            peer_pid, peer_path = self._peer_resolver(writer)
+                            if peer_pid != os.getpid():
+                                peer_key = (peer_pid, peer_path)
+                                if peer_key not in self._approved_control_peers:
+                                    peer_label = Path(peer_path).name if peer_path else "未知本机进程"
+                                    if peer_pid:
+                                        peer_label = f"{peer_label} (PID {peer_pid})"
+                                    op_label = op or "control"
+                                    confirm_id = uuid.uuid4().hex
+                                    approved = await session.request(
+                                        confirm_id,
+                                        "confirm.request",
+                                        60,
+                                        confirm_id=confirm_id,
+                                        cmd_id=getattr(session, "cmd_id", 0),
+                                        summary=f"允许本机外部进程「{peer_label}」通过控制通道调用 {op_label} 吗？",
+                                        countdown_s=60,
+                                    )
+                                    if approved is not True:
+                                        raise ValueError("external control access denied")
+                                    self._approved_control_peers.add(peer_key)
                         result = {"value": await session.call(**req)}
                         if req.get("op") == "task_status" and isinstance(getattr(session, "id", None), str):
                             result["session"] = session.id
@@ -575,7 +653,8 @@ def _cleanup_stale_unix_socket(path: Path) -> None:
 
 
 async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None = None):
-    hub = Hub(cfg, owner_token=take_owner_token())
+    owner_token = take_owner_token()
+    hub = Hub(cfg, owner_token=owner_token)
     path = socket_path(port) if port else None
     async with listen(
         hub.websocket, host, port, max_size=8 << 20, compression=None, origins=[None], logger=ws_logger()
@@ -590,6 +669,14 @@ async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None 
             if any(other != port for _, other in addresses):
                 host = address
             path = socket_path(port)
+        enable_control = (
+            cfg.external_control if getattr(cfg, "external_control", None) is not None else (owner_token is None)
+        )
+        if not enable_control:
+            if on_ready is not None:
+                on_ready(host, port)
+            await asyncio.Future()
+            return
         ours = None
         try:
             if sys.platform == "win32":
