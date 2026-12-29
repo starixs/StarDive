@@ -77,4 +77,36 @@ struct StepFailureFeedbackTests {
         #expect(island.corner?.phase == .problem)
         #expect(state.answer?.contains("已停止") == true || state.problemDescription != nil)
     }
+
+    @Test func workingCaptionKeepsActiveStepWhileSkippingInFlightFailedStep() {
+        _ = NSApplication.shared
+        let suite = "StepFailureFeedbackTests.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let state = AppState(store: store, edition: .official)
+        state.onboarded = true
+        state.quietSessions = true
+        state.status = .connected
+        state.brainSession = "s-active"
+        state.raixisStatus = .signedIn(RaixisAccount.Profile(
+            email: "u@example.com", displayName: "User", credits: 100,
+            realtimeAvailable: true, stardiveAvailable: true
+        ))
+        state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+        state.live = true
+        state.liveReady = true
+
+        let island = IslandSession(state: state)
+        state.taskUpdated(TaskUpdated(taskID: "t2", state: "active", title: "整理表格", notes: nil, origin: "user"))
+        state.tasks[0].steps = [
+            Step(id: "c-active", line: "click 120 140", text: tr("点击按钮", "Click button"), status: .active, ok: true),
+            Step(id: "c-failed", line: "type \"draft\"", text: tr("输入文字", "Enter text"), status: .failed, ok: false),
+        ]
+        state.progress(.working)
+        island.refresh()
+
+        #expect(island.phase == .working)
+        #expect(island.content == .text(tr("点击按钮", "Click button")))
+    }
 }
