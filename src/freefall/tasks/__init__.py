@@ -100,8 +100,7 @@ class TaskStore:
 
     def _harden_db_files(self) -> None:
         """Tighten POSIX file permissions on tasks.sqlite and its WAL/SHM sidecars without TOCTOU."""
-        if self._db_path is None or os.name != "posix":
-            self._wal_hardened = True
+        if self._wal_hardened or self._db_path is None:
             return
         wal_seen = False
         shm_seen = False
@@ -148,7 +147,7 @@ class TaskStore:
         # committed).
         new_id = self.next_id() if self.next_id else None  # None: AUTOINCREMENT
         status = "queued"
-        with self.db:  # one transaction: both changes, or neither
+        with self.db:
             if activate or self.active() is None:
                 self._deactivate()
                 status = "active"
@@ -156,7 +155,8 @@ class TaskStore:
                 "INSERT INTO tasks (id, title, status, created, updated) VALUES (?,?,?,?,?)",
                 (new_id, title, status, now, now),
             )
-        self.log("task_add", title, cur.lastrowid)
+            self._insert_history("task_add", title, cur.lastrowid)
+        self._harden_db_files()
         return Task(cur.lastrowid, title, status)
 
     def _deactivate(self) -> None:
@@ -170,21 +170,23 @@ class TaskStore:
     def activate(self, task_id: int, *, revision: str | None = None) -> Task | None:
         if self.get(task_id) is None:
             return None
-        self._deactivate()
-        self.db.execute(
-            "UPDATE tasks SET status='active', title=COALESCE(?,title), updated=? WHERE id=?",
-            (revision, time.time(), task_id),
-        )
-        self.db.commit()
-        self.log("task_activate", "", task_id)
+        with self.db:
+            self._deactivate()
+            self.db.execute(
+                "UPDATE tasks SET status='active', title=COALESCE(?,title), updated=? WHERE id=?",
+                (revision, time.time(), task_id),
+            )
+            self._insert_history("task_activate", "", task_id)
+        self._harden_db_files()
         return self.get(task_id)
 
     def done(self, task_id: int) -> Task | None:
         if self.get(task_id) is None:
             return None
-        self.db.execute("UPDATE tasks SET status='done', updated=? WHERE id=?", (time.time(), task_id))
-        self.db.commit()
-        self.log("task_done", "", task_id)
+        with self.db:
+            self.db.execute("UPDATE tasks SET status='done', updated=? WHERE id=?", (time.time(), task_id))
+            self._insert_history("task_done", "", task_id)
+        self._harden_db_files()
         return self.get(task_id)
 
     def get(self, task_id: int) -> Task | None:
@@ -243,8 +245,7 @@ class TaskStore:
         """Save to the chosen task. An unassigned note stays unassigned."""
         self.db.execute("INSERT INTO notes (task_id, text, created) VALUES (?,?,?)", (task_id, text, time.time()))
         self.db.commit()
-        if not self._wal_hardened:
-            self._harden_db_files()
+        self._harden_db_files()
 
     def notes(self, task_id: int | None = None, limit: int = 10) -> list[str]:
         if task_id is None:
@@ -254,13 +255,15 @@ class TaskStore:
         return [r[0] for r in rows][::-1]
 
     def log(self, kind: str, text: str, task_id: int | None = None) -> None:
+        with self.db:
+            self._insert_history(kind, text, task_id)
+        self._harden_db_files()
+
+    def _insert_history(self, kind: str, text: str, task_id: int | None) -> None:
         self.db.execute(
             "INSERT INTO history (task_id, session, kind, text, created) VALUES (?,?,?,?,?)",
             (task_id, self.session, kind, text, time.time()),
         )
-        self.db.commit()
-        if not self._wal_hardened:
-            self._harden_db_files()
 
     def summary(self) -> str:
         rows = self.db.execute("SELECT id, title, status FROM tasks WHERE status!='done' ORDER BY id")
