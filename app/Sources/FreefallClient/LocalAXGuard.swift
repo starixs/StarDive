@@ -139,7 +139,8 @@ public final class LocalAXGuard {
         "删除", "刪除", "永久删除", "永久刪除", "删掉", "刪掉", "移除",
         "清空", "抹掉", "永久清除", "格式化", "卸载", "卸載", "注销账号", "註銷帳號",
         "清除", "重置", "解散", "作废", "作廢", "注销", "註銷",
-        "移到废纸篓", "移至废纸篓", "移到回收站", "移至回收站", "🗑",
+        "移到废纸篓", "移至废纸篓", "移到回收站", "移至回收站",
+        "移到廢紙簍", "移至廢紙簍", "移到回收筒", "移至回收筒", "移到資源回收筒", "移至資源回收筒", "🗑",
         "delete", "permanently delete", "remove", "erase", "trash", "uninstall",
         "wipe", "empty trash", "discard changes", "format disk", "format drive", "format volume",
         // Outbound send actions (buttons/menu items; editable inputs only prompt on Return submit)

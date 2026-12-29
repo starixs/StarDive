@@ -338,6 +338,12 @@ pub const DEFAULT_RISK_KEYWORDS: &[&str] = &[
     "移至废纸篓",
     "移到回收站",
     "移至回收站",
+    "移到廢紙簍",
+    "移至廢紙簍",
+    "移到回收筒",
+    "移至回收筒",
+    "移到資源回收筒",
+    "移至資源回收筒",
     "🗑",
     "退出登录",
     "退出登錄",
@@ -1404,5 +1410,38 @@ mod tests {
             },
             &[]
         ));
+    }
+
+    #[test]
+    fn traditional_uninstall_and_trash_keywords_match() {
+        for label in [
+            "卸載",
+            "卸載應用程式",
+            "移到廢紙簍",
+            "移至廢紙簍",
+            "移到回收筒",
+            "移至資源回收筒",
+        ] {
+            let snap = AxTargetSnapshot {
+                role: "Button".into(),
+                title: label.into(),
+                ..Default::default()
+            };
+            assert!(match_risk_keyword(&snap, false).is_some(), "{label}");
+        }
+        for label in [
+            "安裝應用程式",
+            "載入",
+            "查看資源回收筒",
+            "清除搜尋",
+            "清除快取",
+        ] {
+            let snap = AxTargetSnapshot {
+                role: "Button".into(),
+                title: label.into(),
+                ..Default::default()
+            };
+            assert_eq!(match_risk_keyword(&snap, false), None, "{label}");
+        }
     }
 }
