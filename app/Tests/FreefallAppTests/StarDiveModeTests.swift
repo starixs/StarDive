@@ -6,27 +6,6 @@ import Testing
 
 @MainActor
 struct StarDiveModeTests {
-    @Test(arguments: ["Local", Bailian.name])
-    func missingSharedTargetEndsStarDive(provider: String) throws {
-        let suite = "StarDiveModeTests.\(UUID().uuidString)"
-        let store = try #require(UserDefaults(suiteName: suite))
-        defer { store.removePersistentDomain(forName: suite) }
-        store.set(provider, forKey: "provider")
-        store.set(LiveProviders.qwenDirect, forKey: "liveProvider")
-        let state = AppState(store: store, edition: .openSource)
-        state.brainIsRunning = { false }
-        state.keyIsSaved = { $0 == Bailian.key }
-        state.captureMode = .screen
-        state.privateApp = ""
-        #expect(state.usesStarDive)
-        state.live = true
-        state.captureMode = .app
-        #expect(state.needsTarget)
-        #expect(!state.live)
-        state.privateApp = "FixtureApp"
-        #expect(!state.live)
-    }
-
     @Test(arguments: [true, false])
     func stardiveKeepsTheDoubaoPlannerAndItsVoicePreferences(realtime: Bool) throws {
         let suite = "StarDiveModeTests.\(UUID().uuidString)"

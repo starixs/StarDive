@@ -15,7 +15,6 @@ struct VerificationLifecycleTests {
         ScreenEndpoint(id: 7, parent: nil, active: true, rect: CGRect(x: 0, y: 0, width: 1280, height: 800), scale: 1, rotation: 0),
         ScreenEndpoint(id: 3, parent: nil, active: true, rect: CGRect(x: -1280, y: 0, width: 1280, height: 800), scale: 1, rotation: 0),
     ], main: 7)!
-    private static let selection = LinkedDisplays(layout: layout, foreground: 7, references: [3])!
 
     private final class ManualClock {
         private let nanos = OSAllocatedUnfairLock(initialState: UInt64(0))
@@ -144,8 +143,8 @@ struct VerificationLifecycleTests {
     }
 
     @MainActor
-    @Test("Multi-display click evidence stays valid past 1.5s when only an unrelated corner changed, but still blocks target mutation")
-    func linkedDisplayEvidenceSurvivesUnrelatedChangePastStaleMs() async throws {
+    @Test("Single-display click evidence stays valid past 1.5s when only an unrelated corner changed, but still blocks target mutation")
+    func singleDisplayEvidenceSurvivesUnrelatedChangePastStaleMs() async throws {
         let poster = RecordingPoster()
         var config = SessionConfig()
         config.mode = .drive
@@ -153,7 +152,6 @@ struct VerificationLifecycleTests {
         config.inputTap = false
         config.seedDirect = true
         config.confirmations = false
-        config.linkedDisplays = Self.selection
         config.sharedDisplayID = 7
         config.staleMs = 1500
         let s = ClientSession(config: config, overlay: nil, poster: poster)
@@ -163,9 +161,7 @@ struct VerificationLifecycleTests {
         s.startLive(provider: LiveProviders.raixisStarDive)
         s.handle(Envelope(type: EventType.liveState, ts: 0,
                           data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
-        s.inventory = { Self.selection.layout }
-        let linked = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: s.clock)
-        s.linkedCapture = linked
+        s.inventory = { Self.layout }
         let target = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
         s.executor.frontmostPID = { 42 }
         s.executor.processIdentity = { _ in target }
@@ -174,17 +170,11 @@ struct VerificationLifecycleTests {
 
         let geom = DisplayGeometry(id: 7, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 1)
         let now = s.clock.now()
-        // Seq 1 captured 2.2s ago (> 1.5s staleMs); capture stalled -> MUST fail closed!
+        // Seq 1 captured 2.2s ago (> 1.5s staleMs).
         s.recordFrame(CapturedFrame(
             jpeg: Data([0xFF, 0xD8]), seq: 1, ts: now - 2.2, width: 1280, height: 800,
             display: geom, changedRect: nil, captured: now - 2.2, lumaGrid: Self.uniformGrid()
         ))
-        let stalledClick = try await send([
-            "cmd_id": "c_stalled", "line": "click 640 400", "mode": "drive", "frame_seq": 1,
-            "target": ["x": 640, "y": 400, "display": 7],
-        ], to: s)
-        #expect(!stalledClick.ok && stalledClick.error == "stale_target",
-                "Stalled capture with no recent heartbeat must fail closed")
 
         // Unrelated top-left corner changed 0.4s ago (live capture!) while click target (640, 400) is untouched.
         s.recordFrame(CapturedFrame(

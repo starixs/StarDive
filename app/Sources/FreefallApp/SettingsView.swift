@@ -92,7 +92,6 @@ struct SettingsView: View {
     @ViewState var updateSpeaker = false
     @ViewState var showSpeakerProfile = false
     @ViewState var hover: Pane?
-    @ViewState var apps: [String] = []
     var selected: Pane { state.settingsPane ?? .general }
 
     var body: some View {
@@ -354,8 +353,7 @@ struct SettingsView: View {
                     destination(tr("连续语音", "Live voice"), detail, .voice)
                     SeedInsetDivider(leading: 16)
                 }
-                destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy,
-                            dot: state.needsTarget ? P.hold : nil)
+                destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy)
                 SeedInsetDivider(leading: 16)
                 destination(tr("系统权限", "Permissions"), tr("查看授权", "Review permissions"), .privacy)
                 SeedInsetDivider(leading: 16)
@@ -396,7 +394,7 @@ struct SettingsView: View {
                              tr("按 Esc 清除，点击单个标注可关闭。", "Esc clears all. Click a mark to dismiss."), $state.drawingOn)
             if !RaixisAccount.isRaixisOnly(edition: state.edition) {
                 PreferenceSwitch(tr("让模型看到自己的标注", "Include annotations in captures"),
-                                 tr("单应用共享时自动排除标注。", "Automatically excluded in one-app sharing."),
+                                 tr("开启后标注会随共享屏幕画面发送给模型。", "When enabled, annotations appear in shared screen captures."),
                                  $state.drawingsVisible)
             }
         }

@@ -16,7 +16,7 @@ extension InputMode {
     var arkHint: String {
         switch self {
         case .drive: return tr("实际操作你的键鼠，移动鼠标可接管。", "Uses real input. Move the pointer to take over.")
-        case .background: return tr("实际操作目标应用，鼠标保持原位。", "Acts inside the shared app while your pointer stays put.")
+        case .background: return tr("在共享屏幕后台操作应用，鼠标保持原位。", "Acts on apps on the shared screen while your pointer stays put.")
         }
     }
 }

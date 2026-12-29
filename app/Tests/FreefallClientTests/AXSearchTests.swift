@@ -5,12 +5,12 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct AXSearchTests {
-    @MainActor @Test(arguments: ["screen", "app", "idle", "stopping"])
+    @MainActor @Test(arguments: ["screen", "idle", "stopping"])
     func livePointerReports(_ mode: String) {
         checkLivePointer(mode, provider: LiveProviders.qwenDirect)
     }
 
-    @MainActor @Test(arguments: ["screen", "app", "stopping"])
+    @MainActor @Test(arguments: ["screen", "stopping"])
     func raixisStarDivePointer(_ mode: String) {
         checkLivePointer(mode, provider: LiveProviders.raixisStarDive)
     }
@@ -18,7 +18,6 @@ import Testing
     @MainActor private func checkLivePointer(_ mode: String, provider: String) {
         var config = SessionConfig()
         config.captureEnabled = false
-        config.captureMode = mode == "app" ? .app : .screen
         let session = ClientSession(config: config)
         if mode != "idle" {
             session.startLive(provider: provider)
@@ -33,11 +32,12 @@ import Testing
             }
         }
         func observe(_ x: Double, _ now: Double) {
-            let state = ClientState(held: [], frontmostApp: "Fixture", pointerX: x.rounded(), pointerY: 400)
-            session.sendState(state, pointer: CGPoint(x: x, y: 400), at: now, focusApp: nil)
+            let ptr = ClientState.Point(x: x.rounded(), y: 400)
+            let state = ClientState(held: [], frontmostApp: "Fixture", pointerX: ptr.x, pointerY: ptr.y)
+            session.sendState(state, pointer: ptr, rawPointer: CGPoint(x: x, y: 400), at: now, focusApp: nil)
         }
         observe(-20, 0)
-        observe(20, 0.5) // same coarse cell, different display
+        observe(20, 0.5)
         observe(20, 1)
         observe(20, 1.5) // still pointing: refresh before the two-second expiry
         observe(-0.5, 2)
@@ -145,16 +145,8 @@ import Testing
     }
 
     @Test(arguments: [pid_t(-1), pid_t(0)])
-    func missingPIDsDoNotEstablishTheFrontmostApp(_ pid: pid_t) {
-        #expect(ClientSession.reportedFrontmost(name: "Fixture", pid: pid, hasTarget: true, targetPID: pid) == nil)
+    func missingPIDsDoNotEstablishTheBundle(_ pid: pid_t) {
         #expect(ClientSession.reportedBundle("fixture.app", frontPID: pid, keysPID: pid) == nil)
-    }
-
-    @Test func stateReportsNoOtherFrontmostAppWhileATargetIsSet() {
-        #expect(ClientSession.reportedFrontmost(name: "Mail", pid: 10, hasTarget: true, targetPID: 20) == nil)
-        #expect(ClientSession.reportedFrontmost(name: "Mail", pid: 10, hasTarget: true, targetPID: nil) == nil)
-        #expect(ClientSession.reportedFrontmost(name: "FixtureApp", pid: 20, hasTarget: true, targetPID: 20) == "FixtureApp")
-        #expect(ClientSession.reportedFrontmost(name: "Mail", pid: 10, hasTarget: false, targetPID: nil) == "Mail")
     }
 
     /// Dev #353 review: in Background mode keys go to the app last acted on.

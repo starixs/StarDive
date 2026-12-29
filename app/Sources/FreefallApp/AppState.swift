@@ -247,7 +247,6 @@ final class AppState: ObservableObject {
             if mode != oldValue {
                 if singlePlatform { cancelCaptureInput() }
                 endDoubaoLive()
-                clearAwaitingTarget()
                 lastFailedRequest = nil
             }
             if mode != oldValue, let active = session {
@@ -349,7 +348,7 @@ final class AppState: ObservableObject {
                 return
             }
             defaults.set(letModelSeeFreefall, forKey: "seeFreefall")
-            if captureMode == .screen && oldValue != letModelSeeFreefall {
+            if oldValue != letModelSeeFreefall {
                 if session == nil { refreshTestScope() }
                 else { captureChanged(true) }
             }
@@ -424,57 +423,11 @@ final class AppState: ObservableObject {
     func dismissStarterCards() {
         starterCardsDismissed = true
     }
-    /// `screen` (default): the whole display goes to the model. `app`: Private
-    /// mode, only `privateApp`'s windows.
-    @Published var captureMode: CaptureMode {
-        didSet {
-            defaults.set(captureMode.rawValue, forKey: "captureMode")
-            if captureMode == .app { linkedDisplays = nil }
-            if oldValue != captureMode {
-                clearAwaitingTarget(restoreDraft: true)
-                lastFailedRequest = nil
-            }
-            captureChanged(oldValue != captureMode)
-        }
-    }
-    @Published var privateApp: String {
-        didSet {
-            defaults.set(privateApp, forKey: "privateApp")
-            let changed = oldValue != privateApp && captureMode == .app
-            let resumable = changed ? awaitingTargetRequest : nil
-            if changed {
-                clearAwaitingTarget()
-                lastFailedRequest = nil
-            }
-            captureChanged(changed)
-            if changed, !needsTarget, let request = resumable {
-                resumeAwaitingTarget(request)
-            }
-        }
-    }
     // Quartz display IDs can change across restarts.
     @Published var sharedDisplayID: UInt32? {
         didSet {
-            if oldValue != sharedDisplayID, linkedDisplays?.foreground != sharedDisplayID { linkedDisplays = nil }
-            captureChanged(oldValue != sharedDisplayID && captureMode == .screen)
+            captureChanged(oldValue != sharedDisplayID)
         }
-    }
-    @Published private(set) var linkedDisplays: LinkedDisplays?
-    @Published private(set) var reviewDisplays = false
-
-    /// One explicit confirmation applies the whole selection and reconnects
-    /// once. Pending input and Live consent never span a change of scope.
-    func selectDisplays(_ layout: DisplayTopology, active: UInt32, references: [UInt32]) {
-        guard captureMode == .screen, layout.roots[active] == active else { return }
-        let next = LinkedDisplays(layout: layout, foreground: active, references: references)
-        guard references.isEmpty || next != nil else { return }
-        let changed = next != linkedDisplays || reviewDisplays || active != sharedDisplayID
-        guard changed else { return }
-        cancelCaptureInput()
-        reviewDisplays = false
-        linkedDisplays = next
-        if sharedDisplayID != active { sharedDisplayID = active }
-        else { captureChanged(true) }
     }
     /// The companies the user accepted in the disclosure (what StarDive
     /// sends, and to whom). Stored as a set, so turning Live on or switching
@@ -886,7 +839,7 @@ final class AppState: ObservableObject {
             return
         }
         guard testScope != nil else {
-            testIssue = tr("请先确认要录制的一个屏幕或应用。", "Select one display or app to record first.")
+            testIssue = tr("请先确认要录制的一个屏幕。", "Select one screen to record first.")
             return
         }
         if let problem = checkReadiness(for: .spoken) {
@@ -970,11 +923,6 @@ final class AppState: ObservableObject {
     }
 
     private func startStream(_ client: ClientSession) {
-        // The shared target can disappear while the local service is connecting.
-        if usesStarDive && needsTarget {
-            endLive(notify: false)
-            return
-        }
         let recordReplay = testRun != nil && localStarDive
         if recordReplay {
             guard disclosureAccepted, client.canRecordStarDive else {
@@ -1252,7 +1200,6 @@ final class AppState: ObservableObject {
         case .unchecked, .signedIn: return false
         }
     }
-    var needsTarget: Bool { captureMode == .app ? sharedApp == nil : reviewDisplays }
     @Published var arkFrameReady = false
     @Published var arkCaptureIssue: String? { didSet { if arkCaptureIssue != nil { cancelLiveStart() } } }
     @Published var liveReady = false {
@@ -1341,58 +1288,19 @@ final class AppState: ObservableObject {
         draft.isEmpty && !editedWhilePending && (NSApp?.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true
     }
 
-    /// A request paused while the user picks a target app in Private mode;
-    /// automatically resumed once `privateApp` is chosen (expires after 60 s).
-    @Published var awaitingTargetRequest: PendingText?
-    private var awaitingTargetTicket = UUID()
     /// Most recent failed or unsent user request in the current scope, for one-click retry.
     @Published var lastFailedRequest: String?
     private var userInitiatedStop = false
 
     var canRetryLastRequest: Bool {
         guard let req = lastFailedRequest, !req.isEmpty else { return false }
-        return status == .connected && !needsTarget && !needsRaixisSignIn && !canStop
+        return status == .connected && !needsRaixisSignIn && !canStop
     }
 
     func retryLastFailedRequest() {
         guard let req = lastFailedRequest, !req.isEmpty else { return }
         lastFailedRequest = nil
         ask(req)
-    }
-
-    func clearAwaitingTarget(restoreDraft: Bool = false) {
-        guard let pending = awaitingTargetRequest else { return }
-        awaitingTargetTicket = UUID()
-        awaitingTargetRequest = nil
-        if restoreDraft, canRestoreDraft, !pending.replay {
-            draft = pending.originalDraft ?? pending.text
-        }
-    }
-
-    func expireAwaitingTarget(_ ticket: UUID) {
-        guard awaitingTargetTicket == ticket, awaitingTargetRequest != nil else { return }
-        clearAwaitingTarget(restoreDraft: true)
-        showProblem(tr("等待选择应用超时，原指令已放回输入框。", "Timed out waiting for an app choice. Your draft was restored."), pane: .privacy)
-    }
-
-    private func resumeAwaitingTarget(_ request: PendingText) {
-        if answerIsProblem && problemPane == .privacy {
-            answer = nil
-            answerIsProblem = false
-            problemPane = nil
-        }
-        barDetail = ""
-        if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
-            _ = session.sendText(request.text, replay: request.replay,
-                                 liveProvider: request.replay ? nil : textLiveProvider)
-            return
-        }
-        if usesSeedModel && !quietSessions && !firstLook {
-            let ticket = pendingTicket
-            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.expirePending(ticket) }
-        }
-        pendingText.append(request)
-        if status != .connecting && (status != .connected || !disclosureAccepted) { connect() }
     }
 
     /// A pending request belongs to one sharing scope. An invisible or stalled
@@ -1406,7 +1314,8 @@ final class AppState: ObservableObject {
             }
         }
         pendingText.removeAll()
-        arkCaptureIssue = "等待画面超时，指令未发送。请检查共享窗口后重试。"
+        arkCaptureIssue = tr("等待画面超时，指令未发送。请检查共享屏幕后重试。",
+                             "Timed out waiting for a screen frame. Check the shared screen and try again.")
     }
 
     func cancelCaptureInput(keepingLive: Bool = false) {
@@ -1746,8 +1655,16 @@ final class AppState: ObservableObject {
         onboarded = d.bool(forKey: "onboarded")
         starterCardsDismissed = d.bool(forKey: Self.starterCardsDismissedKey)
         completedUserTaskCount = max(0, d.integer(forKey: Self.completedUserTaskCountKey))
-        captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
-        privateApp = d.string(forKey: "privateApp") ?? ""
+        // Auto-migrate legacy Private mode settings to single-screen sharing.
+        // Require one-time re-consent when upgrading from single-app Private mode so
+        // full-screen capture never starts silently without user approval.
+        let migratedFromPrivate = d.string(forKey: "captureMode") == "app"
+        if d.object(forKey: "captureMode") != nil { d.removeObject(forKey: "captureMode") }
+        if d.object(forKey: "privateApp") != nil { d.removeObject(forKey: "privateApp") }
+        if migratedFromPrivate {
+            d.removeObject(forKey: "disclosureRecipients")
+            d.removeObject(forKey: "disclosureAccepted")
+        }
         consent = Disclosure.Consent()
         speechModel = edition == .official ? "" : (LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? "")
         idlePauseMinutes = d.object(forKey: "idlePauseMinutes") != nil
@@ -2049,19 +1966,13 @@ final class AppState: ObservableObject {
         return Disclosure.firstRun(recipients: shownRecipients, voiceLocal: voiceStaysLocal, memoryOn: companion.memoryEnabled)
     }
 
-    /// The app Private mode shares, nil when none is picked.
-    var sharedApp: String? {
-        let name = privateApp.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? nil : name
-    }
-
     var menuBarActivity: MenuBarActivity {
         let effective = (drainingLiveTask && (label == .idle || label == .listening)) ? .working : label
         return MenuBarActivity(label: status == .connected ? effective : .idle, microphoneOpen: listening || live)
     }
 
     func observeMenuBar(_ changed: @escaping () -> Void) -> AnyCancellable {
-        $status.combineLatest($live, $captureMode, $privateApp)
+        $status.combineLatest($live, $sharedDisplayID)
             .combineLatest($label, $listening, $drainingLiveTask)
             .combineLatest($audioWarningShowing.removeDuplicates())
             .sink { _ in changed() }
@@ -2094,10 +2005,6 @@ final class AppState: ObservableObject {
     var menuBarText: (title: String, detail: String) { menuBarText(recipients: recipients) }
 
     func menuBarText(recipients resolve: (Bool) -> [String]) -> (title: String, detail: String) {
-        if captureMode == .screen, reviewDisplays {
-            return (tr("共享已暂停", "Sharing paused"), tr("请重新确认共享显示器", "Review the shared displays"))
-        }
-        if SeedLanguage.chinese, needsTarget { return ("未选择共享应用", "请选择要共享的应用") }
         let names = resolve(live)
         let active = menuBarActivity.isActive
         if SeedLanguage.chinese {
@@ -2107,27 +2014,16 @@ final class AppState: ObservableObject {
             if target.isEmpty {
                 title = "仅限本机"
             } else {
-                let source = captureMode == .screen ? "屏幕" : (sharedApp ?? "")
-                title = active ? "\(source) → \(target)" : "请求时发送给\(target)"
+                title = active ? "屏幕 → \(target)" : "请求时发送给\(target)"
             }
             if names.isEmpty { return (title, "\(scope)，仅在本机处理") }
             let when = active ? "正在发送给" : "请求时发送给"
             let detail = "\(scope)，\(when)\(target)" + (voiceStaysLocal ? "。语音留在本机" : "")
             return (title, detail)
         }
-        let title = Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: names, active: active)
-        let detail = Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: names,
-                                          active: active, voiceLocal: voiceStaysLocal)
-        return (title, linkedDisplays == nil ? detail : "\(sharingScope) · \(detail)")
-    }
-
-    /// Apps Private mode can share: running apps with a Dock icon, not StarDive.
-    static func shareableApps() -> [String] {
-        let own = ProcessInfo.processInfo.processIdentifier
-        let names = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular && $0.processIdentifier != own }
-            .compactMap(\.localizedName)
-        return Array(Set(names)).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        let title = Disclosure.menuBarTitle(recipients: names, active: active)
+        let detail = Disclosure.indicator(recipients: names, active: active, voiceLocal: voiceStaysLocal)
+        return (title, detail)
     }
 
     /// A capture change takes effect on a fresh session.
@@ -2257,13 +2153,14 @@ final class AppState: ObservableObject {
 
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
-        if captureMode == .screen, reviewDisplays, !firstLook { return }
         if usesSeedRealtime && live { endLive(notify: true) }
         cancelLiveStart()
         arkFrameReady = false
         liveReady = false
         if answerIsProblem && (screenFailureNotice || answer == Self.screenPermissionMessage || answer == Self.screenStoppedMessage ||
+                               problemPane == .privacy ||
                                (inputProblem?.id == "screen-recording" && inputProblem?.full == answer)) {
+            if barDetail == answer { barDetail = "" }
             answer = nil
             answerIsProblem = false
             inputProblem = nil
@@ -2303,7 +2200,7 @@ final class AppState: ObservableObject {
             return
         }
         if usesSeedModel && !quietSessions && !firstLook && onboarded {
-            if needsTarget || needsRaixisSignIn {
+            if needsRaixisSignIn {
                 status = .off
                 endLiveWithoutSession()
                 return
@@ -2635,7 +2532,6 @@ final class AppState: ObservableObject {
                 // Do not let automatic reconnect restart a session without its kill switch.
                 self.reconnectWork?.cancel()
                 self.reconnectAttempt = 0
-                self.clearAwaitingTarget(restoreDraft: true)
                 self.session = nil
                 self.status = .off
                 let control = ControlPermission.displayName()
@@ -2682,12 +2578,6 @@ final class AppState: ObservableObject {
             requests.forEach { s.sendText($0.text, replay: $0.replay,
                                           liveProvider: $0.replay ? nil : self.textLiveProvider) }
         }
-        s.events.willMoveCapture = { [weak self, weak s] in
-            guard let self, let s, self.session === s else { return }
-            self.cancelCaptureInput()
-            self.arkFrameReady = false
-            self.barDetail = "窗口已跨屏，上次任务已停止。请核对新画面后再下达指令。"
-        }
         s.events.captureInterrupted = { [weak self, weak s] reason in
             guard let self, let s, self.session === s else { return }
             self.pauseForScreenAccess(reason)
@@ -2698,8 +2588,6 @@ final class AppState: ObservableObject {
             if self.canRestoreDraft, let unsent = self.pendingText.first(where: { !$0.replay }) {
                 self.draft = unsent.originalDraft ?? unsent.text
             }
-            self.linkedDisplays = nil
-            self.reviewDisplays = true
             self.refreshTestScope()
             if reason == "screen_recording" || reason == "sharing_stopped" {
                 self.pauseForScreenAccess(reason == "screen_recording" ? .permission : .stopped)
@@ -2710,22 +2598,9 @@ final class AppState: ObservableObject {
             self.cancelCaptureInput()
             self.arkFrameReady = false
             self.status = .off
-            self.barDetail = reason == "display_handshake"
-                ? tr("多屏联动需要新版内置服务。请检查设置后重新选择。", "Use the updated built-in service, then select displays again.")
-                : tr("显示器布局已变化或采集已中断。请在隐私设置中重新确认共享范围。",
-                     "The display layout changed or capture stopped. Review sharing in Privacy.")
+            self.barDetail = tr("显示器布局已变化或采集已中断。请在隐私设置中重新确认要共享的屏幕。",
+                                "The display layout changed or capture stopped. Choose a screen to share in Privacy.")
             self.showProblem(self.barDetail, pane: .privacy)
-        }
-        s.events.displayMatches = { [weak self, weak s] ids in
-            guard let self, let s, self.session === s, let selection = self.linkedDisplays else { return }
-            let names = ids.compactMap { id in selection.sources.firstIndex(of: id).map { String($0 + 1) } }
-            if names.count > 1 {
-                self.barDetail = tr("多块屏幕匹配，请指定屏号（\(names.joined(separator: "、"))）",
-                                    "Multiple matches. Specify a screen (\(names.joined(separator: ", "))).")
-            } else if let n = names.first, ids.first != selection.foreground {
-                self.barDetail = tr("第 \(n) 屏是只读参考屏。如需操作，请在隐私设置中切换操作屏。",
-                                    "Screen \(n) is read-only. Change the input screen in Privacy to act there.")
-            }
         }
         s.events.stopTaskRequested = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
@@ -3102,38 +2977,10 @@ final class AppState: ObservableObject {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
         lastFailedRequest = nil
-        clearAwaitingTarget()
         // Name a missing permission now, instead of sending a request no frame can follow.
         if let problem = checkReadiness(for: .typed) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
-        }
-        if captureMode == .screen, reviewDisplays {
-            // Reconfirming a display can widen the sharing scope. Preserve
-            // the draft but never arm an automatic send or app-picker timeout.
-            if !replay, draft.isEmpty { draft = text }
-            showProblem(tr("请重新确认共享显示器，再手动发送指令。", "Review the shared displays, then send your request again."),
-                        pane: .privacy)
-            showSettings(.privacy)
-            return
-        }
-        if needsTarget {
-            var request = PendingText(text: t, replay: replay)
-            if !replay {
-                if text == draft && text != t { request.originalDraft = text }
-                draft = ""
-                editedWhilePending = false
-            }
-            let ticket = UUID()
-            awaitingTargetTicket = ticket
-            awaitingTargetRequest = request
-            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.expireAwaitingTarget(ticket) }
-            showProblem(
-                tr("请先选择要共享的应用，选定后将自动继续当前指令。", "Choose an app to share first. Your request will continue automatically once selected."),
-                pane: .privacy
-            )
-            showSettings(.privacy)
-            return
         }
         if !replay, textLiveProvider != nil, !consent.covers(recipients(includeLive: true)) {
             needsDisclosure = true
@@ -3228,7 +3075,6 @@ final class AppState: ObservableObject {
     /// recording poster only, no voice and no Keychain read.
     static func withoutCapture(_ base: SessionConfig, drawOnScreen: Bool) -> SessionConfig {
         var cfg = base
-        cfg.linkedDisplays = nil
         cfg.captureEnabled = false
         cfg.blankFrames = true
         cfg.recordInputOnly = true
@@ -3284,7 +3130,6 @@ final class AppState: ObservableObject {
 
     func stop() {
         userInitiatedStop = true
-        clearAwaitingTarget()
         lastFailedRequest = nil
         cancelCaptureInput(keepingLive: true)
         if live || session?.hasDrainingLive == true {
@@ -3679,7 +3524,6 @@ final class AppState: ObservableObject {
             return false
         }
         if let refusal = doubaoLiveRefusal { notify(refusal, state: .error, pane: .voice); return true }
-        guard !needsTarget else { showSettings(.privacy); return true }
         guard consent.covers(recipients(includeLive: true)) else {
             needsDisclosure = true
             showDisclosure()
@@ -3715,7 +3559,7 @@ final class AppState: ObservableObject {
         guard audioClock() < deadline else { expireLiveStart(); return }
         guard status == .connected, !usesSeedModel || arkFrameReady else { return }
         cancelLiveStart()
-        guard canInvokeLive, !needsTarget, arkCaptureIssue == nil,
+        guard canInvokeLive, arkCaptureIssue == nil,
               consent.covers(recipients(includeLive: true)) else { return }
         if setLive(true, silentWhenNoMicrophone: true) == .noInputDevice {
             fallbackToTypingForMissingMicrophone?()
@@ -3756,17 +3600,12 @@ final class AppState: ObservableObject {
             showDisclosure()
             return .failed
         }
-        if usesStarDive && needsTarget && !quietSessions {
-            showSettings(.privacy)
-            return .failed
-        }
         if (usesStarDive || usesDoubaoLive || automaticIslandVoice) && onboarded, let problem = checkReadiness(for: .spoken) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return .failed
         }
         if usesSeedModel && !usesStarDive && onboarded && !quietSessions && (status != .connected || !arkFrameReady) {
-            if needsTarget { showSettings(.privacy) }
-            else if status != .connecting && status != .connected { connect() }
+            if status != .connecting && status != .connected { connect() }
             barDetail = "画面就绪后，请再次开启麦克风。"
             showProblem(barDetail)
             return .failed
@@ -3864,7 +3703,7 @@ final class AppState: ObservableObject {
                   !self.liveReady, self.audioWatchLock.withLock({ self.streamGeneration == ticket }) else { return }
             self.voiceRetry = nil
             guard self.status == .connected, self.usesSeedRealtime || self.usesStarDive,
-                  self.disclosureAccepted, self.doubaoLiveRefusal == nil, !self.needsTarget,
+                  self.disclosureAccepted, self.doubaoLiveRefusal == nil,
                   !self.needsRaixisSignIn, self.readPermissions().microphone == .allowed else {
                 self.endLive(notify: false)
                 return
@@ -3983,8 +3822,7 @@ final class AppState: ObservableObject {
             return
         }
         if usesSeedModel && !quietSessions && (status != .connected || session == nil || !arkFrameReady) {
-            if needsTarget { showSettings(.privacy) }
-            else if status != .connecting && status != .connected { connect() }
+            if status != .connecting && status != .connected { connect() }
             barDetail = "画面尚未就绪，请稍后再按住说话。"
             return
         }

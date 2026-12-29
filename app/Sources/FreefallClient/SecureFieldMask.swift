@@ -8,9 +8,9 @@ import FreefallCore
 /// bounds only, never their values.
 ///
 /// - **The focused field fails closed.** Every frame asks Accessibility for
-///   the focused element: of the focused application on the whole screen (so
-///   a password prompt in another process's panel counts), of the shared app
-///   in Private mode. The application element gets the short messaging
+///   the focused element of the focused application, scoped to the shared
+///   display (so a password prompt in another process's panel on that display
+///   counts, while apps on unshared displays do not hold frames). The
 ///   timeout before it is asked. When that element is a password field the
 ///   frame is masked there.
 ///   When it cannot tell (an AX error other than "no value", a timeout, an
@@ -63,15 +63,16 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
     }
 
-    /// Where the frame comes from.
+    /// Where the frame comes from: the single shared screen.
     public enum Scope: Equatable, Sendable {
-        case screen(front: pid_t?)  // the whole display; `front` is the app the scan covers
-        case app(pid_t)  // Private mode: the shared app only
+        case screen(front: pid_t?, display: CGRect? = nil)
     }
 
     var trusted: () -> Bool = { AXIsProcessTrusted() }
     var focused: (Scope) -> FocusedField = { SecureFieldMask.probeFocused($0) }
     var scan: (pid_t) -> Scan = { SecureFieldMask.scanSecure(pid: $0) }
+    var pidOnDisplay: (pid_t, CGRect) -> Bool = { SecureFieldMask.pidHasWindowOnDisplay($0, $1) }
+    var topWindowPID: (CGRect) -> pid_t? = { SecureFieldMask.topWindowOnDisplay($0) }
     /// A check of one web page (by `identity`) for password fields.
     var checkPage: (Int) -> PageCheck = { SecureFieldMask.checkRememberedPage($0) }
     /// Local log lines (the client log, never the brain).
@@ -114,8 +115,16 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
         let pid: pid_t?
         switch scope {
-        case .screen(let front): pid = front
-        case .app(let p): pid = p
+        case .screen(let front, let display):
+            if let display {
+                if let front, pidOnDisplay(front, display) {
+                    pid = front
+                } else {
+                    pid = topWindowPID(display)
+                }
+            } else {
+                pid = front
+            }
         }
         // A page that would not say where its focus is: only once a check of
         // that page alone found no password field in it.
@@ -279,6 +288,12 @@ public final class SecureFieldMask: @unchecked Sendable {
         var role: (E) -> AXRead<String>
         var subrole: (E) -> AXRead<String>
         var frame: (E) -> AXRead<CGRect>
+        /// Enclosing window frame of an app or focused element (for multi-monitor isolation).
+        var windowFrame: (E) -> AXRead<CGRect> = { _ in .absent }
+        /// Process identifier of an AX application element (nil in unit-test stubs).
+        var appPID: (E) -> pid_t? = { _ in nil }
+        /// Whether `pid` has any non-status-item on-screen window intersecting `display`.
+        var pidHasWindowOnDisplay: (pid_t, CGRect) -> Bool = { _, _ in true }
         var caret: (E) -> AXRead<E>  // a web area's element at the start of its selection
         var parent: (E) -> AXRead<E>
         var childCount: (E) -> AXRead<Int>
@@ -307,17 +322,124 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// in another process) and, unless a password field was found, while
     /// Secure Input is on (some process is taking a secret; this also holds
     /// under Terminal's Secure Keyboard Entry). Every other failure still holds.
+    static func isValidBounds(_ rect: CGRect) -> Bool {
+        [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height].allSatisfy(\.isFinite)
+            && rect.size.width > 0 && rect.size.height > 0
+    }
+
+    static func isDisjointFromDisplay(_ rect: CGRect, _ display: CGRect) -> Bool {
+        isValidBounds(rect) && !rect.intersects(display)
+    }
+
+    static func isMenuBarStatusItem(
+        layer: Int,
+        rect: CGRect,
+        menuBars: [CGRect] = MenuBars.shared.current,
+        displays: [DisplayGeometry] = Displays.all()
+    ) -> Bool {
+        guard layer == Int(CGWindowLevelForKey(.statusWindow)) else { return false }
+        let slack: CGFloat = 0.5
+        if menuBars.contains(where: { bar in
+            bar.height > 0 && rect.height <= bar.height + slack
+                && rect.minY >= bar.minY - slack && rect.maxY <= bar.maxY + slack
+                && rect.minX >= bar.minX - slack && rect.maxX <= bar.maxX + slack
+        }) {
+            return true
+        }
+        // On displays omitted from menuBarStrips (e.g. screensHaveSeparateSpaces == false,
+        // fullscreen Spaces, or auto-hidden menu bar), macOS still renders layer-25 status
+        // icons inside the top 44pt strip of that display. Popovers start below or exceed 44pt.
+        guard rect.height <= 44 else { return false }
+        if !displays.isEmpty {
+            return displays.contains { d in
+                rect.minY >= d.y - slack && rect.maxY <= d.y + 44 + slack
+                    && rect.minX >= d.x - slack && rect.maxX <= d.x + d.widthPt + slack
+            }
+        }
+        return menuBars.isEmpty
+    }
+
+    static func pidHasWindowOnDisplay(
+        _ pid: pid_t,
+        _ display: CGRect,
+        menuBars: [CGRect] = MenuBars.shared.current
+    ) -> Bool {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        return pidHasWindowOnDisplay(info, pid: pid, display: display, ownPID: getpid(), menuBars: menuBars, path: processPath)
+    }
+
+    static func pidHasWindowOnDisplay(
+        _ info: [[String: Any]],
+        pid: pid_t,
+        display: CGRect,
+        ownPID: pid_t = getpid(),
+        menuBars: [CGRect] = MenuBars.shared.current,
+        path: (pid_t) -> String? = processPath
+    ) -> Bool {
+        let cursorLayer = Int(CGWindowLevelForKey(.cursorWindow))
+        let ownOverlayLayer = Int(CGWindowLevelForKey(.screenSaverWindow)) - 1
+        return info.contains { w in
+            let owner = (w[kCGWindowOwnerPID as String] as? pid_t) ?? (w[kCGWindowOwnerPID as String] as? Int).map(pid_t.init)
+            guard owner == pid else { return false }
+            if isSystemNonFocusOwner(name: w[kCGWindowOwnerName as String] as? String, pid: pid, path: path) {
+                return false
+            }
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            guard layer >= 0 && layer < cursorLayer else { return false }
+            if pid == ownPID && layer >= ownOverlayLayer { return false }
+            if let alpha = w[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { return false }
+            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
+            let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            guard rect.width >= 16, rect.height >= 16 else { return false }
+            guard !isMenuBarStatusItem(layer: layer, rect: rect, menuBars: menuBars) else { return false }
+            return rect.intersects(display)
+        }
+    }
+
+    static func topWindowOnDisplay(_ display: CGRect, excludingPID: pid_t = getpid()) -> pid_t? {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for w in info {
+            let owner = (w[kCGWindowOwnerPID as String] as? pid_t) ?? (w[kCGWindowOwnerPID as String] as? Int).map(pid_t.init)
+            guard let owner, owner > 0, owner != excludingPID else { continue }
+            guard (w[kCGWindowLayer as String] as? Int) == 0 else { continue }
+            if let alpha = w[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
+            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            guard rect.width >= 64, rect.height >= 64, rect.intersects(display) else { continue }
+            return owner
+        }
+        return nil
+    }
+
     static func focusedField<E>(_ scope: Scope, _ ax: AXOps<E>) -> FocusedField {
         var app: AXRead<E>
         var fallback = false
+        let sharedDisplay: CGRect?
         switch scope {
-        case .screen(let front):
+        case .screen(let front, let display):
+            sharedDisplay = display
             app = ax.focusedApp()
-            if case .failed(.cannotComplete) = app, let front, ax.frontOnTop(front) {
-                app = .value(ax.app(front))
-                fallback = true
+            if case .failed(.cannotComplete) = app {
+                if let front, ax.frontOnTop(front) {
+                    if let display, !ax.pidHasWindowOnDisplay(front, display) {
+                        return ax.secureInput() ? .unknown : .none
+                    }
+                    app = .value(ax.app(front))
+                    fallback = true
+                }
             }
-        case .app(let pid): app = .value(ax.app(pid))
+        }
+        // Short-circuit BEFORE sending any AX IPC to a focused app that has zero non-status-item
+        // windows on the shared display (prevents hung Display 2 apps from stalling Display 1).
+        // Under #1217 fallback with Secure Input active, never short-circuit to .none (must hold).
+        if let display = sharedDisplay, !(fallback && ax.secureInput()),
+           case .value(let a) = app, let pid = ax.appPID(a),
+           !ax.pidHasWindowOnDisplay(pid, display) {
+            return .none
         }
         let focus: AXRead<E>
         switch app {
@@ -326,6 +448,29 @@ public final class SecureFieldMask: @unchecked Sendable {
             focus = ax.focused(a)
         case .absent: focus = .absent
         case .failed(let e): focus = .failed(e)
+        }
+        // Strict single-screen isolation: if the focused element's enclosing window (or the
+        // focused element itself) is provably disjoint from the shared display, never hold or
+        // leak frames_held. Once the focused element is proven to intersect the shared display
+        // (e.g. a Display 1 popover/sheet owned by an app whose main window is on Display 2),
+        // stop immediately and NEVER fall through to the app's main window frame.
+        if let display = sharedDisplay, !(fallback && ax.secureInput()) {
+            var provenOnShared = false
+            if case .value(let f) = focus {
+                ax.setTimeout(f)
+                if case .value(let winRect) = ax.windowFrame(f), isValidBounds(winRect) {
+                    if !winRect.intersects(display) { return .none }
+                    provenOnShared = true
+                }
+                if !provenOnShared, case .value(let fRect) = ax.frame(f), isValidBounds(fRect) {
+                    if !fRect.intersects(display) { return .none }
+                    provenOnShared = true
+                }
+            }
+            if !provenOnShared, case .value(let a) = app, case .value(let winRect) = ax.windowFrame(a),
+               isDisjointFromDisplay(winRect, display) {
+                return .none
+            }
         }
         if fallback, case .absent = focus { return .unknown }
         if case .value(let e) = focus { ax.setTimeout(e) }
@@ -554,6 +699,22 @@ public final class SecureFieldMask: @unchecked Sendable {
         role: { string($0, kAXRoleAttribute) },
         subrole: { string($0, kAXSubroleAttribute) },
         frame: { frame($0) },
+        windowFrame: { el in
+            if case .value(let w) = element(el, kAXWindowAttribute) {
+                AXUIElementSetMessagingTimeout(w, messagingTimeout)
+                if case .value(let r) = frame(w) { return .value(r) }
+            }
+            if case .value(let w) = element(el, kAXFocusedWindowAttribute) {
+                AXUIElementSetMessagingTimeout(w, messagingTimeout)
+                if case .value(let r) = frame(w) { return .value(r) }
+            }
+            return .absent
+        },
+        appPID: { el in
+            var pid: pid_t = 0
+            return AXUIElementGetPid(el, &pid) == .success && pid > 0 ? pid : nil
+        },
+        pidHasWindowOnDisplay: { pidHasWindowOnDisplay($0, $1) },
         caret: { caretElement($0) },
         parent: { element($0, kAXParentAttribute) },
         childCount: { el in
@@ -726,15 +887,39 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// An element's identity across reads: CFHash agrees with CFEqual.
     static func identity(_ el: AXUIElement) -> Int { Int(truncatingIfNeeded: CFHash(el)) }
 
-    /// The live probe: the focused application's focus on the whole screen,
-    /// the shared app's focus in Private mode, at most `focusWait` seconds.
+    private static let lastFocusedPIDLock = NSLock()
+    nonisolated(unsafe) private static var _lastProbedFocusedPID: (pid: pid_t?, generation: UInt64) = (nil, 0)
+
+    /// Latest system-focused PID observed off-main by `probeFocused`, paired with
+    /// a monotonic generation so capture can tell whether a fresh probe ran.
+    static var lastProbedFocusedPID: (pid: pid_t?, generation: UInt64) {
+        lastFocusedPIDLock.withLock { _lastProbedFocusedPID }
+    }
+
+    /// The live probe: the focused application's focus scoped to the shared display,
+    /// at most `focusWait` seconds.
     static func probeFocused(_ scope: Scope) -> FocusedField {
         prober.run(limit: focusWait, scope: scope) {
             switch scope {
-            case .screen(let front): if let front { enableManualAccessibility(pid: front) }
-            case .app(let pid): enableManualAccessibility(pid: pid)
+            case .screen(let front, let display):
+                if let front, display == nil || pidHasWindowOnDisplay(front, display!) {
+                    enableManualAccessibility(pid: front)
+                }
             }
-            return focusedField(scope, liveAX)
+            var observedPID: pid_t?
+            var ops = liveAX
+            let baseFocusedApp = ops.focusedApp
+            ops.focusedApp = {
+                let r = baseFocusedApp()
+                if case .value(let el) = r { observedPID = liveAX.appPID(el) }
+                return r
+            }
+            let result = focusedField(scope, ops)
+            if observedPID == nil, case .screen(let front, _) = scope { observedPID = front }
+            lastFocusedPIDLock.withLock {
+                _lastProbedFocusedPID = (observedPID, _lastProbedFocusedPID.generation &+ 1)
+            }
+            return result
         }
     }
 

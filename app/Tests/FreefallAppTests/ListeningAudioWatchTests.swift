@@ -56,7 +56,6 @@ private func watchState(_ mic: FakeMic) -> AppState {
     s.speechModel = ""
     s.provider = "OpenAI"
     s.model = "gpt-6-luna"
-    s.captureMode = .screen
     s.voiceOn = true
     s.consent = Disclosure.Consent(accepted: Set(s.recipients(includeLive: true)))
     s.startAudioWatch = { _ in { } }  // no timer in tests: tests call the check directly
@@ -1083,8 +1082,7 @@ func localRecordingUsesTheAlreadySharedDisplayAcrossReconnects() async throws {
     let source = TestRunCapture()
     state.testRoot = root
     state.makeTestCapture = { archive, _ in source.archive = archive; return source }
-    var config = SessionConfig()
-    config.captureMode = .screen
+    let config = SessionConfig()
     let session = ClientSession(config: config)
     defer { session.close() }
     state.session = session
@@ -1409,7 +1407,7 @@ func islandWakeWaitsForConnectionAndFrameOnlyOnce() throws {
 }
 
 @MainActor @Test(arguments: ["stop", "dismiss", "edit", "configuration", "timeout", "disconnect",
-                             "scope", "mode", "approval", "work", "local", "permission"])
+                             "mode", "approval", "work", "local", "permission"])
 func islandWakeRejectsLateFrames(reason: String) throws {
     let mic = FakeMic()
     let island = doubaoIsland(mic)
@@ -1442,7 +1440,6 @@ func islandWakeRejectsLateFrames(reason: String) throws {
         state.scheduleReconnect = { _, _ in }
         client.events.disconnected("lost")
         state.status = .connected
-    case "scope": client.events.willMoveCapture()
     case "local": state.brainReportsVoiceLocal = true
     default: state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .denied) }
     }

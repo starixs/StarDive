@@ -201,10 +201,7 @@ struct CornerAnswer: View {
                     .buttonStyle(SeedActionLink())
                 Spacer(minLength: 0)
             } else {
-                if state.needsTarget {
-                    Button(tr("选择应用…", "Choose app…")) { state.showSettings(.privacy) }
-                        .buttonStyle(SeedPrimaryButton())
-                } else if state.offersReconnect {
+                if state.offersReconnect {
                     Button(tr("重新连接", "Reconnect")) { state.retryArkAccess() }
                         .buttonStyle(SeedPrimaryButton())
                 } else if state.canRetryLastRequest {

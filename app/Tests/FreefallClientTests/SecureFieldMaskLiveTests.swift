@@ -39,10 +39,10 @@ import Testing
         #expect(!found.isEmpty, "the fixture's password field is found")
         #expect(found.allSatisfy { $0.width > 0 && $0.height > 0 && $0.minX.isFinite && $0.minY.isFinite })
 
-        let running = SecureFieldMask.probeFocused(.app(pid))
+        let running = SecureFieldMask.probeFocused(.screen(front: pid))
         kill(pid, SIGSTOP)
         var t = Date()
-        let focus = SecureFieldMask.probeFocused(.app(pid))
+        let focus = SecureFieldMask.probeFocused(.screen(front: pid))
         let probeTime = Date().timeIntervalSince(t)
         #expect(focus == .unknown, "a hung app cannot be checked, so the frame is held")
         #expect(probeTime < 0.25, "probe took \(probeTime) s")
@@ -51,7 +51,7 @@ import Testing
         let mask = SecureFieldMask()
         mask.background = { _ in }
         t = Date()
-        for _ in 0..<10 { #expect(mask.verdict(.app(pid)) == .hold(.focusedUnknown)) }
+        for _ in 0..<10 { #expect(mask.verdict(.screen(front: pid)) == .hold(.focusedUnknown)) }
         let tenFrames = Date().timeIntervalSince(t)
         #expect(tenFrames < 1.5, "ten held frames took \(tenFrames) s")
 

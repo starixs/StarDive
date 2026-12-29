@@ -149,7 +149,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     public var capabilities: [String]?
 
     public init(client: String = StarDive.clientName, displays: [DisplayInfo], mode: InputMode = .defaultMode, inputBackend: String, targetApp: String? = nil,
-                capture: CaptureMode = .defaultMode, confirmations: Bool = true,
+                capture: CaptureMode? = nil, confirmations: Bool = true,
                 capabilities: [String]? = StarDive.capabilities) {
         self.client = client
         self.displays = displays
@@ -157,7 +157,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
         self.mode = mode.rawValue
         self.input_backend = inputBackend
         self.target_app = targetApp
-        self.capture = capture.rawValue
+        self.capture = capture?.rawValue
         self.confirmations = confirmations ? nil : false
         self.capabilities = capabilities
     }
@@ -1037,7 +1037,7 @@ public enum StarDive {
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"
-    public static let capabilities = ["ax.query", "ax.elements", "live", "voice.out"]
+    public static let capabilities = ["ax.query", "live", "voice.out"]
     /// Instant commands that need no model or key (src/freefall/instant.py).
     public static let instantExamples = ["scroll down", "next tab", "zoom in", "open Safari", "again"]
 }

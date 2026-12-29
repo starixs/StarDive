@@ -89,10 +89,12 @@ import Testing
         let w = try Envelope.decode(#"{"type":"computer.commands","id":"e","ts":1,"data":{"cmds":[{"cmd_id":"c_1","line":"press #3","element":{"table":"e4","n":3}}]}}"#)
         let c = try w.payload(CommandsEvent.self).cmds[0]
         #expect(c.element == WireCommand.ElementRef(table: "e4", n: 3))
-        let msg = AXElements(table: "e1", frameSeq: 9, frame: [872, 576],
-                             elements: [AXElementInfo(role: "AXButton", title: "Search", x: 1, y: 2, w: 3, h: 4, n: 1)])
-        let json = try Envelope(type: EventType.axElements, ts: 0, data: JSONValue.from(msg)).encoded()
-        #expect(json.contains(#""n":1"#) && json.contains(#""frame_seq":9"#) && !json.contains("enabled") && !json.contains("unchanged"))
-        #expect(StarDive.capabilities.contains("ax.elements"))
+        var res = AXResult(queryID: "q1", app: "Finder",
+                           elements: [AXElementInfo(role: "AXButton", title: "Search", x: 1, y: 2, w: 3, h: 4, n: 1)],
+                           frame: [872, 576])
+        res.controls_table = "e1"
+        let json = try Envelope(type: EventType.axResult, ts: 0, data: JSONValue.from(res)).encoded()
+        #expect(json.contains(#""n":1"#) && json.contains(#""controls_table":"e1""#) && !json.contains("enabled"))
+        #expect(!StarDive.capabilities.contains("ax.elements"))
     }
 }

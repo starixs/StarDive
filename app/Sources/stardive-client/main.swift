@@ -4,13 +4,13 @@ import FreefallCore
 
 // stardive-client: headless StarDive client. Same stack as the app, no menu-bar UI.
 //
-//   stardive-client connect [--brain URL] [--mode drive|background] [--target-app NAME] [--capture screen|app]
+//   stardive-client connect [--brain URL] [--mode drive|background] [--display ID]
 //               [--confirmations on|off] [--fps 4] [--text "task"] [--overlay] [--once SECONDS]
 //               [--tts system|openai|off]
 //               [--live [--live-provider gemini-live:gemini-4-live] [--speak]]
-//   stardive-client act [--mode ...] [--target-app NAME] LINE...      run lines locally (no brain)
+//   stardive-client act [--mode ...] [--app NAME] LINE...             run lines locally (no brain)
 //   stardive-client ax --app NAME [--depth N]                         print the AX tree
-//   stardive-client locate --app NAME --id IDENT [--in-app-frame] [--rect]   element center (or x y w h) in frame pixels
+//   stardive-client locate --app NAME --id IDENT [--rect]             element center (or x y w h) in frame pixels
 //   stardive-client read --app NAME --id IDENT                        element value or title
 //   stardive-client elements --app NAME [--mode ...] [LINE...]        the element table; run `press #N` lines on it
 //   stardive-client overlay-demo [--seconds N] [--state all|...]      show the overlay states
@@ -25,7 +25,7 @@ struct Args {
 
     init(_ argv: [String]) {
         var i = 0
-        let flagNames: Set<String> = ["overlay", "json", "no-capture", "help", "no-ax", "sheet", "in-app-frame", "full-display", "live", "speak", "rect"]
+        let flagNames: Set<String> = ["overlay", "json", "no-capture", "help", "no-ax", "sheet", "live", "speak", "rect"]
         while i < argv.count {
             let a = argv[i]
             if a.hasPrefix("--") {
@@ -84,12 +84,11 @@ case "ax":
     Probe.dump(app: app, depth: Int(args.options["depth"] ?? "12") ?? 12)
 case "locate":
     guard let app = args.app, let id = args.options["id"] else { fail("locate needs --app and --id") }
-    let appFrame = args.flags.contains("in-app-frame")
     if args.flags.contains("rect") {
-        let r = Probe.locateRect(app: app, id: id, appFrame: appFrame)
+        let r = Probe.locateRect(app: app, id: id)
         print("\(r.x) \(r.y) \(r.w) \(r.h)")
     } else {
-        let r = Probe.locate(app: app, id: id, appFrame: appFrame)
+        let r = Probe.locate(app: app, id: id)
         print("\(r.x) \(r.y)")
     }
 case "read":
