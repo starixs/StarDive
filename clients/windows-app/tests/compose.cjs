@@ -29,8 +29,19 @@ function island(prefs,reply,official=true,media={}){
   });
   return {events,ids,tasks,focusCalls,panels};
 }
-const p={drive:true,mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"};
+const p={drive:true,mode:"drive",scope:"screen",label:"显示器 1",target:"screen-1",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
+// Legacy single-app preferences auto-migrate to single-screen pointer scope.
+{
+  const {ids,tasks}=island({mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"});
+  ids.keyboard.onclick();
+  ids.prompt.value="测试迁移";
+  ids.prompt.onkeydown(enter);
+  assert.equal(tasks.length,1);
+  assert.equal(tasks[0].scope,"screen");
+  assert.equal(tasks[0].target,"pointer");
+  assert.match(ids.destination.textContent,/单屏 鼠标所在屏/);
+}
 for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","openai","anthropic","gemini","openrouter","unavailable"]){
   const {ids,tasks}=island({...p,provider,providerModels:{[provider]:"custom-m"},providerBaseUrls:{[provider]:"https://proxy.example.test/v1"}});
   ids.keyboard.onclick();
@@ -116,7 +127,7 @@ for(const path of ["keyboard","caption","shortcut"]){
   assert.equal(tasks.length,0,"opening the editor must not launch a task or a permission dialog");
   assert.equal(ids.prompt.hidden,false);
   assert.equal(focusCalls.at(-1),true,"opening the editor must allow island focus");
-  assert.match(ids.destination.textContent,/锐识网关.*Sample/);
+  assert.match(ids.destination.textContent,/锐识网关.*显示器 1/);
   ids.prompt.onkeydown(enter);
   assert.equal(tasks.length,0);
   assert.equal(focusCalls.at(-1),true,"blank Enter keeps editor open");

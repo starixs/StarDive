@@ -18,15 +18,16 @@ enum Connect {
             cfg.brainURL = u
         }
         cfg.mode = args.mode(default: .defaultMode)
-        cfg.targetApp = args.app
-        guard let capture = CaptureMode.resolve(args.options["capture"], targetApp: args.app) else {
-            fail("unknown capture '\(args.options["capture"] ?? "")' (screen|app)")
+        if let rawCapture = args.options["capture"], CaptureMode.resolve(rawCapture) == nil {
+            fail("unknown capture '\(rawCapture)' (only 'screen' is supported)")
         }
-        if capture == .app && args.app == nil { fail("--capture app needs --target-app NAME") }
-        cfg.captureMode = capture
+        if args.app != nil { fail("--target-app is no longer supported; StarDive shares one screen") }
+        if let rawDisplay = args.options["display"] {
+            guard let id = UInt32(rawDisplay) else { fail("bad --display '\(rawDisplay)'") }
+            cfg.sharedDisplayID = id
+        }
         if let c = args.options["confirmations"] { cfg.confirmations = (c != "off") }
         cfg.capture.maxFPS = Double(args.options["fps"] ?? "4") ?? 4
-        cfg.capture.cropToTarget = !args.flags.contains("full-display")
         cfg.captureEnabled = !args.flags.contains("no-capture")
         if let c = args.options["confirm"] { cfg.autoConfirm = (c == "yes") }
         cfg.previewTargets = args.flags.contains("overlay")
@@ -57,9 +58,7 @@ enum Connect {
         var frames = 0
         s.events.log = log
         if cfg.captureEnabled {
-            log(capture == .screen
-                ? "capture: the whole screen (every window) goes to the brain and its models; --capture app --target-app NAME sends one app only"
-                : "capture: Private mode, only \(args.app ?? "?")'s windows")
+            log("capture: sharing one display (\(cfg.sharedDisplayID.map(String.init) ?? "pointer display at start"))")
         }
         s.events.connected = { c in
             log("session.created \(c.session) brain=\(c.brain ?? "?") provider=\(c.provider ?? "?") decider=\(c.decider ?? "?") stt=\(c.stt ?? "?")")

@@ -204,7 +204,7 @@ def session(tmp_path, **cfg):
     return Session(Config(provider="fake:demo", decider="fake", data_dir=str(tmp_path / "data"), **cfg))
 
 
-def test_session_uses_the_target_app_before_the_reported_front_app(tmp_path):
+def test_session_uses_reported_front_app(tmp_path):
     s = session(tmp_path)
     try:
         b = s.brain()
@@ -212,8 +212,6 @@ def test_session_uses_the_target_app_before_the_reported_front_app(tmp_path):
         assert b.notes_app() is None
         s.state["frontmost_app"] = "Mail"
         assert b.notes_app() == "Mail"
-        s.target_app = "FixtureApp"  # Private mode: input goes only to the target
-        assert b.notes_app() == "FixtureApp"
     finally:
         s.tasks.close()
 

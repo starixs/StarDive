@@ -453,7 +453,38 @@ class AccountTests(unittest.TestCase):
         result = SimpleNamespace(returncode=0 if reply.get("ok") else 3, stdout=json.dumps(reply).encode())
         return patch.object(bridge.sp, "run", return_value=result)
 
-    def test_missing_or_expired_session(self):
+    @patch.object(bridge, "is_official_build", return_value=False)
+    def test_open_source_rejects_raixis_account_and_provider_ops(self, _):
+        with self.assertRaisesRegex(bridge.Failure, "开源自编译版"):
+            bridge.task_service("raixis", {})
+        for op in ("login", "logout", "whoami", "recharge", "funnel"):
+            with self.assertRaisesRegex(bridge.Failure, "开源自编译版"):
+                bridge.run({"op": op})
+        with self.assertRaisesRegex(bridge.Failure, "开源自编译版"):
+            bridge.run({"op": "memory", "provider": "raixis", "action": "read"})
+        with self.assertRaisesRegex(bridge.Failure, "开源自编译版"):
+            bridge.run({"op": "voice", "speech": "raixis", "pcm": ""})
+        with (
+            patch.dict(os.environ, STARDIVE_ISLAND_INPUT="1", STARDIVE_DESKTOP_UI="1"),
+            patch.object(bridge.threading, "Thread"),
+            self.assertRaisesRegex(bridge.Failure, "开源自编译版"),
+        ):
+            bridge.Task().run(
+                dict(
+                    op="live",
+                    provider="raixis",
+                    speech="raixis-live",
+                    mode="drive",
+                    stream="12345678-1234-1234-1234-123456789abc",
+                    scope="screen",
+                    target="pointer",
+                    pace=1,
+                    tolerance="standard",
+                )
+            )
+
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_missing_or_expired_session(self, _):
         for error, expired in [
             ("not signed in to Raixis; run `stardive login`", False),
             ("Raixis session expired; run `stardive login` again", True),
@@ -465,12 +496,14 @@ class AccountTests(unittest.TestCase):
                 with self.assertRaisesRegex(bridge.Failure, "登录"):
                     bridge.allowed_account()
 
-    def test_lookup_failure_is_not_logout(self):
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_lookup_failure_is_not_logout(self, _):
         with self.cli(ok=False, authenticated=False, error="connection timeout"):
             with self.assertRaisesRegex(bridge.Failure, "未能验证"):
                 bridge.run({"op": "whoami"})
 
-    def test_zero_balance_still_signed_in_but_cannot_submit(self):
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_zero_balance_still_signed_in_but_cannot_submit(self, _):
         with self.cli(ok=True, authenticated=True, display_name="Sample", credits=0):
             self.assertEqual(
                 bridge.run({"op": "whoami"}),
@@ -491,7 +524,8 @@ class AccountTests(unittest.TestCase):
             with self.assertRaisesRegex(bridge.Failure, "积分不足"):
                 bridge.allowed_account()
 
-    def test_funnel_persists_only_success_per_account_and_stage(self):
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_funnel_persists_only_success_per_account_and_stage(self, _):
         from freefall import raixis_auth
 
         with (
@@ -528,7 +562,8 @@ class AccountTests(unittest.TestCase):
                 if path.is_file():
                     self.assertEqual(path.read_bytes(), b"")
 
-    def test_funnel_rejects_invalid_or_changed_session(self):
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_funnel_rejects_invalid_or_changed_session(self, _):
         from freefall import raixis_auth
 
         with (
@@ -550,7 +585,8 @@ class AccountTests(unittest.TestCase):
             self.assertFalse(bridge.run(request)["ok"])
             post.assert_not_called()
 
-    def test_whoami_reads_current_debt_after_top_up(self):
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_whoami_reads_current_debt_after_top_up(self, _):
         with self.cli(ok=True, authenticated=True, credits=5, credit_debt=12):
             self.assertEqual(bridge.run({"op": "whoami"})["debt"], 12)
             with self.assertRaisesRegex(bridge.Failure, "欠费"):
@@ -560,7 +596,8 @@ class AccountTests(unittest.TestCase):
             self.assertEqual((profile["debt"], profile["credits"]), (0, 5))
             bridge.allowed_account()
 
-    def test_positive_balance(self):
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_positive_balance(self, _):
         with self.cli(ok=True, authenticated=True, display_name="Sample", credits=321):
             self.assertEqual(bridge.run({"op": "whoami"})["credits"], 321)
             bridge.allowed_account()
@@ -593,7 +630,8 @@ class AccountTests(unittest.TestCase):
         with self.assertRaisesRegex(bridge.Failure, "完整安装包"):
             bridge.run({"op": "update_apply"})
 
-    def test_login_cancel_reaches_browser_wait(self):
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_login_cancel_reaches_browser_wait(self, _):
         import io
         from freefall import raixis_auth
 
@@ -642,7 +680,8 @@ class AccountTests(unittest.TestCase):
             with self.assertRaisesRegex(bridge.Failure, "欠费"):
                 bridge.allowed_account()
 
-    def test_fractional_and_string_credits_and_debt_parsing(self):
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_fractional_and_string_credits_and_debt_parsing(self, _):
         # Fractional balance in (0, 1) must not truncate to 0 and reject user.
         with self.cli(ok=True, authenticated=True, display_name="Frac", credits=0.5, credit_debt=0):
             profile = bridge.allowed_account()
@@ -667,7 +706,8 @@ class AccountTests(unittest.TestCase):
             with self.assertRaisesRegex(bridge.Failure, "积分不足"):
                 bridge.allowed_account()
 
-    def test_voice_op_maps_provider_and_auth_401_402_to_readable_failure(self):
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_voice_op_maps_provider_and_auth_401_402_to_readable_failure(self, _):
         import base64
         from freefall.providers.base import ProviderError
         from freefall.raixis_auth import RaixisAuthError

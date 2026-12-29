@@ -19,11 +19,9 @@ import Testing
             == ["Anthropic", "OpenAI"])
         #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: "gemini-live:gemini-4-live", openAIKey: true)
             == ["Anthropic", "Google", "OpenAI"])
-        #expect(Disclosure.indicator(capture: .screen, targetApp: nil, recipients: ["OpenAI"], voiceLocal: true)
+        #expect(Disclosure.indicator(recipients: ["OpenAI"], voiceLocal: true)
             == "Sending your screen and app text to OpenAI; your voice stays on this Mac")
-        #expect(Disclosure.indicator(capture: .app, targetApp: "Safari", recipients: ["OpenAI"], active: false, voiceLocal: true)
-            == "Private: Safari only, shared with OpenAI when you ask; your voice stays on this Mac")
-        #expect(!Disclosure.indicator(capture: .screen, targetApp: nil, recipients: ["OpenAI"], voiceLocal: true).contains("voice and"))
+        #expect(!Disclosure.indicator(recipients: ["OpenAI"], voiceLocal: true).contains("voice and"))
     }
 
     @Test func localVoiceWorksWithConsentAndNamedCompanies() {
@@ -113,8 +111,7 @@ import Testing
         let text = Disclosure.firstRun(provider: ChatGPTPlan.providerName, model: nil, liveProvider: "gemini-live:gemini-4-live",
                                        liveOn: false, openAIKey: false)
         #expect(text == "StarDive sends your screen, your voice and the text of the app you are using to OpenAI, while it is running.")
-        #expect(Disclosure.menuBarTitle(capture: .screen, targetApp: nil,
-                                        recipients: Disclosure.recipients(provider: ChatGPTPlan.providerName, liveProvider: nil,
+        #expect(Disclosure.menuBarTitle(recipients: Disclosure.recipients(provider: ChatGPTPlan.providerName, liveProvider: nil,
                                                                           openAIKey: false)) == "Screen → OpenAI")
     }
 
@@ -239,39 +236,34 @@ import Testing
 
     /// Idle: frames stay with the brain on this Mac until you ask.
     @Test func idleIndicatorSaysSharedWhenYouAsk() {
-        #expect(Disclosure.menuBarTitle(capture: .screen, targetApp: nil, recipients: ["OpenAI"], active: false)
+        #expect(Disclosure.menuBarTitle(recipients: ["OpenAI"], active: false)
             == "Shared with OpenAI when you ask")
-        #expect(Disclosure.menuBarTitle(capture: .app, targetApp: "Safari", recipients: ["OpenAI", "Google"], active: false)
+        #expect(Disclosure.menuBarTitle(recipients: ["OpenAI", "Google"], active: false)
             == "Shared with OpenAI and Google when you ask")
-        #expect(Disclosure.indicator(capture: .screen, targetApp: nil, recipients: ["OpenAI"], active: false)
+        #expect(Disclosure.indicator(recipients: ["OpenAI"], active: false)
             .hasPrefix("Shared with OpenAI when you ask"))
-        #expect(!Disclosure.indicator(capture: .screen, targetApp: nil, recipients: ["OpenAI"], active: false).contains("Sending"))
-        #expect(Disclosure.menuBarTitle(capture: .app, targetApp: nil, recipients: ["OpenAI"]) == "Private: no app picked")
-        #expect(Disclosure.menuBarTitle(capture: .screen, targetApp: nil, recipients: []) == "Stays on this Mac")
+        #expect(!Disclosure.indicator(recipients: ["OpenAI"], active: false).contains("Sending"))
+        #expect(Disclosure.menuBarTitle(recipients: []) == "Stays on this Mac")
     }
 
     @Test func indicatorSaysWhatAndToWhom() {
-        #expect(Disclosure.indicator(capture: .screen, targetApp: nil, recipients: ["OpenAI"])
+        #expect(Disclosure.indicator(recipients: ["OpenAI"])
             == "Sending your screen, voice and app text to OpenAI")
-        #expect(Disclosure.indicator(capture: .app, targetApp: "Safari", recipients: ["OpenAI", "Google"])
-            == "Private: sending only Safari to OpenAI and Google")
-        #expect(Disclosure.indicator(capture: .app, targetApp: nil, recipients: ["OpenAI"]).contains("pick an app"))
-        #expect(Disclosure.indicator(capture: .screen, targetApp: nil, recipients: []) == "Your screen, voice and app text stay on this Mac")
-        #expect(Disclosure.menuBarTitle(capture: .screen, targetApp: nil, recipients: ["OpenAI", "Google"]) == "Screen → OpenAI, Google")
-        #expect(Disclosure.menuBarTitle(capture: .app, targetApp: "Safari", recipients: ["OpenAI"]) == "Safari → OpenAI")
+        #expect(Disclosure.indicator(recipients: []) == "Your screen, voice and app text stay on this Mac")
+        #expect(Disclosure.menuBarTitle(recipients: ["OpenAI", "Google"]) == "Screen → OpenAI, Google")
     }
 
-    @Test func sessionCreateCarriesCaptureAndConfirmations() throws {
+    @Test func sessionCreateCarriesConfirmations() throws {
         let d = DisplayInfo(id: 1, widthPt: 100, heightPt: 100, scale: 2, originX: 0, originY: 0)
         let screen = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
             SessionCreate(displays: [d], mode: .background, inputBackend: "ax+pid"))) as? [String: Any]
-        #expect(screen?["capture"] as? String == "screen")
+        #expect(screen?["capture"] == nil)
+        #expect(screen?["target_app"] == nil)
         #expect(screen?["confirmations"] == nil)  // default on: not sent
-        let priv = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
-            SessionCreate(displays: [d], mode: .background, inputBackend: "ax+pid", targetApp: "FixtureApp",
-                          capture: .app, confirmations: false))) as? [String: Any]
-        #expect(priv?["capture"] as? String == "app")
-        #expect(priv?["confirmations"] as? Bool == false)
+        let noConfirm = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            SessionCreate(displays: [d], mode: .background, inputBackend: "ax+pid",
+                          confirmations: false))) as? [String: Any]
+        #expect(noConfirm?["confirmations"] as? Bool == false)
     }
 
     /// Public #1250: the planner, safety check and speech-to-text a connected

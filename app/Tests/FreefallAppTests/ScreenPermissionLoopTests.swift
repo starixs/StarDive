@@ -126,7 +126,7 @@ import Testing
         #expect(starts == 1 && state.answer == nil)
     }
 
-    @Test func linkedDenialRequiresBothPermissionAndScopeReview() {
+    @Test func sharingEndedScreenRecordingRequiresPermission() {
         let state = onboardingState()
         state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
         let session = ClientSession(config: SessionConfig())
@@ -134,8 +134,6 @@ import Testing
         state.status = .connected
         state.wire(session)
         session.events.sharingEnded("screen_recording")
-        #expect(state.needsScreenPermissionHelp && state.screenCaptureRefused)
-        #expect(state.reviewDisplays && state.linkedDisplays == nil)
-        #expect(!state.canReconnectCapture(state.currentPermissions()))
+        #expect(state.needsScreenPermissionHelp && state.screenCaptureRefused && state.session == nil)
     }
 }

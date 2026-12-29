@@ -79,14 +79,13 @@ class Desktop:
 
 
 @asynccontextmanager
-async def desktop(monkeypatch, mode="drive", target_app=None, *, capabilities=(), spoken=True, platform=None):
+async def desktop(monkeypatch, mode="drive", *, capabilities=(), spoken=True, platform=None):
     d = Desktop()
     monkeypatch.setenv("SEED_REALTIME_API_KEY", "offline")
     monkeypatch.setenv("ARK_API_KEY", "offline")
     monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=d.peer))
     d.s.mode = mode
     d.s.platform = platform
-    d.s.target_app = target_app
     d.s.modes.add(mode)
     d.s.capabilities.add("draw")
     d.s.capabilities.update(capabilities)
@@ -707,10 +706,10 @@ def test_live_confirmation_outlives_the_ring_only_with_continuous_target_evidenc
 
 def test_approved_click_keeps_the_confirmation_metadata_window(monkeypatch, request):
     async def run():
-        async with desktop(monkeypatch, "drive", target_app="Canvas") as d:
+        async with desktop(monkeypatch, "drive") as d:
             s = d.s
             request.addfinalizer(s.tasks.close)
-            s.displays = {0: {}, 1: {}}
+            s.displays = {0: {}}
             s.elements.receive(
                 dict(
                     table="t1",
@@ -760,7 +759,7 @@ def test_approved_send_click_uses_only_the_continuously_checked_surface(monkeypa
     from PIL import Image, ImageDraw
 
     async def run():
-        async with desktop(monkeypatch, "drive", target_app="Canvas") as d:
+        async with desktop(monkeypatch, "drive") as d:
             d.s.elements.receive(
                 dict(
                     table="t1",
@@ -982,7 +981,7 @@ def test_inspect_ignores_animation_but_cannot_authorize_changed_pixels(monkeypat
 
 def test_pixel_batch_stops_on_denial_and_checks_send_button(monkeypatch):
     async def run():
-        async with desktop(monkeypatch, "drive", target_app="Canvas") as d:
+        async with desktop(monkeypatch, "drive") as d:
             d.s.elements.receive(
                 dict(
                     table="t1",
@@ -1006,7 +1005,7 @@ def test_pixel_batch_stops_on_denial_and_checks_send_button(monkeypatch):
 @pytest.mark.parametrize("table", ["absent", "empty", "late"])
 def test_direct_click_distinguishes_a_canvas_from_outdated_safety_data(monkeypatch, table):
     async def run():
-        async with desktop(monkeypatch, "drive", target_app="Canvas") as d:
+        async with desktop(monkeypatch, "drive") as d:
             if table != "absent":
                 d.s.elements.receive(dict(table="t0", frame_seq=int(table == "empty"), frame=[128, 96], elements=[]))
             d.call("click", view=1, line="click 20 20")
@@ -1054,7 +1053,7 @@ def test_pixel_batch_refuses_malformed_or_oversized_input_before_posting(monkeyp
 @pytest.mark.parametrize("mode", ["drive", "background"])
 def test_movement_does_not_wait_for_the_app_element_table(monkeypatch, mode):
     async def run():
-        async with desktop(monkeypatch, mode, target_app="Canvas") as d:
+        async with desktop(monkeypatch, mode) as d:
             d.s.elements.receive(dict(table="old", frame_seq=0, frame=[128, 96], elements=[]))
             d.s.elements.wait_for = AsyncMock(side_effect=AssertionError("No element table for this view"))
             lines = ["move 20 20", "move 80 60"]
@@ -1183,7 +1182,7 @@ def test_slow_native_click_checks_the_entire_view_lifetime(monkeypatch, change):
                 await d.s.receive(control("media.frame.meta", seq=seq, display=0, scale=1.0))
                 if seq % 2:
                     f = d.s.ring.newest()
-                    view = agent._encoder.encode(f, d.s.displays, private=False)
+                    view = agent._encoder.encode(f, d.s.displays)
                     agent._remember_view(type(original)(view, f, original.scope, original.focus))
             original.frame.t -= 6 if change == "expired" else 3
             d.call("slow", "cua_run_code", view=1, code="cua.click(60,250);")
@@ -1244,36 +1243,6 @@ def test_late_delivery_of_a_pre_click_capture_does_not_unlock_type(monkeypatch):
                 await until(lambda seq=seq: d.s.live._views[-1].view.seq == seq)
             assert (await d.result("input"))["ok"]
             assert [c["frame_seq"] for c in d.commands] == [1, 3]
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("extra_caps", [(), ("input.bound_type",), ("input.private_click", "input.bound_type")])
-def test_windows_seed_action_cannot_consume_a_bound_field_receipt(monkeypatch, extra_caps):
-    as_brain_host(monkeypatch, "windows")
-
-    async def run():
-        async with desktop(
-            monkeypatch,
-            "background",
-            target_app="FixtureApp",
-            platform="windows",
-            capabilities=("ax.elements", *extra_caps),
-        ) as d:
-            d.s.capture_mode = "app"
-            await d.picture(2)
-            d.ack = False
-            d.call("input", view=2, lines=["click 30 40", 'type "synthetic-text"'])
-            await until(lambda: d.commands)
-            click = d.commands[0]["cmd_id"]
-            observed = {"via": "pid-events", "text_target": "bound", "text_caret": [30, 40, 1, 12]}
-            d.s.resolve(click, {"ok": True, "at": 0.4, "observed": observed})
-            await until(lambda: d.s.live._click)
-            d.ack = True
-            d.s.media(frame(3, "blue"))
-            await d.s.receive(control("media.frame.meta", seq=3, display=0, scale=1.0, captured=0.5))
-            assert not (await d.result("input"))["ok"]
-            assert [item["line"].split()[0] for item in d.commands] == ["click"]
 
     asyncio.run(run())
 
@@ -1416,34 +1385,6 @@ def test_partial_correction_cuts_an_unfinished_batch_before_asr_final(monkeypatc
             assert [c["line"] for c in d.commands] == ["click 20 20 left", "move 10 40"]
             assert not d.sent("response.cancel")
             assert not any(v.get("interrupted") for k, v in d.messages if k == "live.activity")
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("mode", ["single", "shared", "private", "different_times"])
-def test_only_explicit_simultaneous_screen_groups_can_send_read_only_views(monkeypatch, mode):
-    async def run():
-        async with desktop(monkeypatch) as d:
-            d.s.displays = {0: {}, 1: {}}
-            if mode != "single":
-                d.s.capabilities.add("live.shared-displays")
-            if mode == "private":
-                d.s.capture_mode = "app"
-                d.s.target_app = "Private"
-            for seq, display in ((2, 1), (3, 0)):
-                stamp = 0.1 * seq if mode == "different_times" else 0.1
-                d.s.media(HEADER.pack(1, stamp, seq) + frame(seq, "green")[HEADER.size :])
-                await d.s.receive(control("media.frame.meta", seq=seq, display=display, scale=1.0))
-            images = "input_image_buffer.append"
-            await until(lambda: d.sent(images)[-1]["frame_id"] == "frame_3")
-            ids = [m["frame_id"] for m in d.sent(images)][1:]
-            assert ids == (["frame_2", "frame_3"] if mode == "shared" else ["frame_3"])
-            d.call("metadata", "inspect")
-            assert (await d.result("metadata"))["latest_view"] == 3
-            d.call("other", view=2, line="move 10 10")
-            assert not (await d.result("other"))["ok"] and not d.commands
-            d.call("current", view=3, line="move 10 10")
-            assert (await d.result("current"))["ok"]
 
     asyncio.run(run())
 
@@ -1713,7 +1654,7 @@ def test_refinement_requires_the_box_at_the_hint(monkeypatch, grid_x, center, ha
 @pytest.mark.parametrize("change", ["stable", "gap", "focus", "reverted", "expired", "stalled", "missing_meta"])
 def test_live_double_after_slow_gate_requires_continuous_proof(monkeypatch, mode, change):
     async def run():
-        async with desktop(monkeypatch, mode, target_app="Canvas") as d:
+        async with desktop(monkeypatch, mode) as d:
             original_label = d.s.label
             source = d.s.ring.newest()
 
@@ -1748,23 +1689,23 @@ def test_live_double_after_slow_gate_requires_continuous_proof(monkeypatch, mode
 
 
 @pytest.mark.parametrize(
-    "platform, mode, target, opens",
+    "platform, mode, opens",
     [
-        ("macos", "drive", None, True),
-        ("macos", "background", "Fixture", False),
-        (None, "background", None, False),
-        ("windows", "drive", None, False),
-        ("linux", "background", None, False),
+        ("macos", "drive", True),
+        ("macos", "background", True),
+        (None, "background", False),
+        ("windows", "drive", False),
+        ("linux", "background", False),
     ],
 )
-def test_seed_open_examples_match_the_session(monkeypatch, platform, mode, target, opens):
+def test_seed_open_examples_match_the_session(monkeypatch, platform, mode, opens):
     async def run():
         monkeypatch.setenv("SEED_REALTIME_API_KEY", "offline")
         monkeypatch.setenv("ARK_API_KEY", "offline")
         d = Desktop()
         try:
             monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=d.peer))
-            d.s.mode, d.s.platform, d.s.target_app = mode, platform, target
+            d.s.mode, d.s.platform = mode, platform
             d.s.modes.add(mode)
             d.s.capabilities.add("draw")
             d.peer.push("session.created")

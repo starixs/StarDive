@@ -77,7 +77,8 @@ private func makeEditionState(edition: AppEdition, seed: (UserDefaults) -> Void 
     openSource.chooseModel("OpenAI")
     #expect(openSource.provider == "OpenAI")
     openSource.chooseModel(RaixisAccount.providerName)
-    #expect(openSource.provider == RaixisAccount.providerName)
+    #expect(openSource.provider == "OpenAI")
+    #expect(!openSource.usesRaixis)
     openSource.setUseChatGPTPlan(true)
     #expect(openSource.useChatGPTPlan)
 }
@@ -118,33 +119,37 @@ private func makeEditionState(edition: AppEdition, seed: (UserDefaults) -> Void 
 }
 
 @MainActor
-@Test func sourceBuildCanLeaveASavedRaixisAccountWithoutCompletingSignIn() {
+@Test func sourceBuildMigratesLegacySavedRaixisProviderWithoutSignInPrompt() {
     let suite = "com.starixs.StarDive.edition-switch.\(UUID().uuidString)"
     let store = UserDefaults(suiteName: suite)!
     defer { store.removePersistentDomain(forName: suite) }
     store.set("raixis", forKey: "provider")
     store.set(RaixisAccount.defaultModel, forKey: "model")
     store.set(true, forKey: "doubaoLive")
-    let state = AppState(store: store)
+    let state = AppState(store: store, edition: .openSource)
     state.raixisStatus = .signedOut
     state.keyIsSaved = { _ in false }
-    let setup = OnboardingView(state: state, flow: .walked(to: .agent))
-    #expect(state.needsRaixisSignIn && !setup.primaryEnabled)
-
-    var reply: ((Int32?, Data, Data, Bool) -> Void)?
-    var cancelled = false
-    state.runRaixisCLI = { _, _, done in
-        reply = done
-        return { cancelled = true }
+    var spawnedCLI = false
+    state.runRaixisCLI = { _, _, _ in
+        spawnedCLI = true
+        return {}
     }
+
+    // Legacy saved Raixis provider is ignored in open-source builds and never prompts for Raixis sign-in.
+    #expect(!state.usesRaixis && !state.needsRaixisSignIn)
+    #expect(state.provider != RaixisAccount.providerName)
     state.signInRaixis()
+    state.refreshRaixisAccount(showError: true)
+    state.openRaixisRecharge(fallback: RaixisAccount.rechargeURL)
+    #expect(!spawnedCLI && state.raixisStatus == .signedOut)
+
+    let setup = OnboardingView(state: state, flow: .walked(to: .agent))
     state.chooseModel("Local")
-    reply?(0, Data(#"{"ok":true,"authenticated":true,"credits":42}"#.utf8), Data(), false)
-    #expect(cancelled && !state.needsRaixisSignIn && setup.primaryEnabled)
+    #expect(!state.needsRaixisSignIn && setup.primaryEnabled)
     #expect(state.brainProviderSpec == "ollama:qwen3-vl:4b-instruct")
     #expect(!state.automaticIslandVoice && state.brainAccounts.isEmpty)
     #expect(!state.brainArguments.contains("--self-test"))
-    #expect(AppState(store: store).provider == "Local")
+    #expect(AppState(store: store, edition: .openSource).provider == "Local")
 
     state.chooseModel(Doubao.name)
     #expect(!state.needsRaixisSignIn && !setup.primaryEnabled)

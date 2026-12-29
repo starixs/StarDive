@@ -27,7 +27,7 @@ def test_windows_second_field_refusal_stops_only_the_new_task(monkeypatch):
 
             first = dict(FIELD, role="field")
             second = dict(first, n=2, id="other-field", placeholder="Other field", y=40)
-            await send(ws, "ax.elements", **payload(first, second))
+            session.elements.receive(payload(first, second))
             await send(ws, "input.text.append", text=title)
             current = (await until(ws, "task.updated", state="active"))["task_id"]
             assert current != old.id
@@ -46,7 +46,7 @@ def test_windows_second_field_refusal_stops_only_the_new_task(monkeypatch):
                     commands.append((cmd["line"], cmd.get("element"), cmd["frame_seq"]))
                     if len(commands) == 1:
                         await ws.send(frame(18, "red"))
-                        await send(ws, "ax.elements", table="t1", frame_seq=18, frame=[W, H], unchanged=True)
+                        session.elements.receive(dict(table="t1", frame_seq=18, frame=[W, H], unchanged=True))
                         error = "bad_command: element takes no text"
                     else:
                         error = "bad_command: the field is read-only"

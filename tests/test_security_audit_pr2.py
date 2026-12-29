@@ -431,13 +431,6 @@ def test_qwen_direct_readonly_blocks_writable_ui_surfaces_but_allows_pure_displa
             )
             assert cmd_copy is not None
             assert await agent._dispatch_dsl(cmd_copy, frame, time.monotonic(), readonly=True) == ("ui_ok", "continue")
-
-            # 5. Read-only display topology returns read_only_display even if readonly=False.
-            agent._frame_is_readonly_display = lambda _f: True  # type: ignore[method-assign]
-            assert await agent._dispatch_dsl(cmd_choice, frame, time.monotonic(), readonly=False) == (
-                "read_only_display",
-                "blocked",
-            )
         finally:
             await agent.close()
 

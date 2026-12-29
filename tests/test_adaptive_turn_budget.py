@@ -130,25 +130,19 @@ def test_explicit_user_max_turns_caps_both_soft_and_hard_in_every_mode(turns):
 
 
 @pytest.mark.parametrize(
-    ("mode", "private", "cfg", "expected"),
+    ("mode", "cfg", "expected"),
     [
-        ("drive", False, {}, (10, 16)),
-        ("drive", True, {}, (10, 16)),
-        ("background", False, {}, (6, 10)),
-        ("background", True, {}, (6, 10)),
-        ("drive", False, {"max_turns": 7}, (7, 7)),
-        ("background", True, {"max_turns": 12}, (12, 12)),
+        ("drive", {}, (10, 16)),
+        ("background", {}, (6, 10)),
+        ("drive", {"max_turns": 7}, (7, 7)),
+        ("background", {"max_turns": 12}, (12, 12)),
     ],
 )
-def test_session_wires_soft_and_hard_turn_limits_across_modes_and_scopes(mode, private, cfg, expected):
+def test_session_wires_soft_and_hard_turn_limits_across_modes(mode, cfg, expected):
     async def run():
         s = Session(Config(provider="fake", decider="fake", **cfg))
         s.local = False
         s.mode, s.modes = mode, {"background", "drive"}
-        if private:
-            s.capture_mode = "app"
-            s.target_app = "Finder"
-        assert s.private_capture == private
         s.ring.push(Frame(b"test", 80, 60, 0))
         try:
             b = s.brain(model=FakeProvider(script='done "x"\n'))

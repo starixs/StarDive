@@ -81,7 +81,7 @@ def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
                         await client_says(s, "confirm.reply", sent, confirm_id="unrelated", approved=True)
                         assert not s.pending[key].done()
                         if decision == "scope":
-                            s.target_app = "changed"
+                            s.mode = "background"
                         if decision == "timeout":
                             s.resolve(key, None)
                         else:

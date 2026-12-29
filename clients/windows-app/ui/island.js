@@ -117,7 +117,7 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,close}){
         ()=>changeMode(mode),busy||!!recording,p.mode===mode?"selected":"");
     }
     divider();
-    item("共享范围："+(p.scope==="app"?p.label||"选择应用":"整个屏幕"),"M3 4h18v16H3zM3 9h18",()=>panel("privacy-settings"));
+    item("共享一个屏幕："+(p.target==="pointer"?"鼠标所在屏":(p.label||"选择屏幕")),"M3 4h18v16H3zM3 9h18",()=>panel("privacy-settings"));
     divider();
     if(live?.connected&&!live.muted)item("暂停聆听","M3 3l18 18M9 4a3 3 0 0 1 6 0v6M5 11a7 7 0 0 0 10 6M12 18v4",pause);
     if(card?.kind==="reply"){

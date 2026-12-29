@@ -57,7 +57,14 @@ def _run_task(req, account_data, *, service_events=None, client_stdout=None, cli
 
     with (
         tempfile.TemporaryDirectory() as home,
-        patch.dict(os.environ, HOME=home, USERPROFILE=home, STARDIVE_ISLAND_INPUT="1", STARDIVE_DESKTOP_UI="1"),
+        patch.dict(
+            os.environ,
+            HOME=home,
+            USERPROFILE=home,
+            STARDIVE_EDITION="official",
+            STARDIVE_ISLAND_INPUT="1",
+            STARDIVE_DESKTOP_UI="1",
+        ),
         patch.object(bridge.sp, "CREATE_NO_WINDOW", 0, create=True),
         patch.object(bridge, "screens", return_value=[dict(key="7,-1200,0,0,900", label="Sample", pointer=True)]),
         patch.object(bridge, "allowed_account", return_value=bridge._profile(account_data)),

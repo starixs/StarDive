@@ -226,7 +226,7 @@ extension LocalTestArchiveTests {
         send(59.82, 19200, 11)
         clock.set(59.85)
         run.event("action", detail: "click")
-        run.recordFrame(LinkedDisplayTests.frame(7))
+        run.recordFrame(LocalTestCaptureTests.sampleFrame(7))
         clock.set(60.5)
         _ = try await run.finish()
         let first = try read(run.directory, "part-0001.js")

@@ -59,7 +59,7 @@ def test_mcp_distinguishes_a_held_question_from_done(tmp_path, monkeypatch):
     async def run():
         app = App(tmp_path)
         try:
-            await app.session.create(dict(mode="background", modes=["background"], target_app="FixtureApp"))
+            await app.session.create(dict(mode="background", modes=["background"]))
             async with create_connected_server_and_client_session(build(app.session)) as mcp:
                 asked = await run_task(app, mcp, monkeypatch, "say", 1)
                 done = await run_task(app, mcp, monkeypatch, "done", 3)

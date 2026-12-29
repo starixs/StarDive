@@ -85,7 +85,6 @@ def test_readback_rejects_cross_channel_replays_and_old_answers_before_dispatch(
             await SessionBrain._dispatch(brain, NS(verb=verb), None, NS(seq=seq), assessment)
             assessment.cancel.assert_called_once()
             brain.interrupt.assert_called_once_with("readback only")
-            brain.executor.s.desktop.send.assert_called_once_with("readback_only")
 
     asyncio.run(run())
 

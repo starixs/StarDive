@@ -5,13 +5,13 @@ The StarDive server exposes 11 tools. The executable is `stardive`. Existing too
 | Tool | Use |
 |---|---|
 | `freefall_status` | Check the session, mode and selected service without asking for a frame. |
-| `freefall_observe` | Request a frame and the available element references. Requires access to the screen. |
+| `freefall_observe` | Request a frame of the shared screen. Requires access to the screen. |
 | `freefall_run_task` | Submit one request and retain its task ID. |
 | `freefall_task_status` | Read the state and outcome of that task. |
 | `freefall_wait_task` | Wait for one task with a bounded timeout. Query status before retrying. |
 | `freefall_tasks` | List tasks. The result can contain private titles. |
 | `freefall_act` | Submit command lines to the current client and its permission gates. |
-| `freefall_point` | Locate a target for an instruction. |
+| `freefall_point` | Legacy pointer-lane tool (disabled in single-screen mode; use `freefall_act` coordinates instead). |
 | `freefall_decide` | Submit structured decision questions. |
 | `freefall_stop` | Request a stop. Already executed actions cannot be undone. |
 | `freefall_set_mode` | Choose a supported mode. Real foreground input still requires app consent. |
@@ -146,7 +146,7 @@ Run `opencode --version` and edit [`~/.config/opencode/opencode.json`](https://o
 
 Run `opencode mcp list` and look for Freefall to show `connected`. On 2.6.0 the first check could show an empty list while the server was starting. Check again on the same running server. On 1.19.6 a wrong token returned HTTP 401 even though the command exited successfully.
 
-**Windows CLI, source install.** In PowerShell with the Python environment active, run `(Get-Command stardive.exe).Source`. Use that path as the first item in `command`, doubling each backslash in JSON. The MSI launcher [`stardive-brain.cmd`](clients/windows/packaging/stardive-brain.cmd) starts `serve`, so it cannot replace the CLI here. The [Windows command-line client](clients/windows/README.md) defaults to dry-run, which plans without clicking or typing. Background mode needs a named private app. The headless client cannot grant Drive consent.
+**Windows CLI, source install.** In PowerShell with the Python environment active, run `(Get-Command stardive.exe).Source`. Use that path as the first item in `command`, doubling each backslash in JSON. The MSI launcher [`stardive-brain.cmd`](clients/windows/packaging/stardive-brain.cmd) starts `serve`, so it cannot replace the CLI here. The [Windows command-line client](clients/windows/README.md) shares a single screen in Drive or Background mode. The headless client cannot grant Drive consent.
 
 ```json
 {

@@ -270,21 +270,14 @@ def test_busy_arbitration(monkeypatch, branch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    "reason,busy", [("frame_held", False), ("sharing_disabled", False), ("sharing_disabled", True)]
-)
-def test_blocked_packets_count_once_at_endpoint(monkeypatch, tmp_path, reason, busy):
+@pytest.mark.parametrize("busy", [False, True])
+def test_blocked_packets_count_once_at_endpoint(monkeypatch, tmp_path, busy):
     async def run():
         monkeypatch.setenv("HOME", str(tmp_path))
         client = Client("success")
         session = client.session
-        session.capture_mode = "app"
-        session.target_app = "Notes"
         async with live(monkeypatch, [], client=client, record_replay=True) as (a, client, mic, dial):
-            if reason == "frame_held":
-                session.note_frames_held("SECRET_BANK_WINDOW")
-            else:
-                session.target_app = None
+            session.note_frames_held("SECRET_BANK_WINDOW")
             a._busy = busy
             await mic.feed(30)
             assert not client.answers
@@ -294,7 +287,7 @@ def test_blocked_packets_count_once_at_endpoint(monkeypatch, tmp_path, reason, b
             dial.assert_not_called()
         index = read_index(a.replay.dir)
         assert sum(e["kind"] == "voice" for e in index["events"]) == 1
-        assert [e["reason"] for e in index["events"] if e["kind"] == "speech_skip"] == [reason]
+        assert [e["reason"] for e in index["events"] if e["kind"] == "speech_skip"] == ["frame_held"]
         assert "SECRET_BANK_WINDOW" not in json.dumps([index, client.answers])
 
     asyncio.run(run())

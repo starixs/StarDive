@@ -61,8 +61,6 @@ pub struct WinInput {
     display_filter: DisplayFilter,
     held: Held,
     landing: landing::Probe,
-    receiver: Option<super::receiver::Proof>,
-    private_frames: super::private_click::Tracker,
     activated: Option<super::launch::Activation>,
     // Full-screen background typing stays bound to the last successful click.
     clicked: Option<(TargetBinding, isize)>,
@@ -148,11 +146,6 @@ pub(super) fn scoped_for(h: HWND, point: Option<POINT>, display_spec: Option<&st
     on_selected_display_for(root, point, display_spec)
 }
 
-pub(super) fn selected_monitor(root: HWND, point: Option<POINT>) -> Option<(isize, [i32; 4])> {
-    let spec = std::env::var("STARDIVE_DISPLAY").ok();
-    selected_monitor_for(root, point, spec.as_deref())
-}
-
 pub(super) fn selected_monitor_for(
     root: HWND,
     point: Option<POINT>,
@@ -188,10 +181,6 @@ pub(super) fn on_selected_display_for(root: HWND, point: Option<POINT>, display_
     display_spec.is_none() || selected_monitor_for(root, point, display_spec).is_some()
 }
 
-pub(super) fn scoped(h: HWND, point: Option<POINT>) -> bool {
-    scoped_for(h, point, DisplayFilter::FromEnv.resolve().as_deref())
-}
-
 // Keep the sender in physical pixels all the way to PostMessageW. Windows
 // virtualizes mouse messages for legacy receivers. Pre-scaling the point
 // as well moves it twice on a scaled display.
@@ -219,9 +208,12 @@ fn post_background_chord(
         return Err("off_target_window".into());
     }
     if let Some(path) = probe::image_path(target.pid)
-        && let Some(refused) = winlist::refusal(&path)
+        && winlist::refusal(&path).is_some()
     {
-        return Err(format!("background_shortcut_refused: {refused}"));
+        return Err(
+            "background_shortcut_refused: background shortcuts are not supported for multi-host windows; switch to drive mode"
+                .into(),
+        );
     }
     // SAFETY: read-only thread ID queries on a verified target HWND.
     let target_tid = unsafe { GetWindowThreadProcessId(h, None) };
@@ -342,16 +334,6 @@ fn background(
     clicked: Option<isize>,
     display_spec: Option<&str>,
 ) -> Result<(&'static str, Option<Instant>), String> {
-    background_with_guard(events, target, clicked, display_spec, None)
-}
-
-fn background_with_guard(
-    events: &[PlannedEvent],
-    target: TargetBinding,
-    clicked: Option<isize>,
-    display_spec: Option<&str>,
-    before_dispatch: Option<&dyn Fn() -> Result<(), String>>,
-) -> Result<(&'static str, Option<Instant>), String> {
     // An optional, restrictive allow-list for local fixture runs. It cannot
     // authorize input, change a binding or relax the normal ownership checks.
     if let Some(allowed) = std::env::var_os("STARDIVE_BACKGROUND_LIMIT") {
@@ -384,12 +366,7 @@ fn background_with_guard(
         if !base_matches() {
             return Err("off_target_window".into());
         }
-        if let Some(guard) = before_dispatch {
-            guard()?;
-        }
-        if let Some((via, posted_at)) = super::ax::background_press(point, target, || {
-            base_matches() && before_dispatch.is_none_or(|guard| guard().is_ok())
-        })? {
+        if let Some((via, posted_at)) = super::ax::background_press(point, target, base_matches)? {
             return Ok((via, Some(posted_at)));
         }
     }
@@ -413,7 +390,6 @@ fn background_with_guard(
     } else {
         background::messages(events)?
     };
-    let mut checked = false;
     let mut posted_at = None;
     for m in msgs {
         super::interrupt::check()?;
@@ -431,17 +407,6 @@ fn background_with_guard(
                     return Err("off_target_window".into());
                 }
                 let lp = message_point(h, screen, true)?;
-                if !checked && let Some(guard) = before_dispatch {
-                    guard()?;
-                    // SAFETY: re-confirm the exact receiver right before PostMessageW.
-                    if unsafe { WindowFromPoint(screen) } != h
-                        || !owned_by(h, target)
-                        || (clicked.is_some() && !scoped_for(h, Some(screen), display_spec))
-                    {
-                        return Err("off_target_window".into());
-                    }
-                    checked = true;
-                }
                 posted_at = Some(post(target, h, msg, wparam, lp)?);
             }
             Msg::Wheel { msg, x, y, delta } => {
@@ -1087,61 +1052,12 @@ impl WinInput {
 }
 
 impl Input for WinInput {
-    fn supports_private_click(&self) -> bool {
-        true
-    }
-
-    fn observe_private_frame(&mut self, target: TargetBinding, region: [f64; 4], seq: u32) {
-        self.private_frames.observe(target, region, seq);
-    }
-
-    fn reset_private_frames(&mut self) {
-        self.private_frames.reset();
-    }
-
-    fn post_native_background(
-        &mut self,
-        events: &[PlannedEvent],
-        target: TargetBinding,
-    ) -> Result<&'static str, String> {
-        self.posted_at = None;
-        self.private_frames.reset();
-        // Like guarded_click, hit-test the real receiver and keep its dispatch time.
-        let display_spec = self.display_filter.resolve();
-        let (via, posted_at) = background(events, target, None, display_spec.as_deref())?;
-        self.posted_at = posted_at;
-        Ok(via)
-    }
-
-    fn guarded_click(
-        &mut self,
-        events: &[PlannedEvent],
-        target: TargetBinding,
-        source: u32,
-        latest: u32,
-    ) -> Result<&'static str, String> {
-        self.posted_at = None;
-        let verified = self.private_frames.verify(events, target, source, latest)?;
-        let recheck = || verified.recheck();
-        let display_spec = self.display_filter.resolve();
-        let (via, posted_at) = background_with_guard(
-            events,
-            target,
-            Some(verified.receiver_id()),
-            display_spec.as_deref(),
-            Some(&recheck),
-        )?;
-        self.posted_at = posted_at;
-        Ok(via)
-    }
-
     fn supports_open_app(&self) -> bool {
         self.desktop || std::env::var("STARDIVE_DESKTOP_UI").as_deref() == Ok("1")
     }
 
     fn open_app(&mut self, name: &str) -> Result<(), String> {
         self.posted_at = None;
-        self.private_frames.reset();
         self.activated = None;
         let display_spec = self.display_filter.resolve();
         self.activated = super::launch::activate(name, self.supports_open_app(), display_spec.as_deref())?;
@@ -1150,31 +1066,6 @@ impl Input for WinInput {
 
     fn open_state(&self) -> &'static str {
         self.activated.as_ref().map_or("unknown", |a| a.state())
-    }
-
-    fn supports_guarded_keys(&self) -> bool {
-        true
-    }
-
-    fn observe_receiver(&mut self, target: TargetBinding, region: [f64; 4]) {
-        self.receiver = super::receiver::Proof::read(target, region);
-    }
-
-    fn guarded_arrow(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
-        self.posted_at = None;
-        self.private_frames.reset();
-        let proof = self.receiver.take().ok_or("focus_unverified")?;
-        let [PlannedEvent::KeyDown { key: down }, PlannedEvent::KeyUp { key: up }] = events else {
-            return Err("stale_target".into());
-        };
-        if down != up || !matches!(down.as_str(), "up" | "down" | "left" | "right") {
-            return Err("stale_target".into());
-        }
-        let id = proof.verify(target).ok_or("focus_unverified")?;
-        let display_spec = self.display_filter.resolve();
-        let (via, posted_at) = background(events, target, Some(id), display_spec.as_deref())?;
-        self.posted_at = posted_at;
-        Ok(via)
     }
 
     fn screen_background(&self) -> bool {
@@ -1191,12 +1082,13 @@ impl Input for WinInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
-        if let (Mode::Background, Some(target)) = (mode, target) {
-            return self.post_native_background(events, target);
-        }
         self.posted_at = None;
-        // A background message can change the target without moving the physical pointer.
-        self.private_frames.reset();
+        if let (Mode::Background, Some(target)) = (mode, target) {
+            let display_spec = self.display_filter.resolve();
+            let (via, posted_at) = background(events, target, None, display_spec.as_deref())?;
+            self.posted_at = posted_at;
+            return Ok(via);
+        }
         match mode {
             Mode::Background => {
                 let display_spec = self.display_filter.resolve();
@@ -1282,14 +1174,12 @@ type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> V
 impl WinInput {
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
         self.posted_at = None;
-        self.private_frames.reset();
         if super::interrupt::token_stopped() {
             // The independent release path owns the accepted records.
             let names = self.held.names();
             self.held.clear();
             self.held_layout = Default::default();
             self.clicked = None;
-            self.receiver = None;
             return Ok(names);
         }
         if self.held.is_empty() {

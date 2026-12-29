@@ -688,37 +688,6 @@ private func tempLogStore(_ prefix: String) throws -> (URL, ClientLogStore) {
         #expect(!postedControlDown, "no new keyDown may ever be posted after .killAll")
     }
 
-    @Test func boundSnapshotIsThreadSafeAcrossConcurrentUpdates() {
-        var cfg = SessionConfig()
-        cfg.mode = .background
-        cfg.captureEnabled = false
-        cfg.inputTap = false
-        let s = ClientSession(config: cfg)
-        let id1 = ProcessIdentity(pid: 1001, startSec: 10, startUsec: 0)
-        let id2 = ProcessIdentity(pid: 1002, startSec: 20, startUsec: 0)
-        let cap1 = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { _ in }
-        cap1.bound = id1
-        let cap2 = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { _ in }
-        cap2.bound = id2
-
-        let group = DispatchGroup()
-        for i in 0..<40 {
-            group.enter()
-            DispatchQueue.global().async {
-                if i.isMultiple(of: 2) {
-                    s.capturer = (i % 4 == 0) ? cap1 : cap2
-                } else {
-                    _ = s.boundSnapshot
-                }
-                group.leave()
-            }
-        }
-        group.wait()
-        s.capturer = cap2
-        #expect(s.boundSnapshot == id2)
-        s.close()
-    }
-
     // MARK: - 5. InputTap disable telemetry
 
     @Test func userInputTapRecordsDisableReasonsCountsAndLogs() throws {

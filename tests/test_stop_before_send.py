@@ -471,6 +471,7 @@ class LabelSession:
     """The parts of server.session.Session that WireSink.execute uses. The
     label update is the sink's last await before it posts the line."""
 
+    owner = False
     private_click_negotiated = False
 
     def __init__(self, brain_ref, on_label=None):
