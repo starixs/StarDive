@@ -995,9 +995,6 @@ pub fn match_risk_key_chord(keys: &[String], held: &[String]) -> Option<&'static
     if has("shift") && has("forwarddelete") {
         return Some("Shift+Delete");
     }
-    if has("option") && has("f4") {
-        return Some("Alt+F4");
-    }
     None
 }
 
@@ -1253,7 +1250,8 @@ mod tests {
             match_risk_key_chord(&["shift".into(), "delete".into()], &[]),
             Some("Shift+Delete")
         );
-        assert_eq!(match_risk_key_chord(&["alt".into(), "f4".into()], &[]), Some("Alt+F4"));
+        // Ordinary close chord Alt+F4 does not trigger destructive Gate 4 review (1:1 with macOS Cmd+Q/Cmd+W).
+        assert_eq!(match_risk_key_chord(&["alt".into(), "f4".into()], &[]), None);
         assert_eq!(match_risk_key_chord(&["ctrl".into(), "c".into()], &[]), None);
 
         // Timeout on non-sensitive click allows; timeout on sensitive click fails closed.

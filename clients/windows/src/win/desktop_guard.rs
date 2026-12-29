@@ -3,11 +3,12 @@
 //!
 //! Aligned 1:1 with macOS `SecureFieldMask` + `Capture.swift` + PR #699
 //! (`TransientFocusPolicy` / `Executor.waitFrontmost`):
-//! - Confirmed restrictions (`Desktop`, `Elevated` including `SecurityPrompt`
-//!   and `ERROR_ACCESS_DENIED`, or `Monitor`) latch an immediate emergency stop.
-//! - Unverified / transient empty foreground (`Unknown`) never tears down a
-//!   live voice session: capture and outbound transport hold video frames
-//!   without latching stop, and OS input dispatch fails closed per step.
+//! - Confirmed desktop/hook loss (`Desktop`, `Monitor`) latches an immediate emergency stop.
+//! - Elevated foreground windows (`Elevated`, including `SecurityPrompt` and
+//!   `ERROR_ACCESS_DENIED`) and transient empty foreground (`Unknown`) never tear down a
+//!   live voice session: capture and outbound transport hold video frames without
+//!   latching stop, and OS input dispatch fails closed per step (`post_permission_denied`
+//!   for `Elevated`, `focus_unverified` for `Unknown`, 1:1 with macOS `securityPrompt`).
 use std::mem::size_of_val;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -58,6 +59,7 @@ pub enum CaptureVerdict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DispatchBlock {
     Stopped(Reason),
+    ElevatedForeground,
     TransientUnknown,
 }
 
@@ -244,9 +246,10 @@ impl State {
         };
         match sample {
             Ok(()) => {}
-            // Confirmed restrictions always latch immediately; passive Unknown
-            // never latches a session teardown (1:1 with macOS SecureFieldMask).
-            Err(Reason::Unknown) if !latch_unknown => {}
+            // Desktop loss and hook loss always latch immediately; passive Unknown
+            // and Elevated foreground windows never latch a permanent session teardown
+            // (1:1 with macOS SecureFieldMask + securityPrompt step refusal).
+            Err(Reason::Unknown | Reason::Elevated) if !latch_unknown => {}
             Err(reason) => self.stopped = Some(reason),
         }
         sample
@@ -343,24 +346,24 @@ impl DesktopGuard {
         self.observe(false)
     }
 
-    /// Session-liveness check: only confirmed restrictions (`Desktop`, `Elevated`,
-    /// `Monitor`) terminate the live session; `Unknown` keeps the session alive
-    /// while frames are held (1:1 with macOS `SecureFieldMask`).
+    /// Session-liveness check: only confirmed desktop/hook loss (`Desktop`,
+    /// `Monitor`) terminates the live session; `Unknown` and `Elevated` keep
+    /// the session alive while frames are held (1:1 with macOS `SecureFieldMask`).
     pub fn session_ok(&self) -> Sample {
         match self.poll() {
             Ok(()) => Ok(()),
-            Err(Reason::Unknown) if self.reason().is_none() => Ok(()),
+            Err(Reason::Unknown | Reason::Elevated) if self.reason().is_none() => Ok(()),
             Err(reason) => Err(reason),
         }
     }
 
     /// Screen-capture verdict (1:1 with macOS `SecureFieldMask` + `Capture.swift`):
-    /// holds frames while foreground privilege is `Unknown`, stops immediately on
-    /// confirmed restrictions.
+    /// holds frames while foreground privilege is `Unknown` or `Elevated`, stops
+    /// immediately on `Desktop` or `Monitor`.
     pub fn capture_verdict(&self) -> CaptureVerdict {
         match self.poll() {
             Ok(()) => CaptureVerdict::Allow,
-            Err(Reason::Unknown) if self.reason().is_none() => CaptureVerdict::Hold,
+            Err(Reason::Unknown | Reason::Elevated) if self.reason().is_none() => CaptureVerdict::Hold,
             Err(reason) => CaptureVerdict::Stop(reason),
         }
     }
@@ -377,12 +380,15 @@ impl DesktopGuard {
     }
 
     /// Execution-boundary check for OS input / UIA actions:
-    /// - Confirmed restriction -> `Stopped(reason)` (session stop).
-    /// - `Unknown` -> immediate fail-closed single-step refusal (`TransientUnknown`)
+    /// - Confirmed desktop/hook loss -> `Stopped(reason)` (session stop).
+    /// - `Elevated` -> single-step refusal (`ElevatedForeground` -> `post_permission_denied`)
+    ///   without posting input and without killing the live voice session.
+    /// - `Unknown` -> single-step refusal (`TransientUnknown` -> `focus_unverified`)
     ///   without posting input and without killing the live voice session.
     pub fn dispatch_ok(&self) -> Result<(), DispatchBlock> {
         match self.poll() {
             Ok(()) => Ok(()),
+            Err(Reason::Elevated) if self.reason().is_none() => Err(DispatchBlock::ElevatedForeground),
             Err(Reason::Unknown) if self.reason().is_none() => Err(DispatchBlock::TransientUnknown),
             Err(reason) => Err(DispatchBlock::Stopped(reason)),
         }
@@ -422,21 +428,21 @@ pub fn check_active_session() -> Result<(), String> {
     Ok(())
 }
 
-/// Session-level check: keeps the live session alive on `Unknown` while frames
-/// are held; stops immediately on confirmed `Desktop`, `Elevated`, or `Monitor`.
+/// Session-level check: keeps the live session alive on `Unknown` and `Elevated`
+/// while frames are held; stops immediately on `Desktop` or `Monitor`.
 pub fn require_session() -> Result<(), String> {
     let guard = CURRENT.lock().map_err(|_| Reason::Monitor.message())?.clone();
     match guard {
         Some(guard) => guard.session_ok().map_err(|r| r.message().to_owned()),
         None => match probe() {
-            Ok(()) | Err(Reason::Unknown) => Ok(()),
+            Ok(()) | Err(Reason::Unknown | Reason::Elevated) => Ok(()),
             Err(reason) => Err(reason.message().to_owned()),
         },
     }
 }
 
-/// Screen-capture verdict: allows ordinary windows, holds frames while `Unknown`,
-/// and stops immediately on confirmed restrictions.
+/// Screen-capture verdict: allows ordinary windows, holds frames while `Unknown`
+/// or `Elevated`, and stops immediately on `Desktop` or `Monitor`.
 pub fn capture_verdict() -> CaptureVerdict {
     let Ok(guard) = CURRENT.lock().map(|g| g.clone()) else {
         return CaptureVerdict::Stop(Reason::Monitor);
@@ -445,7 +451,7 @@ pub fn capture_verdict() -> CaptureVerdict {
         Some(guard) => guard.capture_verdict(),
         None => match probe() {
             Ok(()) => CaptureVerdict::Allow,
-            Err(Reason::Unknown) => CaptureVerdict::Hold,
+            Err(Reason::Unknown | Reason::Elevated) => CaptureVerdict::Hold,
             Err(reason) => CaptureVerdict::Stop(reason),
         },
     }
@@ -461,17 +467,19 @@ pub fn media_verdict() -> MediaGuardVerdict {
 }
 
 /// Execution-boundary guard for native input / UIA actions: fail-closed with
-/// single-step `"focus_unverified"` refusal on `Unknown` (never kills live voice),
-/// immediate stop on confirmed restrictions.
+/// single-step `"post_permission_denied"` on `Elevated` and `"focus_unverified"`
+/// on `Unknown` (never kills live voice), immediate stop on `Desktop` or `Monitor`.
 pub fn require_dispatch() -> Result<(), String> {
     let guard = CURRENT.lock().map_err(|_| Reason::Monitor.message())?.clone();
     match guard {
         Some(guard) => guard.dispatch_ok().map_err(|block| match block {
             DispatchBlock::Stopped(reason) => reason.message().to_owned(),
+            DispatchBlock::ElevatedForeground => "post_permission_denied".to_owned(),
             DispatchBlock::TransientUnknown => "focus_unverified".to_owned(),
         }),
         None => match probe() {
             Ok(()) => Ok(()),
+            Err(Reason::Elevated) => Err("post_permission_denied".to_owned()),
             Err(Reason::Unknown) => Err("focus_unverified".to_owned()),
             Err(reason) => Err(reason.message().to_owned()),
         },
@@ -553,11 +561,11 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let guard = DesktopGuard {
                 emergency: Some(Arc::new(move || tx.send(()).unwrap())),
-                sample: || Err(Reason::Elevated),
+                sample: || Err(Reason::Desktop),
                 ..DesktopGuard::new()
             };
             match source {
-                "writer" => assert_eq!(guard.check(), Err(Reason::Elevated)),
+                "writer" => assert_eq!(guard.check(), Err(Reason::Desktop)),
                 "switch" => guard.stop(Reason::Desktop),
                 "timer" => guard.tick(),
                 "stall" => {
@@ -574,27 +582,22 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_desktop_or_elevated_stops_immediately_without_grace() {
-        for (reason, sample_fn) in [
-            (Reason::Desktop, (|| Err(Reason::Desktop)) as fn() -> Sample),
-            (Reason::Elevated, (|| Err(Reason::Elevated)) as fn() -> Sample),
-        ] {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let guard = DesktopGuard {
-                emergency: Some(Arc::new(move || tx.send(()).unwrap())),
-                sample: sample_fn,
-                ..DesktopGuard::new()
-            };
-            assert_eq!(guard.session_ok(), Err(reason));
-            assert_eq!(guard.capture_verdict(), CaptureVerdict::Stop(reason));
-            assert_eq!(guard.media_verdict(), MediaGuardVerdict::Deny);
-            assert_eq!(guard.dispatch_ok(), Err(DispatchBlock::Stopped(reason)));
-            assert_eq!(guard.reason(), Some(reason));
-            assert!(
-                rx.try_recv().is_ok(),
-                "{reason:?} must trigger emergency stop immediately"
-            );
-        }
+    fn confirmed_desktop_stops_immediately_without_grace() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = DesktopGuard {
+            emergency: Some(Arc::new(move || tx.send(()).unwrap())),
+            sample: || Err(Reason::Desktop),
+            ..DesktopGuard::new()
+        };
+        assert_eq!(guard.session_ok(), Err(Reason::Desktop));
+        assert_eq!(guard.capture_verdict(), CaptureVerdict::Stop(Reason::Desktop));
+        assert_eq!(guard.media_verdict(), MediaGuardVerdict::Deny);
+        assert_eq!(guard.dispatch_ok(), Err(DispatchBlock::Stopped(Reason::Desktop)));
+        assert_eq!(guard.reason(), Some(Reason::Desktop));
+        assert!(
+            rx.try_recv().is_ok(),
+            "Desktop loss must trigger emergency stop immediately"
+        );
     }
 
     #[test]
@@ -609,5 +612,24 @@ mod tests {
             let fresh = DesktopGuard::simulated();
             assert!(fresh.check().is_ok());
         }
+    }
+
+    #[test]
+    fn tdd_elevated_foreground_refuses_step_without_latching_session_kill() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = DesktopGuard {
+            emergency: Some(Arc::new(move || tx.send(()).unwrap())),
+            sample: || Err(Reason::Elevated),
+            ..DesktopGuard::new()
+        };
+        assert_eq!(guard.session_ok(), Ok(()));
+        assert_eq!(guard.capture_verdict(), CaptureVerdict::Hold);
+        assert_eq!(guard.media_verdict(), MediaGuardVerdict::HoldVideo);
+        assert_eq!(guard.dispatch_ok(), Err(DispatchBlock::ElevatedForeground));
+        assert_eq!(guard.reason(), None);
+        assert!(
+            rx.try_recv().is_err(),
+            "elevated foreground must never latch permanent session kill"
+        );
     }
 }

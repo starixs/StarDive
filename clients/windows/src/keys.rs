@@ -267,8 +267,11 @@ pub struct TypingWatch<'a> {
     pub modifiers: &'a dyn Fn(&Held) -> Result<(), String>,
     /// The window in front now.
     pub front: &'a dyn Fn() -> isize,
-    /// Private mode: whether that window is the bound app's (always true otherwise).
+    /// Bound target mode: whether that window is the bound app's.
     pub on_target: &'a dyn Fn(isize) -> bool,
+    /// Whether foreground HWND changes mid-line abort typing (true only for bound-target mode;
+    /// false in full-screen single-screen Drive so IME popups/candidate windows never abort typing).
+    enforce_window_lock: bool,
     input_at_start: u64,
     window: Option<isize>,
 }
@@ -281,11 +284,22 @@ impl<'a> TypingWatch<'a> {
         front: &'a dyn Fn() -> isize,
         on_target: &'a dyn Fn(isize) -> bool,
     ) -> Self {
+        Self::with_window_lock(user_input, modifiers, front, on_target, true)
+    }
+
+    pub fn with_window_lock(
+        user_input: &'a dyn Fn() -> u64,
+        modifiers: &'a dyn Fn(&Held) -> Result<(), String>,
+        front: &'a dyn Fn() -> isize,
+        on_target: &'a dyn Fn(isize) -> bool,
+        enforce_window_lock: bool,
+    ) -> Self {
         TypingWatch {
             user_input,
             modifiers,
             front,
             on_target,
+            enforce_window_lock,
             input_at_start: user_input(),
             window: None,
         }
@@ -303,16 +317,18 @@ impl<'a> TypingWatch<'a> {
             return Err("interrupted: user input while typing".into());
         }
         (self.modifiers)(held)?;
-        let now = (self.front)();
-        if !(self.on_target)(now) {
-            return Err("off_target_window: the foreground window is outside the shared screen".into());
-        }
-        match self.window {
-            None => self.window = Some(now),
-            Some(w) if w != now => {
-                return Err("off_target_window: another window came to the front while typing".into());
+        if self.enforce_window_lock {
+            let now = (self.front)();
+            if !(self.on_target)(now) {
+                return Err("off_target_window: the foreground window is outside the shared screen".into());
             }
-            Some(_) => {}
+            match self.window {
+                None => self.window = Some(now),
+                Some(w) if w != now => {
+                    return Err("off_target_window: another window came to the front while typing".into());
+                }
+                Some(_) => {}
+            }
         }
         Ok(())
     }
@@ -373,7 +389,7 @@ pub const EXTRA_INFO: usize = freefall_client_core::safety::EVENT_TAG as usize;
 /// ([`held_vks`]) and are left out.
 pub fn modifier_guard(is_down: &dyn Fn(u16) -> bool, agent_holds: &[u16]) -> Result<(), String> {
     if MODIFIER_VKS.iter().any(|vk| !agent_holds.contains(vk) && is_down(*vk)) {
-        return Err("bad_command: release Shift, Ctrl, Alt and Win before StarDive types".into());
+        return Err("user_modifier_held: release Shift, Ctrl, Alt and Win before StarDive types".into());
     }
     Ok(())
 }
@@ -956,7 +972,11 @@ mod tests {
     #[test]
     fn modifier_guard_refuses_while_the_user_holds_one() {
         assert!(modifier_guard(&|_| false, &[]).is_ok());
-        assert!(modifier_guard(&|vk| vk == 0xA2, &[]).is_err(), "left ctrl held");
+        let err = modifier_guard(&|vk| vk == 0xA2, &[]).unwrap_err();
+        assert!(
+            err.starts_with("user_modifier_held:"),
+            "expected user_modifier_held code, got {err}"
+        );
         assert!(modifier_guard(&|vk| vk == 0xA3, &[]).is_err(), "right ctrl held");
         assert!(modifier_guard(&|vk| vk == 0x5C, &[]).is_err(), "right win held");
         assert!(

@@ -128,8 +128,9 @@ impl InputArbiter {
                     UserEventKind::PointerMove { x, y } => (x, y),
                     _ => (0, 0),
                 };
-                let assistive = self.tolerance == PointerTolerance::Assistive && e.kind != UserEventKind::MouseMove;
-                let window = if assistive { 0.5 } else { 0.25 };
+                let is_assistive = self.tolerance == PointerTolerance::Assistive;
+                let has_coords = matches!(e.kind, UserEventKind::PointerMove { .. });
+                let window = if is_assistive { 0.5 } else { 0.25 };
                 let count = if self.tolerance == PointerTolerance::Sensitive {
                     2
                 } else {
@@ -139,7 +140,7 @@ impl InputArbiter {
                 self.moves.push((e.t, x, y));
                 let (_, ax, ay) = self.moves[0];
                 let travel = (x as f64 - ax as f64).hypot(y as f64 - ay as f64);
-                if self.moves.len() >= count && (!assistive || travel >= 48.0) {
+                if self.moves.len() >= count && (!(is_assistive && has_coords) || travel >= 48.0) {
                     Decision::Interrupt
                 } else {
                     Decision::Ignore
@@ -177,11 +178,7 @@ pub fn check_mode(session_mode: Mode, cmd_mode: Option<Mode>, bound: bool) -> Re
     if let Some(m) = cmd_mode
         && m != session_mode
     {
-        return Err(format!(
-            "bad_command: mode {} in a {} session",
-            m.as_str(),
-            session_mode.as_str()
-        ));
+        return Err("mode_unavailable".into());
     }
     match session_mode {
         Mode::Background if !bound => Err("no_target_app".into()),
@@ -263,7 +260,10 @@ mod tests {
     #[test]
     fn modes_gate_commands() {
         assert!(check_mode(Mode::Drive, Some(Mode::Drive), false).is_ok());
-        assert!(check_mode(Mode::Drive, Some(Mode::Background), true).is_err());
+        assert_eq!(
+            check_mode(Mode::Drive, Some(Mode::Background), true),
+            Err("mode_unavailable".into())
+        );
         assert_eq!(check_mode(Mode::Background, None, false), Err("no_target_app".into()));
         assert!(check_mode(Mode::Background, Some(Mode::Background), true).is_ok());
         assert!(check_mode(Mode::Drive, None, false).is_ok());

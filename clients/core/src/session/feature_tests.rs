@@ -140,7 +140,7 @@ fn emergency_revokes_local_card_before_worker_cleanup() {
 
 #[test]
 fn local_gate_only_releases_the_exact_approved_action_once() {
-    for line in ["click 10 20", "click 100 40", "press alt+f4"] {
+    for line in ["click 10 20", "click 100 40", "press shift+delete"] {
         for case in [
             "accept",
             "deny",
@@ -1285,7 +1285,6 @@ fn dialogue_consent_rejects_process_switch_ax_mutation_takeover_and_wrong_token(
         "unseen_high_risk_after_timeout",
         "physical_takeover",
         "coord_shifted",
-        "confirm_handoff_still_set",
         "readonly_mode",
     ] {
         let initial_ax = if case == "unseen_high_risk_after_timeout" {
@@ -1338,7 +1337,6 @@ fn dialogue_consent_rejects_process_switch_ax_mutation_takeover_and_wrong_token(
                 c.final_gate.record_interrupt_with_takeover(5.0, false, true);
             }
             "coord_shifted" => retry.line = "click 550 550".into(),
-            "confirm_handoff_still_set" => retry.confirm_handoff = Some(true),
             "readonly_mode" => retry.readonly_mode = Some(true),
             _ => unreachable!(),
         }

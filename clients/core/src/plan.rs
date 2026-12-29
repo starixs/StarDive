@@ -115,12 +115,54 @@ fn button_name(b: Button) -> &'static str {
     }
 }
 
+/// Canonicalize cross-platform key aliases (`ctrl` -> `control`, `alt`/`opt` -> `option`,
+/// `win`/`command`/`super`/`meta` -> `cmd`, `enter`/`ret` -> `return`, `esc` -> `escape`,
+/// `backspace`/`bksp` -> `delete`, `del` -> `forwarddelete`).
+pub fn canonical_plan_key(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "command" | "meta" | "super" | "win" | "windows" | "leftcmd" | "leftwindows" => "cmd".into(),
+        "rightcmd" | "rightcommand" | "rightwindows" => "rightcmd".into(),
+        "ctrl" | "ctl" | "leftctrl" | "leftcontrol" => "control".into(),
+        "rightctrl" | "rightcontrol" => "rightcontrol".into(),
+        "alt" | "opt" | "leftalt" | "leftoption" => "option".into(),
+        "rightalt" | "rightoption" => "rightoption".into(),
+        "leftshift" => "shift".into(),
+        "rightshift" => "rightshift".into(),
+        "enter" | "ret" => "return".into(),
+        "esc" => "escape".into(),
+        "backspace" | "bksp" => "delete".into(),
+        "del" => "forwarddelete".into(),
+        "pgup" => "pageup".into(),
+        "pgdn" => "pagedown".into(),
+        "arrow_left" | "leftarrow" => "left".into(),
+        "arrow_right" | "rightarrow" => "right".into(),
+        "arrow_up" | "uparrow" => "up".into(),
+        "arrow_down" | "downarrow" => "down".into(),
+        other => other.to_string(),
+    }
+}
+
+fn is_modifier_key(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "cmd" | "rightcmd" | "shift" | "rightshift" | "option" | "rightoption" | "control" | "rightcontrol" | "fn"
+    )
+}
+
 impl Held {
     /// One event that went out (all of its OS records were accepted).
     pub fn apply(&mut self, e: &PlannedEvent) {
         match e {
-            PlannedEvent::KeyDown { key } if !self.keys.contains(key) => self.keys.push(key.clone()),
-            PlannedEvent::KeyUp { key } => self.keys.retain(|k| k != key),
+            PlannedEvent::KeyDown { key } => {
+                let k = canonical_plan_key(key);
+                if !self.keys.contains(&k) {
+                    self.keys.push(k);
+                }
+            }
+            PlannedEvent::KeyUp { key } => {
+                let k = canonical_plan_key(key);
+                self.keys.retain(|held| held != &k);
+            }
             PlannedEvent::MouseMove { x, y } => self.pointer = Some((*x, *y)),
             PlannedEvent::MouseDown { button } if !self.buttons.contains(button) => {
                 if self.buttons.is_empty() {
@@ -204,12 +246,24 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
         Line::Move { x, y } => vec![at(*x, *y)?],
         Line::Click { x, y, button, count } => std::iter::once(at(*x, *y)?).chain(click(*button, *count)).collect(),
         Line::Double { x, y } => std::iter::once(at(*x, *y)?).chain(click(Button::Left, 2)).collect(),
-        Line::Drag { x1, y1, x2, y2 } => vec![
-            at(*x1, *y1)?,
-            MouseDown { button: Button::Left },
-            at(*x2, *y2)?,
-            MouseUp { button: Button::Left },
-        ],
+        Line::Drag { x1, y1, x2, y2 } => {
+            let (sx, sy) = map.to_global(*x1, *y1)?;
+            let (ex, ey) = map.to_global(*x2, *y2)?;
+            let mut out = Vec::with_capacity(20);
+            out.push(MouseMove { x: sx, y: sy });
+            out.push(MouseDown { button: Button::Left });
+            out.push(Sleep { ms: 50 });
+            for step in 1..=8 {
+                let t = f64::from(step) / 8.0;
+                out.push(MouseMove {
+                    x: sx + (ex - sx) * t,
+                    y: sy + (ey - sy) * t,
+                });
+                out.push(Sleep { ms: 12 });
+            }
+            out.push(MouseUp { button: Button::Left });
+            out
+        }
         Line::Scroll { x, y, dx, dy } => vec![
             at(*x, *y)?,
             Scroll {
@@ -218,20 +272,39 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
             },
         ],
         Line::Type { text } => vec![Unicode { text: text.clone() }],
-        Line::Press { keys } => keys
-            .iter()
-            .map(|k| KeyDown { key: k.clone() })
-            .chain(keys.iter().rev().map(|k| KeyUp { key: k.clone() }))
-            .collect(),
+        Line::Press { keys } => {
+            let norm: Vec<String> = keys.iter().map(|k| canonical_plan_key(k)).collect();
+            let (mods, primaries): (Vec<String>, Vec<String>) = norm.iter().cloned().partition(|k| is_modifier_key(k));
+            if primaries.is_empty() {
+                norm.iter()
+                    .map(|k| KeyDown { key: k.clone() })
+                    .chain(norm.iter().rev().map(|k| KeyUp { key: k.clone() }))
+                    .collect()
+            } else {
+                mods.iter()
+                    .map(|k| KeyDown { key: k.clone() })
+                    .chain(
+                        primaries
+                            .iter()
+                            .flat_map(|k| [KeyDown { key: k.clone() }, KeyUp { key: k.clone() }]),
+                    )
+                    .chain(mods.iter().rev().map(|k| KeyUp { key: k.clone() }))
+                    .collect()
+            }
+        }
         Line::Hold { key } => vec![match mouse_button(key) {
             Some(button) => MouseDown { button },
-            None => KeyDown { key: key.clone() },
+            None => KeyDown {
+                key: canonical_plan_key(key),
+            },
         }],
         // `release all` lets go of what the input backend holds (session).
         Line::Release { key } if key == "all" => vec![],
         Line::Release { key } => vec![match mouse_button(key) {
             Some(button) => MouseUp { button },
-            None => KeyUp { key: key.clone() },
+            None => KeyUp {
+                key: canonical_plan_key(key),
+            },
         }],
         Line::Wait { ms } => vec![Sleep { ms: *ms }],
         Line::PressElement { .. }
@@ -368,5 +441,43 @@ mod tests {
         assert_eq!(h.keys(), ["shift"]);
         h.clear();
         assert!(h.is_empty() && h.release_events().is_empty());
+    }
+
+    #[test]
+    fn tdd_drag_interpolates_8_steps_and_press_orders_modifiers_first_and_normalizes_aliases() {
+        let drag = plan(&parse("drag 0 0 80 0").unwrap(), &MAP).unwrap();
+        let sleeps: Vec<u64> = drag
+            .iter()
+            .filter_map(|e| match e {
+                PlannedEvent::Sleep { ms } => Some(*ms),
+                _ => None,
+            })
+            .collect();
+        // 50 ms settle after mouse_down + 8 interpolated move steps of 12 ms each.
+        assert_eq!(sleeps, vec![50, 12, 12, 12, 12, 12, 12, 12, 12]);
+        let moves: Vec<(f64, f64)> = drag
+            .iter()
+            .filter_map(|e| match e {
+                PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moves.len(), 9, "start move + 8 interpolated drag moves");
+
+        // `press t+ctrl` normalizes `ctrl` -> `control` and orders modifier before primary key.
+        let chord = plan(&parse("press t+ctrl").unwrap(), &MAP).unwrap();
+        assert_eq!(
+            chord.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["key_down control", "key_down t", "key_up t", "key_up control"]
+        );
+
+        // `hold ctrl` normalizes to `control` so `release control` leaves zero stuck keys.
+        let mut h = Held::default();
+        for line in ["hold ctrl", "release control"] {
+            for e in plan(&parse(line).unwrap(), &MAP).unwrap() {
+                h.apply(&e);
+            }
+        }
+        assert!(h.is_empty(), "normalized hold/release must leave Held empty: {h:?}");
     }
 }

@@ -359,8 +359,11 @@ pub struct Client<T: Transport> {
     /// True when the most recent `capture_inspect` call emitted a cropped native ROI frame
     /// (read-only evidence that must not clear full-surface pacer pending state).
     last_inspect_was_roi: bool,
-    /// Active frame-hold reason and session-clock start time (when password/secure-desktop hides frames).
+    /// Active frame-hold reason and session-clock start time (reported after 2.0 s sustained hold).
     frames_held: Option<(String, f64)>,
+    /// Session-clock timestamp when uninterrupted `CAPTURE_FRAME_HELD` began (0 ms pixel suppression,
+    /// 2.0 s wire report debounce matching macOS `Capture.swift:holdReportAfter`).
+    frames_held_pending_since: Option<f64>,
     /// Set on single physical Esc keydown so the host can fail-close any active confirmation card.
     escape_pressed: bool,
     /// Session-clock timestamp of the most recent `halt()` boundary.
@@ -433,6 +436,7 @@ impl<T: Transport> Client<T> {
             active_inspect: None,
             last_inspect_was_roi: false,
             frames_held: None,
+            frames_held_pending_since: None,
             escape_pressed: false,
             last_halt_at: None,
             brain_discard_audio: false,
@@ -740,6 +744,7 @@ impl<T: Transport> Client<T> {
         self.review = None;
         self.dialogue_confirm = None;
         self.frames_held = None;
+        self.frames_held_pending_since = None;
         self.seen_cmd_ids.clear();
         self.last_finished_cmd_id = None;
         self.last_ax_focus_cmd_id = None;
@@ -1097,7 +1102,7 @@ impl<T: Transport> Client<T> {
 
     /// Trigger an immediate user-initiated hard stop (same wire path as Esc twice):
     /// releases held input, flushes downlink audio, clears queued commands, and
-    /// sends `computer.input.nack(escape)` + cancelled command results.
+    /// sends `computer.input.nack(escape)`.
     pub fn send_user_stop(&mut self) -> Result<(), String> {
         if self.stopped {
             return Ok(());
@@ -1109,29 +1114,33 @@ impl<T: Transport> Client<T> {
         self.halt(NackScope::Escape)
     }
 
-    /// A deliberate task-only interruption keeps the microphone state intact.
+    /// A deliberate task-only interruption keeps the microphone state and frame ring intact.
     pub fn stop_live_task(&mut self) -> Result<(), String> {
         if self.stopped() {
             return Ok(());
         }
         self.interrupted = true;
-        self.clear_observations();
+        self.clear_transient_observations();
         self.halt(NackScope::UserInput)
     }
 
-    fn clear_observations(&mut self) {
+    fn clear_transient_observations(&mut self) {
         self.review = None;
         self.dialogue_confirm = None;
         self.last_ax_focus = None;
         self.last_ax_focus_cmd_id = None;
         self.last_high_risk_dialog = None;
         self.clear_pending_inspect();
+        self.last_open_id = None;
+        self.last_action_posted_at = None;
+    }
+
+    fn clear_observations(&mut self) {
+        self.clear_transient_observations();
         self.frames.clear();
         self.frame_times.clear();
-        self.last_open_id = None;
         self.last_capture_plan = None;
         self.last_frame_captured_at = None;
-        self.last_action_posted_at = None;
         self.last_state_wire = None;
         self.last_state_sent_at = None;
     }
@@ -1149,23 +1158,19 @@ impl<T: Transport> Client<T> {
         if let Some(overlay) = self.b.overlay.as_mut() {
             overlay.clear();
         }
-        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
-            cmd_id: id.clone(),
-            ok: false,
-            at,
-            error: Some("bad_command: interrupted by the user".into()),
-            observed: None,
-        }));
+        // Unexecuted `cmd_ids` report exclusively via `computer.input.nack` (R-RCPT-01, 1:1 with macOS);
+        // flush any already-completed command receipts right after the NACK.
         let nack = InputNack {
             scope,
             cmd_ids,
             released,
         };
         self.send(ev::INPUT_NACK, &nack)?;
+        self.send_results()?;
         if self.seed_live || self.final_gate.has_observed_epoch() {
             self.final_gate.advance_epoch_floor();
         }
-        self.send_results()
+        Ok(())
     }
 
     pub fn start_seed_live(&mut self, route: &str) -> Result<(), String> {
@@ -1312,20 +1317,27 @@ impl<T: Transport> Client<T> {
         let crop_region = self.b.capture.take_last_crop_region();
         let (frame, reported) = match result {
             Ok(frame) => {
+                self.frames_held_pending_since = None;
                 if self.frames_held.take().is_some() {
                     let _ = self.sync_state();
                 }
                 frame
             }
             Err(err) if err == crate::backend::CAPTURE_FRAME_HELD => {
-                self.dialogue_confirm = None;
-                self.review = None;
-                self.last_ax_focus = None;
+                // Suppress pixels immediately at 0 ms, but debounce reporting `frames_held`
+                // and clearing pending Dialogue Consent for 2.0 s (1:1 with macOS `holdReportAfter`).
                 self.clear_pending_inspect();
-                if self.frames_held.is_none() {
-                    self.frames_held = Some(("password".into(), self.now()));
+                let now = self.now();
+                let since = *self.frames_held_pending_since.get_or_insert(now);
+                if now - since >= 2.0 {
+                    self.dialogue_confirm = None;
+                    self.review = None;
+                    self.last_ax_focus = None;
+                    if self.frames_held.is_none() {
+                        self.frames_held = Some(("password".into(), since));
+                    }
+                    let _ = self.sync_state();
                 }
-                let _ = self.sync_state();
                 push_bounded(&mut self.log, "no frame: held".into());
                 return Ok(false);
             }
@@ -1786,23 +1798,13 @@ impl<T: Transport> Client<T> {
                     if let Some(ep) = activity.epoch.filter(|&e| e < u64::MAX) {
                         let _ = self.final_gate.check_temporal_and_epoch(None, None, Some(ep), true);
                     }
-                    let drained: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+                    let _ = self.queue.drain(..);
                     self.wake = None;
                     self.clear_pending_inspect();
                     self.release_input();
                     self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
                         overlay.clear();
-                    }
-                    if !drained.is_empty() {
-                        self.finished.extend(drained.into_iter().map(|id| CommandResult {
-                            cmd_id: id,
-                            ok: false,
-                            at,
-                            error: Some("bad_command: interrupted by the user".into()),
-                            observed: Some(json!({ "via": "none", "posted": "0" })),
-                        }));
-                        self.send_results()?;
                     }
                 }
             }
@@ -1898,7 +1900,7 @@ impl<T: Transport> Client<T> {
                         ok: false,
                         at,
                         error: Some("stale_target".into()),
-                        observed: Some(json!({ "via": "none" })),
+                        observed: Some(json!({ "via": "none", "posted": "0" })),
                     });
                     had_finished = true;
                 }
@@ -2002,8 +2004,6 @@ impl<T: Transport> Client<T> {
                         Some("pre_stopped")
                     } else if Instant::now() > d.deadline {
                         Some("pre_deadline")
-                    } else if c.confirm_handoff.is_some() {
-                        Some("pre_handoff")
                     } else if c.readonly_mode == Some(true) {
                         Some("pre_readonly")
                     } else if c.after_click.is_some() || c.element.is_some() || c.open_folder.is_some() {
@@ -2094,20 +2094,10 @@ impl<T: Transport> Client<T> {
                 } {
                     self.last_action_posted_at = Some(posted);
                 }
-                // Report explicit zero-delivery receipt on pre-dispatch FinalReviewGate vetoes
-                // (including Gate 3 `stale_target`) so the brain distinguishes guaranteed
-                // non-delivery from unknown outcomes and can replan on a fresh frame.
-                let zero_delivery = input_posted.is_none()
-                    && ax_posted.is_none()
-                    && matches!(
-                        error.as_str(),
-                        "stale_target"
-                            | "readonly_mode"
-                            | "stale_context"
-                            | "local_ax_guard_confirm"
-                            | "local_ax_guard_cancelled"
-                            | "local_ax_guard_timeout"
-                    );
+                // Report explicit zero-delivery receipt on ALL pre-dispatch refusals
+                // (`input_posted.is_none() && ax_posted.is_none()`) so the brain never mistakes
+                // a client-side zero-delivery veto for an executed action in the replay lock.
+                let zero_delivery = input_posted.is_none() && ax_posted.is_none();
                 let observed = if zero_delivery {
                     Some(if error == "local_ax_guard_confirm" {
                         if let Some(d) = &self.dialogue_confirm {
@@ -2123,7 +2113,8 @@ impl<T: Transport> Client<T> {
                 } else if error == "effect_unknown" {
                     Some(json!({ "via": "hid-events", "quit": "unverified" }))
                 } else {
-                    None
+                    let via = if ax_posted.is_some() { "ax-press" } else { "hid-events" };
+                    Some(json!({ "via": via, "posted": "unknown" }))
                 };
                 CommandResult {
                     cmd_id: c.cmd_id.clone(),
@@ -2265,7 +2256,7 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         if self.stopped {
-            return Err("bad_command: stopped by the user".into());
+            return Err("mode_unavailable".into());
         }
         // Gate 1: temporal & epoch fence (<0.1 ms, blocks stale commands from interrupted/superseded turns).
         let captured_ts = (c.frame_ts.is_some() || c.epoch.is_some() || self.seed_live)
@@ -2409,14 +2400,31 @@ impl<T: Transport> Client<T> {
                 }
             }
         }
-        let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-        let mapping = self
-            .frames
-            .iter()
-            .find(|(s, _)| *s == seq)
-            .map(|(_, m)| *m)
-            .ok_or("no_frame_mapping")?;
-        if self.b.capture.display_bounds(self.cfg.scope.display()) != Some(mapping.region) {
+        let is_pure_keyboard = matches!(&line, Line::Type { .. } | Line::Press { .. })
+            || matches!(&line, Line::Hold { key } | Line::Release { key } if plan::mouse_button(key).is_none());
+        let fallback_keyboard_mapping = || {
+            let region = self
+                .b
+                .capture
+                .display_bounds(self.cfg.scope.display())
+                .unwrap_or([0.0, 0.0, 1280.0, 800.0]);
+            Mapping {
+                region,
+                frame: [region[2].max(1.0) as u32, region[3].max(1.0) as u32],
+            }
+        };
+        let (seq_opt, mapping, has_real_mapping) = match c.frame_seq.or(c.seq) {
+            Some(req_seq) => match self.frames.iter().find(|(s, _)| *s == req_seq) {
+                Some((_, m)) => (Some(req_seq), *m, true),
+                None => return Err("stale_target".into()),
+            },
+            None if is_pure_keyboard => match self.frames.back() {
+                Some((s, m)) => (Some(*s), *m, true),
+                None => (None, fallback_keyboard_mapping(), false),
+            },
+            None => return Err("no_frame_mapping".into()),
+        };
+        if has_real_mapping && self.b.capture.display_bounds(self.cfg.scope.display()) != Some(mapping.region) {
             return Err("stale_target".into());
         }
         let events = plan::plan(&line, &mapping)?;
@@ -2453,18 +2461,20 @@ impl<T: Transport> Client<T> {
                 Line::Drag { x1, y1, x2, y2 } => (Some((*x1, *y1)), Some((*x2, *y2))),
                 _ => (None, None),
             };
-            for (fx, fy) in [roi_first, roi_second].into_iter().flatten() {
-                if self.b.capture.check_roi_mutated(
-                    seq,
-                    fx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                    fy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                    FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
-                ) {
-                    if matches!(approved, Some(ApprovedReview::Dialogue(_))) {
-                        self.push_dialogue_diag("dialogue_retry_reject", Some("gate3_roi"), None);
+            if let Some(seq) = seq_opt {
+                for (fx, fy) in [roi_first, roi_second].into_iter().flatten() {
+                    if self.b.capture.check_roi_mutated(
+                        seq,
+                        fx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                        fy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                        FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
+                    ) {
+                        if matches!(approved, Some(ApprovedReview::Dialogue(_))) {
+                            self.push_dialogue_diag("dialogue_retry_reject", Some("gate3_roi"), None);
+                        }
+                        self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
+                        return Err("stale_target".into());
                     }
-                    self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
-                    return Err("stale_target".into());
                 }
             }
         }
@@ -2656,8 +2666,7 @@ impl<T: Transport> Client<T> {
                     let dialogue_handoff = c.confirm_handoff == Some(true)
                         && c.confirm_token.is_none()
                         && (self.seed_live || c.epoch.is_some())
-                        && self.cfg.confirm == ConfirmPolicy::Defer
-                        && self.cfg.owner_token.is_some();
+                        && self.cfg.confirm == ConfirmPolicy::Defer;
                     if dialogue_handoff {
                         let (recipient_supported, recipient) = self.resolve_review_recipient(point_f);
                         let snapshot = outcome.as_ref().and_then(|v| v.snapshot()).cloned();
@@ -2856,6 +2865,7 @@ impl<T: Transport> Client<T> {
         self.dialogue_confirm = None;
         self.last_frame_captured_at = None;
         self.frames_held = None;
+        self.frames_held_pending_since = None;
         self.b.capture.stop_capture();
     }
 
@@ -2904,11 +2914,7 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
-    fn show_pointer(&self, x: f64, y: f64) {
-        if self.cfg.owner_token.is_some() && std::env::var("STARDIVE_SHOW_POINTER").as_deref() == Ok("1") {
-            eprintln!("SDPOINT {}", json!({"x": x, "y": y}));
-        }
-    }
+    fn show_pointer(&self, _x: f64, _y: f64) {}
 
     /// `open "name"`: native app launch in owner-authorized Windows Drive mode.
     fn open(&mut self, name: &str) -> Result<Value, String> {
@@ -2958,10 +2964,11 @@ impl<T: Transport> Client<T> {
             Decision::Ignore => {}
             Decision::Interrupt => {
                 // Physical takeover cancels this batch without ending live
-                // capture. Legacy clients may still reference the same frame.
+                // capture or wiping the frame ring (so stale post-takeover commands
+                // receive recoverable `stale_context`, not terminal `no_frame_mapping`).
                 self.interrupted = true;
                 if self.final_gate.run().is_some() {
-                    self.clear_observations();
+                    self.clear_transient_observations();
                 }
                 self.halt(NackScope::UserInput)?;
             }
@@ -3497,7 +3504,7 @@ mod tests {
             json!([{"cmd_id": "h2", "line": "hold ctrl", "mode": "drive", "seq": 2, "frame_seq": 2, "frame_ts": fence_ts + 1.0, "epoch": 4}]),
         );
         assert_eq!(r_hold[0]["ok"], true);
-        assert_eq!(h.held.borrow().names(), vec!["ctrl"]);
+        assert_eq!(h.held.borrow().names(), vec!["control"]);
         peer.send_text(encode(
             ev::LIVE_ACTIVITY,
             Some("s1"),
@@ -4047,16 +4054,26 @@ mod tests {
         assert_eq!(st_b[0]["data"]["frontmost_bundle"], "app-20.exe");
         assert!(st_b[0]["data"].get("ax_focus").is_none());
 
-        // 3. During password `frames_held`, `frontmost_bundle` and `ax_focus` must BOTH be omitted!
+        // 3. Transient (<2.0s) `CAPTURE_FRAME_HELD` holds pixels immediately at 0 ms without
+        // prematurely reporting `frames_held` on the wire, then reports `frames_held` once >= 2.0 s.
         *front.borrow_mut() = Some(Some(app_a));
         *hold.borrow_mut() = true;
+        assert!(!c.capture_once().unwrap());
+        let st_transient = drain(&mut peer);
+        assert!(
+            !st_transient
+                .iter()
+                .any(|m| m["type"] == ev::CLIENT_STATE && m["data"].get("frames_held").is_some()),
+            "transient <2.0s hold must not report frames_held on wire: {st_transient:?}"
+        );
+        c.started -= Duration::from_millis(2050);
         assert!(!c.capture_once().unwrap());
         let st_held = drain(&mut peer);
         let held_state = st_held
             .iter()
             .rev()
             .find(|m| m["type"] == ev::CLIENT_STATE)
-            .expect("expected client.state for frames_held");
+            .expect("expected client.state for sustained >=2.0s frames_held");
         assert_eq!(held_state["data"]["frames_held"], "password");
         assert!(held_state["data"].get("frontmost_bundle").is_none());
         assert!(held_state["data"].get("ax_focus").is_none());

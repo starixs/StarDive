@@ -455,13 +455,6 @@ pub fn run_with_output(
                     if pacer.note_boundary_with_verification(Some(posted), true, true) {
                         flush_now = true;
                     }
-                } else if count != c.results_total() {
-                    // Non-mutating result or fallback boundary
-                    let posted = now;
-                    action_armed_at = Some(posted);
-                    if pacer.note_boundary(Some(posted), true) {
-                        flush_now = true;
-                    }
                 }
                 if is_user_turn_boundary(ev.as_ref()) && pacer.note_boundary(None, false) {
                     flush_now = true;
