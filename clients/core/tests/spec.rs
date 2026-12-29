@@ -95,6 +95,7 @@ fn client_payloads_fit_the_spec() {
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             confirmations: Some(true),
             platform: Some("windows".into()),
+            app_notes: None,
             owner_nonce: Some("0123456789abcdef".repeat(4)),
             owner_proof: Some("414478ee5e3b3849c5c20943ae231d5df63f434a806eda17eb925f534425b349".into()),
         },
@@ -163,7 +164,11 @@ fn client_payloads_fit_the_spec() {
         &ClientState {
             held: vec![],
             frontmost_app: None,
+            frontmost_bundle: None,
             pointer: Some(Point { x: 1.0, y: 2.0 }),
+            ax_focus: None,
+            frames_held: None,
+            frames_held_since: None,
         },
     );
     keys_fit(
@@ -172,7 +177,11 @@ fn client_payloads_fit_the_spec() {
         &ClientState {
             held: vec![],
             frontmost_app: None,
+            frontmost_bundle: None,
             pointer: None,
+            ax_focus: None,
+            frames_held: None,
+            frames_held_since: None,
         },
     );
     keys_fit(

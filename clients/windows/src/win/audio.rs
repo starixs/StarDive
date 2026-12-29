@@ -715,6 +715,7 @@ unsafe fn drain_capture_packets(
 struct ActiveSession {
     stream_id: String,
     stop_flag: Arc<AtomicBool>,
+    discard_tail: Arc<AtomicBool>,
     stop_event: Arc<EventHandle>,
     capture_thread: Option<JoinHandle<()>>,
     loopback_thread: Option<JoinHandle<()>>,
@@ -795,6 +796,7 @@ impl NativeAudioService {
     /// detached, old session can be joined by the reaper.
     pub fn interrupt(&self) {
         if let Some(session) = self.take_session(None) {
+            session.discard_tail.store(true, Ordering::Release);
             session.stop_flag.store(true, Ordering::Release);
             session.stop_event.signal();
             session.ring.clear();
@@ -891,6 +893,7 @@ impl NativeAudioService {
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let discard_tail = Arc::new(AtomicBool::new(false));
         let stop_event = match EventHandle::create(true) {
             Ok(ev) => Arc::new(ev),
             Err(err) => {
@@ -932,6 +935,7 @@ impl NativeAudioService {
         let loopback_mode = lb_mode_rx.recv_timeout(Duration::from_millis(600)).unwrap_or("off");
 
         let stop_flag_cap = stop_flag.clone();
+        let discard_tail_cap = discard_tail.clone();
         let stop_event_cap = stop_event.clone();
         let capture_dirty_cap = capture_dirty.clone();
         let render_dirty_cap = render_dirty.clone();
@@ -945,6 +949,7 @@ impl NativeAudioService {
                     cfg_cap,
                     loopback_mode,
                     stop_flag_cap,
+                    discard_tail_cap,
                     stop_event_cap,
                     capture_dirty_cap,
                     render_dirty_cap,
@@ -997,6 +1002,7 @@ impl NativeAudioService {
         let session = ActiveSession {
             stream_id: config.stream_id,
             stop_flag,
+            discard_tail,
             stop_event,
             capture_thread: Some(capture_thread),
             loopback_thread,
@@ -1106,6 +1112,7 @@ fn run_capture_worker(
     config: CaptureConfig,
     loopback_mode: &'static str,
     stop_flag: Arc<AtomicBool>,
+    discard_tail: Arc<AtomicBool>,
     stop_event: Arc<EventHandle>,
     capture_dirty: Arc<AtomicBool>,
     render_dirty: Arc<AtomicBool>,
@@ -1300,8 +1307,52 @@ fn run_capture_worker(
     }
 
     if let Some(old) = current.take() {
+        // Stop hardware capture first so no new packets race the final drain.
         unsafe {
             let _ = old.client.Stop();
+        }
+        // On graceful manual mute stop (not emergency interrupt), drain any final
+        // buffered WASAPI mic packet and flush partial samples still in the packetizer
+        // so tail syllables aren't truncated (1:1 with macOS `MicRecording.finish`).
+        if !discard_tail.load(Ordering::Acquire) {
+            mono.clear();
+            if unsafe { drain_capture_packets(&old.capture, old.format, &mut mono) }.is_ok() && !mono.is_empty() {
+                resampled.clear();
+                resampler.process(&mono, &mut resampled);
+                high_pass.process_in_place(&mut resampled);
+                if aec_active {
+                    ring.pop_into(resampled.len(), &mut ref_buf);
+                    aec.process_in_place(&mut resampled, &ref_buf);
+                }
+                match &sink {
+                    PacketSink::Base64(cb) => {
+                        packetizer_b64.push(&resampled, |b64, rms| {
+                            packets_sent.fetch_add(1, Ordering::Relaxed);
+                            cb(&config.stream_id, b64, rms);
+                        });
+                    }
+                    PacketSink::Raw20ms(cb) => {
+                        packetizer_20ms.push(&resampled, |raw, rms| {
+                            packets_sent.fetch_add(1, Ordering::Relaxed);
+                            cb(&config.stream_id, raw, rms);
+                        });
+                    }
+                }
+            }
+            match &sink {
+                PacketSink::Base64(cb) => {
+                    packetizer_b64.flush(|b64, rms| {
+                        packets_sent.fetch_add(1, Ordering::Relaxed);
+                        cb(&config.stream_id, b64, rms);
+                    });
+                }
+                PacketSink::Raw20ms(cb) => {
+                    packetizer_20ms.flush(|raw, rms| {
+                        packets_sent.fetch_add(1, Ordering::Relaxed);
+                        cb(&config.stream_id, raw, rms);
+                    });
+                }
+            }
         }
     }
     aec.clear();

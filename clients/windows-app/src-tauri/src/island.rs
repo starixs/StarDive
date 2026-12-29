@@ -429,10 +429,7 @@ mod tests {
             restore_target_pid(&json!({"scope":"screen","target":"pointer"})),
             Some(None)
         );
-        assert_eq!(
-            restore_target_pid(&json!({"scope":"app","target":"1234,56789"})),
-            None
-        );
+        assert_eq!(restore_target_pid(&json!({"scope":"app","target":"1234,56789"})), None);
         assert_eq!(restore_target_pid(&json!({"scope":"unknown"})), None);
     }
     const SMALL: Shape = Shape {

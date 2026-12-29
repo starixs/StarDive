@@ -1652,11 +1652,8 @@ fn ensure_connected_session<'a>(
     if !reusable {
         *slot = None;
 
-        let mut backends = freefall_windows::win::backends_with_overlay(
-            mode == Mode::Background,
-            Some(overlay.clone()),
-            display_key,
-        )?;
+        let mut backends =
+            freefall_windows::win::backends_with_overlay(mode == Mode::Background, Some(overlay.clone()), display_key)?;
 
         if mode == Mode::Drive {
             backends.input = Box::new(freefall_windows::win::input::WinInput::desktop_with_display(
@@ -4518,7 +4515,9 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             title: "t".into(),
             state: "active".into(),
             origin: Some("user".into()),
+            notes: None,
             needs_input: None,
+            routine: None,
         });
         assert!(!task_tracker.on_event(&active, t0 + Duration::from_millis(50)));
         assert!(!task_tracker.timed_out(t0 + Duration::from_secs(10), false));
@@ -4527,7 +4526,9 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             title: "t".into(),
             state: "done".into(),
             origin: Some("user".into()),
+            notes: None,
             needs_input: None,
+            routine: None,
         });
         assert!(!task_tracker.on_event(&done, t0 + Duration::from_secs(2)));
         let listening = BrainEvent::Label(LabelUpdated {

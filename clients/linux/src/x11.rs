@@ -299,10 +299,15 @@ impl X11 {
         }
         // X11 PointerRoot (1): keyboard follows the pointer.
         if focus == 1 {
-            return self
-                .pointer()
-                .ok()
-                .is_some_and(|(x, y)| point_in_bounds(Point { x: x as f64, y: y as f64 }, shared));
+            return self.pointer().ok().is_some_and(|(x, y)| {
+                point_in_bounds(
+                    Point {
+                        x: x as f64,
+                        y: y as f64,
+                    },
+                    shared,
+                )
+            });
         }
         let target_win = self.frame_of(focus).unwrap_or(focus);
         let Some(geo) = self.conn.get_geometry(target_win).ok().and_then(|c| c.reply().ok()) else {
@@ -615,9 +620,7 @@ impl Input for XTestInput {
         let _ = input::ops(events)?;
         let mut slept = false;
         for ev in events {
-            if slept
-                && let Err(err) = self.check_shared_display_boundary(std::slice::from_ref(ev))
-            {
+            if slept && let Err(err) = self.check_shared_display_boundary(std::slice::from_ref(ev)) {
                 let _ = self.let_go();
                 return Err(err);
             }

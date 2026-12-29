@@ -1041,7 +1041,7 @@ impl DrawBoard {
             let x2 = arg_f32(&ev.args, "x2") * sx;
             let y2 = arg_f32(&ev.args, "y2") * sy;
 
-            // Accept both `pts` (windows_ui.py) and `points` (generic JSON), bounded to MAX_STROKE_POINTS.
+            // Accept both `pts` and `points` JSON stroke arrays, bounded to MAX_STROKE_POINTS.
             if let Some(arr) = absolute_points(&ev.args) {
                 for p in arr.iter().take(MAX_STROKE_POINTS) {
                     if let Some(pair) = p.as_array() {
