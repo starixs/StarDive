@@ -381,9 +381,42 @@ def _report_activation_funnel(req):
         return dict(ok=False)
 
 
+WHOAMI_TIMEOUT_S = 35
+
+
+def _whoami():
+    from freefall import raixis_auth
+
+    # HTTP timeouts do not bound refresh lock waits or the entire retry sequence.
+    deadline = time.monotonic() + WHOAMI_TIMEOUT_S
+    profile = None
+
+    def lookup():
+        nonlocal profile
+        try:
+            profile = _profile(raixis_auth.fetch_account(timeout=11.0))
+        except raixis_auth.RaixisAuthError as exc:
+            if str(exc) == "not signed in to Raixis; run `stardive login`":
+                profile = dict(signed=False)
+            elif str(exc) == "Raixis session expired; run `stardive login` again":
+                profile = dict(signed=False, expired=True)
+        except Exception:
+            # Never let credential or response details escape via the thread traceback.
+            return
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(max(0, deadline - time.monotonic()))
+    if worker.is_alive() or profile is None:
+        raise Failure("未能验证锐识账号，请检查登录状态或网络。")
+    return profile
+
+
 def account(action, extra=b""):
     if action not in ("whoami", "login", "logout"):
         raise Failure("不支持的账号操作")
+    if action == "whoami":
+        return _whoami()
     if action == "logout" and not confirm("退出锐识", "退出本机锐识账号？"):
         raise Failure("已取消退出")
     if action == "login":
@@ -397,21 +430,10 @@ def account(action, extra=b""):
     )
     data = json.loads(result.stdout)
     if result.returncode or data.get("ok") is not True:
-        # The CLI also reports authenticated=false for network failures.
-        # Only its explicit missing/expired session errors mean signed out.
-        if action == "whoami" and data.get("authenticated") is False:
-            if data.get("error") == "not signed in to Raixis; run `stardive login`":
-                return dict(signed=False)
-            if data.get("error") == "Raixis session expired; run `stardive login` again":
-                return dict(signed=False, expired=True)
         raise Failure("未能验证锐识账号，请检查登录状态或网络。")
-    if action == "logout":
-        if not data.get("logged_out"):
-            raise Failure("退出失败")
-        return dict(signed=False)
-    if not (data.get("authenticated") or data.get("logged_in")):
-        raise Failure("请先登录锐识账号")
-    return _profile(data)
+    if not data.get("logged_out"):
+        raise Failure("退出失败")
+    return dict(signed=False)
 
 
 def allowed_account():

@@ -1,6 +1,6 @@
 """Exercise the packaged account bridge without a real session or network."""
 
-import json
+from contextlib import contextmanager
 import os
 import sys
 import tempfile
@@ -15,6 +15,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     sys.modules["native"] = Mock()
 import bridge  # noqa: E402
+from freefall import raixis_auth  # noqa: E402
 
 
 class AccountTests(unittest.TestCase):
@@ -344,9 +345,14 @@ class AccountTests(unittest.TestCase):
                 get.assert_called_once_with(origin + expected, headers={"Accept": "application/json"})
                 self.assertTrue(result["visible"])
 
-    def cli(self, **reply):
-        result = SimpleNamespace(returncode=0 if reply.get("ok") else 3, stdout=json.dumps(reply).encode())
-        return patch.object(bridge.sp, "run", return_value=result)
+    @contextmanager
+    def lookup(self, error=None, **reply):
+        with (
+            patch.object(bridge.sp, "run") as run,
+            patch.object(raixis_auth, "fetch_account", return_value=reply, side_effect=error) as fetch,
+        ):
+            yield fetch
+            run.assert_not_called()
 
     @patch.object(bridge, "is_official_build", return_value=False)
     def test_open_source_rejects_raixis_account_and_provider_ops(self, _):
@@ -385,7 +391,7 @@ class AccountTests(unittest.TestCase):
             ("not signed in to Raixis; run `stardive login`", False),
             ("Raixis session expired; run `stardive login` again", True),
         ]:
-            with self.cli(ok=False, authenticated=False, error=error):
+            with self.lookup(error=raixis_auth.RaixisAuthError(error)):
                 account = bridge.run({"op": "whoami"})
                 self.assertFalse(account["signed"])
                 self.assertEqual(account.get("expired", False), expired)
@@ -394,13 +400,41 @@ class AccountTests(unittest.TestCase):
 
     @patch.object(bridge, "is_official_build", return_value=True)
     def test_lookup_failure_is_not_logout(self, _):
-        with self.cli(ok=False, authenticated=False, error="connection timeout"):
-            with self.assertRaisesRegex(bridge.Failure, "未能验证"):
-                bridge.run({"op": "whoami"})
+        for error in (OSError("private"), raixis_auth.RaixisAuthError("private", status_code=503)):
+            with self.lookup(error=error):
+                with self.assertRaisesRegex(bridge.Failure, "^未能验证锐识账号，请检查登录状态或网络。$"):
+                    bridge.run({"op": "whoami"})
+
+    def test_whoami_budget(self):
+        with self.lookup(credits=1) as fetch:
+            self.assertTrue(bridge.account("whoami")["signed"])
+            fetch.assert_called_once()
+            self.assertLessEqual(3 * fetch.call_args.kwargs["timeout"], 35)
+        self.assertLessEqual(bridge.WHOAMI_TIMEOUT_S, 35)
+        release = bridge.threading.Event()
+        try:
+            with self.lookup(error=lambda **_: release.wait()), patch.object(bridge, "WHOAMI_TIMEOUT_S", 0):
+                with self.assertRaisesRegex(bridge.Failure, "未能验证"):
+                    bridge.account("whoami")
+        finally:
+            release.set()
+
+    @patch.object(bridge, "is_official_build", return_value=True)
+    def test_logout_still_requires_confirmation_and_cli(self, _):
+        with patch.object(bridge, "confirm", side_effect=[False, True]), patch.object(bridge.sp, "run") as run:
+            with self.assertRaisesRegex(bridge.Failure, "已取消退出"):
+                bridge.run({"op": "logout"})
+            run.assert_not_called()
+            run.return_value = SimpleNamespace(returncode=0, stdout=b'{"ok":true,"logged_out":true}')
+            self.assertEqual(bridge.run({"op": "logout"}), dict(signed=False))
+            run.assert_called_once_with(
+                [*bridge.CLI, "logout", "--json"], capture_output=True, stdin=bridge.sp.DEVNULL,
+                timeout=35, creationflags=bridge.sp.CREATE_NO_WINDOW,
+            )
 
     @patch.object(bridge, "is_official_build", return_value=True)
     def test_zero_balance_still_signed_in_but_cannot_submit(self, _):
-        with self.cli(ok=True, authenticated=True, display_name="Sample", credits=0):
+        with self.lookup(display_name="Sample", credits=0):
             self.assertEqual(
                 bridge.run({"op": "whoami"}),
                 dict(
@@ -483,18 +517,18 @@ class AccountTests(unittest.TestCase):
 
     @patch.object(bridge, "is_official_build", return_value=True)
     def test_whoami_reads_current_debt_after_top_up(self, _):
-        with self.cli(ok=True, authenticated=True, credits=5, credit_debt=12):
+        with self.lookup(credits=5, credit_debt=12):
             self.assertEqual(bridge.run({"op": "whoami"})["debt"], 12)
             with self.assertRaisesRegex(bridge.Failure, "欠费"):
                 bridge.allowed_account()
-        with self.cli(ok=True, authenticated=True, credits=5, credit_debt=0):
+        with self.lookup(credits=5, credit_debt=0):
             profile = bridge.run({"op": "whoami"})
             self.assertEqual((profile["debt"], profile["credits"]), (0, 5))
             bridge.allowed_account()
 
     @patch.object(bridge, "is_official_build", return_value=True)
     def test_positive_balance(self, _):
-        with self.cli(ok=True, authenticated=True, display_name="Sample", credits=321):
+        with self.lookup(display_name="Sample", credits=321):
             self.assertEqual(bridge.run({"op": "whoami"})["credits"], 321)
             bridge.allowed_account()
 
@@ -545,12 +579,10 @@ class AccountTests(unittest.TestCase):
     def test_qwen_requires_exact_model_in_authenticated_string_array(self):
         model = "qwen3.8-omni-flash-realtime"
         for models in (model, {model: True}, [model, None], [model + " "], [model.upper()], ["1.3.0.0"], []):
-            with self.subTest(models=models), self.cli(ok=True, authenticated=True, credits=30, realtime_models=models):
+            with self.subTest(models=models), self.lookup(credits=30, realtime_models=models):
                 self.assertEqual(bridge.live_route("raixis-live", bridge.allowed_account()), "Raixis-Live")
         for available in (True, False):
-            with self.cli(
-                ok=True,
-                authenticated=True,
+            with self.lookup(
                 credits=30,
                 realtime_models=["1.3.0.0", model],
                 realtime_available=available,
@@ -566,37 +598,37 @@ class AccountTests(unittest.TestCase):
 
     def test_realtime_requires_explicit_account_capability(self):
         for available in (False, None, "true", 1):
-            with self.cli(ok=True, authenticated=True, credits=30, realtime_available=available):
+            with self.lookup(credits=30, realtime_available=available):
                 self.assertEqual(bridge.live_route("raixis-live", bridge.allowed_account()), "Raixis-Live")
-        with self.cli(ok=True, authenticated=True, credits=30, realtime_available=True):
+        with self.lookup(credits=30, realtime_available=True):
             profile = bridge.allowed_account()
             self.assertEqual(bridge.live_route("raixis-live", profile), "Raixis-Realtime")
             self.assertEqual(bridge.live_route("local-live", profile), "Raixis-Live")
-        with self.cli(ok=True, authenticated=True, credits=30, credit_debt=1, realtime_available=True):
+        with self.lookup(credits=30, credit_debt=1, realtime_available=True):
             with self.assertRaisesRegex(bridge.Failure, "欠费"):
                 bridge.allowed_account()
 
     @patch.object(bridge, "is_official_build", return_value=True)
     def test_fractional_and_string_credits_and_debt_parsing(self, _):
         # Fractional balance in (0, 1) must not truncate to 0 and reject user.
-        with self.cli(ok=True, authenticated=True, display_name="Frac", credits=0.5, credit_debt=0):
+        with self.lookup(display_name="Frac", credits=0.5, credit_debt=0):
             profile = bridge.allowed_account()
             self.assertAlmostEqual(profile["credits"], 0.5)
             self.assertEqual(profile["debt"], 0.0)
 
         # Fractional debt in (0, 1) must not truncate to 0 and bypass debt check.
-        with self.cli(ok=True, authenticated=True, display_name="FracDebt", credits=10, credit_debt=0.25):
+        with self.lookup(display_name="FracDebt", credits=10, credit_debt=0.25):
             profile = bridge.run({"op": "whoami"})
             self.assertAlmostEqual(profile["debt"], 0.25)
             with self.assertRaisesRegex(bridge.Failure, "欠费"):
                 bridge.allowed_account()
 
         # Numeric strings parse cleanly; malformed strings degrade safely to 0.0.
-        with self.cli(ok=True, authenticated=True, display_name="StrNum", credits="88.9", credit_debt="0.0"):
+        with self.lookup(display_name="StrNum", credits="88.9", credit_debt="0.0"):
             profile = bridge.allowed_account()
             self.assertAlmostEqual(profile["credits"], 88.9)
             self.assertEqual(profile["debt"], 0.0)
-        with self.cli(ok=True, authenticated=True, display_name="BadNum", credits="not-a-num", credit_debt=None):
+        with self.lookup(display_name="BadNum", credits="not-a-num", credit_debt=None):
             profile = bridge.run({"op": "whoami"})
             self.assertEqual(profile["credits"], 0.0)
             with self.assertRaisesRegex(bridge.Failure, "积分不足"):
