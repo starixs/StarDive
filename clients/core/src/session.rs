@@ -342,12 +342,9 @@ pub struct Client<T: Transport> {
     voice_frames_received: u64,
     /// Monotonic serial for native overlay pointer animations.
     pointer_serial: u64,
-    /// Coalesced on-demand high-resolution inspect capture request (`frame.request`).
-    pending_inspect_max_edge: Option<u32>,
-    /// Optional normalized `[x, y, w, h]` sub-region paired with `pending_inspect_max_edge`.
-    pending_inspect_region: Option<[u32; 4]>,
-    /// Region popped by `take_pending_inspect` for the immediate `capture_inspect` call.
-    active_inspect_region: Option<[u32; 4]>,
+    /// Keep the ID and region together when capture is queued, replaced, or interrupted.
+    pending_inspect: Option<FrameRequest>,
+    active_inspect: Option<FrameRequest>,
     /// True when the most recent `capture_inspect` call emitted a cropped native ROI frame
     /// (read-only evidence that must not clear full-surface pacer pending state).
     last_inspect_was_roi: bool,
@@ -405,9 +402,8 @@ impl<T: Transport> Client<T> {
             voice_output: None,
             voice_frames_received: 0,
             pointer_serial: 0,
-            pending_inspect_max_edge: None,
-            pending_inspect_region: None,
-            active_inspect_region: None,
+            pending_inspect: None,
+            active_inspect: None,
             last_inspect_was_roi: false,
         }
     }
@@ -537,9 +533,8 @@ impl<T: Transport> Client<T> {
     }
 
     fn clear_pending_inspect(&mut self) {
-        self.pending_inspect_max_edge = None;
-        self.pending_inspect_region = None;
-        self.active_inspect_region = None;
+        self.pending_inspect = None;
+        self.active_inspect = None;
     }
 
     /// True when the last `capture_inspect` call emitted a cropped ROI frame rather
@@ -550,13 +545,13 @@ impl<T: Transport> Client<T> {
 
     /// Take any coalesced `frame.request(max_edge[, region])` waiting for immediate capture.
     pub fn take_pending_inspect(&mut self) -> Option<u32> {
-        self.active_inspect_region = self.pending_inspect_region.take();
-        self.pending_inspect_max_edge.take()
+        self.active_inspect = self.pending_inspect.take();
+        self.active_inspect.map(|req| req.max_edge)
     }
 
     /// True when a `frame.request` is queued and should bypass pacing cooldown.
     pub fn has_pending_inspect(&self) -> bool {
-        self.pending_inspect_max_edge.is_some()
+        self.pending_inspect.is_some()
     }
 
     pub fn set_pointer_tolerance(&mut self, value: safety::PointerTolerance) {
@@ -712,6 +707,7 @@ impl<T: Transport> Client<T> {
             capabilities.push("frame.inspect".into());
             if self.b.capture.supports_frame_inspect_region() {
                 capabilities.push("frame.inspect.region".into());
+                capabilities.push("frame.inspect.id".into());
             }
         }
         if self.cfg.platform.as_deref() == Some("windows")
@@ -955,24 +951,45 @@ impl<T: Transport> Client<T> {
 
     /// Start live voice mode over the persistent WebSocket connection.
     pub fn start_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
-        let payload = brain::LiveStart {
-            provider: provider.map(str::to_string),
-            speak: Some(speak),
-            record_replay: None,
-        };
         self.reset_private_state();
         self.final_gate.reset_epoch_for_new_live_run();
         let is_qwen = provider
             .is_some_and(|p| p == "raixis-realtime:qwen3.8-omni-flash-realtime" || p.starts_with("qwen-direct:"));
         self.hosted_qwen_text = false;
         self.raixis_qwen_live = false;
-        if let Err(err) = self.send(ev::LIVE_START, &payload) {
+        if let Err(err) = self.send_live_start(provider, speak) {
             self.seed_live = false;
             return Err(err);
         }
         self.seed_live = true;
         self.raixis_qwen_live = is_qwen;
         Ok(())
+    }
+
+    fn send_live_start(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        let payload = brain::LiveStart {
+            provider: provider.map(str::to_string),
+            speak: Some(speak),
+            record_replay: None,
+        };
+        self.send(ev::LIVE_START, &payload)
+    }
+
+    /// Restore audio on a draining live turn without resetting its input epoch or target.
+    pub fn resume_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        self.send_live_start(provider, speak)
+    }
+
+    /// Retire a partial utterance before an automatic idle pause.
+    pub fn discard_live_audio(&mut self) -> Result<(), String> {
+        self.send(
+            ev::INPUT_AUDIO_END,
+            &brain::InputAudioEnd {
+                pointer: None,
+                discard: Some(true),
+                transcribe_only: None,
+            },
+        )
     }
 
     /// Stop live voice listening. Pass `keep_task = true` to pause audio capture/upload
@@ -1151,13 +1168,13 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        self.capture_once_with(None, None, false)
+        self.capture_once_with(None, false)
     }
 
     /// Capture and send one confirmed-unchanged post-action fallback frame
     /// after the idle confirmation window elapsed with zero new OS frames.
     pub fn capture_idle_confirm(&mut self) -> Result<bool, String> {
-        self.capture_once_with(None, None, true)
+        self.capture_once_with(None, true)
     }
 
     /// Capture and send one on-demand high-resolution inspect frame capped at up
@@ -1165,22 +1182,30 @@ impl<T: Transport> Client<T> {
     /// queued by `take_pending_inspect`). Never posts input and never widens
     /// the sharing scope.
     pub fn capture_inspect(&mut self, max_edge: u32) -> Result<bool, String> {
-        let region = self.active_inspect_region.take();
-        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), region, false)
+        let request = self.active_inspect.take().unwrap_or(FrameRequest {
+            max_edge,
+            region: None,
+            inspect_id: None,
+        });
+        self.capture_once_with(Some(request), false)
     }
 
     /// Capture and send one on-demand native ROI sub-region inspect frame.
     pub fn capture_inspect_region(&mut self, max_edge: u32, region: [u32; 4]) -> Result<bool, String> {
-        self.active_inspect_region = None;
-        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), Some(region), false)
+        self.active_inspect = None;
+        self.capture_once_with(
+            Some(FrameRequest {
+                max_edge,
+                region: Some(region),
+                inspect_id: None,
+            }),
+            false,
+        )
     }
 
-    fn capture_once_with(
-        &mut self,
-        inspect_max_edge: Option<u32>,
-        inspect_region: Option<[u32; 4]>,
-        idle_confirm: bool,
-    ) -> Result<bool, String> {
+    fn capture_once_with(&mut self, inspect: Option<FrameRequest>, idle_confirm: bool) -> Result<bool, String> {
+        let inspect_max_edge = inspect.map(|req| req.max_edge.clamp(1280, 4096));
+        let inspect_region = inspect.and_then(|req| req.region);
         self.last_inspect_was_roi = false;
         if self.guard.tripped().is_some() || self.sharing_stopped()? {
             self.invalidate_private_frames();
@@ -1324,6 +1349,7 @@ impl<T: Transport> Client<T> {
                 diff_tiles: None,
                 diff_tile_overflow: None,
                 crop_region,
+                inspect_id: inspect.and_then(|req| req.inspect_id),
             };
             if let Err(err) = self.send_frame_meta(&meta) {
                 self.invalidate_private_frames();
@@ -1354,6 +1380,7 @@ impl<T: Transport> Client<T> {
             diff_tiles: tile.as_ref().map(|t| t.diff_tiles.clone()),
             diff_tile_overflow: tile.as_ref().map(|t| t.diff_tile_overflow),
             crop_region: None,
+            inspect_id: None,
         };
         if let Err(err) = self.send_frame_meta(&meta) {
             self.invalidate_private_frames();
@@ -1814,20 +1841,15 @@ impl<T: Transport> Client<T> {
                         Some(_) => None,
                     };
                     if let Some(region) = valid_region {
-                        if region.is_some() {
-                            self.pending_inspect_max_edge = Some(req.max_edge);
-                            self.pending_inspect_region = region;
-                        } else {
-                            // Newer full-surface inspect request supersedes any queued ROI request.
-                            let prev_full_edge = if self.pending_inspect_region.is_none() {
-                                self.pending_inspect_max_edge
-                            } else {
-                                None
-                            };
-                            self.pending_inspect_region = None;
-                            self.pending_inspect_max_edge =
-                                Some(prev_full_edge.map_or(req.max_edge, |prev| prev.max(req.max_edge)));
+                        // Coalesce only full-surface requests. A newer ROI owns its own ID.
+                        let mut next = *req;
+                        if region.is_none()
+                            && let Some(prev) = self.pending_inspect
+                            && prev.region.is_none()
+                        {
+                            next.max_edge = prev.max_edge.max(req.max_edge);
                         }
+                        self.pending_inspect = Some(next);
                     }
                 }
             }

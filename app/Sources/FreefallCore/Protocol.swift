@@ -355,9 +355,25 @@ public struct FrameRequest: Codable, Equatable, Sendable {
     /// Optional `[x, y, w, h]` sub-region on the `0..1000` normalized grid of the
     /// shared display or target app for native physical-pixel ROI capture.
     public var region: [Int]? = nil
-    public init(max_edge: Int, region: [Int]? = nil) {
+    public var inspect_id: UInt32?
+    public init(max_edge: Int, region: [Int]? = nil, inspectID: UInt32? = nil) {
+        self.inspect_id = inspectID
         self.max_edge = max_edge
         self.region = region
+    }
+
+    public init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        max_edge = try data.decode(Int.self, forKey: .max_edge)
+        region = try data.decodeIfPresent([Int].self, forKey: .region)
+        if data.contains(.inspect_id) {
+            let id = try data.decode(UInt32.self, forKey: .inspect_id)
+            guard id > 0, region != nil else {
+                throw DecodingError.dataCorruptedError(forKey: .inspect_id, in: data,
+                                                      debugDescription: "Expected a positive ID for a region request")
+            }
+            inspect_id = id
+        }
     }
 }
 
@@ -612,11 +628,12 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     /// Exact `[x, y, w, h]` normalized `0..1000` sub-region actually captured for an
     /// on-demand native ROI frame; omitted on full-surface frames.
     public var crop_region: [Double]? = nil
+    public var inspect_id: UInt32?
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
                 windows: Int? = nil, captured: Double? = nil, tileGrid: String? = nil,
                 tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil,
                 diffTiles: [[Int]]? = nil, diffTileOverflow: Bool? = nil,
-                cropRegion: [Double]? = nil) {
+                cropRegion: [Double]? = nil, inspectID: UInt32? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -632,6 +649,7 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.diff_tiles = diffTiles
         self.diff_tile_overflow = diffTileOverflow
         self.crop_region = cropRegion
+        self.inspect_id = inspectID
     }
 }
 

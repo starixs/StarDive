@@ -40,6 +40,7 @@ public struct CapturedFrame: Sendable {
     /// Exact `[x, y, w, h]` normalized `0..1000` sub-region captured for an
     /// on-demand native ROI frame; nil on full-surface frames.
     public var cropRegion: [Double]? = nil
+    public var inspectID: UInt32? = nil
 
     public var mapping: Mapping { Mapping(shotW: width, shotH: height, display: display) }
     public var meta: FrameMeta {
@@ -48,7 +49,7 @@ public struct CapturedFrame: Sendable {
                   captured: captured.map { min($0, ts) }, tileGrid: tileGrid,
                   tileDiffRatio: tileDiffRatio, tileRGBDiffRatio: tileRGBDiffRatio,
                   diffTiles: diffTiles, diffTileOverflow: diffTileOverflow,
-                  cropRegion: cropRegion)
+                  cropRegion: cropRegion, inspectID: inspectID)
     }
 }
 
@@ -1068,6 +1069,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private struct PendingInspect {
         var maxEdge: Int
         var region: [Int]?
+        var inspectID: UInt32? = nil
     }
 
     private var pendingInspect: PendingInspect?
@@ -1076,7 +1078,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         case quiet(afterHold: Bool)
         case trailing(bypassPace: Bool)
         case actionBoundary
-        case inspect(maxEdge: Int, region: [Int]?)
+        case inspect(PendingInspect)
     }
 
     /// Resolve a `0..1000` normalized `[x, y, w, h]` sub-region inside `area` into
@@ -1336,12 +1338,12 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Capture one fresh frame at up to `maxEdge` pixels on its long edge
     /// (or native physical pixels of `region` when supplied) through the current
     /// content filter, mask and geometry checks.
-    func requestInspectSnapshot(maxEdge: Int, region: [Int]? = nil) {
+    func requestInspectSnapshot(maxEdge: Int, region: [Int]? = nil, inspectID: UInt32? = nil) {
         let clamped = min(max(maxEdge, options.maxEdge), 4096)
         queue.async { [weak self] in
             guard let self, !self.stopped, self.lastHold == nil else { return }
             self.refreshRegionIfDue()
-            self.requestSnapshot(.inspect(maxEdge: clamped, region: region))
+            self.requestSnapshot(.inspect(PendingInspect(maxEdge: clamped, region: region, inspectID: inspectID)))
         }
     }
 
@@ -1360,16 +1362,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !stopped, !snapshotPending, !regionPending, movingTo == nil else {
             if snapshotPending, !stopped, !regionPending, movingTo == nil {
                 switch kind {
-                case .inspect(let maxEdge, let region):
-                    if let region {
+                case .inspect(var request):
+                    if let region = request.region {
                         guard Self.resolveROISubrect(area: display, normRegion: region) != nil else { return }
-                        pendingInspect = PendingInspect(maxEdge: maxEdge, region: region)
                     } else if let existing = pendingInspect, existing.region == nil {
-                        pendingInspect = PendingInspect(maxEdge: max(existing.maxEdge, maxEdge), region: nil)
-                    } else {
-                        // Newer full-surface inspect request supersedes any queued ROI request.
-                        pendingInspect = PendingInspect(maxEdge: maxEdge, region: nil)
+                        request.maxEdge = max(existing.maxEdge, request.maxEdge)
                     }
+                    // The ID travels with the selected request, never with the latest callback.
+                    pendingInspect = request
                 case .trailing(let bypassPace) where stardiveSampling:
                     if var intent = trailing {
                         intent.snapshotQueued = true
@@ -1405,9 +1405,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         case .actionBoundary:
             inspectMaxEdge = nil
             guard pacer.actionBoundarySatisfied(by: asked) else { return }
-        case .inspect(let maxEdge, let region):
+        case .inspect(let request):
             guard lastHold == nil else { return }
-            if let region {
+            let maxEdge = request.maxEdge
+            if let region = request.region {
                 guard Self.resolveROISubrect(area: display, normRegion: region) != nil else { return }
                 // Capture the full shared surface at native physical resolution (.best) and
                 // crop exact pixels on GPU via CIImage, avoiding ScreenCaptureKit sourceRect
@@ -1440,7 +1441,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 defer {
                     if !self.stopped, !self.snapshotPending, !self.regionPending, self.movingTo == nil {
                         if let req = retryInspect, self.lastHold == nil {
-                            self.requestSnapshot(.inspect(maxEdge: req.maxEdge, region: req.region))
+                            self.requestSnapshot(.inspect(req))
                             if self.snapshotPending {
                                 if retryAction, self.pacer.hasActionBoundary {
                                     self.actionSnapshotQueued = true
@@ -1469,7 +1470,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 // An older stream callback may arrive while a snapshot is in flight.
                 // Unknown timing can veto a late snapshot but cannot prove freshness.
                 switch kind {
-                case .inspect(let maxEdge, _):
+                case .inspect(let request):
                     guard self.lastHold == nil else { return }
                     if let roi = resolvedROI {
                         guard !self.regionPending, self.movingTo == nil, self.display == roi.surfaceArea else { return }
@@ -1499,10 +1500,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                         self.emitROISnapshot(pb, fullWidth: fullW, fullHeight: fullH,
                                              pixelRect: bounds.pixelRect, outputMaxEdge: roi.outputMaxEdge,
                                              surfaceArea: roi.surfaceArea, subArea: bounds.subArea,
-                                             cropRegion: bounds.cropRegion, captured: asked)
+                                             cropRegion: bounds.cropRegion, captured: asked, inspectID: request.inspectID)
                     } else {
                         self.process(pb, status: nil, displayTime: nil, captured: asked,
-                                     afterHold: false, fromSnapshot: true, bypassPace: true, maxEdge: maxEdge)
+                                     afterHold: false, fromSnapshot: true, bypassPace: true, maxEdge: request.maxEdge)
                     }
                 case .actionBoundary:
                     guard self.pendingToken == token, self.lastHold == nil,
@@ -1528,7 +1529,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private func emitROISnapshot(_ pb: CVPixelBuffer, fullWidth: Int, fullHeight: Int,
                                  pixelRect: CGRect, outputMaxEdge: Int,
                                  surfaceArea: DisplayGeometry, subArea: DisplayGeometry,
-                                 cropRegion: [Double], captured: Double) {
+                                 cropRegion: [Double], captured: Double, inspectID: UInt32?) {
         guard !stopped else { return }
         let cropW = max(1, Int(pixelRect.width.rounded()))
         let cropH = max(1, Int(pixelRect.height.rounded()))
@@ -1583,7 +1584,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: outW, height: outH,
                               display: surfaceArea, changedRect: nil,
                               cropped: surfaceArea != fullDisplay, windows: windows,
-                              captured: captured, cropRegion: cropRegion))
+                              captured: captured, cropRegion: cropRegion, inspectID: inspectID))
     }
 
     func startWatchdog() {

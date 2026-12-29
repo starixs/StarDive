@@ -50,6 +50,7 @@ use windows::Win32::Security::Cryptography::{
 
 use crate::brain_manager::{BrainFingerprint, BrainManager, BrainRuntimePaths};
 use crate::confirmation::{self, Card};
+use crate::live_mic::{LiveMic, MicUpdate, negotiate_playback};
 use crate::{desktop_enum, island, journal, storage};
 
 const RAIXIS_SEED: &str = "raixis:doubao-seed-2-2-turbo";
@@ -227,6 +228,7 @@ struct LiveAudioBridge {
     started: Instant,
     seq: AtomicU32,
     active: AtomicBool,
+    can_play: bool,
     error_tx: mpsc::SyncSender<String>,
 }
 
@@ -424,6 +426,7 @@ enum HostCmd {
     LiveAudio {
         stream_id: String,
         active: bool,
+        idle: bool,
     },
     LiveText {
         stream_id: String,
@@ -499,7 +502,7 @@ impl SessionHost {
         let active_cleared = Arc::new(Condvar::new());
         let live_audio = Arc::new(Mutex::new(None));
         let voice_player = Arc::new(NativeVoicePlayer::new());
-        let voice_enabled = Arc::new(AtomicBool::new(true));
+        let voice_enabled = Arc::new(AtomicBool::new(false));
         let raixis_profile = Arc::new(Mutex::new(None));
 
         let (tx, rx) = mpsc::channel::<HostCmd>();
@@ -641,8 +644,10 @@ impl SessionHost {
     /// Forward one raw 20 ms (960 B) PCM16LE mic frame straight to the WS audio lane.
     /// Returns `true` if `stream_id` is currently owned by `SessionHost`.
     pub fn push_live_pcm20ms(&self, stream_id: &str, pcm: &[u8]) -> bool {
-        let bridge = self.live_audio.lock().ok().and_then(|g| g.clone());
-        if let Some(b) = bridge
+        // Serialize the final active check and the bounded enqueue with mute.
+        // No network I/O occurs inside send_20ms.
+        if let Ok(guard) = self.live_audio.lock()
+            && let Some(b) = guard.as_ref()
             && b.stream_id == stream_id
         {
             b.send_20ms(stream_id, pcm);
@@ -663,7 +668,7 @@ impl SessionHost {
     }
 
     /// Mute or unmute the live microphone over the persistent WS control lane.
-    pub fn set_live_audio(&self, stream_id: String, active: bool) -> Result<(), String> {
+    pub fn set_live_audio(&self, stream_id: String, active: bool, idle: bool) -> Result<(), String> {
         if !active {
             if let Ok(guard) = self.live_audio.lock()
                 && let Some(b) = guard.as_ref()
@@ -671,10 +676,30 @@ impl SessionHost {
             {
                 b.active.store(false, Ordering::Release);
                 self.voice_player.flush();
-                b.sender.clear_pending_media();
+                b.sender.clear_pending_audio();
             }
         }
-        self.send_cmd(HostCmd::LiveAudio { stream_id, active })
+        self.send_cmd(HostCmd::LiveAudio {
+            stream_id,
+            active,
+            idle,
+        })
+    }
+
+    /// Playback is negotiated once per call. A stale WebView callback must never
+    /// enable audio on a replacement stream or on a text-only route.
+    pub fn set_live_playback(&self, stream: &str, enabled: bool) -> Result<(), String> {
+        let guard = self.live_audio.lock().map_err(|_| "语音状态异常")?;
+        let bridge = guard
+            .as_ref()
+            .filter(|b| b.stream_id == stream && !b.run.stopped())
+            .ok_or("通话已结束")?;
+        let play = enabled && bridge.can_play;
+        self.voice_enabled.store(play, Ordering::Release);
+        if !play {
+            self.voice_player.flush();
+        }
+        Ok(())
     }
 
     /// Submit a live text reply (e.g. option chip click) over the persistent WS control lane.
@@ -1711,6 +1736,12 @@ fn ensure_connected_session<'a>(
     Ok((session, scope))
 }
 
+// A Listening label can also follow a question or an unverified dispatch.
+// Only a completed task can be saved as a successful interaction.
+fn task_completed(state: Option<&str>, needs_input: bool) -> bool {
+    state == Some("done") && !needs_input
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_task(
     run: &Arc<Run>,
@@ -1773,15 +1804,19 @@ fn execute_task(
         );
     };
     report(crate::funnel::Stage::Share);
-    // Windows grants access per capture target. Do not infer permission from the scope picker.
-    match session.client.capture_once() {
-        Ok(true) => report(crate::funnel::Stage::Permissions),
-        Ok(false) => {}
+    // A held first attempt is normal. Observe the first actual successful frame,
+    // including later paced captures. Never infer access from the scope picker.
+    let mut on_frame = crate::funnel::once_captured(|| {
+        report(crate::funnel::Stage::Permissions);
+    });
+    let first_sent = match session.client.capture_once() {
+        Ok(sent) => sent,
         Err(err) => {
             *slot = None;
             return Err(format!("无法继续捕获所选范围：{err}"));
         }
-    }
+    };
+    on_frame(first_sent);
     if session.client.stopped() {
         return Err("已连续按两次 Esc 停止。".into());
     }
@@ -1802,7 +1837,11 @@ fn execute_task(
 
     let started = Instant::now();
     let mut pacer = FramePacer::default();
-    pacer.note_sent(started, session.client.last_frame_captured_at());
+    if first_sent {
+        pacer.note_sent(started, session.client.last_frame_captured_at());
+    } else {
+        pacer.note_attempt(started);
+    }
     let mut last_sample = started;
     let mut action_armed_at: Option<Instant> = None;
 
@@ -2049,6 +2088,7 @@ fn execute_task(
                             None => t.title == text,
                         };
                         if mine && (our_task_id.is_some() || matches!(t.state.as_str(), "done" | "stopped")) {
+                            needs_input |= t.needs_input == Some(true);
                             task_state = Some(t.state.clone());
                         }
                         if mine && !busy_seen {
@@ -2067,7 +2107,7 @@ fn execute_task(
         }
 
         // Frame pacing refresh while task executes.
-        if let Err(err) = step_frame_pacer(
+        match step_frame_pacer(
             &mut session.client,
             &mut pacer,
             &mut last_sample,
@@ -2075,8 +2115,11 @@ fn execute_task(
             prev_results,
             ev.as_ref(),
         ) {
-            drop_session = true;
-            break Err(format!("画面捕获中断：{err}"));
+            Ok(sent) => on_frame(sent),
+            Err(err) => {
+                drop_session = true;
+                break Err(format!("画面捕获中断：{err}"));
+            }
         }
     };
 
@@ -2096,8 +2139,9 @@ fn execute_task(
 
     outcome?;
 
-    // Record completed user task into local DPAPI memory so Settings UI stays in sync.
-    if let Ok(paths) = BrainRuntimePaths::discover_desktop()
+    let completed = task_completed(task_state.as_deref(), needs_input);
+    if completed
+        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
         && matches!(service.provider.as_str(), "raixis" | "ark")
     {
         match record_memory(&paths.service_home, &service.provider, &text) {
@@ -2120,6 +2164,7 @@ fn execute_task(
             answers.join("\n")
         },
         "needs_input": needs_input,
+        "completed": completed,
     });
     if !question_options.is_empty() {
         out["options"] = json!(question_options);
@@ -2167,7 +2212,7 @@ fn execute_live(
         p.validate_for_run()?;
     }
 
-    let (live_provider, speak_voice, hosted) =
+    let (live_provider, supports_voice, hosted) =
         if speech == "raixis-live" && profile.as_ref().is_some_and(|p| p.signed && p.realtime) {
             if profile.as_ref().is_some_and(|p| p.qwen_realtime) {
                 // Fast-brain (ADR 0002): Audio In Only (`speak: false`).
@@ -2180,11 +2225,13 @@ fn execute_live(
             (RAIXIS_SEED, false, false)
         };
 
-    voice_enabled.store(speak_voice, Ordering::Release);
+    let speak_voice = negotiate_playback(official, supports_voice, req["read"].as_bool());
+    // Stay silent until the island rechecks the current preference on live.state.
+    voice_enabled.store(false, Ordering::Release);
     let _ = app.emit_to(
         "island",
         "live",
-        json!({"stream": stream_id, "kind": "route", "hosted": hosted}),
+        json!({"stream": stream_id, "kind": "route", "hosted": hosted, "nativePlayback": speak_voice}),
     );
 
     let service = resolve_service(req, official)?;
@@ -2215,16 +2262,20 @@ fn execute_live(
         );
     };
     report(crate::funnel::Stage::Share);
-    // Windows grants access per capture target. Do not infer permission from the scope picker.
-    match session.client.capture_once() {
-        Ok(true) => report(crate::funnel::Stage::Permissions),
-        Ok(false) => {}
+    // A held first attempt is normal. Observe the first actual successful frame,
+    // including later paced captures. Never infer access from the scope picker.
+    let mut on_frame = crate::funnel::once_captured(|| {
+        report(crate::funnel::Stage::Permissions);
+        crate::log_bridge_note("INFO", "live_capture_ok", Some("live"), None, None);
+    });
+    let first_sent = match session.client.capture_once() {
+        Ok(sent) => sent,
         Err(err) => {
             *slot = None;
             return Err(format!("无法继续捕获所选范围：{err}"));
         }
-    }
-    crate::log_bridge_note("INFO", "live_capture_ok", Some("live"), None, None);
+    };
+    on_frame(first_sent);
     if session.client.stopped() {
         return Err("已连续按两次 Esc 停止。".into());
     }
@@ -2235,6 +2286,7 @@ fn execute_live(
     let bridge = Arc::new(LiveAudioBridge {
         run: run.input.token.clone(),
         stream_id: stream_id.clone(),
+        can_play: speak_voice,
         sender: session.sender.clone(),
         started: session.client.started_at(),
         seq: AtomicU32::new(0),
@@ -2263,14 +2315,17 @@ fn execute_live(
 
     let started = Instant::now();
     let mut saw_live_state = false;
-    let mut resuming_audio = false;
+    let mut audio = LiveMic::Listening;
     let mut need_stop_drain = false;
     let mut pacer = FramePacer::default();
-    pacer.note_sent(started, session.client.last_frame_captured_at());
+    if first_sent {
+        pacer.note_sent(started, session.client.last_frame_captured_at());
+    } else {
+        pacer.note_attempt(started);
+    }
     let mut last_sample = started;
     let mut action_armed_at: Option<Instant> = None;
-    let mut task_active = false;
-    let mut muted = false;
+
     let mut last_answers: Vec<String> = Vec::new();
     let mut end_error: Option<String> = None;
     let mut ended_muted = false;
@@ -2297,6 +2352,14 @@ fn execute_live(
             *slot = None;
             return Err(format!("实时音频通道已断开：{error}"));
         }
+        if audio.timed_out(Instant::now(), LIVE_START_TIMEOUT) {
+            bridge.active.store(false, Ordering::Release);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            let _ = session.client.stop_live(false);
+            let _ = session.client.release_input();
+            *slot = None;
+            return Err("等待收音状态超时，通话已停止。请核对最后一步。".into());
+        }
         if !saw_live_state && started.elapsed() >= LIVE_START_TIMEOUT {
             crate::log_bridge_note("WARNING", "live_start_timeout", Some("live"), None, None);
             bridge.active.store(false, Ordering::Release);
@@ -2316,60 +2379,24 @@ fn execute_live(
 
         let mut decision = spoken_answer.take();
         // Process urgent host commands (`LiveAudio`, `LiveText`, `ConfirmDecision`, `MemorySync`).
-        let mut stop_now = false;
         loop {
             run.check()?;
             match rx.try_recv() {
-                Ok(HostCmd::LiveAudio { stream_id: sid, active }) if sid == stream_id => {
+                Ok(HostCmd::LiveAudio {
+                    stream_id: sid,
+                    active,
+                    idle,
+                }) if sid == stream_id => {
                     if !active {
-                        muted = true;
-                        resuming_audio = false;
                         bridge.active.store(false, Ordering::Release);
-                        bridge.sender.clear_pending_media();
+                        bridge.sender.clear_pending_audio();
                         voice_player.flush();
-                        let keep = task_active;
-                        if let Err(err) = session.client.stop_live(keep) {
-                            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-                            let _ = session.client.release_input();
-                            *slot = None;
-                            return Err(format!("实时语音控制失败：{err}"));
-                        }
-                        if keep {
-                            let _ = app.emit_to(
-                                "island",
-                                "live",
-                                json!({"stream": stream_id, "kind": "audio_paused", "paused": true}),
-                            );
-                        } else {
-                            ended_muted = true;
-                            let _ = app.emit_to(
-                                "island",
-                                "live",
-                                json!({"stream": stream_id, "kind": "state", "on": false}),
-                            );
-                            need_stop_drain = true;
-                            stop_now = true;
-                            break;
-                        }
-                    } else if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
-                        // Roll back muted state when resuming audio fails so UI and host stay in sync.
-                        muted = true;
-                        resuming_audio = false;
-                        bridge.active.store(false, Ordering::Release);
-                        let _ = app.emit_to(
-                            "island",
-                            "live",
-                            json!({
-                                "stream": stream_id,
-                                "kind": "audio_paused",
-                                "paused": true,
-                                "error": format!("恢复收音失败：{err}")
-                            }),
-                        );
-                    } else {
-                        // Wait for Brain `live.state(on=True)` before enabling uplink PCM frames.
-                        muted = false;
-                        resuming_audio = true;
+                    }
+                    if let Err(err) = audio.request(&mut session.client, active, idle, live_provider, speak_voice) {
+                        fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                        let _ = session.client.release_input();
+                        *slot = None;
+                        return Err(format!("实时语音控制失败：{err}"));
                     }
                 }
                 Ok(HostCmd::LiveText { stream_id: sid, text }) if sid == stream_id => {
@@ -2427,9 +2454,6 @@ fn execute_live(
                 Err(mpsc::TryRecvError::Empty) => break,
                 Ok(_) => {}
             }
-        }
-        if stop_now {
-            break;
         }
 
         if let Err(err) = session.client.poll_user() {
@@ -2516,42 +2540,42 @@ fn execute_live(
                         None,
                         None,
                     );
-                    if !st.on && st.task_active == Some(true) {
-                        muted = true;
-                        resuming_audio = false;
-                        bridge.active.store(false, Ordering::Release);
-                        let _ = app.emit_to(
+                    match audio.observe(st.on, st.task_active) {
+                        MicUpdate::Ignored => {}
+                        MicUpdate::Paused => {
+                            bridge.active.store(false, Ordering::Release);
+                            let _ = app.emit_to(
                             "island",
                             "live",
-                            json!({"stream": stream_id, "kind": "audio_paused", "paused": true}),
+                            json!({"stream": stream_id, "kind": "audio_paused", "paused": true, "taskActive": true}),
                         );
-                    } else {
-                        let live_on = st.on;
-                        if let Some(active) = st.task_active {
-                            task_active = active;
                         }
-                        bridge.active.store(live_on && !muted, Ordering::Release);
-                        if live_on && !muted && resuming_audio {
-                            resuming_audio = false;
+                        MicUpdate::Listening => {
+                            bridge.active.store(true, Ordering::Release);
                             let _ = app.emit_to(
                                 "island",
                                 "live",
-                                json!({"stream": stream_id, "kind": "audio_paused", "paused": false}),
+                                json!({"stream": stream_id, "kind": "state", "on": true}),
                             );
                         }
-                        let _ = app.emit_to(
-                            "island",
-                            "live",
-                            json!({"stream": stream_id, "kind": "state", "on": live_on}),
-                        );
-                        if !live_on {
+                        MicUpdate::Ended { muted, resuming } => {
+                            bridge.active.store(false, Ordering::Release);
+                            let _ = app.emit_to(
+                                "island",
+                                "live",
+                                json!({"stream": stream_id, "kind": "state", "on": false}),
+                            );
                             if let Some(err) = st.error.as_deref().filter(|e| !e.is_empty()) {
                                 if is_auth_or_billing_error(err) {
                                     mark_raixis_profile_stale(raixis_profile);
                                 }
                                 end_error = Some(friendly_problem(err, "raixis"));
-                            } else if muted {
-                                ended_muted = true;
+                            } else if resuming {
+                                // The kept job retired before the resume reached the server.
+                                // Do not reuse a socket that may already have a new live.start.
+                                end_error = Some("任务已结束，请重新开启麦克风。".into());
+                            } else {
+                                ended_muted = muted;
                             }
                             break;
                         }
@@ -2623,15 +2647,14 @@ fn execute_live(
                     if let Some(stage) = crate::funnel::Stage::user_task(&t.state, t.origin.as_deref()) {
                         report(stage);
                     }
-                    task_active = t.state == "active";
                     let _ = app.emit_to(
                         "island",
                         "live",
-                        json!({"stream": stream_id, "kind": "task", "state": t.state}),
+                        json!({"stream": stream_id, "kind": "task", "state": t.state, "taskId": t.task_id, "needs_input": t.needs_input == Some(true)}),
                     );
                 }
                 BrainEvent::Label(l) => {
-                    if matches!(l.label.as_str(), "Listening" | "Working") {
+                    if matches!(l.label.as_str(), "Listening" | "Working" | "Thinking") {
                         let _ = app.emit_to(
                             "island",
                             "live",
@@ -2695,7 +2718,7 @@ fn execute_live(
             }
         }
 
-        if let Err(err) = step_frame_pacer(
+        match step_frame_pacer(
             &mut session.client,
             &mut pacer,
             &mut last_sample,
@@ -2703,9 +2726,14 @@ fn execute_live(
             prev_results,
             ev.as_ref(),
         ) {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-            *slot = None;
-            return Err(format!("画面捕获中断：{err}"));
+            Ok(sent) => on_frame(sent),
+            Err(err) => {
+                bridge.active.store(false, Ordering::Release);
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                let _ = session.client.release_input();
+                *slot = None;
+                return Err(format!("画面捕获中断：{err}"));
+            }
         }
     }
 
@@ -2751,7 +2779,7 @@ fn step_frame_pacer(
     action_armed_at: &mut Option<Instant>,
     prev_results: usize,
     ev: Option<&BrainEvent>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let now = Instant::now();
     let mut flush_now = false;
     if let Some(posted) = client.take_action_posted_at() {
@@ -2782,20 +2810,22 @@ fn step_frame_pacer(
                 }
                 *last_sample = done;
             }
-            return Ok(());
+            return Ok(true);
         }
     }
 
     if flush_now {
         pacer.note_attempt(now);
-        let _ = client.capture_once()?;
+        if !client.capture_once()? {
+            return Ok(false);
+        }
         let done = Instant::now();
         pacer.note_sent(done, client.last_frame_captured_at());
         if !pacer.has_action_boundary() {
             *action_armed_at = None;
         }
         *last_sample = done;
-        return Ok(());
+        return Ok(true);
     }
 
     if now.saturating_duration_since(*last_sample) >= LOCAL_SAMPLE_INTERVAL
@@ -2803,51 +2833,38 @@ fn step_frame_pacer(
         || action_armed_at.is_some()
     {
         *last_sample = now;
-        match client.sample_for_pacing()? {
-            SampleResult::Unsupported => {
-                if pacer.next_due_in(now).is_some_and(|d| d.is_zero()) {
-                    pacer.note_attempt(now);
-                    let _ = client.capture_once()?;
-                    let done = Instant::now();
-                    pacer.note_sent(done, client.last_frame_captured_at());
-                }
-            }
+        let mut confirmed_idle = None;
+        let send = match client.sample_for_pacing()? {
+            SampleResult::Unsupported => pacer.next_due_in(now).is_some_and(|d| d.is_zero()),
             SampleResult::Sampled {
                 changed, captured_at, ..
-            } => {
-                if pacer.on_sample(changed, now, captured_at, false) == PaceDecision::SendNow {
-                    pacer.note_attempt(now);
-                    let _ = client.capture_once()?;
-                    let done = Instant::now();
-                    pacer.note_sent(done, client.last_frame_captured_at());
-                    if !pacer.has_action_boundary() {
-                        *action_armed_at = None;
-                    }
-                }
-            }
+            } => pacer.on_sample(changed, now, captured_at, false) == PaceDecision::SendNow,
             SampleResult::Idle { captured_at } => {
-                let confirmed_idle = action_armed_at
+                confirmed_idle = action_armed_at
                     .filter(|&posted| now.saturating_duration_since(posted) >= ACTION_IDLE_CONFIRM)
                     .map(|_| now);
-                if pacer.on_idle(now, confirmed_idle.or(captured_at)) == PaceDecision::SendNow {
-                    pacer.note_attempt(now);
-                    let prev_cap = client.last_frame_captured_at();
-                    let _ = if confirmed_idle.is_some() {
-                        client.capture_idle_confirm()?
-                    } else {
-                        client.capture_once()?
-                    };
-                    let done = Instant::now();
-                    let sent_cap = client.last_frame_captured_at();
-                    pacer.note_sent(done, sent_cap);
-                    if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
-                        *action_armed_at = None;
-                    }
+                pacer.on_idle(now, confirmed_idle.or(captured_at)) == PaceDecision::SendNow
+            }
+        };
+        if send {
+            pacer.note_attempt(now);
+            let prev_cap = client.last_frame_captured_at();
+            let sent = if confirmed_idle.is_some() {
+                client.capture_idle_confirm()?
+            } else {
+                client.capture_once()?
+            };
+            if sent {
+                let sent_cap = client.last_frame_captured_at();
+                pacer.note_sent(Instant::now(), sent_cap);
+                if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
+                    *action_armed_at = None;
                 }
             }
+            return Ok(sent);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -4052,6 +4069,7 @@ mod tests {
         let bridge = LiveAudioBridge {
             run: RunInterrupt::default(),
             stream_id: "current".into(),
+            can_play: false,
             sender: transport.sender(),
             started: Instant::now(),
             seq: AtomicU32::new(0),
@@ -4111,6 +4129,7 @@ mod tests {
         let bridge = LiveAudioBridge {
             run: RunInterrupt::default(),
             stream_id: "current".into(),
+            can_play: false,
             sender: transport.sender(),
             started: Instant::now(),
             seq: AtomicU32::new(0),
@@ -4484,6 +4503,14 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
     }
 
     #[test]
+    fn only_confirmed_completion_counts_for_memory_and_starters() {
+        assert!(task_completed(Some("done"), false));
+        assert!(!task_completed(Some("done"), true));
+        assert!(!task_completed(Some("stopped"), false));
+        assert!(!task_completed(None, false));
+    }
+
+    #[test]
     fn idle_ui_turn_tracker_tracks_task_lifecycle_and_settle_timeouts() {
         use freefall_client_core::protocol::{LabelUpdated, Say, TaskUpdated};
 
@@ -4509,6 +4536,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             title: "t".into(),
             state: "active".into(),
             origin: Some("user".into()),
+            needs_input: None,
         });
         assert!(!task_tracker.on_event(&active, t0 + Duration::from_millis(50)));
         assert!(!task_tracker.timed_out(t0 + Duration::from_secs(10), false));
@@ -4517,6 +4545,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             title: "t".into(),
             state: "done".into(),
             origin: Some("user".into()),
+            needs_input: None,
         });
         assert!(!task_tracker.on_event(&done, t0 + Duration::from_secs(2)));
         let listening = BrainEvent::Label(LabelUpdated {

@@ -80,6 +80,16 @@ fn already_reported(home: &std::path::Path, key: &str, stage: Stage) -> bool {
         .is_file()
 }
 
+/// A single task can encounter several held frames before its first successful capture.
+pub(crate) fn once_captured(report: impl FnOnce()) -> impl FnMut(bool) {
+    let mut pending = Some(report);
+    move |sent| {
+        if sent && let Some(report) = pending.take() {
+            report();
+        }
+    }
+}
+
 pub(crate) fn report(app: &AppHandle, profile: Option<&RaixisProfile>, provider: &str, stage: Stage, mode: &str) {
     let Some(request) = payload(profile, provider, stage, mode) else {
         return;
@@ -103,6 +113,18 @@ pub(crate) fn report(app: &AppHandle, profile: Option<&RaixisProfile>, provider:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_follows_the_first_success_even_after_a_held_frame() {
+        let count = std::cell::Cell::new(0);
+        let mut frame = once_captured(|| count.set(count.get() + 1));
+        frame(false);
+        frame(false);
+        assert_eq!(count.get(), 0);
+        frame(true);
+        frame(true);
+        assert_eq!(count.get(), 1);
+    }
 
     #[test]
     fn webview_can_only_confirm_a_share_from_settings() {

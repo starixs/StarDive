@@ -183,7 +183,7 @@ final class IslandSession: ObservableObject {
             result = CGSize(width: max(IslandPhase.listening.size.width, 412), height: IslandPhase.listening.size.height)
         }
         if showsStarterRow {
-            result.width = max(result.width, 468)
+            result.width = max(result.width, SeedLanguage.chinese ? 468 : 524)
             result.height += 40
         }
         return result

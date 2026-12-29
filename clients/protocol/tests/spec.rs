@@ -324,3 +324,12 @@ fn frames_parse_and_encode() {
     }
     assert!(encode_brain("session.create", "i", "s", 0.0, &json!({})).is_err());
 }
+
+#[test]
+fn tagged_frame_metadata_is_only_for_crops() {
+    let decode = |v| ClientEvent::decode("media.frame.meta", v);
+    assert!(decode(json!({"seq": 7, "inspect_id": 1})).is_err());
+    for invalid in [json!(null), json!(0), json!(-1), json!(true), json!(4294967296u64)] {
+        assert!(decode(json!({"seq": 7, "inspect_id": invalid, "crop_region":[10,10,100,100]})).is_err());
+    }
+}
