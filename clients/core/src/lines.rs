@@ -46,6 +46,7 @@ pub enum Line {
         y1: i64,
         x2: i64,
         y2: i64,
+        waypoints: Vec<(i64, i64)>,
     },
     Scroll {
         x: i64,
@@ -358,12 +359,25 @@ pub fn parse(line: &str) -> Result<Line, String> {
             x: int(toks.next())?,
             y: int(toks.next())?,
         },
-        "drag" => Line::Drag {
-            x1: int(toks.next())?,
-            y1: int(toks.next())?,
-            x2: int(toks.next())?,
-            y2: int(toks.next())?,
-        },
+        "drag" => {
+            let mut vals = Vec::new();
+            while let Some(t) = toks.next() {
+                vals.push(int(Some(t))?);
+            }
+            if vals.len() < 4 || vals.len() % 2 != 0 || vals.len() > 80 {
+                return Err("drag needs X1 Y1 X2 Y2".into());
+            }
+            let x1 = vals[0];
+            let y1 = vals[1];
+            let x2 = vals[vals.len() - 2];
+            let y2 = vals[vals.len() - 1];
+            let waypoints = if vals.len() > 4 {
+                vals[2..vals.len() - 2].chunks_exact(2).map(|c| (c[0], c[1])).collect()
+            } else {
+                Vec::new()
+            };
+            Line::Drag { x1, y1, x2, y2, waypoints }
+        }
         "scroll" => Line::Scroll {
             x: int(toks.next())?,
             y: int(toks.next())?,

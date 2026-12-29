@@ -8,7 +8,7 @@ import re
 
 from freefall.commands import element_dialog, element_name, element_names
 from freefall.decide.local import BACKS_OUT, normalize
-from freefall.safety.gate import has_line_break
+from freefall.safety.gate import TEXT_INPUT_ROLES, has_line_break
 
 _SPEND = re.compile(
     r"付款|支付(?!设置|方式|记录|寶|宝)|扣[款费費]|[购購][买買]|下[单單]|结[账算]|結[帳算]|"
@@ -83,6 +83,14 @@ def sensitive_control(el):
 
 def needs_approval(cmd, context, under, elements, keys, *, intent_sensitive=None):
     if keys & {"delete", "forwarddelete"}:
+        if "cmd" in keys or ("shift" in keys and "forwarddelete" in keys):
+            return True
+        if not elements:
+            return True
+        if sensitive(under) or any(sensitive_control(el) for el in elements):
+            return True
+        if all(str(el.get("role") or "") in TEXT_INPUT_ROLES for el in elements):
+            return False
         return True
     if cmd.verb in ("type", "el_type"):
         # Typing a description of a purchase is not purchasing. A line

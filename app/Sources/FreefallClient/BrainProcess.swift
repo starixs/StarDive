@@ -431,6 +431,10 @@ public final class BrainProcess {
         return lock.withLock { answer }
     }
 
+    /// Optional provider supplying Keychain-owned secrets (Raixis session &
+    /// memory key) to pass over the brain's stdin pipe instead of `/usr/bin/security`.
+    public var readAppSecrets: (() -> (raixisSession: String?, memoryKey: String?))?
+
     func start(host: String, port: Int, requested: Int? = nil, providerSpec: String, arguments: [String] = [],
                environment: [String: String] = [:], keys: [String: String]) -> Outcome {
         if cancelling {
@@ -453,7 +457,17 @@ public final class BrainProcess {
         p.arguments = cmd.arguments
         let token = BrainLaunch.newOwnerToken()
         p.environment = BrainLaunch.childEnvironment(base: baseEnvironment, keys: keys, ownerToken: token,
-                                                     providerSpec: providerSpec, extraEnv: environment, edition: edition)
+                                                     providerSpec: providerSpec, extraEnv: environment,
+                                                     edition: edition, secretsViaStdin: true)
+        let appSecrets = readAppSecrets?()
+        let secretsLine = BrainLaunch.secretsPayload(
+            ownerToken: token,
+            keys: keys,
+            providerSpec: providerSpec,
+            edition: edition,
+            raixisSession: appSecrets?.raixisSession,
+            memoryKey: appSecrets?.memoryKey
+        )
         let log = logURL
         // Owner-only log (0600): it never holds keys, but it holds what the brain said.
         // The last run's log moves to brain.1.log first, so a restart after the
@@ -472,6 +486,7 @@ public final class BrainProcess {
             logger.log(.brain, level: .error, "brain process spawn failed: \(error.localizedDescription)")
             return .failed("Could not start the brain (\(cmd.executable)): \(error.localizedDescription)")
         }
+        try? pipe.fileHandleForWriting.write(contentsOf: secretsLine)
         process = p
         setOwner((token, host, port, requested ?? port))
         spec = providerSpec

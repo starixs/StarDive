@@ -48,7 +48,9 @@ class OpenAIResponses:
         }
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
-        key = self.api_key or os.environ.get("OPENAI_API_KEY")
+        from freefall import secrets_store
+
+        key = self.api_key or secrets_store.get_api_key("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
         if not key:
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
         async with httpx.AsyncClient(timeout=60) as client:

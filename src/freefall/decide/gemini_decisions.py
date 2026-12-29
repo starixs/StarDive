@@ -152,7 +152,15 @@ class GeminiDecider:
         for q in questions:
             if not _KEY.fullmatch(q.name):
                 raise ValueError("Gemini Decisions needs question names of 1 to 64 letters, digits, _ or -")
-        key = self.api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        from freefall import secrets_store
+
+        key = (
+            self.api_key
+            or secrets_store.get_api_key("GEMINI_API_KEY")
+            or secrets_store.get_api_key("GOOGLE_API_KEY")
+            or os.environ.get("GEMINI_API_KEY")
+            or os.environ.get("GOOGLE_API_KEY")
+        )
         if not key:
             raise RuntimeError("no Gemini API key (set GEMINI_API_KEY)")
         start = perf_counter()

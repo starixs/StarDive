@@ -42,6 +42,9 @@ DEFAULT_STALL_LIMIT = 5.0
 DEFAULT_WATCHDOG_THRESHOLD = 3.0
 DEFAULT_MAX_PRODUCTIVE_SCROLLS = 12
 DEFAULT_MAX_CONSECUTIVE_OBS = 2
+DEFAULT_MAX_CONSECUTIVE_WAITS = 5
+DEFAULT_MAX_CONSECUTIVE_REPLANS = 10
+DEFAULT_MAX_SAME_ACTION_REPEATS = 6
 DEFAULT_MAX_CONSECUTIVE_VFS_WRITES = 3
 DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT = 3
 
@@ -287,6 +290,21 @@ def _watchdog_message(reason: str, *, scrolls: int = 0, waits: int = 0, stall_sc
             "[Watchdog] 多次等待后画面仍无明显变化。"
             "如无加载迹象，请换一条操作路径、检查是否被弹窗阻挡，或向用户说明现状。"
         )
+    if reason == "wait_loop":
+        return (
+            "[Watchdog] 已连续多步仅执行 wait 等待（即便背景视频或动画在变化）。"
+            "请不要继续盲等：立即核对目标并执行具体操作，或向用户说明现状。"
+        )
+    if reason == "replan_loop":
+        return (
+            "[Watchdog] 连续多步因画面或区域变动重新规划且未推进目标。"
+            "请暂停原地重试，改用快捷键、全屏观察或向用户说明当前状态。"
+        )
+    if reason == "repeat_action_loop":
+        return (
+            "[Watchdog] 检测到连续多步重复执行完全相同的操作且未产生实质进展（忽略背景动画变化）。"
+            "请停止机械重复，核对界面焦点或换一条路径。"
+        )
     if reason == "action_failed":
         return "[Watchdog] 连续操作未生效或被拒。请重新核对当前画面、焦点或权限状态，切勿重复同一失败动作。"
     return (
@@ -313,6 +331,9 @@ class TaskProgress:
     watchdog_threshold: float = DEFAULT_WATCHDOG_THRESHOLD
     max_productive_scrolls: int = DEFAULT_MAX_PRODUCTIVE_SCROLLS
     max_consecutive_obs: int = DEFAULT_MAX_CONSECUTIVE_OBS
+    max_consecutive_waits: int = DEFAULT_MAX_CONSECUTIVE_WAITS
+    max_consecutive_replans: int = DEFAULT_MAX_CONSECUTIVE_REPLANS
+    max_same_action_repeats: int = DEFAULT_MAX_SAME_ACTION_REPEATS
     max_revisits_without_artifact: int = DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT
 
     # Live counters & state ring
@@ -323,6 +344,10 @@ class TaskProgress:
     action_steps: int = 0
     observe_steps: int = 0
     consecutive_obs: int = 0
+    consecutive_waits: int = 0
+    consecutive_replans: int = 0
+    consecutive_same_action: int = 0
+    _last_action_sig: str = ""
     consecutive_internal: int = 0
     had_external_since_note: bool = True
     _watchdog_fired: bool = False
@@ -572,9 +597,18 @@ class TaskProgress:
         )
         if replan or is_pure_observe or (norm_verbs and all(v in _PURE_OBSERVE_VERBS for v in norm_verbs)):
             self.observe_steps += 1
-            self.consecutive_obs = 0 if replan else self.consecutive_obs + 1
+            if replan:
+                self.consecutive_obs = 0
+                self.consecutive_replans += 1
+            else:
+                self.consecutive_replans = 0
+                self.consecutive_obs += 1
             stall_delta = 0.0
-            if self.consecutive_obs > self.max_consecutive_obs:
+            if replan and self.max_consecutive_replans > 0 and self.consecutive_replans >= self.max_consecutive_replans:
+                stall_delta = max(2.0, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 2.0
+                self.stall_score += stall_delta
+                self.stall_reason = "replan_loop"
+            elif self.consecutive_obs > self.max_consecutive_obs:
                 stall_delta = 1.5
                 self.stall_score += stall_delta
                 self.stall_reason = "pure_observe_loop"
@@ -587,6 +621,7 @@ class TaskProgress:
 
         self.action_steps += 1
         self.consecutive_obs = 0
+        self.consecutive_replans = 0
 
         # Case 1: Pure internal step (`note` / `task` / `vfs_patch` only, no external desktop action).
         if norm_verbs and all(v in _INTERNAL_VERBS for v in norm_verbs):
@@ -622,6 +657,9 @@ class TaskProgress:
 
         # Case 3: Pure wait step.
         if all(v in (_INTERNAL_VERBS | {"wait"}) for v in norm_verbs):
+            self.consecutive_waits += 1
+            self.consecutive_same_action = 0
+            self._last_action_sig = ""
             changed = _screen_changed(
                 before_jpeg,
                 after_jpeg,
@@ -631,6 +669,20 @@ class TaskProgress:
                 after_rgb=after_rgb,
             )
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
+            if page_changed:
+                self.consecutive_waits = 0
+            if (
+                self.max_consecutive_waits > 0
+                and self.consecutive_waits >= self.max_consecutive_waits
+                and not page_changed
+            ):
+                # Hard cap on consecutive pure waits regardless of ambient video/animation changes.
+                stall_delta = max(1.5, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 1.5
+                self.stall_score += stall_delta
+                self.stall_reason = "wait_loop" if changed else "wait_no_change"
+                return self._finalize_verdict(
+                    progressed=False, stall_delta=stall_delta, is_cycle=False, is_observe_only=False
+                )
             if (changed and not no_visual_change) or page_changed:
                 self.stall_score = 0.0
                 self.stall_reason = ""
@@ -647,6 +699,7 @@ class TaskProgress:
             )
 
         # Case 4: External acting step (click/type/key/scroll/drag/open/move/overlay).
+        self.consecutive_waits = 0
         self.consecutive_internal = 0
         self.had_external_since_note = True
         previous_click = self._last_click_point
@@ -655,6 +708,18 @@ class TaskProgress:
         resolved_after_luma = _resolve_luma(after_jpeg, after_luma)
         if verified_write:
             self.record_artifact_progress()
+
+        # Track consecutive identical non-scroll actions independent of background video/animation.
+        action_sig = self._build_action_signature(norm_verbs, receipts, click_points)
+        page_changed_early = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
+        if verified_write or novel_note_written or page_changed_early or not action_sig:
+            self.consecutive_same_action = 0
+            self._last_action_sig = ""
+        elif action_sig == self._last_action_sig:
+            self.consecutive_same_action += 1
+        else:
+            self._last_action_sig = action_sig
+            self.consecutive_same_action = 1
 
         progressed = False
         stall_delta = 0.0
@@ -724,6 +789,13 @@ class TaskProgress:
                 elif zone.hits >= 12:
                     stall_delta = 1.0
                     self.stall_score += stall_delta
+            elif self.max_same_action_repeats > 0 and self.consecutive_same_action >= self.max_same_action_repeats:
+                # Identical action repeated without verified writes, novel notes, or page switch:
+                # halt even if ambient screen pixels (e.g. video playback) keep changing.
+                stall_delta = max(2.0, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 2.0
+                self.stall_score += stall_delta
+                self.stall_reason = "repeat_action_loop"
+                is_cycle = True
             elif (
                 no_progress
                 and background_animation
@@ -766,9 +838,17 @@ class TaskProgress:
                     self.stall_reason = "page_revisit"
                     is_cycle = True
                 else:
-                    self.stall_score = 0.0
-                    self.stall_reason = ""
-                    progressed = True
+                    if self.max_same_action_repeats > 0 and self.consecutive_same_action >= max(
+                        3, self.max_same_action_repeats - 2
+                    ):
+                        # Approaching repeat-action cap on animated screen: warn instead of resetting score.
+                        stall_delta = 1.0
+                        self.stall_score += stall_delta
+                        self.stall_reason = "repeat_action_loop"
+                    else:
+                        self.stall_score = 0.0
+                        self.stall_reason = ""
+                        progressed = True
                 if resolved_after_luma is not None or pkey[0]:
                     self._state_ring.append(
                         StateFingerprint(
@@ -973,6 +1053,32 @@ class TaskProgress:
             del self.click_zones[:-8]
         return new_zone
 
+    @staticmethod
+    def _build_action_signature(
+        norm_verbs: tuple[str, ...],
+        receipts: Sequence[str],
+        click_points: Sequence[tuple[int, int]],
+    ) -> str:
+        """Build a stable action signature for repeat detection, ignoring scroll/internal verbs."""
+        if not norm_verbs or any(v == "scroll" for v in norm_verbs):
+            return ""
+        parts: list[str] = []
+        for idx, verb in enumerate(norm_verbs):
+            if verb in _INTERNAL_VERBS or verb in _PURE_OBSERVE_VERBS or verb == "wait":
+                continue
+            head = ""
+            if idx < len(receipts):
+                head = receipts[idx].partition("->")[0].strip().casefold()
+            if verb in _CLICK_VERBS and click_points:
+                px, py = click_points[-1]
+                # Bucket clicks into 16px grid cells to catch near-identical repeated clicks.
+                parts.append(f"{verb}@{px // 16},{py // 16}")
+            elif head:
+                parts.append(head[:120])
+            else:
+                parts.append(verb)
+        return "|".join(parts)
+
     def consume_inspect_flag(self) -> tuple[str, tuple[int, int] | None] | None:
         request, self._pending_inspect = self._pending_inspect, None
         return request
@@ -998,6 +1104,9 @@ class TaskProgress:
                 "scroll_no_displacement": "连续滚动但画面未产生位移（可能已触底或当前控件不响应滚轮）",
                 "scroll_no_progress": f"连续同向滚动 {self.scrolls} 次未产生新进展",
                 "wait_no_change": "连续等待画面仍无变化",
+                "wait_loop": "连续多步仅等待未推进目标",
+                "replan_loop": "连续多次重新规划仍未推进目标",
+                "repeat_action_loop": "连续重复相同操作未产生实质进展",
                 "internal_loop": "连续仅记录笔记未推进外部操作",
                 "pure_observe_loop": "连续仅观察画面未执行操作",
                 "same_zone_click": "连续点击同一区域未见进展",
@@ -1010,6 +1119,15 @@ class TaskProgress:
             mins = max(1, round(elapsed_s / 60.0)) if elapsed_s >= 60 else 0
             dur = f"{mins} 分钟" if mins else f"{round(elapsed_s)} 秒"
             return f"本阶段已持续运行 {dur}{steps_note}，为避免超时失控已先保存阶段检查点并暂停，尚未确认任务完成。说「继续」即可从断点接着执行。"
+
+        if reason == "checkpoint_tokens":
+            tok_note = f"（本阶段约 {total_tokens:,} tokens）" if total_tokens > 0 else ""
+            return f"本阶段已消耗较多模型额度{tok_note}{steps_note}，已自动暂停并保存当前进度与笔记，尚未确认任务完成。说「继续」或点击继续即可接着执行。"
+
+        if reason == "checkpoint_time":
+            mins = max(1, round(elapsed_s / 60.0)) if elapsed_s >= 60 else 0
+            dur = f"{mins} 分钟" if mins else f"{round(elapsed_s)} 秒"
+            return f"本阶段已持续运行 {dur}{steps_note}，已自动暂停并保存当前进度与笔记，尚未确认任务完成。说「继续」或点击继续即可接着执行。"
 
         if reason == "token_budget":
             tok_note = f"（本阶段约 {total_tokens:,} tokens）" if total_tokens > 0 else ""
