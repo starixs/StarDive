@@ -2346,12 +2346,7 @@ def cmd_serve(args):
     for note in serve_notes(cfg):
         print(f"note: {note}", flush=True)
     if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-        if sys.platform == "win32" and os.environ.get("STARDIVE_DESKTOP_UI") == "1":
-            from .server import windows_ui
-
-            windows_ui.start()
-        else:
-            exit_with_app()
+        exit_with_app()
     from .audio import local_speech
 
     if local_speech.is_local(cfg.stt):
@@ -2363,8 +2358,7 @@ def cmd_serve(args):
 
         try:
             print(
-                f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} "
-                "(inactive in single-screen mode)",
+                f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} (inactive in single-screen mode)",
                 flush=True,
             )
         except PointerError as exc:

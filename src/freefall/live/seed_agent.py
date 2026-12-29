@@ -42,7 +42,6 @@ from .hosted_tasks import HostedTasks, interaction
 from .local_wake import IDLE_SECONDS, PACKET, VoiceContextChanged, WakeBuffer
 from .cua import RUN, SPEC, compile_calls, tool_description
 from .seed_context import INSPECT, inspect_view, session_context, shared_cursor
-from ..windows_timing import mark as timeline_mark
 from .seed_metrics import SeedMetrics
 from .seed_trace import CHANNELS, TOOLS as TRACE_TOOLS, VERBS as _TRACE_VERBS, SeedTrace, error_code, reply_hint
 from .seed_view import SeedView, ViewEncoder, same_scene, source_line, visible_change
@@ -611,11 +610,9 @@ class SeedRealtimeAgent(LiveAgent):
             if self.confirmation:
                 self._approval_start = (self.backend.asr_item, self._approval_mic)
                 self._approval_mic = None
-            timeline_mark("seed_speech_start")
             self._record("speech_started")
         elif kind == "conversation.item.input_audio_transcription.failed":
             self._approval_start = self._approval_mic = None
-            timeline_mark("seed_asr_failed")
             self._record("speech_failed")
 
     def is_running_task(self) -> bool:
@@ -665,7 +662,6 @@ class SeedRealtimeAgent(LiveAgent):
             await pump()
         except Exception as exc:
             stage = pump.__name__.removeprefix("_")
-            timeline_mark("seed_stream_" + stage, reason="timeout" if isinstance(exc, TimeoutError) else "error")
             self._record("stream_error", stage=stage)
             self.metrics.errors.append(f"{pump.__name__}: {type(exc).__name__}")
         if not self.closed and self.s.live is self:
@@ -681,7 +677,6 @@ class SeedRealtimeAgent(LiveAgent):
         # Swift discards pre-ack PCM. Even digital silence is a valid packet.
         self._pending_bytes += len(pcm)
         if self._pending_bytes > self._pending_limit or self.audio_q.full():
-            timeline_mark("seed_audio_overflow")
             self._pending_bytes = self._pending_limit + 1
             if self.audio_q.empty():
                 self.audio_q.put_nowait(None)
@@ -705,13 +700,6 @@ class SeedRealtimeAgent(LiveAgent):
         if self._opening_sid != self.s.voice_session_id:
             raise VoiceContextChanged
         base = HOSTED_INSTRUCTIONS + "\n" + session_context(self.s)
-        if self.s.platform == "windows" and self.s.desktop:
-            base += (
-                "\n用户在本句给出完整操作和目标时，即使先说明位置或工具，也应提交完整任务。"
-                "上次提交回执只说明任务已交给规划器，不能据此判断仍在执行或已经成功。"
-                "独立请求用 start。只有明确修订进行中的任务才用 supplement 或 replace。"
-                "不要把环境对话、残句、疑问或否定指令当成新任务。"
-            )
         extra = self.s.live_context()
         return base + ("\n\n" + extra if extra else "")
 
@@ -731,17 +719,11 @@ class SeedRealtimeAgent(LiveAgent):
                 self.backend.classify_interruption = self._classify_interruption
             self.backend.bind_voice_session(self._opening_sid)
             try:
-                timeline_mark("seed_connect")
                 await self.backend.connect(self._voice_instructions, self._tools)
             except VoiceContextChanged:
-                timeline_mark("seed_connect_failed", reason="interrupted")
                 if attempt:
                     raise
                 continue
-            except Exception as exc:
-                timeline_mark("seed_connect_failed", reason="timeout" if isinstance(exc, TimeoutError) else "error")
-                raise
-            timeline_mark("seed_connected")
             if self._opening_sid == self.s.voice_session_id:
                 break
             await self.backend.close()
@@ -830,7 +812,6 @@ class SeedRealtimeAgent(LiveAgent):
                     prefix = self._wake.feed(packet)
                     if prefix is None:
                         continue
-                    timeline_mark("seed_wake")
                     self._wake_at = time.monotonic()
                     self._asr_at = None
                     self._record("voice_wake")
@@ -1026,9 +1007,9 @@ class SeedRealtimeAgent(LiveAgent):
                 continue
             if self.s.displays and not frame.meta.get("meta_received"):
                 ready = await ring.wait_for(
-                    lambda f, n=frame.seq: f.seq >= n
-                    and bool(f.meta.get("meta_received"))
-                    and not f.meta.get("discarded"),
+                    lambda f, n=frame.seq: (
+                        f.seq >= n and bool(f.meta.get("meta_received")) and not f.meta.get("discarded")
+                    ),
                     timeout=0.1,
                 )
                 newest = ring.newest()
@@ -1084,7 +1065,6 @@ class SeedRealtimeAgent(LiveAgent):
             started = time.monotonic()
             async with asyncio.timeout(3):
                 await self.backend.send_image(view.image, view.frame_id)
-                timeline_mark("seed_view_sent")
             next_send = started + 1 / self.backend.max_fps
             self.timing.sample("capture_to_send", self._age(frame))
             self.metrics.frames_sent += 1
@@ -1176,7 +1156,6 @@ class SeedRealtimeAgent(LiveAgent):
         if self.closed or self.s.live is not self:
             return
         if ev.kind == "transcript_in" and ev.final:
-            timeline_mark("seed_speech_end")
             self._answered_control = False
             if getattr(self, "confirmation", None) and not is_stop(ev.text):
                 await self._spoken_reply(ev.text)
@@ -1208,17 +1187,7 @@ class SeedRealtimeAgent(LiveAgent):
             self.hosted.begin(False)
             self.hosted.responding = True
             return
-        elif ev.kind in ("response_started", "error", "interrupted", "turn_complete"):
-            timeline_mark("seed_response_done" if ev.kind == "turn_complete" else "seed_" + ev.kind)
         if ev.kind == "tool_call":
-            timeline_mark(
-                "seed_tool_"
-                + (
-                    ev.name
-                    if ev.name in ("act", "run_code", "inspect", "draw", "say", "ui", "submit_task")
-                    else "other"
-                )
-            )
             with self.probe.tool(ev.call_id, ev.name):
                 await self._handle_event(ev)
         else:
@@ -1300,10 +1269,6 @@ class SeedRealtimeAgent(LiveAgent):
                     self.hosted.ready = None
                     self.hosted.resume.set()
                 if not self.hosted.responding:
-                    if self.hosted.ready is not None:
-                        timeline_mark("seed_reply_only")
-                        if self.s.platform == "windows" and self.s.desktop:
-                            self.s.desktop.send("live", kind="reply_only")
                     self.hosted.ready = None
                     self.hosted.resume.set()
                     # Detach rather than copy up to 90 seconds of provisional PCM.
@@ -1494,7 +1459,6 @@ class SeedRealtimeAgent(LiveAgent):
         self.probe.record(kind, **fields)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
-        timeline_mark("seed_tool_result")
         tool = ev.name if ev.name in TRACE_TOOLS else "other"
         event: dict[str, object] = {"tool": tool, "outcome": _tool_outcome(result)}
         if tool == "act":
@@ -1503,12 +1467,6 @@ class SeedRealtimeAgent(LiveAgent):
             verbs = [line.split(maxsplit=1)[0] for line in lines]
             event["requested"] = [v if v in _TRACE_VERBS else "other" for v in verbs]
         self._recent_tools.append(event)
-        # Forward the upstream outcome to the island. Never decide freshness here.
-        if getattr(self.s, "platform", "") == "windows" and getattr(self.s, "desktop", None):
-            if result.get("error") == "stale_view":
-                self.s.desktop.send("live", kind="view", status="stale")
-            elif ev.name == "inspect" and result.get("ok"):
-                self.s.desktop.send("live", kind="view", status="ready")
         effect = result.get("effect")
         effect_label = effect if effect in ("observed", "unknown") else "not_checked"
         done_steps = len(result.get("done") or []) if isinstance(result.get("done"), list) else 0
@@ -1556,8 +1514,6 @@ class SeedRealtimeAgent(LiveAgent):
             ):
                 outcome = "submitted" if result.get("ok") else "rejected"
             operation = op if op in ("start", "supplement", "replace") else "invalid"
-            timeline_mark("voice_submit_" + operation)
-            timeline_mark("voice_submit_" + outcome)
             log(f"voice_submit op={operation} result={outcome} active={int(self.s.current is not None)}")
         if self.hosted and ev.name == SUBMIT.name and not result.get("ok"):
             if not self.hosted.pending and not self.hosted.ready:
@@ -1622,12 +1578,7 @@ class SeedRealtimeAgent(LiveAgent):
         frame = await ring.wait_for(
             lambda f: f.t > after + 0.1 and self._ready(f) and shows_after(f, after, client_t), timeout=1.2
         )
-        if (
-            not frame
-            or frame is not ring.newest()
-            or self.backend.response_id != reply
-            or self._superseded
-        ):
+        if not frame or frame is not ring.newest() or self.backend.response_id != reply or self._superseded:
             self._record("jev_effect", decision="no_frame")
             return unknown
         scope = self._scope()
@@ -1737,7 +1688,8 @@ class SeedRealtimeAgent(LiveAgent):
                     result.get("ok")
                     and self._mode == "drive"
                     and getattr(self.s, "platform", "") == "windows"
-                    and getattr(self.s, "desktop", None)
+                    and getattr(self.s, "owner", False)
+                    and (bool(getattr(self.s, "owner_proof", None)) or getattr(self.s, "desktop", None) is not None)
                     and self._click is not None
                     and self._click.batch is action.batch
                     and len(batch) == 1
@@ -1745,7 +1697,6 @@ class SeedRealtimeAgent(LiveAgent):
                     # Do not let the model answer a click from the pre-click image.
                     # Reuse the normal VIEW/clock/ownership check, without retrying.
                     latest = await self._post_click_view(action, self._click)
-                    self.s.desktop.send("post_frame", fresh=latest is not None)
                     if latest is None:
                         self._feedback.wait_for_user = True
                         result.update(effect="unknown", hint=_WAIT_FOR_USER)

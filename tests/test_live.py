@@ -1697,12 +1697,10 @@ def test_live_keyboard_hint_never_changes_session_authority(client, platform, ke
 
 
 def test_live_prompt_offers_windows_open_for_verified_desktop_drive():
-    from freefall.server import windows_ui
-
     async def run():
         s = Session(Config(provider="fake", decider="local"), ws=AsyncMock())
-        s.mode, s.platform = "drive", "windows"
-        s.owner, s.desktop, s.owner_proof = True, windows_ui, "verified"
+        s.mode, s.platform, s.capture_mode = "drive", "windows", "screen"
+        s.owner, s.desktop, s.owner_proof = True, None, "verified"
         s.capabilities.add("input.open_app")
         backend = FakeLiveBackend()
         agent = LiveAgent(s, backend, None, None)

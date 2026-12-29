@@ -9,7 +9,6 @@ import re
 from collections import deque
 
 from . import spoken_decision
-from ..windows_timing import mark as timeline_mark
 from ..audio.stt import pcm_to_wav
 from ..audio.utterance import clean_transcript, is_stop
 from ..audio.vad import EnergyVAD
@@ -192,7 +191,6 @@ class ArkConversation:
                 continue
             for event in self.vad.feed(block, emit_speech=False, pause_complete=not self._pause_left):
                 if event.kind == "start":
-                    timeline_mark("speech_start")
                     if self.microphone is not None and self.confirmation is None:
                         self._candidate = (self._scope(), self.s.job)
                         self._listening.clear()
@@ -203,7 +201,6 @@ class ArkConversation:
                     else:
                         self._begin()
                 elif event.kind == "end":
-                    timeline_mark("speech_end")
                     too_long = len(event.pcm) >= self.rate * 2 * self.max_seconds
                     if self.confirmation is not None:
                         if not too_long and self._waiting(self.confirmation):
@@ -359,8 +356,7 @@ class ArkConversation:
         await self.s.emit("live.transcript", role="user", final=True, text=phrase, confirm_id=key, audio_seq=seq)
 
     def _stage(self, stage, text=""):
-        if self.captioner is not None and self.s.desktop and not self.closed:
-            self.s.desktop.send("speech_stage", stage=stage, text=text[:400])
+        del stage, text
 
     def _preview_scope(self):
         # Use the scope at speech onset, even if the first preview is queued much later.
@@ -475,11 +471,8 @@ class ArkConversation:
                     await self.s.emit("error", code="audio", message="语音过长，请缩短后重试。")
                     return
                 async with asyncio.timeout(self.timeout):
-                    timeline_mark("filter_start")
                     pcm = await asyncio.to_thread(self.microphone.process, pcm)
-                    timeline_mark("filter_end")
                     if not pcm or not current():
-                        timeline_mark("speech_rejected")
                         return
                     if seq == self._caption_seq:
                         self._stage("recognizing")
@@ -491,7 +484,6 @@ class ArkConversation:
                     or _ALLOW_ONCE.fullmatch(text.lower())
                     or re.fullmatch(r"[嗯啊呃唔哦额\s，。！？、…]+", text)
                 ):
-                    timeline_mark("speech_rejected")
                     return
                 before = self.generation
                 self._begin()
@@ -534,8 +526,6 @@ class ArkConversation:
         if self.turn and not self.turn.done():
             self.turn.cancel()
         self._cancel_job()
-        if own_job and self.job.cancelling() and getattr(s, "desktop", None):
-            s.desktop.send("speech_cancelled_job")
         self.ready = self._spawn(self._interrupt(self.generation, self.job, self.task_id))
 
     def _cancel_job(self):
@@ -604,13 +594,11 @@ class ArkConversation:
                 text = verified
             if not text or not self._current(generation) or self._echo(text):
                 return
-            timeline_mark("speech_accepted")
             await s.emit("live.transcript", role="user", text=text[:400], final=True)
             if is_stop(text) or _ALLOW_ONCE.fullmatch(text.lower()) or not self._current(generation):
                 return
             # A remote classification can be slow. Plan on a fresh image only
             # after recognizing the request, never on one saved at speech onset.
-            timeline_mark("fresh_requested")
             await s.fresh()
             frame = await s.ring.wait_for(lambda f: s.clock.now() - f.t <= 4, 2)
             if not self._current(generation):
@@ -620,8 +608,6 @@ class ArkConversation:
                 return
             # Keep the provider and voice provenance. Session.start only recognizes
             # a bounded set of owner-side actions, never saved routines or raw typing.
-            timeline_mark("fresh_ready")
-            timeline_mark("planner_submit")
             await s.start(text, provider=self.backend.name)
             self.job, self.task_id = s.job, s.current
             await asyncio.shield(self.job)

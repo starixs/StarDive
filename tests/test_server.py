@@ -137,8 +137,6 @@ def test_instant_pointer_preserves_windows_approval_and_mapping_checks(case, exp
                 assert (item["seq"], item["frame_seq"], item["line"]) == (seq, seq, "click 20 20")
             else:
                 s.request.assert_not_awaited()
-                if approved:
-                    s.desktop.send.assert_any_call("approval_stale", cause="geometry" if seq == 17 else "pixels")
         finally:
             await s.close()
 
@@ -668,19 +666,10 @@ def test_mapping_changes_while_sending_the_working_label(line):
 
 @pytest.mark.parametrize("arrival", ["waiting", "working", "same_frame", "moved"])
 def test_desktop_step_matches_the_dispatched_pointer(arrival):
-    from freefall.server import windows_ui
-
     async def run():
         s = Session(Config(decider="fake"), ws=AsyncMock())
         s.cmd_id = "test"
         s.request = AsyncMock(return_value={"ok": True})
-        steps = []
-
-        def send(event, **data):
-            if event == "step":
-                steps.append(data)
-
-        s.desktop = SimpleNamespace(send=send, surface=windows_ui.surface)
 
         async def meta(seq, display):
             data = dict(seq=seq, display=display, scale=1, region=[300, 0, 128, 96])
@@ -719,16 +708,13 @@ def test_desktop_step_matches_the_dispatched_pointer(arrival):
             if arrival == "moved":
                 assert result.error == "stale_target"
                 s.request.assert_not_awaited()
-                assert steps == []
             else:
                 assert result.error is None
                 s.request.assert_awaited_once()
-                (step,) = steps
                 (cmd,) = s.request.await_args.kwargs["cmds"]
-                assert step["cmd_id"] == cmd["cmd_id"] == "test"
-                assert step["point"] == cmd["target"] == {"x": 5, "y": 5, "display": 7}
-                assert step["surface"]["region"] == [300, 0, 128, 96]
-                assert step["surface"]["seq"] == cmd["frame_seq"] == 17
+                assert cmd["cmd_id"] == "test"
+                assert cmd["target"] == {"x": 5, "y": 5, "display": 7}
+                assert cmd["frame_seq"] == 17
         finally:
             await s.close()
 
@@ -745,8 +731,6 @@ def test_desktop_step_matches_the_dispatched_pointer(arrival):
     ],
 )
 def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, floor, error):
-    from freefall.server import windows_ui
-
     as_brain_host(monkeypatch, "windows")
 
     async def run():
@@ -757,8 +741,7 @@ def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, f
         s.cmd_id = "test"
         s.mapping_floor = floor
         s.request = AsyncMock(return_value={"ok": True})
-        events = []
-        s.desktop = SimpleNamespace(send=lambda name, **data: events.append((name, data)), surface=windows_ui.surface)
+        s.desktop = SimpleNamespace()
 
         try:
             s.media(frame(17))
@@ -784,20 +767,12 @@ def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, f
             assert result.error == error
             if error:
                 s.request.assert_not_awaited()
-                if error == "approval_stale":
-                    assert events == [("approval_stale", {"cause": "geometry"})]
-                elif error == "no_frame_mapping":
-                    assert events == [("frame_refresh", {"same": False}), ("input_refused", {"reason": error})]
-                else:
-                    assert events == []
             else:
                 s.request.assert_awaited_once()
                 (sent,) = s.request.await_args.kwargs["cmds"]
-                (name, step), ack = events
-                assert ack == ("ack", {"cmd_id": sent["cmd_id"], "verb": "click"})
-                assert name == "step" and step["surface"]["seq"] == sent["frame_seq"] == 18
-                assert step["cmd_id"] == sent["cmd_id"] == "test"
-                assert step["point"] == sent["target"] == {"x": 5, "y": 5, "display": 7}
+                assert sent["cmd_id"] == "test"
+                assert sent["seq"] == sent["frame_seq"] == 18
+                assert sent["target"] == {"x": 5, "y": 5, "display": 7}
         finally:
             await s.close()
 

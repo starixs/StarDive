@@ -96,19 +96,18 @@ def session(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "error,reason",
+    "error",
     [
-        ("off_target_window: the target app is not in front", "key_not_sent"),
-        ("off_target_window: another window came to the front while typing", "typing_interrupted"),
-        ("off_target_window", "off_target_window"),
-        ("no acknowledgement", "no_ack"),
+        "off_target_window: the target app is not in front",
+        "off_target_window: another window came to the front while typing",
+        "off_target_window",
+        "no acknowledgement",
     ],
 )
-def test_keyboard_failure_stops_and_preserves_reason(monkeypatch, error, reason):
+def test_keyboard_failure_stops_and_preserves_error(monkeypatch, error):
     from freefall.brain.loop import Brain
     from freefall.clock import ActionTiming
     from freefall.commands import parse_line
-    from freefall.server import dispatch
 
     async def run():
         s = session(monkeypatch)
@@ -127,12 +126,11 @@ def test_keyboard_failure_stops_and_preserves_reason(monkeypatch, error, reason)
             timing.extra.update(error=error, verdict="allow")
 
         monkeypatch.setattr(Brain, "_dispatch", refused)
-        marks = Mock()
-        monkeypatch.setattr(dispatch, "timeline_mark", marks)
         cmd = parse_line("press tab")
-        await b._dispatch(cmd, ActionTiming(1, 1, cmd.raw), frame)
+        timing = ActionTiming(1, 1, cmd.raw)
+        await b._dispatch(cmd, timing, frame)
         assert b.killswitch.stopped
-        marks.assert_any_call("command_result", cmd_id=s.cmd_id, verb="press", reason=reason)
+        assert timing.extra["error"] == error
         assert calls == ["press"]
         s.tasks.close()
 
@@ -236,7 +234,6 @@ def test_instant_followup_is_private_and_respects_memory(success, monkeypatch):
         await s.run_instant(task, intent)
         del s.brain
         assert len(s.history) == 1
-        s.desktop.save_context.assert_called_once_with(s)
         b = s.brain(planning=True, model=FakeProvider())
         prompt = "\n".join(b.private_hints)
         assert text in prompt and "private diagnostic" not in prompt

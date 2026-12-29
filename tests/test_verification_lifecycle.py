@@ -520,12 +520,9 @@ def test_background_mode_type_without_ax_still_warns_even_on_changed_frame(monke
 
 def test_windows_open_slow_launch_over_1_5s_passes_extended_budget_to_verify(monkeypatch):
     """Windows `open` taking 1.65s (> 1.5s heartbeat_s) must pass `open_obs_s` (4.0s) into `_verify_windows_open`."""
-    from unittest.mock import Mock
-
-    from freefall.server import windows_click, windows_ui
+    from freefall.server import windows_click
 
     brain_host.as_brain_host(monkeypatch, "windows")
-    monkeypatch.setattr(windows_ui, "send", Mock())
     monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
     desktop = _jpeg(640, 400, (240, 240, 240))
     notepad = _jpeg(640, 400, (40, 100, 220))
@@ -548,7 +545,7 @@ def test_windows_open_slow_launch_over_1_5s_passes_extended_budget_to_verify(mon
         session = _make_mac_session(ws, platform="windows")
         session.local = False
         session.owner_proof = "a" * 64
-        session.desktop = windows_ui
+        session.desktop = None
         session.capture_mode = "screen"
         session.capabilities.update({"ax.query", "input.open_app"})
         holder.append(session)

@@ -16,8 +16,6 @@ from contextlib import suppress
 from enum import Enum, auto
 from typing import Any, AsyncIterator, Awaitable, Callable, Sequence
 
-from freefall.windows_timing import mark as timeline_mark
-
 import certifi
 from PIL import Image
 from websockets.asyncio.client import ClientConnection, connect
@@ -717,9 +715,7 @@ class SeedRealtimeBackend:
                 pcm_packet = self._onset.feed(pcm_packet, protect)
             packet = resample_pcm16(pcm_packet, rate, self.audio_rate)
             await self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(packet).decode()})
-            if not getattr(self, "_logged_audio_stream", False):
-                timeline_mark("seed_audio_sent")
-                self._logged_audio_stream = True
+            self._logged_audio_stream = True
 
     async def send_image(self, image: str, frame_id: str) -> None:
         await self._send({"type": "input_image_buffer.append", "image": image, "frame_id": frame_id})

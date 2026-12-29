@@ -539,3 +539,35 @@ def make_stt(spec: str, config: Config) -> STT:
     if vendor == "gemini":
         return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"), language)
     raise ValueError(f"unknown STT {spec!r}")
+
+
+async def transcribe_audio(model: str, pcm: bytes, *, on_fallback=None) -> str:
+    """One-shot 24 kHz PCM16 transcription shared across desktop sessions."""
+    import os
+
+    from ..config import RAIXIS_SEED
+    from . import local_speech
+
+    if not 0 < len(pcm) <= 24000 * 2 * 30 or len(pcm) % 2:
+        raise ValueError("invalid PCM length")
+    cfg = Config()
+    cfg.stt_language = os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
+    spec = model if model in (RAIXIS_SEED, "whisper-local") or local_speech.is_local(model) else f"ark:{model}"
+    try:
+        async with asyncio.timeout(22 if spec == RAIXIS_SEED else 35):
+            return await make_stt(spec, cfg).transcribe(pcm, 24000)
+    except AudioTooLong:
+        raise
+    except Exception as exc:
+        if spec != RAIXIS_SEED:
+            raise
+        local = await asyncio.to_thread(local_speech.downloaded, exclude=spec)
+        if not local:
+            raise
+        if on_fallback:
+            on_fallback()
+        try:
+            async with asyncio.timeout(15):
+                return await make_stt(local, cfg).transcribe(pcm, 24000)
+        except Exception:
+            raise exc from None

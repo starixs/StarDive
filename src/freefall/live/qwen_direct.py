@@ -2268,6 +2268,7 @@ class QwenDirectLiveAgent:
             if getattr(self, "_bg_tasks", None) is not None:
                 self._track_bg_task(task)
             else:
+
                 def _consume(t: asyncio.Task[Any]) -> None:
                     if not t.cancelled():
                         with suppress(Exception):
@@ -3050,11 +3051,7 @@ class QwenDirectLiveAgent:
             await self.s.wait_for_frame_meta(raw_frame)
         if (
             raw_frame.meta.get("discarded")
-            or (
-                has_displays
-                and raw_frame.meta.get("meta_received")
-                and raw_frame.meta.get("display") not in displays
-            )
+            or (has_displays and raw_frame.meta.get("meta_received") and raw_frame.meta.get("display") not in displays)
             or self.s.frame_hold(raw_frame) is not None
         ):
             return False
@@ -3123,7 +3120,9 @@ class QwenDirectLiveAgent:
             epoch=self._interrupt_seq,
             readonly_mode=True if (readonly or any(dec.wire_readonly_mode for dec in ro_decisions)) else None,
             sensitive_intent=True if (not readonly and is_sensitive_intent(cleaned)) else None,
-            confirm_handoff=True if self.s.direct_live_client else None,
+            confirm_handoff=True
+            if (self.s.direct_live_client or getattr(self.s, "windows_dialogue_confirm_client", False))
+            else None,
         )
         step.target_valid = lambda: (
             self._turn_block_reason(turn_authority) is None and (intent.kind != "open" or self._target_valid())
@@ -3397,9 +3396,10 @@ class QwenDirectLiveAgent:
 
     async def _ask_confirmation(self, summary: str, *, text_input: bool) -> None:
         # Neither the spoken question nor a previous list of choices is authority.
-        # Keep non-Mac clients on their existing presentation contract.
+        # macOS and Windows both use voice-only Dialogue Consent; other clients keep
+        # their fallback presentation contract.
         question = summary.strip()
-        if resolve_platform(getattr(self.s, "platform", None)) == "macos":
+        if resolve_platform(getattr(self.s, "platform", None)) in {"macos", "windows"}:
             if not question.endswith(("?", "？")):
                 question = question.rstrip("。.") + "。确定要继续吗？"
         else:
@@ -3719,8 +3719,8 @@ class QwenDirectLiveAgent:
         norm_ink = "ink.norm1000" in getattr(self.s, "capabilities", ())
         if cmd.verb == "clear":
             self._streaming_ink_active = False
-            cleared = await self.s.emit("ink.draw", shape="clear", params={})
-            return norm_ink or self.s.platform != "windows" or cleared is True
+            await self.s.emit("ink.draw", shape="clear", params={})
+            return True
         if self.s.frame_hold(frame) is not None:
             return False
         args = cmd.args
@@ -3732,37 +3732,26 @@ class QwenDirectLiveAgent:
             return round(x * frame.width / 1000), round(y * frame.height / 1000)
 
         async def emit(shape: str, **params: Any) -> bool:
-            if getattr(self.s, "platform", None) == "windows" and not norm_ink:
-                if explicit_color:
-                    params["color"] = explicit_color
+            color = explicit_color or ("#2563eb" if shape == "text" else "#ef4444")
+            if norm_ink:
+                wire_ts = self._frame_wire_ts(frame, frame.t if frame_ts is None else frame_ts)
+                wire_params = dict(params)
                 if shape == "text" and (preview or self._ink_preview is not None):
-                    # A named drawing replaces just this line's previous preview.
-                    params["id"] = f"live-{self._ink_line}"
-                if not self.s.desktop or not await self.s.desktop.show(self.s, Command(shape, params, ""), frame):
-                    return False
+                    wire_params["id"] = f"live-{self._ink_line}"
+                ink_kwargs: dict[str, Any] = {
+                    "shape": shape,
+                    "params": wire_params,
+                    "frame_seq": frame.seq,
+                    "coord_space": "norm_1000",
+                    "epoch": self._interrupt_seq,
+                    "color": color,
+                    "ttl_ms": 8000,
+                }
+                if wire_ts is not None:
+                    ink_kwargs["frame_ts"] = wire_ts
+                await self.s.emit("ink.draw", **ink_kwargs)
             else:
-                color = explicit_color or ("#2563eb" if shape == "text" else "#ef4444")
-                if norm_ink:
-                    wire_ts = self._frame_wire_ts(frame, frame.t if frame_ts is None else frame_ts)
-                    wire_params = dict(params)
-                    if shape == "text" and (preview or self._ink_preview is not None):
-                        wire_params["id"] = f"live-{self._ink_line}"
-                    ink_kwargs: dict[str, Any] = {
-                        "shape": shape,
-                        "params": wire_params,
-                        "frame_seq": frame.seq,
-                        "coord_space": "norm_1000",
-                        "epoch": self._interrupt_seq,
-                        "color": color,
-                        "ttl_ms": 8000,
-                    }
-                    if wire_ts is not None:
-                        ink_kwargs["frame_ts"] = wire_ts
-                    await self.s.emit("ink.draw", **ink_kwargs)
-                else:
-                    await self.s.emit(
-                        "ink.draw", shape=shape, params=params, frame_seq=frame.seq, color=color, ttl_ms=8000
-                    )
+                await self.s.emit("ink.draw", shape=shape, params=params, frame_seq=frame.seq, color=color, ttl_ms=8000)
             if preview or cmd.verb == "draw_ink":
                 self._streaming_ink_active = True
             self.stats["draws_emitted"] += 1
@@ -4581,7 +4570,9 @@ class QwenDirectLiveAgent:
                     if index == 0 and self.duplex.active is not None and self.duplex.active.preview is not None:
                         preview_speech = self.duplex.active
                         preview_frame = getattr(preview_speech, "frame", None)
-                        if preview_frame is not None and not any(prev is preview_frame for prev in turn_uploaded_frames):
+                        if preview_frame is not None and not any(
+                            prev is preview_frame for prev in turn_uploaded_frames
+                        ):
                             turn_uploaded_frames.append(preview_frame)
                 step_native_turn = active_native_turn if index == 0 else None
                 step_native_ws_box[0] = step_native_turn
@@ -4602,12 +4593,18 @@ class QwenDirectLiveAgent:
                     native_discarded = (
                         getattr(step_native_turn, "frame_discarded", False)
                         or (hasattr(step_native_turn, "has_discarded_frame") and step_native_turn.has_discarded_frame())
-                        or (step_native_turn.raw_frame is not None and bool(step_native_turn.raw_frame.meta.get("discarded")))
+                        or (
+                            step_native_turn.raw_frame is not None
+                            and bool(step_native_turn.raw_frame.meta.get("discarded"))
+                        )
                     )
                     if (
                         native_discarded
                         or native_off_display
-                        or (step_native_turn.raw_frame is not None and self.s.frame_hold(step_native_turn.raw_frame) is not None)
+                        or (
+                            step_native_turn.raw_frame is not None
+                            and self.s.frame_hold(step_native_turn.raw_frame) is not None
+                        )
                     ):
                         step_native_turn.frame_discarded = True
                         if hasattr(step_native_turn, "cancel_event"):
@@ -5088,12 +5085,7 @@ class QwenDirectLiveAgent:
                 # The realtime audio path sends only explicit text on the first step.
                 step_text = (
                     turn_rec.user_text
-                    if (
-                        marker is not None
-                        or step_review
-                        or step_crop_active
-                        or bool(crop_hint)
-                    )
+                    if (marker is not None or step_review or step_crop_active or bool(crop_hint))
                     else pending_text
                 )
                 speech_cursor = None
@@ -5972,9 +5964,7 @@ class QwenDirectLiveAgent:
                         if _can_notify_frame_held():
                             outcome = "error"
                             turn_err = "frame_held"
-                            await self._reject_blocked(
-                                "frame_held", clear_ink=_index > 0, text_input=_text_input
-                            )
+                            await self._reject_blocked("frame_held", clear_ink=_index > 0, text_input=_text_input)
                         _record_step_timing()
 
                     if _step_frame_discarded():
@@ -6938,16 +6928,10 @@ class QwenDirectLiveAgent:
                         pass
                     elif (is_steering_barge or preserve_takeover_goal) and not revoked_mid_turn and not self._closed:
                         if not discarded_poisoned or getattr(self.adapter, "_ws", None) is not None:
-                            await self.adapter.retire_socket(
-                                abort=True, preserve_goal=not self._memory_revoked
-                            )
+                            await self.adapter.retire_socket(abort=True, preserve_goal=not self._memory_revoked)
                     elif self._interrupt_reason != "memory_revoked" or self.adapter._ws is turn_ws:
                         await self.adapter.close(abort=True)
-                elif (
-                    discarded_poisoned
-                    and not turn_discard_retired
-                    and _should_retire_for_discard()
-                ):
+                elif discarded_poisoned and not turn_discard_retired and _should_retire_for_discard():
                     await self.adapter.retire_socket(
                         abort=True,
                         preserve_goal=not revoked_mid_turn and not self._memory_revoked and not self._closed,
@@ -7626,7 +7610,14 @@ class QwenDirectLiveAgent:
                 epoch=self._interrupt_seq,
                 readonly_mode=ro_decision.wire_readonly_mode,
                 sensitive_intent=True if sensitive_intent and not readonly else None,
-                confirm_handoff=True if (confirm_token is None and self.s.direct_live_client) else None,
+                confirm_handoff=(
+                    True
+                    if (
+                        confirm_token is None
+                        and (self.s.direct_live_client or getattr(self.s, "windows_dialogue_confirm_client", False))
+                    )
+                    else None
+                ),
                 confirm_token=confirm_token,
             )
             if authority is not None or cmd.verb == "open" or self._opened:

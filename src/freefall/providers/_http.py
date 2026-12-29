@@ -530,7 +530,6 @@ async def sse_json(
     read_responses_tail: bool = False,
     status_only_refusals: bool = False,
     map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
-    journal_request: tuple[str, int] | None = None,
     finish: Literal["finish_reason", "finishReason"] | None = None,
     timeout: httpx.Timeout | float | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
@@ -540,26 +539,8 @@ async def sse_json(
     extra: dict[str, Any] = {}
     if timeout is not None:
         extra["timeout"] = timeout
-    if journal_request:
-        from ..windows_timing import mark
-
-        route, number = journal_request
-        posting = False
-
-        async def progress(name, info):
-            nonlocal posting
-            # A proxy tunnel has its own CONNECT body. Only time the actual POST.
-            if name.endswith("send_request_body.started"):
-                posting = getattr(info.get("request"), "method", None) == b"POST"
-            elif posting and name.endswith("send_request_body.complete"):
-                posting = False
-                mark(route + "_upload_complete", request=number)
-
-        extra["extensions"] = {"trace": progress}
     async with AsyncExitStack() as reply:
         resp = await reply.enter_async_context(c.stream("POST", url, headers=headers, json=payload, **extra))
-        if journal_request:
-            mark(route + "_headers", request=number)
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
