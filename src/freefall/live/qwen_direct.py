@@ -6415,7 +6415,18 @@ class QwenDirectLiveAgent:
                 self.stats["steps"] += 1
                 if tel.input_tokens > 0:
                     self.context.observe_usage(tel.input_tokens)
-                turn_tokens += max(0, int(tel.input_tokens or 0)) + max(0, int(tel.output_tokens or 0))
+                reported_tokens = max(0, int(tel.input_tokens or 0)) + max(0, int(tel.output_tokens or 0))
+                if reported_tokens > 0:
+                    turn_tokens += reported_tokens
+                elif self.max_turn_tokens > 0 and not tel.cancelled:
+                    # Conservative fallback when an adapter/endpoint omits usage telemetry
+                    # (e.g. doubao_realtime or OpenAI-compatible servers without stream usage).
+                    est_in = self.context._last_prepared_est
+                    if est_in is None:
+                        est_in = self.context.estimated_tokens()
+                    out_text = "".join(raw_chunks)
+                    est_out = max(1, (len(out_text.encode("utf-8")) + 2) // 3) if out_text else 0
+                    turn_tokens += max(1, int(est_in) + est_out)
                 if tel.ttft_ms > 0:
                     self.stats["ttfts_ms"].append(round(tel.ttft_ms, 1))
 

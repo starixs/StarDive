@@ -243,11 +243,12 @@ DRIVE_MAX_TURNS_HARD = 16
 
 # Fast-brain progress-driven autonomy guardrails (invisible to model prompts;
 # stall/oscillation detection halts real loops early while allowing long
-# multi-step research/production workflows to proceed under a unified token budget).
+# multi-step workflows and games to run without a default total-token/step/time cap;
+# users may opt into a finite cumulative token budget via live_max_tokens).
 LIVE_DEFAULT_MAX_STEPS = 0
 LIVE_DEFAULT_STALL_LIMIT = 5.0
 LIVE_DEFAULT_MAX_SECONDS = 0.0
-LIVE_DEFAULT_MAX_TOKENS = 250_000
+LIVE_DEFAULT_MAX_TOKENS = 0
 LIVE_DEFAULT_MILESTONE_INTERVAL = 12
 
 
