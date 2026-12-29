@@ -1791,18 +1791,20 @@ fn round1_pr1_batch_flush_dedup_and_send_chord_guards() {
 
 #[test]
 fn owner_drive_live_sessions_advertise_seed_direct_but_never_implicit_jev() {
-    for (mode, owner, live, expect_seed_direct) in [
-        (Mode::Drive, Some("tok"), true, true),
-        (Mode::Background, Some("tok"), true, false),
-        (Mode::Drive, None, true, false),
-        (Mode::Drive, Some("tok"), false, false),
+    for (mode, owner, live, host_enables, expect_seed_direct) in [
+        (Mode::Drive, Some("tok"), true, true, true),
+        // The host decides (macOS rule); the core never advertises it on its own.
+        (Mode::Drive, Some("tok"), true, false, false),
+        (Mode::Background, Some("tok"), true, true, false),
+        (Mode::Drive, None, true, true, false),
+        (Mode::Drive, Some("tok"), false, true, false),
     ] {
         let (tx, mut rx) = mem_pair();
         let (b, _) = fakes::backends();
         let mut cfg = ClientConfig::new("stardive-windows/0.2");
         cfg.mode = mode;
         cfg.advertise_live = live;
-        cfg.advertise_seed_direct = true;
+        cfg.advertise_seed_direct = host_enables;
         cfg.owner_token = owner.map(str::to_string);
         let mut c = Client::new(cfg, tx, b);
         if let Some(tok) = owner {
