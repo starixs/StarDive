@@ -107,7 +107,7 @@ mod tests {
             assert_eq!(cfg.confirm_risky, expected);
             assert_eq!(cfg.confirm, ConfirmPolicy::Defer);
             let (transport, mut peer) = mem_pair();
-            let mut client = Client::new(cfg, transport, fakes::backends(None).0);
+            let mut client = Client::new(cfg, transport, fakes::backends().0);
             let send = |peer: &mut freefall_client_core::transport::MemTransport, kind, data| {
                 peer.send_text(json!({"type":kind, "id":"evt_b", "session":"s_1", "ts":1.0, "data":data}).to_string())
                     .unwrap();

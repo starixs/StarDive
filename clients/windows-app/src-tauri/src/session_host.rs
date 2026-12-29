@@ -33,7 +33,7 @@ use freefall_client_core::backpressure::{BackpressureConfig, PrioritizedSender, 
 use freefall_client_core::disclosure;
 use freefall_client_core::final_gate::RunInterrupt;
 use freefall_client_core::pacing::{Decision as PaceDecision, FramePacer, LOCAL_SAMPLE_INTERVAL};
-use freefall_client_core::privacy::{CaptureScope, TargetBinding};
+use freefall_client_core::privacy::CaptureScope;
 use freefall_client_core::protocol::brain::Speaker;
 use freefall_client_core::protocol::{BrainEvent, Mode, SessionCreated};
 use freefall_client_core::safety::PointerTolerance;
@@ -1543,7 +1543,6 @@ struct ResolvedService {
 }
 
 struct ResolvedScope {
-    private: Option<(TargetBinding, String)>,
     description: String,
     scope_tag: String,
 }
@@ -1571,7 +1570,7 @@ fn ensure_connected_session<'a>(
     let tolerance_str = req["tolerance"].as_str().unwrap_or("standard").to_string();
     let pointer_visual = req["pointer"].as_bool().unwrap_or(true);
 
-    let scope = resolve_scope(req, mode)?;
+    let scope = resolve_scope(req)?;
     run.check()?;
     if mode == Mode::Drive {
         // Dispatch window style update onto the UI thread instead of calling
@@ -1654,13 +1653,12 @@ fn ensure_connected_session<'a>(
         *slot = None;
 
         let mut backends = freefall_windows::win::backends_with_overlay(
-            scope.private.as_ref().map(|(binding, _)| *binding),
             mode == Mode::Background,
             Some(overlay.clone()),
             display_key,
         )?;
 
-        if mode == Mode::Drive && scope.private.is_none() {
+        if mode == Mode::Drive {
             backends.input = Box::new(freefall_windows::win::input::WinInput::desktop_with_display(
                 display_key.map(str::to_owned),
             ));
@@ -3117,61 +3115,29 @@ fn validate_base_url(raw: &str) -> Result<String, String> {
 
 impl ResolvedScope {
     fn capture_scope(&self, selected_display: Option<u32>) -> Result<CaptureScope, String> {
-        if let Some((binding, name)) = &self.private {
-            return Ok(CaptureScope::Private {
-                display: 1,
-                binding: *binding,
-                name: name.clone(),
-            });
-        }
         // A Windows HMONITOR is not the one-based display index used by capture.
         let display = selected_display.ok_or("请重新选择共享范围。")?;
         Ok(CaptureScope::FullScreen { display })
     }
 }
 
-fn resolve_scope(req: &Value, mode: Mode) -> Result<ResolvedScope, String> {
+fn resolve_scope(req: &Value) -> Result<ResolvedScope, String> {
     let kind = req["scope"].as_str().unwrap_or("screen");
     let target = req["target"].as_str().unwrap_or("pointer");
-    if kind == "app" {
-        let apps = desktop_enum::apps()?;
-        let found = apps
-            .into_iter()
-            .find(|a| a.key == target)
-            .ok_or_else(|| "所选应用已关闭或重启，请重新选择。".to_string())?;
-        let (pid_s, st_s) = found
-            .key
-            .split_once(',')
-            .ok_or_else(|| "所选应用标识无效，请重新选择。".to_string())?;
-        let expected = TargetBinding {
-            pid: pid_s.parse().map_err(|_| "所选应用标识无效。".to_string())?,
-            start_time: st_s.parse().map_err(|_| "所选应用标识无效。".to_string())?,
-        };
-        let binding = freefall_windows::win::prepare_target(&found.exec, Some(expected), mode == Mode::Background)?;
-        if binding != expected {
-            return Err("所选应用已变化，请重新选择。".into());
-        }
-        return Ok(ResolvedScope {
-            private: Some((binding, found.exec)),
-            description: format!("仅共享应用 {} 的窗口", found.display_name),
-            scope_tag: format!("app:{}", found.key),
-        });
+    if kind != "screen" {
+        return Err("仅支持共享一个屏幕，请重新选择共享范围。".into());
     }
-    if kind == "screen" {
-        let screens = desktop_enum::screens()?;
-        let chosen = if target == "pointer" {
-            screens.iter().find(|s| s.pointer).or_else(|| screens.first())
-        } else {
-            screens.iter().find(|s| s.key == target)
-        }
-        .ok_or_else(|| "请重新选择共享范围。".to_string())?;
-        return Ok(ResolvedScope {
-            private: None,
-            description: format!("{} 上所有可见内容（可跨应用）", chosen.label),
-            scope_tag: format!("screen:{}", chosen.key),
-        });
+    let screens = desktop_enum::screens()?;
+    let chosen = if target == "pointer" {
+        screens.iter().find(|s| s.pointer).or_else(|| screens.first())
+    } else {
+        screens.iter().find(|s| s.key == target)
     }
-    Err("请重新选择共享范围。".into())
+    .ok_or_else(|| "请重新选择共享范围。".to_string())?;
+    Ok(ResolvedScope {
+        description: format!("共享一个屏幕（{}）", chosen.label),
+        scope_tag: format!("screen:{}", chosen.key),
+    })
 }
 
 fn verify_disclosure(created: &SessionCreated, service: &ResolvedService) -> Result<(), String> {
@@ -4045,7 +4011,7 @@ mod tests {
     #[test]
     fn idle_session_never_dispatches_late_desktop_commands() {
         use freefall_client_core::transport::{Transport, mem_pair};
-        let (backends, _) = freefall_client_core::fakes::backends(None);
+        let (backends, _) = freefall_client_core::fakes::backends();
         let (end, mut peer) = mem_pair();
         let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
         peer.send_text(r#"{"type":"computer.commands","data":{"cmds":[{"cmd_id":"stale","line":"say 1","mode":"drive","frame_seq":1}]}}"#.into())
@@ -4084,7 +4050,6 @@ mod tests {
     #[test]
     fn full_screen_requires_the_display_pinned_by_capture() {
         let scope = ResolvedScope {
-            private: None,
             description: String::new(),
             scope_tag: "screen:65539,-1280,0,0,720".into(),
         };
@@ -4093,6 +4058,13 @@ mod tests {
             Ok(CaptureScope::FullScreen { display: 2 })
         ));
         assert!(scope.capture_scope(None).is_err());
+    }
+
+    #[test]
+    fn resolve_scope_rejects_app_scope() {
+        let err = resolve_scope(&json!({"scope": "app", "target": "123,456"})).err();
+        assert!(err.is_some(), "single-app scope must be rejected");
+        assert!(err.unwrap().contains("共享一个屏幕"));
     }
 
     #[test]
@@ -4464,7 +4436,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         use freefall_client_core::fakes;
         use freefall_client_core::transport::{Transport, mem_pair};
 
-        let (backends, _) = fakes::backends(None);
+        let (backends, _) = fakes::backends();
         let (end, mut peer) = mem_pair();
         let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
 

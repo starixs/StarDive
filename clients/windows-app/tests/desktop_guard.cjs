@@ -16,7 +16,7 @@ const path=require("node:path");
         return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
       });
       await page.addInitScript(({mode,via})=>{
-        localStorage.prefs=JSON.stringify({mode,provider:"raixis",speech:"raixis-live",scope:"app",target:"123,456",label:"Fixture"});
+        localStorage.prefs=JSON.stringify({mode,provider:"raixis",speech:"raixis-live",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕"});
         window.calls=[];window.released=0;
         const listeners=new Map();
         const listen=(name,fn)=>{listeners.set(name,fn);return ()=>listeners.delete(name);};

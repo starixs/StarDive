@@ -130,7 +130,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       if(req.op==="logout")return window.account={signed:false};
       if(req.op==="login")return window.account={signed:true,name:"示例账号",credits:0,debt:0};
       if(req.op==="apps")return window.apps||[{key:"one",label:"记事本"}];
-      if(req.op==="screens")return [{key:"one",label:"显示器 1"}];
+      if(req.op==="screens")return window.screens||[{key:"one",label:"显示器 1"}];
       if(req.op==="version_info")return window.versionInfo||{version:"0.0.25",bundled_version:"0.0.25",patch_version:null,patch_healthy:false};
       if(req.op==="update_check")return {status:"available",kind:"brain_patch",current:"0.0.25",version:"0.0.25.1",size:1048576};
       if(req.op==="update_apply"){
@@ -217,13 +217,16 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.waitForSelector("#obNext:enabled");
   assert.equal(await page.inputValue("#obTarget"),"pointer");
   assert.equal(await page.textContent("#obPermissionStep"),"3权限");
+  assert.equal(await page.locator("#obScopes").count(),0,"single-app scope toggle must be removed from onboarding");
+  assert.equal(await page.locator("#scopes").count(),0,"single-app scope toggle must be removed from settings");
+  assert.doesNotMatch(await page.innerText("#onboardingModal"),/仅一个应用|单个应用/);
   await snap("setup-permissions");
-  await page.click("#obScopes button:last-child");
+  await page.selectOption("#obTarget","");
   assert.equal(await page.isDisabled("#obNext"),true);
   await page.selectOption("#obTarget","one");
   await page.setViewportSize({width:750,height:550});
   await page.emulateMedia({colorScheme:"dark"});
-  await snap("setup-app-dark");
+  await snap("setup-screen-dark");
   assert.equal(await page.evaluate(()=>document.querySelector("#obBody").scrollWidth<=document.querySelector("#obBody").clientWidth),true);
   await page.emulateMedia({colorScheme:"light"});
   await page.setViewportSize({width:900,height:650});
@@ -512,23 +515,27 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#obNext");
   assert.equal(await page.textContent("#obHeading"),"权限与共享范围");
   assert.doesNotMatch(await page.innerText("#obBody"),/声纹/);
-  await page.click("#obScopes button:last-child");
   await page.selectOption("#obTarget","one");
   await page.click("#obNext");
   assert.equal(await page.evaluate(()=>owner.enabled),true);
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).speaker),"saved");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).scope),"screen");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).target),"one");
   assert.deepEqual(await page.evaluate(()=>funnel),[
     {op:"funnel",stage:"share_selected",provider:"raixis",mode:await page.evaluate(()=>JSON.parse(localStorage.prefs).mode)}
   ],"saving a target reports only the coarse selection, never permissions");
-  await page.evaluate(()=>window.apps=[]);
+  await page.evaluate(()=>window.screens=[]);
   await page.click('[data-page="0"]');
   await page.click("#showPermissions");
+  await page.waitForFunction(()=>document.querySelector("#obScopeNote").textContent.includes("没有可选屏幕"));
+  assert.equal(await page.isDisabled("#obNext"),true);
+  await page.evaluate(()=>window.screens=[{key:"two",label:"显示器 2"}]);
+  await page.click("#obRefresh");
   await page.waitForFunction(()=>document.querySelector("#obScopeNote").textContent.includes("失效"));
   assert.equal(await page.isDisabled("#obNext"),true);
-  await page.click("#obScopes button:first-child");
   await page.selectOption("#obTarget","pointer");
   await page.click("#obNext");
+  await page.evaluate(()=>window.screens=[{key:"one",label:"显示器 1"}]);
   await page.click('[data-page="1"]');
   await page.click("#tabs button:last-child");
   await page.click("#voiceDelete");
@@ -538,13 +545,13 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#voiceDelete");
   await page.waitForFunction(()=>!owner.enrolled);
   assert.equal(await page.inputValue("#speaker"),"off");
-  // Legacy prefs (ark / local-live / read / overlayVisible / speechLanguage) auto-converge on reload.
+  // Legacy prefs (ark / local-live / read / overlayVisible / speechLanguage / scope:app) auto-converge on reload.
   await page.evaluate(()=>{
-    localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),provider:"ark",speech:"local-live",read:true,overlayVisible:true,speechLanguage:"zh"});
+    localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),scope:"app",target:"123,456",label:"旧应用",provider:"ark",speech:"local-live",read:true,overlayVisible:true,speechLanguage:"zh"});
   });
   await page.reload();
   await page.click('[data-jump="2"]');
-  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech,p.read,p.overlayVisible,p.speechLanguage]}),["raixis","raixis-live",false,false,""]);
+  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.scope,p.target,p.provider,p.speech,p.read,p.overlayVisible,p.speechLanguage]}),["screen","pointer","raixis","raixis-live",false,false,""]);
   assert.equal(await page.isVisible("#raixisPanel"),true);
   await page.click('[data-page="0"]');
   await page.click("#tabs button:last-child");

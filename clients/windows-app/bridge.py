@@ -22,7 +22,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native import apps, dismissible_dialog, focus_bound_app, prepare_bound_app, screens, u
+from native import apps, dismissible_dialog, screens, u
 from freefall.windows_timing import Timeline
 from freefall.config import ARK_SEED, DEFAULT_BASE_URLS, RAIXIS_SEED, _is_loopback, check_base_url
 from freefall.raixis_auth import _windows_session_bytes, is_official_build
@@ -946,6 +946,8 @@ def first_key_refused(phases):
 def task_args(mode, app, text, *, island=False):
     if mode not in MODES or not text.strip() or len(text) > 2000 or "\0" in text:
         raise Failure("请检查操作模式和指令。")
+    if app:
+        raise Failure("仅支持共享一个屏幕，请重新选择共享范围。")
     if island and any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
         raise Failure("请使用单行指令。")
     if not island and mode == "drive":
@@ -953,27 +955,24 @@ def task_args(mode, app, text, *, island=False):
     args = []
     if island:
         args.append("--island-task")
-    elif not app and mode == "background":
+    elif mode == "background":
         args.append("--desktop-background")
-    if app:
-        args += ["--private", app]
-    cli_mode = "drive" if (island or (not app and mode == "background")) else mode
+    cli_mode = "drive" if (island or mode == "background") else mode
     return args + ["--mode", cli_mode, "--seconds", "150", "--yes"] + ([] if island else ["--text", text])
 
 
 def scope(req):
-    key = req["target"]
-    if req["scope"] == "app":
-        for item in apps():
-            if item["key"] == key:
-                exec_name = item.get("exec") or item["label"]
-                display = item.get("display_name") or item["label"]
-                return exec_name, "仅共享应用 " + display + " 的窗口", {"STARDIVE_BOUND_INSTANCE": key}
-        raise Failure("所选应用已关闭或重启，请重新选择。")
-    if req["scope"] == "screen":
-        for item in screens():
-            if item["pointer"] if key == "pointer" else item["key"] == key:
-                return None, item["label"] + " 上所有可见内容（可跨应用）", {"STARDIVE_DISPLAY": item["key"]}
+    if req.get("scope") != "screen":
+        raise Failure("仅支持共享一个屏幕，请重新选择共享范围。")
+    raw_target = req.get("target")
+    key = "pointer" if raw_target is None else raw_target
+    all_screens = screens()
+    for item in all_screens:
+        if item["pointer"] if key == "pointer" else item["key"] == key:
+            return None, "共享一个屏幕（" + item["label"] + "）", {"STARDIVE_DISPLAY": item["key"]}
+    if key == "pointer" and all_screens:
+        item = all_screens[0]
+        return None, "共享一个屏幕（" + item["label"] + "）", {"STARDIVE_DISPLAY": item["key"]}
     raise Failure("请重新选择共享范围。")
 
 
@@ -1944,30 +1943,8 @@ class Task:
         if self.live_id:
             self.record("live_connect")
         self.record(mode)
-        foreground = island and mode == "drive"
-        focus = app
-        if foreground and self.binding and self.binding != (focus, pin.get("STARDIVE_BOUND_INSTANCE")):
-            raise Failure("重新定位时目标已变化，未重试。")
-        if foreground and focus:
-            if self.cancelled.is_set():
-                raise Failure("已停止。")
-            self.binding = (focus, pin["STARDIVE_BOUND_INSTANCE"])
-            state = focus_bound_app(*self.binding, pin.get("STARDIVE_DISPLAY"))
-            self.record(state)
-            if state == "target_other_display":
-                raise Failure("目标窗口不在所选显示器，未发送键鼠操作。")
-            if state not in ("target_ready", "target_focused"):
-                raise Failure("所选窗口已变化或无法切到前台，未执行任何操作。")
-        elif focus:
-            if self.cancelled.is_set():
-                raise Failure("已停止。")
-            state = prepare_bound_app(
-                focus, pin["STARDIVE_BOUND_INSTANCE"], mode=mode, display=pin.get("STARDIVE_DISPLAY")
-            )
-            if state in ("target_restored", "target_woken"):
-                self.record(state)
-            elif state == "target_other_display":
-                raise Failure("目标窗口不在所选显示器，未发送键鼠操作。")
+        if self.cancelled.is_set():
+            raise Failure("已停止。")
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = str(s.getsockname()[1])

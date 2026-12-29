@@ -1058,7 +1058,7 @@ mod tests {
         use crate::protocol::ev;
         let payload = |kind: &str| serde_json::json!({"type":kind,"data":{}}).to_string();
         for kind in [
-            ev::AX_ELEMENTS,
+            ev::AX_RESULT,
             ev::INPUT_TEXT_APPEND,
             ev::CONFIRM_REPLY,
             ev::INPUT_NACK,

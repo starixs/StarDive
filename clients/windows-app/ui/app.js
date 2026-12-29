@@ -147,6 +147,11 @@ function prefs(raw) {
   p.confirmRisky=saved.confirmRisky!==false||p.reviewPending;
   if(!["drive","background"].includes(p.mode))p.mode="drive";
   delete p.drive;
+  if(p.scope!=="screen"){
+    p.scope="screen";
+    p.target="pointer";
+    p.label=defaults.label;
+  }
   p.read=p.read===true;
   p.dailyUpdates=p.dailyUpdates===true;
   p.overlayVisible=p.overlayVisible===true;
@@ -912,10 +917,11 @@ function settings(){
   const legacyPrefs=storedPrefs();
   if((legacyPrefs.provider && legacyPrefs.provider!==p.provider)
      || (legacyPrefs.speech && legacyPrefs.speech!==p.speech)
+     || ("scope" in legacyPrefs && legacyPrefs.scope!==p.scope)
      || (official && (legacyPrefs.read || legacyPrefs.overlayVisible || legacyPrefs.speechLanguage))
      || "gatewaySpeak" in legacyPrefs){
     delete legacyPrefs.gatewaySpeak;
-    save({...legacyPrefs,provider:p.provider,speech:p.speech,read:p.read,overlayVisible:p.overlayVisible,speechLanguage:p.speechLanguage});
+    save({...legacyPrefs,scope:p.scope,target:p.target,label:p.label,provider:p.provider,speech:p.speech,read:p.read,overlayVisible:p.overlayVisible,speechLanguage:p.speechLanguage});
   }
   const symbols={
     mic:"M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8",
@@ -1156,7 +1162,7 @@ function settings(){
     if($("idlePause"))$("idlePause").value=String(p.idlePauseMinutes);
     const idleSummary=p.idlePauseMinutes>0?("连续静默 "+p.idlePauseMinutes+" 分钟后自动暂停聆听并关麦省积分。"):"已关闭静默自动暂停，不说话时请手动暂停聆听或连按两次 Esc。";
     $("liveDisclosure").textContent="点小岛麦克风开始。停顿后，"+
-      "将语音、指令、所选画面和控件"+
+      "将语音、指令和所选屏幕画面"+
       "交给星图锐识，可能消耗锐识积分。前台模式可直接执行任务。"+idleSummary+"点停止或连按两次 Esc 结束。";
     if(hostedVoice&&p.speech==="raixis-live"){
       $("liveDisclosure").textContent=qwenRealtime?
@@ -1171,8 +1177,7 @@ function settings(){
     [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
     $("hint").textContent={
       drive:"使用真实键鼠，按回车直接执行。移动鼠标即可接管。",
-      background:"在共享范围内操作，鼠标留给你。"}[p.mode];
-    [...$("scopes").children].forEach((b,i)=>b.classList.toggle("active",p.scope===["screen","app"][i]));
+      background:"在所选屏幕内后台操作，鼠标留给你。"}[p.mode];
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
     $("confirmRisky").checked=p.confirmRisky;
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
@@ -1394,49 +1399,43 @@ function settings(){
     };
   }
   // Settings persist immediately. The setup dialog keeps a separate draft until Finish.
-  function bindScope(scopes,target,which,note,reload,selection,changed){
+  function bindScope(target,which,note,reload,selection,changed){
     let version=0;
     async function refresh(){
-      const n=++version, current=selection(), full=current.scope==="screen";
-      [...scopes.children].forEach((b,i)=>{
-        const active=full===(i===0);
-        b.classList.toggle("active",active);
-        b.setAttribute("aria-pressed",String(active));
-      });
+      const n=++version, current=selection();
+      current.scope="screen";
       target.replaceChildren();
-      which.textContent=full?"选择显示器":"选择应用";
+      which.textContent="选择显示器";
       note.textContent="正在读取…";
       syncSetup();
       try {
-        const list=await request(full?"screens":"apps");
+        const list=await request("screens");
         if(n!==version||selection()!==current)return;
-        if(full)list.unshift({key:"pointer",label:"开始共享时鼠标所在屏幕"});
         target.add(new Option("请选择",""));
-        list.forEach(item=>target.add(new Option(item.label,item.key)));
-        target.value=list.some(x=>x.key===current.target)?current.target:"";
-        note.textContent=full?"该屏幕上的所有可见窗口都会共享，可以跨应用操作。":
-          "只共享所选进程的窗口。关闭或重启后需要重新选择。";
-        if(!target.value&&current.target)note.textContent="上次选择已失效，请重新选择。";
-        else if(!list.length)note.textContent="没有可选目标，请打开应用后刷新列表。";
+        if(!list.length){
+          target.value="";
+          note.textContent="没有可选屏幕，请刷新列表。";
+        }else{
+          list.unshift({key:"pointer",label:"开始共享时鼠标所在屏幕"});
+          list.forEach(item=>target.add(new Option(item.label,item.key)));
+          target.value=list.some(x=>x.key===current.target)?current.target:"";
+          note.textContent=!target.value&&current.target
+            ?"上次选择的屏幕已失效，请重新选择。"
+            :"仅查看和操作所选的这一块屏幕，其他屏幕上的内容会被忽略。";
+        }
       }catch(e){if(n===version)note.textContent=String(e);}
       syncSetup();
     }
-    [...scopes.children].forEach((b,i)=>b.onclick=()=>{
-      const scope=i?"app":"screen", current=selection();
-      if(current.scope===scope)return;
-      Object.assign(current,{scope,target:"",label:""});
-      changed();refresh();
-    });
     target.onchange=()=>{
-      Object.assign(selection(),{target:target.value,label:target.value?target.selectedOptions[0].text:""});
+      Object.assign(selection(),{scope:"screen",target:target.value,label:target.value?target.selectedOptions[0].text:""});
       changed();
     };
     reload.onclick=refresh;
     return refresh;
   }
-  const refresh=bindScope($("scopes"),$("target"),$("which"),$("scopeNote"),$("refresh"),
+  const refresh=bindScope($("target"),$("which"),$("scopeNote"),$("refresh"),
     ()=>p,()=>{save(p);render();});
-  const refreshDraft=bindScope($("obScopes"),$("obTarget"),$("obWhich"),$("obScopeNote"),$("obRefresh"),
+  const refreshDraft=bindScope($("obTarget"),$("obWhich"),$("obScopeNote"),$("obRefresh"),
     ()=>draftScope,syncSetup);
   let noteVersion=0;
   function noteButton(){
@@ -2188,9 +2187,9 @@ function settings(){
     const issue=permissionsOnly?"":setupModelHint();
     $("obNext").hidden=!sharing&&welcome;
     $("obNext").disabled=(!sharing&&includeVoice&&!profileState)||!!issue||(sharing&&!$("obTarget").value);
-    $("obHint").textContent=(sharing&&issue?"请返回检查账号或模型设置":issue)||(sharing&&!$("obTarget").value?"请选择共享目标":"");
+    $("obHint").textContent=(sharing&&issue?"请返回检查账号或模型设置":issue)||(sharing&&!$("obTarget").value?"请选择要共享的屏幕":"");
     if(sharing){
-      $("obControl").textContent=p.mode==="drive"?"前台使用真实键鼠，移动鼠标即可接管。":"后台仅操作共享目标，不切换前台焦点。";
+      $("obControl").textContent=p.mode==="drive"?"前台使用真实键鼠，移动鼠标即可接管。":"仅在所选屏幕内后台操作，不切换前台焦点。";
       $("obDisclosure").textContent=setupDisclosure();
       if(!$("obNext").disabled)$("obHint").textContent="连按两次 Esc 可停止任务并关麦";
     }else if(welcome){
@@ -2222,7 +2221,7 @@ function settings(){
   }
   function openSetup(onlyScope){
     permissionsOnly=onlyScope;
-    draftScope={scope:p.scope,target:p.target,label:p.label};
+    draftScope={scope:"screen",target:p.target,label:p.label};
     if(!onlyScope)$("obConnection").append($("modelControls"));
     setup.showModal();
     setupStep(onlyScope);
@@ -2444,7 +2443,7 @@ function island(){
     if(!corner||m.id!==corner.id||activeConfirmId)return;
     if(m.action==="dismiss")dismissOutput();
     if(m.action==="visible"&&corner.kind!=="surface")stamp(corner.kind==="problem"?"failure_visible":"answer_visible",journalId,++paint);
-    if(m.action==="settings"&&corner.kind==="problem")panel(/权限|共享范围|共享应用|录屏/.test(corner.text)?"privacy-settings":"settings");
+    if(m.action==="settings"&&corner.kind==="problem")panel(/权限|共享范围|录屏/.test(corner.text)?"privacy-settings":"settings");
     if(m.action==="feedback"&&corner.kind==="problem")panel("feedback");
     if(m.action==="choose"&&corner.kind==="reply"&&Number.isInteger(m.data)&&corner.options[m.data]&&corner.options[m.data]===choiceHandler?.options[m.data])
       choiceHandler?.pick(m.data);
@@ -2673,7 +2672,7 @@ function island(){
     update();
   }
   const destination=p=>{
-    const scope=p.scope==="screen"?"整屏 "+(p.target==="pointer"?"鼠标所在屏":p.label):p.label;
+    const scope="单屏 "+(p.target==="pointer"?"鼠标所在屏":p.label);
     const mode=names[p.mode]+(!p.confirmRisky&&["drive","background"].includes(p.mode)?"直接执行":"");
     const provider=p.provider==="raixis"?"锐识网关":providers[p.provider]||"请选择模型服务";
     return [mode,provider,p.target?scope:"请选择共享范围"].join(" · ");

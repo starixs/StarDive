@@ -25,7 +25,6 @@ import native
 from freefall.commands import parse_line
 from freefall.brain.loop import Brain
 from freefall.capture.ring import FrameRing
-from freefall.elements import ElementTable
 from freefall.server import windows_ui
 from freefall.server.dispatch import SessionBrain, WireGate, WireSink, _approved_frame
 from freefall.types import Frame
@@ -89,8 +88,8 @@ def test_island_bridge():
     req = dict(
         mode="drive",
         drive=True,
-        scope="app",
-        target="111,222",
+        scope="screen",
+        target="pointer",
         text="查看样例",
         pace=1,
         tolerance="standard",
@@ -121,11 +120,9 @@ def test_island_bridge():
             task.cancelled.set()
         with (
             patch.dict(os.environ, STARDIVE_ISLAND_INPUT="1", STARDIVE_DESKTOP_UI="1"),
-            patch.object(bridge, "apps", return_value=[dict(key=req["target"], label="Sample")]),
             patch.object(
                 bridge, "screens", return_value=[dict(key="7,-1200,0,0,900", label="Sample monitor", pointer=True)]
             ),
-            patch.object(bridge, "focus_bound_app", return_value="target_focused") as focus,
             patch.object(bridge, "allowed_account"),
             patch.object(bridge.threading, "Thread"),
             patch.object(bridge.threading, "Timer"),
@@ -150,11 +147,11 @@ def test_island_bridge():
                 client.stdin.write.assert_not_called()
                 continue
             assert spawn.call_count == 2
-            assert focus.call_count == int(mode == "drive")
             args, env = spawn.call_args.args[0], spawn.call_args.kwargs["env"]
-            assert args[1] == "--island-task" and "--text" not in args
+            assert args[1] == "--island-task" and "--text" not in args and "--private" not in args
             expected = "0" if option is False else "1"
-            assert env["STARDIVE_BOUND_INSTANCE"] == req["target"] and env["STARDIVE_CONFIRM_RISKY"] == expected
+            assert env["STARDIVE_DISPLAY"] == "7,-1200,0,0,900" and env["STARDIVE_CONFIRM_RISKY"] == expected
+            assert "STARDIVE_BOUND_INSTANCE" not in env
             assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_CONFIRM_RISKY"] == expected
             assert "STARDIVE_SHARE_NOTICE" not in env and "STARDIVE_ISLAND_INPUT" not in env
             client.stdin.write.assert_called_once_with(f"{mode}\t{prefs.get('text', req['text'])}\n".encode())
@@ -186,10 +183,8 @@ async def approval_loop():
         s = NS(
             platform="windows",
             desktop=NS(send=Mock(), surface=windows_ui.surface),
-            private_capture=True,
             owner=True,
             mode="drive",
-            target_app="Sample",
             local=False,
             held=set(),
             state={},
@@ -301,8 +296,6 @@ async def desktop_preference():
             state={},
             typed_line=TypedLine(),
             local=False,
-            target_app="Sample",
-            private_capture=True,
             cfg=NS(risk_threshold=0.6, risk_timeout_s=1, risk_fast_path=True),
             ring=FrameRing(),
             emit=AsyncMock(),
@@ -463,9 +456,14 @@ async def test():
     await desktop_preference()
     await approval_loop()
     test_island_bridge()
-    args = bridge.task_args("drive", "Sample", "test", island=True)
-    assert args == ["--island-task", "--private", "Sample", "--mode", "drive", "--seconds", "150", "--yes"]
-    assert "--private" not in bridge.task_args("drive", None, "test", island=True)
+    args = bridge.task_args("drive", None, "test", island=True)
+    assert args == ["--island-task", "--mode", "drive", "--seconds", "150", "--yes"]
+    try:
+        bridge.task_args("drive", "Sample", "test", island=True)
+    except bridge.Failure:
+        pass
+    else:
+        raise AssertionError("single-app task_args must be rejected")
     for mode, text in (
         ("drive", ""),
         ("background", "  "),
@@ -475,29 +473,26 @@ async def test():
         ("background", "x\ty"),
     ):
         try:
-            bridge.task_args(mode, "Sample", text, island=True)
+            bridge.task_args(mode, None, text, island=True)
         except bridge.Failure:
             continue
         raise AssertionError("invalid island request")
     print("PASS scope binding and single complete instruction only")
     live = Frame(b"same", 900, 600, 58.9, seq=59, meta={"display": 1, "region": [10, 80, 900, 600]})
     old = replace(live, t=1, seq=1)
-    field = dict(role="field", title="消息", x=120, y=450, w=340, h=48)
-    table = ElementTable("t", 59, 900, 600, {1: field})
     ring = FrameRing()
     ring.push(live, seq=59)
     s = NS(
         platform="windows",
         desktop=NS(send=Mock(), surface=windows_ui.surface),
-        private_capture=True,
+        private_capture=False,
         owner=True,
         mode="drive",
-        target_app="Sample",
+        target_app=None,
         local=False,
         held=set(),
         state={},
         cfg=NS(risk_threshold=0.6, risk_timeout_s=1, risk_fast_path=True),
-        elements=NS(latest=table),
         ring=ring,
         cmd_id="c_1",
         label=AsyncMock(),
@@ -513,81 +508,22 @@ async def test():
     s.typed_line = TypedLine()
     gate = WireGate(s, None)
     b = object.__new__(SessionBrain)
-    b.executor, b.gate, b.table = WireSink(s), gate, table
+    b.executor, b.gate, b.table = WireSink(s), gate, None
     b._planned_held, b._plan_app, b._focus = set(), None, None
     b._client_stale = True
 
     async def plan(line, task="给测试用户发送消息"):
-        cmd = parse_line(line, elements=table)
+        cmd = parse_line(line)
         decision = await gate.assess(cmd, live, "Task: " + task, **b._plan(cmd))
         return cmd, decision
 
+    # Single-screen mode never rewrites coordinate clicks or typed text to private ax.elements #N targets.
     cmd, v = await plan("click 135 468")
-    assert cmd.raw == "focus #1" and v.action == "allow", (cmd, v)
+    assert cmd.verb == "click" and v.action == "allow", (cmd, v)
     cmd, v = await plan('type "你好"')
-    assert cmd.raw == 'type #1 "你好"' and v.fast and v.action == "allow", (cmd, v)
-    assert (await plan("press return"))[1].action == "allow"
-    # Start a separate deletion task. The previous message field is not its target.
-    b._focus = None
+    assert cmd.verb == "type" and v.action == "allow", (cmd, v)
     assert (await plan("press return", task="删除选中的文件"))[1].action == "confirm"
-    assert (await plan('type "你好"'))[1].action == "allow"
-    # A named message field alone is not a payment dialog under target-first policy.
-    with patch.dict(field, dialog="确认付款"):
-        assert (await plan('type #1 "a\\nb"', task="确认付款下单"))[1].action == "confirm"
-    with patch.object(table, "truncated", True):
-        assert not (await plan('type #1 "hello"'))[1].fast
-    print("PASS bound UIA focus and single-line text, messaging exempt, payment/deletion asks")
-
-    for changes in (
-        dict(role="button", title="Send"),
-        dict(role="text"),
-        dict(title="密码"),
-        dict(title="支付"),
-        dict(title="Delete"),
-        dict(secure=True),
-        dict(enabled=False),
-        dict(dialog="Send"),
-        dict(value="draft"),
-        dict(can_type=False),
-        dict(title=""),
-    ):
-        table.elements[1] = {**field, **changes}
-        cmd, v = await plan("click 135 468")
-        assert cmd.verb == "click" and not v.fast, (changes, cmd, v)
-    table.elements[1] = field
-    table.elements[2] = dict(role="text", title="消息", x=130, y=455, w=40, h=26)
-    assert (await plan("click 135 468"))[0].raw == "focus #1"
-    assert (await plan('type "你好"'))[1].fast
-    for changes in (
-        dict(title="发送"),
-        dict(title="密码"),
-        dict(dialog="send"),
-        dict(x=110),
-        dict(role="button"),
-        dict(role="field"),
-        dict(title="其他"),
-    ):
-        table.elements[2] = dict(dict(role="text", title="消息", x=130, y=455, w=40, h=26), **changes)
-        assert (await plan("click 135 468"))[0].verb == "click", changes
-    print("PASS exact matching nested label, other overlays still require normal assessment")
-    table.elements[2] = {**field, "role": "button", "title": "Send"}
-    assert (await plan("click 135 468"))[0].verb == "click"
-    del table.elements[2]
-    for obj, k, value in (
-        (table, "truncated", True),
-        (table, "frame_seq", 55),
-        (s, "owner", False),
-        (s, "private_capture", False),
-        (s, "mode", "background"),
-        (s, "platform", "macos"),
-        (s, "state", {"held": ["ctrl"]}),
-        (gate, "fast_path", False),
-    ):
-        with patch.object(obj, k, value):
-            assert (await plan("click 135 468"))[0].verb == "click"
-    for line in ("click 135 468 right", "click 135 468 x2", "click 125 10"):
-        assert (await plan(line))[0].verb == "click"
-    print("PASS ambiguous, stale, protected, nonempty, disabled, background and held-key targets")
+    print("PASS single-screen gate keeps coordinate clicks and confirms deletion return")
 
     click, v = await plan("click 679 367", task="删除这个文件")
 
@@ -598,7 +534,7 @@ async def test():
     capture = asyncio.create_task(post_dialog_capture())
     assert v.action == "confirm" and await gate.ask(click, v)
     await capture
-    assert s.desktop.send.call_args.args[0] == "preview"
+    assert s.desktop.send.call_args.args[0] == "approval_pending"
     assert "点击位置" in s.request.call_args.kwargs["summary"]
     s.request = AsyncMock(return_value={"ok": True})
     result = await b.executor.execute(click, old)

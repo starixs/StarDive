@@ -60,8 +60,7 @@ async def run(home):
                     platform="windows",
                     mode="drive",
                     modes=["drive"],
-                    capture="app",
-                    target_app="Sample",
+                    displays=[{"id": 1, "width_pt": 320, "height_pt": 200, "scale": 1, "origin": [0, 0]}],
                     **owner_fields(),
                 )
                 while json.loads(await ws.recv())["type"] != "session.created":

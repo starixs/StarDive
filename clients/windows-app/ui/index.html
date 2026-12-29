@@ -211,12 +211,12 @@
 </div>
 </section>
 <section hidden>
-<h3>共享范围</h3><div class="prefCard"><div class="segments" id="scopes"><button>整个屏幕</button><button>单个应用</button></div>
-<label><span id="which"></span><select id="target"></select></label><div class="inlineActions"><button class="regular" id="refresh" type="button">刷新列表</button><button class="linkBtn" id="sharingDetailsBtn" type="button">数据说明…</button></div>
+<h3>共享一个屏幕</h3><div class="prefCard">
+<label><span id="which">选择显示器</span><select id="target"></select></label><div class="inlineActions"><button class="regular" id="refresh" type="button">刷新列表</button><button class="linkBtn" id="sharingDetailsBtn" type="button">数据说明…</button></div>
 <p id="scopeNote"></p>
 <div id="sharingDetails" class="infoBox" hidden>
 <strong>数据与共享说明</strong>
-<p>小岛显示当前共享范围和模型。提交后仅发送所选范围的画面、指令与单应用控件信息；后台与单应用模式严格绑定进程与启动时间，绝不读取密码框。</p>
+<p>小岛显示当前共享的屏幕和模型。仅查看和操作你选定的这一块屏幕，其他屏幕上的内容与操作会被完全忽略。</p>
 </div>
 <div id="overlayVisibleSection">
 <label>让模型看到 StarDive 浮层<input id="overlayVisible" type="checkbox"></label>
@@ -224,7 +224,7 @@
 </div>
 </div>
 <h3>会话隐私</h3>
-<p>小岛显示共享范围和模型。提交后直接共享指令、画面和控件信息，可能计费。运行时 Windows 会显示捕获边框，停止后不再共享。</p>
+<p>小岛显示共享的屏幕和模型。提交后仅共享所选屏幕的画面和指令，可能计费。运行时 Windows 会显示捕获边框，停止后不再共享。</p>
 <div id="memoryPanel">
 <h3>本机记忆</h3><div class="prefCard">
 <label>记住最近的任务和偏好<input id="memoryOn" type="checkbox" disabled></label>
@@ -361,8 +361,8 @@
 <div class="permission"><svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4m-3 0h6"/></svg><strong>麦克风</strong><span>使用语音时才需要。可在 Windows 隐私设置中允许桌面应用访问。</span></div>
 </div>
 <div class="setupCard setupScope">
-<div><strong>共享范围</strong><div class="segments" id="obScopes" role="group" aria-label="共享范围"><button>整个屏幕</button><button>仅一个应用</button></div></div>
-<div><label id="obWhich" for="obTarget"></label><select id="obTarget"></select><button id="obRefresh" aria-label="刷新列表" title="刷新列表"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 7M20 5v6h-6"/></svg></button></div>
+<div><strong>共享一个屏幕</strong></div>
+<div><label id="obWhich" for="obTarget">选择显示器</label><select id="obTarget"></select><button id="obRefresh" aria-label="刷新列表" title="刷新列表"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 7M20 5v6h-6"/></svg></button></div>
 <p id="obScopeNote" role="status"></p>
 <p id="obDisclosure"></p>
 </div>

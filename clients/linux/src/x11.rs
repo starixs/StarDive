@@ -1,29 +1,23 @@
-//! X11 backends (Linux only): the window list, full-screen capture from the
-//! root window, Private-mode capture from the target's own window pixmaps
-//! (Composite), XTest input for drive mode and the XInput2 monitor.
+//! X11 backends (Linux only): single-screen full-screen capture from the root
+//! window, XTest input for drive mode, and the XInput2 monitor.
 //!
 //! Never run on real Linux by its author: built and cross-checked from macOS
 //! (`cargo check --target x86_64-unknown-linux-gnu`); the Xvfb end-to-end test
 //! (`clients/linux/scripts/e2e.sh`) exercises it on a Linux runner.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
 use freefall_client_core::plan::{Held, PlannedEvent};
-use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
-use freefall_client_core::protocol::{DisplayInfo, Mode};
+use freefall_client_core::privacy::{CapturePlan, TargetBinding, point_in_bounds};
+use freefall_client_core::protocol::{DisplayInfo, Mode, Point};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
-use x11rb::protocol::composite::{self, ConnectionExt as _};
-use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{
-    self, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MapState, Window,
-};
+use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt as _, ImageFormat, ImageOrder, MapState, Window};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -32,9 +26,7 @@ use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
 use crate::pixels::{self, Canvas, PixelFormat};
-use crate::proc::ProcProbe;
-use crate::target::Candidate;
-use crate::windows::{self, Owned, PaintTracker, X11Window};
+use crate::windows::X11Window;
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("x11: {err}")
@@ -281,29 +273,18 @@ impl X11 {
         Ok((p.root_x, p.root_y))
     }
 
-    /// Resolve the owning process instance of `w` by walking up to the root
-    /// for `_NET_WM_PID` and verifying `/proc` start time.
-    fn window_owner(&self, mut w: Window, probe: &dyn ProcessProbe) -> Option<TargetBinding> {
-        for _ in 0..32 {
-            if let Some(pid) = self
-                .prop32(w, self.atoms.wm_pid, AtomEnum::CARDINAL, 1)
-                .first()
-                .copied()
-            {
-                let start_time = probe.start_time(pid)?;
-                return Some(TargetBinding { pid, start_time });
-            }
-            let tree = self.conn.query_tree(w).ok()?.reply().ok()?;
-            if tree.parent == self.root || tree.parent == x11rb::NONE {
-                break;
-            }
-            w = tree.parent;
+    /// True iff keyboard focus is safe to deliver onto `shared`:
+    /// - Single-monitor X11 desktop always allows keyboard input.
+    /// - Multi-monitor: requires the focused window (or pointer for `PointerRoot`)
+    ///   to lie inside `shared`, failing closed when focus is on an unshared monitor.
+    fn focused_window_on_display(&self, shared: [f64; 4]) -> bool {
+        let monitors = self.monitors();
+        if monitors.as_slice() == [shared] {
+            return true;
         }
-        None
-    }
-
-    /// True iff the currently focused X11 window belongs to `target`.
-    fn focus_owned_by(&self, target: TargetBinding, probe: &dyn ProcessProbe) -> bool {
+        if !monitors.contains(&shared) {
+            return false;
+        }
         let Some(focus) = self
             .conn
             .get_input_focus()
@@ -313,85 +294,31 @@ impl X11 {
         else {
             return false;
         };
-        // X11 InputFocus: NONE (0), PointerRoot (1), or root itself has no app window owner.
-        if focus == x11rb::NONE || focus == 1 || focus == self.root {
+        if focus == x11rb::NONE || focus == self.root {
             return false;
         }
-        self.window_owner(focus, probe) == Some(target)
-    }
-
-    /// True iff the topmost viewable window covering root pixel `(x, y)`
-    /// belongs to `target` (fails closed on any occluding window, including
-    /// one without `_NET_WM_PID`).
-    fn point_owned_by(&self, x: i32, y: i32, target: TargetBinding, probe: &dyn ProcessProbe) -> bool {
-        let Some(children) = self
+        // X11 PointerRoot (1): keyboard follows the pointer.
+        if focus == 1 {
+            return self
+                .pointer()
+                .ok()
+                .is_some_and(|(x, y)| point_in_bounds(Point { x: x as f64, y: y as f64 }, shared));
+        }
+        let target_win = self.frame_of(focus).unwrap_or(focus);
+        let Some(geo) = self.conn.get_geometry(target_win).ok().and_then(|c| c.reply().ok()) else {
+            return false;
+        };
+        let Some(pos) = self
             .conn
-            .query_tree(self.root)
+            .translate_coordinates(target_win, self.root, 0, 0)
             .ok()
             .and_then(|c| c.reply().ok())
-            .map(|t| t.children)
         else {
             return false;
         };
-        let listed = self.list();
-        for child in children.into_iter().rev() {
-            let Some(attrs) = self.conn.get_window_attributes(child).ok().and_then(|c| c.reply().ok()) else {
-                continue;
-            };
-            if attrs.map_state != MapState::VIEWABLE {
-                continue;
-            }
-            let Some(geo) = self.conn.get_geometry(child).ok().and_then(|c| c.reply().ok()) else {
-                continue;
-            };
-            let left = geo.x as i32;
-            let top = geo.y as i32;
-            let right = left + geo.width as i32;
-            let bottom = top + geo.height as i32;
-            if x < left || x >= right || y < top || y >= bottom {
-                continue;
-            }
-            let owned_frame = listed.iter().any(|w| {
-                w.frame == child
-                    && w.viewable
-                    && !w.hidden
-                    && w.pid == Some(target.pid)
-                    && probe.start_time(target.pid) == Some(target.start_time)
-            });
-            return owned_frame || self.window_owner(child, probe) == Some(target);
-        }
-        false
-    }
-
-    /// Candidates for `--private`: every process that owns a window, by
-    /// /proc name, executable and WM_CLASS.
-    pub fn candidates(&self, probe: &dyn ProcessProbe) -> Vec<Candidate> {
-        let mut out = Vec::new();
-        for w in self.list() {
-            let Some(pid) = w.pid else { continue };
-            let Some(start_time) = probe.start_time(pid) else {
-                continue;
-            };
-            let mut names = crate::proc::names(pid);
-            let class = self
-                .conn
-                .get_property(false, w.id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| r.value)
-                .unwrap_or_default();
-            names.extend(
-                class
-                    .split(|b| *b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned()),
-            );
-            out.push(Candidate {
-                binding: TargetBinding { pid, start_time },
-                names,
-            });
-        }
-        out
+        let cx = pos.dst_x as f64 + (geo.width as f64 / 2.0);
+        let cy = pos.dst_y as f64 + (geo.height as f64 / 2.0);
+        point_in_bounds(Point { x: cx, y: cy }, shared)
     }
 }
 
@@ -399,120 +326,17 @@ impl X11 {
 
 pub struct X11Capture {
     x: X11,
-    probe: ProcProbe,
-    /// Private mode: the only app instance frames may be built from.
-    target: Option<TargetBinding>,
-    /// Frames this capture redirected (Automatic) with their Damage object;
-    /// unredirected and destroyed on drop.
-    redirected: RefCell<HashMap<Window, u32>>,
-    /// Which redirected frames hold only their app's own pixels.
-    paint: RefCell<PaintTracker>,
-    private_ok: bool,
+    pinned: Option<(u32, [f64; 4])>,
 }
 
 impl X11Capture {
-    pub fn new(x: X11, target: Option<TargetBinding>) -> Result<X11Capture, String> {
-        let has = |name: &'static str| x.conn.extension_information(name).ok().flatten().is_some();
-        let private_ok = has(composite::X11_EXTENSION_NAME)
-            && has(damage::X11_EXTENSION_NAME)
-            && x.conn
-                .composite_query_version(0, 4)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some()
-            && x.conn
-                .damage_query_version(1, 1)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some();
-        if target.is_some() && !private_ok {
-            return Err("Private mode needs the X Composite and Damage extensions, which this X server lacks".into());
-        }
-        Ok(X11Capture {
-            x,
-            probe: ProcProbe,
-            target,
-            redirected: RefCell::new(HashMap::new()),
-            paint: RefCell::new(PaintTracker::default()),
-            private_ok,
-        })
+    pub fn new(x: X11) -> X11Capture {
+        let pinned = x.monitors().first().copied().map(|bounds| (1, bounds));
+        X11Capture { x, pinned }
     }
 
-    fn owned(&self) -> Vec<Owned> {
-        windows::owned(&self.x.list(), &self.probe)
-    }
-
-    /// Redirect each of the target's frames once, watch it for drawing
-    /// (Damage) and for map and size changes (StructureNotify), and ask the
-    /// app to repaint it all. Frames seen before keep their state.
-    fn track_target(&self, owned: &[Owned], target: TargetBinding) -> Result<(), String> {
-        for o in owned
-            .iter()
-            .filter(|o| o.owner == target && o.win.viewable && !o.win.hidden)
-        {
-            let w = &o.win;
-            let client = [w.offset[0], w.offset[1], w.rect[2], w.rect[3]];
-            if self.paint.borrow().tracked(w.frame) {
-                self.paint.borrow_mut().update_client(w.frame, client);
-                continue;
-            }
-            let c = &self.x.conn;
-            // Read before the redirect: a resize in between leaves a stale
-            // size, so the next ConfigureNotify resets (never the reverse).
-            let geo = c.get_geometry(w.frame).map_err(e)?.reply().map_err(e)?;
-            c.composite_redirect_window(w.frame, composite::Redirect::AUTOMATIC)
-                .map_err(e)?
-                .check()
-                .map_err(e)?;
-            c.change_window_attributes(
-                w.frame,
-                &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
-            )
-            .map_err(e)?;
-            // Created after the redirect: the server's seed copy is never
-            // reported, only drawing that happens from now on.
-            let damage = c.generate_id().map_err(e)?;
-            c.damage_create(damage, w.frame, damage::ReportLevel::BOUNDING_BOX)
-                .map_err(e)?;
-            c.clear_area(true, w.id, 0, 0, 0, 0).map_err(e)?;
-            self.redirected.borrow_mut().insert(w.frame, damage);
-            self.paint
-                .borrow_mut()
-                .track(w.frame, client, [geo.width as i32, geo.height as i32]);
-        }
-        Ok(())
-    }
-
-    /// Apply every pending Damage, map and configure event.
-    fn pump(&self) -> Result<(), String> {
-        self.x.conn.sync().map_err(e)?;
-        while let Some(event) = self.x.conn.poll_for_event().map_err(e)? {
-            let mut paint = self.paint.borrow_mut();
-            match event {
-                Event::DamageNotify(d) => {
-                    paint.on_damage(
-                        d.drawable,
-                        [
-                            d.area.x as i32,
-                            d.area.y as i32,
-                            d.area.width as i32,
-                            d.area.height as i32,
-                        ],
-                    );
-                    // Re-arm: with a bounding-box level the next report comes only after a subtract.
-                    let _ = self.x.conn.damage_subtract(d.damage, x11rb::NONE, x11rb::NONE);
-                }
-                Event::MapNotify(m) => paint.on_map_change(m.window),
-                Event::UnmapNotify(u) => paint.on_map_change(u.window),
-                Event::ConfigureNotify(c) => paint.on_configure(c.window, c.width as i32, c.height as i32),
-                Event::DestroyNotify(d) => {
-                    paint.forget(d.window);
-                    self.redirected.borrow_mut().remove(&d.window);
-                }
-                _ => {}
-            }
-        }
-        self.x.conn.flush().map_err(e)
+    pub fn selected_bounds(&self) -> Option<[f64; 4]> {
+        self.pinned.map(|(_, bounds)| bounds)
     }
 
     fn full(&self, plan: &CapturePlan) -> Result<Canvas, String> {
@@ -528,103 +352,43 @@ impl X11Capture {
         })
     }
 
-    /// Paste only the target's own window pixmaps onto a black canvas.
-    fn private(&mut self, target: TargetBinding, plan: &CapturePlan, display: [f64; 4]) -> Result<Canvas, String> {
-        if !self.private_ok {
-            return Err("no Composite or Damage".into());
+    /// The frame before scaling and JPEG.
+    pub fn grab_canvas(&mut self, display: u32, plan: &CapturePlan) -> Result<Canvas, String> {
+        self.verify_display()?;
+        if let Some((pinned_id, _)) = self.pinned
+            && display != pinned_id
+        {
+            return Err("capture: display outside shared scope".into());
         }
-        let keep = plan.keep.as_deref().ok_or("Private mode without a window list")?;
-        let owned = self.owned();
-        self.track_target(&owned, target)?;
-        self.pump()?;
-        let sources = windows::private_sources(&owned, target, keep, display)?;
-        let size = [plan.region[2].round() as u32, plan.region[3].round() as u32];
-        let mut canvas = Canvas::black(size[0], size[1]);
-        let mut reads = Vec::new();
-        for w in &sources {
-            // Not yet repainted since its pixmap was (re)made: its pixels may
-            // be another window's. Leave it black.
-            if !self.paint.borrow().painted(w.frame) {
-                continue;
-            }
-            let visual = self
-                .x
-                .conn
-                .get_window_attributes(w.frame)
-                .map_err(e)?
-                .reply()
-                .map_err(e)?
-                .visual;
-            let pixmap = self.x.conn.generate_id().map_err(e)?;
-            self.x
-                .conn
-                .composite_name_window_pixmap(w.frame, pixmap)
-                .map_err(e)?
-                .check()
-                .map_err(e)?;
-            let (cw, ch) = (
-                w.rect[2].clamp(1, u16::MAX as i32) as u16,
-                w.rect[3].clamp(1, u16::MAX as i32) as u16,
-            );
-            let rgb = self
-                .x
-                .image(pixmap, visual, w.offset[0] as i16, w.offset[1] as i16, cw, ch);
-            let _ = self.x.conn.free_pixmap(pixmap);
-            let rgb = rgb?;
-            let clip = keep
-                .iter()
-                .map(|k| pixels::to_canvas(*k, plan.region, size))
-                .find(|c| {
-                    let r = pixels::to_canvas(w.rect.map(|v| v as f64), plan.region, size);
-                    c[0] >= r[0] && c[1] >= r[1] && c[0] + c[2] <= r[0] + r[2] && c[1] + c[3] <= r[1] + r[3]
-                })
-                .ok_or("window outside the plan")?;
-            let dx = (w.rect[0] as f64 - plan.region[0]).round() as i64;
-            let dy = (w.rect[1] as f64 - plan.region[1]).round() as i64;
-            reads.push((w.frame, (rgb, cw, ch, dx, dy, clip)));
-        }
-        // A resize or remap between the pump above and a read makes that read
-        // a seed copy. Apply what arrived meanwhile; drop those windows.
-        self.pump()?;
-        let mut written = 0;
-        for (rgb, cw, ch, dx, dy, clip) in self.paint.borrow().keep_painted(reads) {
-            written += canvas.paste(&rgb, cw as u32, ch as u32, dx, dy, clip);
-        }
-        if written == 0 {
-            return Err("no target pixels".into());
-        }
-        Ok(canvas)
-    }
-}
-
-impl X11Capture {
-    /// The frame before scaling and JPEG, with the owner it reports.
-    pub fn grab_canvas(&mut self, display: u32, plan: &CapturePlan) -> Result<(Canvas, Option<TargetBinding>), String> {
         let bounds = self.display_bounds(display).ok_or("unknown display")?;
-        match (plan.keep.is_some(), self.target) {
-            (false, _) => Ok((self.full(plan)?, None)),
-            // Private mode: built only from the target's windows. Any failure
-            // means no frame, never a fallback to the full screen.
-            (true, Some(t)) => Ok((self.private(t, plan, bounds)?, Some(t))),
-            (true, None) => Err("Private mode without a bound target".into()),
+        if !plan.region.iter().all(|v| v.is_finite())
+            || plan.region[2] <= 0.0
+            || plan.region[3] <= 0.0
+            || plan.region[0] < bounds[0]
+            || plan.region[1] < bounds[1]
+            || plan.region[0] + plan.region[2] > bounds[0] + bounds[2]
+            || plan.region[1] + plan.region[3] > bounds[1] + bounds[3]
+        {
+            return Err("capture: region outside shared display".into());
         }
-    }
-}
-
-impl Drop for X11Capture {
-    fn drop(&mut self) {
-        for (w, damage) in self.redirected.borrow_mut().drain() {
-            let _ = self.x.conn.damage_destroy(damage);
-            let _ = self
-                .x
-                .conn
-                .composite_unredirect_window(w, composite::Redirect::AUTOMATIC);
-        }
-        let _ = self.x.conn.flush();
+        self.full(plan)
     }
 }
 
 impl Capture for X11Capture {
+    fn selected_display(&self) -> Option<u32> {
+        self.pinned.map(|(id, _)| id)
+    }
+
+    fn verify_display(&self) -> Result<(), String> {
+        if let Some((id, expected)) = self.pinned
+            && self.display_bounds(id) != Some(expected)
+        {
+            return Err("display_changed".into());
+        }
+        Ok(())
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
         self.x
             .monitors()
@@ -644,26 +408,13 @@ impl Capture for X11Capture {
         self.x.monitors().get(display.checked_sub(1)? as usize).copied()
     }
 
-    fn windows(&self) -> Vec<WindowInfo> {
-        let owned = self.owned();
-        // A target window counts as on screen only once the app has drawn
-        // over its whole pixmap after the redirect (Damage). Until then
-        // Private mode sends no frame of it; on any X error, none at all.
-        let tracked = self.target.is_some_and(|target| {
-            self.private_ok && self.track_target(&owned, target).and_then(|_| self.pump()).is_ok()
-        });
-        let paint = self.paint.borrow();
-        windows::private_infos(&owned, self.target, |frame| tracked && paint.painted(frame))
-    }
-
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let (canvas, owner) = self.grab_canvas(display, plan)?;
+        let canvas = self.grab_canvas(display, plan)?;
         let canvas = canvas.fit_width(pixels::frame_width());
         Ok(Frame {
             jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
             width: canvas.width,
             height: canvas.height,
-            owner,
         })
     }
 }
@@ -673,22 +424,27 @@ impl Capture for X11Capture {
 /// XTest input for drive mode only: it moves the user's pointer and goes to
 /// the focused window. Refuses while the user holds a modifier (excluding
 /// modifiers the agent itself holds), tracks held keys/buttons for cleanup,
-/// and enforces target window ownership when `--private` is combined with Drive.
+/// and strictly isolates pointer and keyboard input to the shared display.
 pub struct XTestInput {
     x: X11,
-    probe: ProcProbe,
+    shared_bounds: Option<[f64; 4]>,
     held: Held,
 }
 
 impl XTestInput {
     pub fn new(x: X11) -> Result<XTestInput, String> {
+        let shared_bounds = x.monitors().first().copied();
+        Self::with_bounds(x, shared_bounds)
+    }
+
+    pub fn with_bounds(x: X11, shared_bounds: Option<[f64; 4]>) -> Result<XTestInput, String> {
         x.conn
             .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
             .map_err(e)?
             .ok_or("the X server lacks XTest")?;
         Ok(XTestInput {
             x,
-            probe: ProcProbe,
+            shared_bounds,
             held: Held::default(),
         })
     }
@@ -793,14 +549,14 @@ impl XTestInput {
         }
     }
 
-    fn check_private_boundary(&self, events: &[PlannedEvent], target: TargetBinding) -> Result<(), String> {
-        let cursor = self.x.pointer()?;
-        let on_target = |x: f64, y: f64| {
-            self.x
-                .point_owned_by(x.floor() as i32, y.floor() as i32, target, &self.probe)
+    fn check_shared_display_boundary(&self, events: &[PlannedEvent]) -> Result<(), String> {
+        let Some(bounds) = self.shared_bounds else {
+            return Err("off_target_window".into());
         };
-        let focused = self.x.focus_owned_by(target, &self.probe);
-        input::require_on_target(events, (cursor.0 as f64, cursor.1 as f64), &on_target, focused)
+        let cursor = self.x.pointer()?;
+        let on_shared = |x: f64, y: f64| point_in_bounds(Point { x, y }, bounds);
+        let focused = self.x.focused_window_on_display(bounds);
+        input::require_on_target(events, (cursor.0 as f64, cursor.1 as f64), &on_shared, focused)
     }
 
     fn release_with(&mut self, events: Vec<PlannedEvent>) -> Result<Vec<String>, String> {
@@ -854,16 +610,13 @@ impl Input for XTestInput {
         if self.user_holds_modifier()? {
             return Err("bad_command: the user holds a modifier key".into());
         }
-        if let Some(t) = target {
-            self.check_private_boundary(events, t)?;
-        }
+        self.check_shared_display_boundary(events)?;
         // Validate every key/character upfront before sending any OS event.
         let _ = input::ops(events)?;
         let mut slept = false;
         for ev in events {
             if slept
-                && let Some(t) = target
-                && let Err(err) = self.check_private_boundary(std::slice::from_ref(ev), t)
+                && let Err(err) = self.check_shared_display_boundary(std::slice::from_ref(ev))
             {
                 let _ = self.let_go();
                 return Err(err);
