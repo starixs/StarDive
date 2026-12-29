@@ -1859,7 +1859,7 @@ public final class ClientSession {
         let focus = allowedFront ? lastFocus : nil
         let pointer = Self.filteredPointer(p, sharedDisplay: shared, requireSharedDisplay: executor.requireSharedDisplay)
         var s = ClientState(held: executor.held.names, frontmostApp: allowedFront ? front?.localizedName : nil,
-                            pointerX: pointer?.x ?? 0, pointerY: pointer?.y ?? 0,
+                            pointer: pointer,
                             axFocus: focus.map { ($0.role, $0.title) }, focusContext: focus?.context,
                             focusAfterCmd: lastFocusAfter)
         s.frontmost_bundle = allowedFront ? Self.reportedBundle(
@@ -1883,8 +1883,8 @@ public final class ClientSession {
                 comparison.pointer = .init(x: (pointer.x / 50).rounded() * 50, y: (pointer.y / 50).rounded() * 50)
             }
         } else {
-            s.pointer = .init(x: 0, y: 0)
-            comparison.pointer = .init(x: 0, y: 0)
+            s.pointer = nil
+            comparison.pointer = nil
         }
         guard reports.shouldSend(comparison, focusApp: focusApp()) else { return }
         reports.lastSentAt = now

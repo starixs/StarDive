@@ -75,25 +75,58 @@ def test_verified_insertion_receipt_is_ax_only_and_contains_no_field_data():
         assert errors(msg)
 
 
-def test_windows_caret_receipt_is_bounded_and_cannot_carry_a_value():
-    observed = {"via": "pid-events", "text_target": "bound", "text_caret": [0, 0, 1, 29]}
-    result = {"cmd_id": "c_4", "ok": True, "at": 1.0, "observed": observed}
-    msg = envelope("computer.command.results", {"results": [result]})
-    assert not errors(msg)
-    for caret in (
-        [False, 0, 1, 29],
-        [-1, 0, 1, 29],
-        [0, 0, 5, 1],
-        [0, 0, 1, 0],
-        [0, 0, 1, 129],
-        [0, 0, 1],
-        [0, 0, 1, 1, 1],
+def test_single_screen_only_protocol_constraints():
+    assert "4" not in SPEC["x-media"]["kinds"]
+    assert "x-display-segments" not in SPEC
+    assert "x-shared-displays" not in SPEC
+    for forbidden_cap in (
+        "live.shared-displays",
+        "screen.segments.v1",
+        "ax.elements",
+        "input.single_window",
+        "input.private_click",
+        "input.bound_type",
     ):
-        result["observed"] = observed | {"text_caret": caret}
-        assert errors(msg)
-    for invalid in ({"via": "ax-value"}, {"text_target": "other"}, {"value": "draft"}):
-        result["observed"] = observed | invalid
-        assert errors(msg)
+        assert forbidden_cap not in SPEC["x-capabilities"]
+    assert "AXElements" not in DEFS
+    assert "ax.elements" not in DEFS["Envelope"]["properties"]["type"]["enum"]
+    # SessionCreate accepts at most 1 display and rejects capture / target_app / removed capabilities.
+    d1 = {"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [0, 0]}
+    d2 = {"id": 2, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [1920, 0]}
+    assert not errors(envelope("session.create", {"mode": "drive", "modes": ["drive"], "displays": [d1]}))
+    assert errors(envelope("session.create", {"mode": "drive", "modes": ["drive"], "displays": [d1, d2]}))
+    assert errors(envelope("session.create", {"mode": "drive", "modes": ["drive"], "capture": "app"}))
+    assert errors(envelope("session.create", {"mode": "drive", "modes": ["drive"], "target_app": "Safari"}))
+    for forbidden_cap in (
+        "live.shared-displays",
+        "screen.segments.v1",
+        "ax.elements",
+        "input.single_window",
+        "input.private_click",
+        "input.bound_type",
+    ):
+        assert errors(
+            envelope("session.create", {"mode": "drive", "modes": ["drive"], "capabilities": [forbidden_cap]})
+        ), forbidden_cap
+    # ClientState allows omitted or null pointer and null ax_focus.
+    assert not errors(envelope("client.state", {"held": [], "frontmost_app": None}))
+    assert not errors(envelope("client.state", {"held": [], "frontmost_app": None, "pointer": None, "ax_focus": None}))
+    # SessionCreated rejects display_segments; FrameMeta rejects windows.
+    assert errors(envelope("session.created", {"session": "s_1", "brain": "freefall/0.2", "display_segments": True}))
+    assert errors(envelope("media.frame.meta", {"seq": 1, "windows": 1}))
+    # WireCommand rejects removed single_window and private_click_seq fields.
+    assert errors(
+        envelope(
+            "computer.commands",
+            {"cmds": [{"cmd_id": "c", "line": "click 10 20", "seq": 1, "frame_seq": 1, "private_click_seq": 2}]},
+        )
+    )
+    assert errors(
+        envelope(
+            "computer.commands",
+            {"cmds": [{"cmd_id": "c", "line": "press left", "frame_seq": 1, "single_window": True}]},
+        )
+    )
 
 
 def test_schema_is_valid_and_examples_validate():
@@ -127,33 +160,6 @@ def test_envelope_enum_and_dispatch_cover_every_event_once():
     assert routed == {**c2b, **b2c}
 
 
-def test_guarded_private_click_is_only_a_plain_background_click():
-    cmd = dict(cmd_id="c", line="click 12 8", seq=21, frame_seq=21, private_click_seq=23, mode="background")
-    assert not errors(envelope("computer.commands", {"cmds": [cmd]}))
-    for key in ("seq", "frame_seq", "mode"):
-        assert errors(envelope("computer.commands", {"cmds": [{k: v for k, v in cmd.items() if k != key}]}))
-    for invalid in [
-        {"mode": "drive"},
-        {"line": "double 12 8"},
-        {"line": "click 12 8 right"},
-        {"line": "click 12 8\ntype x"},
-        {"private_click_seq": None},
-        {"private_click_seq": False},
-        {"private_click_seq": 0},
-        {"private_click_seq": 2**32},
-        {"target": {"x": 12, "y": 8}},
-        {"single_window": True},
-        {"after_click": "previous"},
-        {"ax_only": True},
-        {"frame_ts": 12.5},
-        {"epoch": 1},
-        {"elapsed_credit_ms": 50.0},
-        {"readonly_mode": True},
-        {"sensitive_intent": True},
-    ]:
-        assert errors(envelope("computer.commands", {"cmds": [cmd | invalid]})), invalid
-
-
 def test_fastbrain_command_and_ink_control_fields_validate():
     cmd = dict(
         cmd_id="c_fb",
@@ -177,15 +183,6 @@ def test_fastbrain_command_and_ink_control_fields_validate():
         {"sensitive_intent": "yes"},
     ):
         assert errors(envelope("computer.commands", {"cmds": [cmd | bad]})), bad
-    guarded = dict(cmd_id="c_sw", line="press left", frame_seq=12, mode="background", single_window=True)
-    for forbidden in (
-        {"frame_ts": 1.0},
-        {"epoch": 1},
-        {"elapsed_credit_ms": 10},
-        {"readonly_mode": True},
-        {"sensitive_intent": True},
-    ):
-        assert errors(envelope("computer.commands", {"cmds": [guarded | forbidden]})), forbidden
     ink = dict(
         shape="rect",
         params={"x": 100, "y": 200, "w": 300, "h": 150},
@@ -247,17 +244,7 @@ def test_bad_frames_are_rejected():
     assert errors(envelope("session.create", {"mode": "turbo", "modes": []}))
     assert errors(envelope("computer.commands", {"cmds": [{"line": "click 1 2"}]}))  # no cmd_id
     assert errors({"type": "say", "data": {"text": "hi"}})  # brain frames carry id, session, ts
-    assert errors(
-        envelope(
-            "ax.elements",
-            {
-                "table": "t",
-                "frame_seq": 1,
-                "frame": [1, 1],
-                "elements": [{"role": "button", "x": 0, "y": 0, "w": 1, "h": 1}] * 151,
-            },
-        )
-    )
+    assert errors(envelope("ax.elements", {"table": "t", "frame_seq": 1, "frame": [1, 1]}))
     assert errors({"type": "unknown.event", "data": {}})
 
 
@@ -527,7 +514,12 @@ SWIFT_JSON = {
 
 def spec_types(prop: dict) -> set[str] | None:
     while "$ref" in prop:
-        prop = DEFS[prop["$ref"].rsplit("/", 1)[-1]]
+        ref = prop["$ref"]
+        assert ref.startswith("#/"), ref
+        node: dict = SPEC
+        for part in ref[2:].split("/"):
+            node = node[part]
+        prop = node
     if "enum" in prop:
         return {"string" if isinstance(v, str) else "null" for v in prop["enum"]}
     t = prop.get("type")

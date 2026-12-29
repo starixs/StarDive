@@ -32,7 +32,7 @@
 
 <h3 align="center">Full action audit trail, client-enforced privacy boundaries</h3>
 
-<p align="center">Every voice request, target app, approved click, and step duration is recorded and searchable under strict single-app sharing.<br />Explicit voice requests to look/highlight only block real input; 4-table encryption and overlay stealth protect sensitive screens.</p>
+<p align="center">Every voice request, target app, approved click, and step duration is recorded and searchable under strict single-screen isolation.<br />Explicit voice requests to look/highlight only block real input; 4-table encryption and overlay stealth protect sensitive screens.</p>
 
 <p align="center">
   <picture>
@@ -84,7 +84,7 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 | **Drive** | “Click Search once.” | Requires explicit foreground permission | **Real input** | Move the mouse or press **`Esc` twice** anytime |
 
 > [!TIP]
-> **First safe trial**: share one non-sensitive window → start in **Background** mode to keep your cursor free → switch to **Drive** only when real pointer/keyboard input is needed → press **`Esc` twice** anytime to stop both task and voice transmission (on Windows elevated windows, click **Stop** in the floating panel). See [Privacy and safety](SECURITY.md).
+> **First safe trial**: select one non-sensitive screen to share (all other displays stay strictly isolated) → start in **Background** mode to keep your cursor free → switch to **Drive** only when real pointer/keyboard input is needed → press **`Esc` twice** anytime to stop both task and voice transmission (on Windows elevated windows, click **Stop** in the floating panel). See [Privacy and safety](SECURITY.md).
 
 ---
 
@@ -125,9 +125,9 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 | Platform | Entry / Artifacts | Scope &amp; Notes |
 |---|---|---|
-| **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · Homebrew · One-line script · `StarDive.app` | Menu bar, Agent Island, live voice, linked displays &amp; native Background / Drive modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
+| **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · Homebrew · One-line script · `StarDive.app` | Menu bar, Agent Island, live voice, strict single-screen isolation &amp; native Background / Drive modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
 | **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.26) · [Download Page](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, 3-step onboarding with 10s voiceprint, Background &amp; Drive modes (check main build; older 0.0.6 lacks Raixis) |
-| **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); scoped Background execution from the terminal |
+| **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); single-screen Background &amp; Drive execution from the terminal |
 
 <details open>
 <summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple-dark.svg" /><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS (Apple Silicon · macOS 14+) Homebrew, One-Line Install &amp; Source Build</strong></summary>
@@ -169,7 +169,7 @@ make app && make open
 <blockquote>
 
 1. **Choose a model**: verify WebView2 is installed. Official builds sign in to Raixis; [source-built desktop apps](clients/windows-app/README.md) default to BYOK / Ollama / custom OpenAI-compatible endpoints with optional Raixis sign-in.
-2. **Select one shared app**: pick a visible window under Privacy &amp; Safety and verify the recipient before starting in Background mode.
+2. **Select one shared screen**: pick which display to share under Privacy &amp; Safety (defaults to the display under your pointer at start) and verify the recipient before starting in Background mode.
 3. **Speak**: finish the 3-step wizard and 10s voiceprint enrollment, then record from the floating island or enable continuous voice.
 
 *Note: [older 0.0.6 builds](windows-ui/README.md) differ in settings; the [MSI CLI](clients/windows/README.md) has no voice panel.*
@@ -179,14 +179,14 @@ make app && make open
 </details>
 
 <details>
-<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-voice.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>Live Voice Channels, On-Device ASR &amp; Linked Displays</strong></summary>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-voice.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>Live Voice Channels, On-Device ASR &amp; Strict Single-Screen Isolation</strong></summary>
 
 <blockquote>
 
 - **Qwen Live Voice (macOS / Windows)**: interrupt mid-task, mix typed instructions into the live session, with automatic reconnect backoff.
 - **Doubao Live A/V (macOS)**: connects on local speech detection, forwards the selected view and audio, disconnects cloud streaming after ~5 quiet seconds, or freezes immediately via the snowflake control.
 - **On-device ASR &amp; auto-pause**: switch to **SenseVoice / Qwen3-ASR / local Whisper** to keep audio local; auto-pauses on screen lock, display sleep, user switch, or 5 minutes of silence.
-- **Linked displays (macOS)**: pair one active input display with read-only reference displays ([docs/linked-displays.md](docs/linked-displays.md)).
+- **Strict single-screen isolation (macOS / Windows)**: choose one screen to share (either the display under your pointer at start or a specific display). StarDive only observes and acts on that chosen screen—all other displays are completely ignored.
 
 </blockquote>
 
@@ -197,7 +197,7 @@ make app && make open
 
 <blockquote>
 
-Open [2048 Classic](https://classic.play2048.co/) in a single browser window, select **Single App** + **Background** mode, click the board, and say **“帮我玩到 2048”** (“Play to 2048”). StarDive verifies board state step by step via pixels and Accessibility readouts and stops immediately on scope change, focus drift, or double-`Esc`. See [verified local strategies](docs/adr/0001-native-input.md#逐步验证的本机策略).
+Open [2048 Classic](https://classic.play2048.co/) in a browser window on your shared screen, switch to **Background** mode, click the board, and say **“帮我玩到 2048”** (“Play to 2048”). StarDive verifies board state step by step via pixels and Accessibility readouts and stops immediately on scope change, focus drift, or double-`Esc`. See [verified local strategies](docs/adr/0001-native-input.md#逐步验证的本机策略).
 
 </blockquote>
 

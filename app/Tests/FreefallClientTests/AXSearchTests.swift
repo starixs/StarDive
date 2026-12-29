@@ -27,13 +27,13 @@ import Testing
         if mode == "stopping" { session.stopLive() }
         var xs = [Double]()
         session.connection.sentTap = { env in
-            if env.type == EventType.clientState, let state = try? env.payload(ClientState.self) {
-                xs.append(state.pointer.x)
+            if env.type == EventType.clientState, let state = try? env.payload(ClientState.self), let ptr = state.pointer {
+                xs.append(ptr.x)
             }
         }
         func observe(_ x: Double, _ now: Double) {
             let ptr = ClientState.Point(x: x.rounded(), y: 400)
-            let state = ClientState(held: [], frontmostApp: "Fixture", pointerX: ptr.x, pointerY: ptr.y)
+            let state = ClientState(held: [], frontmostApp: "Fixture", pointer: ptr)
             session.sendState(state, pointer: ptr, rawPointer: CGPoint(x: x, y: 400), at: now, focusApp: nil)
         }
         observe(-20, 0)

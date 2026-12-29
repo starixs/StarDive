@@ -31,7 +31,6 @@ pub mod ev {
     pub const LIVE_START: &str = "live.start";
     pub const LIVE_STOP: &str = "live.stop";
     pub const AX_RESULT: &str = "ax.result";
-    pub const AX_ELEMENTS: &str = "ax.elements";
     /// macOS app companion events; this skeleton does not send them yet.
     pub const MEMORY_SET: &str = "memory.set";
     pub const ROUTINES_SET: &str = "routines.set";
@@ -62,7 +61,7 @@ pub mod ev {
     pub const UI_SURFACE_CLOSE: &str = "ui.surface.close";
 }
 
-pub const CLIENT_TO_BRAIN: [&str; 20] = [
+pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::SESSION_CREATE,
     ev::INPUT_TEXT_APPEND,
     ev::INPUT_AUDIO_END,
@@ -77,7 +76,6 @@ pub const CLIENT_TO_BRAIN: [&str; 20] = [
     ev::LIVE_START,
     ev::LIVE_STOP,
     ev::AX_RESULT,
-    ev::AX_ELEMENTS,
     ev::MEMORY_SET,
     ev::ROUTINES_SET,
     ev::ANSWER_INSERT,

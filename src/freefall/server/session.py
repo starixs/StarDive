@@ -1900,8 +1900,6 @@ class Session:
                 await self.live_stop(keep_task=keep_task, explicit=True)
             case "ax.result":
                 self.resolve(d["query_id"], d)
-            case "ax.elements":
-                raise ValueError("ax.elements is not supported in single-screen mode")
             case "task.activate" | "task.dismiss" | "task.finish":
                 task = self._lookup_task(d["task_id"])
                 if task is None:

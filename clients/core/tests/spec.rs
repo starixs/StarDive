@@ -168,6 +168,15 @@ fn client_payloads_fit_the_spec() {
     );
     keys_fit(
         &s,
+        "ClientState",
+        &ClientState {
+            held: vec![],
+            frontmost_app: None,
+            pointer: None,
+        },
+    );
+    keys_fit(
+        &s,
         "UIAction",
         &UiAction {
             surface_id: "countdown_1".into(),
