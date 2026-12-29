@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "about": [
+    "Known divergences between Rust freefall-client-core on the post-#843/#844/#842 baseline and protocol/client-contract/ fixtures.",
+    "Unlisted divergences fail immediately.",
+    "Every listed (suite, id) MUST still diverge; once a fix lands and the case passes, client_contract.rs fails until the entry is removed."
+  ],
+  "cases": [
+    {
+      "suite": "keys_cases",
+      "id": "KEY-14/alias-backspace-to-delete",
+      "rule": "R-CMD-09",
+      "reason": "clients/core/src/lines.rs preserves raw lowercased alias 'backspace' instead of normalizing to 'delete' at parse time."
+    },
+    {
+      "suite": "keys_cases",
+      "id": "KEY-15/alias-bksp-to-delete",
+      "rule": "R-CMD-09",
+      "reason": "clients/core/src/lines.rs preserves raw lowercased alias 'bksp' instead of normalizing to 'delete' at parse time."
+    },
+    {
+      "suite": "keys_cases",
+      "id": "KEY-16/alias-del-to-forwarddelete",
+      "rule": "R-CMD-09",
+      "reason": "clients/core/src/lines.rs preserves raw lowercased alias 'del' instead of normalizing to 'forwarddelete' at parse time."
+    },
+    {
+      "suite": "keys_cases",
+      "id": "KEY-17/alias-ctrl-to-control",
+      "rule": "R-CMD-11",
+      "reason": "clients/core/src/lines.rs preserves raw lowercased alias 'ctrl' instead of normalizing to 'control' at parse time."
+    },
+    {
+      "suite": "keys_cases",
+      "id": "KEY-18/alias-alt-to-option",
+      "rule": "R-CMD-11",
+      "reason": "clients/core/src/lines.rs preserves raw lowercased alias 'alt' instead of normalizing to 'option' at parse time."
+    },
+    {
+      "suite": "keys_cases",
+      "id": "KEY-19/alias-win-to-cmd",
+      "rule": "R-CMD-10",
+      "reason": "clients/core/src/lines.rs preserves raw lowercased alias 'win' instead of normalizing to 'cmd' at parse time."
+    },
+    {
+      "suite": "keys_cases",
+      "id": "KEY-20/alias-esc-to-escape",
+      "rule": "R-CMD-11",
+      "reason": "clients/core/src/lines.rs preserves raw lowercased alias 'esc' instead of normalizing to 'escape' at parse time."
+    },
+    {
+      "suite": "keys_cases",
+      "id": "KEY-21/alias-enter-to-return",
+      "rule": "R-CMD-11",
+      "reason": "clients/core/src/lines.rs preserves raw lowercased alias 'enter' instead of normalizing to 'return' at parse time."
+    },
+    {
+      "suite": "keys_cases",
+      "id": "KEY-22/unknown-single-key-rejected",
+      "rule": "R-CMD-07",
+      "reason": "clients/core/src/lines.rs defers unknown key rejection to backend virtual_key lookup instead of rejecting at parse time."
+    },
+    {
+      "suite": "keys_cases",
+      "id": "KEY-23/combo-aliases-ctrl-alt-del-normalized",
+      "rule": "R-CMD-09",
+      "reason": "clients/core/src/lines.rs does not normalize combo key aliases ('ctrl', 'alt', 'del') at parse time."
+    },
+    {
+      "suite": "keys_cases",
+      "id": "KEY-24/combo-win-shift-enter-normalized",
+      "rule": "R-CMD-10",
+      "reason": "clients/core/src/lines.rs does not normalize combo key aliases ('win', 'enter') at parse time."
+    },
+    {
+      "suite": "keys_cases",
+      "id": "KEY-25/combo-unknown-key-rejected",
+      "rule": "R-CMD-07",
+      "reason": "clients/core/src/lines.rs accepts unknown key 'nope' in press combo until OS dispatch."
+    }
+  ]
+}

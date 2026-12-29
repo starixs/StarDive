@@ -159,7 +159,6 @@ node clients/windows-app/tests/pinned.cjs
 
 `tests/webview.cjs` 使用本机 Playwright 和临时 WebView2 用户目录。传入便携目录、尚不存在的配置目录、截图输出目录。仅在没有其他 Tauri 实例时运行。它只操作测试界面。
 
-`tests/vision.py` 仅在用户授权的空闲桌面上运行。先在专门的测试副本中把内嵌 python.exe 复制成同目录的 VisionSample0.exe 和 VisionSample1.exe，设置进程级 STARDIVE_TEST_BACKGROUND=1。用该副本内嵌 Python 加 -I -B 运行脚本并分别传入 full、stop。样例会短暂覆盖主屏。测试专用本地颜色检测器只读内存帧，不依赖云模型。不要把这个测试当作锐识模型验收。
 
 ## 本地安装包
 

@@ -13,16 +13,14 @@ from pathlib import Path
 
 if __package__:
     from . import bench_report, bench_semantic
-    from .bench_compare import SPEED_CASES, unique_json_keys
+    from .bench_compare import REPLAY_CASES, SPEED_CASES, unique_json_keys
 else:
     import bench_report
     import bench_semantic
-    from bench_compare import SPEED_CASES, unique_json_keys
+    from bench_compare import REPLAY_CASES, SPEED_CASES, unique_json_keys
 
 ROOT = Path(__file__).resolve().parents[1]
 CLOCKS = ("endpoint_ms", "feedback_ms", "pointer_ms", "action_ms", "answer_ms", "done_ms")
-
-REPLAY_CASES = SPEED_CASES | {"pause", "trailing", "scroll+fan", "scroll+cough"}
 
 # Language and expected requests in the generated controls. Each tuple
 # bounds the audible start and end, not the detector's measured latency.

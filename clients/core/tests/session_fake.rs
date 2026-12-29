@@ -197,14 +197,14 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
     assert_eq!(results[0]["ok"], true, "{results}");
     assert_eq!(h.posted.borrow()[0].1.to_string(), "mouse_move 10.5 20.5");
     assert_eq!(results[1]["ok"], true);
-    assert_eq!(results[2]["error"], "no_frame_mapping");
+    assert_eq!(results[2]["error"], "stale_target");
 
     let results = send(json!({"frame_seq": 99, "cmds": [
         {"cmd_id": "override", "line": "click 10 20", "frame_seq": 1},
         {"cmd_id": "unavailable", "line": "click 10 20", "seq": 1}
     ]}));
     assert_eq!(results[0]["ok"], true);
-    assert_eq!(results[1]["error"], "no_frame_mapping");
+    assert_eq!(results[1]["error"], "stale_target");
 
     let results = send(json!({"cmds": [
         {"cmd_id": "legacy_2", "line": "click 10 20", "seq": 1},
@@ -243,13 +243,8 @@ fn full_screen_drive_dispatches_and_validates_modes() {
     assert_eq!(r[0]["observed"]["via"], json!("hid-events"));
     assert_eq!(r[1]["ok"], json!(true));
     assert_eq!(r[2]["observed"]["via"], json!("noop"));
-    assert_eq!(r[3]["error"], json!("no_frame_mapping"));
-    assert!(
-        r[4]["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("bad_command: mode background")
-    );
+    assert_eq!(r[3]["error"], json!("stale_target"));
+    assert_eq!(r[4]["error"], json!("mode_unavailable"));
     assert_eq!(r[5]["error"], json!("no_target_app"));
     assert!(!h.posted.borrow().is_empty());
     assert!(h.ax_reads.borrow().is_empty(), "no app is read without a target");
@@ -761,10 +756,8 @@ fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
         .as_array()
         .unwrap()
         .clone();
+    assert_eq!(results.len(), 1, "unexecuted c2/c3 report exclusively via input.nack");
     assert_eq!(results[0]["ok"], json!(true));
-    for r in &results[1..] {
-        assert_eq!(r["error"], json!("bad_command: interrupted by the user"));
-    }
     let keys: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
     assert_eq!(
         keys,
@@ -796,13 +789,14 @@ fn escape_twice_mid_batch_stops_before_the_next_command_in_any_mode() {
         .clone();
     assert_eq!(
         results.iter().map(|r| r["ok"].as_bool().unwrap()).collect::<Vec<_>>(),
-        [true, false, false]
+        [true]
     );
     assert!(c.stopped());
     assert_eq!(h.posted.borrow().len(), 3, "only c1's move, down and up");
-    // Every later batch is refused.
+    // Every later batch is refused with mode_unavailable + zero-delivery observed.
     let r = command(&mut brain, &mut c, json!([bg("c4", 40)]));
-    assert_eq!(r[0]["error"], json!("bad_command: stopped by the user"));
+    assert_eq!(r[0]["error"], json!("mode_unavailable"));
+    assert_eq!(r[0]["observed"], json!({"via": "none", "posted": "0"}));
     assert_eq!(h.posted.borrow().len(), 3);
 }
 
@@ -983,7 +977,6 @@ fn emergency_latches_before_poll_rejects_late_actions_and_allows_a_fresh_run() {
     assert_eq!(nack["scope"], "escape");
     assert_eq!(nack["cmd_ids"], json!(["delay", "late"]));
     assert_eq!(nack["released"], json!(["shift"]));
-    brain.expect("computer.command.results");
     assert!(h.held.borrow().is_empty());
     assert!(c.last_frame_captured_at().is_none());
     let n = h.posted.borrow().len();
@@ -1029,8 +1022,7 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
         brain.expect("computer.input.nack"),
         json!({"scope": "user-input", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
     );
-    let refused = brain.expect("computer.command.results")["results"].clone();
-    assert_eq!(refused[1]["error"], json!("bad_command: interrupted by the user"));
+    assert!(brain.idle(), "nack is the sole receipt for c2/c3");
 
     // The brain ends the task: nothing is sent back, and Shift comes up.
     let batch2 = json!({"cmds": [cmd("c4", "hold shift"), cmd("c5", "wait 60"), cmd("c6", "press a")]});
@@ -1158,7 +1150,7 @@ fn background_off_target_window_refusals_get_distinct_local_hints() {
             assert_eq!(res["observed"]["via"], "hid-events");
         } else {
             assert_eq!(res["error"], "off_target_window");
-            assert!(res.get("observed").is_none());
+            assert_eq!(res["observed"], json!({"via": "none", "posted": "0"}));
         }
     }
     let pointer = "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -1209,7 +1201,7 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
             {"cmd_id": "c2", "line": "press #1", "frame_seq": 1, "element": {"table": "t9", "n": 1}},
         ]),
     );
-    assert_eq!(r[0]["error"], "no_frame_mapping");
+    assert_eq!(r[0]["error"], "stale_target");
     assert_eq!(r[1]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 
@@ -1791,4 +1783,128 @@ fn element_table_propagates_help_ancestor_and_layer() {
 
     let unnamed = table.iter().find(|e| e.title.is_none() && e.role == "button").unwrap();
     assert_eq!(unnamed.ancestor.as_deref(), Some("Main Toolbar"));
+}
+
+#[test]
+fn tdd_zero_delivery_always_populates_observed_and_keyboard_runs_without_frame() {
+    // 1. Before any frame is captured, pure keyboard commands execute cleanly without frame_seq,
+    // while pointer commands return `no_frame_mapping` with explicit zero-delivery `observed`.
+    let (mut c, mut brain, h) = session(Mode::Drive);
+    let r_key = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "k1", "line": "press return", "mode": "drive"}]),
+    );
+    assert_eq!(r_key[0]["ok"], json!(true), "{r_key:?}");
+    assert_eq!(h.posted.borrow().len(), 2);
+
+    let r_ptr = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "p1", "line": "click 10 20", "mode": "drive"}]),
+    );
+    assert_eq!(r_ptr[0]["ok"], json!(false));
+    assert_eq!(r_ptr[0]["error"], json!("no_frame_mapping"));
+    assert_eq!(r_ptr[0]["observed"], json!({"via": "none", "posted": "0"}));
+
+    // 2. Evicted explicit `frame_seq` returns `stale_target` with zero-delivery `observed`
+    // (allowing the brain to re-observe instead of terminal `no_frame_mapping`).
+    for _ in 0..130 {
+        c.capture_once().unwrap();
+    }
+    while !brain.idle() {}
+    let r_evicted = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "ev1", "line": "press a", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(r_evicted[0]["ok"], json!(false));
+    assert_eq!(r_evicted[0]["error"], json!("stale_target"));
+    assert_eq!(r_evicted[0]["observed"], json!({"via": "none", "posted": "0"}));
+
+    // 3. Mode mismatch and malformed command also carry zero-delivery `observed`.
+    let r_bad = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "m1", "line": "press a", "mode": "background"},
+            {"cmd_id": "b1", "line": "unknown_verb_xyz", "mode": "drive"}
+        ]),
+    );
+    assert_eq!(r_bad[0]["observed"], json!({"via": "none", "posted": "0"}));
+    assert_eq!(r_bad[1]["observed"], json!({"via": "none", "posted": "0"}));
+}
+
+#[test]
+fn tdd_confirm_handoff_retry_with_handoff_flag_and_without_owner_token_succeeds() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, h) = fakes::backends();
+    let mut cfg = ClientConfig::new("stardive-oss/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.confirm = ConfirmPolicy::Defer;
+    cfg.owner_token = None; // OSS direct live session has no owner_token
+    let mut c = Client::new(cfg, client_end, backends);
+    let mut brain = Brain(brain_end);
+    c.capture_once().unwrap();
+    while !brain.idle() {}
+
+    // Ctrl+Return triggers Gate 4 send-chord review and issues a `cfm_` token even without owner_token.
+    let first = command(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "send1",
+            "line": "press ctrl+return",
+            "frame_seq": 1,
+            "mode": "drive",
+            "epoch": 1,
+            "confirm_handoff": true
+        }]),
+    );
+    assert_eq!(first[0]["ok"], json!(false));
+    assert_eq!(first[0]["error"], json!("local_ax_guard_confirm"));
+    let token = first[0]["observed"]["confirm_token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("cfm_"));
+    assert!(h.posted.borrow().is_empty());
+
+    // Brain retries the approved command WITH `confirm_handoff: true` still set alongside `confirm_token`.
+    let retry = command(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "send2",
+            "line": "press ctrl+return",
+            "frame_seq": 1,
+            "mode": "drive",
+            "epoch": 2,
+            "confirm_handoff": true,
+            "confirm_token": token
+        }]),
+    );
+    assert_eq!(retry[0]["ok"], json!(true), "{retry:?}");
+    assert_eq!(h.posted.borrow().len(), 4);
+}
+
+#[test]
+fn tdd_takeover_emits_nack_only_without_duplicate_bad_command_or_wiping_frames() {
+    let (mut c, mut brain, _h) = drive_session();
+    c.set_user_monitor(monitor(vec![vec![], vec![CLICK]]));
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "press a")]}),
+    );
+    c.pump(T).unwrap();
+    let (k1, d1) = brain.next();
+    let (_k2, d2) = brain.next();
+    let (nack, results) = if k1 == "computer.input.nack" {
+        (d1, d2)
+    } else {
+        (d2, d1)
+    };
+    assert_eq!(nack["cmd_ids"], json!(["c2"]));
+    // Only c1 (which executed before takeover) appears in command.results; c2 is ONLY in input.nack!
+    let res_arr = results["results"].as_array().unwrap();
+    assert_eq!(res_arr.len(), 1, "{res_arr:?}");
+    assert_eq!(res_arr[0]["cmd_id"], json!("c1"));
+    assert_eq!(res_arr[0]["ok"], json!(true));
 }

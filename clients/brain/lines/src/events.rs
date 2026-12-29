@@ -283,15 +283,36 @@ pub fn plan_events(
         }
         "type" => {
             let text = a.get("text").and_then(Value::as_str).ok_or(PlanError::Invalid)?;
-            let chars: Vec<char> = text.chars().collect();
-            Ok(chars
-                .chunks(TYPE_CHUNK)
-                .map(|c| OsEvent {
-                    text: Some(c.iter().collect()),
+            // Count UTF-16 units, not code points: an emoji is one char but two
+            // units, and Quartz takes at most TYPE_CHUNK units per event.
+            // Keep a CRLF pair in one event: Windows normalizes CRLF per event,
+            // so splitting the pair would turn one Return into two.
+            let mut evs = vec![];
+            let mut chunk = String::new();
+            let mut units = 0usize;
+            let mut it = text.chars().peekable();
+            while let Some(ch) = it.next() {
+                let u = ch.len_utf16();
+                let crlf_pair = ch == '\r' && it.peek() == Some(&'\n');
+                if units + u > TYPE_CHUNK || (crlf_pair && !chunk.is_empty() && units + u + 1 > TYPE_CHUNK) {
+                    evs.push(OsEvent {
+                        text: Some(std::mem::take(&mut chunk)),
+                        flags: f,
+                        ..OsEvent::new("unicode")
+                    });
+                    units = 0;
+                }
+                chunk.push(ch);
+                units += u;
+            }
+            if !chunk.is_empty() {
+                evs.push(OsEvent {
+                    text: Some(chunk),
                     flags: f,
                     ..OsEvent::new("unicode")
-                })
-                .collect())
+                });
+            }
+            Ok(evs)
         }
         "press" => {
             let keys: Vec<&str> = a

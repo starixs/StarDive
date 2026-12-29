@@ -286,7 +286,7 @@ def test_windows_ws_eou_speculation_respects_speaker_lock(monkeypatch, tmp_path)
             monkeypatch.setattr("freefall.stardive.adapters.qwen_realtime.ws_connect", AsyncMock(return_value=peer))
             monkeypatch.setattr(
                 session_mod.Session,
-                "_make_windows_audio_gate",
+                "_make_live_audio_gate",
                 lambda self, settings: AudioGate(
                     SileroDetector(probability=lambda _: 1.0),
                     profile=settings,
