@@ -58,6 +58,7 @@ struct OnboardingView: View {
         .onDisappear {
             perms.stopPolling()
         }
+        .onChange(of: state.modelEndpointRevision[chosen.name]) { _, _ in keyCheck = .idle }
         .onChange(of: flow.step) { _, step in if !isStatic { remember(step) } }
         .onChange(of: perms.grants?.microphone) { _, _ in
             guard !isStatic else { return }
