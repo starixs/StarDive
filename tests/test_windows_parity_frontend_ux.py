@@ -147,7 +147,7 @@ const en = ctx.StarDiveGuide.build({{
 }});
 console.log(JSON.stringify({{ zh, en }}));
 """
-    proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, check=True)
+    proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
     data = json.loads(proc.stdout)
 
     zh = data["zh"]
@@ -319,3 +319,175 @@ def test_settings_i18n_no_duplicate_keys_history_privacy_and_tray_defaults():
     assert "paused_unified: false" in main_rs
     # No blocking window.confirm() dialog on mic clear.
     assert "window.confirm(" not in app_js
+
+
+def test_windows_task_token_limit_and_retired_step_failure_ui_parity():
+    index_html = _read(UI_DIR / "index.html")
+    app_js = _read(UI_DIR / "app.js")
+    island_js = _read(UI_DIR / "island.js")
+    i18n_js = _read(UI_DIR / "i18n.js")
+    session_host_rs = _read(TAURI_SRC / "session_host.rs")
+
+    # 1) Task token limit selector in Windows settings (Unlimited default + 1M/2M/5M)
+    #    gated to StarDive fast-brain/official mode and wired to FREEFALL_LIVE_MAX_TOKENS.
+    assert 'id="taskTokenLimitSection"' in index_html
+    assert 'id="taskTokenLimit"' in index_html
+    for opt in ('value="0"', 'value="1000000"', 'value="2000000"', 'value="5000000"'):
+        assert opt in index_html
+    assert "DEFAULT_TASK_TOKEN_LIMIT=0" in app_js
+    assert "TASK_TOKEN_LIMIT_OPTIONS=[0,1000000,2000000,5000000]" in app_js
+    assert "showsTaskTokenLimitSetting" in app_js
+    assert "TASK_TOKEN_LIMIT_BUSY_KEY" in app_js
+    assert "pendingTaskTokenLimitRestart" in app_js
+    assert "populate_task_token_limit_env" in session_host_rs
+    assert '"FREEFALL_LIVE_MAX_TOKENS"' in session_host_rs
+    assert '"单次任务上限": "Task Token Limit"' in i18n_js
+    assert '"无限制（默认）": "Unlimited (default)"' in i18n_js
+
+    # 2) In-flight non-stopping single-step failure feedback retired on Windows island (#819 parity).
+    assert "这一步没成功" not in island_js
+    assert "That step didn't work" not in island_js
+    assert 'stage==="failed_step"?"error"' not in island_js
+    assert "m.ok===false||/^失败\\s*·|^Failed\\s*·/i.test" in app_js
+
+    # 3) Execute real Node.js behavioral assertions against i18n.js, app.js helpers, and island.js.
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    script = f"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+// Verify JS syntax for app.js, island.js, i18n.js
+for (const file of ["app.js", "island.js", "i18n.js"]) {{
+  const src = fs.readFileSync({json.dumps(str(UI_DIR))} + "/" + file, "utf8");
+  new vm.Script(src, {{ filename: file }});
+}}
+
+// Verify i18n translations for all task token limit strings
+const i18nCtx = {{ globalThis: {{}} }};
+i18nCtx.globalThis = i18nCtx;
+vm.runInNewContext(fs.readFileSync({json.dumps(str(UI_DIR / "i18n.js"))}, "utf8"), i18nCtx);
+const i18n = i18nCtx.StarDiveI18n;
+assert.equal(i18n.translateText("单次任务上限", "en"), "Task Token Limit");
+assert.equal(i18n.translateText("无限制（默认）", "en"), "Unlimited (default)");
+assert.equal(i18n.translateText("100 万 Token", "en"), "1M tokens");
+assert.equal(i18n.translateText("200 万 Token", "en"), "2M tokens");
+assert.equal(i18n.translateText("500 万 Token", "en"), "5M tokens");
+
+// Verify island.js status(..., "failed_step") never flashes error signal or failure copy while task runs
+const els = {{}};
+const noopCtx2d = new Proxy({{}}, {{ get: () => () => {{}} }});
+const mkEl = (id) => {{
+  const el = {{
+    id, hidden: false, disabled: false, textContent: "", title: "", value: "",
+    innerHTML: "", dataset: {{}}, children: [], style: {{ setProperty(){{}}, removeProperty(){{}} }},
+    classList: {{ toggle(){{}}, add(){{}}, remove(){{}}, contains(){{ return false; }} }},
+    setAttribute(){{}}, removeAttribute(){{}}, addEventListener(){{}}, append(){{}}, remove(){{}},
+    matches(){{ return false; }},
+    querySelector(){{ return mkEl(id + "-child"); }},
+    querySelectorAll(){{ return []; }},
+    getBoundingClientRect(){{ return {{ width: 40, height: 24 }}; }},
+    getContext(){{ return noopCtx2d; }},
+    contains(){{ return false; }},
+  }};
+  return el;
+}};
+for (const id of [
+  "pill","caption","editor","prompt","sendCommand","keyboard","mic","more","stop",
+  "starters","foldIsland","voiceSignal","wave","islandMenu","islandStage"
+]) els[id] = mkEl(id);
+els.voiceSignal.parentElement = els.pill;
+els.voiceSignal.firstElementChild = mkEl("voiceCanvas");
+const head = mkEl("head"), sub = mkEl("sub");
+els.caption.querySelector = (sel) => sel === "strong" ? head : sub;
+els.caption.lastElementChild = sub;
+els.wave.querySelectorAll = () => [];
+
+let lastSignal = null;
+const islandCtx = {{
+  window: {{}},
+  $: (id) => els[id] || (els[id] = mkEl(id)),
+  panel: () => Promise.resolve(),
+  invoke: () => Promise.resolve(),
+  listen: () => Promise.resolve(() => {{}}),
+  continuous: (p) => p.speech === "raixis-live",
+  prefKey: () => "prefs",
+  svg: (d) => "<svg>" + d + "</svg>",
+  voiceShortcutDisplay: (s) => s || "",
+  SHORTCUT_KEY_NAMES: {{}},
+  official: true,
+  addEventListener(){{}},
+  Path2D: class Path2D {{}},
+  performance: {{ now: () => 0 }},
+  devicePixelRatio: 1,
+  document: {{
+    getElementById: (id) => els[id] || (els[id] = mkEl(id)),
+    createElement: (tag) => mkEl(tag),
+    body: mkEl("body"),
+    addEventListener(){{}},
+  }},
+  localStorage: {{ getItem(){{ return null; }}, setItem(){{}} }},
+  matchMedia: () => ({{ matches: true, addEventListener(){{}} }}),
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame: () => {{}},
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  StarDiveI18n: i18n,
+  __TAURI__: {{ core: {{ invoke: () => Promise.resolve() }}, event: {{ listen: () => Promise.resolve(() => {{}}) }} }},
+}};
+islandCtx.window = islandCtx;
+islandCtx.globalThis = islandCtx;
+vm.runInNewContext(fs.readFileSync({json.dumps(str(UI_DIR / "island.js"))}, "utf8"), islandCtx);
+
+// Spy on motion.update by capturing voiceSignal dataset/aria or rendering through real islandMotion
+const origIslandMotion = islandCtx.islandMotion;
+islandCtx.islandMotion = (mark, wave) => {{
+  const m = origIslandMotion(mark, wave);
+  return {{
+    ...m,
+    update(sig, act) {{
+      lastSignal = sig;
+      return m.update(sig, act);
+    }},
+  }};
+}};
+
+const view = islandCtx.createIslandView({{
+  snapshot: () => ({{
+    p: {{ mode: "drive", speech: "raixis-live", uiLanguage: "zh-Hans", voiceShortcut: "LeftShift+Z", taskShortcut: "LeftShift+X" }},
+    live: {{ connected: true, muted: false, working: true, planning: false }},
+    editing: false, busy: true, cancelling: false, recording: null, approval: "", card: null,
+    pausedByIdleSilence: false, listeningPaused: false, liveConfirmationNote: false,
+  }}),
+  edit(){{}}, send(){{}}, submit(){{}}, pause(){{}}, stopTask(){{}}, changeMode(){{}}, close(){{}},
+}});
+view.status("正在执行", "点击", "step");
+assert.equal(head.textContent, "正在执行");
+assert.equal(sub.textContent, "点击");
+assert.equal(lastSignal, "working");
+
+// Legacy/in-flight failed_step while task is still running must smoothly revert to thinking, never error.
+view.status("这一步没成功", "失败 · 输入文字", "failed_step");
+assert.notEqual(lastSignal, "error");
+assert.equal(lastSignal, "thinking");
+assert.equal(head.textContent, "正在理解");
+assert.equal(sub.textContent, "");
+
+// Terminal problem card MUST still display error signal on the island.
+const problemView = islandCtx.createIslandView({{
+  snapshot: () => ({{
+    p: {{ mode: "drive", speech: "raixis-live", uiLanguage: "zh-Hans" }},
+    live: {{ connected: true, muted: false, working: false, planning: false }},
+    editing: false, busy: false, cancelling: false, recording: null, approval: "",
+    card: {{ kind: "problem", text: "无法核实当前输入焦点，为防误输入已停止。" }},
+    pausedByIdleSilence: false, listeningPaused: false, liveConfirmationNote: false,
+  }}),
+  edit(){{}}, send(){{}}, submit(){{}}, pause(){{}}, stopTask(){{}}, changeMode(){{}}, close(){{}},
+}});
+problemView.render();
+assert.equal(lastSignal, "error");
+"""
+    res = subprocess.run([node, "-e", script], capture_output=True, text=True, encoding="utf-8", check=False)
+    assert res.returncode == 0, f"Node parity assertions failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"

@@ -13,19 +13,34 @@ failure falls back automatically to the bundled ``site-packages/freefall``.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import importlib.util
 import json
 import os
 import re
 import runpy
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
 MAX_ACTIVE_BYTES = 64 * 1024
+MAX_MANIFEST_BYTES = 256 * 1024
+MAX_SIGNATURE_BYTES = 4 * 1024
+MAX_HOTFIX_BYTES = 32 * 1024 * 1024
+MAX_ARCHIVE_FILES = 2000
+MAX_ARCHIVE_MEMBER_BYTES = 16 * 1024 * 1024
+MAX_ARCHIVE_TOTAL_BYTES = 128 * 1024 * 1024
+_HASH_CHUNK_BYTES = 64 * 1024
 MAX_FAILURES = 2
 FORBIDDEN_SUFFIXES = frozenset({".so", ".dylib", ".pyd", ".dll", ".exe", ".com", ".bat", ".cmd", ".ps1"})
 PATCH_VERSION_RE = re.compile(r"^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})(?:\.(0|[1-9]\d{0,5}))?$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.tar\.gz$")
+HOTFIX_MANIFEST_NAME = "stardive-hotfix.json"
+HOTFIX_SIGNATURE_NAME = "stardive-hotfix.json.sig"
 
 
 def parse_patch_version(text: object) -> tuple[int, int, int, int] | None:
@@ -142,7 +157,300 @@ def _clear_active(patch_root: Path) -> None:
         pass
 
 
-def select_overlay(patch_root: Path, bundled_version: str, deps_sha256: str) -> tuple[Path | None, dict | None]:
+def _read_regular_bytes(path: Path, max_bytes: int) -> bytes | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        st = path.lstat()
+        if st.st_size < 0 or st.st_size > max_bytes:
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _load_trusted_keys(brain_dir: Path | None = None, keys_file: Path | None = None) -> list[bytes]:
+    candidates: list[Path] = []
+    if keys_file is not None:
+        candidates.append(keys_file)
+    else:
+        if brain_dir is not None:
+            candidates.append(brain_dir / "update_keys.json")
+        spec = importlib.util.find_spec("freefall")
+        if spec and spec.origin:
+            candidates.append(Path(spec.origin).with_name("update_keys.json"))
+    for path in candidates:
+        raw = _read_regular_bytes(path, MAX_ACTIVE_BYTES)
+        if raw is None:
+            continue
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return []
+        if not isinstance(data, dict) or data.get("schema") != 1:
+            return []
+        entries = data.get("keys")
+        if not isinstance(entries, list):
+            return []
+        keys: list[bytes] = []
+        for item in entries:
+            if not isinstance(item, dict) or not isinstance(item.get("ed25519"), str):
+                continue
+            try:
+                key_bytes = base64.b64decode(item["ed25519"].strip().encode("ascii"), validate=True)
+            except (UnicodeEncodeError, binascii.Error, ValueError):
+                continue
+            if len(key_bytes) == 32:
+                keys.append(key_bytes)
+        return keys
+    return []
+
+
+def _verify_ed25519(manifest_raw: bytes, sig_raw: bytes, keys: list[bytes]) -> bool:
+    if not keys:
+        return False
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except Exception:
+        return False
+    try:
+        sig = base64.b64decode(b"".join(sig_raw.split()), validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    if len(sig) != 64:
+        return False
+    for key in keys:
+        try:
+            Ed25519PublicKey.from_public_bytes(key).verify(sig, manifest_raw)
+            return True
+        except InvalidSignature:
+            continue
+        except Exception:
+            continue
+    return False
+
+
+def _platform_prefix() -> str:
+    if sys.platform == "darwin":
+        return "macos-"
+    if sys.platform == "win32":
+        return "windows-"
+    if sys.platform.startswith("linux"):
+        return "linux-"
+    return ""
+
+
+def _sha256_file(path: Path) -> str | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(_HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def _archive_file_hashes(archive_path: Path) -> dict[str, str] | None:
+    hashes: dict[str, str] = {}
+    entries = 0
+    total_bytes = 0
+    try:
+        with tarfile.open(archive_path, "r:gz") as tf:
+            for member in tf:
+                entries += 1
+                if entries > MAX_ARCHIVE_FILES * 2:
+                    return None
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                    return None
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    return None
+                if len(hashes) >= MAX_ARCHIVE_FILES:
+                    return None
+                if member.size < 0 or member.size > MAX_ARCHIVE_MEMBER_BYTES:
+                    return None
+                rel = Path(member.name)
+                if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != "freefall":
+                    return None
+                if rel.suffix.lower() in FORBIDDEN_SUFFIXES:
+                    return None
+                rel_posix = "/".join(rel.parts)
+                if rel_posix in hashes:
+                    return None
+                src = tf.extractfile(member)
+                if src is None:
+                    return None
+                h = hashlib.sha256()
+                member_bytes = 0
+                with src:
+                    while True:
+                        chunk = src.read(_HASH_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        member_bytes += len(chunk)
+                        if member_bytes > MAX_ARCHIVE_MEMBER_BYTES:
+                            return None
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_ARCHIVE_TOTAL_BYTES:
+                            return None
+                        h.update(chunk)
+                hashes[rel_posix] = h.hexdigest()
+    except (OSError, tarfile.TarError, EOFError):
+        return None
+    if "freefall/__init__.py" not in hashes:
+        return None
+    return hashes
+
+
+def _overlay_file_hashes(overlay: Path) -> dict[str, str] | None:
+    hashes: dict[str, str] = {}
+    try:
+        for entry in overlay.rglob("*"):
+            if entry.is_symlink():
+                return None
+            if entry.is_dir():
+                continue
+            if not entry.is_file():
+                return None
+            if entry.suffix.lower() in FORBIDDEN_SUFFIXES:
+                return None
+            rel = entry.relative_to(overlay)
+            if not rel.parts or rel.parts[0] != "freefall":
+                return None
+            if len(hashes) >= MAX_ARCHIVE_FILES:
+                return None
+            digest = _sha256_file(entry)
+            if digest is None:
+                return None
+            hashes["/".join(rel.parts)] = digest
+    except OSError:
+        return None
+    return hashes
+
+
+def _verify_overlay_signature_and_tree(
+    patch_root: Path,
+    overlay: Path,
+    active: dict,
+    bundled_version: str,
+    deps_sha256: str,
+    *,
+    brain_dir: Path | None = None,
+    keys_file: Path | None = None,
+) -> bool:
+    patch_version = str(active.get("patch_version") or "").strip()
+    if not patch_version:
+        return False
+    verified_root = patch_root / "verified"
+    if not verified_root.is_dir() or verified_root.is_symlink():
+        return False
+    verified_dir = verified_root / patch_version
+    if not verified_dir.is_dir() or verified_dir.is_symlink():
+        return False
+    try:
+        resolved_vroot = verified_root.resolve(strict=True)
+        resolved_vdir = verified_dir.resolve(strict=True)
+    except OSError:
+        return False
+    if resolved_vroot not in resolved_vdir.parents:
+        return False
+
+    manifest_raw = _read_regular_bytes(resolved_vdir / HOTFIX_MANIFEST_NAME, MAX_MANIFEST_BYTES)
+    sig_raw = _read_regular_bytes(resolved_vdir / HOTFIX_SIGNATURE_NAME, MAX_SIGNATURE_BYTES)
+    if manifest_raw is None or sig_raw is None:
+        return False
+
+    keys = _load_trusted_keys(brain_dir=brain_dir, keys_file=keys_file)
+    if not _verify_ed25519(manifest_raw, sig_raw, keys):
+        return False
+
+    try:
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(manifest, dict) or manifest.get("schema") != 1:
+        return False
+    if manifest.get("version") != patch_version or manifest.get("tag") != f"v{patch_version}":
+        return False
+
+    base_v = parse_patch_version(bundled_version)
+    min_shell_v = parse_patch_version(manifest.get("min_shell_version"))
+    if base_v is None or min_shell_v is None or base_v < min_shell_v:
+        return False
+
+    deps_map = manifest.get("deps_sha256")
+    if not isinstance(deps_map, dict) or not deps_map:
+        return False
+    prefix = _platform_prefix()
+    matched_deps = False
+    for plat, digest in deps_map.items():
+        if not isinstance(plat, str) or not isinstance(digest, str):
+            continue
+        if prefix and not plat.startswith(prefix):
+            continue
+        if digest.lower() == deps_sha256.lower():
+            matched_deps = True
+            break
+    if not matched_deps:
+        return False
+
+    asset = manifest.get("asset")
+    if not isinstance(asset, dict):
+        return False
+    asset_name = asset.get("name")
+    asset_sha = asset.get("sha256")
+    asset_size = asset.get("size")
+    if (
+        not isinstance(asset_name, str)
+        or not ASSET_NAME_RE.fullmatch(asset_name)
+        or ".." in asset_name
+        or not isinstance(asset_sha, str)
+        or not SHA256_HEX_RE.fullmatch(asset_sha)
+        or not isinstance(asset_size, int)
+        or isinstance(asset_size, bool)
+        or not 0 < asset_size <= MAX_HOTFIX_BYTES
+    ):
+        return False
+    active_sha = active.get("sha256")
+    if isinstance(active_sha, str) and active_sha and active_sha.lower() != asset_sha.lower():
+        return False
+
+    archive_path = resolved_vdir / asset_name
+    if archive_path.is_symlink() or not archive_path.is_file():
+        return False
+    try:
+        if archive_path.lstat().st_size != asset_size:
+            return False
+    except OSError:
+        return False
+    if _sha256_file(archive_path) != asset_sha.lower():
+        return False
+
+    expected_hashes = _archive_file_hashes(archive_path)
+    if expected_hashes is None:
+        return False
+    actual_hashes = _overlay_file_hashes(overlay)
+    if actual_hashes is None:
+        return False
+    return actual_hashes == expected_hashes
+
+
+def select_overlay(
+    patch_root: Path,
+    bundled_version: str,
+    deps_sha256: str,
+    *,
+    brain_dir: Path | None = None,
+    keys_file: Path | None = None,
+) -> tuple[Path | None, dict | None]:
     active = _load_active(patch_root)
     if active is None or active.get("schema") != 1:
         return None, None
@@ -161,6 +469,16 @@ def select_overlay(patch_root: Path, bundled_version: str, deps_sha256: str) -> 
         return None, None
     overlay = _safe_overlay_dir(patch_root, str(active.get("path") or ""))
     if overlay is None:
+        return None, None
+    if not _verify_overlay_signature_and_tree(
+        patch_root,
+        overlay,
+        active,
+        bundled_version,
+        deps_sha256,
+        brain_dir=brain_dir,
+        keys_file=keys_file,
+    ):
         return None, None
     return overlay, active
 
@@ -257,7 +575,7 @@ def main(argv: list[str] | None = None) -> int:
     overlay: Path | None = None
     active: dict | None = None
     if not no_patch:
-        overlay, active = select_overlay(root, bundled_version, deps_sha256)
+        overlay, active = select_overlay(root, bundled_version, deps_sha256, brain_dir=brain_dir)
 
     if overlay is not None and active is not None:
         # A signed code update replaces the entire freefall package. Preserve

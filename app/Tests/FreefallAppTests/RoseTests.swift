@@ -125,10 +125,8 @@ struct RoseTests {
         HistoryStore.enabled = false
         client.events.commandDone(command, ExecOutcome(ok: false, error: "miss", via: "none"))
         HistoryStore.enabled = previous
-        #expect(signal() == .error && state.current != nil)
+        #expect(signal() == .thinking && state.current != nil)
         client.events.label(LabelUpdated(label: "Thinking"))
-        #expect(signal() == .error)
-        try await Task.sleep(for: .milliseconds(1250))
         #expect(signal() == .thinking)
         client.events.say("Which one?")
         task("1", "done", question: true)

@@ -84,8 +84,24 @@ final class IslandSession: ObservableObject {
     @Published private(set) var completion = ""
     private(set) var completionSignal: IslandSignal = .idle
     @Published private(set) var heldToTalk = false
+    @Published private(set) var hasCustomPosition = false
+    @Published private(set) var isPanelDragging = false
+    var dragBegin: (() -> Void)?
+    var dragMove: ((CGPoint) -> Void)?
+    var dragEnd: (() -> Void)?
+    var resetPosition: (() -> Void)?
     var overIsland: (CGPoint) -> Bool = { _ in false }
     var pointer: () -> CGPoint = { Displays.pointer }
+
+    func setPanelDragging(_ active: Bool) {
+        guard isPanelDragging != active else { return }
+        isPanelDragging = active
+        armTimeout()
+    }
+
+    func updateCustomPosition(_ custom: Bool) {
+        if hasCustomPosition != custom { hasCustomPosition = custom }
+    }
 
     private var observations = Set<AnyCancellable>()
     private var timeoutSuppressed = false
@@ -496,6 +512,7 @@ final class IslandSession: ObservableObject {
     }
 
     private var shouldSuppressTimeout: Bool {
+        if isPanelDragging { return true }
         if phase == .reply {
             return state.turnProgress == .question || state.surfaceStore.ephemeralSurface != nil
         }
@@ -654,7 +671,7 @@ final class IslandSession: ObservableObject {
         if running || thinking {
             if state.turnProgress == .thinking && !state.waitingForDecision {
                 set(.processing)
-            } else if let step = current?.steps.last(where: { $0.status != .todo }) {
+            } else if let step = current?.steps.last(where: { $0.status != .todo && $0.status != .failed }) {
                 set(.working, .text(step.displayText))
             } else if !annotations.isEmpty {
                 set(.working, .annotations(annotations))

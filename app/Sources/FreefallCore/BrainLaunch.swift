@@ -161,6 +161,8 @@ public enum BrainLaunch {
     /// leaves a brain with stale keys behind. A brain started by hand keeps
     /// its own environment; this is only the app's launch.
     public static let appBaseURLsEnv = "FREEFALL_APP_BASE_URLS"
+    public static let secretsStdinEnv = "FREEFALL_SECRETS_STDIN"
+    public static let keychainOwnerEnv = "FREEFALL_KEYCHAIN_OWNER"
 
     public static func baseURLEnvName(forVendor vendor: String) -> String {
         "FREEFALL_\(vendor.uppercased().replacingOccurrences(of: "-", with: "_"))_BASE_URL"
@@ -197,7 +199,8 @@ public enum BrainLaunch {
 
     public static func childEnvironment(base: [String: String], keys: [String: String],
                                         ownerToken: String? = nil, providerSpec: String = "",
-                                        extraEnv: [String: String] = [:], edition: AppEdition = .current) -> [String: String] {
+                                        extraEnv: [String: String] = [:], edition: AppEdition = .current,
+                                        secretsViaStdin: Bool = true) -> [String: String] {
         let strict = edition == .official
             || providerSpec.hasPrefix("bailian:")
             || providerSpec.hasPrefix("ark:")
@@ -205,7 +208,9 @@ public enum BrainLaunch {
         var env = base.filter { isAllowedInheritedEnv($0.key, strict: strict) }
         if providerSpec.hasPrefix("bailian:") { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
         let given = edition == .official || providerSpec.hasPrefix("raixis:") ? [:] : keys.filter { !$0.value.isEmpty }
-        for (k, v) in given { env[k] = v }
+        if !secretsViaStdin {
+            for (k, v) in given { env[k] = v }
+        }
         for (k, v) in extraEnv where !v.isEmpty && !isInheritedAPIKeyEnv(k) && k != ownerTokenEnv {
             if edition == .official && (k == appBaseURLsEnv || k.uppercased().hasSuffix("_BASE_URL")) {
                 continue
@@ -215,12 +220,47 @@ public enum BrainLaunch {
         // Derive policy from the bundle even when the child uses a development
         // interpreter. Shell and per-model settings cannot select the edition.
         env["STARDIVE_EDITION"] = edition.rawValue
-        if let ownerToken { env[ownerTokenEnv] = ownerToken }
+        if secretsViaStdin {
+            env[secretsStdinEnv] = "1"
+            env[keychainOwnerEnv] = "app"
+        } else if let ownerToken {
+            env[ownerTokenEnv] = ownerToken
+        }
         env["FREEFALL_APP_KEYS"] = given.keys.sorted().joined(separator: ",")
         if RaixisAccount.testGateway { env["FREEFALL_RAIXIS_TEST"] = "1" }
         env["FREEFALL_EXIT_WITH_APP"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         return env
+    }
+
+    /// Single-line JSON payload delivered over the brain's stdin pipe before
+    /// `exit_with_app` watches for EOF. Keeps the owner token, API keys, and
+    /// Keychain-owned secrets out of child process environment variables.
+    public static func secretsPayload(
+        ownerToken: String? = nil,
+        keys: [String: String] = [:],
+        providerSpec: String = "",
+        edition: AppEdition = .current,
+        raixisSession: String? = nil,
+        memoryKey: String? = nil
+    ) -> Data {
+        var obj: [String: Any] = ["schema": 1]
+        if let ownerToken, !ownerToken.isEmpty {
+            obj["owner_token"] = ownerToken
+        }
+        let given = edition == .official || providerSpec.hasPrefix("raixis:") ? [:] : keys.filter { !$0.value.isEmpty }
+        if !given.isEmpty {
+            obj["keys"] = given
+        }
+        if let raixisSession, !raixisSession.isEmpty {
+            obj["raixis_session"] = raixisSession
+        }
+        if let memoryKey, !memoryKey.isEmpty {
+            obj["memory_key"] = memoryKey
+        }
+        var data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data("{\"schema\":1}".utf8)
+        data.append(0x0A)
+        return data
     }
 
     /// The brain reads its owner token from here once at start and removes
