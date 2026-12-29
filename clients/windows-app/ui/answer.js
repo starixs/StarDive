@@ -4,7 +4,7 @@
   const {core:{invoke},event:{listen}}=window.__TAURI__;
   const $=id=>document.getElementById(id);
   const card=$("card"),body=$("reading"),fade=$("readingFade"),actions=$("actions"),copy=$("copy");
-  let current=null,version=0,visibleId=null,timeout,feedback,surfaceTick=null,surfaceUpdates=[];
+  let current=null,version=0,rendered=0,visibleId=null,timeout,feedback,surfaceTick=null,surfaceUpdates=[];
   function stopSurfaceTick(){
     if(surfaceTick){clearInterval(surfaceTick);surfaceTick=null;}
     surfaceUpdates=[];
@@ -130,12 +130,19 @@
     copy.title=label;copy.classList.remove("copied");copy.lastElementChild.textContent=label;
   }
   actions.onwheel=e=>{if(Math.abs(e.deltaY)>Math.abs(e.deltaX))actions.scrollLeft+=e.deltaY;};
+  let needsLayout=false;
   async function update(force=false){
+    // A later same-sequence read must still apply a pending language change.
+    needsLayout ||= force;
     const request=++version;
     const next=await invoke("answer_current");
     const sameId=Boolean(next&&current&&next.id===current.id);
     const sameSeq=sameId&&(next.seq??0)===(current.seq??0);
-    if(request!==version||(!force&&((!next&&!current)||sameSeq)))return;
+    if(request!==version||(!needsLayout&&((!next&&!current)||sameSeq)))return;
+    needsLayout=false;
+    // An identical snapshot may arrive while layout or the first paint is pending.
+    // Only a replacement render should retire those callbacks.
+    rendered=request;
     clearTimeout(timeout);clearTimeout(feedback);resetCopy();stopSurfaceTick();
     const keepScroll=sameId||(next?.entry&&current?.entry?.surface.surfaceId===next.entry.surface.surfaceId);
     const scroll=keepScroll?body.scrollTop:0;
@@ -247,7 +254,7 @@
     // Always sync measured height back to native answer.rs because answer_publish resets
     // omitted height to the kind default on every in-place streaming update (`sameId === true`).
     await emit("layout",height,id);
-    if(request!==version||current?.id!==id)return;
+    if(request!==rendered||current?.id!==id)return;
     card.style.maxWidth="";
     card.style.maxHeight="";
     if(hadSelection)body.scrollTop=scroll;
@@ -255,7 +262,7 @@
     arm();
     if(visibleId!==id){
       requestAnimationFrame(()=>requestAnimationFrame(()=>{
-        if(request===version&&current?.id===id){
+        if(request===rendered&&current?.id===id){
           visibleId=id;
           syncFade();
           emit("visible",null,id).catch(()=>{});
@@ -266,21 +273,25 @@
   // Startup and a visibility change can race the first publication. Always
   // re-read the owner snapshot instead of replaying a stale event payload.
   const refresh=(force=false)=>update(force).catch(()=>{});
+  let appliedLang=null;
   function syncAnswerLanguage(){
-    globalThis.StarDiveI18n?.applyDocument?.(document,currentLangPref());
+    const pref=currentLangPref();
+    const lang=globalThis.StarDiveI18n?.resolveLang?.(pref)||pref;
+    if(lang===appliedLang)return false;
+    appliedLang=lang;
+    globalThis.StarDiveI18n?.applyDocument?.(document,pref);
     resetCopy();
+    return true;
   }
   Promise.resolve(invoke("official_build")).then(isOff=>{
     const nextKey=isOff===false?"prefs-oss":"prefs";
-    const changed=nextKey!==answerPrefKey;
     answerPrefKey=nextKey;
     globalThis.__STARDIVE_PREF_KEY__=answerPrefKey;
-    syncAnswerLanguage();
-    if(changed&&current)refresh(true);
+    if(syncAnswerLanguage()&&current)refresh(true);
   }).catch(()=>{syncAnswerLanguage();});
   syncAnswerLanguage();
   addEventListener("storage",e=>{
-    if(e.key===answerPrefKey){syncAnswerLanguage();refresh(true);}
+    if(e.key===answerPrefKey&&syncAnswerLanguage())refresh(true);
     else if(e.key==="island-hold-corner"){
       if(e.newValue==="1")clearTimeout(timeout);
       else arm();

@@ -95,7 +95,7 @@
     return Object.keys(out).length ? out : undefined;
   }
 
-  function sfTr(zh, en){
+  function storedTranslation(zh, en){
     try {
       const key = globalThis.__STARDIVE_PREF_KEY__;
       const raw = (key ? globalThis.localStorage?.getItem(key) : null)
@@ -541,6 +541,8 @@
 
   function renderEntryDom(doc, entry, store, opts){
     const compact = Boolean(opts && opts.compact);
+    // Pinned widgets re-render on language change. Reuse that language across timer ticks.
+    const sfTr = opts?.lang ? (zh, en) => globalThis.StarDiveI18n?.t?.(zh, en, opts.lang) ?? zh : storedTranslation;
     const data = entry.surface.data;
     const el = (tag, cls, text) => {
       const n = doc.createElement(tag);

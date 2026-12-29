@@ -20,6 +20,10 @@ const {chromium}=require("playwright");
         if(name==="answer_available")return true;
         if(name==="native_mic_start")return {ok:true};
         if(name==="answer_current")return card;
+        if(name==="answer_event"&&args.action==="layout"&&window.refreshDuringLayout){
+          window.refreshDuringLayout=false;
+          await handlers.answer_changed();
+        }
         if(name==="answer_publish")window.card=args.card;
         if(name==="request"&&args.req.op==="task"){
           window.task=args.req;
@@ -144,9 +148,16 @@ const {chromium}=require("playwright");
     await send("answer_action",decline);
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="confirm_reply")?.args?.approved),false);
     assert.equal(await island.evaluate(()=>card),null);
-    await island.evaluate(()=>finish({text:"你想先查看哪一天的计划？",needs_input:true,options:["今天","明天","本周"]}));
-    await island.waitForFunction(()=>card?.kind==="reply");
+    const pendingQuestion="你想先查看哪一天的计划？";
+    await send("progress",{journalId:await island.evaluate(()=>task.journalId),event:"answer",text:pendingQuestion});
+    const early=await display("reply");
+    assert.equal(early.question,false);
+    await island.evaluate(text=>finish({text,needs_input:true,options:["今天","明天","本周"]}),pendingQuestion);
+    await island.waitForFunction(()=>card?.question===true);
     const q=await display("reply","question");
+    assert.equal(q.id,early.id);
+    assert.equal(q.seq,early.seq+1);
+    assert.deepEqual(q.options,["今天","明天","本周"]);
     assert.equal(q.question,true);
     await advance(13000);assert.equal(await hideCalls(),hidesBeforeApproval);
     await answer.clock.fastForward(15000);
@@ -159,10 +170,31 @@ const {chromium}=require("playwright");
     const reply="# 今天的计划\n- **上午**  核对产品原型，整理反馈。\n- **下午**  与团队确认下一版的修改范围。\n- **下班前**  把结论同步到任务记录。";
     await island.evaluate(text=>finish({text}),reply);
     await island.waitForFunction(()=>card?.text.startsWith("#"));
+    // A repeated notification for this snapshot must not cancel the first paint.
+    await answer.evaluate(()=>{window.refreshDuringLayout=true;});
     const a=await display("reply","reply");
+    await answer.clock.runFor(80);
+    assert.equal((await action("visible")).id,a.id);
     assert.equal(await island.innerText("#caption strong"),"暂停聆听");
     assert.equal(await island.isVisible("#choices"),false);
     assert.equal(await answer.locator("#reading .item").count(),3);
+    // Deliver a duplicate snapshot before the language-triggered read resumes.
+    assert.deepEqual(await answer.evaluate(async()=>{
+      const key=window.__STARDIVE_PREF_KEY__,oldValue=localStorage.getItem(key);
+      const localized=JSON.stringify({...JSON.parse(oldValue||"{}"),uiLanguage:"en"});
+      const layouts=()=>calls.filter(c=>c.name==="answer_event"&&c.args.action==="layout").length;
+      const from=layouts();
+      try{
+        localStorage.setItem(key,localized);
+        dispatchEvent(new StorageEvent("storage",{key,oldValue,newValue:localized}));
+        await handlers.answer_changed();
+        return [document.documentElement.lang,document.querySelector("#copy").textContent,layouts()-from];
+      }finally{
+        if(oldValue===null)localStorage.removeItem(key);else localStorage.setItem(key,oldValue);
+        dispatchEvent(new StorageEvent("storage",{key,oldValue:localized,newValue:oldValue}));
+        await handlers.answer_changed();
+      }
+    }),["en","Copy",1]);
     await answer.click("#copy");
     assert.equal((await action("copy")).id,a.id);
     assert.equal(await answer.innerText("#copy"),"已复制");
@@ -171,8 +203,22 @@ const {chromium}=require("playwright");
     // Hovering island pauses CornerAnswer 14s timeout (Mac parity); leaving both island & card arms dismissal.
     await island.mouse.move(0,0);
     await answer.mouse.move(528,350);
+    // Release native hover as well. A synthetic storage event alone does not
+    // update the shared flag that arm() checks before starting the timer.
+    await send("island-hover",false);
+    await answer.waitForFunction(()=>localStorage.getItem("island-hold-corner")==="0"&&!document.querySelector("#card").matches(":hover"));
     await answer.evaluate(()=>dispatchEvent(new StorageEvent("storage",{key:"island-hold-corner",newValue:"0"})));
-    await answer.clock.fastForward(14001);
+    // Changing an unrelated preference must not replace the reply or restart its 14 s timeout.
+    await answer.clock.fastForward(7000);
+    assert.deepEqual(await answer.evaluate(()=>{
+      const key=window.__STARDIVE_PREF_KEY__,oldValue=localStorage.getItem(key);
+      const newValue=JSON.stringify({...JSON.parse(oldValue||"{}"),idlePauseMinutes:10});
+      const reads=()=>calls.filter(c=>c.name==="answer_current").length;
+      const before=reads(),first=document.querySelector("#reading").firstElementChild;
+      dispatchEvent(new StorageEvent("storage",{key,oldValue,newValue}));
+      return [reads()-before,first===document.querySelector("#reading").firstElementChild];
+    }),[0,true]);
+    await answer.clock.fastForward(7001);
     await send("answer_action",await action("dismiss"));
     assert.equal(await island.evaluate(()=>card),null);
     assert.equal(await island.evaluate(()=>calls.some(c=>c.args?.action==="stop")),false);
@@ -309,6 +355,113 @@ const {chromium}=require("playwright");
     await island.waitForFunction(()=>document.querySelector("#caption strong")?.textContent==="暂停聆听");
     await advance(6100);
     assert.equal(await hideCalls(),hidesBeforeEnd+2,"idle auto-hide re-arms when busy drops after muted live ends");
+    // The host joins every answer from one call. A new turn without a reply must stay clear on idle mute.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"state",on:true});
+    await voice({kind:"transcript",role:"agent",final:true,text:"上一次的答复"});
+    await display("reply");
+    await voice({kind:"user_turn",active:false});
+    assert.equal(await island.evaluate(()=>card),null);
+    await voice({kind:"state",on:false});
+    await island.evaluate(()=>finishLive({muted:true,text:"上一次的答复"}));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    assert.equal(await island.evaluate(()=>card),null,"mute replayed the previous turn");
+    // With no final transcript in this call, its first reply may arrive only in the return value.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"state",on:true});
+    await voice({kind:"state",on:false});
+    await island.evaluate(()=>finishLive({muted:true,text:"收尾才到的回复"}));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    assert.equal((await display("reply")).text,"收尾才到的回复");
+    // The host returns the same text on mute without the transcript's question flag.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"state",on:true});
+    await voice({kind:"audio_paused",paused:true});
+    await voice({kind:"transcript",role:"agent",final:true,question:true,options:["继续","稍后"],text:"要继续吗？"});
+    const spokenQuestion=await display("reply");
+    await voice({kind:"state",on:false});
+    await island.evaluate(text=>finishLive({muted:true,text}),spokenQuestion.text);
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    const afterMute=await display("reply");
+    assert.equal(afterMute.id,spokenQuestion.id);
+    assert.equal(afterMute.question,true);
+    assert.deepEqual(afterMute.options,["继续","稍后"]);
+    await answer.clock.fastForward(15000);
+    assert.equal(await answer.evaluate(id=>calls.some(c=>c.args?.action==="dismiss"&&c.args.id===id),afterMute.id),false);
+    await answer.getByRole("button",{name:"继续"}).click();
+    await send("answer_action",await action("choose"));
+    await island.waitForFunction(()=>calls.some(c=>c.name==="request"&&c.args?.req?.op==="task"&&c.args?.req?.text==="继续"));
+    await island.evaluate(()=>finish({text:"已按选择继续"}));
+    await island.waitForFunction(()=>card?.text==="已按选择继续");
+    assert.equal((await display("reply")).text,"已按选择继续");
+    // P1-1: Muting after a turn_error must not overwrite the newer problem card with an earlier reply.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"state",on:true});
+    await voice({kind:"transcript",role:"agent",final:true,text:"第一步已完成"});
+    await display("reply");
+    await voice({kind:"turn_error",text:"目标窗口已关闭"});
+    const problemBeforeMute=await display("problem");
+    await voice({kind:"state",on:false});
+    await island.evaluate(()=>finishLive({muted:true,text:"第一步已完成"}));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    const problemAfterMute=await island.evaluate(()=>card);
+    assert.equal(problemAfterMute?.kind,"problem");
+    assert.equal(problemAfterMute?.id,problemBeforeMute.id);
+    assert.equal(problemAfterMute?.text,"目标窗口已关闭");
+    // P1-2a: Gateway turn=done followed by user dismiss must stay dismissed when muted call finishes.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"route",hosted:false});
+    await voice({kind:"state",on:true});
+    await voice({kind:"transcript",role:"agent",final:true,text:"已关闭的网关答复"});
+    await voice({kind:"turn",state:"done"});
+    await display("reply");
+    await answer.click("#dismiss");await send("answer_action",await action("dismiss"));
+    assert.equal(await island.evaluate(()=>card),null);
+    await voice({kind:"state",on:false});
+    await island.evaluate(()=>finishLive({muted:true,text:"已关闭的网关答复"}));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    assert.equal(await island.evaluate(()=>card),null,"dismissed gateway reply must not resurrect on mute");
+    // P1-2b: Gateway turn=asked question must retain question=true (and not auto-dismiss) on mute.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"route",hosted:false});
+    await voice({kind:"state",on:true});
+    await voice({kind:"transcript",role:"agent",final:true,text:"请问选哪一项？"});
+    await voice({kind:"turn",state:"asked"});
+    const gwQuestion=await display("reply","question");
+    assert.equal(gwQuestion.question,true);
+    await voice({kind:"state",on:false});
+    await island.evaluate(()=>finishLive({muted:true,text:"请问选哪一项？"}));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    const gwAfterMute=await island.evaluate(()=>card);
+    assert.equal(gwAfterMute?.id,gwQuestion.id);
+    assert.equal(gwAfterMute?.question,true);
+    // P2-1: Muting must not wipe an attached voice_error note on the active reply card.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"state",on:true});
+    await voice({kind:"transcript",role:"agent",final:true,text:"保留附注的答复"});
+    const notedBefore=await display("reply");
+    await voice({kind:"voice_error",text:"语音播报暂不可用"});
+    await island.waitForFunction(()=>card?.note==="语音播报暂不可用");
+    await voice({kind:"state",on:false});
+    await island.evaluate(()=>finishLive({muted:true,text:"保留附注的答复"}));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    const notedAfter=await island.evaluate(()=>card);
+    assert.equal(notedAfter?.id,notedBefore.id);
+    assert.equal(notedAfter?.note,"语音播报暂不可用");
     await island.goto("https://island.invalid/island.html?oss");
     await island.waitForSelector("#foldIsland");
     await island.mouse.move(0,0);

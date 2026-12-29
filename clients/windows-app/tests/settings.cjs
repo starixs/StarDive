@@ -208,6 +208,15 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.evaluate(()=>document.querySelector("#obBody").scrollWidth<=document.querySelector("#obBody").clientWidth),true);
   await page.emulateMedia({colorScheme:"light"});
   await page.setViewportSize({width:900,height:650});
+  // Opening Help from the tray must not dismiss first-run setup or lose its unsaved app.
+  await page.evaluate(()=>window.handlers["open-guide"]({payload:null}));
+  await page.waitForSelector("#quickGuideModal[open]");
+  assert.equal(await page.isVisible("#qgShortcuts"),false);
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#quickGuideModal",{state:"hidden"});
+  assert.equal(await page.isVisible("#obSharing"),true);
+  assert.equal(await page.inputValue("#obTarget"),"one");
+  assert.equal(await page.evaluate(()=>localStorage.getItem("prefs-setup-seen")),null);
   // Step 2 -> Step 3 (Quick Guide) -> Esc back to Step 2 -> Esc back to Step 1.
   await page.click("#obNext");
   await page.waitForSelector("#obGuide:not([hidden])");
@@ -691,6 +700,18 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.waitForTimeout(100);
   assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_check").length),checksBeforeDaily+1,"fresh updateLastCheck must skip repeat daily check");
   await page.uncheck("#dailyUpdates");
+  // A successful daily check should clear the previous launch's update badge silently.
+  await page.evaluate(()=>{
+    localStorage.setItem("prefs-update-note","0.0.29");
+    localStorage.setItem("updateLastCheck",String(Date.now()-25*3600*1000));
+    window.updateCheckResp={status:"up_to_date",kind:"installer",current:"0.0.29"};
+  });
+  await page.check("#dailyUpdates");
+  await page.waitForFunction(()=>localStorage.getItem("prefs-update-note")===null);
+  await page.uncheck("#dailyUpdates");
+  await page.evaluate(()=>{delete window.updateCheckResp;});
+  assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_check").length),checksBeforeDaily+2);
+  assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_apply").length),1);
   assert.deepEqual(errors,[]);
   console.log("PASS memory default on, opt-out, display, deletion, clear, notes, privacy and draft reset");
   console.log("PASS Raixis-only account startup, login/logout, refresh, expiry, offline, legacy migration, voice modes, minimum layout");

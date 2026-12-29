@@ -671,12 +671,12 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
   }
   const head=$("caption").querySelector("strong"),sub=$("caption").lastElementChild;
   let title="",detail="",stage="";
-  function render(){
+  function render({preserveIdle=false}={}){
     const state=snapshot();
     const {p,busy,recording,live,editing,approval,card}=state;
     if(wasBusy&&!busy)hiddenByIdle=false;
     wasBusy=Boolean(busy);
-    armDismiss();
+    if(!preserveIdle)armDismiss();
     if(card?.id!==lastCardId){
       lastCardId=card?.id;
     }
@@ -836,7 +836,8 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
       clearTimeout(doneTimer);
       done=true;
       render();
-      doneTimer=setTimeout(()=>{done=false;render();},960);
+      // Clearing the cosmetic completion mark is not a new user activity.
+      doneTimer=setTimeout(()=>{done=false;render({preserveIdle:true});},960);
     },
     completed(){localStorage.setItem(starterKey+"-done",String(taskCount()+1));render();}
   };

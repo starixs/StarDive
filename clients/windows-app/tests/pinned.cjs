@@ -34,10 +34,11 @@ const { chromium } = require("playwright");
     const layouts = () => page.evaluate(() => window.layouts);
     const close = page.locator('button[title="关闭"]');
     const pause = page.locator('button[title="暂停"]');
-    async function pressAcrossTick(button, ms){
+    async function pressAcrossTick(button, ms, duringPress){
       const box = await button.boundingBox();
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
       await page.mouse.down();
+      if (duringPress) await duringPress();
       await page.clock.runFor(ms);
       await page.mouse.up();
     }
@@ -54,7 +55,13 @@ const { chromium } = require("playwright");
     assert.equal(await page.locator(".sf-clock").textContent(), "00:01");
     assert.equal(await page.locator(".sf-progress-fill").evaluate(e => e.style.width), "50%");
     assert.deepEqual(await layouts(), [true]);
-    await pressAcrossTick(pause, 150);
+    // Sibling windows save unrelated settings in the same preferences object.
+    await pressAcrossTick(pause, 150, () => page.evaluate(() => {
+      const key = globalThis.__STARDIVE_PREF_KEY__;
+      const newValue = JSON.stringify({ drawingOn: false });
+      localStorage.setItem(key, newValue);
+      dispatchEvent(new StorageEvent("storage", { key, newValue }));
+    }));
     assert.equal(await pause.textContent(), "继续");
     await pause.evaluate(b => b.click());
     await page.clock.runFor(800);
@@ -72,6 +79,14 @@ const { chromium } = require("playwright");
     assert.equal(await close.count(), 0);
 
     await mount("Stopwatch");
+    assert.equal(await page.locator(".sf-label").textContent(), "计时");
+    await page.evaluate(() => {
+      const key = globalThis.__STARDIVE_PREF_KEY__;
+      const newValue = JSON.stringify({ uiLanguage: "en" });
+      localStorage.setItem(key, newValue);
+      dispatchEvent(new StorageEvent("storage", { key, newValue }));
+    });
+    assert.equal(await page.locator(".sf-label").textContent(), "Stopwatch");
     await page.clock.runFor(1200);
     assert.equal(await page.locator(".sf-clock").textContent(), "00:01");
     await pressAcrossTick(close, 150);

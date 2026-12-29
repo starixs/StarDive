@@ -2272,8 +2272,9 @@ function settings(){
           (official?"支持在客户端内断点续传下载，安装前验证数字签名。":"官方安装包需要登录锐识账号；如需继续使用自备密钥或本机模型，请更新源码后重新构建。");
         try{localStorage.setItem(prefKey()+"-update-note",r.version);}catch{}
         syncUpdateNotesUI("发现新版本 "+r.version,false);
-      }else if(!silent&&r.status==="up_to_date"){
+      }else if(r.status==="up_to_date"){
         try{localStorage.removeItem(prefKey()+"-update-note");}catch{}
+        if(silent)return;
         const msg="已是最新版本（"+(r.current||$("appVersion").textContent)+"）。";
         $("updateNote").textContent=msg;
         syncUpdateNotesUI(msg,false);
@@ -2871,7 +2872,7 @@ function settings(){
     if(!quickGuide)return;
     stopShortcutRecord?.();
     voiceCtrl.stop();
-    if(setup.open)closeSetup();
+    if($("qgShortcuts"))$("qgShortcuts").hidden=setup.open;
     globalThis.StarDiveGuide?.render?.($("qgBody"),quickGuideInput());
     globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
     if(!quickGuide.open)quickGuide.showModal();
@@ -3162,6 +3163,7 @@ function island(){
   function clearOutput(){
     taskReplyStreaming=false;
     lastOutput=null;dismissedOutput=null;underApproval=null;
+    if(!corner||corner.kind!=="approval")clearChoices();
     if(corner?.kind==="surface")islandSurfaceStore.dismiss(corner.entry.surface.surfaceId);
     if(corner&&corner.kind!=="approval")present(null);
   }
@@ -3310,7 +3312,7 @@ function island(){
         clearOutput();clearChoices();
         say("正在理解","","thinking");
         if(liveStream&&live?.connected){
-          live.lastAnswer="";live.replyRevision=0;
+          live.lastAnswer="";live.lastQuestion=false;live.replyRevision=0;live.replyDone=false;
           try{await invoke("live_text",{stream:liveStream,text:opt});}
           catch(e){bumpAnswerRevision();say("需要你处理",String(e),"failure_visible");}
         }else{
@@ -3451,7 +3453,7 @@ function island(){
     startLog("session_start");
     const current=()=>gen===generation;
     let submitted=false;
-    let reply="";
+    let reply="",receivedFinalAnswer=false;
     let mut_native = { active: false, hasRealStream: false, unlisten: null };
     let micProfile;
     let ctx, mic, signal, processor, connected=false, muted=false, idlePauseTimer=null, idleDeadlineAt=0, sustainedVoiceFrames=0, togglingMic=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
@@ -3709,7 +3711,7 @@ function island(){
       stopMicCapture();
       if(live!==call)return;
       call.closing=true;call.connected=false;call.working=false;call.planning=false;call.hearing=false;call.muted=false;call.pausedByIdleSilence=false;
-      clearChoices();
+      if(!finished||corner?.kind!=="reply"||!corner.options?.length)clearChoices();
       stopSpeech();reply="";flush();
       if(ctx&&ctx.state!=="closed")ctx.close();
       $("mic").classList.remove("listening");
@@ -3786,14 +3788,21 @@ function island(){
         live.working=false;
         scheduleIdlePause(true);
         if(m.state==="done"){clearChoices();if(live.lastAnswer)view?.completed?.();}
+        if(m.state==="asked"&&live.lastAnswer)live.lastQuestion=true;
         if(live.lastAnswer&&!live.replyRevision)live.replyRevision=bumpAnswerRevision();
-        if(live.lastAnswer)say("回复",live.lastAnswer,"answer_visible",m.state==="asked");
-        if(m.state==="done"||m.state==="asked"){live.replyRevision=0;live.replyDone=false;}
+        if(live.lastAnswer&&live.replyRevision===answerRevision){
+          const existingNote=corner?.kind==="reply"&&lastOutput?.revision===live.replyRevision?(corner.note||""):"";
+          const isQ=Boolean(live.lastQuestion||m.state==="asked");
+          if(!showOutput("reply",live.lastAnswer,isQ,existingNote,live.replyRevision)){
+            say("回复",live.lastAnswer,"answer_visible",isQ);
+          }
+        }
+        if(m.state==="done"||m.state==="asked"){live.replyDone=true;}
         view?.render();
-        const text=reply;reply="";
+        const text=reply, cardId=corner?.id;reply="";
         if(connected&&text&&(m.state==="done"||m.state==="asked")){
-          readReply(text,prefs(),error=>{if(error&&current()&&connected){
-            if(corner?.text===text)showOutput("reply",text,corner.question,error);
+          readReply(text,prefs(),error=>{if(error&&current()&&connected&&cardId&&corner?.id===cardId&&corner.kind==="reply"){
+            if(corner.text===text)showOutput("reply",text,corner.question,error);
           }});
         }
       }else if(m.kind==="interrupted"){
@@ -3808,7 +3817,7 @@ function island(){
         liveConfirmationNote=false;
         stopSpeech();reply="";
         scheduleIdlePause(true);
-        live.stale=false;live.lastAnswer="";live.replyRevision=0;live.replyDone=false;live.hasReply=false;
+        live.stale=false;live.lastAnswer="";live.lastQuestion=false;live.replyRevision=0;live.replyDone=false;live.hasReply=false;
       }else if(m.kind==="transcript"){
         if(m.role==="user"){
           if(m.after_reply)return;
@@ -3818,7 +3827,7 @@ function island(){
             clearChoices();
             liveConfirmationNote=false;
             stopSpeech();reply="";
-            live.stale=false;live.lastAnswer="";live.replyRevision=0;live.replyDone=false;live.hasReply=false;
+            live.stale=false;live.lastAnswer="";live.lastQuestion=false;live.replyRevision=0;live.replyDone=false;live.hasReply=false;
           }
           // Mac ADR 0002 parity: never overwrite the island pill with user transcripts.
           return;
@@ -3830,9 +3839,11 @@ function island(){
         const stripped=stripLegacyConfirmation(m.text,isQ,m.options);
         if(!stripped.text)return;
         live.lastAnswer=stripped.text;
+        live.lastQuestion=isQ;
         if(!live.replyRevision||live.replyDone){live.replyRevision=bumpAnswerRevision();live.replyDone=false;}
         if(m.final){
           live.replyDone=true;
+          receivedFinalAnswer=true;
           if(gateway&&connected)reply=stripped.text;
           if(!isQ){
             view?.completed?.();
@@ -3866,10 +3877,18 @@ function island(){
           view?.render();
         }else if(end?.muted){
           listeningPaused=true;
-          const finalReply=live?.lastAnswer||end?.text||"";
-          if(finalReply){
-            if(!live?.replyRevision)live&&(live.replyRevision=bumpAnswerRevision());
-            showOutput("reply",finalReply,false,"",live?.replyRevision||answerRevision);
+          // The host joins all final answers in this call. Only publish an unshown current-turn
+          // answer that has not been dismissed or superseded by a newer error/problem card.
+          if(live?.lastAnswer){
+            const rev=live.replyRevision;
+            if((!rev||rev===answerRevision)&&(!rev||lastOutput?.revision!==rev)){
+              const targetRev=rev||(live.replyRevision=bumpAnswerRevision());
+              showOutput("reply",live.lastAnswer,Boolean(live.lastQuestion),"",targetRev);
+            }
+          }else if(!receivedFinalAnswer&&end?.text&&!live?.problem&&corner?.kind!=="problem"){
+            const targetRev=bumpAnswerRevision();
+            if(live)live.replyRevision=targetRev;
+            showOutput("reply",end.text,false,"",targetRev);
           }
           view?.render();
         }else if(end?.limit&&end?.text){
@@ -3959,7 +3978,7 @@ function island(){
     stopSpeech();input.blur?.();
     state(true);edit(false);say("正在理解","","thinking");panel("clear");
     let submitted=false;
-    taskProgressAnswer="";
+    taskProgressAnswer="";taskProgressRevision=0;
     try{
       startLog("submitted",originDraftId||draftId);draftId="";
       const model=effectiveModel(p), baseUrl=effectiveBaseUrl(p);
@@ -3977,21 +3996,24 @@ function island(){
       if(!answer?.needs_input&&p.provider==="raixis"){view?.markDone?.();view?.completed?.();}
       const stripped=stripLegacyConfirmation(answer?.text||"",Boolean(answer?.needs_input),answer?.options);
       const hasOptions=answer?.needs_input&&stripped.options.length>0;
-      if(hasOptions)showChoices(stripped.options);
-      // Only publish CornerAnswer when there is actual reply text AND it wasn't already
-      // delivered verbatim via progress(event="answer").
-      if(stripped.text&&stripped.text!==taskProgressAnswer){
-        bumpAnswerRevision();
-        say("回复",stripped.text,"answer_visible",Boolean(answer?.needs_input));
+      // A late task hint can only update a card posted for this request.
+      const alreadySent=stripped.text===taskProgressAnswer;
+      const currentReply=taskProgressRevision&&taskProgressRevision===answerRevision&&
+        lastOutput?.revision===taskProgressRevision&&corner?.kind==="reply"&&
+        corner.text===stripped.text&&!activeConfirmId;
+      if(hasOptions&&(!alreadySent||currentReply))showChoices(stripped.options);
+      if(stripped.text){
+        if(!alreadySent){
+          bumpAnswerRevision();
+          say("回复",stripped.text,"answer_visible",Boolean(answer?.needs_input));
+        }else if(answer?.needs_input===true&&currentReply){
+          showOutput("reply",stripped.text,true,corner.note);
+        }
+        const cardId=!alreadySent||currentReply?corner?.id:null;
         readReply(stripped.text,prefs(),error=>{
-          if(error&&gen===generation&&cornerEnabled){
-            if(corner?.kind==="reply"&&corner.text===stripped.text)showOutput("reply",stripped.text,Boolean(answer?.needs_input),error);
-          }
-        });
-      }else if(stripped.text){
-        readReply(stripped.text,prefs(),error=>{
-          if(error&&gen===generation&&cornerEnabled){
-            if(corner?.kind==="reply"&&corner.text===stripped.text)showOutput("reply",stripped.text,Boolean(answer?.needs_input),error);
+          if(error&&gen===generation&&cornerEnabled&&cardId&&corner?.id===cardId&&
+             corner.kind==="reply"&&corner.text===stripped.text){
+            showOutput("reply",stripped.text,corner.question,error);
           }
         });
       }
@@ -4034,7 +4056,7 @@ function island(){
     if(live?.connected){
       if([...text].length>200){input.setCustomValidity("连续语音中每条指令最多 200 字");input.reportValidity();return;}
       const call=live;
-      call.lastAnswer="";call.replyRevision=0;
+      call.lastAnswer="";call.lastQuestion=false;call.replyRevision=0;call.replyDone=false;
       clearOutput();clearChoices();edit(false);
       try{
         await invoke("live_text",{stream:call.id,text});
@@ -4044,7 +4066,7 @@ function island(){
     }
     await submitTask(text,p,{clearInput:true});
   }
-  let taskProgressAnswer="", taskReplyStreaming=false;
+  let taskProgressAnswer="", taskReplyStreaming=false,taskProgressRevision=0;
   const currentEvent=m=>generation!==cancelledGeneration&&(!m?.journalId||m.journalId===journalId);
   listen("progress",({payload:m})=>{
     if((!busy&&!m?.idleUi)||!currentEvent(m))return;
@@ -4083,6 +4105,7 @@ function island(){
       if(!taskReplyStreaming)bumpAnswerRevision();
       if(m.final!==false){
         taskProgressAnswer=stripped.text;
+        taskProgressRevision=!m.idleUi&&m.journalId&&m.journalId===journalId?answerRevision:0;
         taskReplyStreaming=false;
       }else{
         taskReplyStreaming=true;
