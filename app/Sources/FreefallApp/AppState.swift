@@ -391,7 +391,7 @@ final class AppState: ObservableObject {
             ),
             StarterTask(
                 id: "organize-todos",
-                title: tr("后台帮我整理", "Extract to-dos"),
+                title: tr("整理待办", "Extract to-dos"),
                 prompt: tr("帮我把当前窗口里的主要信息整理成待办清单，先给我看结果", "Extract the main items from the current window into a to-do list and show me first")
             ),
             StarterTask(
@@ -2557,6 +2557,10 @@ final class AppState: ObservableObject {
     /// What the app does with a session's events. Separate from opening it,
     /// so tests can drive a session that never connects anywhere.
     func wire(_ s: ClientSession) {
+        s.events.userTextSent = { [weak self, weak s] in
+            guard let self, let s, self.session === s, !self.firstLook, self.demo != .running else { return }
+            self.reportActivationFunnel("first_command_sent", mode: s.config.mode.rawValue)
+        }
         liveConfirmation = nil
         s.confirmCountdown = confirmationWait
         s.events.connected = { [weak self, weak s] created in
@@ -2627,7 +2631,22 @@ final class AppState: ObservableObject {
             self.status = .unreachable(why)
             self.failPending(why)
             self.cancelCaptureInput()
-            if lost { self.recover(after: why) }
+            if s.inputMonitoringFailed {
+                // Do not let automatic reconnect restart a session without its kill switch.
+                self.reconnectWork?.cancel()
+                self.reconnectAttempt = 0
+                self.clearAwaitingTarget(restoreDraft: true)
+                self.session = nil
+                self.status = .off
+                let control = ControlPermission.displayName()
+                self.notify(CompanionNotice(
+                    short: tr("输入监控中断，已停止操作", "Input monitoring lost. Task stopped."),
+                    full: tr("已停止操作和收音。请在系统设置中检查 StarDive 的「输入监控」和「\(control)」权限，然后重新连接并发出指令。",
+                             "Control and listening stopped. Check Input Monitoring and \(control) for StarDive in System Settings, then reconnect and send your request again.")
+                ), state: .error, pane: .privacy)
+            } else if lost {
+                self.recover(after: why)
+            }
         }
         s.events.frame = { [weak self, weak s] _ in
             guard let self, let s, self.session === s else { return }
@@ -2675,6 +2694,10 @@ final class AppState: ObservableObject {
         }
         s.events.sharingEnded = { [weak self, weak s] reason in
             guard let self, let s, self.session === s else { return }
+            // Keep unsent text editable without replaying it into a new scope.
+            if self.canRestoreDraft, let unsent = self.pendingText.first(where: { !$0.replay }) {
+                self.draft = unsent.originalDraft ?? unsent.text
+            }
             self.linkedDisplays = nil
             self.reviewDisplays = true
             self.refreshTestScope()
@@ -3085,6 +3108,15 @@ final class AppState: ObservableObject {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
         }
+        if captureMode == .screen, reviewDisplays {
+            // Reconfirming a display can widen the sharing scope. Preserve
+            // the draft but never arm an automatic send or app-picker timeout.
+            if !replay, draft.isEmpty { draft = text }
+            showProblem(tr("请重新确认共享显示器，再手动发送指令。", "Review the shared displays, then send your request again."),
+                        pane: .privacy)
+            showSettings(.privacy)
+            return
+        }
         if needsTarget {
             var request = PendingText(text: t, replay: replay)
             if !replay {
@@ -3115,9 +3147,6 @@ final class AppState: ObservableObject {
         if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
             session.sendText(t, replay: replay, liveProvider: replay ? nil : textLiveProvider)
             if !replay { draft = "" }
-            if !replay && !firstLook && demo != .running {
-                reportActivationFunnel("first_command_sent", mode: mode.rawValue)
-            }
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
             if usesSeedModel && !quietSessions && !firstLook {
@@ -3137,9 +3166,6 @@ final class AppState: ObservableObject {
                 editedWhilePending = false
             }
             pendingText.append(request)
-            if !replay && !firstLook && demo != .running {
-                reportActivationFunnel("first_command_sent", mode: mode.rawValue)
-            }
             if status != .connecting && (status != .connected || !disclosureAccepted) { connect() }
         }
     }
@@ -4007,7 +4033,12 @@ final class AppState: ObservableObject {
             overlay.model.showError(microphoneFailureMessage(failure))
             return
         }
-        session?.endAudio()
+        guard session?.endAudio() == true else {
+            let message = tr("语音传输不完整，请重新按住说话。", "Incomplete audio. Hold to speak again.")
+            overlay.model.showError(message)
+            showProblem(message)
+            return
+        }
         overlay.model.set(state: .thinking)
     }
 

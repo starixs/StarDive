@@ -459,9 +459,10 @@ struct AgentIsland: View {
 
     private var starterRow: some View {
         HStack(spacing: 6) {
-            Text(tr("试试", "Try"))
-                .font(T.caption)
-                .foregroundStyle(Color.white.opacity(0.62))
+            Text(state.mode.title)
+                .font(T.caption.weight(.medium))
+                .foregroundStyle(Color.white.opacity(0.82))
+                .help(state.mode.note)
                 .fixedSize()
             ForEach(AppState.starterTasks) { item in
                 Button {
@@ -478,7 +479,8 @@ struct AgentIsland: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(item.prompt)
+                .accessibilityHint(state.mode.note)
+                .help(item.prompt + "\n" + state.mode.note)
             }
             Spacer(minLength: 0)
             Button {

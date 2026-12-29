@@ -996,6 +996,8 @@ def test_qwen_direct_native_roi_closed_loop_4arg_box_auto_focus_and_fallback(cap
                         "captured": ts,
                         "crop_region": list(self.authoritative_crop_region),
                     }
+                    if "inspect_id" in msg["data"]:
+                        meta_data["inspect_id"] = msg["data"]["inspect_id"]
                 else:
                     edge = msg["data"]["max_edge"]
                     w, h = edge, int(round(edge * 1964 / 3024))
@@ -1061,7 +1063,7 @@ def test_qwen_direct_native_roi_closed_loop_4arg_box_auto_focus_and_fallback(cap
         holder[0] = s
         s.mode = "drive"
         s.modes.add("drive")
-        s.capabilities.update({"frame.inspect", "frame.inspect.region", "vision.tile_grid"})
+        s.capabilities.update({"frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid"})
         s.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
         adapter = _RecordingRealtimeAdapter(
             monkeypatch,
@@ -1092,6 +1094,8 @@ def test_qwen_direct_native_roi_closed_loop_4arg_box_auto_focus_and_fallback(cap
     s_nat, ws_nat, ad_nat = asyncio.run(run_native())
     # First frame.request carried padded wide-strip `region`; second (bare inspect) omitted `region`.
     assert len(ws_nat.requests) == 2
+    assert ws_nat.requests[0]["inspect_id"] == 1
+    assert "inspect_id" not in ws_nat.requests[1]
     req_region = ws_nat.requests[0]["region"]
     assert len(req_region) == 4 and req_region[0] <= 150 and req_region[0] + req_region[2] >= 650
     assert "region" not in ws_nat.requests[1]
@@ -3413,3 +3417,110 @@ def test_roi_focus_prompt_guides_4arg_box_and_local_coords():
     for preset_name in ("countdown", "stopwatch", "checklist", "keyvalue", "choices"):
         assert preset_name in prompt_ui
     assert "计算器" not in prompt_ui
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize("retire", ["cancel", "timeout"])
+def test_inspect_id_matches_only_the_requested_crop_across_turns_and_agents(monkeypatch, platform, retire):
+    """An old native capture can finish after a replacement has requested even the same area."""
+
+    async def run():
+        requests = asyncio.Queue()
+
+        async def emit(raw):
+            msg = json.loads(raw)
+            if msg["type"] == "frame.request":
+                requests.put_nowait(msg["data"])
+
+        s = Session(Config(stt="none"), AsyncMock(send=emit))
+        s.platform = platform
+        s.display = 1
+        s.capabilities.update({"frame.inspect", "frame.inspect.region", "frame.inspect.id"})
+        jpeg = _jpeg_bytes(Image.new("RGB", (640, 400)))
+        area = (120, 230, 410, 300)
+
+        async def frame(seq, **extra):
+            s.media(HEADER.pack(1, s.clock.now(), seq) + jpeg)
+            await s.receive(json.dumps({"type": "media.frame.meta", "data": {"seq": seq, "display": 1, **extra}}))
+
+        await frame(1)
+        base = s.ring.newest()
+        a = s.live = QwenDirectLiveAgent(s, adapter=_NoopAdapter(), db_path=":memory:")
+        with monkeypatch.context() as clock:
+            if retire == "timeout":
+                clock.setattr("freefall.live.qwen_direct.INSPECT_FRAME_WAIT_S", 0)
+            first = asyncio.create_task(a._request_roi_frame(base, area))
+            old = await asyncio.wait_for(requests.get(), 1)
+            if retire == "cancel":
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            else:
+                assert await first == (None, base)
+        assert a._pending_roi_requests == 0
+        assert "inspect_id" in old
+        await a.close()
+        b = s.live = QwenDirectLiveAgent(s, adapter=_NoopAdapter(), db_path=":memory:")
+        try:
+            second = asyncio.create_task(b._request_roi_frame(base, area))
+            new = await asyncio.wait_for(requests.get(), 1)
+            assert old["inspect_id"] != new["inspect_id"]
+            await frame(2, crop_region=area, inspect_id=old["inspect_id"])
+            await frame(3, crop_region=area)
+            # Client window snapping may legitimately expand the requested area.
+            actual = [100, 200, 450, 370]
+            await frame(4, crop_region=actual, inspect_id=new["inspect_id"])
+            crop, anchor = await second
+            assert crop.seq == 4 and crop.meta["crop_region"] == actual
+            assert s.ring.newest() is anchor is base
+            assert b._pending_roi_requests == 0
+            for seq, bad in enumerate([0, True, -1, 2**32, "2", None], 5):
+                with pytest.raises(ValueError, match="invalid frame metadata"):
+                    await frame(seq, crop_region=actual, inspect_id=bad)
+            with pytest.raises(ValueError, match="invalid frame metadata"):
+                await frame(11, inspect_id=new["inspect_id"])
+            assert s.ring.newest() is base
+
+            # Even a matching ID cannot authorize a crop taken across a privacy hold.
+            third = asyncio.create_task(b._request_roi_frame(base, area))
+            pending = await asyncio.wait_for(requests.get(), 1)
+            s.note_frames_held("synthetic hold")
+            s.note_frames_held(None)
+            await frame(12, crop_region=actual, inspect_id=pending["inspect_id"])
+            assert await third == (None, base)
+            assert b._last_hires_status == "blocked"
+        finally:
+            await b.close()
+
+    asyncio.run(run())
+
+
+def test_legacy_inspect_cancel_does_not_reassign_an_untagged_reply():
+    async def run():
+        sent = asyncio.Event()
+
+        async def emit(raw):
+            msg = json.loads(raw)
+            if msg["type"] == "frame.request":
+                assert "inspect_id" not in msg["data"]
+                sent.set()
+
+        s = Session(Config(stt="none"), AsyncMock(send=emit))
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        a = s.live = QwenDirectLiveAgent(s, adapter=_NoopAdapter(), db_path=":memory:")
+        try:
+            s.media(HEADER.pack(1, 1.0, 1) + _jpeg_bytes(Image.new("RGB", (640, 400))))
+            await s.receive(json.dumps({"type": "media.frame.meta", "data": {"seq": 1}}))
+            base = s.ring.newest()
+            request = asyncio.create_task(a._request_roi_frame(base, (0, 0, 500, 500)))
+            await asyncio.wait_for(sent.wait(), 1)
+            a._cancel_event.set()
+            assert await request == (None, base)
+            a._cancel_event.clear()
+            assert not a._can_native_roi()
+            assert await a._request_roi_frame(base, (500, 500, 500, 500)) == (None, base)
+            assert a.stats["hires_requests"] == 1
+        finally:
+            await a.close()
+
+    asyncio.run(run())

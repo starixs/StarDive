@@ -8,9 +8,11 @@
 
 首次登录锐识账号后，向导会邀请你录制 10 秒个人声纹。点击「暂不录制」可直接核对权限与共享范围。首次设置时，即使电脑留有旧声纹也会先显示登录页。成功保存新声纹后才会替换旧声纹。已完成设置的用户升级后，检测到旧版或损坏的声纹会提示重录。录制前检查本次运行的小岛任务、通话与麦克风状态。自编译版选择本地模型或自有密钥时无需登录。点击向导右上角的关闭按钮可稍后设置。「高级与关于 → 首次设置」可重新打开向导，「通用 → 系统权限」可单独查看说明和更改共享范围。确认前不会保存向导中的共享范围变更。个人声纹可在语音设置中单独录制。
 
-小岛在屏幕顶部显示聆听和任务状态。空闲后会缩为「展开小岛」，悬停或点击即可展开，不会开启麦克风。要开始对话，请点击展开后的麦克风。点击键盘可原位输入指令。连续语音接通后，点击麦克风或按收音快捷键可以暂停或恢复收音，正在执行的任务会继续。右上角的独立小窗显示回复、追问选项和操作提示。普通回复会在 14 秒后收起，鼠标悬停时暂停计时。收起回复不会停止任务。敏感操作须在小岛上确认或拒绝。
+首次设置完成后，小岛会展开，提示你点击麦克风说话或点击键盘输入。此时不会自动录音、共享画面或执行指令。新手建议会显示当前操作模式，点击「整理待办」等建议会按当前模式提交。
 
-登录并使用锐识时，Windows 客户端会向锐识报告三个激活阶段。确认共享范围时记录选择，共享连接成功时可补报。首次成功捕获所选范围时记录权限可用。首次发送文字指令、确认用户语音输入结束或启动用户任务时记录首条指令。仅打开向导、接通语音或收到临时转写不会计为发出指令。每个阶段按账号在本机去重。事件内容仅含阶段名，以及选择范围和发送指令时的前台或后台模式，不含窗口名、画面、音频或指令内容。本地模型和自有密钥模式不发送这些事件。
+小岛在屏幕顶部显示聆听和任务状态。空闲后会缩为「展开小岛」，悬停或点击即可展开，不会开启麦克风。要开始对话，请点击展开后的麦克风。点击键盘可原位输入指令。连续语音接通后，点击麦克风或按收音快捷键可以暂停或恢复收音，正在执行的任务会继续。在空闲状态手动关麦时，千问会核验刚说完的一句话。静默超时会丢弃未说完的语音。若要终止任务，请点击停止或连按两次 Esc。右上角的独立小窗显示回复、追问选项和操作提示。普通回复会在 14 秒后收起，鼠标悬停时暂停计时。收起回复不会停止任务。敏感操作须在小岛上确认或拒绝。
+
+登录并使用锐识时，Windows 客户端会向锐识报告三个激活阶段。确认共享范围时记录选择，共享连接成功时可补报。首次成功捕获所选范围时记录权限可用。第一帧暂缓时会等后续成功的画面再记录。首次发送文字指令、确认用户语音输入结束或启动用户任务时记录首条指令。仅打开向导、接通语音或收到临时转写不会计为发出指令。每个阶段按账号在本机去重。事件内容仅含阶段名，以及选择范围和发送指令时的前台或后台模式，不含窗口名、画面、音频或指令内容。本地模型和自有密钥模式不发送这些事件。
 
 ## 点击反馈与本地计时
 
@@ -22,7 +24,7 @@
 
 ## 朗读回复
 
-在「模型与语音 → 语音」开启「朗读回复」，即可听到语音回复。文字任务和按句处理使用 Windows 本机声音，实时音视频播放服务返回的音频。默认关闭，沿用已有的文字朗读偏好。关闭后仍会显示文字，不会结束通话。声音和语速设置只影响本机朗读。按 Esc 可停止当前朗读。
+官方版显示文字回复，不开启语音播报。自编译版可在「模型与语音 → 语音」开启「朗读回复」，默认关闭。文字任务和按句处理使用 Windows 本机声音，按 Esc 可停止当前本机朗读。豆包实时音视频播放服务返回的音频，需要在通话前开启朗读。千问实时通道仅显示文字回复。关闭朗读会停止播放并保留文字，不会结束通话。声音和语速设置只影响本机朗读。
 
 「试听」只读固定示例，不打开麦克风。只列出本机安装的声音，没有可用声音时请在 Windows 语音设置中安装语音包。朗读不另行调用云端语音合成服务。
 
@@ -141,7 +143,7 @@ $out = 'dist/StarDive-Windows'
 ```powershell
 & "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/offline.py
 cargo test --manifest-path clients/Cargo.toml --locked -p freefall-windows -p freefall-client-core --lib
-cargo test --manifest-path clients/windows-app/src-tauri/Cargo.toml --locked --bin StarDiveDesktop confirmation::
+cargo test --manifest-path clients/windows-app/src-tauri/Cargo.toml --locked --bin StarDiveDesktop -- confirmation:: live_mic:: funnel::
 python -X utf8 clients/windows-app/tests/approval.py
 node clients/windows-app/tests/compose.cjs
 # 使用安装了 Playwright 的环境，将模拟设置页和小岛截图存入已有的验收目录。
@@ -149,6 +151,7 @@ node clients/windows-app/tests/settings.cjs $evidence
 node clients/windows-app/tests/confirmation.cjs $evidence
 node clients/windows-app/tests/answer.cjs $evidence
 node clients/windows-app/tests/gateway_live.cjs
+node clients/windows-app/tests/desktop_guard.cjs $evidence
 node clients/windows-app/tests/surface.cjs
 node clients/windows-app/tests/pinned.cjs
 ```

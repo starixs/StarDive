@@ -12,6 +12,8 @@ public final class UserInputTap {
     public var onPhysicalActivity: ((ObservedInput) -> Void)?
     /// Every Esc the user presses (not ours): stops speech and clears ink.
     public var onEscape: (() -> Void)?
+    /// Re-enabling the running tap failed. Fence input before leaving the callback.
+    var onUnavailable: (() -> Void)?
     /// Whether the session is planning or running a command the user can interrupt.
     public var agentBusy: () -> Bool = { false }
     public private(set) var arbiter = InputArbiter()
@@ -49,6 +51,7 @@ public final class UserInputTap {
         }
         if !enabled {
             reenableFailureCount += 1
+            onUnavailable?()
         }
         logger.log(
             .input,

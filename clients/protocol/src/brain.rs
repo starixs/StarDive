@@ -234,6 +234,8 @@ pub struct FrameMeta {
     pub diff_tile_overflow: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop_region: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspect_id: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -477,7 +479,14 @@ impl ClientEvent {
             ev::TASK_FINISH => ClientEvent::TaskFinish(d(kind, data)?),
             ev::CONFIRM_REPLY => ClientEvent::ConfirmReply(d(kind, data)?),
             ev::CLIENT_STATE => ClientEvent::ClientState(d(kind, data)?),
-            ev::FRAME_META => ClientEvent::FrameMeta(d(kind, data)?),
+            ev::FRAME_META => {
+                let tagged = data.get("inspect_id").is_some();
+                let meta: FrameMeta = d(kind, data)?;
+                if tagged && (meta.inspect_id.is_none() || meta.crop_region.is_none()) {
+                    return Err("media.frame.meta: expected inspect_id with crop_region".into());
+                }
+                ClientEvent::FrameMeta(meta)
+            }
             ev::LIVE_START => ClientEvent::LiveStart(d(kind, data)?),
             ev::LIVE_STOP => ClientEvent::LiveStop(d(kind, data)?),
             ev::AX_RESULT => ClientEvent::AxResult(d(kind, data)?),

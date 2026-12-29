@@ -75,6 +75,16 @@ import Testing
         #expect(Set(defs.values.compactMap { $0["x-swift"] as? String }) == Set(Self.decoders.keys))
     }
 
+    @Test func inspectIdentifierRequiresARegionAndPositiveUInt32() throws {
+        let decoder = JSONDecoder()
+        for invalid in ["0", "null", "-1", "true", "4294967296"] {
+            let json = #"{"max_edge":1280,"region":[10,10,100,100],"inspect_id":\#(invalid)}"#
+            #expect(throws: DecodingError.self) { try decoder.decode(FrameRequest.self, from: Data(json.utf8)) }
+        }
+        let full = #"{"max_edge":1280,"inspect_id":21}"#
+        #expect(throws: DecodingError.self) { try decoder.decode(FrameRequest.self, from: Data(full.utf8)) }
+    }
+
     @Test func clientPayloadsEncodeOnlySpecKeys() throws {
         let defs = try Self.defs()
         func keys(_ value: some Encodable) throws -> Set<String> {
@@ -96,9 +106,9 @@ import Testing
         let meta = FrameMeta(seq: 1, width: 2, height: 3, display: 1, scale: 2, changedRect: [], region: [0, 0, 1, 1], windows: 1,
                              captured: 0.5, tileGrid: "AAAA", tileDiffRatio: 0.03125, tileRGBDiffRatio: 0.046875,
                              diffTiles: [[34, 142, 210, 14, 36]], diffTileOverflow: false,
-                             cropRegion: [121.0, 383.5, 589.5, 325.9])
+                             cropRegion: [121.0, 383.5, 589.5, 325.9], inspectID: 21)
         #expect(try keys(meta).isSubset(of: known("FrameMeta")))
-        let req = FrameRequest(max_edge: 1280, region: [120, 380, 560, 340])
+        let req = FrameRequest(max_edge: 1280, region: [120, 380, 560, 340], inspectID: 21)
         #expect(try keys(req).isSubset(of: known("FrameRequest")))
         let el = AXElementInfo(role: "AXButton", title: "Go", x: 1, y: 2, w: 3, h: 4, n: 1, enabled: false,
                                help: "Go there", ancestor: "Toolbar", dialog: "Delete it?")

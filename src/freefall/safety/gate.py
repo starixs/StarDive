@@ -200,9 +200,26 @@ _REMOTE_SCRIPT = (
     rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
     rf"|{_INTERP_RUNS}"
 )
+# `rm -r -f` and `rm --recursive --force` delete recursively and without
+# prompting just like `rm -rf`; read the separate option words the same way so
+# the deny does not depend on the flags sharing one token or short spelling.
+# Before the recursive option, skip only option words that cannot be it
+# (possessively, so an adversarial option chain stays linear); after it, skip
+# only words that cannot be the force option. The reversed order is the second
+# branch. `--` ends the options, so `rm -r -- -f` is not a force delete.
+_RM_RECURSIVE = r"(?:-[A-Za-z]*r[A-Za-z]*|--recursive)"
+_RM_FORCE = r"(?:-[A-Za-z]*f[A-Za-z]*|--force)"
+_RM_BEFORE_RECURSIVE = r"(?:-(?![A-Za-z]*r)[A-Za-z]+|--(?!recursive\b)[A-Za-z][A-Za-z-]*)"
+_RM_BEFORE_FORCE = r"(?:-(?![A-Za-z]*f)[A-Za-z]+|--(?!force\b)[A-Za-z][A-Za-z-]*)"
+_RM_SEPARATED_RECURSIVE_FORCE = (
+    rf"\brm\s+(?:{_RM_BEFORE_RECURSIVE}\s+)*+{_RM_RECURSIVE}\s+"
+    rf"(?:{_RM_BEFORE_FORCE}\s+)*+{_RM_FORCE}\b"
+    rf"|\brm\s+(?:{_RM_BEFORE_FORCE}\s+)*+{_RM_FORCE}\s+"
+    rf"(?:{_RM_BEFORE_RECURSIVE}\s+)*+{_RM_RECURSIVE}\b"
+)
 DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
-    rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
+    rf"{_RM_SEPARATED_RECURSIVE_FORCE}|{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
     re.I | re.M,
 )
 # Match command positions (including shell wrappers and pipelines) instead
