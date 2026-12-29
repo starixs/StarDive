@@ -1,14 +1,14 @@
 # StarDive Brain↔Client Contract Specification
 
 > Baseline: `origin/main` @ `2ad94b32` (post single-screen-only `#801`–`#806`).
-> Wire schema: `protocol/freefall-protocol.v1.json` (v1).
-> Executable fixtures: `protocol/client-contract/*.json`.
+> Wire schema: [`protocol/freefall-protocol.v1.json`](../../protocol/freefall-protocol.v1.json) (v1).
+> Executable fixtures: [`protocol/client-contract/`](../../protocol/client-contract/README.md).
 
 ---
 
 ## 1. Architectural Invariants & Golden Rules
 
-### 1.1 Dual Native Clients, One Contract (`decisions/dual-client-contract-parity.json`)
+### 1.1 Dual Native Clients, One Contract
 
 StarDive maintains two native desktop clients against one shared Python brain:
 
@@ -27,10 +27,10 @@ Source files are **not** ported line-by-line across Swift and Rust. Parity is de
 - **Clients execute and report facts**: A native client validates local safety gates, dispatches OS/accessibility actions, and reports objective facts in `observed` (channel `via`, posted event count `posted`, coordinates, readback status).
 - **Policy belongs to the brain**:
   - **Retries & task termination**: Clients must not abort tasks over heuristic policy checks (e.g., disabled button state in foreground Drive, multi-window `open` ambiguity, slow app foregrounding, or 1 px cursor jitter).
-  - **Single token budget (`decisions/single-token-budget-limit.json`)**: Long-running task termination is governed solely by the brain's configurable per-task token budget (default `250,000`; options `250k / 500k / 1M / unlimited`, plus objective stall circuit-breakers). Clients enforce **zero** task-level wall-clock timeouts (only transport-level connect and `live.start` ack timeouts).
-  - **Terminal-only frontend feedback (`decisions/terminal-only-frontend-feedback.json`)**: Clients never invent or rewrite user-facing error prose via substring matching. User-facing Corner Answer alerts appear **if and only if** the task stopped because of the error; non-terminal step errors or automatic retries stay silent on the Island/Corner Answer and are recorded only in logs, task history, and diagnostics.
+  - **Single token budget**: Long-running task termination is governed solely by the brain's configurable per-task token budget (default `250,000`; options `250k / 500k / 1M / unlimited`, plus objective stall circuit-breakers). Clients enforce **zero** task-level wall-clock timeouts (only transport-level connect and `live.start` ack timeouts).
+  - **Terminal-only frontend feedback**: Clients never invent or rewrite user-facing error prose via substring matching. User-facing Corner Answer alerts appear **if and only if** the task stopped because of the error; non-terminal step errors or automatic retries stay silent on the Island/Corner Answer and are recorded only in logs, task history, and diagnostics.
 
-### 1.3 Single-Screen-Only Isolation (`decisions/single-screen-only.json`, `#801`–`#806`)
+### 1.3 Single-Screen-Only Isolation (`#801`–`#806`)
 
 - **At most one shared display**: `session.create.displays` contains at most 1 selected display (`maxItems: 1`). Linked multi-display mosaics (`display_segments`, `live.shared-displays`, `screen.segments.v1`, read-only reference displays) do not exist.
 - **No single-app / single-window capture**: `capture="app"`, `target_app`, `ax.elements`, `input.single_window`, `input.private_click`, and `input.bound_type` are permanently removed and rejected by `freefall-protocol.v1.json`.
@@ -54,31 +54,39 @@ A client **must never** emit both `computer.input.nack` and a `CommandResult` (s
 
 1. **Mandatory `observed.via`**: Every `CommandResult` (`ok: true` and `ok: false`) must include `observed.via` from the canonical channel set:
    `none`, `noop`, `overlay`, `hid-events`, `pid-events`, `ax-press`, `ax-focus`, `ax-insert`, `ax-value`, `ax-confirm`, `ax-select-all`, `ax-read`, `workspace`, `clipboard`.
-2. **Zero Delivery (`not_executed`)**: When **zero** OS or accessibility events were dispatched, the failure receipt **must** carry:
-   ```json
-   {
-     "cmd_id": "c_0001",
-     "ok": false,
-     "at": 12.34,
-     "error": "<canonical_code>",
-     "observed": { "via": "none", "posted": "0" }
-   }
-   ```
-   Proving zero delivery allows the brain fast-lane (`qwen_direct`) and `WireSink` to replan on fresh frames (`stale_target` / `stale_context`) without locking the command into the mutating replay lock (`effect_unknown`).
-3. **Partial Delivery**: When $\ge 1$ OS/AX events were posted before failure or target loss, `ok: false` reports the actual channel in `observed.via`, the count of posted events in `observed.posted` (`"<N>"` or `"unknown"`), and `at` equal to the session clock instant right before the first posted OS event (or mouse-up instant for `drag`).
-4. **Collateral Queue Flush (`R-RCPT-08`)**: When a direct-review action fails, returns `effect_unknown`, or a close/quit chord fails, remaining queued commands in the batch are aborted without dispatch and reported individually as `stale_target` with `observed: {"via": "none", "posted": "0"}`.
+2. **Zero Delivery (`not_executed`, `R-RCPT-02..03`)**:
+   - For non-confirm refusals where **zero** OS or accessibility events were dispatched, zero delivery (`not_executed`) is proven by `observed.via == "none"` with `observed.posted` either `"0"` or omitted (never non-zero). The macOS client emits `{"via": "none"}` on non-confirm zero-delivery failures while the Rust client emits `{"via": "none", "posted": "0"}`; Python `WireSink` treats both identically as `not_executed = True`.
+   - **`local_ax_guard_confirm` exception (`R-RCPT-09`)**: A Gate 4 confirmation handoff receipt **must** include explicit `"posted": "0"` alongside `confirm_token` and `confirm_summary`:
+     ```json
+     {
+       "cmd_id": "c_0001",
+       "ok": false,
+       "at": 12.34,
+       "error": "local_ax_guard_confirm",
+       "observed": {
+         "via": "none",
+         "posted": "0",
+         "confirm_token": "cfm_0123456789abcdef",
+         "confirm_summary": "Delete item"
+       }
+     }
+     ```
+     A `local_ax_guard_confirm` receipt omitting `"posted": "0"` is never trusted as unexecuted.
+   - Proving zero delivery allows the brain fast-lane (`qwen_direct`) and `WireSink` to replan on fresh frames (`stale_target` / `stale_context`) without locking the command into the mutating replay lock (`effect_unknown`).
+3. **Partial Delivery (`R-RCPT-04..05`)**: When $\ge 1$ OS/AX events were posted before failure or target loss, `ok: false` reports the actual channel in `observed.via`, the count of posted events in `observed.posted` (`"<N>"` or `"unknown"`), and `at` equal to the session clock instant right before the first posted OS event (or mouse-up instant for `drag`).
+4. **Collateral Queue Flush (`R-RCPT-08`)**: When a direct-review action fails, returns `effect_unknown`, or a close/quit chord fails, remaining queued commands in the batch are aborted without dispatch and reported individually as `stale_target` with zero-delivery `observed` (`via: "none"`, with `posted` omitted or `"0"`).
 5. **Privacy & Fact Hygiene (`R-RCPT-06`)**: `observed` contains only structural facts (strings, plus `text_caret` where permitted by schema). Raw control text values (`value`) and localized human sentences never cross the wire in `observed` or `error`.
 
 ### 2.3 Canonical Error Code Catalog (`R-ERR-01..13`)
 
-Wire `error` strings follow `<code>` or `<code>: <ascii_detail>`, where `<code>` is a stable `snake_case` identifier listed in [`error_codes.json`](file:///Users/chiwu/code/dive/client-contract-fixtures/protocol/client-contract/error_codes.json). The brain branches solely on `<code>` (`seed_trace.error_code`).
+Wire `error` strings follow `<code>` or `<code>: <ascii_detail>`, where `<code>` is a stable `snake_case` identifier listed in [`error_codes.json`](../../protocol/client-contract/error_codes.json). The brain branches solely on `<code>` (`seed_trace.error_code`).
 
 | Category | Canonical Code(s) | Delivery | Contract Rule |
 |---|---|---|---|
 | Gate 1 temporal / epoch / cooldown | `stale_context` | Zero | `effective_ts < last_interrupt_ts`, `epoch < min_accepted_epoch`, invalid timestamp/epoch, physical takeover cooldown (`0.45 s`), or cancelled `wait`. |
 | Gate 2 read-only & mode | `readonly_mode`, `read_only_display`, `mode_unavailable` | Zero | `readonly_mode` blocks mutating + `move`/`release`. Stopped session or `cmd.mode != session.mode` returns `mode_unavailable` (never `bad_command`). |
 | Gate 3 & frame / target freshness | `stale_target` | Zero (usual) | Local `64×64` ROI mutated, `1500 ms` frame age mutated, explicit `frame_seq` evicted from ring, display/surface changed, `confirm_token` mismatch/expiry, or `secure_input_active`. |
-| Gate 4 confirmation handoff | `local_ax_guard_confirm`, `local_ax_guard_cancelled`, `local_ax_guard_timeout` | Zero (`posted: "0"`) | `local_ax_guard_confirm` includes single-use `confirm_token` and `confirm_summary`. Token never persisted to disk logs. |
+| Gate 4 confirmation handoff | `local_ax_guard_confirm`, `local_ax_guard_cancelled`, `local_ax_guard_timeout` | Zero (`posted: "0"`) | `local_ax_guard_confirm` includes explicit `"posted": "0"`, single-use `confirm_token`, and `confirm_summary`. Token never persisted to disk logs. |
 | Frame mapping | `no_frame_mapping` | Zero | Coordinate or element command lacks any frame mapping. **Pure keyboard commands (`press`, `type`, `hold`, `release`) do not require `frame_seq`**; an explicit evicted `frame_seq` returns `stale_target`. |
 | Scope & target binding | `off_target_window`, `off_target_app`, `off_target_element`, `no_target_app`, `target_not_front`, `target_changed`, `opened_app_not_at_target` | Zero (`target_changed` partial when mid-type) | Shared display boundary, Background target binding, or element ownership checks. Foreground Drive pixel clicks never fail for child-HWND hover shifts or `0 px` landing checks. |
 | AX / element verification | `element_disabled`, `ax_focus_failed`, `focus_unverified`, `selection_unverified`, `replacement_unverified`, `insertion_unverified`, `press_unverified` | Zero or Partial | **`element_disabled` applies only to AX/UIA action paths** (element commands, Background AX click/insert). Foreground Drive pixel clicks post HID normally (`R-ERR-05..06`). |
@@ -100,12 +108,12 @@ Wire `error` strings follow `<code>` or `<code>: <ascii_detail>`, where `<code>`
 
 ### 3.2 Key Normalization & Chords (`R-CMD-07..12`, `R-CMD-16..18`)
 
-Shared test cases live in [`keys_cases.json`](file:///Users/chiwu/code/dive/client-contract-fixtures/protocol/client-contract/keys_cases.json).
+Shared test cases live in [`keys_cases.json`](../../protocol/client-contract/keys_cases.json).
 
 1. **Delete vs ForwardDelete Invariant (`R-CMD-09`)**:
    - `delete`, `backspace`, and `bksp` normalize to `"delete"` (**Backspace**: macOS virtual keycode `51`, Windows `VK_BACK 0x08`).
    - `forwarddelete` and `del` normalize to `"forwarddelete"` (**Forward Delete**: macOS virtual keycode `117`, Windows `VK_DELETE 0x2E`).
-   - Normalization is platform-independent and **must never** vary with the Python brain's host `sys.platform`.
+   - Wire key normalization is governed by the target session contract, not by the brain's host `sys.platform`.
 2. **Canonical Modifiers & Aliases (`R-CMD-08..11`)**:
    - `command`, `meta`, `super`, `win`, `⌘` → `"cmd"` (literal ⌘ on macOS, literal Win key on Windows; clients never swap `cmd` ↔ `control`).
    - `ctrl`, `ctl`, `⌃` → `"control"`; `alt`, `opt`, `⌥` → `"option"`; `⇧` → `"shift"`.
@@ -119,7 +127,7 @@ Shared test cases live in [`keys_cases.json`](file:///Users/chiwu/code/dive/clie
 
 ### 3.3 Event Planning & `platform_params.json` (`R-PLAN-01..11`)
 
-OS-neutral event planning rules are identical across clients; approved OS-level timing adaptations are declared in [`platform_params.json`](file:///Users/chiwu/code/dive/client-contract-fixtures/protocol/client-contract/platform_params.json):
+OS-neutral event planning rules are identical across clients; approved OS-level timing adaptations are declared in [`platform_params.json`](../../protocol/client-contract/platform_params.json):
 
 - **Pixel Mapping (`R-PLAN-09`)**: Frame pixel `(px, py)` maps to pixel center `(region.x + (px + 0.5) * sx, region.y + (py + 0.5) * sy)`.
 - **Click & Double (`R-PLAN-01..02`)**: `mouse_move(x, y)`, followed by `(mouse_down, mouse_up) × count`.
@@ -134,7 +142,7 @@ OS-neutral event planning rules are identical across clients; approved OS-level 
 
 ### 4.1 Five-Gate `FinalReviewGate` (`R-G1`, `R-G2`, `R-G3`, `R-G4`)
 
-Every action passes five sequential pure-memory gates right before OS dispatch (shared test cases in [`gate1_cases.json`](file:///Users/chiwu/code/dive/client-contract-fixtures/protocol/client-contract/gate1_cases.json)):
+Every action passes five sequential pure-memory gates right before OS dispatch (shared test cases in [`gate1_cases.json`](../../protocol/client-contract/gate1_cases.json)):
 
 1. **Gate 1 — Temporal, Epoch & Cooldown Fence (`R-G1-01..07`)**:
    - `effective_ts = min(frame_ts, captured_ts)` when both are non-negative (`captured_ts` alone applies whenever `last_interrupt_ts > 0`). Non-finite or negative `frame_ts` fails closed (`stale_context: invalid_frame_ts`).
@@ -155,7 +163,7 @@ Every action passes five sequential pure-memory gates right before OS dispatch (
    - Evaluates native AX/UIA control metadata (`role`, `title`, `label`, `value`, `dialog`, `default_button`) within budget ($\le 50\text{ ms}$ normal, $\le 200\text{ ms}$ sensitive/post-approval) against the high-risk lexicon (payment, trading, deletion, account/power), safe compound exclusions, destructive delete chords, unconditional `Cmd/Ctrl+Return`, and Return/Space focus submission.
    - AX timeout/unavailability fails closed (`local_ax_guard_timeout` / `local_ax_guard_cancelled`) when `sensitive_intent == true` or a high-risk dialog was seen within `0.75 s`.
    - **Handoff Lifecycle**: When `confirm_handoff == true` and no `confirm_token` is attached (in both official and open-source self-compiled builds, independent of `owner_token`), a high-risk match mints a single-use `cfm_<hex>` token (`TTL <= 300 s`) and returns `local_ax_guard_confirm` with `observed: {"via": "none", "posted": "0", "confirm_token": ..., "confirm_summary": ...}`.
-   - **Token Retry**: Consumed on first use; requires `<= 300 s`, identical mode & shared display, matching command (pointer: same verb and start/drop within `<= 2.5 px`; keyboard: identical line; `confirm_handoff: true` allowed on retry), unchanged recipient process identity, matching AX snapshot (or no newly exposed risk if originally unresolved), and zero physical takeover since token issuance. Mismatches return `stale_target` with zero delivery.
+   - **Token Retry**: The brain strips/omits `confirm_handoff` when resubmitting with `confirm_token`, and clients must accept the retry whether `confirm_handoff` is omitted or echoed—consuming the single-use challenge once and **never** re-entering `local_ax_guard_confirm` to mint a second token or re-prompt. Validation requires `<= 300 s`, identical mode & shared display, matching command (pointer: same verb and start/drop within `<= 2.5 px`; keyboard: identical line), unchanged recipient process identity, matching AX snapshot (or no newly exposed risk if originally unresolved), and zero physical takeover since token issuance. Mismatches return `stale_target` with zero delivery.
 5. **Gate 5 — `wait` Elapsed Credit (`FinalReviewGate.deductWaitCredit`)**:
    - Deducts `round(elapsed_credit_ms)` from `wait_ms`, clamped to `[0, wait_ms]`.
 
@@ -166,7 +174,7 @@ Every action passes five sequential pure-memory gates right before OS dispatch (
 
 ### 4.3 Physical Takeover & `InputArbiter` (`R-TAKE-01..23`)
 
-Shared test cases live in [`arbiter_cases.json`](file:///Users/chiwu/code/dive/client-contract-fixtures/protocol/client-contract/arbiter_cases.json).
+Shared test cases live in [`arbiter_cases.json`](../../protocol/client-contract/arbiter_cases.json).
 
 - **Self-Event & Noise Filtering**: Events carrying `StarDive.eventTag` (`0x05C7_D1FE`) and untagged `flagsChanged` events that do not change modifier state are ignored (`ignore`).
 - **Double-Esc Kill Switch (`R-TAKE-04`)**: Two `Escape` key-downs within `1.0 s` (`0 <= dt <= 1.0`) return `killAll` regardless of mode or `agentBusy`, emitting `computer.input.nack{scope: "escape"}`, releasing held inputs, clearing annotations, and resetting the double-Esc pair state.
@@ -195,25 +203,25 @@ Shared test cases live in [`arbiter_cases.json`](file:///Users/chiwu/code/dive/c
 ### 5.2 `client.state` & Frame Pacing (`R-STATE-01..08`, `R-TIME-01..10`)
 
 - **`client.state` Fields**: Fixed to `{held, frontmost_app, frontmost_bundle, pointer, ax_focus, frames_held, frames_held_since}`. On the shared single screen, `frontmost_app` reports the active app name; `frontmost_bundle` is populated when keyboard input routes to that app; `ax_focus` is refreshed asynchronously so post-command reads after `FOCUS_REPORT_LAG_S = 1.2 s` reflect the settled focus.
-- **Frame Pacing & Backpressure**:
+- **Frame Pacing & Media Backpressure**:
   - Cruise minimum interval `250 ms`; post-action verification minimum interval `60 ms` across a `3.5 s` verification window, with a `150 ms` quiet confirmation frame when the screen stays static after an action.
   - Verification boundary arms **only** on real posted actions (`via ∉ {"none", "noop", "overlay"}`).
-  - Media backpressure caps at `16` video frames and `64` audio chunks; saturated video queues drop the **oldest** frame (paired with its `media.frame.meta`) so the brain always sees the freshest screen.
+  - Media transport enforces bounded `16`-video / `64`-audio capacity that never blocks control messages, never orphans `media.frame.meta` from its binary JPEG payload, and preserves tile-diff baseline integrity—whether implemented via a drop-oldest paired `(frame, meta)` queue (as in Rust `PrioritizedTransport`) or drop-incoming with paired `meta` suppression and full-frame baseline reset (`needsFullFrameBaseline`, as in macOS `BrainConnection`).
 
 ### 5.3 Product UX Invariants (`R-PROD-01..19`)
 
-- **Verbal Confirmation Approval (`R-PROD-12`)**: High-risk confirmation cards can only be **approved by voice** in Live dialogue; pointer click on the card can only **reject**, and hovering pauses the countdown.
+- **Verbal Confirmation UX (`R-PROD-12`)**: High-risk confirmation prompts display as read-only text in the top-right Corner Answer while the user approves or declines verbally through the black Agent Island (or cancels via Esc). There is **no** interactive confirmation card, **no** approve/reject click buttons, and **no** visible or hover-paused countdown.
 - **Unified History & Global Memory (`R-PROD-06..08`)**: Task history and memory persistence (`MemoryPolicy.remembers`: memory enabled, non-first-run, user-initiated, `done`, not awaiting input) are driven solely by brain `task.updated` events across both text and Live voice tasks, stored in a single global store (`~/.stardive/memory.json`), never sharded per model provider.
-- **Non-Blocking Settings & Corner Answer (`R-PROD-05`, `R-PROD-13..16`)**: Settings (memory, app notes, voiceprint, billing, sign-out) remain editable while Live is standing by or running. Corner Answer tracks stream revisions so new replies with identical text still appear after dismissal, and `problem` cards never auto-collapse.
+- **Non-Blocking Settings & Corner Answer (`R-PROD-05`, `R-PROD-13..16`)**: Settings (memory, app notes, voiceprint, billing, sign-out) remain editable while Live is standing by or running. Corner Answer tracks stream revisions so new replies with identical text still appear after dismissal, and `problem` notices never auto-collapse.
 
 ---
 
 ## 6. Shared Fixture Suite & `pending_*.json` Discipline
 
-Executable cross-platform contract fixtures live under [`protocol/client-contract/`](file:///Users/chiwu/code/dive/client-contract-fixtures/protocol/client-contract/README.md) and are verified by three runners:
+Executable cross-platform contract fixtures live under [`protocol/client-contract/`](../../protocol/client-contract/README.md) and are verified by three runners:
 
-- **Python**: [`tests/test_client_contract.py`](file:///Users/chiwu/code/dive/client-contract-fixtures/tests/test_client_contract.py)
-- **Swift**: [`app/Tests/FreefallCoreTests/ClientContractTests.swift`](file:///Users/chiwu/code/dive/client-contract-fixtures/app/Tests/FreefallCoreTests/ClientContractTests.swift)
-- **Rust**: [`clients/core/tests/client_contract.rs`](file:///Users/chiwu/code/dive/client-contract-fixtures/clients/core/tests/client_contract.rs)
+- **Python**: [`tests/test_client_contract.py`](../../tests/test_client_contract.py) (tracked by [`pending_python.json`](../../protocol/client-contract/pending_python.json))
+- **Swift**: [`app/Tests/FreefallCoreTests/ClientContractTests.swift`](../../app/Tests/FreefallCoreTests/ClientContractTests.swift) (tracked by [`pending_swift.json`](../../protocol/client-contract/pending_swift.json))
+- **Rust**: [`clients/core/tests/client_contract.rs`](../../clients/core/tests/client_contract.rs) (tracked by [`pending_rust.json`](../../protocol/client-contract/pending_rust.json))
 
-Any baseline divergence on `2ad94b32` is explicitly tracked in `pending_swift.json` or `pending_rust.json`. Unlisted divergences fail immediately, and listed pending cases **must still differ**—as soon as a client fix lands, the runner fails until the stale pending entry is removed.
+Any baseline divergence on `2ad94b32` is explicitly tracked in `pending_python.json`, `pending_swift.json`, or `pending_rust.json`. Unlisted divergences fail immediately, and listed pending cases **must still differ**—as soon as a fix lands, the runner fails until the stale pending entry is removed.

@@ -129,6 +129,30 @@ struct ClientContractTests {
         let expect_combo: [String]?
     }
 
+    private struct ErrorCodesFile: Decodable {
+        let schema: Int
+        let description: String
+        let codes: [ErrorCodeEntry]
+        let rust_client_probes: [ClientReceiptProbe]
+    }
+
+    private struct ErrorCodeEntry: Decodable {
+        let code: String
+        let origin: String
+        let delivery: String
+        let in_seed_trace_errors: Bool
+        let in_protocol_x_client_errors: Bool
+        let requires_confirm_token: Bool
+        let summary: String
+    }
+
+    private struct ClientReceiptProbe: Decodable {
+        let id: String
+        let rule: String
+        let setup_cmd: WireCommand?
+        let cmd: WireCommand
+    }
+
     private struct PlatformParamsFile: Decodable {
         struct SharedInvariants: Decodable {
             let max_type_chars: Int
@@ -190,13 +214,16 @@ struct ClientContractTests {
 
     // MARK: - Helpers
 
-    private static var contractDir: URL {
+    private static var repoRoot: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("protocol/client-contract")
+    }
+
+    private static var contractDir: URL {
+        repoRoot.appendingPathComponent("protocol/client-contract")
     }
 
     private static func load<T: Decodable>(_ filename: String, as type: T.Type = T.self) throws -> T {
@@ -400,15 +427,22 @@ struct ClientContractTests {
             if actual != c.expect_key {
                 return "Keys.normalize(\(c.input.debugDescription)) expected \(String(describing: c.expect_key)), got \(String(describing: actual))"
             }
-            let parsed = CommandParser.parse("press \(c.input)")
-            let cmdKey: String?
-            if case .command(.press(let keys)) = parsed?.result, keys.count == 1 {
-                cmdKey = keys[0]
-            } else {
-                cmdKey = nil
-            }
-            if cmdKey != c.expect_key {
-                return "CommandParser.parse(\"press \(c.input)\") expected \(String(describing: c.expect_key)), got \(String(describing: cmdKey))"
+            for verb in ["press", "hold", "release"] {
+                let parsed = CommandParser.parse("\(verb) \(c.input)")
+                let cmdKey: String?
+                switch (verb, parsed?.result) {
+                case ("press", .command(.press(let keys))) where keys.count == 1:
+                    cmdKey = keys[0]
+                case ("hold", .command(.hold(let key))):
+                    cmdKey = key
+                case ("release", .command(.release(let key))):
+                    cmdKey = key
+                default:
+                    cmdKey = nil
+                }
+                if cmdKey != c.expect_key {
+                    return "CommandParser.parse(\"\(verb) \(c.input)\") expected \(String(describing: c.expect_key)), got \(String(describing: cmdKey))"
+                }
             }
             return nil
         case "combo":
@@ -440,15 +474,43 @@ struct ClientContractTests {
         let gate1File: Gate1File = try Self.load("gate1_cases.json")
         let arbiterFile: ArbiterFile = try Self.load("arbiter_cases.json")
         let keysFile: KeysFile = try Self.load("keys_cases.json")
+        let errorCodesFile: ErrorCodesFile = try Self.load("error_codes.json")
         let paramsFile: PlatformParamsFile = try Self.load("platform_params.json")
 
         #expect(gate1File.schema == 1 && !gate1File.description.isEmpty)
         #expect(arbiterFile.schema == 1 && !arbiterFile.description.isEmpty)
         #expect(keysFile.schema == 1 && !keysFile.description.isEmpty)
+        #expect(errorCodesFile.schema == 1 && !errorCodesFile.description.isEmpty)
         #expect(paramsFile.schema == 1 && !paramsFile.description.isEmpty)
         #expect(gate1File.cases.count >= 12)
         #expect(arbiterFile.cases.count >= 10)
         #expect(keysFile.cases.count >= 20)
+
+        let specURL = Self.repoRoot.appendingPathComponent("protocol/freefall-protocol.v1.json")
+        let specObj = try JSONSerialization.jsonObject(with: Data(contentsOf: specURL)) as? [String: Any]
+        let specClientErrors = Set(specObj?["x-client-errors"] as? [String] ?? [])
+        #expect(!specClientErrors.isEmpty)
+
+        var seenCodes: Set<String> = []
+        var catalogXClientErrors: Set<String> = []
+        for entry in errorCodesFile.codes {
+            let validCode = !entry.code.isEmpty && entry.code.unicodeScalars.allSatisfy {
+                ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57) || $0 == "_"
+            }
+            #expect(validCode, "Non-canonical error code: \(entry.code)")
+            #expect(seenCodes.insert(entry.code).inserted, "Duplicate error code: \(entry.code)")
+            #expect(["client", "brain", "shared"].contains(entry.origin))
+            #expect(["zero", "partial_or_posted", "zero_or_partial", "brain_internal"].contains(entry.delivery))
+            #expect(entry.requires_confirm_token == (entry.code == "local_ax_guard_confirm"))
+            #expect(!entry.summary.isEmpty && entry.summary.unicodeScalars.allSatisfy(\.isASCII))
+            if entry.in_protocol_x_client_errors {
+                catalogXClientErrors.insert(entry.code)
+            }
+        }
+        #expect(catalogXClientErrors == specClientErrors)
+        for probe in errorCodesFile.rust_client_probes {
+            #expect(!probe.id.isEmpty && !probe.rule.isEmpty && !probe.cmd.cmd_id.isEmpty)
+        }
 
         let inv = paramsFile.shared_invariants
         #expect(CommandParser.maxTypeChars == inv.max_type_chars)
@@ -477,7 +539,7 @@ struct ClientContractTests {
         #expect(tracker.unlistedDivergences.isEmpty, "Unlisted Swift contract divergences:\n\(tracker.unlistedDivergences.joined(separator: "\n"))")
     }
 
-    @Test("PendingTracker catches both unlisted divergences and resolved stale pending entries")
+    @Test("PendingTracker catches unrecorded ghost IDs, unlisted divergences, and resolved stale pending entries")
     func pendingTrackerEnforcesBidirectionalDiscipline() throws {
         let syntheticPending = PendingFile(
             schema: 1,
@@ -485,6 +547,7 @@ struct ClientContractTests {
             cases: [
                 PendingEntry(suite: "keys_cases", id: "case_still_diverging", rule: "R-CMD-07", reason: "still broken"),
                 PendingEntry(suite: "keys_cases", id: "case_now_fixed", rule: "R-CMD-09", reason: "already fixed"),
+                PendingEntry(suite: "keys_cases", id: "ghost_case", rule: "R-CMD-07", reason: "never evaluated"),
             ]
         )
         var tracker = try PendingTracker(pending: syntheticPending, allowedSuites: ["keys_cases"])
@@ -493,7 +556,7 @@ struct ClientContractTests {
         tracker.record(suite: "keys_cases", id: "case_now_fixed", mismatch: nil)
         tracker.record(suite: "keys_cases", id: "case_unlisted_bug", mismatch: "unexpected nil")
 
-        #expect(tracker.unknownPendingKeys().isEmpty)
+        #expect(tracker.unknownPendingKeys() == [CaseKey(suite: "keys_cases", id: "ghost_case")])
         #expect(tracker.stalePendingEntries.count == 1)
         #expect(tracker.stalePendingEntries[0].contains("case_now_fixed"))
         #expect(tracker.unlistedDivergences.count == 1)

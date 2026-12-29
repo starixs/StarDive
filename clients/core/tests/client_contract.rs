@@ -530,23 +530,27 @@ fn evaluate_arbiter_case(c: &ArbiterCase) -> Option<String> {
 
 fn evaluate_keys_case(c: &KeysCase) -> Option<String> {
     assert!(!c.rule.is_empty());
-    let parsed = lines::parse(&format!("press {}", c.input));
     match c.kind.as_str() {
         "normalize" => {
-            let actual = match parsed {
-                Ok(Line::Press { keys }) if keys.len() == 1 => Some(keys[0].clone()),
-                _ => None,
-            };
-            if actual != c.expect_key {
-                return Some(format!(
-                    "lines::parse(\"press {}\") expected {:?}, got {:?}",
-                    c.input, c.expect_key, actual
-                ));
+            for verb in ["press", "hold", "release"] {
+                let parsed = lines::parse(&format!("{verb} {}", c.input));
+                let actual = match (verb, parsed) {
+                    ("press", Ok(Line::Press { keys })) if keys.len() == 1 => Some(keys[0].clone()),
+                    ("hold", Ok(Line::Hold { key })) => Some(key),
+                    ("release", Ok(Line::Release { key })) => Some(key),
+                    _ => None,
+                };
+                if actual != c.expect_key {
+                    return Some(format!(
+                        "lines::parse(\"{verb} {}\") expected {:?}, got {:?}",
+                        c.input, c.expect_key, actual
+                    ));
+                }
             }
             None
         }
         "combo" => {
-            let actual = match parsed {
+            let actual = match lines::parse(&format!("press {}", c.input)) {
                 Ok(Line::Press { keys }) => Some(keys),
                 _ => None,
             };
@@ -762,6 +766,12 @@ fn pending_tracker_enforces_bidirectional_discipline() {
                 rule: "R-CMD-09".into(),
                 reason: "already fixed".into(),
             },
+            PendingEntry {
+                suite: "keys_cases".into(),
+                id: "ghost_case".into(),
+                rule: "R-CMD-07".into(),
+                reason: "never evaluated".into(),
+            },
         ],
     };
     let mut tracker = PendingTracker::new(synthetic, &["keys_cases"]);
@@ -770,7 +780,8 @@ fn pending_tracker_enforces_bidirectional_discipline() {
     tracker.record("keys_cases", "now_fixed", None);
     tracker.record("keys_cases", "unlisted_bug", Some("unexpected None".into()));
 
-    assert!(tracker.unknown_keys().is_empty());
+    let expected_ghost = vec![("keys_cases".into(), "ghost_case".into())];
+    assert_eq!(tracker.unknown_keys(), expected_ghost);
     assert_eq!(tracker.stale_pending.len(), 1);
     assert!(tracker.stale_pending[0].contains("now_fixed"));
     assert_eq!(tracker.unlisted_divergences.len(), 1);
