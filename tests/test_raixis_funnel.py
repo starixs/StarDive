@@ -152,6 +152,12 @@ def test_windows_bridge_funnel_waits_for_completion_and_deduplicates(tmp_path, m
 
     monkeypatch.setattr(raixis_auth, "report_activation_funnel", slow_report)
 
+    monkeypatch.setenv("STARDIVE_EDITION", "opensource")
+    with pytest.raises(bridge.Failure, match="开源自编译版"):
+        bridge.run(req)
+    assert calls == []
+
+    monkeypatch.setenv("STARDIVE_EDITION", "official")
     res1 = bridge.run(req)
     assert res1 == {"ok": True, "stage": "share_selected", "reported": True}
     assert calls == [("share_selected", "drive")]
