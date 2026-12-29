@@ -220,8 +220,11 @@ def test_windows_ws_20ms_fastbrain_wires_audio_gate_speaker_lock_and_decouples_w
         assert isinstance(b.gate, WireGate)
         assert b.gate.direct is False
 
-        # Advertising seed.direct enables direct_live_client + WireGate(direct=True) on Windows too.
+        # Advertising seed.direct without input.local_confirm (while confirmations=True) stays non-direct;
+        # pairing seed.direct + input.local_confirm enables direct_live_client + WireGate(direct=True).
         s.capabilities.add("seed.direct")
+        assert s.direct_live_client is False
+        s.capabilities.add("input.local_confirm")
         assert s.direct_live_client is True
         b_direct = s.brain(planning=False, live_step=1)
         assert isinstance(b_direct.gate, WireGate)

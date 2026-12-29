@@ -1342,6 +1342,10 @@ class WireSink(Executor):
             step.record_command(item, None)
         handoff = (
             _local_review_enabled(s)
+            and (
+                bool(step and step.confirm_handoff)
+                or (step is None and action is None and getattr(s, "live", None) is None)
+            )
             and cmd.verb in {"click", "double", "press", "hold", "type"}
             and not item.get("readonly_mode")
             and not item.get("confirm_token")
@@ -1450,7 +1454,7 @@ class WireSink(Executor):
                 and observed.get("text_target") == "bound"
             ):
                 step.text_target = item["cmd_id"]
-            elif step.after_click and s.direct_live_client:
+            elif step.after_click and s.direct_live_client and resolve_platform(s.platform) == "macos":
                 # Only a bound background type can carry after_click. Keep no field contents.
                 step.text_verified = _bound_text_verified(observed, cmd.args["text"])
             elif (

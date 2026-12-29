@@ -2203,7 +2203,17 @@ class Session:
 
     @property
     def direct_live_client(self) -> bool:
-        return bool(self.owner and "seed.direct" in self.capabilities)
+        if not (self.owner and "seed.direct" in self.capabilities):
+            return False
+        if "input.local_confirm" in self.capabilities or (
+            self.platform is not None and resolve_platform(self.platform) == "windows"
+        ):
+            return (
+                bool(self.owner_proof)
+                and self.mode == "drive"
+                and ("input.local_confirm" in self.capabilities or not self.confirmations)
+            )
+        return True
 
     @property
     def stream_audio_live_client(self) -> bool:
@@ -2215,14 +2225,16 @@ class Session:
     @property
     def direct_ws_drive_client(self) -> bool:
         """Direct live client or owner-proof resident WS client in Drive mode."""
-        return bool(self.direct_live_client or (self.owner and self.owner_proof and self.mode == "drive"))
+        return bool(self.mode == "drive" and (self.direct_live_client or (self.owner and self.owner_proof)))
 
     @property
     def dialogue_confirm_client(self) -> bool:
         """Canonical gate for client-side Gate 4 Dialogue Consent handoff."""
-        return bool(
-            self.direct_live_client or (self.direct_ws_drive_client and "input.local_confirm" in self.capabilities)
-        )
+        if "input.local_confirm" in self.capabilities or (
+            self.platform is not None and resolve_platform(self.platform) == "windows"
+        ):
+            return bool(self.direct_ws_drive_client and "input.local_confirm" in self.capabilities)
+        return self.direct_live_client
 
     def _build_provider(self, spec: str, cfg):
         import inspect
@@ -2242,7 +2254,10 @@ class Session:
         model: a provider object to use instead of building one (instant commands).
         direct: these lines are already provided and will only go through raw()."""
         cfg = self.cfg
-        gate_direct = self.direct_live_client and (current_action.get() is not None or live_step is not None)
+        uses_step_confirm_handoff = "input.local_confirm" in self.capabilities
+        gate_direct = self.direct_live_client and (
+            live_step is not None or (current_action.get() is not None and not uses_step_confirm_handoff)
+        )
         if direct and live_step is not None and not planning and gate_direct:
             # The authorized live gate runs local rules only. Each step still
             # owns its own mutable gate, sink and command bookkeeping.

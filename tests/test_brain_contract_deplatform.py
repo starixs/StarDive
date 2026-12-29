@@ -1035,13 +1035,39 @@ def test_unified_session_live_and_drive_capabilities_have_zero_platform_forks(mo
             b = s.brain(planning=False, live_step=step)
             assert isinstance(b.gate, WireGate) and b.gate.direct is True
 
-            # Background mode without seed.direct / input.local_confirm stays non-direct and non-dialogue-confirm.
+            # Background mode always disables direct_ws_drive_client (even on macOS where direct_live_client=True).
             s.mode = "background"
+            assert s.direct_ws_drive_client is False
+            if plat == "windows":
+                assert s.direct_live_client is False
+                assert s.dialogue_confirm_client is False
+
+            # Background mode without seed.direct / input.local_confirm stays non-direct and non-dialogue-confirm.
             s.capabilities = {"live"}
             assert s.direct_live_client is False
             assert s.direct_ws_drive_client is False
             assert s.dialogue_confirm_client is False
             assert s.stream_audio_live_client is True
+
+            # Windows security gates on direct_live_client: missing owner_proof or missing input.local_confirm
+            # (while confirmations=True) must fail closed, whereas confirmations=False permits direct_live_client.
+            if plat == "windows":
+                s.mode = "drive"
+                s.owner_proof = None
+                s.capabilities = {"live", "seed.direct", "input.local_confirm"}
+                assert s.direct_live_client is False
+                assert s.dialogue_confirm_client is False
+
+                s.owner_proof = "a" * 64
+                s.confirmations = True
+                s.capabilities = {"live", "seed.direct"}
+                assert s.direct_live_client is False
+                assert s.dialogue_confirm_client is False
+
+                s.confirmations = False
+                assert s.direct_live_client is True
+                assert s.dialogue_confirm_client is False
+                s.confirmations = True
 
             # Unverified owner=False stays False across all four properties.
             s.owner = False
@@ -1054,11 +1080,42 @@ def test_unified_session_live_and_drive_capabilities_have_zero_platform_forks(mo
         finally:
             s.tasks.close()
 
-    # Windows Drive session with seed.direct delegates ordinary delete confirm to Gate 4
-    # while still enforcing hard system combos (win+r) and hard shell deny rules.
+    # Non-macOS after_click must not claim macOS AX bound insertion verification.
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run_linux_after_click_check() -> None:
+        s = Session(Config(stt="none", provider="fake", decider="local"), AsyncMock())
+        try:
+            s.local = False
+            s.platform = "linux"
+            s.owner = True
+            s.mode = "background"
+            s.modes = {"background"}
+            s.capabilities = {"seed.direct"}
+            assert s.direct_live_client is True
+            frame = s.ring.push(
+                Frame(_jpeg_bytes(), 1280, 800, s.clock.now(), meta={"display": 1, "scale": 1.0, "meta_received": True})
+            )
+            s.request = AsyncMock(
+                return_value={"ok": True, "at": 1.0, "observed": {"via": "ax-value", "ax_result": "insertion_verified"}}
+            )
+            step_bg = LiveStep(frame, "background", after_click="c_prev_click")
+            await s.live_act(['type "abc"'], step=step_bg)
+            assert step_bg.text_verified is False
+        finally:
+            await s.close()
+
+    asyncio.run(run_linux_after_click_check())
+
+    # Windows Drive session with seed.direct delegates ordinary delete confirm to Gate 4 when live_step is set,
+    # enforces hard system combos & deny rules, AND keeps full server WireGate confirm.request (without
+    # confirm_handoff) when live_step is None (SeedRealtimeAgent).
     brain_host.as_brain_host(monkeypatch, "windows")
 
     async def run_win_gate_checks() -> None:
+        from freefall.live.seed_agent import SeedAction, SeedRealtimeAgent, SentView, current_action
+        from freefall.live.seed_view import SeedView
+
         s = Session(Config(stt="none", provider="fake", decider="local"), AsyncMock())
         try:
             s.local = False
@@ -1072,45 +1129,116 @@ def test_unified_session_live_and_drive_capabilities_have_zero_platform_forks(mo
                 Frame(_jpeg_bytes(), 1280, 800, s.clock.now(), meta={"display": 1, "scale": 1.0, "meta_received": True})
             )
 
-            seen: list[str] = []
+            seen: list[tuple[str, dict[str, Any]]] = []
+            confirm_answer = False
 
-            async def handle_req(_key: str, kind: str, _timeout: float, **_payload: Any) -> Any:
-                seen.append(kind)
+            async def handle_req(_key: str, kind: str, _timeout: float, **payload: Any) -> Any:
+                seen.append((kind, payload))
                 if kind == "confirm.request":
-                    return False
+                    return confirm_answer
                 return {
                     "ok": False,
                     "error": "local_ax_guard_confirm",
                     "observed": {
                         "via": "none",
                         "posted": "0",
-                        "confirm_token": "tok_win_direct_1",
+                        "confirm_token": "cfm_" + "1" * 64,
                         "confirm_summary": "确认执行删除？",
                     },
                 }
 
             s.request = handle_req
 
-            # 1. Ordinary delete -> delegated to client Gate 4 (no server confirm.request).
+            # 1. LiveStep path (QwenDirectLiveAgent): ordinary delete delegated to client Gate 4.
             step_del = LiveStep(frame, "drive", epoch=1, sensitive_intent=True, confirm_handoff=True)
             await s.live_act(["press delete"], step=step_del)
-            assert seen == ["computer.commands"]
-            assert step_del.confirm_pending == ("tok_win_direct_1", "确认执行删除？")
+            assert [k for k, _ in seen] == ["computer.commands"]
+            assert step_del.confirm_pending == ("cfm_" + "1" * 64, "确认执行删除？")
 
             # 2. Hard system combo (win+r) -> still gated by server confirm.request and blocked on refusal.
             seen.clear()
             step_sys = LiveStep(frame, "drive", epoch=2, sensitive_intent=True, confirm_handoff=True)
             await s.live_act(["press win+r"], step=step_sys)
-            assert "confirm.request" in seen
-            assert "computer.commands" not in seen
+            assert [k for k, _ in seen] == ["confirm.request"]
             assert step_sys.sent is False
 
             # 3. Hard shell deny -> blocked outright without reaching computer.commands.
             seen.clear()
             step_deny = LiveStep(frame, "drive", epoch=3, sensitive_intent=True, confirm_handoff=True)
             await s.live_act(['type "cmd /c del /f /q C:\\\\secret.txt"'], step=step_deny)
-            assert "computer.commands" not in seen
+            assert seen == []
             assert step_deny.sent is False
+
+            # 4. SeedRealtimeAgent path (live_step is None, current_action set, s.live active):
+            #    gate.direct MUST be False, bare delete & shift+forwarddelete MUST trigger server
+            #    confirm.request, and approved commands MUST NOT inject confirm_handoff=True!
+            class FakeSeedBackend:
+                name = "seed-realtime:test"
+                max_fps = 1
+                response_id = "resp_seed_1"
+                filtered_audio_packets = 0
+                observe = None
+                on_delivery = None
+
+                def require_user_turns(self) -> None:
+                    return None
+
+                async def allow_pending_action(self) -> bool:
+                    return True
+
+                async def connect(self, _instructions: Any, _tools: Any) -> None:
+                    return None
+
+                async def close(self) -> None:
+                    return None
+
+                async def events(self):
+                    await asyncio.Event().wait()
+                    if False:
+                        yield
+
+            seed_agent = s.live = SeedRealtimeAgent(
+                s, FakeSeedBackend(), SimpleNamespace(ax_query=None, on_lookup=None), decider=SimpleNamespace()
+            )
+            await seed_agent.start()
+            fresh_frame = s.ring.push(
+                Frame(_jpeg_bytes(), 1280, 800, s.clock.now(), meta={"display": 1, "scale": 1.0, "meta_received": True})
+            )
+            seed_action = SeedAction(
+                agent=seed_agent,
+                sent=SentView(SeedView.native_size(fresh_frame), fresh_frame, seed_agent._scope(), None),
+                reply="resp_seed_1",
+            )
+            tok = current_action.set(seed_action)
+            try:
+                b_seed = s.brain(planning=False, direct=True, live_step=None)
+                assert isinstance(b_seed.gate, WireGate) and b_seed.gate.direct is False
+
+                # Refused bare delete -> blocked by server confirm.request!
+                seen.clear()
+                confirm_answer = False
+                await s.live_act(["press delete"], step=None)
+                assert [k for k, _ in seen] == ["confirm.request"]
+
+                # Approved shift+forwarddelete -> server confirm.request then computer.commands WITHOUT confirm_handoff!
+                seen.clear()
+                confirm_answer = True
+
+                async def handle_seed_ok(_key: str, kind: str, _timeout: float, **payload: Any) -> Any:
+                    seen.append((kind, payload))
+                    if kind == "confirm.request":
+                        return True
+                    return {"ok": True, "at": 1.0, "observed": {"via": "hid-events"}}
+
+                s.request = handle_seed_ok
+                await s.live_act(["press shift+forwarddelete"], step=None)
+                assert [k for k, _ in seen] == ["confirm.request", "computer.commands"]
+                dispatched_item = seen[1][1]["cmds"][0]
+                assert "confirm_handoff" not in dispatched_item
+            finally:
+                current_action.reset(tok)
+                await seed_agent.close()
+                s.live = None
         finally:
             await s.close()
 

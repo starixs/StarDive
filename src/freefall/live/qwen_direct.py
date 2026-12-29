@@ -3174,7 +3174,7 @@ class QwenDirectLiveAgent:
             readonly_mode=True if (readonly or any(dec.wire_readonly_mode for dec in ro_decisions)) else None,
             sensitive_intent=True if (not readonly and is_sensitive_intent(cleaned)) else None,
             confirm_handoff=True
-            if (self.s.direct_live_client or getattr(self.s, "dialogue_confirm_client", False))
+            if bool(getattr(self.s, "dialogue_confirm_client", self.s.direct_live_client))
             else None,
         )
         step.target_valid = lambda: (
@@ -7880,7 +7880,7 @@ class QwenDirectLiveAgent:
                     True
                     if (
                         confirm_token is None
-                        and (self.s.direct_live_client or getattr(self.s, "dialogue_confirm_client", False))
+                        and bool(getattr(self.s, "dialogue_confirm_client", self.s.direct_live_client))
                     )
                     else None
                 ),
