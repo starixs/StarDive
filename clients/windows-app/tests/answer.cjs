@@ -538,6 +538,44 @@ const {chromium}=require("playwright");
     assert.equal(raceCard?.kind,"reply","CornerAnswer must recover after initial answer_available===false");
     assert.equal(raceCard?.text,"启动竞态恢复测试");
     await racePage.close();
+    // A cancellation can arrive before either the task or the reading-window probe finishes.
+    for(const result of ["unavailable","ready","dismissed"]){
+      const startup=await context.newPage();
+      startup.setDefaultTimeout(4000);
+      startup.on("pageerror",e=>errors.push(e.message));
+      await startup.addInitScript(()=>{
+        const invoke=window.__TAURI__.core.invoke;
+        window.probes=0;
+        window.__TAURI__.core.invoke=(name,args)=>{
+          if(name!=="answer_available")return invoke(name,args);
+          if(++window.probes>1)return Promise.resolve(false);
+          return new Promise(resolve=>{window.resolveProbe=resolve;});
+        };
+      });
+      await startup.clock.install();
+      await startup.goto("https://island.invalid/island.html");
+      await startup.evaluate(()=>handlers.input({}));
+      await startup.fill("#prompt","synthetic");
+      await startup.press("#prompt","Enter");
+      await startup.waitForFunction(()=>window.task&&window.resolveProbe);
+      const reason="已停止：权限较高，切回普通窗口后重新提交";
+      await startup.evaluate(({result,reason})=>{
+        handlers.cancel({payload:reason});
+        if(result==="dismissed")handlers.ui_surface_escape({});
+        resolveProbe(result==="ready");
+      },{result,reason});
+      await startup.clock.runFor(2600);
+      assert.equal(await startup.evaluate(()=>probes),result==="ready"?1:6);
+      assert.equal(await startup.isDisabled("#keyboard"),true);
+      await startup.evaluate(()=>finish({text:"stale"}));
+      await startup.waitForFunction(()=>!document.querySelector("#keyboard").disabled);
+      const caption=await startup.innerText("#caption"),published=await startup.evaluate(()=>card);
+      if(result==="unavailable")assert.match(caption,/已停止[\s\S]*权限较高/);
+      else assert.doesNotMatch(caption,/权限较高/);
+      if(result==="ready")assert.equal(published?.text,reason);
+      else assert.equal(published,null);
+      await startup.close();
+    }
     assert.deepEqual(errors,[]);
     console.log("PASS Mac idle-hide lifecycle, wake, tray toggle, menu parity, problem routing, explicit fold and input wake");
     console.log("PASS island states, reply, approval, options, hover, timeout, safe rich text, surface and live typing");
