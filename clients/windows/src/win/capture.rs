@@ -1609,7 +1609,7 @@ impl Capture for WinCapture {
             .roi_frames
             .iter()
             .find(|(s, _, _)| *s == seq)
-            .ok_or("no_frame_mapping")?;
+            .ok_or("stale_target")?;
         super::clipboard::copy(image, rect)
     }
 

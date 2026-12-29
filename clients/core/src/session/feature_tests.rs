@@ -292,6 +292,35 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
     assert!(d.copied.get().is_none());
     assert_eq!(d.copied_png.borrow().as_deref(), Some("iVBORw0KGgo="));
     c.b.overlay = Some(Box::new(d.clone()));
+    // Brain-supplied `image.png` also succeeds on native ROI inspect `frame_seq` (absent from
+    // `c.frames`) and right/bottom edge-clipped crops, while still failing closed on secure fields;
+    // local `copy` without `image` returns `stale_target` on evicted `frame_seq`.
+    let mut roi_copy = cmd("copy 12 18 40 30");
+    roi_copy.seq = None;
+    roi_copy.frame_seq = Some(42);
+    assert_eq!(c.execute(&roi_copy).error.as_deref(), Some("stale_target"));
+    roi_copy.image = Some(CommandImage {
+        png: "Uk9J".into(),
+        width: Some(40),
+        height: Some(30),
+    });
+    d.secure.set(true);
+    assert_eq!(c.execute(&roi_copy).error.as_deref(), Some("secure_input"));
+    d.secure.set(false);
+    let roi_receipt = c.execute(&roi_copy).observed.unwrap();
+    assert_eq!(roi_receipt["copied"], "picture");
+    assert_eq!(roi_receipt["highlighted"], false);
+    assert_eq!(d.copied_png.borrow().as_deref(), Some("Uk9J"));
+    let mut edge_copy = cmd("copy 780 580 50 50");
+    edge_copy.image = Some(CommandImage {
+        png: "RURHRQ==".into(),
+        width: Some(20),
+        height: Some(20),
+    });
+    let edge_receipt = c.execute(&edge_copy).observed.unwrap();
+    assert_eq!(edge_receipt["copied"], "picture");
+    assert_eq!(edge_receipt["highlighted"], true);
+    assert_eq!(d.copied_png.borrow().as_deref(), Some("RURHRQ=="));
     c.on_user_event(UserEvent {
         kind: safety::UserEventKind::KeyDown { escape: true },
         tag: 0,
