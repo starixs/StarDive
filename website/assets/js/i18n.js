@@ -170,7 +170,7 @@ window.STARDIVE_I18N = {
 
     /* Download Page */
     dlHeroTitle: "Download StarDive",
-    dlHeroDesc: "Native desktop installers for macOS and Windows, or build the login-free open-source edition with your own API keys and local models.",
+    dlHeroDesc: "Official signed installers use a Raixis account with credits. Switch to Open-Source Build to run on your own API key, custom endpoint, or local Ollama with no Raixis sign-in required or included.",
     dlShareBtn: "Share Download Page",
     dlGithubBtn: "GitHub Releases",
     dlTabOfficial: "Official Installers",
@@ -195,9 +195,9 @@ window.STARDIVE_I18N = {
     dlWinAltCn: "GitHub Releases Mirror",
     dlWinCliLink: "Windows CLI / MSI Docs",
     dlWinSteps: [
-      "Run the installer and verify the publisher: Beijing Starixs Technology Co., Ltd.",
-      "Launch StarDive after setup, choose your model settings, and select your shared screen.",
-      "Check updates manually or enable daily checks under General & Shortcuts — nothing downloads without your confirmation."
+      "Run the EXE, verify the publisher is Beijing Starixs Technology Co., Ltd, and choose an installation folder.",
+      "Open StarDive after installation and select your model and single-screen sharing scope.",
+      "In General & Shortcuts → General → Startup and updates, check manually or enable daily checks. Downloads require your confirmation."
     ],
     dlReleasedPrefix: "Released",
     dlCopySha: "Copy SHA-256",
@@ -214,8 +214,8 @@ window.STARDIVE_I18N = {
 
     trustManifestTitle: "Checksums & Signed Update Manifests",
     trustManifestDesc: "Verify downloaded installers with SHA-256 and Ed25519 update manifests published directly alongside each release.",
-    trustDevTitle: "Source Code & Contribution",
-    trustDevDesc: "Every line of the desktop clients, FastBrain, safety gate, and protocol is public. Build with BYOK or local Ollama without any cloud account.",
+    trustDevTitle: "Build from source",
+    trustDevDesc: "Source builds use your own API key, a custom OpenAI-compatible endpoint, or local Ollama, with no Raixis sign-in required or included.",
     trustDevBtn: "Browse starixs/StarDive",
     trustCommTitleEn: "Community & Feedback",
     trustCommDescEn: "Ask questions, share workflows, or request model adapters in GitHub Discussions and Issues.",
@@ -353,7 +353,7 @@ window.STARDIVE_I18N = {
 
     /* Download Page */
     dlHeroTitle: "下载 StarDive",
-    dlHeroDesc: "用语音或文字让 StarDive 帮你完成桌面任务。提供已签名官方安装包，也支持源码编译免登录开源版。",
+    dlHeroDesc: "官方安装包登录锐识账号并按积分计费；想用自己的 API Key、自定义兼容源或本机 Ollama，直接切换到「开源自编译 · 免登录」（不含锐识账号登录入口）。",
     dlShareBtn: "分享下载页",
     dlGithubBtn: "GitHub 开源仓库",
     dlTabOfficial: "官方安装包",
@@ -380,7 +380,7 @@ window.STARDIVE_I18N = {
     dlWinSteps: [
       "双击运行 EXE，确认代码签名发布者为 Beijing Starixs Technology Co., Ltd，选择安装目录。",
       "安装完成后打开 StarDive 桌面助手，按引导完成登录与单屏共享范围设置。",
-      "可在「通用与快捷键」中手动检查更新或开启每日提醒，下载前均会请你确认。"
+      "在「通用与快捷键 → 通用 → 启动与更新」中手动检查更新，或开启每日检查，下载前均会请你确认。"
     ],
     dlReleasedPrefix: "发布日期",
     dlCopySha: "复制 SHA-256",
@@ -398,7 +398,7 @@ window.STARDIVE_I18N = {
     trustManifestTitle: "各平台校验文件与签名更新清单",
     trustManifestDesc: "下载完成后请核对安装包对应的 SHA-256 校验值；以下为各平台最新校验文件、更新清单及 Ed25519 签名。",
     trustDevTitle: "开发者与源码构建",
-    trustDevDesc: "从源码编译后直接选择「自有密钥 / 本地模型」，即可使用自己的 API Key 或本机 Ollama 与离线语音，全程无需登录锐识账号。",
+    trustDevDesc: "从源码编译的开源版纯走自有 API Key、自定义兼容源或本机 Ollama，不含锐识账号登录入口，无需注册或登录锐识。",
     trustDevBtn: "前往 starixs/StarDive",
     trustCommTitleEn: "Community & Feedback",
     trustCommDescEn: "Join GitHub Discussions or open an issue for bugs and model adapters.",

@@ -116,6 +116,17 @@
   }
 
   function initHeaderInteractions() {
+    const forcedDomain = params.get("domain");
+    if (forcedDomain) {
+      document.querySelectorAll('a[href^="./"], a[href^="../"]').forEach((a) => {
+        const href = a.getAttribute("href");
+        if (!href || href.includes("domain=")) return;
+        const [basePart, hashPart] = href.split("#");
+        const sep = basePart.includes("?") ? "&" : "?";
+        a.setAttribute("href", `${basePart}${sep}domain=${encodeURIComponent(forcedDomain)}${hashPart ? "#" + hashPart : ""}`);
+      });
+    }
+
     document.querySelectorAll("[data-lang-toggle]").forEach((btn) => {
       btn.addEventListener("click", () => setLang(currentLang === "zh" ? "en" : "zh"));
     });
