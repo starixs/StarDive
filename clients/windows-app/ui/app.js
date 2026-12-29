@@ -142,6 +142,20 @@ function effectiveBaseUrl(p){
   if(official||p.provider==="raixis")return "";
   return (p.providerBaseUrls?.[p.provider]||"").trim();
 }
+function endpointHost(p){
+  // Never show userinfo, query parameters or paths in the recipient label.
+  try{
+    const url=new URL(effectiveBaseUrl(p));
+    return ["http:","https:"].includes(url.protocol)?url.host:"";
+  }catch{return "";}
+}
+function providerLabel(p,lang){
+  const original=providers[p.provider];
+  const name=globalThis.StarDiveI18n?.translateText?.(original,lang)||original;
+  if(!name||!effectiveBaseUrl(p)||!(isDirect(p.provider)||p.provider==="ollama"))return name;
+  const host=endpointHost(p)||(lang==="en"?"Check the endpoint URL":"请核对接口地址");
+  return (p.provider==="ollama"?"Ollama":name)+(lang==="en"?" ("+host+")":"（"+host+"）");
+}
 function cleanStringMap(value){
   if(!value||typeof value!=="object"||Array.isArray(value))return {};
   const out={};
@@ -2695,23 +2709,13 @@ function settings(){
     if($("providerKey").value.trim())return "请先保存或清空密钥";
     if(!effectiveModel(p))return "请输入模型 ID";
     if(keyOptional(p.provider)&&!effectiveBaseUrl(p))return "请填写接口地址";
-    if(effectiveBaseUrl(p)&&!setupHost())return "请检查接口地址";
+    if(effectiveBaseUrl(p)&&!endpointHost(p))return "请检查接口地址";
     if(isDirect(p.provider)&&!keyOptional(p.provider)&&!keySaved)return "请先保存密钥";
     return "";
   }
-  function setupHost(){
-    // Never show userinfo, query parameters or paths in the consent summary.
-    try{
-      const url=new URL(effectiveBaseUrl(p));
-      return ["http:","https:"].includes(url.protocol)?url.host:"";
-    }catch{return "";}
-  }
   function setupDisclosure(){
     const local=(p.provider==="ollama"&&!effectiveBaseUrl(p))||p.provider==="fake";
-    let recipient=p.provider==="raixis"?"星图锐识":providers[p.provider]||"所选服务";
-    if(effectiveBaseUrl(p)){
-      recipient=(p.provider==="ollama"?"Ollama":recipient)+"（"+(setupHost()||"请核对接口地址")+"）";
-    }
+    const recipient=p.provider==="raixis"?"星图锐识":providerLabel(p)||"所选服务";
     const task=p.provider==="fake"?"本地演示模式不发送画面、指令或音频至云端。":local?"本机 Ollama 处理指令、共享画面和控件信息。":
       "提交任务后，指令、共享画面和控件信息将发送给"+recipient+"。";
     let voice="语音在本机转写，转写文字随指令提交。";
@@ -3393,10 +3397,13 @@ function island(){
     if(islandSurfaceStore?.ephemeral)renderIslandSurface();
   }
   const destination=p=>{
-    const scope="单屏 "+(p.target==="pointer"?"鼠标所在屏":p.label);
-    const mode=names[p.mode]+(!p.confirmRisky&&["drive","background"].includes(p.mode)?"直接执行":"");
-    const provider=p.provider==="raixis"?"锐识网关":providers[p.provider]||"请选择模型服务";
-    return [mode,provider,p.target?scope:"请选择共享范围"].join(" · ");
+    const lang=globalThis.StarDiveI18n?.resolveLang?.(p.uiLanguage);
+    const tr=(zh,en)=>lang==="en"?en:zh;
+    const scope=tr("单屏 ","")+(p.target==="pointer"?tr("鼠标所在屏","Screen with pointer"):p.label);
+    const mode=globalThis.StarDiveI18n?.translateText?.(names[p.mode],lang)||names[p.mode];
+    const direct=!p.confirmRisky&&["drive","background"].includes(p.mode)?tr("直接执行"," (direct)"):"";
+    const provider=p.provider==="raixis"?tr("锐识网关","Raixis Gateway"):providerLabel(p,lang)||tr("请选择模型服务","Choose a model service");
+    return [mode+direct,provider,p.target?scope:tr("请选择共享范围","Choose a screen")].join(" · ");
   };
   function ready(){
     const p=prefs();
@@ -3971,7 +3978,12 @@ function island(){
     if(open&&!cornerEnabled)clearChoices();
     editing=open?prefs():null;
     $("editor").hidden=input.hidden=!open; caption.hidden=open;
-    if(open){const dest=$("destination");if(dest)dest.textContent=destination(editing);}
+    if(open){
+      const info=$("destination"),label=destination(editing);
+      if(info)info.textContent=label;
+      const en=globalThis.StarDiveI18n?.resolveLang?.(editing.uiLanguage)==="en";
+      input.title=editing.provider==="fake"?label:label+(en?". Submitting shares the command, screen and control information.":"。提交后共享指令、画面和控件信息。");
+    }
     if(!view){
       $("keyboard").innerHTML=svg(open?"M3 3l18 9-18 9 4-9zM7 12h14":"M2 5h20v14H2zM6 9h1m3 0h1m3 0h1m3 0h.1M6 12h1m3 0h1m3 0h1m3 0h.1M8 15h8");
       $("keyboard").title=open?"发送":"打开指令框";
