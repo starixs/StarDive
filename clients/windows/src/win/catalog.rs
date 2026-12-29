@@ -151,10 +151,8 @@ pub fn prewarm_async() {
         let Ok(_com) = super::initialize_com() else {
             return;
         };
-        freefall_client_core::timing::mark("catalog_prewarm_start");
         let _ = default_browser_cached();
         let _ = apps_folder_cached();
-        freefall_client_core::timing::mark("catalog_prewarm_done");
     });
 }
 

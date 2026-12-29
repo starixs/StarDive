@@ -27,6 +27,7 @@ pub mod brain;
 mod capture_tiles;
 pub mod catalog;
 pub mod draw;
+pub mod drive_readback;
 pub mod frame;
 pub mod hooks;
 pub mod keys;

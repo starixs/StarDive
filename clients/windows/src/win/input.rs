@@ -9,6 +9,7 @@
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Input;
+use freefall_client_core::lines::CloseChord;
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
@@ -22,12 +23,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
+    IsWindow, IsWindowVisible, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
 };
 
 use super::{landing, monitor, probe};
 use crate::background::{self, Msg};
+use crate::drive_readback;
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::winlist;
 use windows::Win32::UI::HiDpi::{
@@ -69,6 +71,9 @@ pub struct WinInput {
     /// The button mapping for any presses still held in drive mode.
     swapped: bool,
     posted_at: Option<Instant>,
+    /// True only when the last foreground Drive `type` passed bounded content-free
+    /// UIA value readback (`#721`). Cleared on every subsequent command or take.
+    drive_type_verified: bool,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -540,22 +545,7 @@ pub(super) fn send_release_raw(records: &[Record], swapped: bool) -> usize {
         return records.len();
     }
     // SAFETY: a slice of fully initialized INPUT records.
-    let accepted = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize };
-    for r in records
-        .iter()
-        .filter(|r| !matches!(r, Record::Sleep { .. }))
-        .take(accepted)
-    {
-        if let Record::Mouse { flags, .. } = r {
-            if flags & (0x04 | 0x10 | 0x40) != 0 {
-                freefall_client_core::timing::mark("button_up_posted");
-            }
-        }
-    }
-    if accepted < inputs.len() {
-        freefall_client_core::timing::mark("sendinput_partial");
-    }
-    accepted
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
 }
 
 pub(super) fn send_raw(records: &[Record], swapped: bool) -> usize {
@@ -567,25 +557,7 @@ pub(super) fn send_raw(records: &[Record], swapped: bool) -> usize {
         return 0;
     }
     // SAFETY: a slice of fully initialized INPUT records.
-    let accepted = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize };
-    for r in records
-        .iter()
-        .filter(|r| !matches!(r, Record::Sleep { .. }))
-        .take(accepted)
-    {
-        if let Record::Mouse { flags, .. } = r {
-            if flags & (0x02 | 0x08 | 0x20) != 0 {
-                freefall_client_core::timing::mark("button_down_posted");
-            }
-            if flags & (0x04 | 0x10 | 0x40) != 0 {
-                freefall_client_core::timing::mark("button_up_posted");
-            }
-        }
-    }
-    if accepted < inputs.len() {
-        freefall_client_core::timing::mark("sendinput_partial");
-    }
-    accepted
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
 }
 
 /// The virtual screen and the foreground thread's keyboard layout.
@@ -735,11 +707,9 @@ fn guarded_send(
             }
         }
         if let Err(e) = check() {
-            freefall_client_core::timing::mark("landing_refused");
             *reason = Some(e);
             return i;
         }
-        freefall_client_core::timing::mark("landing_ok");
         start = i;
     }
     start + post(&records[start..])
@@ -816,7 +786,6 @@ fn glide(events: &[PlannedEvent], target: Option<TargetBinding>, display_spec: O
         keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &[])
     };
     if allowed(from) {
-        freefall_client_core::timing::mark("glide_start");
         let begin = std::time::Instant::now();
         let budget = glide_budget(from, to);
         let mut n = 0;
@@ -837,7 +806,6 @@ fn glide(events: &[PlannedEvent], target: Option<TargetBinding>, display_spec: O
             }
             Ok(())
         })?;
-        freefall_client_core::timing::mark("glide_end");
     }
     guard()?;
     if !target.map_or_else(|| scoped_for(hit, Some(dest), display_spec), |t| owned_by(hit, t)) {
@@ -870,6 +838,8 @@ impl WinInput {
     }
 
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+        self.drive_type_verified = false;
+        self.posted_at = None;
         let display_spec = self.display_filter.resolve();
         let spec = display_spec.as_deref();
         let has_non_release = events.iter().any(|e| {
@@ -926,6 +896,39 @@ impl WinInput {
                 target.map_or_else(|| in_scope_for(front, spec), |t| owned_by(front, t)),
             )?;
         }
+        // #632: refuse split close chords (e.g. `hold alt` then `press f4`) and
+        // snapshot foreground HWND/owner PID/start_time before Alt+F4 so we can
+        // verify whether the window/app actually closed or stayed open (e.g. Save dialog).
+        let detected_close = drive_readback::windows_close_chord(events, &self.held.names());
+        if detected_close.is_some() && !self.held.is_empty() {
+            let _ = self.release_all();
+            return Err("bad_command: use a single close chord".into());
+        }
+        let quit_target = if detected_close == Some(CloseChord::Quit) {
+            // SAFETY: plain read-only foreground query.
+            let front_hwnd = unsafe { GetForegroundWindow() };
+            let (pid, _) = probe::owner_of(front_hwnd);
+            if front_hwnd.is_invalid() || pid == 0 || pid == std::process::id() {
+                return Err("stale_target".into());
+            }
+            let Some(start_time) = probe::start_time(pid) else {
+                return Err("stale_target".into());
+            };
+            Some((front_hwnd, pid, start_time))
+        } else {
+            None
+        };
+        // #721: bounded pre-type UIA focused-field snapshot (never touches passwords).
+        let drive_text_check = if self.held.is_empty()
+            && let Some(typed) = drive_readback::typed_text_from_events(events)
+        {
+            // SAFETY: plain foreground query.
+            let front_hwnd = unsafe { GetForegroundWindow() };
+            let (pid, _) = probe::owner_of(front_hwnd);
+            super::review::drive_focused_text_snapshot(pid).map(|snap| (typed, snap))
+        } else {
+            None
+        };
         #[cfg(test)]
         if let (Some((_, h)), Ok(pid)) = (down, std::env::var("STARDIVE_TEST_PID")) {
             assert_eq!(probe::pid_of(h).to_string(), pid);
@@ -991,6 +994,10 @@ impl WinInput {
             // SAFETY: a plain system metric read.
             unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
         });
+        // Record the exact pre-dispatch instant only once Windows actually accepts
+        // at least one non-release record (`sent > 0`), so blocked/UIPI SendInput(0)
+        // never masquerades as posted input for post-action verification.
+        let mut first_posted_at: Option<Instant> = None;
         let driven = keys::drive_checked(
             events,
             screen,
@@ -1009,7 +1016,12 @@ impl WinInput {
                             }
                             return 0;
                         }
-                        super::interrupt::send(records, self.swapped, send_raw)
+                        let pre = Instant::now();
+                        let sent = super::interrupt::send(records, self.swapped, send_raw);
+                        if sent > 0 && first_posted_at.is_none() {
+                            first_posted_at = Some(pre);
+                        }
+                        sent
                     },
                     check,
                     &mut refused,
@@ -1023,6 +1035,7 @@ impl WinInput {
             },
             &super::interrupt::check,
         );
+        self.posted_at = first_posted_at;
         self.held_layout.after_batch(&self.held, layout);
         if let Some(reason) = refused.or(dispatch_err) {
             return Err(reason);
@@ -1046,6 +1059,38 @@ impl WinInput {
             if std::env::var("STARDIVE_RESULT").as_deref() == Ok("1") {
                 println!("SD landing {signal}");
             }
+        }
+        if let Some((front_hwnd, pid, start_time)) = quit_target {
+            let started = Instant::now();
+            let deadline = started + drive_readback::QUIT_SETTLE_TIMEOUT;
+            let quit_user_input = monitor::user_input_count();
+            loop {
+                if monitor::user_input_count() != quit_user_input {
+                    return Err("input: interrupted".into());
+                }
+                // SAFETY: plain read-only HWND/process liveness checks.
+                let closed = probe::start_time(pid) != Some(start_time)
+                    || unsafe { !IsWindow(Some(front_hwnd)).as_bool() || !IsWindowVisible(front_hwnd).as_bool() };
+                if closed {
+                    return Ok("hid-events");
+                }
+                if started.elapsed() >= drive_readback::QUIT_MODAL_EARLY_DETECT {
+                    // SAFETY: plain foreground check for a same-PID confirmation modal
+                    // (e.g. "Save changes?") while the original window stays visible.
+                    let now_front = unsafe { GetForegroundWindow() };
+                    if !now_front.is_invalid() && now_front != front_hwnd && probe::owner_of(now_front).0 == pid {
+                        return Err("effect_unknown".into());
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err("effect_unknown".into());
+                }
+                super::interrupt::pause(drive_readback::QUIT_POLL_STEP);
+                super::interrupt::check()?;
+            }
+        }
+        if let Some((typed, snapshot)) = drive_text_check {
+            self.drive_type_verified = super::review::verify_drive_type_readback(&typed, snapshot);
         }
         Ok("hid-events")
     }
@@ -1166,6 +1211,10 @@ impl Input for WinInput {
 
     fn take_posted_at(&mut self) -> Option<Instant> {
         self.posted_at.take()
+    }
+
+    fn take_drive_type_verified(&mut self) -> bool {
+        std::mem::take(&mut self.drive_type_verified)
     }
 }
 

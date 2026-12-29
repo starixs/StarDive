@@ -257,6 +257,14 @@ impl FinalReviewGate {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).last_interrupt_ts
     }
 
+    /// Monotonic timestamp of the most recent physical user takeover / Esc interrupt, if any.
+    pub fn last_physical_takeover_ts(&self) -> Option<f64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_physical_takeover_ts
+    }
+
     /// Update whether the client is currently executing commands or holding
     /// keys/buttons in foreground Drive mode (lock-free, readable from OS hook threads).
     pub fn set_agent_busy(&self, busy: bool) {

@@ -385,6 +385,9 @@ pub struct D3dTileDiffer {
     pending_summary: Option<TileDiffSummary>,
     /// Staged VRAM copy of the most recently evaluated changed texture awaiting `commit()`.
     pending_tex: Option<(u32, u32, ID3D11Texture2D)>,
+    /// True only when `pending_tex` holds an uncommitted changed frame (prevents
+    /// re-promoting stale VRAM pixels on a subsequent unchanged heartbeat commit).
+    pending_tex_valid: bool,
 }
 
 impl D3dTileDiffer {
@@ -478,6 +481,7 @@ impl D3dTileDiffer {
             baseline_luma: None,
             pending_summary: None,
             pending_tex: None,
+            pending_tex_valid: false,
         })
     }
 
@@ -638,6 +642,10 @@ impl D3dTileDiffer {
             let (_, _, ptex) = self.pending_tex.as_ref().unwrap();
             unsafe { self.context.CopyResource(ptex, texture) };
             self.pending_summary = Some(summary.clone());
+            self.pending_tex_valid = true;
+        } else {
+            self.pending_summary = None;
+            self.pending_tex_valid = false;
         }
         Ok(summary)
     }
@@ -649,7 +657,9 @@ impl D3dTileDiffer {
             self.baseline_rgb = Some(summary.rgb);
             self.baseline_luma = Some(summary.luma);
         }
-        if let Some((tw, th, ptex)) = self.pending_tex.as_ref() {
+        if self.pending_tex_valid
+            && let Some((tw, th, ptex)) = self.pending_tex.as_ref()
+        {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { ptex.GetDesc(&mut desc) };
             let needs_prev = self
@@ -664,6 +674,7 @@ impl D3dTileDiffer {
             unsafe { self.context.CopyResource(dst, ptex) };
             self.baseline_dims = Some((*tw, *th));
         }
+        self.pending_tex_valid = false;
         Ok(())
     }
 
@@ -672,6 +683,7 @@ impl D3dTileDiffer {
         self.baseline_rgb = None;
         self.baseline_luma = None;
         self.pending_summary = None;
+        self.pending_tex_valid = false;
     }
 
     fn reduce_words(&self, width: u32, height: u32, words: &[u32]) -> TileDiffSummary {

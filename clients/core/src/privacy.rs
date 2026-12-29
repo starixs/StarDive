@@ -70,6 +70,21 @@ pub trait ProcessProbe {
     fn frontmost(&self) -> Option<Option<TargetBinding>> {
         None
     }
+    /// Process instance owning the visible top-level window at global physical `(x, y)`.
+    /// `None` means unsupported; `Some(None)` means no readable owner at that point.
+    fn process_at(&self, _x: i32, _y: i32) -> Option<Option<TargetBinding>> {
+        None
+    }
+    /// Live OS cursor position in global display points/pixels, if readable.
+    /// `None` means unsupported (e.g. headless fakes).
+    fn pointer(&self) -> Option<Point> {
+        None
+    }
+    /// Bundle/executable identifier for `binding` (only emitted on the wire
+    /// when `frontmost_for_wire` permits naming `binding`).
+    fn frontmost_bundle(&self, _binding: TargetBinding) -> Option<String> {
+        None
+    }
 }
 
 /// One accessibility node as an OS backend reads it, rect in frame pixels.
@@ -83,6 +98,8 @@ pub struct AxNode {
     pub placeholder: Option<String>,
     pub id: Option<String>,
     pub value: Option<String>,
+    pub help: Option<String>,
+    pub layer: Option<String>,
     pub enabled: bool,
     /// Whether the backend supports `type #N`, independently of press and focus.
     pub can_type: Option<bool>,
@@ -155,21 +172,37 @@ const CONTENT: [&str; 2] = ["text", "image"];
 /// 150 (`truncated` when more). Nodes of other processes, secure fields and
 /// their subtrees, and nodes whose centre is outside the frame are dropped.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
-    type Found<'a> = Vec<(u8, &'a AxNode, Option<String>, Option<&'a str>)>;
+    type Found<'a> = Vec<(
+        u8,
+        &'a AxNode,
+        Option<String>,
+        Option<&'a str>,
+        Option<String>,
+        Option<String>,
+    )>;
     let mut found: Found = Vec::new();
     /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
     /// no text keeps the one around it: the field is never dropped.
+    #[allow(clippy::too_many_arguments)]
     fn walk<'a>(
         n: &'a AxNode,
         binding: TargetBinding,
         frame: [u32; 2],
         dialog: Option<&str>,
         row_id: Option<&'a str>,
+        ancestor: Option<&str>,
+        layer: Option<&str>,
         out: &mut Found<'a>,
     ) {
         if n.secure || n.owner != Some(binding) {
             return; // the whole subtree
         }
+        let own_layer = n
+            .layer
+            .as_deref()
+            .filter(|l| matches!(*l, "menu" | "popover" | "sheet" | "dialog"))
+            .or_else(|| n.dialog.then_some("dialog"));
+        let active_layer = own_layer.or(layer);
         let (cx, cy) = (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2);
         let inside = cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
         let group = if CONTROLS.contains(&n.role.as_str()) {
@@ -180,7 +213,14 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             None
         };
         if let (Some(g), true) = (group, inside) {
-            out.push((g, n, dialog.map(str::to_string), row_id));
+            out.push((
+                g,
+                n,
+                dialog.map(str::to_string),
+                row_id,
+                ancestor.map(str::to_string),
+                active_layer.map(str::to_string),
+            ));
         }
         let own = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
         let inner = own.as_deref().or(dialog);
@@ -189,36 +229,71 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         } else {
             row_id
         };
+        let is_named_container = n.layer.is_some()
+            || n.dialog
+            || matches!(
+                n.role.as_str(),
+                "group" | "row" | "list" | "toolbar" | "panel" | "menu" | "section" | "region"
+            );
+        let own_ancestor = if is_named_container {
+            n.title
+                .as_deref()
+                .or(n.label.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        } else {
+            None
+        };
+        let next_ancestor = own_ancestor.or(ancestor);
         for c in &n.children {
-            walk(c, binding, frame, inner, row_id, out);
+            walk(c, binding, frame, inner, row_id, next_ancestor, active_layer, out);
         }
     }
     for r in roots {
-        walk(r, binding, frame, None, None, &mut found);
+        walk(r, binding, frame, None, None, None, None, &mut found);
     }
-    found.sort_by_key(|(g, n, ..)| (*g, n.rect[1], n.rect[0]));
+    found.sort_by_key(|(g, n, _, _, _, layer)| (layer.is_none(), *g, n.rect[1], n.rect[0]));
     let truncated = found.len() > MAX_ELEMENTS;
     let table = found
         .into_iter()
         .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n, dialog, row_id))| AxElement {
-            local_row: row_id.map(Into::into),
-            n: Some(i as u32 + 1),
-            role: n.role.clone(),
-            title: n.title.clone(),
-            label: n.label.clone(),
-            placeholder: n.placeholder.clone(),
-            id: n.id.clone(),
-            value: n.value.clone(),
-            enabled: (!n.enabled).then_some(false),
-            can_type: n.can_type,
-            dialog,
-            window: n.window,
-            x: n.rect[0],
-            y: n.rect[1],
-            w: n.rect[2],
-            h: n.rect[3],
+        .map(|(i, (_, n, dialog, row_id, ancestor, layer))| {
+            let has_own_name = [
+                n.title.as_deref(),
+                n.label.as_deref(),
+                n.placeholder.as_deref(),
+                n.help.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|s| !s.trim().is_empty());
+            let ancestor = (!has_own_name)
+                .then_some(ancestor)
+                .flatten()
+                .map(|a| a.chars().take(120).collect::<String>())
+                .filter(|a| !a.is_empty());
+            AxElement {
+                local_row: row_id.map(Into::into),
+                n: Some(i as u32 + 1),
+                role: n.role.clone(),
+                title: n.title.clone(),
+                label: n.label.clone(),
+                placeholder: n.placeholder.clone(),
+                id: n.id.clone(),
+                value: n.value.clone(),
+                enabled: (!n.enabled).then_some(false),
+                can_type: n.can_type,
+                help: n.help.clone(),
+                ancestor,
+                dialog,
+                layer,
+                window: n.window,
+                x: n.rect[0],
+                y: n.rect[1],
+                w: n.rect[2],
+                h: n.rect[3],
+            }
         })
         .collect();
     (table, truncated)
