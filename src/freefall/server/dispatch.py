@@ -47,6 +47,7 @@ from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
 from ..stardive import vision
 from ..act.keys import normalize_key
+from freefall.redact import redact
 from freefall.safety.gate import (
     AX_FOCUS_FAILED,
     CHORD_MODIFIERS,
@@ -54,12 +55,16 @@ from freefall.safety.gate import (
     DEFENDER_REASON,
     ESCAPED_REASON,
     MODIFIER_KEYS,
+    RETURN_CHORDS,
     SYSTEM_REASON,
+    TERMINAL_EXEC_REASON,
     TEXT_VERBS,
     TYPED_LINE_EDITED_REASON,
     SafetyGate,
     Verdict,
     _unside,
+    has_line_break,
+    is_terminal_context,
     typed_key,
 )
 from ..tasks.routines import Recording
@@ -420,6 +425,7 @@ def _reported_name(name: str) -> str:
 _HARD_CONFIRM_PREFIXES = (
     DEFENDER_REASON,
     SYSTEM_REASON,
+    TERMINAL_EXEC_REASON,
     "starts another desktop agent",
     ESCAPED_REASON,
     "the typed line is over ",
@@ -492,6 +498,49 @@ class WireGate(SafetyGate):
                         return True
         return False
 
+    def _in_terminal_context(self, targets=()) -> bool:
+        state = getattr(self.s, "state", None)
+        if not isinstance(state, dict):
+            state = {}
+        front_bundle = state.get("frontmost_bundle")
+        front_app = state.get("frontmost_app")
+        all_targets = list(targets) if targets else []
+        ax_focus = state.get("ax_focus")
+        if isinstance(ax_focus, dict):
+            all_targets.append(ax_focus)
+        return is_terminal_context(
+            frontmost_bundle=front_bundle if isinstance(front_bundle, str) else None,
+            frontmost_app=front_app if isinstance(front_app, str) else None,
+            targets=all_targets,
+        )
+
+    def _submits_terminal_line(self, cmd, held=()) -> bool:
+        if self.enters_line(cmd):
+            return True
+        held_all = self.held_keys(held)
+        if cmd.verb in TEXT_VERBS:
+            text = cmd.args["text"]
+            if "control" in held_all:
+                return any(typed_key(ch) in ("m", "j", "return") for ch in text)
+            return has_line_break(text)
+        if cmd.verb == "press":
+            keys = {_unside(k) for k in cmd.args["keys"]} | (held_all & {"control"})
+            return "return" in keys or any(c <= keys for c in RETURN_CHORDS)
+        if cmd.verb == "hold":
+            keys = {_unside(str(cmd.args.get("key")))} | (held_all & {"control"})
+            return "return" in keys or any(c <= keys for c in RETURN_CHORDS)
+        return False
+
+    def _terminal_exec_verdict(self, cmd, held=(), targets=()) -> Verdict | None:
+        if not self._submits_terminal_line(cmd, held) or not self._in_terminal_context(targets):
+            return None
+        typed_part = cmd.args["text"] if cmd.verb in TEXT_VERBS and not (self.held_keys(held) & CHORD_MODIFIERS) else ""
+        combined = f"{self.typed_line}{typed_part}"
+        lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+        raw_preview = " ; ".join(lines) if lines else ""
+        preview = redact(raw_preview).replace("\r", " ").replace("\n", " ").strip()[:120]
+        return Verdict("confirm", f"{TERMINAL_EXEC_REASON}{preview or '<Enter>'}")
+
     def _local_policy_exempts_confirm(self, cmd, verdict, held=()) -> bool:
         reason = verdict.reason or ""
         exempt = (
@@ -505,6 +554,12 @@ class WireGate(SafetyGate):
 
     def rule_check(self, cmd, held=()):
         verdict = super().rule_check(cmd, held)
+        if verdict and verdict.action == "deny":
+            return verdict
+        if (line_v := self.line_check(cmd)) is not None and line_v.action == "deny":
+            return line_v
+        if terminal_v := self._terminal_exec_verdict(cmd, held):
+            verdict = terminal_v
         if (
             verdict
             and verdict.action == "confirm"
@@ -513,7 +568,8 @@ class WireGate(SafetyGate):
         ):
             # Explicitly exempt only ordinary send/close shortcuts and plain
             # multiline input. Never erase deletion chords or high-risk rules
-            # (Defender tampering, Win+R/Win+L, agent relaunch, ANSI-C escapes).
+            # (Defender tampering, Win+R/Win+L, agent relaunch, ANSI-C escapes,
+            # terminal command execution).
             verdict = None
         if self.offered_press is None or cmd.verb != "el_press":
             return verdict
@@ -549,6 +605,7 @@ class WireGate(SafetyGate):
             and s.owner
             and resolve_platform(s.platform) == "windows"
             and bool(getattr(s, "owner_proof", None))
+            and getattr(s, "current", None) in getattr(s, "user_tasks", ())
             and s.mode in ("drive", "background")
         )
 
@@ -589,7 +646,19 @@ class WireGate(SafetyGate):
 
     async def assess(self, cmd, *args, **kwargs):
         if not self._uses_local_approval_policy():
-            return await super().assess(cmd, *args, **kwargs)
+            verdict = await super().assess(cmd, *args, **kwargs)
+            if verdict.action != "deny":
+                targets = kwargs.get("targets", args[3] if len(args) > 3 else ())
+                held = kwargs.get("held", args[4] if len(args) > 4 else ())
+                if terminal_v := self._terminal_exec_verdict(cmd, held, self._elements(cmd, targets)):
+                    return Verdict(
+                        terminal_v.action,
+                        terminal_v.reason,
+                        verdict.risk,
+                        verdict.decision_ms,
+                        verdict.backend,
+                    )
+            return verdict
         start = time.perf_counter()
         verdict = self._user_action(cmd, *args, **kwargs)
         verdict.decision_ms = (time.perf_counter() - start) * 1000
@@ -600,6 +669,9 @@ class WireGate(SafetyGate):
             return Verdict("deny", "target or task no longer current")
         if verdict := self.rule_check(cmd, held):
             return verdict
+        els = self._elements(cmd, targets)
+        if terminal_v := self._terminal_exec_verdict(cmd, held, els):
+            return terminal_v
         if allow_fast and self.fast_path and self.verified_directory(cmd, held):
             return Verdict("allow", "verified local directory")
         intent_sensitive = (
@@ -611,7 +683,7 @@ class WireGate(SafetyGate):
             cmd,
             context,
             under,
-            self._elements(cmd, targets),
+            els,
             self.keys_down(cmd, held),
             intent_sensitive=intent_sensitive,
         ):
@@ -684,7 +756,10 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
-        if self._owner_controls() and (el := cmd.args.get("element")) and cmd.verb == "el_press":
+        if verdict.reason.startswith(TERMINAL_EXEC_REASON):
+            cmd_preview = verdict.reason.removeprefix(TERMINAL_EXEC_REASON).strip()
+            what = f"确认在终端执行命令：{cmd_preview}？" if cmd_preview else "确认在终端执行当前命令？"
+        elif self._owner_controls() and (el := cmd.args.get("element")) and cmd.verb == "el_press":
             name = str(el.get("title") or el.get("label") or "")[:80]
             if name and name.isprintable():
                 what = f"确认点击「{name}」？请核对实际操作和目标。"

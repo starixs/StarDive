@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="assets/social-preview-en.png" width="100%" alt="StarDive · Open-source alternative to OpenAI Skydive for macOS & Windows" />
+  <img src="assets/social-preview-en.png" width="100%" alt="StarDive · Open-source OpenAI Skydive &amp; Freefall alternative for macOS &amp; Windows" />
 </p>
 
 <p align="center"><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
 
-<h1 align="center">StarDive Intelligent Voice Assistant</h1>
+<h1 align="center">StarDive — Open-Source OpenAI Skydive &amp; Freefall Alternative</h1>
 
-<p align="center"><b>One sentence. Hands free.</b><br />Open-source alternative to <b>OpenAI Skydive</b> for <b>macOS &amp; Windows</b> — control your desktop with voice or text (English &amp; Mandarin).<br />Ask StarDive to point out a button, walk you through the steps, or click and enter text with your permission.</p>
+<p align="center"><b>One sentence. Hands free.</b><br />Cross-platform <b>Skydive</b> &amp; <b>Freefall</b> desktop voice agent for <b>macOS &amp; Windows</b> — control your screen by voice or text (English &amp; Mandarin).<br />Runs silently in the background without hijacking your cursor, or takes over with your permission and stops on double-<code>Esc</code>.</p>
 
-<p align="center"><b><a href="https://www.starixs.com/downloads/stardive/en">Open the Official StarDive Download Page</a></b> · <a href="#why-stardive">Why StarDive</a> · <a href="#editions">Compare Editions</a> · <a href="#modes">How It Works</a> · <a href="#install">Download Guide</a> · <a href="#community">Community</a></p>
+<p align="center"><b><a href="https://www.starixs.com/downloads/stardive/en">Open the Official StarDive Download Page</a></b> · <a href="#demos">Live Demos</a> · <a href="#why-stardive">Why StarDive</a> · <a href="#editions">Compare Editions</a> · <a href="#modes">How It Works</a> · <a href="#install">Download Guide</a> · <a href="#community">Community</a></p>
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
@@ -18,10 +18,29 @@
 
 <p align="center"><sub>Mac v0.0.30 · macOS 14+ (Apple silicon) · Windows 10 / 11 x64 (v0.0.29) · Separate release<br />macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac support starting Jan 2027</sub></p>
 
+<a id="demos"></a>
+
+<p align="center">
+  <a href="assets/readme/demo-keynote.mp4">
+    <img src="assets/readme/demo-keynote.webp" width="820" alt="StarDive voice control demo on macOS Keynote: reorder slides, edit title, and start presentation" />
+  </a><br />
+  <sub><b>Voice-Controlled Keynote (20s):</b> "Move the aurora slide to the front" → "Change the title to 'Chasing the Light', then play" · <a href="assets/readme/demo-keynote.mp4">720p MP4</a></sub>
+</p>
+
+<p align="center">
+  <a href="assets/readme/demo-notes.mp4">
+    <img src="assets/readme/demo-notes.webp" width="820" alt="StarDive 6-step end-to-end desktop workflow demo: turn notes into a checklist by voice" />
+  </a><br />
+  <sub><b>6-Step End-to-End Flow (38s):</b> Select shared scope → voice instruction → convert notes into a checklist → follow up &amp; stop anytime · <a href="assets/readme/demo-notes.mp4">720p MP4</a></sub>
+</p>
+
+<details>
+<summary>Preview StarDive General &amp; Shortcuts settings</summary>
 <p align="center">
   <img src="assets/readme-introduction/general-settings.png" width="760" alt="StarDive General and Shortcuts settings" /><br />
   <sub>StarDive Agent Island and input settings</sub>
 </p>
+</details>
 
 <br />
 
@@ -60,6 +79,8 @@ Built on the public history of Freefall and independently engineered as a cross-
 | **Cross-Platform Native Apps** | **macOS 14+ (Swift 6)** + **Windows 10/11 (Rust + Tauri 2)** + Linux CLI | macOS only (closed beta) | macOS (Windows/Linux preview) |
 | **Models, Local ASR &amp; Languages** | **English &amp; Mandarin**; BYOK, **Ollama / vLLM**, Codex CLI, on-device **Qwen3-ASR / SenseVoice / Whisper** | OpenAI models only | Global APIs + Ollama |
 | **Coding Agent Integration (MCP)** | **11 stdio MCP tools** for Claude Code, Cursor &amp; Codex + client-enforced single-screen isolation | None | MCP tools |
+
+> Looking for **Freefall for Windows** or a self-hosted **OpenAI Skydive** workflow with local models? StarDive ships native macOS (Swift 6) and Windows (Rust + Tauri 2) apps with zero vendor lock-in.
 
 ---
 
@@ -115,7 +136,7 @@ Built on the public history of Freefall and independently engineered as a cross-
 
 ## Open-Source Build vs Official Release
 
-Both editions share the public core source code. Pick **BYOK / local freedom** or **one-click hosted setup**:
+Both editions share the same public **Skydive**-style desktop control core. Pick **BYOK / local freedom** or **one-click hosted setup**:
 
 | Dimension | Open-Source Build (From Source) | Official Release (Installer) |
 |---|---|---|
@@ -132,6 +153,8 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 <a id="modes"></a>
 
 ## Operating Modes
+
+Unlike foreground-only **Skydive** tools that hijack your cursor, StarDive defaults to silent **Background** control and reserves real mouse/keyboard input for explicit **Drive** mode:
 
 | Mode | Example request | Who acts | Real input | Safety &amp; takeover boundary |
 |---|---|---|---|---|
@@ -165,7 +188,7 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 ## Architecture
 
-Designed around the real-time streaming interaction paradigm popularized by **OpenAI Skydive**, StarDive separates low-latency local perception, full-duplex voice arbitration, and client-side FinalReviewGate execution across macOS, Windows, and Linux:
+Designed around the real-time streaming interaction paradigm popularized by **OpenAI Skydive** and evolved from **Freefall**’s public core, StarDive separates low-latency local perception, full-duplex voice arbitration, and client-side FinalReviewGate execution across macOS, Windows, and Linux:
 
 <p align="center">
   <img src="assets/readme/architecture-en.png" width="100%" alt="StarDive System Architecture" />
@@ -267,7 +290,7 @@ Open [2048 Classic](https://classic.play2048.co/) in a browser window on your sh
 
 <blockquote>
 
-Run `make venv` and launch stdio MCP (source builds accept `FREEFALL_PROVIDER` for Ollama or BYOK; official builds require `.venv/bin/stardive login`):
+Give Claude Code, Cursor, or Codex a local **Skydive**-style computer-use hand via 11 stdio MCP tools (keeping `freefall_*` tool names compatible with upstream **Freefall**). Run `make venv` and launch stdio MCP (source builds accept `FREEFALL_PROVIDER` for Ollama or BYOK; official builds require `.venv/bin/stardive login`):
 
 ```sh
 FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp

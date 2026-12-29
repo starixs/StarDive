@@ -2480,7 +2480,7 @@ impl<T: Transport> Client<T> {
                 Line::Click { x, y, .. } | Line::Double { x, y } | Line::Scroll { x, y, .. } | Line::Move { x, y } => {
                     (Some((*x, *y)), None)
                 }
-                Line::Drag { x1, y1, x2, y2 } => (Some((*x1, *y1)), Some((*x2, *y2))),
+                Line::Drag { x1, y1, x2, y2, .. } => (Some((*x1, *y1)), Some((*x2, *y2))),
                 _ => (None, None),
             };
             if let Some(seq) = seq_opt {

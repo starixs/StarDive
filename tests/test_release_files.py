@@ -100,3 +100,28 @@ def test_release_yml_releases_dist_only_after_the_check():
     for use in ("subject-path: dist/*", 'gh release upload "$TAG" dist/*', 'gh release create "$TAG" dist/*'):
         assert check < job.index(use), use
     assert "path: dist" in job
+
+
+def test_release_signer_jobs_use_hash_pinned_wheels_only():
+    wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    signer_req = ROOT / "scripts" / "ci" / "requirements-signer.txt"
+    assert signer_req.is_file()
+    req_text = signer_req.read_text(encoding="utf-8")
+    assert "cryptography==" in req_text
+    assert "--hash=sha256:" in req_text
+
+    # Every package block in requirements-signer.txt must stay synced with brain-lock-official.txt.
+    lock_text = (ROOT / "scripts" / "brain-lock-official.txt").read_text(encoding="utf-8")
+    blocks = [line.strip() for line in req_text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    for entry in blocks:
+        assert entry in lock_text, f"requirements-signer.txt line drifted from brain-lock-official.txt: {entry}"
+
+    # Neither signing job (hotfix / publish-oss) may run unhashed pip install or pip install -e .
+    jobs = re.split(r"(?m)^  (?=[a-z0-9_-]+:\s*$)", wf)
+    signer_jobs = [j for j in jobs if "STARDIVE_RELEASE_KEY" in j]
+    assert len(signer_jobs) >= 2
+    for job in signer_jobs:
+        assert "pip install" in job
+        assert "-e ." not in job
+        assert "--only-binary=:all: --require-hashes --no-deps -r scripts/ci/requirements-signer.txt" in job
+        assert "PYTHONPATH: src" in job

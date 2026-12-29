@@ -742,8 +742,10 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
 
     // Canonical macOS AgentIsland.swift headline & subtitle state machine.
     // Never renders legacy captions or brand names ("星图锐识") over the pill.
+    // Per #819 parity, in-flight non-stopping step failures never flash an error
+    // indicator on the pill; only terminal errors (CornerAnswer problem card) do.
     const signal=approval||card?.question||stage==="waiting"?"waiting"
-      :card?.kind==="problem"||stage==="failed_step"?"error"
+      :card?.kind==="problem"?"error"
       :runningTask?(stage==="thinking"?"thinking":(stage==="step"||stage==="working"||live?.working?"working":"thinking"))
       :done?"done"
       :connecting||stage==="reconnecting"||stage==="waiting_audio"?"waking"
@@ -775,9 +777,6 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
     }else if(approval){
       head.textContent=tr("等待确认","Waiting for confirmation");
       sub.textContent=tr("等你回答","Waiting for your answer");
-    }else if(stage==="failed_step"){
-      head.textContent=tr("这一步没成功","That step didn't work");
-      sub.textContent=detail||"";
     }else if(!card&&stage==="failure_visible"&&title){
       // Fallback only when CornerAnswer window is unavailable (e.g. single-page unit tests).
       head.textContent=title;sub.textContent=detail||"";
@@ -830,6 +829,13 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
   }
   return {render,volume:motion.volume,hideMenu,collapse:()=>dismiss(true),dismiss,expand:wake,wake,
     status(name,note,kind){
+      // Retire in-flight single-step failure UI feedback (#819 parity): keep logs/history
+      // intact while smoothly returning an active task pill to thinking without flashing error.
+      if(kind==="failed_step"){
+        if(stage==="working"||stage==="step"){stage="thinking";detail="";}
+        render();
+        return;
+      }
       if(kind==="thinking"||kind==="working"||kind==="step"||kind==="waking"||kind==="listening"){
         clearTimeout(doneTimer);
         done=false;

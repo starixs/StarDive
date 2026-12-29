@@ -44,6 +44,8 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Protocol
+
+from freefall import secrets_store
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
@@ -697,7 +699,27 @@ class MacOSKeychainStore:
             raise RaixisAuthError(f"failed to remove Raixis session from macOS Keychain (exit {proc.returncode})")
 
 
+class MemoryCredentialStore(CredentialStore):
+    """In-memory Raixis credential store fed over stdin by a native app Keychain owner."""
+
+    def save(self, session: RaixisSession) -> None:
+        raw = json.dumps(session.to_dict(), ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        encoded = base64.b64encode(raw).decode("ascii")
+        secrets_store.set_raixis_session(encoded, dirty=True)
+
+    def load(self) -> RaixisSession | None:
+        raw = secrets_store.get_raixis_session()
+        if not raw:
+            return None
+        return _decode_session_payload(raw)
+
+    def clear(self) -> None:
+        secrets_store.clear_raixis_session()
+
+
 def default_store() -> CredentialStore:
+    if secrets_store.is_app_keychain_owned():
+        return MemoryCredentialStore()
     custom, _ = _env_with_fallback("STARDIVE_RAIXIS_CREDENTIAL_FILE", "SEEDDIVE_RAIXIS_CREDENTIAL_FILE")
     if custom:
         return FileCredentialStore(custom)
