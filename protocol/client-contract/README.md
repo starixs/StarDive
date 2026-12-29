@@ -13,9 +13,9 @@ This directory holds machine-readable cross-platform test fixtures enforcing the
 | `arbiter_cases.json` | `12` `InputArbiter` & `KillSwitch` traces: double-Esc `kill_all` within `1.0 s` (idle & busy), post-kill reset, single-Esc busy interrupt, agent-tagged self-event immunity (`0x05C7_D1FE`), and `PointerTolerance` (`sensitive`, `standard`, `assistive` `0.50 s` / `48 pt` travel). | Python (schema), Swift, Rust |
 | `keys_cases.json` | `30` key alias normalization (`delete`/`backspace`/`bksp` → `"delete"`, `forwarddelete`/`del` → `"forwarddelete"`, modifier aliases across `press`/`hold`/`release`) and `press` combo parsing cases (`cmd++`, spacing, malformed `+` rejection, unknown key rejection). | Python (`act.keys` & `commands.parse_line`), Swift (`Keys` & `CommandParser`), Rust (`lines::parse`) |
 | `platform_params.json` | Contract-sanctioned constants and OS-specific adaptation parameters (scroll `40 px/line`, drag `50 ms / 8 steps / 12 ms`, takeover cooldown `0.45 s`, secure-field hold report debounce `2.0 s`, per-OS typing chunking/pacing). | Python (schema), Swift, Rust |
-| `pending_python.json` | `2` tracked `keys_cases_win32` entries where `act/keys.py` maps `"delete"` under `sys.platform == "win32"`. | Python |
+| `pending_python.json` | `2` tracked `keys_cases_win32` entries where `src/freefall/act/keys.py` maps `"delete"` under `sys.platform == "win32"`. | Python |
 | `pending_swift.json` | `0` tracked Swift `FreefallCore` divergences. | Python (integrity), Swift |
-| `pending_rust.json` | `12` tracked `keys_cases` entries (`KEY-14..25`) where `clients/core/src/lines.rs` defers alias normalization and unknown-key rejection to `win/keys.rs` dispatch. | Python (integrity), Rust |
+| `pending_rust.json` | `12` tracked `keys_cases` entries (`KEY-14..25`) where `clients/core/src/lines.rs` defers alias normalization and unknown-key rejection to `clients/windows/src/keys.rs` dispatch. | Python (integrity), Rust |
 
 ## Strict `pending_python.json` / `pending_swift.json` / `pending_rust.json` Discipline
 
