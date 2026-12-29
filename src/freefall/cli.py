@@ -269,6 +269,7 @@ def _key_vendor(spec: str) -> str | None:
         "qwen": "dashscope",
         "qwen-omni": "dashscope",
         "qwen-direct": "dashscope",
+        "deepseek-direct": "deepseek",
     }.get(vendor, vendor)
 
 

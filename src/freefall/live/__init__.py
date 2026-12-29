@@ -41,6 +41,7 @@ LIVE_VENDORS = {
     "qwen": "qwen",
     "qwen-omni": "qwen",
     "qwen-direct": "qwen_direct",
+    "deepseek-direct": "deepseek_direct",
     "dashscope": "qwen",
     "fake": "fake",
 }
