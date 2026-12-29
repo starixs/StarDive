@@ -41,6 +41,9 @@ pub struct ClientConfig {
     pub confirmations: Option<bool>,
     /// Advertise `"live"` and `"voice.out"` capabilities in `session.create`.
     pub advertise_live: bool,
+    /// Advertise `"seed.jev"` (TypeSafe Jev grounding). Only when the user opted
+    /// in and saw the Jev disclosure, matching macOS `SessionConfig.seedJev`.
+    pub advertise_jev: bool,
     /// Advertise `"ui.surface.v1"` (ephemeral island micro-surfaces) in `session.create`.
     pub advertise_ui_surface: bool,
     /// Advertise `"ui.pinned.v1"` (top-right pinned desktop widgets) in `session.create`.
@@ -72,6 +75,7 @@ impl ClientConfig {
             confirm_risky: true,
             confirmations: None,
             advertise_live: false,
+            advertise_jev: false,
             advertise_ui_surface: false,
             advertise_ui_pinned: false,
             pointer_visual: false,
@@ -788,7 +792,9 @@ impl<T: Transport> Client<T> {
             capabilities.push(CAPABILITIES[2].to_string()); // "voice.out"
             if self.cfg.owner_token.is_some() && self.cfg.mode == Mode::Drive {
                 capabilities.push("seed.direct".into());
-                capabilities.push("seed.jev".into());
+                if self.cfg.advertise_jev {
+                    capabilities.push("seed.jev".into());
+                }
             }
         }
         if self.cfg.advertise_ui_surface {

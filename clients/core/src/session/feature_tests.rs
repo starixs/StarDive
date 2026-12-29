@@ -1790,7 +1790,7 @@ fn round1_pr1_batch_flush_dedup_and_send_chord_guards() {
 }
 
 #[test]
-fn owner_drive_live_sessions_advertise_seed_direct_and_jev_capabilities() {
+fn owner_drive_live_sessions_advertise_seed_direct_but_never_implicit_jev() {
     for (mode, owner, live, expect_seed_direct) in [
         (Mode::Drive, Some("tok"), true, true),
         (Mode::Background, Some("tok"), true, false),
@@ -1833,6 +1833,7 @@ fn owner_drive_live_sessions_advertise_seed_direct_and_jev_capabilities() {
         let msg: Value = serde_json::from_str(&raw).unwrap();
         let caps = msg["data"]["capabilities"].as_array().unwrap();
         assert_eq!(caps.contains(&json!("seed.direct")), expect_seed_direct);
-        assert_eq!(caps.contains(&json!("seed.jev")), expect_seed_direct);
+        // Jev sends data to a third party: never advertised without explicit opt-in.
+        assert!(!caps.contains(&json!("seed.jev")));
     }
 }
