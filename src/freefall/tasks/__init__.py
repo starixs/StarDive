@@ -52,7 +52,6 @@ class TaskStore:
     def __init__(self, path: str | Path = ":memory:", session: str = "", next_id: Callable[[], int] | None = None):
         in_memory = str(path) == ":memory:"
         self._db_path = None if in_memory else str(path)
-        self._wal_hardened = in_memory or os.name != "posix"
         if not in_memory:
             db_path = Path(path)
             parent = db_path.parent
@@ -99,39 +98,29 @@ class TaskStore:
         self.next_id = next_id
 
     def _harden_db_files(self) -> None:
-        """Tighten POSIX file permissions on tasks.sqlite and its WAL/SHM sidecars without TOCTOU."""
-        if self._wal_hardened or self._db_path is None:
+        """Probe sidecars on each write because journal mode can change after construction."""
+        if self._db_path is None or os.name != "posix":
             return
-        wal_seen = False
-        shm_seen = False
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         uid = os.getuid()
-        for candidate in (
-            self._db_path,
-            f"{self._db_path}-wal",
-            f"{self._db_path}-shm",
-            f"{self._db_path}-journal",
-        ):
-            fd = -1
+
+        def needs_chmod(st: os.stat_result) -> bool:
+            return stat.S_ISREG(st.st_mode) and st.st_uid == uid and stat.S_IMODE(st.st_mode) != 0o600
+
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            candidate = self._db_path + suffix
             try:
+                if not needs_chmod(os.lstat(candidate)):
+                    continue
                 fd = os.open(candidate, flags)
-                st = os.fstat(fd)
-                if stat.S_ISREG(st.st_mode) and st.st_uid == uid:
-                    os.fchmod(fd, 0o600)
-                    if candidate.endswith("-wal"):
-                        wal_seen = True
-                    elif candidate.endswith("-shm"):
-                        shm_seen = True
+                try:
+                    # The path may have changed since lstat. Only trust the opened file for chmod.
+                    if needs_chmod(os.fstat(fd)):
+                        os.fchmod(fd, 0o600)
+                finally:
+                    os.close(fd)
             except OSError:
                 pass
-            finally:
-                if fd >= 0:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-        if wal_seen and shm_seen:
-            self._wal_hardened = True
 
     def close(self) -> None:
         self.db.close()
