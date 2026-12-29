@@ -1,6 +1,6 @@
 # StarDive Brain↔Client Contract Specification
 
-> Baseline: `origin/main` @ `2ad94b32` (post single-screen-only `#801`–`#806`).
+> Baseline: `origin/main` @ `ace6ea4a` integrated with `#843` (Rust core & Windows engine), `#844` (Windows shell), and `#842` (shared Python brain).
 > Wire schema: [`protocol/freefall-protocol.v1.json`](../../protocol/freefall-protocol.v1.json) (v1).
 > Executable fixtures: [`protocol/client-contract/`](../../protocol/client-contract/README.md).
 
@@ -18,7 +18,7 @@ StarDive maintains two native desktop clients against one shared Python brain:
 
 Source files are **not** ported line-by-line across Swift and Rust. Parity is defined and enforced across three boundaries:
 
-1. **Single Brain Logic**: Prompts, planning, retry/recovery, stopping policy, task budgets, and user-facing copy live once in the Python brain. The brain branches on negotiated `session.create.capabilities`, never on `platform` for business logic (`platform` is used only at the adaptation edge for default shortcut modifiers and OS-specific permission guidance).
+1. **Single Brain Policy, Data-Driven OS Adaptations**: Prompts, planning, retry/recovery, safety decisions, stopping policy, task budgets, and user-facing copy live once in the shared Python brain. Feature routing branches on negotiated `session.create.capabilities` (for example, `direct_live_client` is unified on capability `"seed.direct"` rather than `platform != "windows"`), while data-driven OS adaptations—keyboard modifier conventions (`cmd` vs `ctrl`), Windows Drive `type` line-length chunking, OS-specific permission guidance strings, and `input.open_app` foreground settle checks—are keyed on `session.platform` and capabilities, never on the brain's host `sys.platform`.
 2. **Wire & Safety Contract**: Command DSL, execution receipts (`computer.command.results` XOR `computer.input.nack`), canonical error codes, zero-delivery semantics, safety gate rules, and key normalization obey one contract validated by shared JSON fixtures in `protocol/client-contract/`.
 3. **Product UX Invariants**: Agent Island, Corner Answer, verbal confirmation handoff, and decoupled Mute vs Stop vs double-Esc behave identically on both platforms.
 
@@ -88,13 +88,13 @@ Wire `error` strings follow `<code>` or `<code>: <ascii_detail>`, where `<code>`
 | Gate 3 & frame / target freshness | `stale_target` | Zero (usual) | Local `64×64` ROI mutated, `1500 ms` frame age mutated, explicit `frame_seq` evicted from ring, display/surface changed, `confirm_token` mismatch/expiry, or `secure_input_active`. |
 | Gate 4 confirmation handoff | `local_ax_guard_confirm`, `local_ax_guard_cancelled`, `local_ax_guard_timeout` | Zero (`posted: "0"`) | `local_ax_guard_confirm` includes explicit `"posted": "0"`, single-use `confirm_token`, and `confirm_summary`. Token never persisted to disk logs. |
 | Frame mapping | `no_frame_mapping` | Zero | Coordinate or element command lacks any frame mapping. **Pure keyboard commands (`press`, `type`, `hold`, `release`) do not require `frame_seq`**; an explicit evicted `frame_seq` returns `stale_target`. |
-| Scope & target binding | `off_target_window`, `off_target_app`, `off_target_element`, `no_target_app`, `target_not_front`, `target_changed`, `opened_app_not_at_target` | Zero (`target_changed` partial when mid-type) | Shared display boundary, Background target binding, or element ownership checks. Foreground Drive pixel clicks never fail for child-HWND hover shifts or `0 px` landing checks. |
+| Scope & target binding | `off_target_window`, `off_target_app`, `off_target_element`, `no_target_app`, `target_not_front`, `target_changed`, `opened_app_not_at_target`, `background_focus` | Zero (`target_changed` partial when mid-type) | Shared display boundary, Background target binding, or element ownership checks. Foreground Drive pixel clicks never fail for child-HWND hover shifts or `0 px` landing checks. |
 | AX / element verification | `element_disabled`, `ax_focus_failed`, `focus_unverified`, `selection_unverified`, `replacement_unverified`, `insertion_unverified`, `press_unverified` | Zero or Partial | **`element_disabled` applies only to AX/UIA action paths** (element commands, Background AX click/insert). Foreground Drive pixel clicks post HID normally (`R-ERR-05..06`). |
 | Close / quit uncertainty | `effect_unknown` | Partial | Close/quit chord posted, but process/window exit could not be confirmed (`observed.quit = "unverified"` on close/quit chords only). |
-| App / URL / folder launch | `open_not_found`, `open_invalid_url`, `open_scheme_refused`, `open_failed`, `open_timeout` | Zero (`open_timeout` unknown/partial) | Lookup/invocation failures only. Once launch/activation is issued, client returns `ok: true` with `observed` facts (`open`, `opened_app`, `front`); multi-window or slow foregrounding is not a client error (`R-ERR-08`). |
-| OS permission / UIPI / desktop | `post_permission_denied`, `event_creation_failed` | Zero or Partial | Accessibility permission missing, UIPI elevation block, or secure desktop block. Reported per step without killing the session (`R-ERR-10`). |
-| Clipboard & overlay | `copy_failed`, `draw_paused`, `draw_secure_field`, `draw_limit` | Zero | Clipboard write failure (`copy_failed`, never `clipboard_unavailable`) and overlay annotation limits/guards. |
-| Grammar & safety chord refusal | `bad_command` | Zero | Malformed DSL line, out-of-bounds frame coordinates, OS-critical session chords, typing while shortcut modifier is held, or split close chords. |
+| App / URL / folder launch | `open_not_found`, `open_needs_location`, `open_invalid_url`, `open_scheme_refused`, `open_unavailable`, `ambiguous_app`, `unsupported_app`, `open_failed`, `open_timeout` | Zero (`open_timeout` unknown/partial) | Lookup, capability (`open_unavailable`), or OS launch failures only. Once launch/activation is issued, client returns `ok: true` with `observed` facts (`open`, `opened_app`, `front`); multi-window or slow foregrounding is not a client error (`R-ERR-08`). |
+| OS permission / UIPI / physical modifier | `post_permission_denied`, `event_creation_failed`, `user_modifier_held` | Zero or Partial | Accessibility permission missing, UIPI/secure-desktop block, or user physically holding a non-exempt modifier key in Drive (`user_modifier_held`). Reported per step without killing the session (`R-ERR-10`, `R-TAKE-07`). |
+| Clipboard & overlay | `copy_failed`, `draw_paused`, `draw_secure_field`, `draw_limit` | Zero | `copy X Y W H` writes brain-cut `cmd.image.png` directly to the OS clipboard without requiring an overlay (falling back to retained local frame crop only when `image` is absent) and reports `copy_failed` with zero-delivery `observed` on failure (`R-ERR-11`). |
+| Grammar & safety chord refusal | `bad_command` | Zero | Malformed DSL line, out-of-bounds frame coordinates, OS-critical session chords, typing while agent shortcut modifier is held, or split close chords. |
 
 ---
 
@@ -104,7 +104,7 @@ Wire `error` strings follow `<code>` or `<code>: <ascii_detail>`, where `<code>`
 
 - **Verbs**: `move`, `click`, `double`, `drag`, `scroll`, `type`, `press`, `hold`, `release`, `wait`, `open`, `copy`, `inspect`, `point`, `say`, `done`, `note`, `task`, `focus`, plus overlay drawing verbs (`box`, `highlight`, `circle`, `ellipse`, `line`, `arrow`, `stroke`, `step`, `label`, `card`, `text`, `pen`, `marker`, `erase`, `clear`, `answer`, optional `ink ` prefix).
 - **Numbers & Bounds**: Decimal numbers within `Int32` rounded half-to-even (`round_ties_even`). Frame-pixel coordinates outside `[0, width) × [0, height)` are rejected with zero delivery (`bad_command`).
-- **Strings**: Quoted escapes `\n`, `\t`, `\"`, `\'`, `\\` (unknown escapes preserved verbatim); `type` length `1..=2000` characters (`MAX_TYPE_CHARS = 2000`); `open` length `1..=200` printable characters; `wait` `0..=10000` ms (`MAX_WAIT_MS = 10000`).
+- **Strings & `copy` (`R-CMD-06`, `R-CMD-19`)**: Quoted escapes `\n`, `\t`, `\"`, `\'`, `\\` (unknown escapes preserved verbatim); `type` length `1..=2000` characters (`MAX_TYPE_CHARS = 2000`); `open` length `1..=200` printable characters; `wait` `0..=10000` ms (`MAX_WAIT_MS = 10000`). `copy X Y W H` (`W, H >= 8`) consumes the brain-cut `cmd.image.png` directly (falling back to a retained shared-frame crop only when `image` is omitted), posts zero OS input, and returns `observed: {"via": "clipboard", "copied": "picture"}` or zero-delivery `copy_failed`.
 
 ### 3.2 Key Normalization & Chords (`R-CMD-07..12`, `R-CMD-16..18`)
 
@@ -118,7 +118,7 @@ Shared test cases live in [`keys_cases.json`](../../protocol/client-contract/key
    - `command`, `meta`, `super`, `win`, `⌘` → `"cmd"` (literal ⌘ on macOS, literal Win key on Windows; clients never swap `cmd` ↔ `control`).
    - `ctrl`, `ctl`, `⌃` → `"control"`; `alt`, `opt`, `⌥` → `"option"`; `⇧` → `"shift"`.
    - `enter`, `ret`, `↩` → `"return"`; `esc` → `"escape"`; `pgup`/`page_up` → `"pageup"`; `pgdn`/`page_down` → `"pagedown"`; `arrowleft`/`arrowright`/`arrowup`/`arrowdown` → `"left"`/`"right"`/`"up"`/`"down"`; `spacebar` → `"space"`; `plus` → `"+"`.
-   - `press`, `hold`, and `release` normalize key names and reject unknown keys **at parse time** before any event planning.
+   - `press`, `hold`, and `release` normalize key names and reject unknown keys before event dispatch.
    - Trailing `++` in a combo (e.g. `cmd++`, `control++`) denotes modifier + `"+"`; a standalone `+`, leading `+t`, trailing `cmd+`, or middle `a++b` is rejected.
 3. **Close & Session Chords (`R-CMD-16..18`)**:
    - Close chords: `cmd+w` (window) / `cmd+q` (quit) on macOS; `ctrl+w`, `ctrl+f4` (window) / `alt+f4` (quit) on Windows. Splitting a close chord across `hold` + `press` is rejected (`bad_command: use a single close chord`).
@@ -211,7 +211,7 @@ Shared test cases live in [`arbiter_cases.json`](../../protocol/client-contract/
 ### 5.3 Product UX Invariants (`R-PROD-01..19`)
 
 - **Verbal Confirmation UX (`R-PROD-12`)**: High-risk confirmation prompts display as read-only text in the top-right Corner Answer while the user approves or declines verbally through the black Agent Island (or cancels via Esc). There is **no** interactive confirmation card, **no** approve/reject click buttons, and **no** visible or hover-paused countdown.
-- **Unified History & Global Memory (`R-PROD-06..08`)**: Task history and memory persistence (`MemoryPolicy.remembers`: memory enabled, non-first-run, user-initiated, `done`, not awaiting input) are driven solely by brain `task.updated` events across both text and Live voice tasks, stored in a single global store (`~/.stardive/memory.json`), never sharded per model provider.
+- **Unified History & Global Memory (`R-PROD-06..08`)**: Task history and memory persistence (`MemoryPolicy.remembers`: memory enabled, non-first-run, user-initiated, `done`, not awaiting input) are driven solely by brain `task.updated` events across both text and Live voice tasks, stored in a single global per-user encrypted store (`stardive-memory.sqlite` encrypted with a Keychain key on macOS; `~/.stardive/memory.bin` protected by DPAPI on Windows—never sharded per model provider).
 - **Non-Blocking Settings & Corner Answer (`R-PROD-05`, `R-PROD-13..16`)**: Settings (memory, app notes, voiceprint, billing, sign-out) remain editable while Live is standing by or running. Corner Answer tracks stream revisions so new replies with identical text still appear after dismissal, and `problem` notices never auto-collapse.
 
 ---
@@ -224,4 +224,37 @@ Executable cross-platform contract fixtures live under [`protocol/client-contrac
 - **Swift**: [`app/Tests/FreefallCoreTests/ClientContractTests.swift`](../../app/Tests/FreefallCoreTests/ClientContractTests.swift) (tracked by [`pending_swift.json`](../../protocol/client-contract/pending_swift.json))
 - **Rust**: [`clients/core/tests/client_contract.rs`](../../clients/core/tests/client_contract.rs) (tracked by [`pending_rust.json`](../../protocol/client-contract/pending_rust.json))
 
-Any baseline divergence on `2ad94b32` is explicitly tracked in `pending_python.json`, `pending_swift.json`, or `pending_rust.json`. Unlisted divergences fail immediately, and listed pending cases **must still differ**—as soon as a fix lands, the runner fails until the stale pending entry is removed.
+Any remaining divergence on the post-`#843`/`#844`/`#842` baseline is explicitly tracked in `pending_python.json`, `pending_swift.json`, or `pending_rust.json`. Unlisted divergences fail immediately, and listed pending cases **must still differ**—as soon as a fix lands, the runner fails until the stale pending entry is removed.
+
+---
+
+## 7. Known Gaps & Test Coverage Boundaries (已知差距与测试覆盖边界)
+
+### 7.1 Shared Cross-Runner JSON Fixtures vs Native Component Suites
+
+Not every contract rule in Sections 2–5 is currently executed by a three-language shared JSON fixture. The table below states the exact boundary between cross-runner fixture enforcement and per-platform unit/integration test suites:
+
+| Contract Area | Shared JSON Fixture (`protocol/client-contract/`) | Native Per-Platform Coverage |
+|---|---|---|
+| Gate 1 temporal, epoch, takeover cooldown & `wait` credit | **Enforced** — `gate1_cases.json` (`15` multi-step traces executed in Swift & Rust; schema validated in Python) | `FinalReviewGateCoreTests.swift`, `clients/core/src/final_gate.rs` |
+| Physical Takeover `InputArbiter` & double-Esc `KillSwitch` | **Enforced** — `arbiter_cases.json` (`12` traces executed in Swift & Rust; schema validated in Python) | `SafetyTests.swift`, `PointerToleranceTests.swift`, `clients/core/src/safety.rs` |
+| Key & Chord Normalization (`press`, `hold`, `release`) | **Enforced** — `keys_cases.json` (`30` cases across Swift, Rust, and Python `darwin` + `win32`; `12` parse-time alias/unknown-key cases in `pending_rust.json`, `2` `win32` host-`delete` cases in `pending_python.json`) | `ParserTests.swift`, `clients/core/src/lines.rs`, `clients/windows/src/keys.rs` |
+| Canonical Error Code Catalog & Brain Zero-Delivery (`not_executed`) | **Enforced** — `error_codes.json` (`54` codes checked against `seed_trace.ERRORS` and `x-client-errors`; `13` `WireSink` zero-delivery receipt cases executed in Python) | `test_final_gate_p0_p1.py`, `ProtocolSpecTests.swift`, `clients/core/tests/spec.rs` |
+| `Client::execute` Wire Receipt Probes | **Partial Cross-Runner** — `error_codes.json` `rust_client_probes` (`10` probes executed end-to-end against `Client<MemTransport>` in Rust; Swift `ClientContractTests` validates `WireCommand` JSON decoding on all `10` probes rather than executing `ClientSession`, which resides in `FreefallClient`) | `ClientSessionTests.swift` (macOS `FreefallClientTests`), `clients/core/tests/session_fake.rs` |
+| Gate 3 `64×64` 3-channel RGB+luma ROI & cross-resolution inspect | *Per-platform suites only* (no shared JSON fixture yet) | `SafetyTests.swift`, `FinalReviewGateCoreTests.swift`, `clients/core/src/tile_diff.rs` |
+| Gate 4 single-use `confirm_token` TOCTOU & `50 ms`/`200 ms` AX/UIA probe | *Per-platform suites only* (no shared JSON fixture yet) | `ClientSessionTests.swift`, `clients/core/src/ax_guard.rs`, `clients/windows-app` `feature_tests.rs` |
+| Secure-field `0 ms` frame hold & `2.0 s` report debounce | *Per-platform suites only* | `SecureFieldMask` tests (macOS), `clients/windows/src/win/review.rs`, `session_fake.rs` |
+| `FramePacer` (`250 ms` / `60 ms` / `150 ms`) & `16`-video / `64`-audio backpressure | *Per-platform suites only* | `BrainConnection` & `FrameGate` tests (macOS), `clients/core/src/pacing.rs` & `backpressure.rs` |
+| WebSocket exponential-backoff auto-reconnect | *Per-platform suites only* | `BrainConnection.swift` tests, `SessionHost::execute_live` tests (`clients/windows-app`) |
+| Agent Island & Corner Answer UI flows | *Per-platform suites only* | `FreefallAppTests` (macOS), `clients/windows-app/tests/*.cjs` (Playwright/WebView2) |
+
+### 7.2 Tracked Divergences & Architectural Boundaries
+
+1. **Parse-Time vs Dispatch-Time Key Alias Canonicalization (`KEY-14..25` in `pending_rust.json`)**:
+   - Rust `freefall-client-core::lines::parse` lowercases key tokens and validates combo structure (`+`, `cmd++`, empty segments) at parse time, but defers alias canonicalization (`backspace`/`bksp` → `delete`, `del` → `forwarddelete`, `ctrl` → `control`, `alt` → `option`, `win` → `cmd`, `esc` → `escape`, `enter` → `return`) and unknown-key rejection to `clients/windows/src/win/keys.rs` at dispatch time. All `12` cases remain tracked in `pending_rust.json` until `lines::parse` adopts shared parse-time key normalization.
+   - Similarly, `pending_python.json` tracks `KEY-01` and `KEY-07` under `keys_cases_win32` because `src/freefall/act/keys.py` retains its `sys.platform == "win32"` `"delete" -> "forwarddelete"` branch for legacy `freefall-lines` `lines_cases.json` parity while `qwen_direct.py` normalizes by `session.platform`.
+2. **Residual Data-Driven `session.platform` Adaptations in `src/freefall/`**:
+   - Roughly `120` data-driven `session.platform` checks remain in `src/freefall/` for legitimate OS differences (`cmd` vs `ctrl` shortcut generation and prompt hints, `WINDOWS_DRIVE_TYPE_CHARS` chunking, macOS Accessibility vs Windows UIPI permission guidance, and `open` foreground settle checks).
+   - Capability and policy forks (`direct_live_client` excluding Windows, `SessionKey.live` splitting text/voice WebSockets, per-provider `memory-{provider}.bin` sharding, and `clipboard_unavailable` / overlay-coupled `copy`) have been eliminated in `#842`–`#844`.
+3. **Monolithic Core Module Size Debt**:
+   - Core orchestration files (`src/freefall/live/qwen_direct.py`, `src/freefall/server/session.py`, and `clients/windows-app/src-tauri/src/session_host.rs`) remain large monoliths and are scheduled for behavior-preserving modular decomposition now that the cross-platform contract fixtures lock externally observable behavior.

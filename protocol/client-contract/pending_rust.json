@@ -1,17 +1,11 @@
 {
   "schema": 1,
   "about": [
-    "Known divergences between Rust freefall-client-core on baseline 2ad94b32 and protocol/client-contract/ fixtures.",
+    "Known divergences between Rust freefall-client-core on the post-#843/#844/#842 baseline and protocol/client-contract/ fixtures.",
     "Unlisted divergences fail immediately.",
     "Every listed (suite, id) MUST still diverge; once a fix lands and the case passes, client_contract.rs fails until the entry is removed."
   ],
   "cases": [
-    {
-      "suite": "arbiter_cases",
-      "id": "ARB-12/assistive-unpositioned-move-uses-050s-window",
-      "rule": "R-TAKE-03",
-      "reason": "clients/core/src/safety.rs uses a 0.25s window instead of 0.50s when UserEventKind::MouseMove carries no coordinates in Assistive tolerance."
-    },
     {
       "suite": "keys_cases",
       "id": "KEY-14/alias-backspace-to-delete",
@@ -83,36 +77,6 @@
       "id": "KEY-25/combo-unknown-key-rejected",
       "rule": "R-CMD-07",
       "reason": "clients/core/src/lines.rs accepts unknown key 'nope' in press combo until OS dispatch."
-    },
-    {
-      "suite": "error_codes",
-      "id": "ERR-PROBE-05/bad-command-carries-zero-delivery-observed",
-      "rule": "R-RCPT-02",
-      "reason": "clients/core/src/session.rs omits observed:{via:'none',posted:'0'} on bad_command refusals outside its 6-code whitelist."
-    },
-    {
-      "suite": "error_codes",
-      "id": "ERR-PROBE-06/no-frame-mapping-carries-zero-delivery-observed",
-      "rule": "R-RCPT-02",
-      "reason": "clients/core/src/session.rs omits observed:{via:'none',posted:'0'} on no_frame_mapping refusals."
-    },
-    {
-      "suite": "error_codes",
-      "id": "ERR-PROBE-07/mode-mismatch-returns-mode-unavailable",
-      "rule": "R-ERR-03",
-      "reason": "clients/core/src/safety.rs check_mode returns 'bad_command: mode ...' (without observed) instead of 'mode_unavailable'."
-    },
-    {
-      "suite": "error_codes",
-      "id": "ERR-PROBE-08/evicted-explicit-frame-seq-returns-stale-target",
-      "rule": "R-ERR-04",
-      "reason": "clients/core/src/session.rs returns 'no_frame_mapping' (without observed) instead of zero-delivery 'stale_target' when an explicit frame_seq is evicted."
-    },
-    {
-      "suite": "error_codes",
-      "id": "ERR-PROBE-09/frameless-keyboard-command-executes",
-      "rule": "R-ERR-04",
-      "reason": "clients/core/src/session.rs requires frame_seq/seq on pure keyboard commands and returns 'no_frame_mapping'."
     }
   ]
 }

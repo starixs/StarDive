@@ -2,18 +2,20 @@
 
 This directory holds machine-readable cross-platform test fixtures enforcing the [StarDive Brain↔Client Contract Specification](../../docs/design/client-contract.md) across the Python brain (`src/freefall/`), macOS Swift client (`app/Sources/FreefallCore/`), and Windows/Linux Rust client core (`clients/core/`).
 
+> Integration order: `#843` (Rust core & Windows engine) → `#844` (Windows desktop shell) → `#842` (Python shared brain) → `#841` (this contract & fixture suite). `error_codes.json` and `pending_rust.json` reflect the integrated post-`#843`/`#844`/`#842` baseline.
+
 ## Fixture Catalog
 
-| File | Scope | Consumers |
+| File | Scope & Case Count | Consumers |
 |---|---|---|
-| `error_codes.json` | Canonical wire error codes, delivery classes (`zero`, `partial_or_posted`, `zero_or_partial`, `brain_internal`), `seed_trace.ERRORS` & `freefall-protocol.v1.json` `x-client-errors` parity, brain zero-delivery (`not_executed`) receipt cases, and Rust `Client<MemTransport>` wire receipt probes. | Python, Swift, Rust |
-| `gate1_cases.json` | Multi-step `FinalReviewGate` state-machine traces: monotonic epoch floor, `effective_ts = min(frame_ts, captured_ts)` vs `last_interrupt_ts`, `0.45 s` physical takeover cooldown & extension, `readonly_mode`, 5-gate short-circuit priority, `wait` `elapsed_credit_ms` deduction, annotation fencing, and `resetEpochForNewLiveRun()`. | Python (schema), Swift, Rust |
-| `arbiter_cases.json` | `InputArbiter` & `KillSwitch` traces: double-Esc `kill_all` within `1.0 s` (idle & busy), post-kill reset, single-Esc busy interrupt, agent-tagged self-event immunity (`0x05C7_D1FE`), and `PointerTolerance` (`sensitive`, `standard`, `assistive` `0.50 s` / `48 pt` travel). | Python (schema), Swift, Rust |
-| `keys_cases.json` | Key alias normalization (`delete`/`backspace`/`bksp` → `"delete"`, `forwarddelete`/`del` → `"forwarddelete"`, modifier aliases across `press`/`hold`/`release`) and `press` combo parsing (`cmd++`, spacing, malformed `+` rejection, unknown key rejection). | Python (`act.keys` & `commands.parse_line`), Swift (`Keys` & `CommandParser`), Rust (`lines::parse`) |
+| `error_codes.json` | `54` canonical wire/brain error codes (`48` in `seed_trace.ERRORS`, `16` in `freefall-protocol.v1.json` `x-client-errors`), `13` brain zero-delivery (`not_executed`) receipt cases, and `10` Rust `Client<MemTransport>` wire receipt probes (`WireCommand`-validated in Python & Swift). | Python, Swift, Rust |
+| `gate1_cases.json` | `15` multi-step `FinalReviewGate` state-machine traces: monotonic epoch floor, `effective_ts = min(frame_ts, captured_ts)` vs `last_interrupt_ts`, `0.45 s` physical takeover cooldown & extension, `readonly_mode`, 5-gate short-circuit priority, `wait` `elapsed_credit_ms` deduction, annotation fencing, and `resetEpochForNewLiveRun()`. | Python (schema), Swift, Rust |
+| `arbiter_cases.json` | `12` `InputArbiter` & `KillSwitch` traces: double-Esc `kill_all` within `1.0 s` (idle & busy), post-kill reset, single-Esc busy interrupt, agent-tagged self-event immunity (`0x05C7_D1FE`), and `PointerTolerance` (`sensitive`, `standard`, `assistive` `0.50 s` / `48 pt` travel). | Python (schema), Swift, Rust |
+| `keys_cases.json` | `30` key alias normalization (`delete`/`backspace`/`bksp` → `"delete"`, `forwarddelete`/`del` → `"forwarddelete"`, modifier aliases across `press`/`hold`/`release`) and `press` combo parsing cases (`cmd++`, spacing, malformed `+` rejection, unknown key rejection). | Python (`act.keys` & `commands.parse_line`), Swift (`Keys` & `CommandParser`), Rust (`lines::parse`) |
 | `platform_params.json` | Contract-sanctioned constants and OS-specific adaptation parameters (scroll `40 px/line`, drag `50 ms / 8 steps / 12 ms`, takeover cooldown `0.45 s`, secure-field hold report debounce `2.0 s`, per-OS typing chunking/pacing). | Python (schema), Swift, Rust |
-| `pending_python.json` | Explicit allowlist of currently diverging `(suite, id)` cases in Python `freefall.act.keys` / `freefall.commands.parse_line` (covering `keys_cases_darwin` and `keys_cases_win32`). | Python |
-| `pending_swift.json` | Explicit allowlist of currently diverging `(suite, id)` cases in Swift `FreefallCore`. | Python (integrity), Swift |
-| `pending_rust.json` | Explicit allowlist of currently diverging `(suite, id)` cases in Rust `freefall-client-core`. | Python (integrity), Rust |
+| `pending_python.json` | `2` tracked `keys_cases_win32` entries where `act/keys.py` maps `"delete"` under `sys.platform == "win32"`. | Python |
+| `pending_swift.json` | `0` tracked Swift `FreefallCore` divergences. | Python (integrity), Swift |
+| `pending_rust.json` | `12` tracked `keys_cases` entries (`KEY-14..25`) where `clients/core/src/lines.rs` defers alias normalization and unknown-key rejection to `win/keys.rs` dispatch. | Python (integrity), Rust |
 
 ## Strict `pending_python.json` / `pending_swift.json` / `pending_rust.json` Discipline
 

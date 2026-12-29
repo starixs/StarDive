@@ -249,7 +249,7 @@
       "code": "background_focus",
       "origin": "client",
       "delivery": "zero",
-      "in_seed_trace_errors": false,
+      "in_seed_trace_errors": true,
       "in_protocol_x_client_errors": true,
       "requires_confirm_token": false,
       "summary": "Focusing the element would foreground its window, which Background mode refuses."
@@ -330,10 +330,28 @@
       "code": "copy_failed",
       "origin": "client",
       "delivery": "zero",
-      "in_seed_trace_errors": false,
+      "in_seed_trace_errors": true,
       "in_protocol_x_client_errors": false,
       "requires_confirm_token": false,
       "summary": "Writing the cropped region picture to the OS clipboard failed."
+    },
+    {
+      "code": "user_modifier_held",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Physical modifier key is currently held by the user in Drive mode; synthetic key dispatch is withheld to prevent unintended chords."
+    },
+    {
+      "code": "open_unavailable",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Native open verb is unavailable in the current client backend or mode."
     },
     {
       "code": "strategy_frame_advanced",
@@ -693,6 +711,20 @@
       "setup_cmd": null,
       "cmd": { "cmd_id": "c1", "line": "press a", "mode": "drive" },
       "expect": { "ok": true, "code": null, "via": "hid-events", "posted": null }
+    },
+    {
+      "id": "ERR-PROBE-10/copy-on-fake-backend-returns-copy-failed",
+      "rule": "R-RCPT-02",
+      "capture_initial_frame": true,
+      "setup_cmd": null,
+      "cmd": {
+        "cmd_id": "c1",
+        "line": "copy 10 10 40 30",
+        "mode": "drive",
+        "frame_seq": 1,
+        "image": { "png": "iVBORw0KGgo=", "width": 40, "height": 30 }
+      },
+      "expect": { "ok": false, "code": "copy_failed", "via": "none", "posted": "0" }
     }
   ]
 }
