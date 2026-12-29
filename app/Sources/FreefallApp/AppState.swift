@@ -120,6 +120,7 @@ struct PendingText: Equatable, ExpressibleByStringLiteral {
     var text: String
     var replay = false
     var originalDraft: String?
+    var feedbackTicket: UUID?
     init(text: String, replay: Bool = false) {
         self.text = text
         self.replay = replay
@@ -789,6 +790,8 @@ final class AppState: ObservableObject {
     private var answerOwnedQuestion = false
     @Published var turnProgress: TurnProgress = .idle {
         didSet {
+            // A fast turn can start and finish before the island's next refresh.
+            if turnProgress != .idle, sentInputTicket != nil { sentInputTicket = nil }
             if turnProgress != .question { answerOwnedQuestion = false }
             refreshIdleSilenceTimer()
         }
@@ -1289,7 +1292,11 @@ final class AppState: ObservableObject {
     }
 
     /// Most recent failed or unsent user request in the current scope, for one-click retry.
-    @Published var lastFailedRequest: String?
+    @Published var lastFailedRequest: String? {
+        // Even an identical title may belong to a later failure.
+        didSet { retryNotice = nil }
+    }
+    private var retryNotice: (ticket: UUID, revision: UInt64)?
     private var userInitiatedStop = false
 
     var canRetryLastRequest: Bool {
@@ -1298,9 +1305,20 @@ final class AppState: ObservableObject {
     }
 
     func retryLastFailedRequest() {
-        guard let req = lastFailedRequest, !req.isEmpty else { return }
+        guard canRetryLastRequest, let req = lastFailedRequest else { return }
+        let ticket = UUID()
+        retryNotice = (ticket, answerRevision)
+        submitText(req, feedbackTicket: ticket)
+    }
+
+    private func textSent(_ ticket: UUID?) {
+        sentInputTicket = ticket
+        guard let retry = retryNotice, ticket == retry.ticket else { return }
         lastFailedRequest = nil
-        ask(req)
+        // While waiting for the first frame, the card may have changed or closed.
+        guard retry.revision == answerRevision, answerIsProblem, inputProblem == nil,
+              problemPane == nil, !waitingForDecision, overlay.model.confirm == nil else { return }
+        dismissProblemNotice()
     }
 
     /// A pending request belongs to one sharing scope. An invisible or stalled
@@ -1319,6 +1337,7 @@ final class AppState: ObservableObject {
     }
 
     func cancelCaptureInput(keepingLive: Bool = false) {
+        sentInputTicket = nil
         if !keepingLive { testRun?.wantsFirstStream = false }
         questionOptions = []
         progress(.idle)
@@ -1488,6 +1507,8 @@ final class AppState: ObservableObject {
     /// no input tap, no target preview and no voice, so its dry run asks for no
     /// permission, records nothing, draws nothing on screen and stays silent.
     var quietSessions = false
+    // Only the island that submitted this request should start its reply timer.
+    @Published private(set) var sentInputTicket: UUID?
     private(set) var pendingTicket = UUID()
     @Published var pendingText: [PendingText] = [] {
         didSet {
@@ -1500,6 +1521,7 @@ final class AppState: ObservableObject {
     var session: ClientSession? {
         didSet {
             if let prev = oldValue, prev !== session {
+                sentInputTicket = nil
                 lastSessionMediaStats = DiagnosticReport.MediaStats(
                     sentFrames: prev.connection.sentFrames,
                     droppedFrames: prev.connection.droppedFrames,
@@ -2508,10 +2530,7 @@ final class AppState: ObservableObject {
             }
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
             if !self.usesSeedModel || self.quietSessions || self.firstLook {
-                let queued = self.pendingText
-                self.pendingText.removeAll()
-                queued.forEach { self.session?.sendText($0.text, replay: $0.replay,
-                                                        liveProvider: $0.replay ? nil : self.textLiveProvider) }
+                self.sendQueuedText(to: s)
             }
             if self.reconnectAttempt > 0 {  // back after a drop: say so
                 self.reconnectAttempt = 0
@@ -2585,10 +2604,7 @@ final class AppState: ObservableObject {
             self.arkCaptureIssue = nil
             guard self.disclosureAccepted else { return }
             self.resumeLiveStart()
-            let requests = self.pendingText
-            self.pendingText.removeAll()
-            requests.forEach { s.sendText($0.text, replay: $0.replay,
-                                          liveProvider: $0.replay ? nil : self.textLiveProvider) }
+            self.sendQueuedText(to: s)
         }
         s.events.captureInterrupted = { [weak self, weak s] reason in
             guard let self, let s, self.session === s else { return }
@@ -2715,6 +2731,7 @@ final class AppState: ObservableObject {
             guard mark.kind == "answer", let text = mark.label else { return }
             if s.overlay?.drawing.store.items.contains(where: { $0.spec.shape == .answer && $0.spec.text == text }) == true {
                 writtenTask = self.current?.id
+                self.sentInputTicket = nil
                 self.answer = nil
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
@@ -2736,6 +2753,7 @@ final class AppState: ObservableObject {
             // Keep the full written answer when a short spoken summary follows.
             if let writtenTask, writtenTask == self.current?.id { return }
             if s.presentSpokenAnswer(text) {
+                self.sentInputTicket = nil
                 self.answer = nil
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
@@ -2980,15 +2998,32 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func sendQueuedText(to client: ClientSession) {
+        let requests = pendingText
+        pendingText.removeAll()
+        for request in requests {
+            let sent = client.sendText(request.text, replay: request.replay,
+                                       liveProvider: request.replay ? nil : textLiveProvider)
+            if sent && !request.replay && !firstLook && demo != .running {
+                textSent(request.feedbackTicket)
+            }
+        }
+    }
+
     /// `replay`: History replay. The title may have been written by the model
     /// or Live model, so the brain starts it as a model task (origin "model")
     /// and it never becomes a remembered task or preference.
     func ask(_ text: String, replay: Bool = false) {
+        submitText(text, replay: replay, feedbackTicket: nil)
+    }
+
+    func submitText(_ text: String, replay: Bool = false, feedbackTicket: UUID?) {
         cancelLiveStart()
         userInitiatedStop = false
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        lastFailedRequest = nil
+        let isRetry = feedbackTicket != nil && feedbackTicket == retryNotice?.ticket
+        if !isRetry { lastFailedRequest = nil }
         // Name a missing permission now, instead of sending a request no frame can follow.
         if let problem = checkReadiness(for: .typed) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
@@ -3004,8 +3039,9 @@ final class AppState: ObservableObject {
             releaseCommandFocus()
         }
         if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
-            session.sendText(t, replay: replay, liveProvider: replay ? nil : textLiveProvider)
-            if !replay { draft = "" }
+            let sent = session.sendText(t, replay: replay, liveProvider: replay ? nil : textLiveProvider)
+            if !replay && (!isRetry || (sent && draft == text)) { draft = "" }
+            if sent && !replay && !firstLook && demo != .running { textSent(feedbackTicket) }
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
             if usesSeedModel && !quietSessions && !firstLook {
@@ -3019,7 +3055,8 @@ final class AppState: ObservableObject {
             // Connection may fail synchronously. Clear before connecting so
             // failPending can restore an unsent request without losing new edits.
             var request = PendingText(text: t, replay: replay)
-            if !replay {
+            request.feedbackTicket = feedbackTicket
+            if !replay && (!isRetry || draft == text) {
                 if text == draft && text != t { request.originalDraft = text }
                 draft = ""
                 editedWhilePending = false
@@ -3863,7 +3900,7 @@ final class AppState: ObservableObject {
         session?.discardAudio()
     }
 
-    func stopListening() {
+    func stopListening(feedbackTicket: UUID? = nil) {
         guard listening, !live else { return }
         mic.stop()
         // Query MicStreamer's authoritative terminal failure after mic.stop()
@@ -3889,6 +3926,7 @@ final class AppState: ObservableObject {
             showProblem(message)
             return
         }
+        if let feedbackTicket { sentInputTicket = feedbackTicket }
         overlay.model.set(state: .thinking)
     }
 
@@ -3936,6 +3974,7 @@ final class AppState: ObservableObject {
         let cleanedOptions: [String] = question && !legacyConfirmation
             ? Array(options.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(4))
             : []
+        sentInputTicket = nil
         let wasAnswerQuestion = answerOwnedQuestion || !questionOptions.isEmpty
         inputProblem = nil
         problemPane = nil
@@ -3982,6 +4021,7 @@ final class AppState: ObservableObject {
     func showProblem(_ text: String, pane: SettingsView.Pane? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
+        sentInputTicket = nil
         problemPane = pane
         answer = t
         answerNote = nil

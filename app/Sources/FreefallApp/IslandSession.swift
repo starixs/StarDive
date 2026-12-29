@@ -245,6 +245,11 @@ final class IslandSession: ObservableObject {
     private var presented = false
     private var invitation = false
     private var awaitingSpeech = false
+    private var queuedTextTicket: UUID?
+    private var replyTicket: UUID?
+    var scheduleReplyTimeout: (DispatchWorkItem) -> Void = { work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: work)
+    }
     private var latestAnswerRevision: UInt64?
     private var latestSurfaceID: String?
     private var latestTask: String?
@@ -370,8 +375,9 @@ final class IslandSession: ObservableObject {
             }
         case .endSpeech:
             guard state.listening else { return }
-            state.stopListening()
-            if !state.answerIsProblem { waitForSpeech() }
+            let ticket = UUID()
+            state.stopListening(feedbackTicket: ticket)
+            if !state.answerIsProblem { waitForReply(ticket: state.sentInputTicket == ticket ? ticket : nil) }
         case .stop:
             state.stop()
             cancelWait()
@@ -440,9 +446,12 @@ final class IslandSession: ObservableObject {
         guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               state.pendingDecision == nil else { return }
         prepareRequest()
-        state.ask(request)
-        if state.draft.isEmpty { waitForSpeech() }
-        else if state.answer == nil { editing = true }
+        let ticket = UUID()
+        state.submitText(request, feedbackTicket: ticket)
+        if state.sentInputTicket == ticket { waitForReply(ticket: ticket) }
+        else if state.pendingText.last?.feedbackTicket == ticket {
+            queuedTextTicket = ticket
+        } else if !state.draft.isEmpty && state.answer == nil { editing = true }
         refresh()
     }
 
@@ -454,6 +463,18 @@ final class IslandSession: ObservableObject {
         guard canRunStarter else { return }
         state.draft = prompt
         submit()
+    }
+
+    var textWaitLabel: String? {
+        guard phase == .processing, state.turnProgress == .idle,
+              let ticket = replyTicket ?? queuedTextTicket else { return nil }
+        if ticket == state.sentInputTicket { return tr("等待回复", "Waiting for a reply") }
+        guard !state.pendingText.isEmpty else { return nil }
+        if state.status == .connecting { return tr("正在连接", "Connecting") }
+        if state.status == .connected && state.usesSeedModel && !state.arkFrameReady {
+            return tr("等待画面", "Waiting for the screen")
+        }
+        return nil
     }
 
     private func prepareRequest() {
@@ -473,22 +494,25 @@ final class IslandSession: ObservableObject {
         state.barDetail = ""
     }
 
-    private func waitForSpeech() {
+    private func waitForReply(ticket: UUID? = nil) {
         cancelWait()
+        replyTicket = ticket
         awaitingSpeech = true
         let end = DispatchWorkItem { [weak self] in
-            guard let self, awaitingSpeech else { return }
+            guard let self, awaitingSpeech, replyTicket == ticket else { return }
             awaitingSpeech = false
-            if !state.canStop && state.answer == nil && state.arkCaptureIssue == nil {
+            if ticket == nil && !state.canStop && state.answer == nil && state.arkCaptureIssue == nil {
                 state.showProblem(tr("还没收到回音，请先检查连接。", "No response yet. Check your connection."))
             }
             refresh()
         }
         settle = end
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: end)
+        scheduleReplyTimeout(end)
     }
 
     private func cancelWait() {
+        queuedTextTicket = nil
+        replyTicket = nil
         awaitingSpeech = false
         settle?.cancel()
         settle = nil
@@ -585,6 +609,12 @@ final class IslandSession: ObservableObject {
             set(.approval, .approval(decision))
             return
         }
+        let stillQueued = queuedTextTicket != nil && state.pendingText.contains { $0.feedbackTicket == queuedTextTicket }
+        if let queuedTextTicket, !stillQueued {
+            if queuedTextTicket == state.sentInputTicket { waitForReply(ticket: queuedTextTicket) }
+            else { cancelWait() }
+        }
+        if let replyTicket, replyTicket != state.sentInputTicket { cancelWait() }
         let activity = state.menuBarActivity.displayLabel
         let current = state.current
         if let current {
@@ -609,7 +639,11 @@ final class IslandSession: ObservableObject {
             presented = true
             invitation = false
         }
-        if freshAnswer || freshSurface || newError || running || activity == .thinking || state.arkCaptureIssue != nil { cancelWait() }
+        // A previous frame timeout does not answer a new queued request.
+        if freshAnswer || freshSurface || newError || running ||
+            activity == .thinking || (state.arkCaptureIssue != nil && !stillQueued) {
+            cancelWait()
+        }
         if running || thinking { completion = "" }
         latestAnswerRevision = state.answerRevision
         if activeSurface == nil { latestSurfaceID = nil }
@@ -671,6 +705,10 @@ final class IslandSession: ObservableObject {
             set(.reply, .text(surface.surface.fallbackText))
         } else if let answer = state.answer, !answer.isEmpty {
             set(.reply, .text(answer))
+        } else if replyTicket != nil {
+            // Keep this hint local so late progress or a real error can replace it.
+            if awaitingSpeech { set(.processing) }
+            else { set(.problem, .text(tr("暂未收到回复，请稍候。", "No reply yet. Please wait."))) }
         } else if state.live {
             set(.listening)
         } else if awaitingSpeech {
