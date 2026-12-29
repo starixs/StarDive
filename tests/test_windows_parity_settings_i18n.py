@@ -64,7 +64,8 @@ def test_windows_memory_supports_all_real_providers_and_rejects_fake_or_traversa
         store = windows_memory.Memory(provider)
         assert store.enabled is True
         snap = store.update({"action": "add", "text": f"prefer {provider}"})
-        assert snap["preferences"] == [f"prefer {provider}"]
+        assert snap["preferences"][0] == f"prefer {provider}"
+    assert len(windows_memory.Memory("raixis").preferences) == 11
 
     for bad in ("fake", "", "../escape", "bad/name", "UPPER", None, 123, [], {}):
         with pytest.raises(ValueError):

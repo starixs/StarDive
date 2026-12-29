@@ -416,14 +416,26 @@ def test_windows_bridge_history_concurrent_writes_never_collide(tmp_path, monkey
     errors: list[Exception] = []
 
     def worker(idx: int) -> None:
+        import uuid
+
         try:
             for n in range(10):
-                bridge.record_history_entry(
-                    {"text": f"task-{idx}-{n}", "mode": "drive", "provider": "raixis"},
+                started = time.time()
+                entry = dict(
+                    id=uuid.uuid4().hex,
+                    title=f"task-{idx}-{n}",
                     status="done",
+                    mode="drive",
+                    provider="raixis",
+                    scope="",
                     result="ok",
-                    started=time.time(),
+                    startedAt=int(started * 1000),
+                    durationMs=0,
                 )
+                try:
+                    bridge._history_transaction("append", entry)
+                except (OSError, ValueError, RecursionError):
+                    bridge._stage_history(entry)
         except Exception as exc:
             errors.append(exc)
 

@@ -221,7 +221,6 @@ def test_open_wire(case, monkeypatch):
 )
 def test_windows_desktop_open_wire(case, monkeypatch):
     import brain_host
-    from freefall.server import windows_click
 
     async def run():
         s, app, peer = setup(monkeypatch)
@@ -231,8 +230,6 @@ def test_windows_desktop_open_wire(case, monkeypatch):
         if case != "non_desktop_denied":
             s.capabilities.add("input.open_app")
         s.capabilities.add("ax.query")
-        fg_state = [(100, 4242, 0, 0, 640, 400)]
-        monkeypatch.setattr(windows_click, "foreground", lambda point=None: fg_state[0])
         if case == "background_denied":
             s.mode = "background"
             s.modes.add("background")
@@ -247,7 +244,7 @@ def test_windows_desktop_open_wire(case, monkeypatch):
 
             async def switch_focus(raw):
                 if commands and json.loads(raw)["type"] == "response.create":
-                    fg_state[0] = (200, 9999, 0, 0, 640, 400)
+                    await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "other.exe"}}))
                 await deliver(raw)
 
             monkeypatch.setattr(peer, "send", switch_focus)
@@ -286,6 +283,8 @@ def test_windows_desktop_open_wire(case, monkeypatch):
             )
             result = dict(cmd_id=item["cmd_id"], ok=True, observed=observed)
             await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
+            bundle = "other.exe" if case == "wrong_front" else "finch.exe"
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": bundle}}))
             if case != "frozen":
                 asyncio.get_running_loop().call_soon(frame, len(commands) + 1)
 
@@ -324,7 +323,6 @@ def test_windows_desktop_open_wire(case, monkeypatch):
 
 def test_windows_invalid_open_recovers_and_marks_acting_transcript(monkeypatch):
     import brain_host
-    from freefall.server import windows_click
 
     async def run():
         s, app, peer = setup(monkeypatch)
@@ -332,7 +330,6 @@ def test_windows_invalid_open_recovers_and_marks_acting_transcript(monkeypatch):
         s.platform = "windows"
         s.desktop = None
         s.capabilities.update({"ax.query", "input.open_app"})
-        monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
         peer.answers = iter(["open https://example.org\nclick 900 900", "open 浏览器", "done 已打开浏览器"])
 
         commands = []
@@ -415,7 +412,6 @@ def test_spectral_vad_caps_continuous_speech():
 def test_windows_open_needs_location_preserved_and_recovers(monkeypatch):
     import brain_host
     from freefall.live.seed_trace import error_code
-    from freefall.server import windows_click
 
     assert error_code("open_needs_location") == "open_needs_location"
     assert error_code("ambiguous_app") == "ambiguous_app"
@@ -427,7 +423,6 @@ def test_windows_open_needs_location_preserved_and_recovers(monkeypatch):
         s.platform = "windows"
         s.desktop = None
         s.capabilities.update({"ax.query", "input.open_app"})
-        monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
         peer.answers = iter(["open Microsoft Edge", "done 已切到任务栏图标打开。"])
         commands: list[str] = []
         original = app.send
@@ -478,7 +473,6 @@ def test_windows_open_needs_location_preserved_and_recovers(monkeypatch):
 
 def test_windows_roi_mutation_reobserves_then_dispatches_once(monkeypatch):
     import brain_host
-    from freefall.server import windows_click
 
     async def run():
         s, app, peer = setup(monkeypatch)
@@ -486,7 +480,6 @@ def test_windows_roi_mutation_reobserves_then_dispatches_once(monkeypatch):
         s.platform = "windows"
         s.desktop = None
         s.capabilities.add("ax.query")
-        monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
         peer.answers = iter(["click 500 500", "click 500 500", "done 已点击目标。"])
         commands: list[str] = []
         original = app.send

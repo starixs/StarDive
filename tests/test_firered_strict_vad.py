@@ -46,17 +46,15 @@ def test_firered_strict_no_degradation_forbids_silero_and_energy(tmp_path, monke
         strict_gate.feed_packet(bytes(640), 0.02)
         strict_gate.feed_packet(bytes(640), 0.04)
 
-    # 4. Production Session._real_make_macos_audio_gate and _real_make_windows_audio_gate
-    # both fail closed with LiveStartError (zero degradation on both platforms).
+    # 4. Production Session._real_make_live_audio_gate fails closed with LiveStartError
+    # on both platforms (zero degradation).
     ws = _FakeWS()
     s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws)
     s.owner = True
-    s.platform = "macos"
-    with pytest.raises(LiveStartError, match="FireRedVAD"):
-        s._real_make_macos_audio_gate(None)
-    s.platform = "windows"
-    with pytest.raises(LiveStartError, match="FireRedVAD"):
-        s._real_make_windows_audio_gate(None)
+    for plat in ("macos", "windows"):
+        s.platform = plat
+        with pytest.raises(LiveStartError, match="FireRedVAD"):
+            s._real_make_live_audio_gate(None)
 
 
 def test_bundled_vad_dirs_targets_models_firered_dir():

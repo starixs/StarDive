@@ -244,10 +244,29 @@ const {chromium}=require("playwright");
     await progress("error","未登录锐识账号，请先登录后重试。");
     const signInProblem=await display("problem");
     assert.equal(signInProblem.problemKind,"raixis_signin");
+    assert.equal(signInProblem.problemState,undefined);
     assert.equal(await answer.innerText("#attention"),"登录锐识账号");
     await answer.getByRole("button",{name:"登录锐识账号"}).click();
     await send("answer_action",await action("login"));
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="panel")?.args?.action),"login-account");
+    const signingInCard=await display("problem");
+    assert.equal(signingInCard.id,signInProblem.id,"login transitions raixis_signin card in-place");
+    assert.equal(signingInCard.problemState,"signing_in");
+    await answer.getByRole("button",{name:"取消"}).waitFor();
+    await island.evaluate(()=>{
+      localStorage.setItem("raixis-auth-state","signin_failed");
+      dispatchEvent(new StorageEvent("storage",{key:"raixis-auth-state",newValue:"signin_failed"}));
+    });
+    const failedSignInCard=await display("problem");
+    assert.equal(failedSignInCard.problemState,"signin_failed");
+    await answer.getByRole("button",{name:"重试登录锐识账号"}).waitFor();
+    await answer.getByRole("button",{name:"刷新"}).click();
+    await send("answer_action",await action("refresh-account"));
+    assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="panel")?.args?.action),"refresh-account");
+    await island.evaluate(()=>{
+      localStorage.removeItem("raixis-auth-state");
+      dispatchEvent(new StorageEvent("storage",{key:"raixis-auth-state",oldValue:"signin_failed",newValue:"signed_in"}));
+    });
     assert.equal(await island.evaluate(()=>card),null);
     await send("ui_surface",{surface_id:"sample-card",op:"upsert",placement:"island",lifecycle:"ephemeral",fallback_text:"提示",
       components:[{id:"root",type:"Text",text:"在右上角显示"}]});
@@ -519,6 +538,8 @@ const {chromium}=require("playwright");
     assert.equal(notedAfter?.note,"语音播报暂不可用");
     await island.goto("https://island.invalid/island.html?oss");
     await island.waitForSelector("#foldIsland");
+    assert.match(await island.innerText("#caption strong"),/开始说话/);
+    assert.doesNotMatch(await island.innerText("#caption strong"),/按住说话/);
     await island.mouse.move(0,0);
     const ossHides0=await hideCalls();
     await advance(6100);

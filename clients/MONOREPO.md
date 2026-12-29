@@ -48,19 +48,42 @@ input, process identity) have fakes that never
 capture the real screen or touch the real pointer or keyboard. The Linux
 backends themselves are described in `clients/README.md`.
 
-Try a client against a local brain with the fakes:
+### Try a client offline
 
+`drive` is the default and can send real input. Use both the scripted brain
+and the client's `--fake` flag to exercise the session without a provider key,
+screen capture or desktop input. For an automated run, `make test-clients`
+starts the scripted brain for the [end-to-end tests](core/tests/brain_e2e.rs).
+
+For a manual run, open two terminals at the repository root. In the first,
+use the [project Python environment](../CONTRIBUTING.md#setup) to start the
+loopback server. Leave it running and note the port it prints.
+
+```sh
+python clients/scripts/fake_brain.py --data-dir .scratch/fake-brain
 ```
-make brain        # terminal 1: ws://127.0.0.1:8765/v1/session
-cargo run --manifest-path clients/Cargo.toml -p freefall-windows -- --fake --text "show me a dry run"
+
+In the second terminal, replace `PORT` with that number. Select the client
+binary explicitly because the package also builds a fixture and an overlay.
+
+```sh
+cargo run --locked --manifest-path clients/Cargo.toml -p freefall-windows --bin stardive-windows -- --fake --brain ws://127.0.0.1:PORT/v1/session
 ```
+
+The connection check prints a session ID and `connected, no screen sent`.
+The client reports `brain not verified` because you started the server
+separately. To exercise the confirmation path, run the same command again
+with `--text "show me a dry run"` appended. The scripted demo reaches a
+typing request with unknown focus. The headless client declines it, so
+`task stopped` and exit code 1 are expected. Keep confirmations enabled.
+
+Close the first terminal's standard input to stop the server (Ctrl+D on
+Unix, Ctrl+Z then Enter on Windows).
 
 ## Why Rust for Windows and Linux
 
-- It is strong on both OSes for capture (Windows.Graphics.Capture for a
-  monitor or one window; X11 Composite or the ScreenCast portal on Linux),
-  for reading the target app's accessibility tree only (UI Automation,
-  AT-SPI), and for acting without taking the user's pointer.
+- It supports monitor capture (Windows.Graphics.Capture, X11 or the
+  ScreenCast portal), accessibility and native input on both platforms.
 - Every dependency stays pinned exactly: `=x.y.z` in Cargo.toml, checksums in
   Cargo.lock, `--locked` everywhere.
 - All client logic is tested with fakes on any OS. Each OS ships one binary.
@@ -70,17 +93,14 @@ The brain stays Python and ships inside each installer.
 
 ## Rules every client keeps
 
-- Dry-run is the default mode: plan every event, post nothing. Guide mode
-  explains, points and draws; the client refuses every acting command itself.
-- Full-screen capture is the default. Private mode binds the session to one
-  app instance (pid plus process start time) and fails closed: no window
-  means no frame, and a frame from anything else, or after the process exits
-  or its pid is reused, stops capture for good.
-- Accessibility reads only the bound target. Secure text fields and
-  everything under them are never read or listed. Another app's name never
-  goes to the brain.
+- Capture is limited to one screen. Other windows visible on that screen
+  can appear in the captured image. Move sensitive content off it before
+  sharing. See the [protocol](../protocol/README.md).
+- Both clients support foreground `drive`. [Windows](windows/README.md)
+  also supports `background` on real backends with an owner-verified brain.
+  [Linux](README.md) and `--fake` runs use `drive` only.
+- Secure text fields and everything under them are never read or listed.
 - Esc twice stops everything. A client without UI denies every confirmation.
-- Guide mode never acts: the client refuses every input-posting line itself.
 - `session.create` names the client's `platform` (macos, windows, linux), so
   the brain plans ctrl shortcuts on Windows and Linux.
 - The brain listens on loopback only.
@@ -95,8 +115,7 @@ Windows, in order:
 
 1. Process identity (OpenProcess plus GetProcessTimes) and the top-level
    window list (visible, not cloaked).
-2. Capture with Windows.Graphics.Capture: a monitor for full screen, one item
-   per target window for Private mode, D3D11 readback, JPEG.
+2. Capture the shared monitor with Windows.Graphics.Capture, D3D11 readback and JPEG.
 3. Accessibility with UI Automation on the target's windows, one cache
    request, then `uia::to_ax`.
 4. Act without the pointer: InvokePattern, ValuePattern, SetFocus.
@@ -107,12 +126,11 @@ Windows, in order:
 Linux, in order (all six are built; the end-to-end job is their first run on
 real Linux, see `clients/README.md`):
 
-1. X11: the window list (`_NET_WM_PID` plus the /proc start time), full-screen
-   capture from the root window, Private mode from the target's windows only.
-2. Accessibility over AT-SPI, only the application whose pid is the target,
-   then `atspi::to_ax`.
-3. Act without the pointer: Action, EditableText, Component.GrabFocus.
-4. Wayland: the ScreenCast portal (monitor or window source) with PipeWire,
+1. X11: the window list (`_NET_WM_PID` plus the /proc start time) and
+   root-window capture cropped to the selected monitor.
+2. Accessibility over AT-SPI, then `atspi::to_ax`.
+3. XTest input scoped to the shared monitor.
+4. Wayland: the ScreenCast portal (single monitor source) with PipeWire,
    and the RemoteDesktop portal for drive mode.
 5. Esc twice: XInput2 on X11, the GlobalShortcuts portal on Wayland.
 6. An end-to-end test with Xvfb, at-spi2-core and a GTK fixture app, then an

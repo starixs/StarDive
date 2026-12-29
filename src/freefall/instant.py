@@ -87,7 +87,12 @@ _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 # Natural Mandarin dictation mapped onto the same platform and browser checks.
-_ZH_POLITE_PREFIX = re.compile(r"^(?:(?:豆包|star ?dive|seed ?dive)[，,\s]*|(?:请|麻烦)?(?:帮我)?)+", re.I)
+# Longest polite forms first: "请" also matches the start of "请你", and a
+# leftover "你" made every 请你/麻烦你/请你帮我 command miss the map below.
+_ZH_POLITE_PREFIX = re.compile(
+    r"^(?:(?:豆包|star ?dive|seed ?dive)[，,\s]*|(?:请你|请您|麻烦你|麻烦您|你帮我|您帮我|请|麻烦|帮我)[，,\s]*)+",
+    re.I,
+)
 _ZH_COMMANDS = {
     # Scroll
     "向下滚动": "scroll down",
@@ -373,6 +378,22 @@ def _quoted(s: str) -> str | None:
     if len(s) >= 2 and s[0] == "“" and s[-1] == "”":
         return s[1:-1]
     return None
+
+
+def strip_polite_prefix(text: str) -> str:
+    """The phrase `match` evaluates after polite lead-ins and trailing punctuation.
+
+    Exposed for fast-lane guards that must inspect the same phrase `match` sees
+    (`请你撤回` -> `撤回`), while the caller keeps the original text for planning
+    and logs.
+    """
+    if not isinstance(text, str):
+        return ""
+    request = _POLITE.sub("", text.strip())
+    if please := _PLEASE_SUFFIX.search(request):
+        request = request[: please.start()].rstrip().removesuffix(",")
+    s = request.replace("’", "'").rstrip(" .!。！").strip()
+    return _ZH_POLITE_PREFIX.sub("", s).strip()
 
 
 def match(

@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -39,8 +40,23 @@ def bridge(tmp_path, monkeypatch):
     return mod
 
 
-def append(bridge, text="new"):
-    bridge.record_history_entry({"text": text}, status="done", result="ok", started=time.time())
+def append(bridge, text="new", *, status="done", result="ok", started=None):
+    started_ts = time.time() if started is None else started
+    entry = dict(
+        id=uuid.uuid4().hex,
+        title=text,
+        status=status,
+        mode="drive",
+        provider="raixis",
+        scope="",
+        result=result,
+        startedAt=int(started_ts * 1000),
+        durationMs=max(0, int((time.time() - started_ts) * 1000)),
+    )
+    try:
+        bridge._history_transaction("append", entry)
+    except (OSError, ValueError, RecursionError):
+        bridge._stage_history(entry)
 
 
 def seed(bridge, n=50):
@@ -267,7 +283,7 @@ def test_rewind_and_conflicting_pending_id(bridge):
     path.write_text(json.dumps(old), encoding="utf-8")
     pending = path.with_name(".task-pending-" + "a" * 32 + ".json")
     pending.write_text(json.dumps(dict(old[0], title="different", startedAt=0)), encoding="utf-8")
-    bridge.record_history_entry({"text": "after rollback"}, status="done", result="", started=0)
+    append(bridge, "after rollback", status="done", result="", started=0)
     for _ in range(2):
         items = bridge.handle_history({})["items"]
         assert [x["title"] for x in items[:2]] == ["after rollback", "different"]

@@ -302,6 +302,22 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     dispatchEvent(new Event("focus"));
     return calls.slice(count).includes("whoami");
   }),false);
+  // P1-1: login-account preempts an in-flight whoami instead of dropping behind accountBusy.
+  const preemptStart=await page.evaluate(()=>{
+    localStorage.setItem("raixis-auth-state","signing_in");
+    window.holdBalance=true;
+    const count=calls.length;
+    document.querySelector("#balanceRefresh").click();
+    window.handlers["login-account"]();
+    return {ops:calls.slice(count),authState:localStorage.getItem("raixis-auth-state")};
+  });
+  assert.deepEqual(preemptStart.ops,["whoami","login"],"login must preempt in-flight whoami");
+  await page.evaluate(()=>window.finishBalance?.());
+  await page.waitForFunction(()=>localStorage.getItem("raixis-auth-state")==="signed_in");
+  await page.evaluate(()=>{window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true};});
+  await page.evaluate(()=>window.handlers["refresh-account"]());
+  await page.waitForFunction(()=>document.querySelector("#profile").textContent==="示例账号 · 123 积分");
+  await page.click('nav button:first-child');
   console.log("PASS credit debt, retry, zero balance, focus refresh, coalescing and recovery");
   assert.equal(await page.innerText("#modelRowLabel"),"锐识账号");
   assert.match(await page.innerText("#modelSummary"),/示例账号 · 123 积分/);

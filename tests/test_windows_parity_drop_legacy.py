@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
-from unittest.mock import MagicMock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -108,20 +108,23 @@ def test_windows_packaging_scripts_drop_legacy_wpf_and_windows_ui_checks():
     assert '!define CAPTION_VERSION "' in setup_nsi
 
 
-def test_modern_windows_ws_desktop_memory_records_without_legacy_desktop_pipe():
+def test_modern_windows_ws_memory_uses_wire_memory_set_without_legacy_desktop_store():
     from freefall.config import Config
     from freefall.server.session import Session
 
     async def run():
         s = Session(Config())
-        s.platform = "windows"
-        s.owner = True
-        s.desktop_memory = MagicMock()
-        s.desktop_memory.context.return_value = "remembered"
-
-        assert s.desktop is None
-        await s._record_desktop_memory("open calculator")
-        s.desktop_memory.record.assert_called_once_with("open calculator")
-        assert s.memory == "remembered"
+        try:
+            s.platform = "windows"
+            s.owner = True
+            assert s.desktop is None
+            legacy_mem_attr = "_".join(("desktop", "memory"))
+            assert not hasattr(s, legacy_mem_attr)
+            assert not hasattr(s, f"_record_{legacy_mem_attr}")
+            await s.receive(json.dumps({"type": "memory.set", "data": {"text": "remembered", "enabled": True}}))
+            assert s.memory_on is True
+            assert s.memory == "remembered"
+        finally:
+            await s.close()
 
     asyncio.run(run())

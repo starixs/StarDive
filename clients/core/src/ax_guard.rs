@@ -960,14 +960,17 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
 }
 
 fn normalize_key_name(raw: &str) -> String {
-    match raw.trim().to_lowercase().as_str() {
-        "command" | "leftcmd" | "rightcmd" | "meta" | "super" | "win" => "cmd".into(),
-        "ctrl" | "leftctrl" | "rightctrl" | "leftcontrol" | "rightcontrol" => "control".into(),
-        "alt" | "leftalt" | "rightalt" | "leftoption" | "rightoption" => "option".into(),
-        "leftshift" | "rightshift" => "shift".into(),
-        "backspace" => "backspace".into(),
-        "delete" | "del" | "forwarddelete" => "forwarddelete".into(),
-        "enter" => "return".into(),
+    let lower = raw.trim().to_lowercase();
+    match lower.as_str() {
+        "backspace" | "bksp" => return "backspace".into(),
+        "delete" | "del" | "forwarddelete" => return "forwarddelete".into(),
+        _ => {}
+    }
+    match crate::plan::canonical_plan_key(&lower).as_str() {
+        "rightcmd" => "cmd".into(),
+        "rightcontrol" => "control".into(),
+        "rightoption" => "option".into(),
+        "rightshift" => "shift".into(),
         other => other.to_string(),
     }
 }
@@ -994,9 +997,6 @@ pub fn match_risk_key_chord(keys: &[String], held: &[String]) -> Option<&'static
     }
     if has("shift") && has("forwarddelete") {
         return Some("Shift+Delete");
-    }
-    if has("option") && has("f4") {
-        return Some("Alt+F4");
     }
     None
 }
@@ -1253,7 +1253,8 @@ mod tests {
             match_risk_key_chord(&["shift".into(), "delete".into()], &[]),
             Some("Shift+Delete")
         );
-        assert_eq!(match_risk_key_chord(&["alt".into(), "f4".into()], &[]), Some("Alt+F4"));
+        // Ordinary close chord Alt+F4 does not trigger destructive Gate 4 review (1:1 with macOS Cmd+Q/Cmd+W).
+        assert_eq!(match_risk_key_chord(&["alt".into(), "f4".into()], &[]), None);
         assert_eq!(match_risk_key_chord(&["ctrl".into(), "c".into()], &[]), None);
 
         // Timeout on non-sensitive click allows; timeout on sensitive click fails closed.
@@ -1384,6 +1385,24 @@ mod tests {
         assert!(!needs_focus_review(
             &Line::Hold { key: "space".into() },
             &["control".into()]
+        ));
+        assert_eq!(
+            match_send_key_chord(&["ctl".into(), "ret".into()], &[]),
+            Some("Ctrl+Return")
+        );
+        assert_eq!(
+            match_send_key_chord(&["⌃".into(), "↩".into()], &[]),
+            Some("Ctrl+Return")
+        );
+        assert_eq!(
+            match_risk_key_chord(&["rightwindows".into(), "bksp".into()], &[]),
+            Some("⌘Delete")
+        );
+        assert!(is_return_submit(
+            &Line::Press {
+                keys: vec!["ret".into()]
+            },
+            &[]
         ));
     }
 }

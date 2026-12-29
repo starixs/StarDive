@@ -582,6 +582,8 @@ pub(super) fn background_press(
     point: windows::Win32::Foundation::POINT,
     target: TargetBinding,
     still_hit: impl Fn() -> bool,
+    posted_at_out: &mut Option<Instant>,
+    posted_via_out: &mut Option<&'static str>,
 ) -> Result<Option<(&'static str, Instant)>, String> {
     let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
     // SAFETY: initialized on the input thread. The element and walker never leave this apartment.
@@ -643,6 +645,8 @@ pub(super) fn background_press(
                     verify()?;
                     super::interrupt::check()?;
                     let at = Instant::now();
+                    *posted_at_out = Some(at);
+                    *posted_via_out = Some("ax-press");
                     (at, p.Toggle())
                 }
                 "radio" | "tab" => {
@@ -653,6 +657,8 @@ pub(super) fn background_press(
                     verify()?;
                     super::interrupt::check()?;
                     let at = Instant::now();
+                    *posted_at_out = Some(at);
+                    *posted_via_out = Some("ax-press");
                     (at, p.Select())
                 }
                 _ => {
@@ -662,6 +668,8 @@ pub(super) fn background_press(
                     verify()?;
                     super::interrupt::check()?;
                     let at = Instant::now();
+                    *posted_at_out = Some(at);
+                    *posted_via_out = Some("ax-press");
                     (at, p.Invoke())
                 }
             };

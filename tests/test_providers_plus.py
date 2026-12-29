@@ -11,6 +11,7 @@ import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import httpx
 import pytest
 
 from freefall import catalog
@@ -369,6 +370,33 @@ def test_catalogs_filter_to_models_that_take_images_and_call_tools(offline, serv
     assert [m.id for m in v.filtered(vision=True, tools=True)] == ["openai/gpt-6-luna", "xai/grok-vision"]
     assert not any(m.tested for m in v.models)
     assert offline == []
+
+
+@pytest.mark.parametrize(
+    "vendor,entry",
+    [
+        ("openrouter", {"architecture": "text"}),
+        ("vercel", {"modalities": ["text"]}),
+        ("openrouter", {"architecture": {"input_modalities": "no-image"}, "supported_parameters": ["tools"]}),
+        ("openrouter", {"architecture": {"input_modalities": ["image"]}, "supported_parameters": "no-tools"}),
+        ("vercel", {"tags": "no-vision,no-tool-use"}),
+        ("vercel", {"tags": ["vision"], "supported_parameters": {"tools": False}}),
+        ("vercel", {"tags": ["tool-use"], "modalities": {"input": "no-image"}}),
+        ("vercel", {"tags": ["vision", "tool-use"], "modalities": {"output": "no-text"}}),
+    ],
+)
+def test_malformed_capabilities_do_not_break_or_qualify_a_catalog_row(tmp_path, vendor, entry):
+    good = (OR_BODY if vendor == "openrouter" else VERCEL_BODY)["data"][0]
+    rows = [{"id": "malformed", **entry}, good, {"id": "no-metadata"}]
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"data": rows}))
+    cfg = Config(data_dir=str(tmp_path))
+    fresh = catalog.load(vendor, cfg, transport=transport)
+    cached = catalog.load(vendor, cfg, transport=transport)
+
+    assert (fresh.source, cached.source) == ("network", "cache")
+    for cat in (fresh, cached):
+        assert [m.id for m in cat.filtered(vision=True, tools=True)] == [good["id"]]
+        assert {m.id for m in cat.models} == {good["id"], "no-metadata"}
 
 
 def test_catalog_request_carries_no_key_even_when_keys_are_set(offline, server, monkeypatch, tmp_path):

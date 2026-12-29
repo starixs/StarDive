@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import re
 import unicodedata
 import uuid
@@ -175,6 +176,8 @@ def _validate_context_map(raw: Any, *, field_name: str) -> dict[str, Any]:
         elif isinstance(v, str):
             out[k] = _clean_text(v, max_len=MAX_TEXT_LEN, field_name=f"{field_name}.{k}", allow_empty=True)
         elif isinstance(v, (bool, int, float)) and not isinstance(v, complex):
+            if isinstance(v, float) and not math.isfinite(v):
+                raise SurfaceValidationError(f"{field_name}.{k} must be a finite number")
             out[k] = v
         else:
             raise SurfaceValidationError(f"{field_name}.{k} must be a primitive or @path binding")
@@ -213,6 +216,8 @@ def _validate_data_tree(raw: Any, *, depth: int = 0) -> dict[str, Any]:
         if isinstance(v, str):
             out[k] = _clean_text(v, max_len=MAX_TEXT_LEN, field_name=f"data.{k}", allow_empty=True)
         elif isinstance(v, (bool, int, float)):
+            if isinstance(v, float) and not math.isfinite(v):
+                raise SurfaceValidationError(f"data.{k} must be a finite number")
             out[k] = v
         elif v is None:
             out[k] = None
@@ -370,9 +375,16 @@ def _validate_components(raw_components: Any) -> tuple[list[dict[str, Any]], fro
                 node["duration_ms"] = dur
             if has_end:
                 end_ts = item["end_ts"]
-                if type(end_ts) not in (int, float) or end_ts <= 0:
-                    raise SurfaceValidationError(f"{comp_id}.end_ts must be a positive timestamp")
-                node["end_ts"] = float(end_ts)
+                if (
+                    type(end_ts) not in (int, float)
+                    or (isinstance(end_ts, float) and not math.isfinite(end_ts))
+                    or end_ts <= 0
+                ):
+                    raise SurfaceValidationError(f"{comp_id}.end_ts must be a finite positive timestamp")
+                try:
+                    node["end_ts"] = float(end_ts)
+                except OverflowError:
+                    raise SurfaceValidationError(f"{comp_id}.end_ts must be a finite positive timestamp") from None
             if "label" in item and item["label"] is not None:
                 node["label"] = _clean_text(item["label"], max_len=MAX_LABEL_LEN, field_name=f"{comp_id}.label")
             if "sound_on_end" in item:
@@ -843,9 +855,12 @@ def normalize_ui_tool_args(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         raw_dur = args.get("duration_ms")
         if raw_dur is None and args.get("duration_s") is not None:
             dur_s = args["duration_s"]
-            if type(dur_s) not in (int, float) or dur_s <= 0:
-                raise SurfaceValidationError("duration_s must be a positive number")
-            raw_dur = int(round(float(dur_s) * 1000))
+            if type(dur_s) not in (int, float) or (isinstance(dur_s, float) and not math.isfinite(dur_s)) or dur_s <= 0:
+                raise SurfaceValidationError("duration_s must be a finite positive number")
+            duration_ms = float(dur_s) * 1000.0
+            if not math.isfinite(duration_ms):
+                raise SurfaceValidationError("duration_s must be a finite positive number")
+            raw_dur = int(round(duration_ms))
         if type(raw_dur) is not int:
             raise SurfaceValidationError("countdown preset requires integer duration_ms or positive duration_s")
         payload = build_countdown_surface(
