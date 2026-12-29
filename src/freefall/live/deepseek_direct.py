@@ -249,10 +249,12 @@ class DeepSeekDirectBackend:
 
 
 def create(model: str, config, **kw) -> DeepSeekDirectBackend:
+    # Session.live_start already passes silence_ms; only fill the config
+    # default when the caller did not, and expand parameters once.
+    kw.setdefault("silence_ms", getattr(config, "live_silence_ms", 700))
     return DeepSeekDirectBackend(
         model or "deepseek-flash",
         api_key=config.api_key("deepseek"),
         base_url=config.base_url("deepseek") or "https://api.deepseek.com",
-        silence_ms=getattr(config, "live_silence_ms", 700),
         **kw,
     )

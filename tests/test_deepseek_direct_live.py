@@ -172,3 +172,35 @@ def test_chat_http_failure_is_clear_error_without_key():
     events = asyncio.run(run())
     err = next(e for e in events if e.kind == "error")
     assert "500" in err.text and "test-key" not in err.text
+
+
+def test_live_start_passes_silence_once(monkeypatch):
+    """Regression (#849 review): Session.live_start already passes
+    silence_ms; the factory must not pass it again via **kw."""
+    from types import SimpleNamespace
+
+    from freefall.server.session import Session
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    cfg = Config(
+        provider="fake",
+        live_provider="deepseek-direct:deepseek-flash",
+        decider="fake",
+        grounder="",
+        live_silence_ms=975,
+    )
+    events = []
+
+    async def send(raw):
+        events.append(json.loads(raw))
+
+    async def run():
+        s = Session(cfg, ws=SimpleNamespace(send=send))
+        try:
+            await s.live_start()
+            assert s.live is not None
+            assert s.live.backend.silence_s == pytest.approx(0.975)
+        finally:
+            await s.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
