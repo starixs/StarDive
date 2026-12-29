@@ -131,7 +131,7 @@ import Testing
         s.pump()
         await waitUntil { !done.isEmpty }
         let first = try #require(done.first)
-        #expect(first.error == "no_target_app")
+        #expect(first.error == "off_target_element" || first.error == "no_target_app")
         #expect(!overlay.model.showsPointer)
         #expect(s.executor.postedCount == 0)
     }

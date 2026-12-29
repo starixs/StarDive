@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn working_before_task_update_keeps_task_and_waits_for_ack_before_resume() {
-        let (backends, _) = fakes::backends(None);
+        let (backends, _) = fakes::backends();
         let (end, mut peer) = mem_pair();
         let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
         let mut mic = LiveMic::Listening;
@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn idle_discards_unfinished_speech_and_a_hard_stop_keeps_nothing() {
-        let (backends, _) = fakes::backends(None);
+        let (backends, _) = fakes::backends();
         let (end, mut peer) = mem_pair();
         let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
         let mut mic = LiveMic::Listening;

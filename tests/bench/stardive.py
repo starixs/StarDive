@@ -114,7 +114,7 @@ def test_mouse_only_calculator(monkeypatch, second, keys, centres, answer):
     """00:15 and 05:47. Score the six outgoing hits in order, on one VIEW."""
 
     async def run():
-        async with desktop(monkeypatch, mode="background", target_app="Calculator") as d:
+        async with desktop(monkeypatch, mode="background") as d:
             await show(d, 2, second)
             if answer == 351:
                 # 04:55–05:07 gives a timeline but no clean 19.64 s instruction track.
@@ -148,7 +148,7 @@ def test_answer_destination(monkeypatch, focus):
     """00:26–28. Replay an acknowledged click with the wrong caret seen at 00:28."""
 
     async def run():
-        async with desktop(monkeypatch, mode="background", target_app="WPS Office") as d:
+        async with desktop(monkeypatch, mode="background") as d:
             await show(d, 2, 26.5)
             d.ack = False
             d.call("answer", view=2, lines=[at("click", 998, 520), 'type "752"'])
@@ -308,33 +308,31 @@ def test_cross_screen_transfer(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("shared", [False, True])
-def test_simultaneous_displays(monkeypatch, shared):
-    """03:56. Which of three simultaneous initial captures reached the socket?"""
+def test_single_screen_rejects_unshared_display_frames(monkeypatch):
+    """03:56. Single-screen mode only forwards the shared display and rejects off-scope display frames."""
 
     async def run():
         async with desktop(monkeypatch) as d:
             d.s.displays = {
-                n: dict(origin=[(n - 1) * 1280, 0], width_pt=1280, height_pt=720, scale=1) for n in range(3)
+                1: dict(origin=[0, 0], width_pt=1280, height_pt=720, scale=1),
             }
-            if shared:
-                d.s.display = 2
-                d.s.capabilities.add("live.shared-displays")
-            # One triplet, no later updates. Separate crops avoid leaking the other screens.
+            d.s.display = 1
             with Image.open(BytesIO(still(252))) as slide:
-                for n, x in enumerate((80, 472, 864)):
-                    buf = BytesIO()
-                    slide.crop((x, 172, x + 336, 445)).save(buf, "JPEG")
-                    d.s.media(HEADER.pack(1, 0.1, n + 2) + buf.getvalue())
-                    await d.s.receive(control("media.frame.meta", seq=n + 2, display=n, scale=1.0))
-            await until(lambda: any(e["frame_id"] == "frame_4" for e in d.sent(IMAGE)))
-            await asyncio.sleep(1.2)  # allow two more slots at 2 fps
+                buf_shared = BytesIO()
+                slide.crop((80, 172, 416, 445)).save(buf_shared, "JPEG")
+                d.s.media(HEADER.pack(1, 0.1, 2) + buf_shared.getvalue())
+                await d.s.receive(control("media.frame.meta", seq=2, display=1, scale=1.0))
+
+                buf_unshared = BytesIO()
+                slide.crop((472, 172, 808, 445)).save(buf_unshared, "JPEG")
+                d.s.media(HEADER.pack(1, 0.2, 3) + buf_unshared.getvalue())
+                with pytest.raises(ValueError, match="outside shared scope"):
+                    await d.s.receive(control("media.frame.meta", seq=3, display=2, scale=1.0))
+            await until(lambda: any(e["frame_id"] == "frame_2" for e in d.sent(IMAGE)))
+            await asyncio.sleep(0.6)
             ids = [m["frame_id"] for m in d.sent(IMAGE)][1:]
-            print("initial display frames", ids)
-            assert ids == (["frame_2", "frame_3", "frame_4"] if shared else ["frame_4"])
-            assert not (await act(d, "read-only", 3, ["click 10 10"]))["ok"]
-            assert not d.commands
-            assert (await act(d, "active", 4, ["click 10 10"]))["ok"]
+            assert ids == ["frame_2"]
+            assert (await act(d, "active", 2, ["click 10 10"]))["ok"]
 
     asyncio.run(run())
 

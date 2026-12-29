@@ -292,35 +292,11 @@ def test_native_pure_audio_goal_survives_ws_reconnect_without_asr(monkeypatch):
     asyncio.run(run())
 
 
-def test_model_note_sensitive_intent_and_display_topology_readonly_without_asr():
-    """Pure-audio turns infer sensitive_intent from model notes and display_readonly from display topology."""
-    from freefall.stardive.dsl import ActionCommand
+def test_model_note_sensitive_intent_without_asr():
+    """Pure-audio turns infer sensitive_intent from model notes without local ASR."""
 
     async def run():
-        client = Client("success")
-        s = client.session
-        s.display_inbox = SimpleNamespace(foreground=1, route=lambda _text: SimpleNamespace(read_only=False))
-        frame_ro = Frame(seq=1, t=1.0, jpeg=b"\xff\xd8\xff\xd9", width=640, height=400)
-        frame_ro.meta["display"] = 2  # Read-only reference screen (not foreground=1)
-        frame_ro.meta["meta_received"] = True
-        s.ring.push(frame_ro)
-
-        adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
-        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:")
-        try:
-            # 1. Ground-truth display topology blocks click on read-only screen even with readonly=False!
-            rcpt, ctrl = await agent._dispatch_dsl(
-                ActionCommand("click", {"x": 500, "y": 500}, "click 500 500"),
-                frame_ro,
-                1.0,
-                readonly=False,
-                display_readonly=False,
-            )
-            assert (rcpt, ctrl) == ("read_only_display", "blocked")
-        finally:
-            agent.context.store.close()
-
-        # 2. Model's own `note` containing sensitive keyword propagates sensitive_intent=True on pure audio!
+        # Model's own `note` containing sensitive keyword propagates sensitive_intent=True on pure audio!
         from test_qwen_direct_session import _StubAdapter
 
         seen_sensitive: list[bool] = []

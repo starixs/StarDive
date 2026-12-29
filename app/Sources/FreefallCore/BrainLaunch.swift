@@ -90,8 +90,8 @@ public enum BrainLaunch {
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]
 
-    /// Providers enabled for `edition`. Open-source builds keep all entries;
-    /// official packages offer Raixis only.
+    /// Providers enabled for `edition`. Open-source builds expose BYOK / local
+    /// providers only (excluding Raixis); official packages offer Raixis only.
     public static func providers(for edition: AppEdition) -> [Provider] {
         providers.filter { edition.allows(provider: $0) }
     }

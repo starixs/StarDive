@@ -50,24 +50,4 @@ import Testing
     let layout = DisplayTopology([device(1), device(2, nap: true), device(3)], main: 1)
     #expect(layout?.sources == [1, 3] && layout?.roots[2] == nil)
   }
-  @Test func suppressStaleJobsAfterRegrantAndMirror() {
-    let a = DisplayTopology([device(1), device(2), device(10)], main: 1)
-    let b = DisplayTopology([device(1), device(2, 1), device(10)], main: 1)
-    var state = CaptureEpochs()
-    let granted: [UInt32: String] = [1: "app", 2: "app", 10: "app"]
-    state.update(a, grants: granted)
-    let prior = state.issue(1)!
-    let recycled = state.issue(2)!
-    let other = state.issue(10)!
-    state.update(b, grants: granted)
-    #expect(!state.admits(prior) && !state.admits(recycled) && state.admits(other))
-    #expect(state.issue(2) == nil)
-    state.update(a, grants: granted)
-    #expect(!state.admits(recycled) && !state.admits(prior))
-    state.update(a, grants: [:])
-    state.update(a, grants: granted)
-    #expect(!state.admits(other))
-    state.update(nil, grants: granted)
-    #expect(state.issue(1) == nil)
-  }
 }

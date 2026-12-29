@@ -37,7 +37,7 @@ def test_mcp_reads_keep_the_earlier_action_in_the_stop_note(tmp_path, monkeypatc
             app.reply = {"ok": False, "error": "no_target_app"}
         app.session.cfg.max_turns = 8
         async with create_connected_server_and_client_session(build(app.session)) as mcp:
-            await app.session.create(dict(mode=mode, modes=[mode], platform="windows", target_app="FixtureApp"))
+            await app.session.create(dict(mode=mode, modes=[mode], platform="windows"))
             app.session.media(frame())
             app.after = lambda client: client.session.media(frame(18, "blue"))
             final = await app.ask("Advance the fixture and finish the exercise")

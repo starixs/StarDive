@@ -128,6 +128,28 @@ class FrameRing:
                 with self._lock:
                     self._waiters.discard((loop, ready))
 
+    async def wait_condition(self, condition: Callable[[], bool], timeout: float) -> bool:
+        """Wait until `condition()` is truthy, waking on any push/pop/notify (even if ring is empty)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            with self._lock:
+                if condition():
+                    return True
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return False
+                ready = asyncio.Event()
+                self._waiters.add((loop, ready))
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await ready.wait()
+            except TimeoutError:
+                continue
+            finally:
+                with self._lock:
+                    self._waiters.discard((loop, ready))
+
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)
 

@@ -50,57 +50,12 @@ extension OnboardingView {
 
     func pick(_ name: String) {
         let before = state.provider
-        if name != RaixisAccount.providerName {
-            lastOpenSourceProvider = name
-        }
         state.chooseModel(name)  // restarts a running brain (Run onboarding again)
         if state.provider != before {
             manualOpen = availableManualProviders.contains { $0.value == name } && name != Doubao.name
             keyDraft = KeychainDraft()
             keyCheck = .idle
         }
-    }
-
-    func pickOpenSource() {
-        guard state.usesRaixis else { return }
-        if let saved = lastOpenSourceProvider, saved != RaixisAccount.providerName {
-            pick(saved)
-            return
-        }
-        if let keyed = RaixisAccount.openSourceProviders(edition: state.edition)
-            .first(where: { !$0.keyOptional && ($0.keyAccount.map(state.keyIsSaved) ?? false) }) {
-            pick(keyed.name)
-            return
-        }
-        pick(Doubao.name)
-    }
-
-    func peerChoiceCard(title: String, line: String, selected: Bool, label: String, hint: String,
-                        action: @escaping () -> Void) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-        return Button(action: action) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(T.title).foregroundStyle(P.ink)
-                    Text(line).font(T.callout).lineSpacing(Theme.Leading.callout).foregroundStyle(P.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 4)
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(selected ? P.ink : P.ink3)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(16)
-            .background(selected ? P.elevated : P.surfaceSunken, in: shape)
-            .overlay(shape.stroke(selected ? P.ink : P.hairline, lineWidth: selected ? 1.5 : 0.75))
-            .shadow(color: selected ? P.shadowPaper : .clear, radius: selected ? 4 : 0, y: selected ? 1 : 0)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
-        .obControl(label, hint: hint, value: selected ? tr("已选择", "Selected") : tr("未选择", "Not selected"))
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
 
     /// Under the Demo model. Not "nothing leaves this Mac": with a saved key,
@@ -112,120 +67,94 @@ extension OnboardingView {
             if RaixisAccount.isRaixisOnly(edition: state.edition) {
                 RaixisSignInCard(state: state, hero: true)
             } else {
-                HStack(spacing: 12) {
-                    peerChoiceCard(
-                        title: tr("自有密钥 / 本地模型", "API key / Local model"),
-                        line: tr("自备密钥、本地 Ollama 或自定义兼容源", "Own API key, local Ollama, or custom compatible endpoint"),
-                        selected: !state.usesRaixis,
-                        label: tr("接入方式，自有密钥或本地模型", "Connection: API key or local model"),
-                        hint: tr("使用自有 API 密钥、自定义兼容地址、本机订阅账号或本地模型", "Use your own API key, custom endpoint, local account, or on-device model")
-                    ) { pickOpenSource() }
-
-                    peerChoiceCard(
-                        title: tr("锐识账号（可选）", "Raixis account (optional)"),
-                        line: tr("可选 · 登录即用，按积分计费", "Optional · Sign in with credits"),
-                        selected: state.usesRaixis,
-                        label: tr("接入方式，锐识账号（可选）", "Connection: Raixis account (optional)"),
-                        hint: tr("可选使用锐识账号登录，按积分计费，免配 API 密钥", "Optionally sign in with your Raixis account using credits, no API key needed")
-                    ) { pick(RaixisAccount.providerName) }
-                }
-                .fixedSize(horizontal: false, vertical: true)
-
-                if state.usesRaixis {
-                    RaixisSignInCard(state: state)
-                } else {
-                    SeedCard(
-                        padding: 16,
-                        fill: state.usesArk ? P.elevated : P.surfaceSunken,
-                        border: state.usesArk ? P.accent : P.hairline,
-                        lineWidth: state.usesArk ? 1.5 : 0.75,
-                        elevated: state.usesArk
-                    ) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Button { pick(Doubao.name) } label: {
-                                HStack(spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(tr("火山方舟", "Volcengine Ark"))
-                                            .font(T.title).foregroundStyle(P.ink)
-                                        Text(tr("北京地域 API 密钥 · 看屏与语音", "Beijing API key · Screen & voice"))
-                                            .font(T.callout).foregroundStyle(P.ink2)
-                                    }
-                                    Spacer(minLength: 8)
-                                    Image(systemName: state.usesArk ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: 18, weight: .medium))
-                                        .foregroundStyle(state.usesArk ? P.accent : P.ink3)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityElement(children: .ignore)
-                            .obControl(tr("模型服务商，火山方舟", "Provider: Volcengine Ark"),
-                                       hint: tr("使用自己的方舟 API 密钥", "Use your own Ark API key"),
-                                       value: state.usesArk ? tr("已选择", "Selected") : tr("未选择", "Not selected"))
-                            .accessibilityAddTraits(state.usesArk ? [.isButton, .isSelected] : .isButton)
-
-                            if state.usesArk {
-                                SeedInsetDivider()
-                                VStack(alignment: .leading, spacing: 12) {
-                                    keyRow
-                                    customBaseURLRow
-                                    modelRow
-                                    ArkKeyHelp()
-                                }
-                            }
-                        }
-                    }
-
-                    SeedCard(padding: 16) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            let hasAccountBlock = state.edition.supportsLocalAgentAccounts
-                                && (state.agentAccounts.values.contains(.checking)
-                                    || !signedInCLIs.isEmpty
-                                    || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex])
-                                    || state.chatgptSigningIn != .idle)
-                            if hasAccountBlock {
-                                if state.usesArk && state.chatgptSigningIn == .idle {
-                                    DisclosureGroup(tr("使用本机账号", "Use an account on this Mac"), isExpanded: $showAccounts) {
-                                        signedInSection.padding(.top, 10)
-                                    }
-                                    .font(T.headline)
-                                    .foregroundStyle(P.ink)
-                                } else {
-                                    signedInSection
-                                }
-                                SeedInsetDivider()
-                            }
-                            manualSection
-                        }
-                    }
-
-                    if state.provider == "Demo" {
-                        SeedCard(padding: 12, fill: P.surfaceSunken, border: P.hairline) {
+                SeedCard(
+                    padding: 16,
+                    fill: state.usesArk ? P.elevated : P.surfaceSunken,
+                    border: state.usesArk ? P.accent : P.hairline,
+                    lineWidth: state.usesArk ? 1.5 : 0.75,
+                    elevated: state.usesArk
+                ) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Button { pick(Doubao.name) } label: {
                             HStack(spacing: 12) {
-                                SetupStatus(on: true, onText: tr("离线演示", "Offline demo"))
-                                Text(tr("仅预览步骤，不执行真实操作", "Previews steps without acting"))
-                                    .font(T.callout)
-                                    .foregroundStyle(P.ink2)
-                                Spacer(minLength: 0)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(tr("火山方舟", "Volcengine Ark"))
+                                        .font(T.title).foregroundStyle(P.ink)
+                                    Text(tr("北京地域 API 密钥 · 看屏与语音", "Beijing API key · Screen & voice"))
+                                        .font(T.callout).foregroundStyle(P.ink2)
+                                }
+                                Spacer(minLength: 8)
+                                Image(systemName: state.usesArk ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 18, weight: .medium))
+                                    .foregroundStyle(state.usesArk ? P.accent : P.ink3)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .ignore)
+                        .obControl(tr("模型服务商，火山方舟", "Provider: Volcengine Ark"),
+                                   hint: tr("使用自己的方舟 API 密钥", "Use your own Ark API key"),
+                                   value: state.usesArk ? tr("已选择", "Selected") : tr("未选择", "Not selected"))
+                        .accessibilityAddTraits(state.usesArk ? [.isButton, .isSelected] : .isButton)
+
+                        if state.usesArk {
+                            SeedInsetDivider()
+                            VStack(alignment: .leading, spacing: 12) {
+                                keyRow
+                                customBaseURLRow
+                                modelRow
+                                ArkKeyHelp()
                             }
                         }
-                    } else {
-                        HStack(spacing: 12) {
-                            Button(tr("使用离线演示模型", "Use offline demo model")) { pick("Demo") }
-                                .buttonStyle(SetupTextButton(accent: true))
-                                .obControl(tr("使用离线演示模型", "Use offline demo model"),
-                                           hint: tr("使用本机示例，无需密钥。", Self.demoLine))
-                            Spacer()
-                        }
-                        .padding(.horizontal, 4)
                     }
+                }
+
+                SeedCard(padding: 16) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        let hasAccountBlock = state.edition.supportsLocalAgentAccounts
+                            && (state.agentAccounts.values.contains(.checking)
+                                || !signedInCLIs.isEmpty
+                                || [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex])
+                                || state.chatgptSigningIn != .idle)
+                        if hasAccountBlock {
+                            if state.usesArk && state.chatgptSigningIn == .idle {
+                                DisclosureGroup(tr("使用本机账号", "Use an account on this Mac"), isExpanded: $showAccounts) {
+                                    signedInSection.padding(.top, 10)
+                                }
+                                .font(T.headline)
+                                .foregroundStyle(P.ink)
+                            } else {
+                                signedInSection
+                            }
+                            SeedInsetDivider()
+                        }
+                        manualSection
+                    }
+                }
+
+                if state.provider == "Demo" {
+                    SeedCard(padding: 12, fill: P.surfaceSunken, border: P.hairline) {
+                        HStack(spacing: 12) {
+                            SetupStatus(on: true, onText: tr("离线演示", "Offline demo"))
+                            Text(tr("仅预览步骤，不执行真实操作", "Previews steps without acting"))
+                                .font(T.callout)
+                                .foregroundStyle(P.ink2)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 12) {
+                        Button(tr("使用离线演示模型", "Use offline demo model")) { pick("Demo") }
+                            .buttonStyle(SetupTextButton(accent: true))
+                            .obControl(tr("使用离线演示模型", "Use offline demo model"),
+                                       hint: tr("使用本机示例，无需密钥。", Self.demoLine))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 4)
                 }
             }
         }
         .onAppear {
-            if !state.usesRaixis {
-                lastOpenSourceProvider = state.provider
-            }
             if state.edition.supportsLocalAgentAccounts && state.agentAccounts.isEmpty && !isStatic {
                 state.checkAgentAccounts()
             }

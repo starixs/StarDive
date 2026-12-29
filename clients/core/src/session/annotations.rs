@@ -1,6 +1,6 @@
 //! Command-stream annotations use the same grammar and frame bounds as the brain.
 use super::*;
-use freefall_lines::{Elements, Parsed, draw, parse_line};
+use freefall_lines::{Parsed, draw, parse_line};
 
 impl<T: Transport> Client<T> {
     pub fn dismiss_latest(&mut self) -> Result<(), String> {
@@ -22,19 +22,25 @@ impl<T: Transport> Client<T> {
         if !self.b.overlay.as_ref().is_some_and(|o| o.supports_draw())
             || c.confirm_token.is_some()
             || c.open_folder.is_some()
-            || c.single_window.is_some()
             || c.line.len() > 32768
         {
             return Err(original);
         }
-        safety::check_mode(
-            self.cfg.mode,
-            c.mode,
-            self.binding().is_some() || self.b.input.screen_background(),
-        )?;
+        let can_bind = self.cfg.owner_token.is_some() && self.b.input.screen_background();
+        safety::check_mode(self.cfg.mode, c.mode, can_bind)?;
         if c.line.trim() == "clear" && c.element.is_none() {
             self.b.overlay.as_mut().unwrap().clear();
             return Ok(json!({"via":"overlay"}));
+        }
+        if c.element.is_some() {
+            return Err("no_target_app".into());
+        }
+        if c.target
+            .as_ref()
+            .and_then(|t| t.display)
+            .is_some_and(|d| d != self.cfg.scope.display())
+        {
+            return Err("stale_target".into());
         }
         let seq = c.frame_seq.or(c.seq).ok_or_else(|| original.clone())?;
         let Some((_, mapping)) = self.frames.iter().find(|(s, _)| *s == seq) else {
@@ -45,36 +51,14 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         self.b.capture.verify_display()?;
-        let table = if let Some(reference) = &c.element {
-            let sent = self
-                .tables
-                .iter()
-                .find(|t| t.name == reference.table && t.size == mapping.frame)
-                .ok_or("stale_target")?;
-            let el = sent
-                .rows
-                .iter()
-                .find(|e| e.n == Some(reference.n))
-                .ok_or("stale_target")?;
-            let target = self.binding().ok_or("no_target_app")?;
-            let tree = self.b.ax.tree(target, mapping.region, mapping.frame)?;
-            let (now, _) = privacy::element_table(&tree, target, mapping.frame);
-            if !now.contains(el) {
-                return Err("stale_target".into());
-            }
-            let rect = json!({"x":el.x,"y":el.y,"w":el.w,"h":el.h});
-            Some(Elements {
-                table: json!(sent.name),
-                items: [(reference.n as i64, rect)].into(),
-            })
-        } else {
-            None
-        };
+        if self.b.capture.display_bounds(self.cfg.scope.display()) != Some(mapping.region) {
+            return Err("stale_target".into());
+        }
         let [w, h] = mapping.frame.map(i64::from);
-        let Some(Parsed::Command(cmd)) = parse_line(&c.line, Some(w), Some(h), 0, table.as_ref(), true) else {
+        let Some(Parsed::Command(cmd)) = parse_line(&c.line, Some(w), Some(h), 0, None, true) else {
             return Err(original);
         };
-        if cmd.verb.starts_with("el_") != table.is_some() {
+        if cmd.verb.starts_with("el_") {
             return Err(original);
         }
         let overlay = self.b.overlay.as_mut().unwrap();

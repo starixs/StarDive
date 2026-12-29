@@ -38,27 +38,22 @@ enum Probe {
         for w in wins { walk(w, 1) }
     }
 
-    /// Element center in frame pixels for the display that holds it. With
-    /// `appFrame`, in the pixels of a frame cropped to the app's windows (what
-    /// `stardive-client connect --target-app` sends by default).
-    static func locate(app name: String, id: String, appFrame: Bool = false) -> (x: Int, y: Int, mapping: Mapping) {
+    /// Element center in frame pixels for the display that holds it.
+    static func locate(app name: String, id: String) -> (x: Int, y: Int, mapping: Mapping) {
         let n = node(app: name, id: id)
         guard let f = n.frame else { fail("element '\(id)' has no frame") }
         let center = CGPoint(x: f.midX, y: f.midY)
-        var d = Displays.containing(center) ?? Displays.main
-        if appFrame, let r = ScreenCapturer.appRegion(pid: app(name).processIdentifier, in: d) { d = r }
+        let d = Displays.containing(center) ?? Displays.main
         let m = Displays.mapping(for: d)
         guard let s = m.toShot(center.x, center.y) else { fail("element is off screen") }
         return (s.x, s.y, m)
     }
 
     /// Element bounds in frame pixels: x y w h (for click-accuracy benches).
-    /// appFrame: in the cropped target-app frame, like `locate --in-app-frame`.
-    static func locateRect(app name: String, id: String, appFrame: Bool = false) -> (x: Int, y: Int, w: Int, h: Int) {
+    static func locateRect(app name: String, id: String) -> (x: Int, y: Int, w: Int, h: Int) {
         let n = node(app: name, id: id)
         guard let f = n.frame else { fail("element '\(id)' has no frame") }
-        var d = Displays.containing(CGPoint(x: f.midX, y: f.midY)) ?? Displays.main
-        if appFrame, let r = ScreenCapturer.appRegion(pid: app(name).processIdentifier, in: d) { d = r }
+        let d = Displays.containing(CGPoint(x: f.midX, y: f.midY)) ?? Displays.main
         let m = Displays.mapping(for: d)
         guard let a = m.toShot(f.minX, f.minY), let b = m.toShot(f.maxX, f.maxY) else { fail("element is off screen") }
         return (a.x, a.y, b.x - a.x, b.y - a.y)
@@ -72,7 +67,7 @@ enum Probe {
     /// Run command lines locally (no brain). Coordinates are frame pixels of
     /// the main display (or the display holding --app's first window).
     static func act(lines: [String], mode: InputMode, app name: String?, preferAX: Bool = true) {
-        let exec = Executor(mode: mode, targetApp: name)
+        let exec = Executor(mode: mode)
         exec.preferAX = preferAX
         var display = Displays.main
         if let name, let a = Apps.find(name), let w = AXNode.application(pid: a.processIdentifier).windows.first?.frame {
@@ -113,7 +108,6 @@ enum Probe {
         if let w = AXNode.application(pid: a.processIdentifier).allWindows.first?.frame {
             d = Displays.containing(CGPoint(x: w.midX, y: w.midY)) ?? d
         }
-        if let r = ScreenCapturer.appRegion(pid: a.processIdentifier, in: d) { d = r }
         let m = Displays.mapping(for: d)
         let t0 = Date()
         var (entries, truncated) = ElementReader.table(of: a, mapping: m)
@@ -130,7 +124,7 @@ enum Probe {
             print("#\(i.n ?? 0) \(i.role) \"\(name)\"\(value)\(i.enabled == false ? " (disabled)" : "") @\(i.x + i.w / 2),\(i.y + i.h / 2)")
         }
         guard !lines.isEmpty else { return }
-        let exec = Executor(mode: mode, targetApp: name)
+        let exec = Executor(mode: mode)
         let byN = Dictionary(entries.map { ($0.info.n ?? 0, $0) }, uniquingKeysWith: { a, _ in a })
         for l in lines {
             guard let cmd = CommandParser.parse(l)?.command, let n = cmd.element else { print("  REJECT \(l): not an element line"); continue }

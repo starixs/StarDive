@@ -334,7 +334,6 @@ def test_real_writer_takeover_and_stop_cancel_only_unstarted_speech(monkeypatch,
     ("block_case", "expected_reason", "expected_issue"),
     [
         ("frame_held", "frame_held", "paused"),
-        ("sharing_disabled", "sharing_disabled", "paused"),
         ("scope_changed", "scope_changed", "rejected"),
     ],
 )
@@ -369,23 +368,19 @@ def test_real_writer_authority_blocked_check_records_skip_without_leaking(
         monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", fake_transcribe)
 
         try:
-            await s.create({"modes": ["drive"], "mode": "drive", "capture": "app", "target_app": "Notes"})
+            await s.create({"modes": ["drive", "background"], "mode": "drive", "capture": "screen"})
             await start(s, True)
             replay = s.live.replay
             s.media(HEADER.pack(1, 0.1, 1) + _jpeg())
             seq = _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=1)
             async with asyncio.timeout(3):
                 await turn1_started.wait()
-                if block_case == "sharing_disabled":
-                    s.target_app = None
-                    _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=seq, amp=2700)
+                _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=seq, amp=2700)
+                await checking.wait()
+                if block_case == "frame_held":
+                    await s.receive(json.dumps({"type": "client.state", "data": {"frames_held": secret}}))
                 else:
-                    _feed_vad_speech(s, voiced_ms=160, silence_ms=750, seq_start=seq, amp=2700)
-                    await checking.wait()
-                    if block_case == "frame_held":
-                        await s.receive(json.dumps({"type": "client.state", "data": {"frames_held": secret}}))
-                    else:
-                        s.target_app = "Mail"
+                    s.mode = "background"
                 release_turn1.set()
                 release_rec.set()
                 while s.live.holding_input() or s.live._busy:

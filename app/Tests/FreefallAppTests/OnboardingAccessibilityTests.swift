@@ -61,7 +61,6 @@ func onboardingState(edition: AppEdition = .openSource) -> AppState {
     s.speechModel = ""
     s.provider = "OpenAI"
     s.model = "gpt-6-luna"
-    s.captureMode = .screen
     s.voiceOn = true
     s.consent = Disclosure.Consent(accepted: Set(s.recipients(includeLive: false)))
     return s
@@ -89,29 +88,25 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
 
 /// What each screen must give VoiceOver, controls and text.
 let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
-    .agent: ["第 1 步，共 3 步，模型与接入方式", "接入方式，自有密钥或本地模型", "接入方式，锐识账号（可选）", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
-    .share: ["第 2 步，共 3 步，权限与共享范围", "StarDive 会把所选画面", "共享: 整个屏幕", "共享: 仅一个应用",
+    .agent: ["第 1 步，共 3 步，模型与接入方式", "模型服务商，火山方舟", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
+    .share: ["第 2 步，共 3 步，权限与共享范围", "StarDive 会把所选画面", "共享: 共享一个屏幕",
              "\(ControlPermission.chineseName())，已授权", "屏幕录制，未授权", "麦克风，未授权", "返回", "同意并继续"],
     .practice: ["第 3 步，共 3 步，使用指南", "不说话或离开", "先别碰鼠标", "常用快捷键", "返回检查权限", "稍后授权"],
 ] : [
-    .agent: ["Step 1 of 3: Model & connection", "Connection: API key or local model", "Connection: Raixis account (optional)", "Signed in on this Mac", "Use ChatGPT", "Check again",
+    .agent: ["Step 1 of 3: Model & connection", "Provider: Volcengine Ark", "Signed in on this Mac", "Use ChatGPT", "Check again",
              "Configure manually", "Use offline demo model", "Continue"],
     .share: ["Step 2 of 3: Permissions & sharing", "StarDive sends your screen",
-             "Share: Whole screen", "Share: Private mode: one app", "\(ControlPermission.name()): allowed",
+             "Share: Share one screen", "\(ControlPermission.name()): allowed",
              "Screen Recording: not allowed yet", "Microphone: not allowed yet", "Back", "Agree and continue"],
     .practice: ["Step 3 of 3: Quick guide", "Mute", "Hands off the mouse", "Essential shortcuts", "Back to permissions", "Set up later"],
 ]
 
 @MainActor
-@Test func privateSharingNeedsAnAppAndTalkHintUsesTheConfiguredShortcut() {
+@Test func talkHintUsesTheConfiguredShortcut() {
     let state = onboardingState()
     state.keyIsSaved = { _ in true }
-    state.captureMode = .app
-    state.privateApp = ""
     state.companion.talk = .defaultOpen
     let view = OnboardingView(state: state, flow: .walked(to: .permissions), previewGrants: [false, false, false])
-    #expect(!view.primaryEnabled)
-    state.privateApp = "Safari"
     #expect(view.primaryEnabled)
     #expect(view.talkHint.contains(Shortcut.defaultOpen.display))
     state.shortcutNote = "Unavailable"
@@ -213,20 +208,15 @@ let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
 }
 
 @MainActor
-@Test func setupFinishAcceptsOnlyAValidScopeAndClearsResume() {
+@Test func setupFinishRequiresCredentialAndClearsResume() {
     let state = onboardingState()
     state.consent = Disclosure.Consent()
     state.onboarded = false
     state.onboardingResumeStep = "permissions"
-    state.captureMode = .app
-    state.privateApp = ""
     var finished = 0
     let view = OnboardingView(state: state, flow: .walked(to: .share), previewGrants: [false, false, false]) {
         finished += 1
     }
-    view.primary()
-    #expect(!state.disclosureAccepted && !state.onboarded && finished == 0)
-    state.privateApp = "Safari"
     view.primary()
     #expect(!state.disclosureAccepted && !state.onboarded && finished == 0)
     state.keyIsSaved = { _ in true }

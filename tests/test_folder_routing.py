@@ -76,7 +76,7 @@ def test_truncated_list_never_proves_a_shorter_app_name(monkeypatch, text, targe
             source.truncated = True
             source.elements[5]["value"] = kind
             s.elements.put(source)
-            intent = instant.match(text, platform=s.platform, app=s.target_app)
+            intent = instant.match(text, platform=s.platform, app=None)
             assert intent and intent.kind == "open"
             assert await s._needs_screen_open(text, intent) is expected
         finally:
@@ -112,7 +112,7 @@ def test_full_truncated_table_may_lose_the_status_bar(monkeypatch, kind, header,
             assert len(source) == MAX_ELEMENTS
             s.elements.put(source)
             text = "打开蚯蚓 APP"
-            intent = instant.match(text, platform=s.platform, app=s.target_app)
+            intent = instant.match(text, platform=s.platform, app=None)
             assert await s._needs_screen_open(text, intent) is expected
         finally:
             await s.close()

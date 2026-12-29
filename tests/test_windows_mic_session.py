@@ -134,9 +134,8 @@ def test_ws_recording_only_returns_transcript(monkeypatch, tmp_path, model):
 
     from brain_host import as_brain_host
     from freefall import raixis_auth
-    from freefall.audio import windows_asr
+    from freefall.audio import stt, windows_asr
     from freefall.config import Config, RAIXIS_SEED
-    from freefall.server import windows_ui
     from freefall.server.session import HEADER, Session
 
     as_brain_host(monkeypatch, "windows")
@@ -148,7 +147,7 @@ def test_ws_recording_only_returns_transcript(monkeypatch, tmp_path, model):
     if model == "local-error":
         local.side_effect = RuntimeError("offline")
     monkeypatch.setattr(windows_asr, "recognizer", lambda spec, lang: NS(transcribe=local))
-    monkeypatch.setattr(windows_ui, "transcribe", remote)
+    monkeypatch.setattr(stt, "transcribe_audio", remote)
 
     async def run():
         cfg = Config(provider=RAIXIS_SEED, stt="off")

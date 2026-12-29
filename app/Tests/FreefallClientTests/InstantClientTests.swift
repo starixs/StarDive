@@ -9,8 +9,8 @@ import Testing
 @Suite struct InstantClientTests {
     final class Opens { var calls: [(OpenTarget, Bool)] = [] }
 
-    func executor(_ mode: InputMode, target: String? = nil, opens: Opens) -> Executor {
-        let e = Executor(mode: mode, targetApp: target)
+    func executor(_ mode: InputMode, opens: Opens) -> Executor {
+        let e = Executor(mode: mode)
         e.resolveOpen = { name in
             switch name.lowercased() {
             case "safari": return .app(path: "/Applications/Safari.app")
@@ -96,23 +96,6 @@ import Testing
         e.runningPID = { $0 == "/Applications/Browser.app" ? 4242 : nil }
         #expect(e.execute(.open(target: "https://example.com"), mapping: nil).ok)
         #expect(e.lastPID == 4242 && opens.calls.first?.1 == false)
-    }
-
-    @Test func privateLinksRequireTheBoundBrowser() throws {
-        let opens = Opens()
-        let e = executor(.drive, target: "Test Browser", opens: opens)
-        // A remembered browser cannot replace an explicit binding, even if the binding is unavailable.
-        e.taskOpens = .init(lastApp: URL(fileURLWithPath: "/Fixture/Other.app", isDirectory: false))
-        e.isBrowser = { _, _ in true }
-        let url = try #require(URL(string: "https://example.com"))
-        let command = Command.open(target: url.absoluteString)
-        #expect(e.execute(command, mapping: nil).error == "off_target_app")
-        let browser = URL(fileURLWithPath: "/Applications/Test Browser.app")
-        e.targetBrowser = { browser }
-        #expect(e.execute(.open(target: "mailto:a@example.com"), mapping: nil).error == "off_target_app")
-        #expect(opens.calls.isEmpty)
-        #expect(e.execute(command, mapping: nil).ok)
-        #expect(opens.calls.first?.0 == .link(url: url, browser: browser))
     }
 
     @Test func webLinksOpenInTheBrowserTheTaskOpened() throws {
@@ -380,7 +363,7 @@ import Testing
         let cmd = Command.copyRegion(x: 10, y: 20, w: 300, h: 200)
         #expect(cmd.isMutating && !cmd.isShow && cmd.point == nil)
         for mode in InputMode.allCases {
-            let e = Executor(mode: mode, targetApp: nil)
+            let e = Executor(mode: mode)
             var written: [Data] = []
             e.writeClipboard = { written.append($0); return true }
             let out = e.copyPicture(png)
@@ -392,21 +375,12 @@ import Testing
             #expect(e.execute(cmd, mapping: nil).ok == false)
             #expect(written.count == 1)
         }
-        let failing = Executor(mode: .background, targetApp: nil)
+        let failing = Executor(mode: .background)
         failing.writeClipboard = { _ in false }
         #expect(failing.copyPicture(png).error == "copy_failed")
         // The wire command carries the picture.
         let wire = try? JSONDecoder().decode(WireCommand.self, from: Data(#"{"cmd_id":"c_1","line":"copy 1 2 30 40","image":{"png":"iVBORw0KGgo=","width":30,"height":40}}"#.utf8))
         #expect(wire?.image?.png == "iVBORw0KGgo=" && wire?.image?.width == 30)
-    }
-
-    @Test func aTargetAppSessionOpensOnlyItsTarget() {
-        let opens = Opens()
-        let e = executor(.drive, target: "FixtureApp", opens: opens)
-        #expect(e.execute(.open(target: "Safari"), mapping: nil).error == "off_target_app")
-        #expect(e.execute(.open(target: "downloads"), mapping: nil).error == "off_target_app")
-        #expect(e.execute(.open(target: "FixtureApp"), mapping: nil).ok)
-        #expect(opens.calls.count == 1)
     }
 
     @Test func instantLinesParseOnTheClient() {

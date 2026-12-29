@@ -92,20 +92,26 @@ def test_prepare_bound_app_background_uses_shownoactivate():
         assert api.ShowWindowAsync.call_args.args[1] == native._SW_SHOWNOACTIVATE
 
 
-def test_bridge_scope_maps_localized_label_to_exec_stem():
-    sample = [
-        dict(key="10,20", label="样例聊天 · 最小化", exec="SampleChat", display_name="样例聊天", state="minimized")
-    ]
-    with patch.object(bridge, "apps", return_value=sample):
-        exec_name, desc, pin = bridge.scope(dict(scope="app", target="10,20"))
-        assert exec_name == "SampleChat"
-        assert "样例聊天" in desc
-        assert pin == {"STARDIVE_BOUND_INSTANCE": "10,20"}
+def test_bridge_scope_single_screen_only():
+    sample_screens = [dict(key="7,0,0,1920,1080", label="显示器 1", pointer=True)]
+    with patch.object(bridge, "screens", return_value=sample_screens):
+        app_name, desc, pin = bridge.scope(dict(scope="screen", target="pointer"))
+        assert app_name is None
+        assert "显示器 1" in desc
+        assert pin == {"STARDIVE_DISPLAY": "7,0,0,1920,1080"}
+        assert bridge.scope(dict(scope="screen"))[2] == {"STARDIVE_DISPLAY": "7,0,0,1920,1080"}
+        for bad in (dict(scope="app", target="10,20"), dict(scope="screen", target="")):
+            try:
+                bridge.scope(bad)
+            except bridge.Failure:
+                pass
+            else:
+                raise AssertionError(f"invalid scope/target must be rejected: {bad}")
 
 
 if __name__ == "__main__":
     test_parsers_and_aliases()
     test_suggest_app_mac_aligned_strict_rules()
     test_prepare_bound_app_background_uses_shownoactivate()
-    test_bridge_scope_maps_localized_label_to_exec_stem()
+    test_bridge_scope_single_screen_only()
     print("PASS Stage 1 Mac-aligned catalog_loop tests")

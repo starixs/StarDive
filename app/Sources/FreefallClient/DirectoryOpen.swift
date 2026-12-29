@@ -111,11 +111,11 @@ extension Executor {
     func openFolder(_ hit: FileRowHit, at point: CGPoint, target: ProcessIdentity,
                     menu: () -> FolderMenu) -> ExecOutcome {
         func stillBound() -> Bool {
-            !cancelled && boundTarget() == target && targetAlive(target) && !cancelled
+            !cancelled && targetAlive(target) && !cancelled
         }
         func matches() -> Bool {
             !cancelled && hit.pid == target.pid && hit.enabled && hit.frame.contains(point)
-                && boundTarget() == target && targetAlive(target) && hit.stillMatches() && !cancelled
+                && targetAlive(target) && hit.stillMatches() && !cancelled
         }
         func refuse(_ error: String, _ reason: String, via: String = "none") -> ExecOutcome {
             ExecOutcome(ok: false, error: error, via: via, observed: ["ax_result": reason], cursor: point)
@@ -243,7 +243,7 @@ extension Executor {
                          planned: [OSEvent]) -> ExecOutcome {
         func matches(_ executor: Executor) -> Bool {
             !executor.cancelled && (executor.mode != .drive || executor.frontmostPID() == target.pid)
-                && hit.stillMatches() && executor.boundTarget() == target
+                && hit.stillMatches()
                 && executor.targetAlive(target) && !executor.cancelled
         }
         guard hit.pid == target.pid, hit.frame.contains(point), hit.enabled, matches(self) else {
@@ -264,6 +264,7 @@ extension Executor {
             return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-value",
                                observed: ["ax_result": "selection_unverified"], cursor: point)
         }
+        if mode == .background { lastPID = target.pid }
         return ExecOutcome(ok: true, via: "ax-value", postedAt: start,
                            observed: ["front": frontmostPID() == target.pid ? "1" : "0", "ax_result": "selected"],
                            planned: planned, cursor: point)

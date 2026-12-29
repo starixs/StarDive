@@ -2,8 +2,9 @@ import Foundation
 
 /// Build edition metadata for `StarDive.app`.
 ///
-/// Self-built applications can use saved keys and local models. Official
-/// releases are explicitly marked and use Raixis account sign-in only.
+/// Self-built open-source applications use saved keys and local models only
+/// (no Raixis sign-in). Official releases are explicitly marked and use Raixis
+/// account sign-in only.
 public enum AppEdition: String, Equatable, Sendable {
     case openSource = "opensource"
     case official = "official"
@@ -34,14 +35,15 @@ public enum AppEdition: String, Equatable, Sendable {
     /// Official builds are Raixis-only and do not probe local agent CLIs.
     public var supportsLocalAgentAccounts: Bool { self == .openSource }
 
-    /// Official builds expose only the Raixis provider.
+    /// Official builds expose only Raixis; open-source builds expose BYOK / local providers only.
     public func allows(provider: BrainLaunch.Provider) -> Bool {
-        self == .openSource || provider.vendor == "raixis"
+        self == .official ? provider.vendor == "raixis" : provider.vendor != "raixis"
     }
 
-    /// Official builds expose only the Raixis provider.
+    /// Official builds expose only Raixis; open-source builds expose BYOK / local providers only.
     public func allows(providerName: String) -> Bool {
-        self == .openSource || providerName.lowercased() == RaixisAccount.providerName.lowercased()
+        let isRaixis = providerName.lowercased() == RaixisAccount.providerName.lowercased()
+        return self == .official ? isRaixis : !isRaixis
     }
 
     /// Fallback provider when a saved provider is unavailable or retired.

@@ -52,33 +52,27 @@ final class LocalTestRun {
 }
 
 struct TestScope: Equatable {
-    let mode: CaptureMode
     let display: UInt32?
-    let app: String?
     let includeOwnWindows: Bool
 }
 
 extension AppState {
     var testScope: TestScope? {
-        guard canAccessStarDiveReplay, !needsTarget, linkedDisplays == nil, disclosureAccepted else { return nil }
-        return TestScope(mode: captureMode, display: captureMode == .screen ? sharedDisplayID : nil,
-                         app: captureMode == .app ? sharedApp : nil, includeOwnWindows: letModelSeeFreefall)
+        guard canAccessStarDiveReplay, disclosureAccepted else { return nil }
+        return TestScope(display: sharedDisplayID, includeOwnWindows: letModelSeeFreefall)
     }
 
     /// Use the same selection and masking as the desktop service. The
     /// recorder never needs the service URL, credentials or input rights.
     func configureShare(_ config: inout SessionConfig) {
-        config.captureMode = captureMode
         config.sharedDisplayID = sharedDisplayID
-        config.linkedDisplays = captureMode == .screen ? linkedDisplays : nil
-        if let run = testRun, captureMode == .screen, sharedDisplayID == nil, testScope != nil {
+        if let run = testRun, sharedDisplayID == nil, testScope != nil {
             if run.pointerDisplay == nil {
                 run.pointerDisplay = session?.pinDisplayForRecording()
                     ?? Displays.containing(Displays.pointer)?.id ?? config.capture.displayID
             }
             config.sharedDisplayID = run.pointerDisplay
         }
-        config.targetApp = captureMode == .app ? sharedApp : nil
         config.captureEnabled = disclosureAccepted
         config.capture.includeOwnWindows = letModelSeeFreefall
     }
@@ -89,10 +83,10 @@ extension AppState {
             run.capture.pauseFrames()
             run.scopeRevision += 1
             let revision = run.scopeRevision
-            if captureMode != .screen || sharedDisplayID != nil { run.pointerDisplay = nil }
+            if sharedDisplayID != nil { run.pointerDisplay = nil }
             run.lastScope = testScope
             guard testScope != nil else {
-                run.archive.event("hold", detail: "已暂停画面，待确认单屏或应用。麦克风仍在本机录制。")
+                run.archive.event("hold", detail: "已暂停画面，待确认共享屏幕。麦克风仍在本机录制。")
                 return
             }
             var config = SessionConfig()

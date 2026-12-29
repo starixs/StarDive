@@ -33,7 +33,7 @@ extension InputMode {
     var note: String {
         switch self {
         case .drive: return tr("使用实际键鼠，你可以随时移动鼠标接管。", "Uses real input. Move the pointer to take over.")
-        case .background: return tr("在共享应用内操作，鼠标留给你。", "Acts in the shared app without moving your pointer.")
+        case .background: return tr("在共享屏幕的应用内操作，鼠标留给你。", "Acts on apps on the shared screen without moving your pointer.")
         }
     }
     var icon: String {
