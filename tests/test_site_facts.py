@@ -23,25 +23,25 @@ def test_current_desktop_and_preview_platforms_are_distinguished():
 
 
 def test_windows_desktop_and_cli_have_distinct_documentation_links():
-    for name in ("README.md", "README.en.md", "docs/README.md", "docs/llms.txt"):
+    for name in ("README.md", "README.zh-CN.md", "docs/README.md", "docs/llms.txt"):
         page = read(name)
         assert "clients/windows-app/README.md" in page, name
         assert "clients/windows/README.md" in page, name
-    for name in ("README.md", "README.en.md"):
+    for name in ("README.md", "README.zh-CN.md"):
         intro = read(name).split("## ", 1)[0]
         assert "macOS" in intro and "Windows" in intro, name
 
 
 def test_bilingual_guides_identify_the_source_product_and_document_the_profile():
     version = tomllib.loads(read("pyproject.toml"))["project"]["version"]
-    for name in ("README.md", "README.en.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
+    for name in ("README.md", "README.zh-CN.md", "DOUBAO.zh-CN.md", "docs/llms.txt"):
         page = read(name)
         assert "StarDive" in page and version in page, name
         assert "starixs/StarDive" in page, name
         if name == "README.md":
-            assert "锐识账号" in page, name
-        elif name == "README.en.md":
             assert "Raixis" in page, name
+        elif name == "README.zh-CN.md":
+            assert "锐识账号" in page, name
         else:
             assert "coze-2-2-turbo-261215" in page, name
 
@@ -59,7 +59,7 @@ def test_setup_and_public_index_use_the_official_account_profile():
 def test_published_source_links_resolve():
     for file in (
         "README.md",
-        "README.en.md",
+        "README.zh-CN.md",
         "DOUBAO.zh-CN.md",
         "MCP-CLIENTS.md",
         "clients/README.md",

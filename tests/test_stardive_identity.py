@@ -109,18 +109,18 @@ def test_linux_desktop_icon_and_portal_registration_have_one_identity():
 
 
 def test_current_readmes_use_the_new_previews_and_keep_source_attribution():
-    for name in ("README.md", "README.en.md", "DOUBAO.zh-CN.md"):
+    for name in ("README.md", "README.zh-CN.md", "DOUBAO.zh-CN.md"):
         page = read(ROOT / name)
         for image in re.findall(r'(?:src|srcset)="([^"]+)"', page):
             if image in STAR_HISTORY_IMAGES or image.startswith(EXTERNAL_BADGE_PREFIXES):
-                assert name in ("README.md", "README.en.md"), (name, image)
+                assert name in ("README.md", "README.zh-CN.md"), (name, image)
                 continue
             local_image = image
-            if name in ("README.md", "README.en.md"):
+            if name in ("README.md", "README.zh-CN.md"):
                 local_image = image.removeprefix(JSDELIVR_ASSET_PREFIX)
             assert (ROOT / local_image).is_file(), image
             assert "freefall-" not in local_image.lower()
-    for name in ("README.md", "README.en.md"):
+    for name in ("README.md", "README.zh-CN.md"):
         page = read(ROOT / name)
         for image in STAR_HISTORY_IMAGES:
             assert image in page, (name, image)
