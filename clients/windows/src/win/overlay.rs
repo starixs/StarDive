@@ -61,10 +61,11 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetP
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
     GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IsWindowVisible,
-    MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WINDOW_EX_STYLE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
@@ -1540,10 +1541,19 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Default)]
 struct PendingFrame {
+    animating: bool,
     acks: Vec<(Option<u64>, mpsc::SyncSender<bool>)>,
 }
 
 impl PendingFrame {
+    // A stroke or fade can finish between ticks, including when Reduce Motion is enabled.
+    // Paint its final state once before letting the overlay go idle.
+    fn animation_tick(&mut self, board: &DrawBoard, now_s: f64, reduce_motion: bool) -> bool {
+        let was_animating = self.animating;
+        self.animating = board.any_animating(now_s, reduce_motion);
+        self.animating || (was_animating && !board.items.is_empty())
+    }
+
     fn draw(
         &mut self,
         board: &mut DrawBoard,
@@ -1578,6 +1588,22 @@ impl PendingFrame {
     }
 }
 
+/// Query Windows accessibility "Show animations in Windows" (`SPI_GETCLIENTAREAANIMATION`).
+/// Returns `true` when client-area animations are disabled (matching macOS Reduce Motion).
+pub fn query_reduce_motion() -> bool {
+    let mut animations_enabled: i32 = 1;
+    // SAFETY: `pvParam` points to a valid stack `BOOL` (`i32`) for `SPI_GETCLIENTAREAANIMATION`.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut animations_enabled as *mut i32 as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && animations_enabled == 0
+}
+
 fn sample_os_cursor_global() -> Option<(f32, f32)> {
     let mut pt = POINT::default();
     // SAFETY: valid out-pointer to Win32 `GetCursorPos`.
@@ -1593,12 +1619,21 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
     let mut pending = PendingFrame::default();
     let mut backoff = OverlayBackoff::default();
     let mut secure_watch = super::review::SecureWatch::default();
+    let mut reduce_motion = query_reduce_motion();
+    let mut last_motion_check = Instant::now();
 
     loop {
         let now_inst = Instant::now();
+        if now_inst.saturating_duration_since(last_motion_check) >= Duration::from_secs(2) {
+            reduce_motion = query_reduce_motion();
+            last_motion_check = now_inst;
+        }
         let now_s = t0.elapsed().as_secs_f64();
         let cooling_down = overlay.is_none() && !backoff.can_attempt(now_inst);
-        let active = !cooling_down && (board.any_animating(now_s, false) || pointer.is_active());
+        let active = !cooling_down
+            && ((pending.animating && !board.items.is_empty())
+                || board.any_animating(now_s, reduce_motion)
+                || pointer.is_active());
         let timeout = if cooling_down {
             backoff
                 .next_retry_wait(now_inst)
@@ -1705,11 +1740,12 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
             dirty = true;
         }
 
+        dirty |= pending.animation_tick(&board, t_now, reduce_motion);
         let has_content = !board.items.is_empty() || pointer_frame.is_some();
         if !has_content {
             if let Some(ref ov) = overlay {
                 if ov.is_visible() {
-                    let _ = ov.render_at_with_pointer(&board, None, t_now, false);
+                    let _ = ov.render_at_with_pointer(&board, None, t_now, reduce_motion);
                     ov.hide();
                 }
                 ov.pump_messages();
@@ -1769,11 +1805,11 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
                 dirty = true;
             }
             ov.pump_messages();
-            if dirty || board.any_animating(t_now, false) || pointer_frame.is_some() {
+            if dirty {
                 let matching_pointer = pointer_frame
                     .as_ref()
                     .filter(|_| pointer.region().is_none_or(|r| r == active_region));
-                match ov.render_at_with_pointer_checked(&board, matching_pointer, t_now, false) {
+                match ov.render_at_with_pointer_checked(&board, matching_pointer, t_now, reduce_motion) {
                     Ok(_) => {
                         backoff.reset();
                         true
@@ -1794,7 +1830,7 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
         if pending.finish(&mut board, t_now, ok)
             && let Some(ov) = &overlay
         {
-            match ov.render_at_with_pointer_checked(&board, pointer_frame.as_ref(), t_now, false) {
+            match ov.render_at_with_pointer_checked(&board, pointer_frame.as_ref(), t_now, reduce_motion) {
                 Ok(_) => {
                     ok = !board.items.is_empty() || pointer_frame.is_some();
                 }
@@ -1933,6 +1969,51 @@ mod tests {
             assert!(!ack.try_recv().unwrap());
             assert!(board.items.is_empty());
         }
+    }
+
+    #[test]
+    fn ink_paints_once_more_when_motion_stops_or_the_last_tick_arrives_late() {
+        let mut board = DrawBoard::default();
+        let ev = crate::draw::RawDrawEvent::from_value(&serde_json::json!({
+            "shape": "arrow", "args": {"x1": 10, "y1": 20, "x2": 150, "y2": 20, "keep": true}
+        }))
+        .unwrap();
+        board.apply_at(&ev, 1.0);
+        // Reduced motion skips the stroke, but the 150 ms fade still needs to finish.
+        assert!(board.items[0].progress(1.16, false) < 0.8);
+        assert!(board.items[0].opacity(1.016) < 0.2);
+        for (t, reduced, next, next_reduced) in [
+            (1.16, false, 1.18, true),
+            (1.016, true, 1.18, true),
+            (1.38, false, 1.50, false),
+        ] {
+            let mut frame = PendingFrame::default();
+            assert!(frame.animation_tick(&board, t, reduced));
+            assert!(!board.any_animating(next, next_reduced));
+            assert!(frame.animation_tick(&board, next, next_reduced));
+            assert!(!frame.animation_tick(&board, next + 0.016, next_reduced));
+        }
+
+        let mut frame = PendingFrame::default();
+        assert!(frame.animation_tick(&board, 1.16, false));
+        board.items.clear();
+        assert!(!frame.animation_tick(&board, 1.18, true));
+        assert!(!frame.animating);
+    }
+
+    #[test]
+    fn reduce_motion_query_completes_and_skips_stroke_animation() {
+        let _ = query_reduce_motion();
+        let mut board = DrawBoard::default();
+        let ev = crate::draw::RawDrawEvent::from_value(&serde_json::json!({
+            "shape": "box", "id": "rm", "args": {"x": 20, "y": 20, "w": 40, "h": 40}
+        }))
+        .unwrap();
+        board.apply_at(&ev, 1.0);
+        assert!(board.items[0].progress(1.20, false) < 1.0);
+        assert_eq!(board.items[0].progress(1.20, true), 1.0);
+        assert!(board.any_animating(1.20, false));
+        assert!(!board.any_animating(1.20, true));
     }
 
     #[test]

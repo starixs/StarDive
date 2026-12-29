@@ -234,10 +234,26 @@ pub trait Accessibility {
     fn review_point(&mut self, _x: f64, _y: f64, _target: Option<TargetBinding>) -> AxReadOutcome {
         AxReadOutcome::Empty
     }
+    /// Gate 4 local-only single-point accessibility read with an explicit bounded
+    /// timeout budget in milliseconds (defaults to [`Self::review_point`]).
+    fn review_point_with_budget(
+        &mut self,
+        x: f64,
+        y: f64,
+        target: Option<TargetBinding>,
+        _budget_ms: u64,
+    ) -> AxReadOutcome {
+        self.review_point(x, y, target)
+    }
     /// Gate 4 local-only 50 ms focused-element accessibility read (never sent
     /// to the model).
     fn review_focused(&mut self, _target: Option<TargetBinding>) -> AxReadOutcome {
         AxReadOutcome::Empty
+    }
+    /// Gate 4 local-only focused-element accessibility read with an explicit
+    /// bounded timeout budget in milliseconds (defaults to [`Self::review_focused`]).
+    fn review_focused_with_budget(&mut self, target: Option<TargetBinding>, _budget_ms: u64) -> AxReadOutcome {
+        self.review_focused(target)
     }
 }
 
@@ -302,6 +318,12 @@ pub trait Input {
     /// input dispatch, clearing it so it cannot be reused by a later command.
     fn take_posted_at(&mut self) -> Option<Instant> {
         None
+    }
+    /// Take whether the last foreground Drive `type` command was verified by
+    /// a content-free single-element UIA value readback (`#721`), clearing the
+    /// flag so it can never be reused by a later command.
+    fn take_drive_type_verified(&mut self) -> bool {
+        false
     }
 }
 

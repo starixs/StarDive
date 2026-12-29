@@ -470,16 +470,13 @@ mod tests {
 
     #[test]
     fn background_mode_fails_fast_on_linux() {
-        let a = runner::parse_args(&[
-            "--mode".into(),
-            "background".into(),
-            "--text".into(),
-            "hello".into(),
-        ])
-        .unwrap();
+        let a = runner::parse_args(&["--mode".into(), "background".into(), "--text".into(), "hello".into()]).unwrap();
         assert_eq!(a.mode, Mode::Background);
         assert_eq!(run_real(&a, |_| {}).err().as_deref(), Some(BACKGROUND_UNSUPPORTED));
-        assert_eq!(real_backends(Mode::Background).err().as_deref(), Some(BACKGROUND_UNSUPPORTED));
+        assert_eq!(
+            real_backends(Mode::Background).err().as_deref(),
+            Some(BACKGROUND_UNSUPPORTED)
+        );
     }
 
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
