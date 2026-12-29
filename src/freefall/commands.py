@@ -576,7 +576,29 @@ def parse_line(
     if verb == "press":
         if not tokens:
             return bad("press needs KEY[+KEY]")
-        combo = parse_combo(rest.replace(" ", "")) if "+" in rest else parse_combo(tokens[0])
+        # "+" joins keys, and whitespace around "+" is not a separator
+        # ("cmd + +" is cmd and "+"). Other whitespace separates key groups
+        # only when every earlier group names modifiers ("ctrl shift+t" ->
+        # "ctrl+shift+t", "cmd shift 4" -> "cmd+shift+4"), matching
+        # instant.match and the DSL parser. Without that rule "press cmd
+        # shift 4" silently pressed only "cmd".
+        if "+" in rest:
+            chord = " ".join(re.sub(r"\s*\+\s*", "+", rest).split())
+            groups = chord.split()
+            if len(groups) > 1 and all(
+                all(normalize_key(part) in MODIFIERS for part in g.split("+")) for g in groups[:-1]
+            ):
+                combo = parse_combo("+".join(groups)) if len(groups) <= 5 else None
+            elif len(groups) == 1:
+                combo = parse_combo(chord)
+            else:
+                combo = parse_combo(rest.replace(" ", ""))  # a key or note after the chord
+        else:
+            groups = rest.split()
+            if len(groups) > 1 and all(normalize_key(g) in MODIFIERS for g in groups[:-1]):
+                combo = parse_combo("+".join(groups)) if len(groups) <= 5 else None
+            else:
+                combo = parse_combo(tokens[0])  # old: "press enter (...)" and other notes
         if combo is None:
             return bad(f"unknown key in {rest!r}")
         return Command("press", {"keys": combo}, raw, index)
