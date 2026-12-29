@@ -229,7 +229,7 @@
           }
         }else{
           if(problemKind==="needs_target"){
-            action(tr("选择应用…","Choose app…"),"privacy-settings",null,"primary");
+            action(tr("选择屏幕…","Choose screen…"),"privacy-settings",null,"primary");
           }else if(problemKind==="reconnect"){
             action(tr("重新连接","Reconnect"),"reconnect",null,"primary");
           }else if(problemKind==="retry"){

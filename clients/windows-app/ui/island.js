@@ -550,7 +550,8 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
   $("foldIsland").onclick=close;
   stopBtn.onclick=()=>{
     const st=snapshot();
-    if(st.live?.connected&&stopTask)stopTask();
+    const hasLiveTask=Boolean(st.live?.working||st.live?.planning||st.approval);
+    if(st.live?.connected&&hasLiveTask&&stopTask)stopTask();
     else panel("stop");
   };
   go.onclick=send;
@@ -743,7 +744,7 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
     // Never renders legacy captions or brand names ("星图锐识") over the pill.
     const signal=approval||card?.question||stage==="waiting"?"waiting"
       :card?.kind==="problem"||stage==="failed_step"?"error"
-      :runningTask?(stage==="step"||stage==="working"||live?.working?"working":"thinking")
+      :runningTask?(stage==="thinking"?"thinking":(stage==="step"||stage==="working"||live?.working?"working":"thinking"))
       :done?"done"
       :connecting||stage==="reconnecting"||stage==="waiting_audio"?"waking"
       :active||recording?"listening"
@@ -751,7 +752,10 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
 
     if(title==="发出第一条指令"&&idle&&!connected&&!recording){
       head.textContent=tr("发出第一条指令","Try your first request");
-      sub.textContent=(showStarters?"":modeLabel+" · ")+(detail||tr("点麦克风说话，或点键盘打字","Click mic to speak, or keyboard to type"));
+      const promptHint=!detail||detail==="点麦克风说话，或点键盘打字"
+        ?tr("点麦克风说话，或点键盘打字","Click mic to speak, or keyboard to type")
+        :detail;
+      sub.textContent=(showStarters?"":modeLabel+" · ")+promptHint;
     }else if(title==="无法识别应用版本，已暂停操作"){
       head.textContent=title;sub.textContent="";
     }else if(connecting){

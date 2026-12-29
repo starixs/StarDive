@@ -300,6 +300,16 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(oss.tasks[1].text,"单次快捷键指令");
   }
   console.log("PASS local voice-toggle stays single-shot, including legacy local-live");
+  // P2-1: Task-only stop ({stopped: true}) must retain the user's typed draft in #prompt.
+  {
+    const {ids,tasks}=island({...p,scope:"screen",label:"显示器 1"},()=>Promise.resolve({stopped:true}));
+    ids.keyboard.onclick();
+    ids.prompt.value="保留未完成的草稿指令";
+    ids.prompt.onkeydown(enter);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(tasks.length,1);
+    assert.equal(ids.prompt.value,"保留未完成的草稿指令","stopped task must preserve typed draft");
+  }
   for(const [title,reply] of [
     ["回复",()=>Promise.resolve({text:"任务结束"})],
     ["需要你处理",()=>Promise.reject("已尝试提交，未核实新增消息。")]

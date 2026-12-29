@@ -1008,11 +1008,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#obNext:enabled");
   assert.equal(await page.evaluate(()=>setupWakes),1,"wake the island only after the user finishes setup");
   assert.equal(await page.evaluate(()=>micRequests),0,"the guide must never start a new recording");
-  // Manually opening voice wizard from Settings -> Voice when island is active still checks busy gate & handles cancel.
-  await page.click('[data-page="1"]');
-  await page.click("#tabs button:last-child");
-  await page.click("#personalVoice summary");
-  await page.click("#voiceRecord");
+  // Finishing first-run setup with a migrated v1 template opens voice repair modal; verify busy gate & cancel.
   await page.waitForSelector("#voiceWizardModal[open]");
   await page.evaluate(()=>window.islandActive=true);
   await page.click("#vwStart");
@@ -1174,10 +1170,18 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#fbSubmit");
   await page.waitForFunction(()=>document.querySelector("#fbStatus").textContent.includes("fb-win-42"));
   assert.equal(await page.evaluate(()=>window.feedbackSubmits.length),1);
-  // 2) Single-screen picker (#803) selects monitor without showing removed multi-display reference picker.
+  // 2) Single-screen picker (#803) selects monitor without showing removed multi-display reference picker,
+  //    and selecting "pointer" in English does not persist translated "Screen under pointer" into Chinese summary.
   await page.evaluate(()=>{window.screens=[{key:"m1",label:"显示器 1（主）"},{key:"m2",label:"显示器 2"}];});
+  await page.click('[data-page="0"]');
+  await page.click('#uiLanguage [data-lang="en"]');
   await page.click('[data-page="2"]');
   await page.click("#refresh");
+  await page.selectOption("#target","pointer");
+  await page.click('[data-page="0"]');
+  await page.click('#uiLanguage [data-lang="zh-Hans"]');
+  assert.equal(await page.textContent("#summary"),"开始共享时鼠标所在屏幕　〉");
+  await page.click('[data-page="2"]');
   await page.selectOption("#target","m1");
   assert.equal(await page.locator("#linkedDisplaysSection").count(),0);
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).target),"m1");

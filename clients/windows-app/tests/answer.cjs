@@ -229,10 +229,10 @@ const {chromium}=require("playwright");
     assert.equal(await island.evaluate(()=>card?.kind),"reply","status progress must not clear CornerAnswer");
     assert.equal(await answer.locator("#reading a,#reading img").count(),0);
     assert.equal(await answer.locator("#reading").evaluate(e=>e.scrollHeight>e.clientHeight),true);
-    await progress("error","暂时无法访问共享的应用，请检查共享范围。");
+    await progress("error","请先在设置中选择共享范围。");
     const problem=await display("problem","problem");
     assert.equal(problem.problemKind,"needs_target");
-    assert.match(await answer.locator("#actions button.primary").innerText(),/选择应用/);
+    assert.match(await answer.locator("#actions button.primary").innerText(),/选择屏幕/);
     await island.click("#more");
     await island.waitForSelector("#islandMenu");
     assert.match(await island.locator("#islandMenu").innerText(),/复制诊断报告/);
@@ -268,6 +268,14 @@ const {chromium}=require("playwright");
     await send("voice-toggle");
     assert.equal(await island.innerText("#caption strong"),"暂停聆听");
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_audio").args.active),false);
+    // P1-3: While pendingAudio is waiting on server acknowledgement with no active task, Stop must call panel("stop"), not no-op stop-task-only.
+    assert.equal(await island.isVisible("#stop"),true);
+    await island.click("#stop");
+    assert.equal(await island.evaluate(()=>{
+      const idx=calls.findLastIndex(c=>c.name==="panel");
+      return idx>=0?calls.splice(idx,1)[0]?.args?.action:null;
+    }),"stop");
+    await island.mouse.move(0,0);
     await voice({kind:"audio_paused",paused:true,taskActive:true});
     assert.equal(await island.isVisible("#stop"),true);
     const hidesWhileTaskActive=await hideCalls();
@@ -389,6 +397,19 @@ const {chromium}=require("playwright");
     await send("setup-complete");
     assert.match(await island.innerText("#caption small"),/后台 · 点麦克风/);
     await islandShot("setup-no-suggestions");
+    // P2-2: setup-complete in English mode must localize both headline and subtitle cleanly.
+    const enSetupText=await island.evaluate(()=>{
+      const oldValue=localStorage.prefs;
+      const newValue=JSON.stringify({...JSON.parse(oldValue),uiLanguage:"en"});
+      localStorage.prefs=newValue;
+      dispatchEvent(new StorageEvent("storage",{key:"prefs",oldValue,newValue}));
+      handlers["setup-complete"]({});
+      const out=[document.querySelector("#caption strong").textContent,document.querySelector("#caption small").textContent];
+      localStorage.prefs=oldValue;
+      dispatchEvent(new StorageEvent("storage",{key:"prefs",oldValue:newValue,newValue:oldValue}));
+      return out;
+    });
+    assert.deepEqual(enSetupText,["Try your first request","Background · Click mic to speak, or keyboard to type"]);
     // The host joins every answer from one call. A new turn without a reply must stay clear on idle mute.
     await island.goto("https://island.invalid/island.html");
     await island.click("#mic");

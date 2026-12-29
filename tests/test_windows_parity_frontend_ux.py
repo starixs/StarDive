@@ -70,7 +70,8 @@ def test_corner_answer_supports_problem_routing_bottom_fade_and_outline():
 
     assert "problemKind" in answer_js
     assert "登录锐识账号" in answer_js
-    assert "选择应用…" in answer_js
+    assert "选择屏幕…" in answer_js
+    assert "选择应用…" not in answer_js
     assert "重新连接" in answer_js
     assert "重试上次指令" in answer_js
     assert "outline" in answer_js
@@ -199,7 +200,7 @@ def test_i18n_catalog_covers_settings_onboarding_island_and_answer():
         "允许屏幕标注",
         "锐识账号",
         "登录锐识账号",
-        "选择应用…",
+        "选择屏幕…",
         "重新连接",
         "重试上次指令",
         "我知道了",

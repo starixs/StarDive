@@ -191,7 +191,6 @@ function prefs(raw) {
   p.voiceRate=Number.isFinite(p.voiceRate)?Math.max(.5,Math.min(1.5,p.voiceRate)):1;
   p.providerModels=cleanStringMap(p.providerModels);
   p.providerBaseUrls=cleanStringMap(p.providerBaseUrls);
-  delete p.referenceDisplays;
   if(typeof p.ollamaModel==="string"&&p.ollamaModel.trim()&&!p.providerModels.ollama){
     p.providerModels.ollama=p.ollamaModel.trim();
   }
@@ -1317,7 +1316,7 @@ function settings(){
     $("speechHint").textContent=local?"当前使用本机转写，连续语音已关闭。":
       !live?"将录音发至锐识网关，转写后直接执行，最长 30 秒。":
       hostedVoice?"":"停顿后自动发送，连按两次 Esc 关麦。";
-    $("summary").textContent=(p.label||"请重新选择")+"　〉";
+    $("summary").textContent=(p.target==="pointer"?defaults.label:(p.label||"请重新选择"))+"　〉";
     [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
     $("hint").textContent={
       drive:"使用真实键鼠，按回车直接执行。移动鼠标即可接管。",
@@ -1656,7 +1655,7 @@ function settings(){
       globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
     }
     target.onchange=()=>{
-      Object.assign(selection(),{scope:"screen",target:target.value,label:target.value?target.selectedOptions[0].text:""});
+      Object.assign(selection(),{scope:"screen",target:target.value,label:target.value==="pointer"?defaults.label:(target.value?target.selectedOptions[0].text:"")});
       changed();
     };
     reload.onclick=refresh;
@@ -2858,11 +2857,11 @@ function settings(){
       setupStep(2);
       return;
     }
-    Object.assign(p,draftScope,{label:$("obTarget").selectedOptions[0].text});
+    Object.assign(p,draftScope,{label:$("obTarget").value==="pointer"?defaults.label:$("obTarget").selectedOptions[0].text});
     const guide=firstRun&&!permissionsOnly;
+    if(guide)firstRun=false;
     save(p);closeSetup();render();
     if(guide){
-      firstRun=false;
       panel("setup-complete").catch(()=>{$("service").textContent="按 Ctrl + Shift + Space 打开指令框";});
     }else if(!permissionsOnly){
       panel("wake-island").catch(()=>{});
@@ -3054,7 +3053,7 @@ function island(){
   function classifyProblem(text){
     const s=String(text||"");
     if(/未登录|登录已过期|重新登录|登录锐识|验证锐识登录|Sign in/i.test(s))return "raixis_signin";
-    if(/共享应用|共享范围|选择应用|请先选择/i.test(s))return "needs_target";
+    if(/共享范围|共享屏幕|选择屏幕|选择显示器/i.test(s))return "needs_target";
     if(/连接|断开|网络|超时|重连|不可达|服务中断/i.test(s))return "reconnect";
     if(lastFailedTask)return "retry";
     return "generic";
@@ -3794,7 +3793,7 @@ function island(){
         live.planning=live.working=active;
         if(active){
           clearIdlePauseTimer();liveConfirmationNote=false;live.problem=false;live.hasReply=false;
-          view?.status("正在理解","","thinking");
+          view?.status("正在执行","","working");
         }else{
           scheduleIdlePause(true);
           if(m.state==="stopped"){
@@ -3817,16 +3816,20 @@ function island(){
           clearIdlePauseTimer();live.working=true;live.hasReply=false;live.problem=false;
           view?.status("正在执行","","working");
         }else if(m.label==="Thinking"){
-          clearIdlePauseTimer();live.planning=true;live.problem=false;
+          clearIdlePauseTimer();live.working=true;live.problem=false;
           view?.status("正在理解","","thinking");
         }else if(m.label==="Waiting for you"){
           view?.render();
         }else if(m.label==="Listening"){
-          live.working=false;live.planning=false;
-          if(gateway&&reply&&!live.problem)finishGatewayTurn(Boolean(choiceHandler)?"asked":"done");
-          live.problem=false;
-          scheduleIdlePause(true);
-          view?.status("正在聆听","","listening");
+          live.working=false;
+          if(gateway&&!live.planning&&reply&&!live.problem)finishGatewayTurn(Boolean(choiceHandler)?"asked":"done");
+          if(!live.planning){
+            live.problem=false;
+            scheduleIdlePause(true);
+            view?.status("正在聆听","","listening");
+          }else{
+            view?.render();
+          }
         }
       }else if(m.kind==="voice_error"){
         if(corner?.kind==="reply")showOutput("reply",corner.text,corner.question,m.text);
@@ -4024,12 +4027,12 @@ function island(){
       const answer=await request("task",taskReq);
       if(gen!==generation)return true;
       lastFailedTask="";
-      if(clearInput)input.value="";
       if(answer?.stopped){
         if(continuous(p))listeningPaused=true;
-        view?.render();
-        return true;
+        if(view)view.render();else say("已停止","可修改后再次提交");
+        return false;
       }
+      if(clearInput)input.value="";
       if(!answer?.needs_input&&p.provider==="raixis"&&answer?.completed!==false)view?.markDone?.();
       if(answer?.completed===true&&!answer.needs_input&&p.provider==="raixis")view?.completed?.();
       const stripped=stripLegacyConfirmation(answer?.text||"",Boolean(answer?.needs_input),answer?.options);
