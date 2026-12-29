@@ -982,7 +982,8 @@ def test_windows_desktop_update_ignores_root_brain_hotfix_channel(tmp_path, monk
 
 
 def test_packaging_ci_nsis_and_script_hardening_guards():
-    # [X-3] + [X-6]: NSIS cleans both Run values, removes empty rollback dir, writes manifest.txt, replaces brain/ cleanly.
+    # [X-3] + [X-6]: NSIS cleans both Run values, removes empty/discarded rollback dir,
+    # waits for updater PID, probes locked binaries before rollback, writes manifest.txt, replaces brain/ cleanly.
     nsi = (ROOT / "windows-ui/Setup.nsi").read_text(encoding="utf-8")
     assert 'ReadRegStr $1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "StarDiveIslandTest007"' in nsi
     assert 'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "StarDiveIslandTest007"' in nsi
@@ -990,10 +991,33 @@ def test_packaging_ci_nsis_and_script_hardening_guards():
     assert 'File "/oname=$INSTDIR\\.stardive-rollback\\manifest.txt" "${MANIFESTS}\\rollback-manifest.txt"' in nsi
     assert 'RMDir "$INSTDIR\\.stardive-rollback"' in nsi
     assert "manifest.txt" in nsi
+    assert "/WAITPID=" in nsi
+    assert "CreateFileW" in nsi
+    assert "ProbeFileUnlocked" in nsi
+    assert ".discarded" in nsi
 
     pkg = (ROOT / "windows-ui/package.ps1").read_text(encoding="utf-8")
     assert "rollback-manifest.txt" in pkg
     assert "brain-prev" in pkg
+    assert "/REBOOTOK" in pkg
+
+    # Windows docs match dialogue-based confirmation (no legacy clickable confirm bar or hover countdown).
+    win_readme = (ROOT / "clients/windows-app/README.md").read_text(encoding="utf-8")
+    doubao_doc = (ROOT / "DOUBAO.zh-CN.md").read_text(encoding="utf-8")
+    assert "一次性确认条" not in win_readme
+    assert "再点「确认」或「取消」" not in win_readme
+    assert "查看确认条并选择拒绝" not in doubao_doc
+    assert "鼠标悬停可暂停本地倒计时" not in doubao_doc
+
+    # Windows UI retires chatgpt subscription option and backend rejects it explicitly.
+    win_html = (ROOT / "clients/windows-app/ui/index.html").read_text(encoding="utf-8")
+    assert 'data-provider="chatgpt"' not in win_html
+    win_host = (ROOT / "clients/windows-app/src-tauri/src/session_host.rs").read_text(encoding="utf-8")
+    assert "Windows 版本暂不支持 ChatGPT 订阅" in win_host
+
+    # Windows port selection rolls forward even when primary port holds an external StarDive listener.
+    win_bm = (ROOT / "clients/windows-app/src-tauri/src/brain_manager.rs").read_text(encoding="utf-8")
+    assert "PortListener::StarDive | PortListener::Other | PortListener::Reserved" in win_bm
 
     # [X-4]: Linux AppImage isolates pip, strips Pillow ImageMath, and runs pip check.
     appimage = (ROOT / "clients/linux/packaging/build-appimage.sh").read_text(encoding="utf-8")
