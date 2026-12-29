@@ -654,7 +654,7 @@ final class IslandSession: ObservableObject {
         if running || thinking {
             if state.turnProgress == .thinking && !state.waitingForDecision {
                 set(.processing)
-            } else if let step = current?.steps.last(where: { $0.status == .done }) {
+            } else if let step = current?.steps.last(where: { $0.status != .todo && $0.status != .failed }) {
                 set(.working, .text(step.displayText))
             } else if !annotations.isEmpty {
                 set(.working, .annotations(annotations))
