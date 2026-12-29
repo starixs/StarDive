@@ -1,9 +1,10 @@
-//! Windows session-lock (`WTS_SESSION_LOCK` / `WTS_CONSOLE_DISCONNECT`) and
-//! system-suspend (`WM_POWERBROADCAST` / `PBT_APMSUSPEND`) listener.
+//! Windows session-lock (`WTS_SESSION_LOCK` / `WTS_CONSOLE_DISCONNECT`),
+//! system-suspend (`WM_POWERBROADCAST` / `PBT_APMSUSPEND`), and display-off
+//! (`GUID_CONSOLE_DISPLAY_STATE` / `PBT_POWERSETTINGCHANGE`, `#416`) listener.
 //!
 //! Automatically halts active live listening / microphone capture when the user
-//! locks their screen, disconnects the console/RDP session, or suspends the PC,
-//! preventing unintended background audio capture and quota consumption.
+//! locks their screen, turns off the display, disconnects the console/RDP session,
+//! or suspends the PC, preventing unintended background audio capture and quota consumption.
 
 use std::sync::{
     Mutex, OnceLock,
@@ -14,20 +15,40 @@ use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
+};
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PBT_APMSUSPEND, PostMessageW,
-    PostQuitMessage, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
+    PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage,
+    WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP,
+    WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
 };
-use windows::core::w;
+use windows::core::{GUID, w};
+
+/// Standard Win32 `GUID_CONSOLE_DISPLAY_STATE` (`{6FE69556-704A-47A0-8F24-C28D936FDA47}`).
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
 
 static WATCHER_TX: OnceLock<Sender<&'static str>> = OnceLock::new();
 static WATCHER_HWND: AtomicIsize = AtomicIsize::new(0);
+static DISPLAY_NOTIFY: AtomicIsize = AtomicIsize::new(0);
 static WATCHER_STOPPING: AtomicBool = AtomicBool::new(false);
 static WATCHER_THREADS: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>> = Mutex::new(None);
+
+/// Classify a `PBT_POWERSETTINGCHANGE` payload (`#416` display-off auto-pause).
+/// `GUID_CONSOLE_DISPLAY_STATE` data values: `0` = Off, `1` = On, `2` = Dimmed.
+pub(crate) fn classify_power_setting(setting: &GUID, data: &[u8]) -> Option<&'static str> {
+    if *setting == GUID_CONSOLE_DISPLAY_STATE && data.len() >= 4 {
+        let state = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        if state == 0 {
+            return Some("display_off");
+        }
+    }
+    None
+}
 
 /// Classify a Win32 session/power message into a stop reason when the user
 /// locks the screen, disconnects the session, or suspends the system.
@@ -47,7 +68,24 @@ pub(crate) fn should_stop_on_system_event(msg: u32, wparam: usize) -> Option<&'s
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if let Some(reason) = should_stop_on_system_event(msg, wparam.0)
+    let reason = should_stop_on_system_event(msg, wparam.0).or_else(|| {
+        if msg == WM_POWERBROADCAST && wparam.0 as u32 == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
+            // SAFETY: Windows guarantees lparam points to a valid POWERBROADCAST_SETTING
+            // whose trailing flexible-array Data field has `DataLength` bytes for this message.
+            // Keep raw pointers and `addr_of!` so we never form a reference over `[u8; 1]`.
+            unsafe {
+                let pbs = lparam.0 as *const POWERBROADCAST_SETTING;
+                let setting = std::ptr::addr_of!((*pbs).PowerSetting).read_unaligned();
+                let len = (std::ptr::addr_of!((*pbs).DataLength).read_unaligned() as usize).min(64);
+                let data_ptr = std::ptr::addr_of!((*pbs).Data).cast::<u8>();
+                let bytes = std::slice::from_raw_parts(data_ptr, len);
+                classify_power_setting(&setting, bytes)
+            }
+        } else {
+            None
+        }
+    });
+    if let Some(reason) = reason
         && let Some(tx) = WATCHER_TX.get()
     {
         let _ = tx.send(reason);
@@ -59,8 +97,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_DESTROY => {
-            // SAFETY: unregisters our own session notification and exits the thread loop.
+            // SAFETY: unregisters our own session/power notifications and exits the thread loop.
             unsafe {
+                let notify = DISPLAY_NOTIFY.swap(0, Ordering::AcqRel);
+                if notify != 0 {
+                    let _ = UnregisterPowerSettingNotification(HPOWERNOTIFY(notify as _));
+                }
                 let _ = WTSUnRegisterSessionNotification(hwnd);
                 PostQuitMessage(0);
             }
@@ -148,6 +190,20 @@ where
                         None,
                     );
                 }
+                match RegisterPowerSettingNotification(
+                    windows::Win32::Foundation::HANDLE(hwnd.0),
+                    &GUID_CONSOLE_DISPLAY_STATE,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                ) {
+                    Ok(handle) => DISPLAY_NOTIFY.store(handle.0, Ordering::Release),
+                    Err(_) => crate::log_bridge_note(
+                        "WARNING",
+                        "session_lock_display_power_register",
+                        None,
+                        std::io::Error::last_os_error().raw_os_error(),
+                        None,
+                    ),
+                }
                 WATCHER_HWND.store(hwnd.0 as isize, Ordering::Release);
                 if WATCHER_STOPPING.load(Ordering::Acquire) {
                     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -218,5 +274,23 @@ mod tests {
             None
         );
         assert_eq!(should_stop_on_system_event(WM_CLOSE, 0), None);
+    }
+
+    #[test]
+    fn classifies_console_display_off_only() {
+        assert_eq!(
+            classify_power_setting(&GUID_CONSOLE_DISPLAY_STATE, &0u32.to_le_bytes()),
+            Some("display_off")
+        );
+        assert_eq!(
+            classify_power_setting(&GUID_CONSOLE_DISPLAY_STATE, &1u32.to_le_bytes()),
+            None
+        );
+        assert_eq!(
+            classify_power_setting(&GUID_CONSOLE_DISPLAY_STATE, &2u32.to_le_bytes()),
+            None
+        );
+        assert_eq!(classify_power_setting(&GUID_CONSOLE_DISPLAY_STATE, &[0, 0]), None);
+        assert_eq!(classify_power_setting(&GUID::zeroed(), &0u32.to_le_bytes()), None);
     }
 }

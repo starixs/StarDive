@@ -39,8 +39,12 @@ pub fn invalidates_card(event: &BrainEvent) -> bool {
 pub struct Card {
     pub wire_id: String,
     pub id: String,
+    pub summary: String,
     pub deadline: Instant,
     allow_from: Instant,
+    /// `FinalReviewGate::last_interrupt_ts()` captured when this card opened, so
+    /// a prior takeover/LeftShift+X cannot stickily auto-decline a later card.
+    pub interrupt_ts: f64,
 }
 
 impl Card {
@@ -59,9 +63,34 @@ impl Card {
         Some(Self {
             wire_id: wire_id.into(),
             id,
+            summary: String::new(),
             deadline: now + wait,
             allow_from: now + Duration::from_millis(500),
+            interrupt_ts: 0.0,
         })
+    }
+
+    pub fn with_summary(mut self, summary: impl Into<String>) -> Self {
+        self.summary = summary.into();
+        self
+    }
+
+    pub fn with_interrupt_ts(mut self, ts: f64) -> Self {
+        self.interrupt_ts = ts;
+        self
+    }
+
+    pub fn is_allow_ready(&self, now: Instant) -> bool {
+        now >= self.allow_from
+    }
+
+    pub fn allow_from(&self) -> Instant {
+        self.allow_from
+    }
+
+    /// Re-anchor the 500 ms spoken/click settle floor to the exact instant the island became visible.
+    pub fn arm_settle(&mut self, visible_at: Instant) {
+        self.allow_from = visible_at + Duration::from_millis(500);
     }
 
     // Consume the matching decision exactly once. An early click is ignored,

@@ -22,17 +22,30 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+use freefall_client_core::owner as core_owner;
+
+/// Production per-user profile folder name under `%LOCALAPPDATA%`.
+pub const SERVICE_APP_DIR: &str = "StarDive";
+/// Legacy test-era profile folder name automatically migrated on startup.
+pub const LEGACY_SERVICE_APP_DIR: &str = "StarDiveIslandTest007";
+/// Production WebView2 user-data folder name matching `tauri.conf.json` `identifier`.
+pub const WEBVIEW_PROFILE_DIR: &str = "com.starixs.stardive";
+/// Legacy test-era WebView2 user-data folder migrated before Tauri initializes WebView2.
+pub const LEGACY_WEBVIEW_PROFILE_DIR: &str = "com.starixs.stardive.tauri007";
+/// One-time completion sentinel written inside `%LOCALAPPDATA%\StarDive\Service` so a
+/// fallback merge never re-runs and resurrects files later deleted by the user (logout,
+/// voiceprint deletion, key removal, memory clear).
+const LEGACY_PROFILE_MIGRATED_MARKER: &str = ".legacy-profile-migrated";
 
 /// Default loopback port for the local StarDive Brain WebSocket endpoint.
 pub const DEFAULT_PORT: u16 = 8765;
@@ -98,7 +111,7 @@ pub struct BrainFingerprint {
 impl BrainFingerprint {
     /// Text requests have no audio settings. They may reuse a live Brain, but
     /// the next call must still match its own device and speaker mode exactly.
-    fn can_serve(&self, requested: &Self) -> bool {
+    pub(crate) fn can_serve(&self, requested: &Self) -> bool {
         if self == requested {
             return true;
         }
@@ -227,12 +240,149 @@ pub enum PortListener {
     Reserved,
 }
 
+/// Outcome of migrating the legacy `%LOCALAPPDATA%\StarDiveIslandTest007\Service` profile
+/// to `%LOCALAPPDATA%\StarDive\Service`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileMigration {
+    /// Fresh install or already migrated.
+    NotNeeded,
+    /// Atomically renamed legacy `Service` directory into `StarDive\Service`.
+    Renamed,
+    /// Both directories existed; copied missing regular files from legacy without clobbering target.
+    Merged { copied: usize },
+    /// Refused because a path component is a symlink/reparse point or I/O failed safely.
+    SkippedUnsafe,
+}
+
+fn copy_missing_tree(src: &Path, dst: &Path) -> usize {
+    if is_symlink_or_reparse(src) || is_symlink_or_reparse(dst) {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return 0;
+    };
+    let mut copied = 0usize;
+    for entry in entries.flatten() {
+        let from = entry.path();
+        if is_symlink_or_reparse(&from) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&from) else {
+            continue;
+        };
+        let to = dst.join(entry.file_name());
+        if is_symlink_or_reparse(&to) {
+            continue;
+        }
+        if meta.is_dir() {
+            if std::fs::create_dir_all(&to).is_ok() {
+                copied += copy_missing_tree(&from, &to);
+            }
+        } else if meta.is_file() && !to.exists() && std::fs::copy(&from, &to).is_ok() {
+            copied += 1;
+        }
+    }
+    copied
+}
+
+/// Losslessly migrate `%LOCALAPPDATA%\StarDiveIslandTest007\Service` to `%LOCALAPPDATA%\StarDive\Service`.
+///
+/// Windows DPAPI blobs (keys, Raixis auth, memory, voiceprint) are bound to the Windows user SID
+/// rather than the directory path, so moving/copying preserves all encrypted user state intact.
+pub fn migrate_legacy_profile(local_app_data: &Path) -> ProfileMigration {
+    if is_symlink_or_reparse(local_app_data) {
+        return ProfileMigration::SkippedUnsafe;
+    }
+    let legacy_parent = local_app_data.join(LEGACY_SERVICE_APP_DIR);
+    let legacy_service = legacy_parent.join("Service");
+    let target_parent = local_app_data.join(SERVICE_APP_DIR);
+    let target_service = target_parent.join("Service");
+    let marker = target_service.join(LEGACY_PROFILE_MIGRATED_MARKER);
+
+    for path in [
+        &legacy_parent,
+        &legacy_service,
+        &target_parent,
+        &target_service,
+        &marker,
+    ] {
+        if is_symlink_or_reparse(path) {
+            return ProfileMigration::SkippedUnsafe;
+        }
+    }
+    if marker.exists() || !legacy_service.is_dir() {
+        return ProfileMigration::NotNeeded;
+    }
+    if !target_service.exists() {
+        if std::fs::create_dir_all(&target_parent).is_err() {
+            return ProfileMigration::SkippedUnsafe;
+        }
+        if std::fs::rename(&legacy_service, &target_service).is_ok() {
+            let _ = std::fs::remove_dir(&legacy_parent);
+            if !is_symlink_or_reparse(&marker) {
+                let _ = std::fs::write(&marker, b"1\n");
+            }
+            return ProfileMigration::Renamed;
+        }
+        // Cross-volume or busy fallback: copy non-destructively into target.
+        if std::fs::create_dir_all(&target_service).is_err() {
+            return ProfileMigration::SkippedUnsafe;
+        }
+        let copied = copy_missing_tree(&legacy_service, &target_service);
+        if !is_symlink_or_reparse(&marker) {
+            let _ = std::fs::write(&marker, b"1\n");
+        }
+        return ProfileMigration::Merged { copied };
+    }
+    if !target_service.is_dir() {
+        return ProfileMigration::SkippedUnsafe;
+    }
+    let copied = copy_missing_tree(&legacy_service, &target_service);
+    if !is_symlink_or_reparse(&marker) {
+        let _ = std::fs::write(&marker, b"1\n");
+    }
+    ProfileMigration::Merged { copied }
+}
+
+/// Losslessly rename legacy `%LOCALAPPDATA%\com.starixs.stardive.tauri007` WebView2 user-data
+/// directory to `%LOCALAPPDATA%\com.starixs.stardive` before Tauri initializes WebView2 so
+/// upgrading users keep `localStorage` preferences, shortcuts, and onboarding state.
+pub fn migrate_legacy_webview_profile(local_app_data: &Path) -> ProfileMigration {
+    if is_symlink_or_reparse(local_app_data) {
+        return ProfileMigration::SkippedUnsafe;
+    }
+    let legacy = local_app_data.join(LEGACY_WEBVIEW_PROFILE_DIR);
+    let target = local_app_data.join(WEBVIEW_PROFILE_DIR);
+    if is_symlink_or_reparse(&legacy) || is_symlink_or_reparse(&target) {
+        return ProfileMigration::SkippedUnsafe;
+    }
+    if !legacy.is_dir() || target.exists() {
+        return ProfileMigration::NotNeeded;
+    }
+    match std::fs::rename(&legacy, &target) {
+        Ok(()) => ProfileMigration::Renamed,
+        Err(_) => ProfileMigration::SkippedUnsafe,
+    }
+}
+
+static PROFILE_MIGRATION_ONCE: Once = Once::new();
+
+/// Resolve `%LOCALAPPDATA%\StarDive\Service`, running one-time lossless migration from
+/// `%LOCALAPPDATA%\StarDiveIslandTest007\Service` on the first call.
+pub fn default_service_home_dir() -> Option<PathBuf> {
+    let local_app_data = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    PROFILE_MIGRATION_ONCE.call_once(|| {
+        let _ = migrate_legacy_profile(&local_app_data);
+    });
+    Some(local_app_data.join(SERVICE_APP_DIR).join("Service"))
+}
+
 /// Filesystem locations used by [`BrainManager`].
 #[derive(Debug, Clone)]
 pub struct BrainRuntimePaths {
     /// Desktop installation root (parent of `StarDiveDesktop.exe`, `brain/`, `desktop.toml`).
     pub root_dir: PathBuf,
-    /// Service profile directory (`%LOCALAPPDATA%\StarDiveIslandTest007\Service`).
+    /// Service profile directory (`%LOCALAPPDATA%\StarDive\Service`).
     pub service_home: PathBuf,
     /// PR #241 brain hotfix root (`<service_home>\.stardive\brain-patches`).
     pub patch_root: PathBuf,
@@ -247,10 +397,7 @@ impl BrainRuntimePaths {
             .parent()
             .ok_or_else(|| "无法定位 StarDive 安装目录".to_string())?
             .to_path_buf();
-        let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| "无法确定本机用户数据目录".to_string())?;
-        let service_home = PathBuf::from(local_app_data)
-            .join("StarDiveIslandTest007")
-            .join("Service");
+        let service_home = default_service_home_dir().ok_or_else(|| "无法确定本机用户数据目录".to_string())?;
         Ok(Self::from_roots(root_dir, service_home))
     }
 
@@ -495,157 +642,133 @@ impl BrainManager {
         fingerprint: BrainFingerprint,
         keys: &BTreeMap<String, String>,
     ) -> Result<BrainEndpoint, String> {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err("StarDive 正在退出，已取消启动本机服务。".into());
-        }
-        let paths = self.runtime_paths()?;
-        let detected_hotfix = read_active_hotfix_version(&paths.root_dir.join("brain"), &paths.patch_root);
-        let (mut target_fp, ip) = fingerprint.normalized(self.official, detected_hotfix, keys)?;
-
-        if let Some(running) = inner.running.as_mut() {
-            let alive = matches!(running.child.try_wait(), Ok(None));
-            let same_fp = running.fingerprint.can_serve(&target_fp) && inner.active_hotfix_epoch == inner.hotfix_epoch;
-            if alive && same_fp && tcp_listening(running.addr) {
-                return Ok(running.endpoint.clone());
-            }
-        }
-
-        // Fingerprint changed, hotfix changed, or previous child exited -> stop cleanly first.
-        self.stop_locked(inner);
-
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err("StarDive 正在退出，已取消启动本机服务。".into());
-        }
-
-        let selected = select_port(ip, target_fp.port, self.fallback_ports, &|addr| {
-            (self.probe)(addr, self.probe_timeout)
-        })?;
-        let token = generate_owner_token()?;
-
-        std::fs::create_dir_all(&paths.service_home).map_err(|_| "无法创建 StarDive 服务运行目录".to_string())?;
-
-        let (mut cmd, used_boot) = if let Some(hook) = &self.command_hook {
-            (
-                hook(&paths, selected.addr, &target_fp, &token, keys, self.official)?,
-                true,
-            )
-        } else {
-            let plan = build_launch_plan(&paths, selected.addr, &target_fp)?;
-            (
-                build_command(&plan, &paths, &target_fp, &token, keys, self.official),
-                plan.used_boot,
-            )
-        };
-        let attempted_hotfix = if used_boot {
-            target_fp.hotfix_version.clone()
-        } else {
-            None
-        };
-
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("无法启动 StarDive 本机服务：{e}"))?;
-        if let Some(assign) = &self.child_assign {
-            assign(&child);
-        }
-        let process_tree = crate::ChildJob::create().filter(|job| job.assign(&child).is_ok());
-
-        let pid = child.id();
-        let stdin = child.stdin.take();
-        let output_tail = Arc::new(Mutex::new(VecDeque::with_capacity(KEEP_LOG_LINES)));
-        let log_file = RotatingBrainLog::open(paths.log_dir.clone(), BRAIN_LOG_MAX_BYTES, BRAIN_LOG_BACKUPS)
-            .map(|log| Arc::new(Mutex::new(log)));
-        let secrets = collect_redaction_secrets(keys, &token);
-        let mut readers = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            readers.push(spawn_log_reader(
-                "stardive-brain-stdout",
-                out,
-                output_tail.clone(),
-                log_file.clone(),
-                secrets.clone(),
-            ));
-        }
-        if let Some(err) = child.stderr.take() {
-            readers.push(spawn_log_reader(
-                "stardive-brain-stderr",
-                err,
-                output_tail.clone(),
-                log_file,
-                secrets,
-            ));
-        }
-
-        let endpoint = BrainEndpoint {
-            ws_url: format_ws_url(selected.addr),
-            owner_token: token,
-            pid,
-            host: selected.addr.ip().to_string(),
-            port: selected.addr.port(),
-            requested_port: target_fp.port,
-            moved_note: selected.moved_note,
-        };
-
-        let mut running = RunningBrain {
-            child,
-            process_tree,
-            stdin,
-            endpoint: endpoint.clone(),
-            addr: selected.addr,
-            fingerprint: target_fp.clone(),
-            output_tail,
-            readers,
-        };
-
-        let deadline = Instant::now() + self.start_timeout;
+        let mut rolled_back_from: Option<String> = None;
+        let mut fp_arg = fingerprint;
         loop {
             if self.shutting_down.load(Ordering::Acquire) {
-                stop_running(running, Duration::from_millis(500));
-                return Err("StarDive 正在退出，已停止本机服务。".into());
+                return Err("StarDive 正在退出，已取消启动本机服务。".into());
             }
-            if let Ok(Some(status)) = running.child.try_wait() {
-                let tail = format_tail(&running.output_tail);
-                stop_running(running, self.graceful_stop_timeout);
-                let rollback_note = match attempted_hotfix
-                    .as_deref()
-                    .map(|ver| record_hotfix_health(&paths.patch_root, ver, false))
-                {
-                    Some(HotfixHealthOutcome::RolledBack { from_version, .. }) => {
-                        crate::log_bridge_note("WARNING", "hotfix_rolled_back", None, None, Some(MAX_HOTFIX_FAILURES));
-                        format!(" 热更新 {from_version} 连续启动失败，已自动回滚至内置版本。")
-                    }
-                    Some(HotfixHealthOutcome::Watching { failures, .. }) => {
-                        crate::log_bridge_note("WARNING", "hotfix_startup_failed", None, None, Some(failures));
-                        String::new()
-                    }
-                    _ => String::new(),
-                };
-                return Err(format!(
-                    "StarDive 本机服务在监听 {} 前提前退出（{}）。{}{}",
-                    selected.addr,
-                    describe_status(status),
-                    rollback_note,
-                    tail
+            let paths = self.runtime_paths()?;
+            let detected_hotfix = if rolled_back_from.is_some() {
+                None
+            } else {
+                read_active_hotfix_version(&paths.root_dir.join("brain"), &paths.patch_root)
+            };
+            let (mut target_fp, ip) = fp_arg.normalized(self.official, detected_hotfix, keys)?;
+
+            if let Some(running) = inner.running.as_mut() {
+                let alive = matches!(running.child.try_wait(), Ok(None));
+                let same_fp =
+                    running.fingerprint.can_serve(&target_fp) && inner.active_hotfix_epoch == inner.hotfix_epoch;
+                if alive && same_fp && tcp_listening(running.addr) {
+                    return Ok(running.endpoint.clone());
+                }
+            }
+
+            // Fingerprint changed, hotfix changed, or previous child exited -> stop cleanly first.
+            self.stop_locked(inner);
+
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err("StarDive 正在退出，已取消启动本机服务。".into());
+            }
+
+            let selected = select_port(ip, target_fp.port, self.fallback_ports, &|addr| {
+                (self.probe)(addr, self.probe_timeout)
+            })?;
+            let token = generate_owner_token()?;
+
+            std::fs::create_dir_all(&paths.service_home).map_err(|_| "无法创建 StarDive 服务运行目录".to_string())?;
+
+            let (mut cmd, used_boot) = if let Some(hook) = &self.command_hook {
+                (
+                    hook(&paths, selected.addr, &target_fp, &token, keys, self.official)?,
+                    true,
+                )
+            } else {
+                let plan = build_launch_plan(&paths, selected.addr, &target_fp)?;
+                (
+                    build_command(&plan, &paths, &target_fp, &token, keys, self.official),
+                    plan.used_boot,
+                )
+            };
+            let attempted_hotfix = if used_boot {
+                target_fp.hotfix_version.clone()
+            } else {
+                None
+            };
+
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("无法启动 StarDive 本机服务：{e}"))?;
+            if let Some(assign) = &self.child_assign {
+                assign(&child);
+            }
+            let process_tree = crate::ChildJob::create().filter(|job| job.assign(&child).is_ok());
+
+            let pid = child.id();
+            let stdin = child.stdin.take();
+            let output_tail = Arc::new(Mutex::new(VecDeque::with_capacity(KEEP_LOG_LINES)));
+            let log_file = RotatingBrainLog::open(paths.log_dir.clone(), BRAIN_LOG_MAX_BYTES, BRAIN_LOG_BACKUPS)
+                .map(|log| Arc::new(Mutex::new(log)));
+            let secrets = collect_redaction_secrets(keys, &token);
+            let mut readers = Vec::new();
+            if let Some(out) = child.stdout.take() {
+                readers.push(spawn_log_reader(
+                    "stardive-brain-stdout",
+                    out,
+                    output_tail.clone(),
+                    log_file.clone(),
+                    secrets.clone(),
                 ));
             }
-            if tcp_listening(selected.addr) && (self.probe)(selected.addr, self.probe_timeout) == PortListener::StarDive
-            {
+            if let Some(err) = child.stderr.take() {
+                readers.push(spawn_log_reader(
+                    "stardive-brain-stderr",
+                    err,
+                    output_tail.clone(),
+                    log_file,
+                    secrets,
+                ));
+            }
+
+            let endpoint = BrainEndpoint {
+                ws_url: format_ws_url(selected.addr),
+                owner_token: token,
+                pid,
+                host: selected.addr.ip().to_string(),
+                port: selected.addr.port(),
+                requested_port: target_fp.port,
+                moved_note: selected.moved_note,
+            };
+
+            let mut running = RunningBrain {
+                child,
+                process_tree,
+                stdin,
+                endpoint: endpoint.clone(),
+                addr: selected.addr,
+                fingerprint: target_fp.clone(),
+                output_tail,
+                readers,
+            };
+
+            let deadline = Instant::now() + self.start_timeout;
+            loop {
                 if self.shutting_down.load(Ordering::Acquire) {
                     stop_running(running, Duration::from_millis(500));
                     return Err("StarDive 正在退出，已停止本机服务。".into());
                 }
-                if let Some(ver) = attempted_hotfix.as_deref() {
-                    match record_hotfix_health(&paths.patch_root, ver, true) {
-                        HotfixHealthOutcome::Confirmed(_) => {
-                            crate::log_bridge_note("INFO", "hotfix_confirmed", None, None, None);
-                        }
-                        HotfixHealthOutcome::Fallback(_) => {
-                            crate::log_bridge_note("WARNING", "hotfix_fallback_unconfirmed", None, None, None);
-                        }
-                        HotfixHealthOutcome::RolledBack { .. } => {
+                if let Ok(Some(status)) = running.child.try_wait() {
+                    let tail = format_tail(&running.output_tail);
+                    stop_running(running, self.graceful_stop_timeout);
+                    let rollback_note = match attempted_hotfix
+                        .as_deref()
+                        .map(|ver| record_hotfix_health(&paths.patch_root, ver, false))
+                    {
+                        Some(HotfixHealthOutcome::RolledBack { from_version, .. }) => {
                             crate::log_bridge_note(
                                 "WARNING",
                                 "hotfix_rolled_back",
@@ -653,43 +776,109 @@ impl BrainManager {
                                 None,
                                 Some(MAX_HOTFIX_FAILURES),
                             );
-                            running.fingerprint.hotfix_version = None;
-                            target_fp.hotfix_version = None;
+                            if rolled_back_from.is_none() {
+                                rolled_back_from = Some(from_version);
+                                break;
+                            }
+                            format!(" 热更新 {from_version} 连续启动失败，已自动回滚至内置版本。")
                         }
-                        _ => {}
-                    }
+                        Some(HotfixHealthOutcome::Watching { failures, .. }) => {
+                            crate::log_bridge_note("WARNING", "hotfix_startup_failed", None, None, Some(failures));
+                            String::new()
+                        }
+                        _ => rolled_back_from
+                            .as_deref()
+                            .map(|ver| {
+                                format!(" 热更新 {ver} 连续启动失败，已自动回滚至内置版本，但内置版本仍启动失败。")
+                            })
+                            .unwrap_or_default(),
+                    };
+                    return Err(format!(
+                        "StarDive 本机服务在监听 {} 前提前退出（{}）。{}{}",
+                        selected.addr,
+                        describe_status(status),
+                        rollback_note,
+                        tail
+                    ));
                 }
-                inner.running = Some(running);
-                inner.last_launch = Some((target_fp, keys.clone()));
-                inner.active_hotfix_epoch = inner.hotfix_epoch;
-                return Ok(endpoint);
-            }
-            if Instant::now() >= deadline {
-                let tail = format_tail(&running.output_tail);
-                stop_running(running, self.graceful_stop_timeout);
-                let rollback_note = match attempted_hotfix
-                    .as_deref()
-                    .map(|ver| record_hotfix_health(&paths.patch_root, ver, false))
+                if tcp_listening(selected.addr)
+                    && (self.probe)(selected.addr, self.probe_timeout) == PortListener::StarDive
                 {
-                    Some(HotfixHealthOutcome::RolledBack { from_version, .. }) => {
-                        crate::log_bridge_note("WARNING", "hotfix_rolled_back", None, None, Some(MAX_HOTFIX_FAILURES));
-                        format!(" 热更新 {from_version} 连续启动超时，已自动回滚至内置版本。")
+                    if self.shutting_down.load(Ordering::Acquire) {
+                        stop_running(running, Duration::from_millis(500));
+                        return Err("StarDive 正在退出，已停止本机服务。".into());
                     }
-                    Some(HotfixHealthOutcome::Watching { failures, .. }) => {
-                        crate::log_bridge_note("WARNING", "hotfix_startup_timeout", None, None, Some(failures));
-                        String::new()
+                    if let Some(ver) = attempted_hotfix.as_deref() {
+                        match record_hotfix_health(&paths.patch_root, ver, true) {
+                            HotfixHealthOutcome::Confirmed(_) => {
+                                crate::log_bridge_note("INFO", "hotfix_confirmed", None, None, None);
+                            }
+                            HotfixHealthOutcome::Fallback(_) => {
+                                crate::log_bridge_note("WARNING", "hotfix_fallback_unconfirmed", None, None, None);
+                            }
+                            HotfixHealthOutcome::RolledBack { .. } => {
+                                crate::log_bridge_note(
+                                    "WARNING",
+                                    "hotfix_rolled_back",
+                                    None,
+                                    None,
+                                    Some(MAX_HOTFIX_FAILURES),
+                                );
+                                running.fingerprint.hotfix_version = None;
+                                target_fp.hotfix_version = None;
+                            }
+                            _ => {}
+                        }
                     }
-                    _ => String::new(),
-                };
-                return Err(format!(
-                    "StarDive 本机服务在 {} 秒内未就绪（{}），已停止。{}{}",
-                    self.start_timeout.as_secs(),
-                    selected.addr,
-                    rollback_note,
-                    tail
-                ));
+                    inner.running = Some(running);
+                    inner.last_launch = Some((target_fp, keys.clone()));
+                    inner.active_hotfix_epoch = inner.hotfix_epoch;
+                    return Ok(endpoint);
+                }
+                if Instant::now() >= deadline {
+                    let tail = format_tail(&running.output_tail);
+                    stop_running(running, self.graceful_stop_timeout);
+                    let rollback_note = match attempted_hotfix
+                        .as_deref()
+                        .map(|ver| record_hotfix_health(&paths.patch_root, ver, false))
+                    {
+                        Some(HotfixHealthOutcome::RolledBack { from_version, .. }) => {
+                            crate::log_bridge_note(
+                                "WARNING",
+                                "hotfix_rolled_back",
+                                None,
+                                None,
+                                Some(MAX_HOTFIX_FAILURES),
+                            );
+                            if rolled_back_from.is_none() {
+                                rolled_back_from = Some(from_version);
+                                break;
+                            }
+                            format!(" 热更新 {from_version} 连续启动超时，已自动回滚至内置版本。")
+                        }
+                        Some(HotfixHealthOutcome::Watching { failures, .. }) => {
+                            crate::log_bridge_note("WARNING", "hotfix_startup_timeout", None, None, Some(failures));
+                            String::new()
+                        }
+                        _ => rolled_back_from
+                            .as_deref()
+                            .map(|ver| {
+                                format!(" 热更新 {ver} 连续启动超时，已自动回滚至内置版本，但内置版本仍启动超时。")
+                            })
+                            .unwrap_or_default(),
+                    };
+                    return Err(format!(
+                        "StarDive 本机服务在 {} 秒内未就绪（{}），已停止。{}{}",
+                        self.start_timeout.as_secs(),
+                        selected.addr,
+                        rollback_note,
+                        tail
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            std::thread::sleep(Duration::from_millis(50));
+            fp_arg.hotfix_version = None;
+            continue;
         }
     }
 
@@ -734,20 +923,10 @@ fn stop_running(mut running: RunningBrain, grace: Duration) {
     }
 }
 
-/// Generate a 32-byte OS CSPRNG random owner token as 64 lowercase hex characters.
+/// Generate a 32-byte OS CSPRNG random owner token as 64 lowercase hex characters,
+/// reusing the shared implementation in `freefall_client_core::owner`.
 pub fn generate_owner_token() -> Result<String, String> {
-    let mut bytes = [0u8; 32];
-    fill_random_bytes(&mut bytes)?;
-    Ok(hex_lower(&bytes))
-}
-
-fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
-    // SAFETY: `buf` is a valid mutable byte slice for Windows CNG CSPRNG.
-    let status = unsafe { BCryptGenRandom(None, buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
-    if status.is_err() {
-        return Err("无法生成 StarDive 安全随机数".into());
-    }
-    Ok(())
+    freefall_client_core::owner::random_hex().map_err(|_| "无法生成 StarDive 安全随机数".into())
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -791,185 +970,15 @@ pub fn tcp_listening(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, PROBE_CONNECT_TIMEOUT).is_ok()
 }
 
-/// Probe `addr` via `/v1/freefall-probe` (RFC 6455 WebSocket upgrade) to distinguish
-/// a free port, a StarDive Brain (`1008 "expected /v1/session"`), another program, or
-/// a Windows-reserved port block.
+/// Probe `addr` via `/v1/freefall-probe` (RFC 6455 WebSocket upgrade) using the shared
+/// `freefall_client_core::owner::listener` implementation.
 pub fn probe_listener(addr: SocketAddr, timeout: Duration) -> PortListener {
-    let connect_wait = timeout.min(PROBE_CONNECT_TIMEOUT);
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, connect_wait) else {
-        return if addr.ip().is_loopback() && TcpListener::bind(addr).is_err() {
-            PortListener::Reserved
-        } else {
-            PortListener::Nothing
-        };
-    };
-
-    let deadline = Instant::now() + timeout;
-    let mut nonce = [0u8; 16];
-    if fill_random_bytes(&mut nonce).is_err() {
-        return PortListener::Other;
+    match freefall_client_core::owner::listener(addr, timeout) {
+        core_owner::Listener::Nothing => PortListener::Nothing,
+        core_owner::Listener::StarDive => PortListener::StarDive,
+        core_owner::Listener::Other => PortListener::Other,
+        core_owner::Listener::Kept => PortListener::Reserved,
     }
-    let ws_key = base64_encode(&nonce);
-    let host_header = match addr.ip() {
-        IpAddr::V4(ip) => format!("{ip}:{}", addr.port()),
-        IpAddr::V6(ip) => format!("[{ip}]:{}", addr.port()),
-    };
-    let req = format!(
-        "GET /v1/freefall-probe HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: {ws_key}\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         \r\n"
-    );
-    let _ = stream.set_write_timeout(Some(timeout));
-    if stream.write_all(req.as_bytes()).is_err() {
-        return PortListener::Other;
-    }
-
-    // Read HTTP response headers (up to 8 KiB) while preserving any trailing WS frame bytes.
-    let mut buf = Vec::with_capacity(512);
-    let mut tmp = [0u8; 512];
-    let header_end = loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            return PortListener::Other;
-        }
-        let Ok(n) = stream.read(&mut tmp) else {
-            return PortListener::Other;
-        };
-        if n == 0 {
-            return PortListener::Other;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_crlf_crlf(&buf) {
-            break pos;
-        }
-        if buf.len() > 8192 {
-            return PortListener::Other;
-        }
-    };
-
-    let header_text = String::from_utf8_lossy(&buf[..header_end]);
-    let status_line = header_text.lines().next().unwrap_or("");
-    if !(status_line.starts_with("HTTP/1.1 101") || status_line.starts_with("HTTP/1.0 101")) {
-        return PortListener::Other;
-    }
-
-    let mut leftover = buf.split_off(header_end + 4);
-    let mut cursor = 0usize;
-
-    // Read WebSocket frames until we observe Close(1008, "expected /v1/session") or timeout.
-    loop {
-        if !ensure_bytes(&mut stream, &mut leftover, cursor + 2, deadline) {
-            return PortListener::Other;
-        }
-        let b0 = leftover[cursor];
-        let b1 = leftover[cursor + 1];
-        cursor += 2;
-
-        let opcode = b0 & 0x0F;
-        let masked = (b1 & 0x80) != 0;
-        let len7 = (b1 & 0x7F) as u64;
-        let payload_len: usize = match len7 {
-            0..=125 => len7 as usize,
-            126 => {
-                if !ensure_bytes(&mut stream, &mut leftover, cursor + 2, deadline) {
-                    return PortListener::Other;
-                }
-                let n = u16::from_be_bytes([leftover[cursor], leftover[cursor + 1]]) as usize;
-                cursor += 2;
-                n
-            }
-            127 => {
-                if !ensure_bytes(&mut stream, &mut leftover, cursor + 8, deadline) {
-                    return PortListener::Other;
-                }
-                let n = u64::from_be_bytes([
-                    leftover[cursor],
-                    leftover[cursor + 1],
-                    leftover[cursor + 2],
-                    leftover[cursor + 3],
-                    leftover[cursor + 4],
-                    leftover[cursor + 5],
-                    leftover[cursor + 6],
-                    leftover[cursor + 7],
-                ]);
-                cursor += 8;
-                if n > 65_536 {
-                    return PortListener::Other;
-                }
-                n as usize
-            }
-            _ => return PortListener::Other,
-        };
-
-        let mask = if masked {
-            if !ensure_bytes(&mut stream, &mut leftover, cursor + 4, deadline) {
-                return PortListener::Other;
-            }
-            let m = [
-                leftover[cursor],
-                leftover[cursor + 1],
-                leftover[cursor + 2],
-                leftover[cursor + 3],
-            ];
-            cursor += 4;
-            Some(m)
-        } else {
-            None
-        };
-
-        if !ensure_bytes(&mut stream, &mut leftover, cursor + payload_len, deadline) {
-            return PortListener::Other;
-        }
-        let mut payload = leftover[cursor..cursor + payload_len].to_vec();
-        cursor += payload_len;
-        if let Some(m) = mask {
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte ^= m[i % 4];
-            }
-        }
-
-        match opcode {
-            0x8 => {
-                // WebSocket Close frame: 2-byte big-endian status code + UTF-8 reason.
-                if payload.len() >= 2 {
-                    let code = u16::from_be_bytes([payload[0], payload[1]]);
-                    let reason = std::str::from_utf8(&payload[2..]).unwrap_or("");
-                    if code == 1008 && reason == "expected /v1/session" {
-                        return PortListener::StarDive;
-                    }
-                }
-                return PortListener::Other;
-            }
-            0x9 | 0xA => continue, // Ignore ping/pong control frames.
-            _ => return PortListener::Other,
-        }
-    }
-}
-
-fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn ensure_bytes(stream: &mut TcpStream, buf: &mut Vec<u8>, needed: usize, deadline: Instant) -> bool {
-    let mut tmp = [0u8; 256];
-    while buf.len() < needed {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-            return false;
-        }
-        let Ok(n) = stream.read(&mut tmp) else {
-            return false;
-        };
-        if n == 0 {
-            return false;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-    true
 }
 
 /// Select the bind address for launching our managed StarDive Brain:
@@ -2027,102 +2036,104 @@ fn keys_fingerprint(keys: &BTreeMap<String, String>) -> Option<String> {
         payload.extend_from_slice(v.as_bytes());
         payload.push(0);
     }
-    Some(hex_lower(&sha256(&payload)))
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
-        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
-        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for chunk in padded.chunks(64) {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *x = x.wrapping_add(y);
-        }
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    Some(hex_lower(&freefall_client_core::owner::sha256(&payload)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv6Addr;
+    use std::net::{Ipv6Addr, TcpListener};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+
+    fn test_sha1(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+        for chunk in msg.chunks(64) {
+            let mut w = [0u32; 80];
+            for (i, word) in chunk.chunks(4).enumerate() {
+                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn test_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn ws_accept_from_request(req: &str) -> String {
+        let key = req
+            .lines()
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("Sec-WebSocket-Key")
+                    .then(|| val.trim())
+            })
+            .unwrap_or("");
+        let mut combined = key.as_bytes().to_vec();
+        combined.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        test_base64(&test_sha1(&combined))
+    }
 
     /// Self-hosted test helper process: binds a real TCP listener on the requested port,
     /// answers `/v1/freefall-probe` with WS Close `1008 "expected /v1/session"`, validates
@@ -2183,9 +2194,11 @@ mod tests {
         }
         let req = String::from_utf8_lossy(&buf[..n]);
         if req.starts_with("GET /v1/freefall-probe ") {
-            let _ = stream.write_all(
-                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy==\r\n\r\n",
+            let accept = ws_accept_from_request(&req);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
             );
+            let _ = stream.write_all(resp.as_bytes());
             let reason = b"expected /v1/session";
             let mut frame = Vec::with_capacity(4 + reason.len());
             frame.push(0x88); // FIN + Close
@@ -2543,9 +2556,12 @@ mod tests {
         let t2 = std::thread::spawn(move || {
             let (mut s, _) = other_ws.accept().unwrap();
             let mut buf = [0u8; 512];
-            let _ = s.read(&mut buf);
-            let _ =
-                s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+            let n = s.read(&mut buf).unwrap_or(0);
+            let accept = ws_accept_from_request(&String::from_utf8_lossy(&buf[..n]));
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
             let mut frame = vec![0x88, 5];
             frame.extend_from_slice(&1000u16.to_be_bytes());
             frame.extend_from_slice(b"bye");
@@ -3102,5 +3118,154 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(tmp_bad);
+
+        // Part C: when hotfix fails its 2nd boot and rolls back, ensure_running immediately
+        // retries the bundled Brain and succeeds without requiring a manual restart.
+        let (tmp_rec, paths_rec) = temp_runtime("hotfix-rollback-retry-ok");
+        write_test_hotfix_fixture(&paths_rec, "0.0.26.1", "0.0.26", 1);
+        let launched_hotfix_flags = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let rec_flags = Arc::clone(&launched_hotfix_flags);
+        let exe_rec = std::env::current_exe().expect("test executable");
+        let hook_recover: CommandHook = Arc::new(move |rt_paths, addr, fp, token, keys, official| {
+            rec_flags.lock().unwrap().push(fp.hotfix_version.clone());
+            if fp.hotfix_version.is_some() {
+                let mut cmd = Command::new("cmd");
+                cmd.args(["/C", "exit 1"]).creation_flags(CREATE_NO_WINDOW);
+                return Ok(cmd);
+            }
+            let base: Vec<(String, String)> = std::env::vars_os()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+                .collect();
+            let child_env = build_child_env(&base, rt_paths, fp, token, keys, official);
+            let mut cmd = Command::new(&exe_rec);
+            cmd.args(["--exact", "brain_manager::tests::fake_brain_helper", "--nocapture"])
+                .env_clear()
+                .envs(child_env)
+                .env("TEST_FAKE_BRAIN_HOST", addr.ip().to_string())
+                .env("TEST_FAKE_BRAIN_PORT", addr.port().to_string())
+                .creation_flags(CREATE_NO_WINDOW);
+            Ok(cmd)
+        });
+        let mgr_rec = BrainManager::for_test(
+            false,
+            paths_rec.clone(),
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            Arc::new(probe_listener),
+            hook_recover,
+        );
+        let mut fp_rec = BrainFingerprint::new("ollama:qwen3-vl:4b-instruct", false);
+        fp_rec.port = allocate_free_port_range(2);
+        let _ep_rec = mgr_rec
+            .ensure_running(fp_rec)
+            .expect("bundled retry after hotfix rollback must succeed");
+        assert_eq!(
+            *launched_hotfix_flags.lock().unwrap(),
+            vec![Some("0.0.26.1".to_string()), None]
+        );
+        assert!(!paths_rec.patch_root.join("active.json").exists());
+        mgr_rec.shutdown();
+        let _ = std::fs::remove_dir_all(tmp_rec);
+    }
+
+    #[test]
+    fn migrate_legacy_profile_handles_fresh_clean_rename_merge_and_idempotency() {
+        let base = std::env::temp_dir().join(format!(
+            "stardive-profile-mig-{}-{}",
+            std::process::id(),
+            &generate_owner_token().unwrap()[..8]
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Fresh install -> NotNeeded.
+        assert_eq!(migrate_legacy_profile(&base), ProfileMigration::NotNeeded);
+
+        // 2. Clean upgrade -> atomic rename preserving DPAPI blobs & history.
+        let legacy_dot = base.join(LEGACY_SERVICE_APP_DIR).join("Service").join(".stardive");
+        std::fs::create_dir_all(&legacy_dot).unwrap();
+        std::fs::write(legacy_dot.join("memory-raixis.bin"), b"dpapi-memory").unwrap();
+        std::fs::write(legacy_dot.join("speaker-eres2netv2-v1.bin"), b"dpapi-voice").unwrap();
+
+        assert_eq!(migrate_legacy_profile(&base), ProfileMigration::Renamed);
+        let target_dot = base.join(SERVICE_APP_DIR).join("Service").join(".stardive");
+        assert_eq!(
+            std::fs::read(target_dot.join("memory-raixis.bin")).unwrap(),
+            b"dpapi-memory"
+        );
+        assert_eq!(
+            std::fs::read(target_dot.join("speaker-eres2netv2-v1.bin")).unwrap(),
+            b"dpapi-voice"
+        );
+        assert!(!base.join(LEGACY_SERVICE_APP_DIR).exists());
+
+        // 3. Idempotent re-run -> NotNeeded, even if legacy files remain and user deletes a target file.
+        assert_eq!(migrate_legacy_profile(&base), ProfileMigration::NotNeeded);
+
+        // 4. Partial/interrupted prior state (both exist with no sentinel yet) -> copies only missing
+        //    files without clobbering target, writes sentinel, and NEVER resurrects later deletions.
+        let base_merge = std::env::temp_dir().join(format!(
+            "stardive-profile-merge-{}-{}",
+            std::process::id(),
+            &generate_owner_token().unwrap()[..8]
+        ));
+        let merge_legacy_dot = base_merge
+            .join(LEGACY_SERVICE_APP_DIR)
+            .join("Service")
+            .join(".stardive");
+        let merge_target_dot = base_merge.join(SERVICE_APP_DIR).join("Service").join(".stardive");
+        std::fs::create_dir_all(&merge_legacy_dot).unwrap();
+        std::fs::create_dir_all(&merge_target_dot).unwrap();
+        std::fs::write(merge_target_dot.join("memory-raixis.bin"), b"dpapi-memory").unwrap();
+        std::fs::write(merge_legacy_dot.join("memory-raixis.bin"), b"stale-memory").unwrap();
+        std::fs::write(merge_legacy_dot.join("raixis_session.bin"), b"old-session").unwrap();
+
+        assert_eq!(
+            migrate_legacy_profile(&base_merge),
+            ProfileMigration::Merged { copied: 1 }
+        );
+        assert_eq!(
+            std::fs::read(merge_target_dot.join("memory-raixis.bin")).unwrap(),
+            b"dpapi-memory"
+        );
+        assert_eq!(
+            std::fs::read(merge_target_dot.join("raixis_session.bin")).unwrap(),
+            b"old-session"
+        );
+
+        // Simulate user logout deleting raixis_session.bin: next restart must NOT resurrect it.
+        std::fs::remove_file(merge_target_dot.join("raixis_session.bin")).unwrap();
+        assert_eq!(migrate_legacy_profile(&base_merge), ProfileMigration::NotNeeded);
+        assert!(!merge_target_dot.join("raixis_session.bin").exists());
+
+        let _ = std::fs::remove_dir_all(base_merge);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn migrate_legacy_webview_profile_renames_once_without_clobbering_target() {
+        let base = std::env::temp_dir().join(format!(
+            "stardive-webview-mig-{}-{}",
+            std::process::id(),
+            &generate_owner_token().unwrap()[..8]
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(migrate_legacy_webview_profile(&base), ProfileMigration::NotNeeded);
+
+        let legacy_eb = base.join(LEGACY_WEBVIEW_PROFILE_DIR).join("EBWebView");
+        std::fs::create_dir_all(&legacy_eb).unwrap();
+        std::fs::write(legacy_eb.join("prefs"), b"legacy-prefs").unwrap();
+
+        assert_eq!(migrate_legacy_webview_profile(&base), ProfileMigration::Renamed);
+        let target_eb = base.join(WEBVIEW_PROFILE_DIR).join("EBWebView");
+        assert_eq!(std::fs::read(target_eb.join("prefs")).unwrap(), b"legacy-prefs");
+        assert!(!base.join(LEGACY_WEBVIEW_PROFILE_DIR).exists());
+
+        // Existing target is never overwritten if legacy reappears later.
+        std::fs::create_dir_all(&legacy_eb).unwrap();
+        std::fs::write(legacy_eb.join("prefs"), b"stale").unwrap();
+        assert_eq!(migrate_legacy_webview_profile(&base), ProfileMigration::NotNeeded);
+        assert_eq!(std::fs::read(target_eb.join("prefs")).unwrap(), b"legacy-prefs");
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }
