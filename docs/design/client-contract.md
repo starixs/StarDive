@@ -193,7 +193,7 @@ Shared test cases live in [`arbiter_cases.json`](../../protocol/client-contract/
 
 ### 5.1 Session Handshake & Three-Stop Semantics (`R-SESS-01..13`)
 
-- **Capabilities**: Both clients advertise `frame.inspect`, `frame.inspect.region`, `vision.tile_grid`, `live`, `voice.out`, `ui.surface.v1`, `ui.pinned.v1`, and (when eligible) `seed.direct`, `seed.jev`, `input.local_confirm`, `input.open_app`, `draw`, `ink.norm1000`. Missing optional capabilities degrade gracefully.
+- **Capabilities**: Both clients advertise `frame.inspect`, `frame.inspect.region`, `vision.tile_grid`, `live`, `voice.out`, `ui.surface.v1`, `ui.pinned.v1`, and (when eligible) `seed.direct`, `input.local_confirm`, `input.open_app`, `draw`, `ink.norm1000`. Missing optional capabilities degrade gracefully. `seed.jev` (TypeSafe Jev third-party grounding) is advertised only after the user explicitly opts in and sees the Jev disclosure; it is never implied by `seed.direct`.
 - **Unified Session Across Text & Voice (`R-SESS-13`)**: Switching between typed tasks and Live voice reuses the same WebSocket `session` and context (`input.text.append` accepts up to `2000` chars during Live).
 - **Three Decoupled Stop Controls (`R-SESS-07`, `R-PROD-11`, `R-PROD-14`)**:
   1. **Mic Toggle / Mute (`LeftShift+Z`, tap-to-toggle)**: Sends `live.stop{keep_task: true}`. Stops microphone capture only; any in-flight desktop task continues to completion.
@@ -259,5 +259,6 @@ Not every contract rule in Sections 2–5 is currently executed by a three-langu
 2. **Residual Data-Driven `session.platform` Adaptations in `src/freefall/`**:
    - Roughly `120` data-driven `session.platform` checks remain in `src/freefall/` for legitimate OS differences (`cmd` vs `ctrl` shortcut generation and prompt hints, `WINDOWS_DRIVE_TYPE_CHARS` chunking, macOS Accessibility vs Windows UIPI permission guidance, and `open` foreground settle checks).
    - Capability and policy forks (`direct_live_client` excluding Windows, `SessionKey.live` splitting text/voice WebSockets, per-provider `memory-{provider}.bin` sharding, and `clipboard_unavailable` / overlay-coupled `copy`) have been eliminated in `#842`–`#844`.
+   - One residual platform check sits in safety predicates: `Session.direct_live_client` and `Session.dialogue_confirm_client` still fall back to `session.platform == "windows"` so a Windows client lacking `owner_proof`, or lacking `input.local_confirm` while confirmations are on, can never skip server confirmation. It only tightens checks and stays until a capability expresses "remote client requires owner proof".
 3. **Monolithic Core Module Size Debt**:
    - Core orchestration files (`src/freefall/live/qwen_direct.py`, `src/freefall/server/session.py`, and `clients/windows-app/src-tauri/src/session_host.rs`) remain large monoliths and are scheduled for behavior-preserving modular decomposition now that the cross-platform contract fixtures lock externally observable behavior.
