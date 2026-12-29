@@ -25,9 +25,15 @@ struct QwenDirectEntryTests {
         let keys = saved.filter { state.brainAccounts.contains($0.key) }
         let env = BrainLaunch.childEnvironment(base: [Bailian.key: "inherited"], keys: keys,
                                                 providerSpec: state.providerSpec, extraEnv: state.brainEnvironment)
-        #expect(env["DASHSCOPE_API_KEY"] == "synthetic")
+        #expect(env["DASHSCOPE_API_KEY"] == nil)
+        #expect(env["FREEFALL_APP_KEYS"] == "DASHSCOPE_API_KEY")
+        #expect(env[BrainLaunch.secretsStdinEnv] == "1")
         #expect(env["FREEFALL_BAILIAN_PLATFORM"] == "qianwen")
         #expect(env["GEMINI_API_KEY"] == nil)
+        let payload = try? JSONSerialization.jsonObject(
+            with: BrainLaunch.secretsPayload(keys: keys, providerSpec: state.providerSpec, edition: .openSource)
+        ) as? [String: Any]
+        #expect((payload?["keys"] as? [String: String])?["DASHSCOPE_API_KEY"] == "synthetic")
         let recipients = Disclosure.recipients(provider: provider, liveProvider: state.selectedLiveProvider,
                                                  openAIKey: false)
         #expect(recipients == ["Alibaba Cloud"])

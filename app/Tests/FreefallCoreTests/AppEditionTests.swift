@@ -1,3 +1,4 @@
+import Foundation
 import FreefallCore
 import Testing
 
@@ -29,7 +30,11 @@ import Testing
         let source = BrainLaunch.childEnvironment(base: ["STARDIVE_EDITION": "official"], keys: [key: "saved"],
                                                   providerSpec: "openai:fixture")
         #expect(source["STARDIVE_EDITION"] == "opensource")
-        #expect(source[key] == "saved")
+        #expect(source[key] == nil && source["FREEFALL_APP_KEYS"] == key)
+        let sourcePayload = try? JSONSerialization.jsonObject(
+            with: BrainLaunch.secretsPayload(keys: [key: "saved"], providerSpec: "openai:fixture", edition: .openSource)
+        ) as? [String: Any]
+        #expect((sourcePayload?["keys"] as? [String: String])?[key] == "saved")
         let raixis = BrainLaunch.childEnvironment(base: stale, keys: [key: "saved"], providerSpec: "raixis:fixture")
         #expect(raixis[key] == nil && raixis["FREEFALL_APP_KEYS"] == "")
     }

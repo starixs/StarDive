@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .. import raixis_auth
-from ..act.keys import ALIASES as _KEY_ALIASES, KEY_CODES as _KEY_CODES
+from ..act.keys import ALIASES as _KEY_ALIASES, KEY_CODES as _KEY_CODES, MODIFIERS, normalize_key
 from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import is_stop
@@ -32,6 +32,8 @@ from ..capture.ring import shows_after
 from ..commands import Command, MUTATING, parse_line, quote
 from ..platforms import resolve_platform
 from ..config import (
+    LIVE_DEFAULT_CHECKPOINT_SECONDS,
+    LIVE_DEFAULT_CHECKPOINT_TOKENS,
     LIVE_DEFAULT_MAX_SECONDS,
     LIVE_DEFAULT_MAX_STEPS,
     LIVE_DEFAULT_MAX_TOKENS,
@@ -327,7 +329,9 @@ def _is_roi_fullscreen_coord_echo(
 _MAX_STICKY_ROI_STEPS = 24
 _MAX_STICKY_ROI_NO_CHANGE_STREAK = 2
 _STICKY_ROI_LARGE_CHANGE_RATIO = 0.35
-_STICKY_ROI_VERBS = frozenset({"click", "double_click", "right_click", "type", "key", "wait", "scroll", "drag"})
+_STICKY_ROI_VERBS = frozenset(
+    {"click", "double_click", "right_click", "type", "key", "hold_key", "release_key", "wait", "scroll", "drag"}
+)
 _MUTATING_HIRES_VERIFY_VERBS = frozenset({"click", "double_click", "right_click", "type", "key", "drag"})
 _STICKY_ROI_HARD_EXIT_RCPTS = (
     "->stale_context",
@@ -442,6 +446,10 @@ def _replay_norm_key(cmd: ActionCommand) -> str | None:
     if v in ("click", "double_click", "right_click") and "x" in cmd.args and "y" in cmd.args:
         return f"norm:{v}:{int(cmd.args['x'])},{int(cmd.args['y'])}"
     if v == "drag" and all(k in cmd.args for k in ("x1", "y1", "x2", "y2")):
+        pts = cmd.args.get("points")
+        if isinstance(pts, list) and len(pts) > 2:
+            path = ";".join(f"{int(p[0])},{int(p[1])}" for p in pts)
+            return f"norm:drag:{path}"
         return f"norm:drag:{int(cmd.args['x1'])},{int(cmd.args['y1'])}->{int(cmd.args['x2'])},{int(cmd.args['y2'])}"
     if v == "scroll" and all(k in cmd.args for k in ("x", "y", "dx", "dy")):
         return f"norm:scroll:{int(cmd.args['x'])},{int(cmd.args['y'])}:{int(cmd.args['dx'])},{int(cmd.args['dy'])}"
@@ -616,6 +624,10 @@ def dsl_to_stardive_line(
     if v == "move":
         return f"move {px(int(cmd.args['x']))} {py(int(cmd.args['y']))}"
     if v == "drag":
+        pts = cmd.args.get("points")
+        if isinstance(pts, list) and len(pts) > 2:
+            flat = " ".join(f"{px(int(p[0]))} {py(int(p[1]))}" for p in pts)
+            return f"drag {flat}"
         return (
             f"drag {px(int(cmd.args['x1']))} {py(int(cmd.args['y1']))} "
             f"{px(int(cmd.args['x2']))} {py(int(cmd.args['y2']))}"
@@ -640,6 +652,12 @@ def dsl_to_stardive_line(
         if len(raw) == 1 and raw.isprintable() and not raw.isspace():
             return f"type {quote(raw)}"
         return None
+    if v in ("hold_key", "release_key"):
+        raw = str(cmd.args.get("key", "")).strip()
+        norm = normalize_key(raw)
+        if not norm or norm not in MODIFIERS:
+            return None
+        return ("hold " if v == "hold_key" else "release ") + norm
     if v == "copy":
         if width < 8 or height < 8:
             return None
@@ -1073,6 +1091,8 @@ class QwenDirectLiveAgent:
         stall_limit: float | None = None,
         max_turn_seconds: float | None = None,
         max_turn_tokens: int | None = None,
+        checkpoint_tokens: int | None = None,
+        checkpoint_seconds: float | None = None,
         milestone_interval: int | None = None,
         cruise_budget: int = CRUISE_TOKEN_BUDGET,
         system_prompt: str | None = None,
@@ -1105,9 +1125,12 @@ class QwenDirectLiveAgent:
         cfg = getattr(session, "cfg", None)
         cfg_steps = getattr(cfg, "live_max_steps", LIVE_DEFAULT_MAX_STEPS)
         self._explicit_max_steps = max_steps is not None
-        self.max_steps = max(1, int(max_steps)) if max_steps is not None else max(1, int(cfg_steps))
+        raw_steps = int(max_steps) if max_steps is not None else int(cfg_steps)
+        self.max_steps = max(0, raw_steps)
         if max_observe_steps is not None:
             self.max_observe_steps = max(0, int(max_observe_steps))
+        elif self.max_steps <= 0:
+            self.max_observe_steps = 0
         elif self._explicit_max_steps and self.max_steps <= 4:
             # Tiny explicit step limits (e.g. unit-test harnesses with max_steps=1..4) stay strict.
             self.max_observe_steps = 0
@@ -1119,6 +1142,13 @@ class QwenDirectLiveAgent:
         self.max_turn_seconds = float(cfg_secs) if max_turn_seconds is None else float(max_turn_seconds)
         cfg_toks = getattr(cfg, "live_max_tokens", LIVE_DEFAULT_MAX_TOKENS)
         self.max_turn_tokens = int(cfg_toks) if max_turn_tokens is None else int(max_turn_tokens)
+        cfg_ckpt_toks = getattr(cfg, "live_checkpoint_tokens", LIVE_DEFAULT_CHECKPOINT_TOKENS)
+        self.checkpoint_tokens = max(0, int(cfg_ckpt_toks) if checkpoint_tokens is None else int(checkpoint_tokens))
+        cfg_ckpt_secs = getattr(cfg, "live_checkpoint_seconds", LIVE_DEFAULT_CHECKPOINT_SECONDS)
+        self.checkpoint_seconds = max(
+            0.0, float(cfg_ckpt_secs) if checkpoint_seconds is None else float(checkpoint_seconds)
+        )
+        self._current_consecutive_waits = 0
         cfg_ms = getattr(cfg, "live_milestone_interval", LIVE_DEFAULT_MILESTONE_INTERVAL)
         self.milestone_interval = int(cfg_ms) if milestone_interval is None else int(milestone_interval)
         self.cruise_budget = cruise_budget
@@ -1216,6 +1246,7 @@ class QwenDirectLiveAgent:
             resolved_scope = self._compute_scope_key(resolved_db)
         self._opened: tuple[str, str | None] | None = None
         self._opened_windows_wire: dict[str, Any] | None = None
+        self._held_keys: list[str] = []
         self._custom_system_prompt = system_prompt
         self._memory_revoked = False
         self._closed = False
@@ -1386,7 +1417,35 @@ class QwenDirectLiveAgent:
             return ""
         return live_context() or ""
 
-    def _effective_base_prompt(self) -> str:
+    _UI_SURFACE_HINT_RE = re.compile(
+        r"(?:倒计时|计时器|秒表|待办|清单|便签|卡片|提取.*(?:复制|填入)|多候选|浮窗|悬浮窗|"
+        r"countdown|timer|stopwatch|checklist|todo\s+list|keyvalue|choices\s+card|pin\s+card)",
+        re.I,
+    )
+    _VFS_HINT_RE = re.compile(
+        r"(?:笔记|草稿|备忘|暂存|记忆|会话记录|修订|多行记录|scratchpad|notes?\.md|\bnotes?\b|\bdraft\b|\bvfs\b|memory)",
+        re.I,
+    )
+
+    def _needs_ui_surface_prompt(self, user_hint: str) -> bool:
+        if CAP_UI_SURFACE not in getattr(self.s, "capabilities", ()):
+            return False
+        if getattr(self.s, "active_ui_surfaces", None):
+            return True
+        return bool(user_hint and self._UI_SURFACE_HINT_RE.search(user_hint))
+
+    def _needs_vfs_prompt(self, user_hint: str) -> bool:
+        if not self._can_use_vfs():
+            return False
+        if (
+            (getattr(self, "stats", None) or {}).get("vfs_ops", 0) > 0
+            or bool(getattr(self.context, "_live_notes", ""))
+            or getattr(self.context, "compactions", 0) > 0
+        ):
+            return True
+        return bool(user_hint and self._VFS_HINT_RE.search(user_hint))
+
+    def _effective_base_prompt(self, *, user_hint: str = "") -> str:
         if self._custom_system_prompt is not None:
             return self._custom_system_prompt
         platform = resolve_platform(getattr(self.s, "platform", None))
@@ -1404,16 +1463,9 @@ class QwenDirectLiveAgent:
             )
             find_shortcut = "key ctrl+f"
             bottom_shortcut = "key ctrl+end / key end"
-        prompt = (
-            DEFAULT_SYSTEM_PROMPT.replace(
-                "- draw_label X Y TEXT",
-                '- draw_label X Y TEXT (or callout X Y [tone=info|warn|error|ok|note] "TEXT")',
-            )
-            .replace("- key COMBO", key_hint)
-            .replace(
-                "- clear",
-                "- copy X Y W H (将画面中 (X,Y,W,H) 区域截为图片复制到剪贴板；目标较小时先 inspect 再 copy)\n- clear",
-            )
+        prompt = DEFAULT_SYSTEM_PROMPT.replace("- key COMBO", key_hint).replace(
+            "- clear",
+            "- copy X Y W H (将画面中 (X,Y,W,H) 区域截为图片复制到剪贴板；目标较小时先 inspect 再 copy)\n- clear",
         )
         prompt += (
             "9. 巡航帧（cruise）是经过降采样的低清快速预览图，切勿误以为自己看得清小字或密集按钮而直接盲读、盲点。"
@@ -1438,7 +1490,10 @@ class QwenDirectLiveAgent:
             next_rule += 1
         prompt += (
             f"{next_rule}. 按交互语义选输入方式：离散网格/棋盘/列表项移动或翻页，优先用键盘方向键"
-            "（key left/right/up/down）、翻页键或快捷键，仅拖拽滑块、框选或画布移动时用 drag。"
+            "（key left/right/up/down）、翻页键或快捷键，仅拖拽滑块、框选、画布移动或画布绘图时用 drag。"
+            "在画布/白板应用内画曲线、圆或自由图形时，在同一行用多点 drag X1 Y1 X2 Y2 X3 Y3 ...（6-24个轮廓点）一笔落画，不要只画浮层标注。"
+            "连续多选相邻卡牌、滑块或列表条目时，优先用水平 drag 一次扫选，若误带相邻项再 click 取消。"
+            "需要按住修饰键多选点击或修饰拖拽时，用 hold_key 修饰键 + 点击/拖拽 + release_key 修饰键，结束后必须松开。"
             "若上一步 drag 或 scroll 派发后画面无变化，不要重复同一方式，改用键盘方向键、点击内容区聚焦后翻页或页内搜索。\n"
             f"{next_rule + 1}. 自主匹配浏览策略与速度：非精细化快速定位（找关键词、找特定条目、直接看末尾）"
             f"优先用 {find_shortcut} 页内搜索、{bottom_shortcut} 跳底、key pagedown 或大步长快滑（如 scroll 500 500 0 800）；"
@@ -1447,7 +1502,7 @@ class QwenDirectLiveAgent:
             f"{next_rule + 2}. 用户要求截取屏幕某个区域/卡片放到剪贴板时，直接输出 copy X Y W H"
             "（0-1000 归一化左上角与宽高），不要用系统截图快捷键（如 cmd+shift+4）。\n"
         )
-        if CAP_UI_SURFACE in getattr(self.s, "capabilities", ()):
+        if self._needs_ui_surface_prompt(user_hint):
             prompt += (
                 f"{next_rule + 3}. 当用户要求本地倒计时/秒表、可勾选待办便签、结构化信息复制/填入卡或富多候选列表时，"
                 '可输出一行 ui JSON（例如 ui {"preset":"countdown","duration_s":10,"label":"倒计时"}、'
@@ -1459,7 +1514,7 @@ class QwenDirectLiveAgent:
                 "其他桌面任务请直接用系统应用或键鼠完成；严禁用 ui 替代高危确认。\n"
             )
             next_rule += 1
-        if self._can_use_vfs():
+        if self._needs_vfs_prompt(user_hint):
             prompt += (
                 f"{next_rule + 3}. 会话本地记忆文件（VFS）仅在需要检索或精确局部修订多行笔记/草稿时使用；"
                 "单行短记录优先用 note TEXT。可用命令："
@@ -1765,8 +1820,29 @@ class QwenDirectLiveAgent:
         # A normal mute can retire the worker before Session detaches this agent.
         return self._worker is not None and self._worker.done() and not self._retiring
 
+    async def _release_held_keys(self) -> None:
+        """Release any modifier keys still held by this agent on turn end, cancel, or close."""
+        if not self._held_keys:
+            return
+        keys = list(reversed(self._held_keys))
+        self._held_keys.clear()
+        ring = getattr(self.s, "ring", None)
+        frame = ring.newest() if ring is not None else None
+        if frame is None:
+            return
+        from ..server.dispatch import LiveStep
+
+        for k in keys:
+            parsed = parse_line(f"release {k}", width=frame.width, height=frame.height)
+            if not isinstance(parsed, Command):
+                continue
+            with suppress(Exception):
+                step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
+                await asyncio.wait_for(self.s.dispatch(parsed, step), timeout=1.5)
+
     async def close(self) -> None:
         try:
+            await self._release_held_keys()
             await self.stop_stream()
         finally:
             if self._write_worker is not None:
@@ -1932,12 +2008,9 @@ class QwenDirectLiveAgent:
 
                         session_log(f"memory.clear live fastbrain store failed: {type(exc).__name__}: {exc}")
                     if self.stats["write_failures"] == 1 and not self._closed and self.context.store.path != ":memory:":
-                        # A disconnected client must not strand the remaining writes.
-                        with suppress(Exception):
-                            async with asyncio.timeout(0.5):
-                                await self.s.emit(
-                                    "live.transcript", role="agent", text="本次会话的历史记录未能完整保存。", final=True
-                                )
+                        from ..server.session import log as session_log
+
+                        session_log(f"fastbrain history store write failed: {type(exc).__name__}")
                 finally:
                     self._write_queue.task_done()
             while self.context._purge_on_exit_prefix is not None:
@@ -4062,7 +4135,8 @@ class QwenDirectLiveAgent:
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
-        base_prompt = self._effective_base_prompt()
+        prompt_hint = user_note or local_transcript or ""
+        base_prompt = self._effective_base_prompt(user_hint=prompt_hint)
         if base_prompt != self.context.system_prompt:
             self.context.system_prompt = base_prompt
             update_prompt = getattr(self.adapter, "update_system_prompt", None)
@@ -4391,6 +4465,7 @@ class QwenDirectLiveAgent:
         if not sensitive_intent and self.context.active_primary_goal_text:
             sensitive_intent = is_sensitive_intent(self.context.active_primary_goal_text)
         progress = TaskProgress(stall_limit=self.stall_limit)
+        self._current_consecutive_waits = 0
         barrier = PostActionBarrier()
         initial_frame = self.s.ring.newest() or self._latest_frame
         if initial_frame is not None:
@@ -4619,15 +4694,32 @@ class QwenDirectLiveAgent:
                         turn_err = "timeout"
                         pause_reason = "time_budget"
                         break
+                    if (
+                        self.max_turn_seconds == 0
+                        and self.checkpoint_seconds > 0
+                        and (time.monotonic() - turn_t0) >= self.checkpoint_seconds
+                    ):
+                        outcome = "timeout"
+                        turn_err = "timeout"
+                        pause_reason = "checkpoint_time"
+                        break
                     if self.max_turn_tokens > 0 and turn_tokens >= self.max_turn_tokens:
                         outcome = "max_steps"
                         pause_reason = "token_budget"
                         break
-                    if action_steps >= self.max_steps:
+                    if (
+                        self.max_turn_tokens == 0
+                        and self.checkpoint_tokens > 0
+                        and turn_tokens >= self.checkpoint_tokens
+                    ):
+                        outcome = "max_steps"
+                        pause_reason = "checkpoint_tokens"
+                        break
+                    if self.max_steps > 0 and action_steps >= self.max_steps:
                         outcome = "max_steps"
                         pause_reason = "max_steps"
                         break
-                    if index >= self.max_steps + self.max_observe_steps:
+                    if self.max_steps > 0 and index >= self.max_steps + self.max_observe_steps:
                         outcome = "max_steps"
                         pause_reason = "observe_budget"
                         break
@@ -5294,8 +5386,13 @@ class QwenDirectLiveAgent:
                         _log.debug("stage_timing_emit_failed step=%s", step_id, exc_info=True)
 
                 step_has_verify_budget = (
-                    (index + 1) < (self.max_steps + self.max_observe_steps)
-                    and (observe_steps < self.max_observe_steps or (action_steps + 1) < self.max_steps)
+                    (
+                        self.max_steps <= 0
+                        or (
+                            (index + 1) < (self.max_steps + self.max_observe_steps)
+                            and (observe_steps < self.max_observe_steps or (action_steps + 1) < self.max_steps)
+                        )
+                    )
                     and (self.max_turn_seconds <= 0 or (time.monotonic() - turn_t0) < self.max_turn_seconds)
                     and (self.max_turn_tokens <= 0 or turn_tokens < self.max_turn_tokens)
                     and progress.stall_score < 3.5
@@ -6491,7 +6588,18 @@ class QwenDirectLiveAgent:
                 self.stats["steps"] += 1
                 if tel.input_tokens > 0:
                     self.context.observe_usage(tel.input_tokens)
-                turn_tokens += max(0, int(tel.input_tokens or 0)) + max(0, int(tel.output_tokens or 0))
+                reported_tokens = max(0, int(tel.input_tokens or 0)) + max(0, int(tel.output_tokens or 0))
+                if reported_tokens > 0:
+                    turn_tokens += reported_tokens
+                elif (self.max_turn_tokens > 0 or self.checkpoint_tokens > 0) and not tel.cancelled:
+                    # Conservative fallback when an adapter/endpoint omits usage telemetry
+                    # (e.g. doubao_realtime or OpenAI-compatible servers without stream usage).
+                    est_in = self.context._last_prepared_est
+                    if est_in is None:
+                        est_in = self.context.estimated_tokens()
+                    out_text = "".join(raw_chunks)
+                    est_out = max(1, (len(out_text.encode("utf-8")) + 2) // 3) if out_text else 0
+                    turn_tokens += max(1, int(est_in) + est_out)
                 if tel.ttft_ms > 0:
                     self.stats["ttfts_ms"].append(round(tel.ttft_ms, 1))
 
@@ -6599,10 +6707,12 @@ class QwenDirectLiveAgent:
                             control = "done"
                         terminal = True
                     elif not terminal and (bool(text_input) or bool(voice_goal) or bool(local_transcript) or index > 0):
-                        if (
-                            self._empty_step_retries < 1
-                            and action_steps + 1 < self.max_steps
-                            and index + 1 < self.max_steps + self.max_observe_steps
+                        if self._empty_step_retries < 1 and (
+                            self.max_steps <= 0
+                            or (
+                                action_steps + 1 < self.max_steps
+                                and index + 1 < self.max_steps + self.max_observe_steps
+                            )
                         ):
                             self._empty_step_retries += 1
                             executed.append("no_command_retry")
@@ -6721,7 +6831,8 @@ class QwenDirectLiveAgent:
                     had_failure=False,
                     is_pure_observe=is_pure_observe,
                 )
-                if verdict.is_observe_only and observe_steps < self.max_observe_steps:
+                self._current_consecutive_waits = progress.consecutive_waits
+                if verdict.is_observe_only and (self.max_steps <= 0 or observe_steps < self.max_observe_steps):
                     observe_steps += 1
                     self.stats["observe_steps"] += 1
                 else:
@@ -6887,6 +6998,7 @@ class QwenDirectLiveAgent:
                 await self._emit_reply(msg, text_input=text_input, kind="question", options=["继续"])
 
         finally:
+            await self._release_held_keys()
             self.context.steering = prev_steering
             is_steering_barge = (
                 self._cancel_event.is_set()
@@ -7755,11 +7867,16 @@ class QwenDirectLiveAgent:
             elapsed_ms = max(0.0, (time.monotonic() - frame_ts) * 1000.0)
             rem = max(0.0, requested_ms - elapsed_ms)
             if rem > 0:
+                started = time.monotonic()
+                if self._current_consecutive_waits >= 2:
+                    # Repeated waits on animated/video screens must not cut short immediately
+                    # on every ambient frame diff; honor the requested sleep bounded by cancel.
+                    await self._sleep_cancelable(min(rem, 5000.0) / 1000.0)
+                    return f"waited({(time.monotonic() - started) * 1000:.0f}ms,paced)", "observe"
                 latest = self._latest_frame
                 newer = None
                 if latest is not None and latest.seq > raw_frame.seq and self.s.frame_hold(latest) is None:
                     newer = latest
-                started = time.monotonic()
                 reason = await self.diff_detector.wait_for_change(raw_frame, rem, newer)
                 if reason:
                     return f"waited({(time.monotonic() - started) * 1000:.0f}ms,{reason})", "observe"
@@ -7972,6 +8089,16 @@ class QwenDirectLiveAgent:
                         self._replay_lock.clear_unconfirmed()
                         return step.error, "observe"
                     return step.error, "failed"
+                if parsed.verb == "release":
+                    rel_key = str(parsed.args.get("key", ""))
+                    if rel_key in self._held_keys:
+                        self._held_keys.remove(rel_key)
+                    return "released", "continue"
+                if parsed.verb == "hold":
+                    held_key = str(parsed.args.get("key", ""))
+                    if held_key and held_key not in self._held_keys:
+                        self._held_keys.append(held_key)
+                    return "held", "continue"
                 if parsed.verb not in MUTATING:
                     return "dispatched", "continue"
                 if parsed.verb == "copy" and step.clipboard_verified:

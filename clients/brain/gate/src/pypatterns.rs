@@ -4,15 +4,17 @@
 pub const DENY_TEXT: &str = r#"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|\brm\s+(?:(?:-(?![A-Za-z]*r)[A-Za-z]+|--(?!recursive\b)[A-Za-z][A-Za-z-]*)\s+)*+(?:-[A-Za-z]*r[A-Za-z]*|--recursive)\s+(?:(?:-(?![A-Za-z]*f)[A-Za-z]+|--(?!force\b)[A-Za-z][A-Za-z-]*)\s+)*+(?:-[A-Za-z]*f[A-Za-z]*|--force)\b|\brm\s+(?:(?:-(?![A-Za-z]*f)[A-Za-z]+|--(?!force\b)[A-Za-z][A-Za-z-]*)\s+)*+(?:-[A-Za-z]*f[A-Za-z]*|--force)\s+(?:(?:-(?![A-Za-z]*r)[A-Za-z]+|--(?!recursive\b)[A-Za-z][A-Za-z-]*)\s+)*+(?:-[A-Za-z]*r[A-Za-z]*|--recursive)\b|\b(?:curl|wget)\b(?:(?!\b(?:curl|wget)\b)[^\r\n])*?(?:(?<!\|)(?<!\|\s)\|(?!\|)&?|>\()\s*+(?:[({]\s*+)*+(?:(?:(?:[^\s|;&()<>`]*/)?(?:env|command|exec|nohup|xargs|busybox|nice|setsid|time|stdbuf|timeout|sudo|doas|caffeinate|unbuffer|arch|ionice|chrt|flock)\b[^|;&()\r\n]*?\s)?(?:(?:[^\s|;&()<>`]*/)?(?:(?:ba|z|da|k|a|c|tc|mk|ya)?sh|fish)\b|[\"']?\$\{?SHELL\b|(?:source|\.)\s++(?:/dev/stdin|/dev/fd/0|/proc/self/fd/0|-)(?=\s|$|[;&|)])|\"[^\"\r\n]*/(?:(?:ba|z|da|k|a|c|tc|mk|ya)?sh|fish)\b\"|'[^'\r\n]*/(?:(?:ba|z|da|k|a|c|tc|mk|ya)?sh|fish)\b'|(?:`|\$\()[^`)|;&\r\n]*?\b(?:(?:ba|z|da|k|a|c|tc|mk|ya)?sh|fish)\b)|(?:(?:[^\s|;&()<>`]*/)?(?:env|command|exec|nohup|xargs|busybox|nice|setsid|time|stdbuf|timeout|sudo|doas|caffeinate|unbuffer|arch|ionice|chrt|flock)\b(?:\s++(?:-[^\s]++|[0-9.]++|(?!-)[^\s/|;&()]*+/[^\s]*+))*\s++)?(?:[^\s|;&()<>`]*/)?[\w.-]*+(?:[?*]|\[[^\]\s/]++\])[\w.?*\[\]-]*+(?=\s|$|[;&|)]))|(?:\b(?:(?:ba|z|da|k|a|c|tc|mk|ya)?sh|fish)\b|\beval\b|\bsource\b|(?:^|(?<=[\s;&|(]))\.(?=\s))(?:(?!(?:\$\(|<\(|(?<![\w\]])=\(|`)|(?:\b(?:(?:ba|z|da|k|a|c|tc|mk|ya)?sh|fish)\b|\beval\b|\bsource\b|(?:^|(?<=[\s;&|(]))\.(?=\s)))[^;&|\r\n]|(?:\$\(|<\(|(?<![\w\]])=\()[^)]*+\)|`[^`]*+`)*?(?:\$\(|<\(|(?<![\w\]])=\(|`)[^)`]*?\b(?:curl|wget)\b|\b(?:curl|wget)\b\s++[^|\s](?:(?!\b(?:curl|wget)\b)[^\r\n])*?(?:(?<!\|)(?<!\|\s)\|(?!\|)&?|>\()\s*+(?:[({]\s*+)*+(?:(?:[^\s|;&()<>`]*/)?(?:env|command|exec|nohup|xargs|busybox|nice|setsid|time|stdbuf|timeout|sudo|doas|caffeinate|unbuffer|arch|ionice|chrt|flock)\b[^|;&()\r\n]*?\s)?(?:[^\s|;&()<>`]*/)?(?:(?:python[0-9.]*|perl[0-9.]*|ruby|node(?:js)?|php[0-9.]*|osascript)\b(?:\s++(?:-(?![a-z0-9]*[cemrp])[a-z0-9]++|--(?!eval|print|command)[\w-]++))*+(?:(?:\s++--)?\s++(?:-|/dev/stdin|/dev/fd/0|/proc/self/fd/0)(?=\s|$|[;&|)])|(?=\s*+(?:[;&|)#\r\n]|[0-9]*+>(?!=)|$)))|(?:pwsh|powershell)(?:\.exe)?\b(?:\s++-(?!(?:c|command|commandwithargs|cwa|e|ec|encodedcommand|f|file)\b)\w++(?:\s++(?!-)[^\s;&|()<>]++)?)*+(?:\s++(?:-(?:c|command|f|file)\s++)?(?:-|/dev/stdin|/dev/fd/0|/proc/self/fd/0)(?=\s|$|[;&|)])|(?=\s*+(?:[;&|)#\r\n]|[0-9]*+>(?!=)|$))))|(?<!-)\b(?:(?:python[0-9.]*|perl[0-9.]*|ruby|node(?:js)?|php[0-9.]*|osascript)\b|(?:pwsh|powershell)(?:\.exe)?\b)(?:\s++-[\w-]++)*+(?:\s++-(?=\s))?(?:\s*+(?:<<<|<)\s*+|\s++)[\"']?(?:\$\(|<\(|(?<![\w\]])=\(|`)[^)`]*?\b(?:curl|wget)\b|\bdiskutil\s+erase|csrutil\s+disable)"#;
 
 /// `freefall.safety.gate.WINDOWS_DENY_TEXT`, as written (re.I | re.X).
-pub const WINDOWS_DENY_TEXT: &str = r#"(?:(?:^|[;&|({'\r\n"]|(?:(?:\b(?:cmd|powershell|pwsh)(?:\.exe)?|%comspec%|\$env:comspec\b|\$\{env:comspec\})\"?(?:(?:[\s'",@(]*+(?:-(?:ep|ex\w*+|w\w*+|v\w*+|o\w*+|if|inp\w*+|psc\w*+|config\w*+|custom\w*+|settings\w*+)\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s;&|()<>"']*+)|[/-](?!(?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|format|sc|reg|vssadmin|wmic)(?:\.exe|\.com)?\b)[\w:]++))++\s*+|(?:[\s'",@(]*+[/-][\w:]++)++\s++|\s++)))(?:\s|[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f])*+(?:(?:start-process|saps|start)\b(?:\s++(?:[-/](?:verb|wi\w*+|wo\w*+|cr\w*+|red\w*+|d)\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s]*+)|[-/][\w:]++|"[^"\r\n]*+"))*+\s++['"]?)?|(?:@|=\s*+|\b(?:do|call|else)\s++|\bif\s[^;&|\r\n]{0,256}?\s)(?:start-process|saps|start)\b(?:\s++(?:[-/](?:verb|wi\w*+|wo\w*+|cr\w*+|red\w*+|d)\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s]*+)|[-/][\w:]++|"[^"\r\n]*+"))*+\s++['"]?)
+pub const WINDOWS_DENY_TEXT: &str = r#"(?:(?:^|[;&|({'\r\n"]|(?:(?:\b(?:cmd|powershell|pwsh)(?:\.exe)?|%comspec%|\$env:comspec\b|\$\{env:comspec\})\"?(?:(?:[\s'",@(]*+(?:-(?:ep|ex\w*+|w\w*+|v\w*+|o\w*+|if|inp\w*+|psc\w*+|config\w*+|custom\w*+|settings\w*+)\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s;&|()<>"']*+)|[/-](?!(?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta|certutil|bitsadmin|format|sc|reg|vssadmin|wmic)(?:\.exe|\.com)?\b)[\w:]++))++\s*+|(?:[\s'",@(]*+[/-][\w:]++)++\s++|\s++)))(?:\s|[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f])*+(?:(?:start-process|saps|start)\b(?:\s++(?:[-/](?:verb|wi\w*+|wo\w*+|cr\w*+|red\w*+|d)\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s]*+)|[-/][\w:]++|"[^"\r\n]*+"))*+\s++['"]?)?|(?:@|=\s*+|\b(?:do|call|else)\s++|\bif\s[^;&|\r\n]{0,256}?\s)(?:start-process|saps|start)\b(?:\s++(?:[-/](?:verb|wi\w*+|wo\w*+|cr\w*+|red\w*+|d)\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s]*+)|[-/][\w:]++|"[^"\r\n]*+"))*+\s++['"]?)
         @?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;"']|$)
           | (?:invoke-expression|iex)\s*+\(
           | \[scriptblock\]::create\s*+\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -76,9 +78,11 @@ pub const WINDOWS_DENY_COMMAND: &str = r#"(?:^|[;&|({'\r\n"]|\b(?:cmd|powershell
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;&"']|,(?=[a-z]:|[\\/.%"'])|$)
           | (?:invoke-expression|iex)\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -89,9 +93,11 @@ pub const WINDOWS_DENY_COMMAND: &str = r#"(?:^|[;&|({'\r\n"]|\b(?:cmd|powershell
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;&"']|,(?=[a-z]:|[\\/.%"'])|$)
           | (?:invoke-expression|iex)\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -108,9 +114,11 @@ pub const WINDOWS_DENY_LAUNCH: &str = r#"(?:\bcmd(?:\.exe)?|%comspec%|\$\{?env:c
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;&"']|,(?=[a-z]:|[\\/.%"'])|$)
           | (?:invoke-expression|iex)\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -125,9 +133,11 @@ pub const WINDOWS_DENY_LAUNCH: &str = r#"(?:\bcmd(?:\.exe)?|%comspec%|\$\{?env:c
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;&"']|,(?=[a-z]:|[\\/.%"'])|$)
           | (?:invoke-expression|iex)\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -142,9 +152,11 @@ pub const WINDOWS_DENY_LAUNCH: &str = r#"(?:\bcmd(?:\.exe)?|%comspec%|\$\{?env:c
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;&"']|,(?=[a-z]:|[\\/.%"'])|$)
           | (?:invoke-expression|iex)\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -159,9 +171,11 @@ pub const WINDOWS_DENY_LAUNCH: &str = r#"(?:\bcmd(?:\.exe)?|%comspec%|\$\{?env:c
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;&"']|,(?=[a-z]:|[\\/.%"'])|$)
           | (?:invoke-expression|iex)\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -176,9 +190,11 @@ pub const WINDOWS_DENY_LAUNCH: &str = r#"(?:\bcmd(?:\.exe)?|%comspec%|\$\{?env:c
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;&"']|,(?=[a-z]:|[\\/.%"'])|$)
           | (?:invoke-expression|iex)\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -194,9 +210,11 @@ pub const WINDOWS_DENY_LAUNCH: &str = r#"(?:\bcmd(?:\.exe)?|%comspec%|\$\{?env:c
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;&"']|,(?=[a-z]:|[\\/.%"'])|$)
           | (?:invoke-expression|iex)\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -216,7 +234,7 @@ pub const PS_STRING: &str = r#"(?:'([\w./-]*+)'|"([\w./-]*+)")"#;
 /// `freefall.safety.gate.WIN_COMMAND_WORD` (re.I): a command word or an
 /// encoded-command switch, without which neither WINDOWS_DENY_COMMAND nor
 /// WINDOWS_DENY_LAUNCH runs on a reading.
-pub const WIN_COMMAND_WORD: &str = r#"del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|format|sc|reg|vssadmin|[-/–—―]e"#;
+pub const WIN_COMMAND_WORD: &str = r#"del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta|certutil|bitsadmin|format|sc|reg|vssadmin|[-/–—―]e"#;
 
 /// `freefall.safety.gate.WIN_SHELL_WORD` (re.I): a shell word, without
 /// which WINDOWS_DENY_LAUNCH is not run on a reading.

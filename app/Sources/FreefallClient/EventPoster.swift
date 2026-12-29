@@ -208,6 +208,11 @@ public final class CGEventPoster: EventPoster {
                 if e.kind == .mouseDown || e.kind == .mouseUp {
                     event.setIntegerValueField(.mouseEventClickState, value: Int64(e.clickState))
                 }
+                if e.kind == .mouseDrag {
+                    let prev = currentPoint(target)
+                    event.setIntegerValueField(.mouseEventDeltaX, value: Int64((point.x - prev.x).rounded()))
+                    event.setIntegerValueField(.mouseEventDeltaY, value: Int64((point.y - prev.y).rounded()))
+                }
                 tag(event, flags: e.flags)
                 ev = event
             }

@@ -39,6 +39,10 @@
 <h3>操作模式</h3><div class="prefCard"><div class="segments" id="modes"></div><p id="hint"></p>
 <label>执行速度<span>稳妥　<input type="range" min="0" max="2" id="pace">　快速</span></label>
 <p>稳妥模式会在每一步后等待画面稳定。</p>
+<div id="taskTokenLimitSection">
+<label>单次任务上限<select id="taskTokenLimit"><option value="0">无限制（默认）</option><option value="1000000">100 万 Token</option><option value="2000000">200 万 Token</option><option value="5000000">500 万 Token</option></select></label>
+<p id="taskTokenLimitHint">默认无限制（不设固定步数、时长或总 Token 截断，仅在检测到重复死循环时自动暂停）；若需控制单次总消耗，可设累计 Token 上限，达到后保存进度并暂停，说「继续」即可接着执行。</p>
+</div>
 </div>
 <div id="uiLanguageSection">
 <h3>界面语言</h3><div class="prefCard">

@@ -1000,6 +1000,9 @@ def _format_remapped_raw(verb: str, args: dict[str, Any], original_raw: str) -> 
         return f"{verb} {args['x']} {args['y']}"
     if verb == "scroll" and all(k in args for k in ("x", "y", "dx", "dy")):
         return f"scroll {args['x']} {args['y']} {args['dx']} {args['dy']}"
+    if verb == "drag" and isinstance(args.get("points"), list) and len(args["points"]) >= 2:
+        flat = " ".join(f"{px} {py}" for px, py in args["points"])
+        return f"drag {flat}".strip()
     if verb in ("drag", "draw_line") and all(k in args for k in ("x1", "y1", "x2", "y2")):
         return f"{verb} {args['x1']} {args['y1']} {args['x2']} {args['y2']}"
     if verb == "draw_arrow" and all(k in args for k in ("x1", "y1", "x2", "y2")):
@@ -1056,6 +1059,13 @@ def remap_dsl_command_from_crop_region(
             args["x"], args["y"] = gx, gy
             return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
         return cmd
+
+    if verb == "drag" and isinstance(args.get("points"), list) and len(args["points"]) >= 2:
+        pts = [list(map_crop_region_norm_to_global_norm(px, py, crop_region)) for px, py in args["points"]]
+        args["points"] = pts
+        args["x1"], args["y1"] = pts[0][0], pts[0][1]
+        args["x2"], args["y2"] = pts[-1][0], pts[-1][1]
+        return replace(cmd, args=args, raw=_format_remapped_raw(verb, args, cmd.raw))
 
     if verb in ("drag", "draw_arrow", "draw_line"):
         if all(k in args for k in ("x1", "y1", "x2", "y2")):

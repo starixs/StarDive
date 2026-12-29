@@ -427,7 +427,8 @@ def test_direct_note_does_not_promise_durable_save_while_sqlite_is_locked(tmp_pa
             assert agent.stats["write_failures"] > 1
             assert agent.stats["last_error"] == "write_err:OperationalError"
             texts = [m["data"]["text"] for m in ws.messages if m["type"] == "live.transcript"]
-            assert texts.count("本次会话的历史记录未能完整保存。") == 1
+            assert "本次会话的历史记录未能完整保存。" not in texts
+            assert texts == ["ok"]
             blocker.rollback()
             ctx.queue_note("beta")
             await agent._write_queue.join()
