@@ -21,13 +21,10 @@ import Testing
 @MainActor
 @Test func SettingsNavigationShowsOnlyTheSelectedSharingScope() {
     let state = onboardingState()
-    state.captureMode = .app
-    state.privateApp = "  "
-    #expect(state.sharingScope == tr("请选择要共享的应用", "Choose an app to share"))
-    state.privateApp = "Notes"
-    #expect(state.sharingScope == tr("仅共享「Notes」", "Share only Notes"))
-    state.captureMode = .screen
-    #expect(state.sharingScope == tr("整个屏幕", "Entire screen"))
+    state.sharedDisplayID = nil
+    #expect(state.sharingScope == tr("共享一个屏幕（开始共享时鼠标所在屏幕）", "Share one screen (pointer screen at start)"))
+    state.sharedDisplayID = 777_777
+    #expect(state.sharingScope == tr("共享一个屏幕（显示器 777777）", "Share one screen (Display 777777)"))
 }
 
 @MainActor
@@ -78,20 +75,4 @@ import Testing
     state.letModelSeeFreefall = false
     #expect(state.session == nil)
     #expect(state.needsDisclosure)
-}
-
-@MainActor
-@Test func modelVisibilityKeepsTheSingleAppSession() {
-    let state = onboardingState()
-    state.quietSessions = true
-    state.captureMode = .app
-    state.privateApp = "FixtureApp"
-    var config = SessionConfig()
-    config.captureMode = .app
-    config.targetApp = state.privateApp
-    let original = ClientSession(config: config)
-    state.session = original
-    state.letModelSeeFreefall = true
-    #expect(state.session === original)
-    #expect(!original.config.capture.includeOwnWindows)
 }

@@ -52,7 +52,6 @@ def test_application_name_only():
     [
         "drive",
         "background",
-        "private",
         "local",
         "windows",
         "linux",
@@ -82,8 +81,6 @@ def test_open_wire(case, monkeypatch):
         if case == "background":
             s.mode = case
             s.modes.add(case)
-        if case == "private":
-            s.capture_mode, s.target_app = "app", "org.test.Other"
         if case == "local":
             s.local = True
         peer.answers = iter(["open Quartz Finch\nclick 900 900\ndone stale", "click 500 500", "done checked"])
@@ -219,7 +216,6 @@ def test_open_wire(case, monkeypatch):
         "frozen",
         "not_found_fallback",
         "background_denied",
-        "private_denied",
         "non_desktop_denied",
     ],
 )
@@ -243,8 +239,6 @@ def test_windows_desktop_open_wire(case, monkeypatch):
         if case == "background_denied":
             s.mode = "background"
             s.modes.add("background")
-        if case == "private_denied":
-            s.capture_mode, s.target_app = "app", "Other.exe"
 
         if case == "not_found_fallback":
             peer.answers = iter(["open Douyin", "click 500 500", "done fallback"])

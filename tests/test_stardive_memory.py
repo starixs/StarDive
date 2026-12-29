@@ -446,8 +446,7 @@ def test_shared_scope_isolation_owner_boundary_overlapping_blobs_and_keychain_mi
             Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS(h1)
         )
         s_a.owner = True
-        s_a.capture_mode = "app"
-        s_a.target_app = "AppA"
+        s_a.display = 1
         s_a.set_memory("Stated preferences: 中文")
         a = QwenDirectLiveAgent(s_a, adapter=_StubAdapter(["done ok\n"]), db_path=db_path, idle_disconnect_s=None)
         await a.start()
@@ -460,8 +459,7 @@ def test_shared_scope_isolation_owner_boundary_overlapping_blobs_and_keychain_mi
             Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS(h2)
         )
         s_b.owner = True
-        s_b.capture_mode = "app"
-        s_b.target_app = "AppB"
+        s_b.display = 2
         s_b.set_memory("Stated preferences: 中文")
         b = QwenDirectLiveAgent(s_b, adapter=_StubAdapter(["done ok\n"]), db_path=db_path, idle_disconnect_s=None)
         await b.start()

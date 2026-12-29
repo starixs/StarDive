@@ -9,6 +9,7 @@ import re
 import stat
 import struct
 import sys
+import threading
 import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -156,11 +157,33 @@ class MemoryProfileBackend:
         self.data = None
 
 
+_DEFAULT_KEYCHAIN_ACCOUNT = "owner-cam-v1"
+
+
+def normalize_speaker_mic_uid(mic_uid: str | None) -> str:
+    """Normalize a microphone UID for per-device voiceprint isolation."""
+    cleaned = (mic_uid or "").strip()
+    if not cleaned or cleaned == "default":
+        return ""
+    return cleaned
+
+
+def speaker_account_for_mic(mic_uid: str | None) -> str:
+    """Return the Keychain account name scoped to one microphone (or legacy default)."""
+    cleaned = normalize_speaker_mic_uid(mic_uid)
+    if not cleaned:
+        return _DEFAULT_KEYCHAIN_ACCOUNT
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:24]
+    return f"owner-v1-{digest}"
+
+
 class KeychainProfileBackend:
     service = "com.starixs.StarDive.speaker-profile"
-    account = "owner-cam-v1"
+    account = _DEFAULT_KEYCHAIN_ACCOUNT
 
-    def __init__(self):
+    def __init__(self, *, mic_uid: str | None = None):
+        self.mic_uid = normalize_speaker_mic_uid(mic_uid)
+        self.account = speaker_account_for_mic(self.mic_uid)
         self._sec = ct.CDLL("/System/Library/Frameworks/Security.framework/Security")
         self._cf = ct.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
 
@@ -367,8 +390,14 @@ class DpapiProfileBackend:
 class SpeakerProfileStore:
     """Share one instance per gateway so replacement revokes outstanding references."""
 
-    def __init__(self, backend: SecretStoreBackend | None = None):
-        self._backend = backend if backend is not None else KeychainProfileBackend()
+    def __init__(self, backend: SecretStoreBackend | None = None, *, mic_uid: str | None = None):
+        self.mic_uid = normalize_speaker_mic_uid(mic_uid)
+        if backend is not None:
+            self._backend = backend
+        elif self.mic_uid:
+            self._backend = KeychainProfileBackend(mic_uid=self.mic_uid)
+        else:
+            self._backend = KeychainProfileBackend()
         self._current: SpeakerProfileRecord | None = None
 
     def _clear(self):
@@ -436,10 +465,56 @@ class SpeakerProfileStore:
 MacSpeakerProfileStore = SpeakerProfileStore
 
 
+class SessionSpeaker:
+    """A single call's first usable speaker, never backed by the profile store."""
+
+    def __init__(self):
+        self._mutex = threading.Lock()
+        self._vector = None
+        self.closed = False
+
+    def ready(self):
+        with self._mutex:
+            return self._vector is not None
+
+    def score(self, vector, voiced_seconds: float):
+        from freefall.audio.speaker_embedding import MODEL_SHA256, cosine_similarity
+
+        with self._mutex:
+            if self.closed:
+                raise ValueError("call ended")
+            if self._vector is None:
+                if voiced_seconds < 0.85:
+                    raise ValueError("insufficient speech for session lock")
+                if not SpeakerProfileRecord(1, MODEL_SHA256, True, vector).valid():
+                    raise ValueError("invalid speaker vector")
+                self._vector = vector.copy()
+                return 1.0
+            return cosine_similarity(self._vector, vector)
+
+    def close(self):
+        with self._mutex:
+            self.closed = True
+            if self._vector is not None:
+                self._vector.fill(0)
+                self._vector = None
+
+
 class WindowsVoiceFilter:
     """Strict FireRedVAD + optional ERes2NetV2 owner check for 24 kHz mono PCM16 clips."""
 
-    def __init__(self, *, profile: SpeakerProfileRecord | None = None, encoder=None, detector=None):
+    def __init__(
+        self,
+        *,
+        profile: SpeakerProfileRecord | None = None,
+        encoder=None,
+        detector=None,
+        session_speaker=None,
+        gate_profile=None,
+    ):
+        self.session_speaker = session_speaker
+        self.gate_profile = gate_profile
+        self._process_lock = threading.Lock()
         self._profile = profile
         self._encoder = encoder
         self._detector = detector
@@ -457,6 +532,10 @@ class WindowsVoiceFilter:
         return self._detector
 
     def process(self, pcm24k: bytes) -> bytes:
+        with self._process_lock:
+            return self._process(pcm24k)
+
+    def _process(self, pcm24k: bytes) -> bytes:
         if not pcm24k or len(pcm24k) % 2:
             return b""
         from freefall.audio.speaker_embedding import SpeakerEncoder, cosine_similarity, default_threshold
@@ -468,12 +547,28 @@ class WindowsVoiceFilter:
         det = self._get_detector()
         det.reset()
         voiced_frames = 0
+        from freefall.audio.mic_calibration import pcm_rms
+
+        gate = self.gate_profile
         for off in range(0, len(pcm16k) - 639, 640):
-            if det.feed(pcm16k[off : off + 640]) >= 0.5:
+            frame = pcm16k[off : off + 640]
+            if det.feed(frame) >= (gate.vad_threshold if gate else 0.5) and (
+                not gate or pcm_rms(frame) >= (gate.hold_min_rms if voiced_frames else gate.min_rms)
+            ):
                 voiced_frames += 1
         if voiced_frames < 3:
             return b""
-        if self._profile is not None and self._profile.enabled:
+        if self.session_speaker is not None:
+            minimum = 0.35 if self.session_speaker.ready() else 0.85
+            if voiced_frames * 0.02 < minimum:
+                return b""
+            vec = self._encoder.extract_16k(pcm16k, minimum_s=minimum)
+            try:
+                if vec is None or self.session_speaker.score(vec, voiced_frames * 0.02) < default_threshold():
+                    return b""
+            except ValueError:
+                return b""
+        elif self._profile is not None and self._profile.enabled:
             if self._encoder is None:
                 self._encoder = SpeakerEncoder()
             vec = self._encoder.extract_16k(pcm16k, minimum_s=0.35)

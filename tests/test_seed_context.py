@@ -64,10 +64,8 @@ def test_inspect_chinese_and_layout(client):
     assert "drive" in session_context(s) and "PRIVATE" not in session_context(s)
 
 
-def test_private_crop_and_unsafe_fields(client):
+def test_unsafe_fields_are_stripped(client):
     s, reply = client
-    s.capture_mode, s.target_app = "app", "画板"
-    s.ring.newest().meta["region"] = [-1500, 50, 800, 400]
     reply["elements"] = [
         dict(BUTTON, dialog="PRIVATE", ancestor="PRIVATE", value="PRIVATE", help="PRIVATE", id="PRIVATE"),
         dict(BUTTON, role="AXSearchField", placeholder="搜索", value="PRIVATE", title="PRIVATE"),
@@ -94,16 +92,14 @@ def test_private_crop_and_unsafe_fields(client):
         dict(BUTTON, title="令牌 abc"),
     ]
     result = asyncio.run(inspect_view(s, View()))
-    assert result["target_app"] == "画板" and result["cursor"] == dict(x=50, y=25)
+    assert result["cursor"] == dict(x=50, y=25)
     assert [c["name"] for c in result["controls"]] == ["保存文件", "搜索"]
-    assert all(k not in str(result) for k in ("PRIVATE", "Other"))
-    s.state["pointer"]["x"] = -1000
+    assert "PRIVATE" not in str(result)
+    s.state["pointer"]["x"] = -9999
     assert "cursor" not in asyncio.run(inspect_view(s, View()))
-    s.target_app = None
-    assert asyncio.run(inspect_view(s, View())) == {"error": "stale_view"}
 
 
-@pytest.mark.parametrize("change", ["switch", "hold", "target", "size", "metadata", "stop"])
+@pytest.mark.parametrize("change", ["switch", "hold", "size", "metadata", "stop"])
 def test_reject_late_reply(client, change):
     s, reply = client
 
@@ -116,8 +112,6 @@ def test_reject_late_reply(client, change):
             s.note_frames_held("PRIVATE")
             s.note_frames_held(None)
             push(s).meta["hold_generation"] = 1
-        elif change == "target":
-            s.target_app = "Other"
         elif change == "metadata":
             push(s).meta.clear()
         elif change == "stop":

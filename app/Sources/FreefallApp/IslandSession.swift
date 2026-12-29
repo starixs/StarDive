@@ -183,7 +183,7 @@ final class IslandSession: ObservableObject {
             result = CGSize(width: max(IslandPhase.listening.size.width, 412), height: IslandPhase.listening.size.height)
         }
         if showsStarterRow {
-            result.width = max(result.width, 468)
+            result.width = max(result.width, SeedLanguage.chinese ? 468 : 524)
             result.height += 40
         }
         return result
@@ -416,7 +416,7 @@ final class IslandSession: ObservableObject {
 
     /// Unified voice toggle (Left Shift + Z or mic button):
     /// - idle/hidden -> summon island & open mic
-    /// - active voice -> mute mic only (keeps running task; discards unfinished idle audio)
+    /// - active voice -> mute mic only (keeps running task; flushes just-spoken idle StarDive speech via server gates)
     /// - muted -> unmute mic only (never interrupts or restarts a running task)
     func wakeOrToggleVoice() {
         if state.live || state.awaitingLiveStart {

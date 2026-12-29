@@ -96,6 +96,24 @@ pub struct BrainFingerprint {
 }
 
 impl BrainFingerprint {
+    /// Text requests have no audio settings. They may reuse a live Brain, but
+    /// the next call must still match its own device and speaker mode exactly.
+    fn can_serve(&self, requested: &Self) -> bool {
+        if self == requested {
+            return true;
+        }
+        if requested.extra_env.contains_key("STARDIVE_WINDOWS_MIC")
+            || requested.extra_env.contains_key("STARDIVE_SPEAKER")
+            || !self.extra_env.contains_key("STARDIVE_WINDOWS_MIC")
+        {
+            return false;
+        }
+        let mut text = self.clone();
+        text.extra_env.remove("STARDIVE_WINDOWS_MIC");
+        text.extra_env.remove("STARDIVE_SPEAKER");
+        &text == requested
+    }
+
     pub fn new(provider_spec: impl Into<String>, official: bool) -> Self {
         Self {
             host: "127.0.0.1".into(),
@@ -486,7 +504,7 @@ impl BrainManager {
 
         if let Some(running) = inner.running.as_mut() {
             let alive = matches!(running.child.try_wait(), Ok(None));
-            let same_fp = running.fingerprint == target_fp && inner.active_hotfix_epoch == inner.hotfix_epoch;
+            let same_fp = running.fingerprint.can_serve(&target_fp) && inner.active_hotfix_epoch == inner.hotfix_epoch;
             if alive && same_fp && tcp_listening(running.addr) {
                 return Ok(running.endpoint.clone());
             }
@@ -2282,6 +2300,25 @@ mod tests {
             Arc::new(probe_listener),
             hook,
         )
+    }
+
+    #[test]
+    fn only_text_can_ignore_live_microphone_settings() {
+        let text = BrainFingerprint::new("raixis:test", true);
+        let mut live = text.clone();
+        live.extra_env.insert("STARDIVE_WINDOWS_MIC".into(), "default".into());
+        live.extra_env.insert("STARDIVE_SPEAKER".into(), "session".into());
+        assert!(live.can_serve(&text));
+        assert!(!text.can_serve(&live));
+        let mut changed = live.clone();
+        changed.extra_env.insert("STARDIVE_SPEAKER".into(), "off".into());
+        assert!(!live.can_serve(&changed));
+        changed = live.clone();
+        changed.extra_env.insert("STARDIVE_WINDOWS_MIC".into(), "a".repeat(64));
+        assert!(!live.can_serve(&changed));
+        changed = text;
+        changed.provider_spec = "raixis:other".into();
+        assert!(!live.can_serve(&changed));
     }
 
     #[test]

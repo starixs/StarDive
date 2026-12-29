@@ -368,7 +368,7 @@ def test_late_reply_is_not_an_instruction_after_context_changes(session, monkeyp
             await s.call("set_mode", mode="background")
             assert not s.live
         elif during == "share":
-            s.target_app = "Different window"
+            s.display = 2
         elif during == "other_task":
             s.job = asyncio.create_task(asyncio.sleep(0))
             await s.job
@@ -944,20 +944,19 @@ def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, rece
 
 
 @pytest.mark.parametrize(
-    "request_text,mode,private,owner,expected",
+    "request_text,mode,owner,expected",
     [
-        ("打开计算器", "drive", False, True, "open"),
-        ("向下滚动", "drive", False, True, "scroll"),
-        ("打开飞书，查看未读消息", "drive", False, True, "planner"),
-        ("打开飞书", "background", False, True, "planner"),
-        ("打开飞书", "drive", True, True, "planner"),
-        ("打开飞书", "drive", False, False, "planner"),
-        ("open https://example.com", "drive", False, True, "planner"),
-        ('type "secret"', "drive", False, True, "planner"),
-        ("press enter", "drive", False, True, "planner"),
+        ("打开计算器", "drive", True, "open"),
+        ("向下滚动", "drive", True, "scroll"),
+        ("打开飞书，查看未读消息", "drive", True, "planner"),
+        ("打开飞书", "background", True, "planner"),
+        ("打开飞书", "drive", False, "planner"),
+        ("open https://example.com", "drive", True, "planner"),
+        ('type "secret"', "drive", True, "planner"),
+        ("press enter", "drive", True, "planner"),
     ],
 )
-def test_windows_live_route(session, monkeypatch, request_text, mode, private, owner, expected):
+def test_windows_live_route(session, monkeypatch, request_text, mode, owner, expected):
     from freefall.config import RAIXIS_SEED
 
     class Planner(Exception):
@@ -973,8 +972,6 @@ def test_windows_live_route(session, monkeypatch, request_text, mode, private, o
         s.desktop = SimpleNamespace()
         s.owner_proof = "verified"
         s.capabilities.add("input.open_app")
-        if private:
-            s.target_app, s.capture_mode = "Sample", "app"
         live = s.live = ark.ArkConversation(s, RAIXIS_SEED, verified_logged_in=True)
         monkeypatch.setattr(s, "_require_key_async", planning)
         monkeypatch.setattr(s, "start_instant", lambda text, intent, *args, **kwargs: intent.kind)
@@ -1017,13 +1014,13 @@ def test_windows_preview_rechecks_the_utterance_scope(session, change, expected)
         async def filtered(pcm):
             calls.append("filter")
             if change == "filtered":
-                s.target_app = "Other"
+                s.display = 2
             return pcm
 
         async def draft(pcm, rate):
             calls.append("local")
             if change == "decoded":
-                s.target_app = "Other"
+                s.display = 2
             return "本机草稿"
 
         s.desktop = SimpleNamespace(send=stage)
@@ -1033,10 +1030,10 @@ def test_windows_preview_rechecks_the_utterance_scope(session, change, expected)
         try:
             microphone(s, WORD)
             if change == "before_queue":
-                s.target_app = "Other"
+                s.display = 2
             microphone(s, SILENCE[: 960 * 2 * 8])
             if change == "queued":
-                s.target_app = "Other"
+                s.display = 2
             if change == "discard":
                 live._discard_audio(gap=True)
             if live._preview is not None:

@@ -175,15 +175,13 @@ def test_native_live_loopback(desktop, monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("reason", ["planner", "local", "private", "unapproved", "key"])
+@pytest.mark.parametrize("reason", ["planner", "local", "unapproved", "key"])
 def test_native_live_refusal(desktop, monkeypatch, reason):
     s, messages, _ = desktop
     if reason == "planner":
         s.cfg.provider = "fake"
     elif reason == "local":
         s.cfg.stt = "whisper-local"
-    elif reason == "private":
-        s.capture_mode = "app"
     elif reason == "unapproved":
         s.owner = False
     else:

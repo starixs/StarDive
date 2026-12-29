@@ -186,6 +186,28 @@ pub fn is_shell_window(class: &str) -> bool {
 /// Window classes of a File Explorer folder window.
 pub const FOLDER_CLASSES: [&str; 2] = ["CabinetWClass", "ExploreWClass"];
 
+/// Visible normal top-level windows across processes in front-to-back Z-order
+/// for Funnel L1/L2 ROI window framing, excluding StarDive itself, shell/desktop
+/// chrome, floating tool windows, and tiny fragments (`< 64 DIP`).
+/// Store/UWP windows are attributed to their real app PID via [`owner`].
+pub fn visible_roi_windows(raws: &[RawWindow], self_pid: u32, dpi: u32) -> Vec<(u32, [f64; 4])> {
+    let min_edge = 64.0 * ((dpi.max(96) as f64) / 96.0);
+    raws.iter()
+        .filter(|w| w.on_screen() && !w.tool && !is_shell_window(&w.class))
+        .filter_map(|w| {
+            let (pid, _) = owner(w);
+            if pid == 0 || pid == self_pid {
+                return None;
+            }
+            let rect = w.rect();
+            if rect[2] < min_edge || rect[3] < min_edge {
+                return None;
+            }
+            Some((pid, rect))
+        })
+        .collect()
+}
+
 /// The windows UI Automation reads for a target, from its windows as
 /// (hwnd, class) in the order given. File Explorer owns the desktop and the
 /// taskbars too; reading those returns the desktop icons instead of the open
@@ -354,34 +376,6 @@ pub fn window_infos(raws: &[RawWindow], start_time: &dyn Fn(u32) -> Option<u64>)
             ))
         })
         .collect()
-}
-
-/// Count the windows selected for this frame, in paint order. A window
-/// can contribute several clips where the target's windows overlap.
-#[cfg(any(windows, test))]
-pub(crate) fn window_item_error(
-    live: &[isize],
-    failed: isize,
-    foreground: isize,
-    error: impl std::fmt::Display,
-) -> String {
-    let mut seen = std::collections::HashSet::new();
-    let mut position = None;
-    for &window in live {
-        if seen.insert(window) && window == failed {
-            position = Some(seen.len());
-        }
-    }
-    let foreground = match foreground {
-        0 => "unknown",
-        h if h == failed => "yes",
-        _ => "no",
-    };
-    let window = match position {
-        Some(i) => format!("target window {i} of {} for this frame, back to front", seen.len()),
-        None => "target window".into(),
-    };
-    format!("capture: window item: {error} ({window}, foreground just after failure={foreground})")
 }
 
 /// The target's windows to capture in Private mode, bottom first (paint
@@ -946,27 +940,6 @@ mod tests {
     }
 
     #[test]
-    fn window_item_failure_counts_windows_and_checks_the_exact_foreground_window() {
-        let clips = [301, 301, 514, 514, 818];
-        let error = "参数错误。 (0x80070057)";
-        // A different window of the same target still means "no".
-        for (foreground, status) in [(514, "yes"), (301, "no"), (0, "unknown")] {
-            assert_eq!(
-                window_item_error(&clips, 514, foreground, error),
-                format!(
-                    "capture: window item: {error} (target window 2 of 3 for this frame, back to front, \
-                     foreground just after failure={status})"
-                )
-            );
-        }
-        assert!(window_item_error(&[301, 301], 301, 0, error).contains("target window 1 of 1"));
-        assert_eq!(
-            window_item_error(&clips, 999, 0, error),
-            format!("capture: window item: {error} (target window, foreground just after failure=unknown)")
-        );
-    }
-
-    #[test]
     fn keys_go_to_the_focus_then_caret_then_active_window() {
         assert_eq!(first_window(&[7, 8, 9], 1), 7);
         assert_eq!(
@@ -1414,21 +1387,6 @@ pub fn private_proof_window(
     Some((hwnd, raw.bounds))
 }
 
-/// A detached IME status tool can appear when an edit gains focus. It must
-/// not expand the crop of a proven single business window. This narrows only
-/// the capture plan. Painting, occlusion and hit testing still see every HWND.
-#[cfg(any(windows, test))]
-pub(crate) fn bound_capture_windows(
-    mut raws: Vec<RawWindow>,
-    binding: TargetBinding,
-    start_time: &dyn Fn(u32) -> Option<u64>,
-) -> Vec<WindowInfo> {
-    if let Some((_, root)) = private_proof_window(&raws, binding, start_time) {
-        raws.retain(|w| w.pid != binding.pid || !is_ime_tool_overlay(w) || rects_overlap(w.bounds, root));
-    }
-    window_infos(&raws, start_time).into_iter().map(|(_, w)| w).collect()
-}
-
 /// The indicator explicitly identified by the desktop process launching this session.
 #[derive(Clone, Copy)]
 pub struct BoundInk {
@@ -1593,62 +1551,6 @@ mod ime_overlay_tests {
         let mut wrong_case = ime_only[0].clone();
         wrong_case.class = "sopy_status".into();
         assert!(!is_ime_tool_overlay(&wrong_case));
-    }
-
-    #[test]
-    fn bound_capture_keeps_the_root_stable_only_for_a_detached_ime_tool() {
-        let target = TargetBinding {
-            pid: 42,
-            start_time: 4200,
-        };
-        let start = |pid| Some(u64::from(pid) * 100);
-        let main = fixture_win(100, 42, "Editor", false, [4, 732, 1268, 1376]);
-        let ime = fixture_win(200, 42, "SoPY_Status", true, [2363, 1312, 2561, 1393]);
-        let plan = |raws| bound_capture_windows(raws, target, &start);
-        let root = plan(vec![main.clone()]);
-        assert_eq!(root.len(), 1);
-        for class in IME_TOOL_OVERLAY_CLASSES {
-            let aux = RawWindow {
-                class: class.into(),
-                ..ime.clone()
-            };
-            assert_eq!(plan(vec![aux, main.clone()]), root);
-        }
-        let overlapping = RawWindow {
-            bounds: [1267, 740, 1300, 880],
-            ..ime.clone()
-        };
-        let pair = vec![overlapping, main.clone()];
-        assert_eq!(
-            occluder_rects(&pair, main.hwnd, main.bounds),
-            Some(vec![[1267, 740, 1268, 880]])
-        );
-        let mut mixed = pair.clone();
-        mixed.push(fixture_win(300, 42, "MSCTFIME UI", true, ime.bounds));
-        let both = plan(pair);
-        assert_eq!(both.len(), 2);
-        assert_eq!(plan(mixed), both);
-        for other in [
-            RawWindow {
-                tool: false,
-                ..ime.clone()
-            },
-            RawWindow {
-                class: "Palette".into(),
-                ..ime.clone()
-            },
-            RawWindow { pid: 24, ..ime.clone() },
-        ] {
-            assert_eq!(plan(vec![other, main.clone()]).len(), 2);
-        }
-        let popup = fixture_win(300, 42, "Dialog", false, [300, 800, 500, 900]);
-        assert_eq!(plan(vec![ime.clone(), popup, main.clone()]).len(), 3);
-        assert_eq!(plan(vec![ime.clone()]).len(), 1);
-        let stale = TargetBinding {
-            start_time: 1,
-            ..target
-        };
-        assert_eq!(bound_capture_windows(vec![ime, main], stale, &start).len(), 2);
     }
 
     #[test]
@@ -2261,5 +2163,28 @@ mod placement_tests {
         popup.tool = true;
         popup.class = "OtherOverlay".into();
         assert!(!is_same_process_native_ink(42, Some(indicator), &popup, 98765, flags));
+    }
+
+    #[test]
+    fn visible_roi_windows_filters_self_shell_tool_cloaked_tiny_and_attributes_store_apps() {
+        let self_win = raw(1, 999, [100, 100, 500, 500]);
+        let mut shell = raw(2, 10, [0, 0, 1920, 1080]);
+        shell.class = "Progman".into();
+        let mut tool = raw(3, 20, [100, 100, 500, 500]);
+        tool.tool = true;
+        let mut cloaked = raw(4, 30, [100, 100, 500, 500]);
+        cloaked.cloaked = true;
+        let tiny = raw(5, 40, [100, 100, 150, 150]); // 50x50 < 64
+        let mut store_calc = raw(6, 500, [600, 200, 960, 740]);
+        store_calc.class = FRAME_HOST_CLASS.into();
+        store_calc.frame_host = true;
+        store_calc.hosted = vec![(CORE_WINDOW_CLASS.into(), 88, 61)];
+        let editor = raw(7, 77, [0, 0, 1920, 1080]);
+
+        let list = visible_roi_windows(&[self_win, shell, tool, cloaked, tiny, store_calc, editor], 999, 96);
+        assert_eq!(
+            list,
+            vec![(88, [600.0, 200.0, 360.0, 540.0]), (77, [0.0, 0.0, 1920.0, 1080.0]),]
+        );
     }
 }

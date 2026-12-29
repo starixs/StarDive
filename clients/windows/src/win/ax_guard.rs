@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::ax_guard::{AxReadOutcome, AxTargetSnapshot, QUERY_BUDGET_MS};
 use freefall_client_core::privacy::TargetBinding;
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Element,
@@ -20,6 +20,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_EditControlTypeId, UIA_HelpTextPropertyId, UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId,
     UIA_NamePropertyId, UIA_ProcessIdPropertyId, UIA_WindowControlTypeId,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow};
 
 enum ProbeReq {
     Point {
@@ -36,12 +37,20 @@ enum ProbeReq {
 }
 
 #[derive(Default)]
-pub struct WinRiskProbe(Option<SyncSender<ProbeReq>>);
+pub struct WinRiskProbe {
+    tx: Option<SyncSender<ProbeReq>>,
+    display_spec: Option<String>,
+}
 
 impl WinRiskProbe {
+    pub fn with_display(display_spec: Option<String>) -> Self {
+        Self { tx: None, display_spec }
+    }
+
     fn ensure_worker(&mut self) -> Option<&SyncSender<ProbeReq>> {
-        if self.0.is_none() {
+        if self.tx.is_none() {
             let (tx, rx) = mpsc::sync_channel::<ProbeReq>(1);
+            let display_spec = self.display_spec.clone();
             std::thread::Builder::new()
                 .name("risk-guard-uia".into())
                 .spawn(move || {
@@ -59,7 +68,14 @@ impl WinRiskProbe {
                                     let _ = reply.send(AxReadOutcome::TimedOut);
                                     continue;
                                 }
-                                let _ = reply.send(read_point(&uia, &cache, point, target, deadline));
+                                let _ = reply.send(read_point(
+                                    &uia,
+                                    &cache,
+                                    point,
+                                    target,
+                                    display_spec.as_deref(),
+                                    deadline,
+                                ));
                             }
                             ProbeReq::Focused {
                                 target,
@@ -70,15 +86,21 @@ impl WinRiskProbe {
                                     let _ = reply.send(AxReadOutcome::TimedOut);
                                     continue;
                                 }
-                                let _ = reply.send(read_focused(&uia, &cache, target, deadline));
+                                let _ = reply.send(read_focused(
+                                    &uia,
+                                    &cache,
+                                    target,
+                                    display_spec.as_deref(),
+                                    deadline,
+                                ));
                             }
                         }
                     }
                 })
                 .ok()?;
-            self.0 = Some(tx);
+            self.tx = Some(tx);
         }
-        self.0.as_ref()
+        self.tx.as_ref()
     }
 
     /// 50 ms bounded single-point UIA query under `(x, y)`.
@@ -163,8 +185,14 @@ fn read_point(
     cache: &IUIAutomationCacheRequest,
     point: POINT,
     target: Option<TargetBinding>,
+    display_spec: Option<&str>,
     deadline: Instant,
 ) -> AxReadOutcome {
+    if let Some(spec) = display_spec
+        && super::input::selected_monitor_for(HWND::default(), Some(point), Some(spec)).is_none()
+    {
+        return AxReadOutcome::Empty;
+    }
     let elem = match unsafe { uia.ElementFromPointBuildCache(point, cache) } {
         Ok(e) => e,
         Err(_) => {
@@ -182,8 +210,23 @@ fn read_focused(
     uia: &IUIAutomation,
     cache: &IUIAutomationCacheRequest,
     target: Option<TargetBinding>,
+    display_spec: Option<&str>,
     deadline: Instant,
 ) -> AxReadOutcome {
+    if let Some(spec) = display_spec {
+        // Strict single-screen isolation: never query UIA focus when the
+        // foreground window belongs to an unshared display.
+        // SAFETY: read-only foreground/root window queries.
+        let front = unsafe { GetForegroundWindow() };
+        if front.0.is_null() {
+            return AxReadOutcome::Empty;
+        }
+        let root = unsafe { GetAncestor(front, GA_ROOT) };
+        let window = if root.0.is_null() { front } else { root };
+        if super::input::selected_monitor_for(window, None, Some(spec)).is_none() {
+            return AxReadOutcome::Empty;
+        }
+    }
     let elem = match unsafe { uia.GetFocusedElementBuildCache(cache) } {
         Ok(e) => e,
         Err(_) => {

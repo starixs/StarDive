@@ -205,7 +205,7 @@ public enum DiagnosticReport {
 
     private static let agentTraceEnumValues: [String: Set<String>] = [
         "agent": ["stardive", "planner", "seed"],
-        "ev": ["session_start", "step", "tool", "turn_end", "session_end", "speaker_rejected"],
+        "ev": ["session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected", "voice_context"],
         "in": ["voice", "text", "wake", "routine", "other"],
         "mode": ["drive", "background", "other"],
         "capture": ["screen", "app", "other"],
@@ -222,14 +222,19 @@ public enum DiagnosticReport {
             "invalid_embedding", "borderline_deferred", "local_stop", "cancelled",
             "buffer_limit", "invalid_pcm", "other",
         ],
+        "context": ["independent", "continuation", "reference"],
+        "asr": ["final", "partial", "absent"],
+        "intent": ["missing_object", "target_conflict", "weak_audio", "extra_action"],
     ]
 
     private static let agentTraceIntKeys: Set<String> = [
         "turn", "step", "idx", "tiles", "roi", "downgraded", "wire_b", "zooms", "steps", "turns",
         "cruise", "inspect", "model_inspect", "auto_inspect", "hires_ok", "hires_miss",
         "cmds", "roi_blk", "barge", "ws_roll", "compactions",
-        "ttft_ms", "dur_ms", "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",
-        "code", "voiced_ms",
+        "fseq", "cap_send_ms", "frame_age_ms", "prep_ms", "submit_tok_ms", "ttft_ms",
+        "tok_ready_ms", "disp_ack_ms", "send_inj_ms", "cap_inj_ms", "dur_ms",
+        "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",
+        "code", "voiced_ms", "utterance_id",
     ]
 
     private static let agentTraceVerbs: Set<String> = [
@@ -247,7 +252,7 @@ public enum DiagnosticReport {
         "local_ax_guard_confirm", "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed",
         "rejected", "blocked_readonly", "open_not_found",
         "open_unavailable", "open_needs_location", "draw_failed", "frame_held",
-        "no_frame", "cancelled", "authority_blocked", "denied", "error", "none", "other",
+        "no_frame", "cancelled", "authority_blocked", "post_permission_denied", "denied", "error", "none", "other",
     ]
 
     private static let agentTraceCaps: Set<String> = [

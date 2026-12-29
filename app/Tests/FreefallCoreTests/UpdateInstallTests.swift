@@ -544,4 +544,156 @@ import Testing
         )
         try matchingInstaller.checkRollback(staged: prevStaged, runningApp: running, state: rollbackState)
     }
+
+    @Test func backupUsesNonAppExtensionAndAutoDeletesOnHealthyConfirmation() throws {
+        defer { cleanup() }
+        try Self.makeApp(at: running, version: "0.2.0", sig: "valid ABCDE12345")
+        let i = installer()
+        #expect(i.previousApp.pathExtension != "app")
+        #expect(i.previousApp.lastPathComponent == "StarDive-previous.backup")
+
+        let staged = try i.stage(dmg: try dmg(version: "0.3.0", sig: "valid ABCDE12345"), runningApp: running,
+                                 expectedVersion: "0.3.0", manifestTeamID: "ABCDE12345")
+        let state = try i.install(staged, runningApp: running)
+        #expect(state.previousPath == i.previousApp.path)
+        #expect(FileManager.default.fileExists(atPath: i.previousApp.path))
+        // No `.app` directory may linger in profile where LaunchServices could index it.
+        let profileItems = try FileManager.default.contentsOfDirectory(atPath: profile.path)
+        #expect(!profileItems.contains { $0.hasSuffix(".app") })
+
+        // Confirming the new brain removes the backup immediately and clears previousPath.
+        #expect(i.recordBrain(ok: true, version: "0.3.0") == .confirmed)
+        #expect(!FileManager.default.fileExists(atPath: i.previousApp.path))
+        let confirmed = try #require(i.load())
+        #expect(confirmed.healthy)
+        #expect(confirmed.previousPath.isEmpty)
+        #expect(i.rollbackVersion == nil)
+
+        // Attempting manual rollback after confirmed pruning reports a missing backup, not an untrusted path.
+        do {
+            try i.rollback(runningApp: running)
+            Issue.record("rollback succeeded after backup was pruned")
+        } catch let f as UpdateInstall.Failure {
+            #expect(f.message.contains(tr("本机已不存在上一版本备份", "no longer on this Mac")), "\(f.message)")
+        }
+    }
+
+    @Test func healthyConfirmationPersistsStateBeforeAsyncBackupPrunerRuns() throws {
+        defer { cleanup() }
+        try Self.makeApp(at: running, version: "0.2.0", sig: "valid ABCDE12345")
+        let i = installer()
+        var queued: [() -> Void] = []
+        i.backupPruner = { work in queued.append(work) }
+
+        let staged = try i.stage(dmg: try dmg(version: "0.3.0", sig: "valid ABCDE12345"), runningApp: running,
+                                 expectedVersion: "0.3.0", manifestTeamID: "ABCDE12345")
+        try i.install(staged, runningApp: running)
+        #expect(i.recordBrain(ok: true, version: "0.3.0") == .confirmed)
+        // Durable healthy flag is already persisted before deferred disk deletion runs.
+        #expect(i.load()?.healthy == true)
+        #expect(queued.count == 1)
+        #expect(FileManager.default.fileExists(atPath: i.previousApp.path))
+
+        queued[0]()
+        #expect(!FileManager.default.fileExists(atPath: i.previousApp.path))
+        #expect(i.load()?.previousPath == "")
+    }
+
+    @Test func legacyPreviousAppBackupStillRollsBackAndCleansUpWhenConfirmedHealthy() throws {
+        defer { cleanup() }
+        try Self.makeApp(at: running, version: "0.3.0", sig: "valid ABCDE12345")
+        let i = installer()
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+
+        // 1. Legacy <= 0.0.27 `StarDive-previous.app` backup still rolls back on two failures.
+        let legacyBackup = profile.appendingPathComponent("StarDive-previous.app")
+        try Self.makeApp(at: legacyBackup, version: "0.2.0", sig: "valid ABCDE12345")
+        var pending = UpdateInstall.State(fromVersion: "0.2.0", toVersion: "0.3.0",
+                                          appPath: running.path, previousPath: legacyBackup.path)
+        pending.brainFailures = UpdateInstall.failuresBeforeRollback
+        try i.save(pending)
+        #expect(i.rollbackVersion == "0.2.0")
+        try i.rollback(runningApp: running)
+        #expect(version(running) == "0.2.0")
+        #expect(!FileManager.default.fileExists(atPath: legacyBackup.path))
+
+        // 2. An already-healthy state from <= 0.0.27 with a leftover `StarDive-previous.app`
+        // is automatically pruned on the next launch.
+        try Self.makeApp(at: running, version: "0.3.0", sig: "valid ABCDE12345")
+        try Self.makeApp(at: legacyBackup, version: "0.2.0", sig: "valid ABCDE12345")
+        var alreadyHealthy = UpdateInstall.State(fromVersion: "0.2.0", toVersion: "0.3.0",
+                                                 appPath: running.path, previousPath: legacyBackup.path)
+        alreadyHealthy.healthy = true
+        try i.save(alreadyHealthy)
+        i.recordLaunch(version: "0.3.0")
+        #expect(!FileManager.default.fileExists(atPath: legacyBackup.path))
+        #expect(i.load()?.previousPath == "")
+    }
+
+    @Test func stageStripsQuarantineSafelyAndInstallDoesNotRestoreOldQuarantine() throws {
+        defer { cleanup() }
+        try Self.makeApp(at: running, version: "0.2.0", sig: "valid ABCDE12345")
+        let externalFile = root.appendingPathComponent("external-payload.bin")
+        try Data("payload".utf8).write(to: externalFile)
+
+        func setQuarantine(_ path: String, symlink: Bool = false) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            p.arguments = (symlink ? ["-sw"] : ["-w"]) + ["com.apple.quarantine", "0081;00000000;Safari;", path]
+            try p.run()
+            p.waitUntilExit()
+            try #require(p.terminationStatus == 0)
+        }
+        func hasQuarantine(_ path: String, symlink: Bool = false) -> Bool {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            p.arguments = (symlink ? ["-sp"] : ["-p"]) + ["com.apple.quarantine", path]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+            return p.terminationStatus == 0
+        }
+
+        // 1. An untrusted DMG containing a symlink to an external quarantined file must fail
+        // signature validation WITHOUT stripping quarantine from the external target.
+        try setQuarantine(externalFile.path)
+        let badImage = try dmg(version: "0.3.0", sig: "broken")
+        let badLink = badImage.appendingPathComponent("StarDive.app/Contents/Resources/escape")
+        try FileManager.default.createSymbolicLink(at: badLink, withDestinationURL: externalFile)
+        #expect(throws: UpdateInstall.Failure.self) {
+            _ = try installer().stage(dmg: badImage, runningApp: running,
+                                      expectedVersion: "0.3.0", manifestTeamID: "ABCDE12345")
+        }
+        #expect(hasQuarantine(externalFile.path))
+
+        // 2. A valid DMG clears quarantine from the staged bundle, executable, and internal
+        // symlinks without affecting any external target, and `install()` over a quarantined
+        // existing bundle must not copy quarantine back via `replaceItemAt`.
+        let image = try dmg(version: "0.3.0", sig: "valid ABCDE12345")
+        let srcApp = image.appendingPathComponent("StarDive.app")
+        let srcExe = srcApp.appendingPathComponent("Contents/MacOS/StarDive")
+        let internalLink = srcApp.appendingPathComponent("Contents/Resources/link")
+        try FileManager.default.createSymbolicLink(at: internalLink, withDestinationURL: externalFile)
+        try setQuarantine(running.path)
+        try setQuarantine(srcApp.path)
+        try setQuarantine(srcExe.path)
+        try setQuarantine(internalLink.path, symlink: true)
+        #expect(hasQuarantine(running.path))
+        #expect(hasQuarantine(srcApp.path))
+        #expect(hasQuarantine(srcExe.path))
+        #expect(hasQuarantine(internalLink.path, symlink: true))
+
+        let i = installer()
+        let staged = try i.stage(dmg: image, runningApp: running,
+                                 expectedVersion: "0.3.0", manifestTeamID: "ABCDE12345")
+        #expect(!hasQuarantine(staged.app.path))
+        #expect(!hasQuarantine(staged.app.appendingPathComponent("Contents/MacOS/StarDive").path))
+        #expect(!hasQuarantine(staged.app.appendingPathComponent("Contents/Resources/link").path, symlink: true))
+        #expect(hasQuarantine(externalFile.path))
+
+        try i.install(staged, runningApp: running)
+        #expect(version(running) == "0.3.0")
+        #expect(!hasQuarantine(running.path))
+    }
 }

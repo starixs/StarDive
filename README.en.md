@@ -8,7 +8,7 @@
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
-<p align="center"><a href="https://github.com/starixs/StarDive/releases"><img src="https://img.shields.io/badge/Release-v0.0.27-1D4ED8?style=flat-square&logo=github&logoColor=white&labelColor=18181B" alt="Release v0.0.27" /></a> <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D4ED8?style=flat-square&logo=apple&logoColor=white&labelColor=18181B" alt="macOS 14+ Apple Silicon" /> <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1D4ED8?style=flat-square&logo=windows11&logoColor=white&labelColor=18181B" alt="Windows 10/11 x64" /> <a href="NOTICE.md"><img src="https://img.shields.io/badge/License-PolyForm%20NC%20%2B%20MIT-0F766E?style=flat-square&logo=opensourceinitiative&logoColor=white&labelColor=18181B" alt="License" /></a></p>
+<p align="center"><a href="https://github.com/starixs/StarDive/releases"><img src="https://img.shields.io/badge/Release-v0.0.30-1D4ED8?style=flat-square&logo=github&logoColor=white&labelColor=18181B" alt="Release v0.0.30" /></a> <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D4ED8?style=flat-square&logo=apple&logoColor=white&labelColor=18181B" alt="macOS 14+ Apple Silicon" /> <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1D4ED8?style=flat-square&logo=windows11&logoColor=white&labelColor=18181B" alt="Windows 10/11 x64" /> <a href="NOTICE.md"><img src="https://img.shields.io/badge/License-PolyForm%20NC%20%2B%20MIT-0F766E?style=flat-square&logo=opensourceinitiative&logoColor=white&labelColor=18181B" alt="License" /></a></p>
 
 <p align="center"><a href="https://www.starixs.com/downloads/stardive/en"><img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Windows-1D4ED8?style=for-the-badge&logo=apple&logoColor=white&labelColor=111827" height="34" alt="Download Desktop App" /></a> <a href="#quick-start"><img src="https://img.shields.io/badge/Quick%20Start-Setup%20Guide-18181B?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=334155" height="34" alt="Quick Start" /></a> <a href="#community"><img src="https://img.shields.io/badge/QQ-Community-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white&labelColor=18181B" height="34" alt="QQ Community" /></a> <a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=for-the-badge&logo=github&logoColor=white&label=GitHub%20Stars&color=1D4ED8&labelColor=18181B" height="34" alt="Star on GitHub" /></a></p>
 
@@ -32,7 +32,7 @@
 
 <h3 align="center">Full action audit trail, client-enforced privacy boundaries</h3>
 
-<p align="center">Every voice request, target app, approved click, and step duration is recorded and searchable under strict single-app sharing.<br />Explicit voice requests to look/highlight only block real input; 4-table encryption and overlay stealth protect sensitive screens.</p>
+<p align="center">Every voice request, target app, approved click, and step duration is recorded and searchable under strict single-screen isolation.<br />Explicit voice requests to look/highlight only block real input; 4-table encryption and overlay stealth protect sensitive screens.</p>
 
 <p align="center">
   <picture>
@@ -84,7 +84,7 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 | **Drive** | “Click Search once.” | Requires explicit foreground permission | **Real input** | Move the mouse or press **`Esc` twice** anytime |
 
 > [!TIP]
-> **First safe trial**: share one non-sensitive window → start in **Background** mode to keep your cursor free → switch to **Drive** only when real pointer/keyboard input is needed → press **`Esc` twice** anytime to stop both task and voice transmission (on Windows elevated windows, click **Stop** in the floating panel). See [Privacy and safety](SECURITY.md).
+> **First safe trial**: select one non-sensitive screen to share (all other displays stay strictly isolated) → start in **Background** mode to keep your cursor free → switch to **Drive** only when real pointer/keyboard input is needed → press **`Esc` twice** anytime to stop both task and voice transmission (on Windows elevated windows, click **Stop** in the floating panel). See [Privacy and safety](SECURITY.md).
 
 ---
 
@@ -110,6 +110,10 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 ## Architecture
 
+<p align="center">
+  <img src="assets/readme/architecture-en.png" width="100%" alt="StarDive System Architecture" />
+</p>
+
 ---
 
 <a id="quick-start"></a>
@@ -121,9 +125,9 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 | Platform | Entry / Artifacts | Scope &amp; Notes |
 |---|---|---|
-| **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · Homebrew · One-line script · `StarDive.app` | Menu bar, Agent Island, live voice, linked displays &amp; native Background / Drive modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
+| **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · Homebrew · One-line script · `StarDive.app` | Menu bar, Agent Island, live voice, strict single-screen isolation &amp; native Background / Drive modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
 | **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.26) · [Download Page](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, 3-step onboarding with 10s voiceprint, Background &amp; Drive modes (check main build; older 0.0.6 lacks Raixis) |
-| **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); scoped Background execution from the terminal |
+| **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); single-screen Background &amp; Drive execution from the terminal |
 
 <details open>
 <summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple-dark.svg" /><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS (Apple Silicon · macOS 14+) Homebrew, One-Line Install &amp; Source Build</strong></summary>
@@ -165,7 +169,7 @@ make app && make open
 <blockquote>
 
 1. **Choose a model**: verify WebView2 is installed. Official builds sign in to Raixis; [source-built desktop apps](clients/windows-app/README.md) use BYOK / Ollama / custom OpenAI-compatible endpoints only, with no Raixis sign-in entry.
-2. **Select one shared app**: pick a visible window under Privacy &amp; Safety and verify the recipient before starting in Background mode.
+2. **Select one shared screen**: pick which display to share under Privacy &amp; Safety (defaults to the display under your pointer at start) and verify the recipient before starting in Background mode.
 3. **Speak**: finish the 3-step wizard and 10s voiceprint enrollment, then record from the floating island or enable continuous voice.
 
 *Note: [older 0.0.6 builds](windows-ui/README.md) differ in settings; the [MSI CLI](clients/windows/README.md) has no voice panel.*
@@ -175,14 +179,14 @@ make app && make open
 </details>
 
 <details>
-<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-voice.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>Live Voice Channels, On-Device ASR &amp; Linked Displays</strong></summary>
+<summary><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/k-voice.svg" width="16" height="16" valign="middle" alt="" /> &nbsp;<strong>Live Voice Channels, On-Device ASR &amp; Strict Single-Screen Isolation</strong></summary>
 
 <blockquote>
 
 - **Qwen Live Voice (macOS / Windows)**: interrupt mid-task, mix typed instructions into the live session, with automatic reconnect backoff.
 - **Doubao Live A/V (macOS)**: connects on local speech detection, forwards the selected view and audio, disconnects cloud streaming after ~5 quiet seconds, or freezes immediately via the snowflake control.
 - **On-device ASR &amp; auto-pause**: switch to **SenseVoice / Qwen3-ASR / local Whisper** to keep audio local; auto-pauses on screen lock, display sleep, user switch, or 5 minutes of silence.
-- **Linked displays (macOS)**: pair one active input display with read-only reference displays ([docs/linked-displays.md](docs/linked-displays.md)).
+- **Strict single-screen isolation (macOS / Windows)**: choose one screen to share (either the display under your pointer at start or a specific display). StarDive only observes and acts on that chosen screen—all other displays are completely ignored.
 
 </blockquote>
 
@@ -193,7 +197,7 @@ make app && make open
 
 <blockquote>
 
-Open [2048 Classic](https://classic.play2048.co/) in a single browser window, select **Single App** + **Background** mode, click the board, and say **“帮我玩到 2048”** (“Play to 2048”). StarDive verifies board state step by step via pixels and Accessibility readouts and stops immediately on scope change, focus drift, or double-`Esc`. See [verified local strategies](docs/adr/0001-native-input.md#逐步验证的本机策略).
+Open [2048 Classic](https://classic.play2048.co/) in a browser window on your shared screen, switch to **Background** mode, click the board, and say **“帮我玩到 2048”** (“Play to 2048”). StarDive verifies board state step by step via pixels and Accessibility readouts and stops immediately on scope change, focus drift, or double-`Esc`. See [verified local strategies](docs/adr/0001-native-input.md#逐步验证的本机策略).
 
 </blockquote>
 
@@ -257,7 +261,7 @@ Run `make venv` once, then use offline checks: `make ui-check` (mock window capt
 </td>
 <td align="center" width="66%" valign="middle">
   <p><strong>Contributors</strong> &nbsp; <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" valign="middle" /></a></p>
-  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9" alt="StarDive Contributors" width="100%" /></a><br /><br />
+  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9&v=0.0.30" alt="StarDive Contributors" width="100%" /></a><br /><br />
   <sub>Thank you to every contributor · <a href="https://github.com/starixs/StarDive/graphs/contributors">All contributors</a> · <a href="CONTRIBUTING.md">Contribute</a></sub>
 </td>
 </tr>
@@ -288,7 +292,7 @@ StarDive additions and modifications by Starixs are licensed under the [PolyForm
 
 <blockquote>
 
-- **[main](https://github.com/starixs/StarDive/tree/main)** is StarDive 0.0.27; see [Design system](docs/design/README.md), [Element inventory](docs/design/inventory.md), and [Implementation ledger](docs/design/implementation.md).
+- **[main](https://github.com/starixs/StarDive/tree/main)** is StarDive 0.0.30; see [Design system](docs/design/README.md), [Element inventory](docs/design/inventory.md), and [Implementation ledger](docs/design/implementation.md).
 - **[base](https://github.com/starixs/StarDive/tree/base)** preserves the pre-redesign `0.6.0` baseline; see the [integration ledger](docs/base/upstream.md) and [original benchmarks](BENCHMARKS.md) for historical records.
 - Initiated by [@jiangjiangshishi123](https://github.com/jiangjiangshishi123) and independently maintained by Starixs and the community. Brand names indicate compatibility only.
 

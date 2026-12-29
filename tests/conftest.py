@@ -209,5 +209,5 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
 
 @pytest.fixture(autouse=True)
 def isolate_mac_speaker_store(monkeypatch):
-    monkeypatch.setattr("freefall.server.session._default_mac_speaker_store", lambda: None)
+    monkeypatch.setattr("freefall.server.session._default_mac_speaker_store", lambda mic_uid=None: None)
     monkeypatch.setattr("freefall.server.session._default_windows_speaker_store", lambda data_dir=None: None)

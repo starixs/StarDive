@@ -131,33 +131,26 @@ extension SettingsView {
                 if let note = state.shortcutNote { PreferenceHint(note, color: P.danger) }
             }
         }
+        Button(tr("查看使用指南…", "Open quick guide…")) {
+            state.showGuide()
+        }
+        .buttonStyle(SeedActionLink())
     }
 
     var captureNote: String {
-        if state.linkedDisplays != nil {
-            let scope = tr("仅操作屏可接收输入。参考屏的可见内容可能发给所选模型。镜像共享同一画面，麦克风只采集一次。",
-                           "Only the input display accepts actions. The selected model can see reference screens. Mirrors share a view and the microphone is captured once.")
-            return state.liveAudioNote + " " + scope
-        }
         if state.usesSeedRealtime || state.hostedStarDive {
-            let scope = state.captureMode == .app
-                ? tr("只共享所选应用，其他区域会遮黑。", "Only the selected app is shared. Other areas are blacked out.")
-                : tr("画面附带屏幕布局和屏内鼠标位置，其他屏幕不传画面。", "Frames include display layout and pointer position on this screen. Other screens stay private.")
+            let scope = tr("只采集所选的这一块屏幕画面与屏内鼠标位置，其他屏幕完全忽略。", "Frames include only the selected screen and pointer position inside it. Other screens are completely ignored.")
             return state.liveAudioNote + " " + scope
-        }
-        if state.captureMode == .app {
-            return tr("只发送所选应用的窗口，其他画面会遮黑。读取和操作都限于所选应用。",
-                      "Only that app's windows are sent. Other areas are blacked out. StarDive reads and acts only in the selected app.")
         }
         if state.usesDoubaoLive {
             return state.usesRaixis
-                ? tr("画面可能包括当前显示器上所有可见窗口。连续语音在停顿后向星图锐识发送录音片段，接受请求时才发送当前画面和应用文字。",
-                     "A frame can show all visible windows. Hands-free voice sends a voice clip to Raixis after each pause, then a screen and app text for an accepted request.")
-                : tr("画面可能包括当前显示器上所有可见窗口。豆包连续语音在停顿后发送录音片段，接受请求时才发送当前画面和应用文字。",
-                     "A frame can show all visible windows. Doubao Live sends a voice clip to Volcengine Ark after each pause, then a screen and app text for an accepted request.")
+                ? tr("画面只包括所选显示器上的可见窗口，其他屏幕完全忽略。连续语音在停顿后向星图锐识发送录音片段，接受请求时才发送当前画面和应用文字。",
+                     "A frame shows only visible windows on the selected display; other displays are ignored. Hands-free voice sends a voice clip to Raixis after each pause, then the selected screen and app text for an accepted request.")
+                : tr("画面只包括所选显示器上的可见窗口，其他屏幕完全忽略。豆包连续语音在停顿后发送录音片段，接受请求时才发送当前画面和应用文字。",
+                     "A frame shows only visible windows on the selected display; other displays are ignored. Doubao Live sends a voice clip to Volcengine Ark after each pause, then the selected screen and app text for an accepted request.")
         }
-        return tr("共享时，当前显示器上所有可见窗口和前台应用文字都可能发给模型。语音按当前转写设置处理。",
-                  "Screen sharing streams the visible windows and current app text to the model. Audio follows your speech settings.")
+        return tr("共享时，仅发送所选显示器上的可见窗口与该屏前台应用文字，其他屏幕完全忽略。语音按当前转写设置处理。",
+                  "Screen sharing streams only the selected display's visible windows and front app text on that screen; other screens are ignored. Audio follows your speech settings.")
     }
 
     var appNotesDisclosure: String {
@@ -169,12 +162,10 @@ extension SettingsView {
     @ViewBuilder var privacy: some View {
         let isOfficial = RaixisAccount.isRaixisOnly(edition: state.edition)
         permissionsSection
-        PreferenceGroup(tr("共享范围", "Sharing scope"), icon: "rectangle.on.rectangle") {
-            SharingControls(state: state, apps: apps) {
-                if !preview { apps = Self.appChoices(state.privateApp) }
-            }
+        PreferenceGroup(tr("共享范围", "Sharing scope"), icon: "display") {
+            SharingControls(state: state)
             HStack(spacing: 12) {
-                Label(state.sendingText, systemImage: state.captureMode == .app ? "lock" : "display")
+                Label(state.sendingText, systemImage: "display")
                     .font(T.label).foregroundStyle(P.accent)
                 Spacer(minLength: 8)
                 Button(tr("数据说明…", "Data details…")) {
@@ -202,17 +193,11 @@ extension SettingsView {
                 PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
                                  tr("关闭后，模型看不到浮层与指针。", "When off, the model cannot see overlays or the pointer."), $state.letModelSeeFreefall)
             }
-        }.onAppear { apps = preview ? ["Notes", "Safari"] : Self.appChoices(state.privateApp) }
+        }
         memorySection
         if !isOfficial {
             appNotesSection
         }
-    }
-
-    static func appChoices(_ saved: String) -> [String] {
-        var names = AppState.shareableApps()
-        if !saved.isEmpty, !names.contains(saved) { names.insert(saved, at: 0) }
-        return names
     }
 
     static func appSelectOptions(apps: [String], emptyTitle: String, selection: String) -> [SeedSelectOption<String>] {
@@ -383,7 +368,7 @@ extension SettingsView {
     var memorySection: some View {
         PreferenceGroup(tr("本机记忆", "Memory"), icon: "clock.arrow.circlepath") {
             PreferenceSwitch(tr("记住最近的任务和偏好", "Remember recent tasks and preferences"),
-                             tr("仅在任务完成后保存在本机", "Saved on this Mac after tasks complete"), $state.companion.memoryEnabled)
+                             tr("关闭后停止使用和记录，已保存的内容会保留。清空记忆才会删除。", "Turning this off stops using and saving memory. Saved data stays until you clear it."), $state.companion.memoryEnabled)
             ForEach(memoryContents.preferences) { entry in
                 PreferenceRow(tr("偏好", "Preference")) {
                     if editingMemoryID == entry.id {
@@ -450,7 +435,7 @@ extension SettingsView {
                 editingMemoryDraft = ""
                 memoryContents = state.memory.load()
                 memoryDraftError = nil
-            }.disabled(memoryContents.isEmpty && !state.companion.memoryEnabled)
+            }
         }.onAppear { if !preview { memoryContents = state.memory.load() } }
     }
 
@@ -720,8 +705,8 @@ private struct StarDiveReplayTools: View {
                     .monospacedDigit().foregroundStyle(P.danger)
             }
             if state.testScope == nil {
-                PreferenceHint(tr("画面已暂停。请选择一个屏幕或应用。麦克风仍在本机录制。",
-                                  "Screen paused. Select one display or app. The local microphone recording continues."), color: P.hold)
+                PreferenceHint(tr("画面已暂停。请选择一个屏幕。麦克风仍在本机录制。",
+                                  "Screen paused. Select one screen. The local microphone recording continues."), color: P.hold)
             } else {
                 PreferenceHint(state.live
                     ? tr("暂停聆听后，本机仍会录下麦克风和共享画面。", "Pausing listening keeps recording your microphone and shared screen locally.")

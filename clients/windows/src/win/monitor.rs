@@ -99,13 +99,19 @@ impl HookSink {
             if let Some(slot) = FINAL_GATE.get()
                 && let Ok(guard) = slot.try_lock()
                 && let Some((gate, started, interrupts_on_input)) = guard.as_ref()
-                && (is_kill || (!self.background && *interrupts_on_input && gate.is_agent_busy()))
             {
-                // Match macOS ClientSession.swift: record the hardware timestamp
-                // synchronously only on actual takeover (Drive + busy) or
-                // double-Esc kill-switch, never while idle/inferring, and never
-                // speculatively advancing min_accepted_epoch before `input.nack`.
-                gate.record_interrupt(started.elapsed().as_secs_f64(), false);
+                let now_secs = started.elapsed().as_secs_f64();
+                if is_kill || (!self.background && *interrupts_on_input && gate.is_agent_busy()) {
+                    // Match macOS ClientSession.swift (#699): record the hardware timestamp
+                    // and arm the physical takeover cooldown synchronously only on actual
+                    // takeover (Drive + busy) or double-Esc kill-switch, never while
+                    // idle/inferring, and never speculatively advancing min_accepted_epoch.
+                    gate.record_interrupt_with_takeover(now_secs, false, true);
+                } else if !self.background && *interrupts_on_input && gate.in_takeover_cooldown(now_secs) {
+                    // Match macOS InputTap.onPhysicalActivity -> handlePhysicalActivity:
+                    // extend the quiescent cooldown window while the user keeps typing/clicking.
+                    gate.record_physical_activity(now_secs);
+                }
             }
         }
         let _ = self.tx.send(e);
@@ -154,11 +160,15 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-// Only a left click on our nonactivating confirmation surface belongs to
+// Only a left click on our nonactivating confirmation or answer surface belongs to
 // the card. All other physical input continues to advance the epoch fence.
 static CONFIRM_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static ANSWER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 pub fn set_confirm_window(hwnd: isize) {
     CONFIRM_HWND.store(hwnd, Ordering::Release);
+}
+pub fn set_answer_window(hwnd: isize) {
+    ANSWER_HWND.store(hwnd, Ordering::Release);
 }
 
 unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -175,10 +185,12 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
             }
         }
         let island = CONFIRM_HWND.load(Ordering::Acquire);
-        if island != 0 && wparam.0 as u32 == hooks::WM_LBUTTONDOWN {
+        let answer = ANSWER_HWND.load(Ordering::Acquire);
+        if (island != 0 || answer != 0) && wparam.0 as u32 == hooks::WM_LBUTTONDOWN {
             use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
             // SAFETY: point belongs to the hook structure. Always pass the event to Windows.
-            if unsafe { GetAncestor(WindowFromPoint(m.pt), GA_ROOT) }.0 as isize == island {
+            let root = unsafe { GetAncestor(WindowFromPoint(m.pt), GA_ROOT) }.0 as isize;
+            if root != 0 && (root == island || root == answer) {
                 return unsafe { CallNextHookEx(None, code, wparam, lparam) };
             }
         }
@@ -337,7 +349,7 @@ impl Monitor {
                 }
             }
         }
-        let lost = self.guard.check().is_err();
+        let lost = self.guard.session_ok().is_err();
         if lost && !self.reported.replace(true) {
             events.extend(hooks::hooks_lost(now()));
         }
@@ -374,12 +386,38 @@ mod channel_tests {
     #[test]
     fn restriction_ends_both_modes_including_late_commands_and_frames() {
         use freefall_client_core::{
-            Client, ClientConfig, fakes,
-            privacy::{CaptureScope, TargetBinding},
-            protocol::Mode,
-            transport::{Transport, mem_pair},
+            Client, ClientConfig, backend::Input, fakes, owner, plan::PlannedEvent, privacy::TargetBinding,
+            protocol::Mode, transport::{Incoming, Transport, mem_pair},
         };
         use serde_json::json;
+
+        struct BgInput(Box<dyn Input>);
+        impl Input for BgInput {
+            fn screen_background(&self) -> bool {
+                true
+            }
+            fn name(&self) -> &'static str {
+                self.0.name()
+            }
+            fn post(
+                &mut self,
+                events: &[PlannedEvent],
+                mode: Mode,
+                target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                self.0.post(events, mode, target)
+            }
+            fn held(&self) -> Vec<String> {
+                self.0.held()
+            }
+            fn release_all(&mut self) -> Result<Vec<String>, String> {
+                self.0.release_all()
+            }
+            fn let_go(&mut self) -> Result<Vec<String>, String> {
+                self.0.let_go()
+            }
+        }
+
         for mode in [Mode::Drive, Mode::Background] {
             for reason in [Reason::Desktop, Reason::Elevated, Reason::Unknown, Reason::Monitor] {
                 let (_tx, rx) = channel();
@@ -391,33 +429,47 @@ mod channel_tests {
                     guard: guard.clone(),
                     reported: Default::default(),
                 };
-                let (client, mut peer) = mem_pair();
-                let binding = TargetBinding {
-                    pid: 4242,
-                    start_time: 1,
-                };
-                let private = mode == Mode::Background;
-                let (backends, h) = fakes::backends(private.then_some(binding));
+                let (client_end, mut peer) = mem_pair();
+                let (mut backends, h) = fakes::backends();
                 let mut cfg = ClientConfig::new("guard-test/0.1");
                 cfg.mode = mode;
-                if private {
-                    cfg.scope = CaptureScope::Private {
-                        display: 1,
-                        binding,
-                        name: "FixtureApp".into(),
-                    };
+                let token = (mode == Mode::Background).then(|| "guard-owner-token".to_string());
+                if mode == Mode::Background {
+                    backends.input = Box::new(BgInput(backends.input));
+                    cfg.owner_token = token.clone();
                 }
-                let mut client = Client::new(cfg, client, backends);
+                let mut client = Client::new(cfg, client_end, backends);
                 client.set_user_monitor(Box::new(move || monitor.drain()));
+                let timeout = Duration::from_secs(1);
+                let peer_handle = std::thread::spawn(move || {
+                    let msg = loop {
+                        match peer.recv(timeout).unwrap() {
+                            Some(Incoming::Text(t)) => break serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+                            Some(Incoming::Binary(_)) => continue,
+                            Some(Incoming::Closed) | None => panic!("expected session.create"),
+                        }
+                    };
+                    let mut created = json!({"session":"s_1","brain":"freefall/0.2"});
+                    if let (Some(tok), Some(nonce)) = (token.as_deref(), msg["data"]["owner_nonce"].as_str()) {
+                        created["owner_proof"] = json!(owner::proof(tok, owner::Role::Brain, nonce));
+                    }
+                    peer.send_text(
+                        json!({"type":"session.created","id":"evt_b","session":"s_1","ts":1.0,"data":created})
+                            .to_string(),
+                    )
+                    .unwrap();
+                    peer
+                });
+                client.start(timeout).unwrap();
+                let mut peer = peer_handle.join().unwrap();
                 let mut say = |kind: &str, data: serde_json::Value| {
                     peer.send_text(json!({"type":kind,"id":"evt_b","session":"s_1","ts":1.0,"data":data}).to_string())
                         .unwrap()
                 };
-                say("session.created", json!({"session":"s_1","brain":"freefall/0.2"}));
-                let timeout = Duration::from_secs(1);
-                client.start(timeout).unwrap();
                 assert!(client.capture_once().unwrap());
-                let command = |id: &str| json!({"cmds":[{"cmd_id":id,"line": if private {"click 10 10"} else {"hold control"},"frame_seq":1,"mode":mode.as_str()}]});
+                let command = |id: &str| {
+                    json!({"cmds":[{"cmd_id":id,"line": if mode == Mode::Background {"click 10 10"} else {"hold control"},"frame_seq":1,"mode":mode.as_str()}]})
+                };
                 say("computer.commands", command("normal"));
                 client.pump(timeout).unwrap();
                 assert!(!h.posted.borrow().is_empty());
@@ -487,6 +539,16 @@ mod channel_tests {
 mod tests {
     use super::*;
 
+    /// Serializes unit tests that mutate the process-global `FINAL_GATE` hook slot.
+    static FINAL_GATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct DetachOnDrop;
+    impl Drop for DetachOnDrop {
+        fn drop(&mut self) {
+            detach_final_gate();
+        }
+    }
+
     #[test]
     fn background_input_and_tagged_esc_do_not_stop_but_physical_double_escape_does() {
         let (tx, _rx) = channel();
@@ -511,6 +573,8 @@ mod tests {
 
     #[test]
     fn forward_records_timestamp_only_when_busy_in_drive_or_double_esc_and_never_advances_epoch_floor() {
+        let _lock = FINAL_GATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _detach = DetachOnDrop;
         let key_down = UserEvent {
             kind: UserEventKind::KeyDown { escape: false },
             tag: 0,
@@ -597,5 +661,47 @@ mod tests {
             "double-Esc must record interrupt timestamp even in Background/idle"
         );
         assert_eq!(bg_gate.min_accepted_epoch(), 0);
+    }
+
+    #[test]
+    fn forward_arms_and_extends_physical_takeover_cooldown_in_drive_mode() {
+        let _lock = FINAL_GATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _detach = DetachOnDrop;
+        let key_down = UserEvent {
+            kind: UserEventKind::KeyDown { escape: false },
+            tag: 0,
+            t: 1.0,
+        };
+        let started = Instant::now() - Duration::from_millis(50);
+        let (tx, _rx) = channel();
+        let mut drive_sink = HookSink {
+            tx,
+            background: false,
+            kill: KillSwitch::new(),
+            emergency: None,
+        };
+        let gate = Arc::new(FinalReviewGate::with_takeover_cooldown(0.45));
+        attach_final_gate(Arc::clone(&gate), started, true);
+
+        // Idle physical input does not arm cooldown.
+        drive_sink.forward(key_down);
+        assert!(!gate.in_takeover_cooldown(started.elapsed().as_secs_f64()));
+
+        // Busy Drive physical input arms cooldown.
+        gate.set_agent_busy(true);
+        drive_sink.forward(key_down);
+        let first_ts = gate.last_interrupt_ts();
+        assert!(gate.in_takeover_cooldown(first_ts + 0.10));
+
+        // Even after busy drops back to false, further physical input within cooldown
+        // extends the quiescent window (1:1 with macOS InputTap.onPhysicalActivity).
+        gate.set_agent_busy(false);
+        std::thread::sleep(Duration::from_millis(30));
+        drive_sink.forward(key_down);
+        let after_second = started.elapsed().as_secs_f64();
+        detach_final_gate();
+
+        assert!(gate.in_takeover_cooldown(first_ts + 0.45));
+        assert!(!gate.in_takeover_cooldown(after_second + 0.46));
     }
 }

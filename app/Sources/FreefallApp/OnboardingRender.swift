@@ -27,7 +27,7 @@ enum OnboardingRender {
         case "share": return .share
         case "permissions": return .permissions
         case "voice": return .voice
-        case "modes", "try", "practice": return .practice
+        case "modes", "try", "practice", "guide": return .practice
         default: return .agent  // "", "agent", "model"
         }
     }
@@ -80,13 +80,32 @@ enum OnboardingRender {
             s.agentAccounts = Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, AgentAccount.checking) })
         },
         Shot(name: "1-share", step: .share),
-        Shot(name: "1-share-private", step: .share) { s in s.captureMode = .app; s.privateApp = "Safari" },
         Shot(name: "2-permissions", step: .permissions),
         Shot(name: "2-permissions-none", step: .permissions, grants: [false, false, false]),
         Shot(name: "2-permissions-repair", step: .permissions, grants: [false, false, true]) {
             $0.permissionRepairs = [.accessibility: .manual, .screenRecording: .checked]
         },
         Shot(name: "2-permissions-all", step: .permissions, grants: [true, true, true]),
+        Shot(name: "3-guide", step: .practice, grants: [true, true, true]) { s in
+            s.provider = Bailian.name
+            s.model = BrainLaunch.provider(named: Bailian.name).defaultModel
+            s.liveProvider = LiveProviders.qwenDirect
+        },
+        Shot(name: "3-guide-ptt", step: .practice, grants: [true, true, true]) { s in
+            s.provider = "OpenAI"
+            s.model = "gpt-6-luna"
+            s.liveProvider = LiveProviders.appDefault
+            s.keyIsSaved = { $0 == "OPENAI_API_KEY" }
+        },
+        Shot(name: "3-guide-warning", step: .practice, grants: [false, true, true]) { s in
+            s.provider = Bailian.name
+            s.model = BrainLaunch.provider(named: Bailian.name).defaultModel
+            s.liveProvider = LiveProviders.qwenDirect
+            let permNote = tr("需要开启「辅助功能」权限，左 Shift 全局快捷键才能生效。",
+                              "Grant Accessibility permission to enable Left Shift global shortcuts.")
+            s.voiceShortcutNote = permNote
+            s.taskShortcutNote = permNote
+        },
         Shot(name: "1-offline", step: .agent) { $0.provider = "Demo" },
     ]
 
@@ -100,14 +119,17 @@ enum OnboardingRender {
         s.chatgptSignIn = .missing
         s.agentAccounts = accounts([])
         s.speechModel = ""
-        s.captureMode = .screen
-        s.privateApp = ""
+        s.sharedDisplayID = nil
         s.mode = .drive
         s.voiceOn = false
         s.voiceEngine = .system
         s.voiceLocal = false
         s.confirmRisky = true
         s.demo = .idle
+        s.voiceShortcutNote = nil
+        s.taskShortcutNote = nil
+        s.openShortcutNote = nil
+        s.shortcutNote = nil
         s.consent = Disclosure.Consent(accepted: Set(s.recipients(includeLive: false)))
     }
 
@@ -125,34 +147,58 @@ enum OnboardingRender {
         defer { store.removePersistentDomain(forName: suite) }
         let state = AppState.shared
         var ok = true
+        func writePNG<V: View>(_ view: V, name: String, scheme: ColorScheme) {
+            let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            app.appearance = appearance
+            let rendered = view
+                .environment(\.onboardingStatic, true)
+                .environment(\.colorScheme, scheme)
+            let r = ImageRenderer(content: rendered)
+            r.scale = 2
+            var image: CGImage?
+            (appearance ?? NSAppearance.currentDrawing()).performAsCurrentDrawingAppearance { image = r.cgImage }
+            let file = out.appendingPathComponent("\(name)-\(scheme == .dark ? "dark" : "light").png")
+            guard let image, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
+                  (try? png.write(to: file)) != nil else {
+                print("failed \(file.path)")
+                ok = false
+                return
+            }
+            print(file.path)
+        }
         for shot in shots {
             for scheme in [ColorScheme.light, .dark] {
                 reset(state)
                 if state.edition == .official && shot.step == .agent {
                     state.raixisStatus = .signedOut
                 } else {
+                    if shot.step != .agent { state.keyIsSaved = { $0 == Doubao.key || $0 == Bailian.key } }
                     shot.setup(state)
-                    if shot.step != .agent { state.keyIsSaved = { $0 == Doubao.key } }
+                    if shot.step == .practice { state.acceptDisclosure(connectIfNeeded: false) }
                 }
-                let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
-                app.appearance = appearance
                 let view = OnboardingView(state: state, flow: .walked(to: shot.step),
                                           previewGrants: shot.grants, speechPreview: shot.speech,
                                           keyCheck: shot.keyCheck, manualOpen: shot.manualOpen)
-                    .environment(\.onboardingStatic, true)
-                    .environment(\.colorScheme, scheme)
-                let r = ImageRenderer(content: view)
-                r.scale = 2
-                var image: CGImage?
-                (appearance ?? NSAppearance.currentDrawing()).performAsCurrentDrawingAppearance { image = r.cgImage }
-                let file = out.appendingPathComponent("\(shot.name)-\(scheme == .dark ? "dark" : "light").png")
-                guard let image, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
-                      (try? png.write(to: file)) != nil else {
-                    print("failed \(file.path)")
-                    ok = false
-                    continue
-                }
-                print(file.path)
+                writePNG(view, name: shot.name, scheme: scheme)
+            }
+        }
+        if let officialStore = UserDefaults(suiteName: suite + ".official") {
+            officialStore.removePersistentDomain(forName: suite + ".official")
+            defer { officialStore.removePersistentDomain(forName: suite + ".official") }
+            let official = AppState(store: officialStore, edition: .official)
+            official.quietSessions = true
+            official.keyIsSaved = { _ in false }
+            official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 1280))
+            official.acceptDisclosure(connectIfNeeded: false)
+            for scheme in [ColorScheme.light, .dark] {
+                writePNG(OnboardingView(state: official, flow: .walked(to: .practice), previewGrants: [true, true, true]),
+                         name: "3-guide-official", scheme: scheme)
+                writePNG(OnboardingView(state: official, flow: .walked(to: .practice), previewGrants: [false, false, true]),
+                         name: "3-guide-permissions", scheme: scheme)
+                writePNG(OnboardingView(state: official, flow: .walked(to: .practice), previewGrants: [true, true, false]),
+                         name: "3-guide-typing", scheme: scheme)
+                writePNG(QuickGuideWindowView(state: official, dismiss: {}, openShortcuts: {}),
+                         name: "quick-guide-window", scheme: scheme)
             }
         }
         return ok

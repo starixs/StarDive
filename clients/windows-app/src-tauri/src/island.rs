@@ -16,8 +16,8 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{
         GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetShellWindow,
         GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        IsWindowVisible, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     },
 };
 
@@ -46,7 +46,20 @@ impl Shape {
 }
 
 #[derive(Default)]
-pub(crate) struct HitArea(Mutex<Option<Shape>>);
+pub(crate) struct HitArea(Mutex<Option<(Shape, Option<Shape>)>>);
+
+impl HitArea {
+    // Only the visible pill can overlap a reply, not the transparent WebView margins.
+    pub(crate) fn pill_rect(&self, frame: [i32; 4]) -> [i32; 4] {
+        let Some((pill, _)) = self.0.lock().ok().and_then(|area| *area) else {
+            return frame;
+        };
+        let [x, y, w, h] = frame;
+        let [l, t, r, b] = pill.bounds;
+        let px = |v: f64, base: i32| (v * f64::from(base)).round() as i32;
+        [x + px(l, w), y + px(t, h), px(r - l, w), px(b - t, h)]
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct FocusTracker(Mutex<Option<isize>>);
@@ -61,15 +74,11 @@ fn should_remember_style(ex_style: isize) -> bool {
     ex_style & skip == 0
 }
 
-/// Returns `Some(None)` for full-screen scope, `Some(Some(pid))` for a valid
-/// single-app target, or `None` when focus handback should be skipped.
+/// Returns `Some(None)` for single-screen scope, or `None` when focus handback
+/// should be skipped.
 pub(crate) fn restore_target_pid(req: &Value) -> Option<Option<u32>> {
     match req["scope"].as_str()? {
         "screen" => Some(None),
-        "app" => {
-            let pid = req["target"].as_str()?.split(',').next()?.trim().parse::<u32>().ok()?;
-            (pid > 0).then_some(Some(pid))
-        }
         _ => None,
     }
 }
@@ -211,6 +220,17 @@ pub(crate) fn set_no_activate(window: &WebviewWindow, no_activate: bool) {
     }
 }
 
+pub(crate) fn show_no_activate(window: &WebviewWindow) -> Result<(), String> {
+    set_no_activate(window, true);
+    let raw = window.hwnd().map_err(|e| e.to_string())?;
+    let hwnd = HWND(raw.0 as _);
+    // SAFETY: shows our own WS_EX_NOACTIVATE floating window without stealing foreground focus.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) fn island_focus(
     window: WebviewWindow,
@@ -243,6 +263,7 @@ pub(crate) fn island_shape(
     area: State<'_, HitArea>,
     bounds: [f64; 4],
     radius: f64,
+    popup: Option<[f64; 4]>,
 ) -> Result<(), &'static str> {
     if window.label() != "island" {
         return Err("Island only");
@@ -254,7 +275,9 @@ pub(crate) fn island_shape(
     {
         return Err("Invalid island geometry");
     }
-    *area.0.lock().map_err(|_| "Island unavailable")? = Some(Shape { bounds, radius });
+    // The gap between the menu and the pill stays click-through.
+    let menu = popup.map(|bounds| Shape { bounds, radius: 0. });
+    *area.0.lock().map_err(|_| "Island unavailable")? = Some((Shape { bounds, radius }, menu));
     Ok(())
 }
 
@@ -311,7 +334,7 @@ pub(crate) fn start(window: WebviewWindow) -> tauri::Result<()> {
             }
             tracker.observe_foreground();
             let Ok(snapshot) = area.0.lock().map(|v| *v) else { break };
-            let Some(shape) = snapshot else {
+            let Some((shape, menu)) = snapshot else {
                 std::thread::sleep(Duration::from_millis(60));
                 continue;
             };
@@ -337,7 +360,7 @@ pub(crate) fn start(window: WebviewWindow) -> tauri::Result<()> {
             }
             let cursor_moved = last_cursor.is_none_or(|prev| prev.x != point.x || prev.y != point.y);
             last_cursor = Some(point);
-            let inside = shape.contains(rect, point);
+            let inside = shape.contains(rect, point) || menu.is_some_and(|popup| popup.contains(rect, point));
             if previous != Some(inside) && window.set_ignore_cursor_events(!inside).is_ok() {
                 let _ = window.emit_to("island", "island-hover", inside);
                 previous = Some(inside);
@@ -408,10 +431,8 @@ mod tests {
         );
         assert_eq!(
             restore_target_pid(&json!({"scope":"app","target":"1234,56789"})),
-            Some(Some(1234))
+            None
         );
-        assert_eq!(restore_target_pid(&json!({"scope":"app","target":"0,56789"})), None);
-        assert_eq!(restore_target_pid(&json!({"scope":"app","target":"bad"})), None);
         assert_eq!(restore_target_pid(&json!({"scope":"unknown"})), None);
     }
     const SMALL: Shape = Shape {

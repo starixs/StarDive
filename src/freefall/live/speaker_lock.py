@@ -15,7 +15,7 @@ from freefall.audio.speaker_embedding import (
     cosine_similarity,
     default_threshold,
 )
-from freefall.audio.speaker_profile import SpeakerProfileRecord
+from freefall.audio.speaker_profile import SessionSpeaker, SpeakerProfileRecord
 from freefall.audio.utterance import is_stop
 from freefall.stardive.eou import is_abort_phrase
 
@@ -41,6 +41,63 @@ class SpeakerLockState:
     reason: str = ""
 
 
+class WindowsStreamFilter:
+    """Gate 24 kHz Seed packets locally, retaining the original samples only until verified."""
+
+    def __init__(self, gate, speaker):
+        self.gate = gate
+        self.speaker = speaker
+        self.reset()
+
+    def reset(self):
+        self.gate.reset()
+        self._pending = bytearray()
+        self._tail = bytearray()
+        self._preroll = bytearray()
+        self._active = False
+        self.speaker.begin_utterance(0, "")
+
+    async def feed(self, chunk):
+        self._tail.extend(chunk)
+        out = bytearray()
+        while len(self._tail) >= 960:
+            packet = bytes(self._tail[:960])
+            del self._tail[:960]
+            events = await asyncio.to_thread(self.gate.feed_packet, packet)
+            if not self._active:
+                # AudioGate retains up to 8000 bytes at 16 kHz. Keep the matching
+                # original 24 kHz samples so the first syllable survives detection.
+                self._preroll.extend(packet)
+                del self._preroll[:-12000]
+            for ev in events:
+                key = (0, str(ev.utterance_id))
+                if ev.kind == "open":
+                    self.speaker.begin_utterance(*key)
+                    self._pending = self._preroll[-(len(ev.pcm16) * 3 // 2) :]
+                    self._preroll.clear()
+                    self._active = True
+                if ev.kind in ("open", "audio") and self._active:
+                    if ev.kind == "audio":
+                        self._pending.extend(packet)
+                    decision = await self.speaker.feed_16k(*key, ev.pcm16[-3200:], voiced=not ev.silent_ms)
+                    if decision == "cancel_to_closed" or len(self._pending) > 35 * 48000:
+                        self._active = False
+                        self._pending.clear()
+                elif ev.kind == "close" and self._active:
+                    await self.speaker.feed_16k(*key, b"", voiced=False, final=True)
+                if self._active and self.speaker.can_upload(*key):
+                    self.speaker.take_buffered_audio(*key)
+                    out.extend(self._pending)
+                    self._pending.clear()
+                if ev.kind not in ("open", "audio"):
+                    self._preroll.clear()
+                    self._active = False
+                    self._pending.clear()
+            if not events or not self._active and not out:
+                out.extend(bytes(960))
+        return bytes(out)
+
+
 class SpeakerExecutionLock:
     """Use on one event loop. Replace the lock when the store changes profiles."""
 
@@ -55,6 +112,7 @@ class SpeakerExecutionLock:
         threshold: float | None = None,
         defer_floor: float | None = None,
         upload_policy: UploadPolicy = "strict_zero_upload",
+        session_speaker: SessionSpeaker | None = None,
     ):
         eff_threshold = default_threshold() if threshold is None else float(threshold)
         eff_defer_floor = min(0.28, eff_threshold) if defer_floor is None else float(defer_floor)
@@ -66,6 +124,9 @@ class SpeakerExecutionLock:
             raise ValueError("Unknown upload policy")
         if profile is not None and (profile.model_sha256 != MODEL_SHA256 or not profile.valid()):
             raise ValueError("Invalid speaker profile")
+        if session_speaker is not None and (profile is not None or upload_policy != "strict_zero_upload"):
+            raise ValueError("Session speaker requires exclusive strict verification")
+        self.session_speaker = session_speaker
         self._profile = profile
         self._profile_stamp = self._vector_stamp() if profile else None
         self._encoder = encoder or SpeakerEncoder()
@@ -89,7 +150,7 @@ class SpeakerExecutionLock:
             -1,
             "",
             profile.version if profile else 0,
-            status="idle" if profile and profile.enabled else "disabled",
+            status="idle" if session_speaker or (profile and profile.enabled) else "disabled",
         )
 
     @property
@@ -127,7 +188,15 @@ class SpeakerExecutionLock:
         vector = self._profile.vector
         return vector.shape, vector.dtype, hash(vector.tobytes())
 
+    def end_call(self):
+        if self.session_speaker is not None:
+            self.session_speaker.close()
+            self._clear()
+            self._state = replace(self.state, status="rejected", verified=False, reason="closed")
+
     def _valid(self):
+        if self.session_speaker is not None:
+            return not self.session_speaker.closed
         return self._profile is None or self._vector_stamp() == self._profile_stamp
 
     def can_dispatch_action(self, epoch, utterance_id) -> bool:
@@ -265,7 +334,10 @@ class SpeakerExecutionLock:
                     return "pending"
                 return self._reject("insufficient_speech")
             try:
-                score = cosine_similarity(self._profile.vector, vector)
+                if self.session_speaker is not None:
+                    score = self.session_speaker.score(vector, voiced_bytes / (RATE * 2))
+                else:
+                    score = cosine_similarity(self._profile.vector, vector)
             except ValueError:
                 return self._reject("invalid_embedding")
             short_final = final and voiced_bytes < RATE * 2
@@ -363,6 +435,10 @@ class SpeakerExecutionLock:
                 return asyncio.create_task(verification)
             return await verification
 
+        if self.session_speaker is not None and not self.session_speaker.ready():
+            if self._voiced_bytes < int(0.85 * RATE * 2):
+                return self._reject("too_short")
+            return await self._start_verify(final=True, minimum_s=0.85)
         if self.too_short(epoch, utterance_id):
             return self._reject("too_short")
         min_s = min(0.28, self._min_final_s)

@@ -124,10 +124,148 @@ def test_bump_version_bundle_build_number_is_monotonic_and_check_passes(tmp_path
     (tmp_path / "app/Resources/StarDive-Info.plist").write_bytes(
         plistlib.dumps({"CFBundleShortVersionString": "0.1.0", "CFBundleVersion": "0"})
     )
+    (tmp_path / "clients/windows-app/src-tauri").mkdir(parents=True)
+    (tmp_path / "clients/windows-app/src-tauri/Cargo.lock").write_text(
+        '[[package]]\nname = "stardive-desktop"\nversion = "0.1.0"\n\n'
+        '[[package]]\nname = "freefall-client-core"\nversion = "0.0.27"\n',
+        encoding="utf-8",
+    )
     problems = mod.check_versions(tmp_path)
     assert "src/freefall/__init__.py" in problems
     assert "README.md" in problems
     assert "app/Resources/StarDive-Info.plist" in problems
+    assert "clients/windows-app/src-tauri/Cargo.lock" in problems
+
+
+def test_readme_contrib_rocks_cache_buster_tracks_release_version(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bump_version", ROOT / "scripts" / "bump_version.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    pattern = re.compile(
+        r"https://contrib\.rocks/image\?repo=starixs/StarDive[^\"'\s]*&v=(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)"
+    )
+    for name in ("README.md", "README.en.md"):
+        matches = pattern.findall((ROOT / name).read_text(encoding="utf-8"))
+        assert matches and all(v == VERSION or v.startswith(f"{VERSION}-") for v in matches), (name, matches)
+
+    base = (
+        "StarDive 0.1.0 ![Release](https://img.shields.io/badge/Release-v0.1.0-blue)\n"
+        '<img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9&v=0.0.29" />\n'
+    )
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "README.md").write_text(base, encoding="utf-8")
+    assert "README.md" in mod.check_versions(tmp_path)
+
+    bumped = mod._bump_doc_versions(base, "0.1.0")
+    assert "&v=0.1.0" in bumped and "&v=0.0.29" not in bumped
+    (tmp_path / "README.md").write_text(bumped, encoding="utf-8")
+    assert "README.md" not in mod.check_versions(tmp_path)
+
+    mid_release = bumped.replace("&v=0.1.0", "&v=0.1.0-2")
+    (tmp_path / "README.md").write_text(mid_release, encoding="utf-8")
+    assert "README.md" not in mod.check_versions(tmp_path)
+    assert "&v=0.1.1" in mod._bump_doc_versions(mid_release, "0.1.1")
+
+
+def test_windows_desktop_version_tracks_independently_from_mainline(tmp_path):
+    import importlib.util
+    import json
+
+    spec = importlib.util.spec_from_file_location("bump_version", ROOT / "scripts" / "bump_version.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    tracked = [
+        "pyproject.toml",
+        "src/freefall/__init__.py",
+        "clients/Cargo.toml",
+        "clients/Cargo.lock",
+        "app/Resources/StarDive-Info.plist",
+        "app/Sources/FreefallCore/Protocol.swift",
+        "clients/windows/packaging/build-msi.ps1",
+        "clients/windows/packaging/check-msi.ps1",
+        "clients/windows-app/src-tauri/tauri.conf.json",
+        "clients/windows-app/src-tauri/Cargo.toml",
+        "clients/windows-app/src-tauri/Cargo.lock",
+        "windows-ui/Setup.nsi",
+        "README.md",
+        "README.en.md",
+        "DOUBAO.zh-CN.md",
+        "docs/llms.txt",
+    ]
+    for rel in tracked:
+        dst = tmp_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes((ROOT / rel).read_bytes())
+
+    initial_win_ver = mod.current_windows_version(tmp_path)
+    assert re.fullmatch(r"\d+\.\d+\.\d+", initial_win_ver)
+
+    # 1. Mainline bump must NOT alter Windows desktop version files, while keeping
+    # path-dependency `freefall-*` versions in src-tauri/Cargo.lock aligned for `--locked` builds.
+    mod.bump("0.1.0", root=tmp_path)
+    assert mod.current_version(tmp_path) == "0.1.0"
+    assert mod.current_windows_version(tmp_path) == initial_win_ver
+    assert (
+        json.loads((tmp_path / "clients/windows-app/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+        == initial_win_ver
+    )
+    assert f'!define CAPTION_VERSION "{initial_win_ver}.0"' in (tmp_path / "windows-ui/Setup.nsi").read_text(
+        encoding="utf-8"
+    )
+    lock = tomllib.loads((tmp_path / "clients/windows-app/src-tauri/Cargo.lock").read_text(encoding="utf-8"))
+    desktop_vers = [p["version"] for p in lock["package"] if p.get("name") == "stardive-desktop"]
+    freefall_vers = [
+        p["version"] for p in lock["package"] if p.get("name", "").startswith("freefall-") and "source" not in p
+    ]
+    assert desktop_vers == [initial_win_ver]
+    assert freefall_vers and all(v == "0.1.0" for v in freefall_vers)
+    assert mod.check_versions(tmp_path) == []
+
+    # 2. Windows bump must increment Windows desktop files without touching mainline versions.
+    mod.bump_windows("0.0.30", root=tmp_path)
+    assert mod.current_version(tmp_path) == "0.1.0"
+    assert mod.current_windows_version(tmp_path) == "0.0.30"
+    assert (
+        json.loads((tmp_path / "clients/windows-app/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+        == "0.0.30"
+    )
+    assert '!define CAPTION_VERSION "0.0.30.0"' in (tmp_path / "windows-ui/Setup.nsi").read_text(encoding="utf-8")
+    assert "releases/tag/vwindows-0.0.30" in (tmp_path / "README.md").read_text(encoding="utf-8")
+    assert "releases/tag/vwindows-0.0.30" in (tmp_path / "README.en.md").read_text(encoding="utf-8")
+    lock2 = tomllib.loads((tmp_path / "clients/windows-app/src-tauri/Cargo.lock").read_text(encoding="utf-8"))
+    assert [p["version"] for p in lock2["package"] if p.get("name") == "stardive-desktop"] == ["0.0.30"]
+    assert all(
+        p["version"] == "0.1.0"
+        for p in lock2["package"]
+        if p.get("name", "").startswith("freefall-") and "source" not in p
+    )
+    assert mod.check_versions(tmp_path) == []
+
+    # 3. Drift inside Windows desktop files is still caught by check_versions().
+    tauri_conf = tmp_path / "clients/windows-app/src-tauri/tauri.conf.json"
+    tauri_conf.write_text(tauri_conf.read_text(encoding="utf-8").replace('"0.0.30"', '"0.0.29"'), encoding="utf-8")
+    assert "clients/windows-app/src-tauri/tauri.conf.json" in mod.check_versions(tmp_path)
+
+    nsi = tmp_path / "windows-ui/Setup.nsi"
+    nsi.write_text(nsi.read_text(encoding="utf-8").replace("0.0.30.0", "0.0.29.0"), encoding="utf-8")
+    assert "windows-ui/Setup.nsi" in mod.check_versions(tmp_path)
+
+    # 4. Windows desktop build script defaults to src-tauri/Cargo.toml, not pyproject.toml.
+    build_ps1 = (ROOT / "clients/windows-app/build.ps1").read_text(encoding="utf-8")
+    assert '"src-tauri" / "Cargo.toml"' in build_ps1
+    assert '["package"]["version"]' in build_ps1
+
+    # 5. CLI rejects conflicting --check / --windows combinations.
+    with pytest.raises(SystemExit):
+        mod.main(["--check", "--windows"])
+    with pytest.raises(SystemExit):
+        mod.main(["--windows"])
 
 
 def test_release_workflow_guards_oss_publish_against_non_tag_dispatch():

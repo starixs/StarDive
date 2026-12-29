@@ -142,7 +142,6 @@ import Testing
         let store = try #require(s.overlay?.drawing.store)
         let answer = WireCommand(cmdID: "first", line: #"answer "Ready""#, mode: "drive")
         let box = WireCommand(cmdID: "box", line: "box 0 0 40 40", mode: "drive")
-        s.readingElements = true
         s.axWork.suspend()
         defer { s.axWork.resume() }
         s.queue = [answer]
@@ -168,7 +167,6 @@ import Testing
         for hold in [true, false] {
             let (s, done, _) = session()
             let store = try #require(s.overlay?.drawing.store)
-            s.readingElements = true
             s.axWork.suspend()
             defer { s.axWork.resume() }
             s.queue = [WireCommand(cmdID: "pending", line: #"answer "Pending""#, mode: "drive")]
@@ -400,10 +398,6 @@ import Testing
         #expect(withOverlay.contains("draw") && !withOverlay.contains("draw.visible"))
         cfg.drawingsVisible = true
         #expect(ClientSession(config: cfg, overlay: OverlayController()).capabilities.contains("draw.visible"))
-        cfg.captureMode = .app
-        cfg.targetApp = "FixtureApp"
-        // Private mode frames never hold the drawing layer.
-        #expect(!ClientSession(config: cfg, overlay: OverlayController()).capabilities.contains("draw.visible"))
     }
 
     @Test func hidingDrawingsFromTheModelReachesTheCaptureFilter() throws {

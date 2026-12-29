@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import Foundation
 import FreefallCore
 
@@ -54,24 +55,234 @@ public struct ExecOutcome: Sendable {
 /// Every posted event carries `StarDive.eventTag`.
 public final class Executor {
     public var mode: InputMode
-    var linkedDisplay: DisplayGeometry?
-    var focusedBounds: (pid_t) -> CGRect? = { pid in
-        let root = AXNode.application(pid: pid)
-        AXUIElementSetMessagingTimeout(root.element, 0.1)
-        guard let focused = root.focused, focused.pid == pid else { return nil }
-        return focused.frame ?? root.node(kAXFocusedWindowAttribute)?.frame
+    private var _sharedDisplay: DisplayGeometry?
+    var sharedDisplay: DisplayGeometry? {
+        get { stateLock.withLock { _sharedDisplay } }
+        set { stateLock.withLock { _sharedDisplay = newValue } }
+    }
+    /// Fail closed when a shared display is required (live capture enabled) but not resolved.
+    private var _requireSharedDisplay = false
+    var requireSharedDisplay: Bool {
+        get { stateLock.withLock { _requireSharedDisplay } }
+        set { stateLock.withLock { _requireSharedDisplay = newValue } }
+    }
+    /// Test hook: explicit focused-window bounds override for a PID (Quartz global points).
+    var focusedBounds: (pid_t) -> CGRect? = { _ in nil } {
+        didSet { hasCustomFocusedBounds = true }
+    }
+    private var hasCustomFocusedBounds = false
+    /// Active displays (replaceable in tests). Empty on non-live posters unless injected.
+    var activeDisplays: () -> [DisplayGeometry]
+    /// On-screen window bounds for one PID (Quartz global points, replaceable in tests).
+    var windowBoundsForPID: (pid_t) -> [CGRect]
+    /// System-wide AX keyboard-focused PID (catches non-activating panels like Spotlight/Raycast/1Password).
+    var systemFocusedPID: () -> pid_t? {
+        didSet { hasCustomSystemFocusedPID = true }
+    }
+    private(set) var hasCustomSystemFocusedPID = false
+    /// Test hook: explicit window owner PID lookup at a global Quartz point.
+    var pidAtPoint: (CGPoint) -> pid_t? = { _ in nil } {
+        didSet { hasCustomPidAtPoint = true }
+    }
+    private var hasCustomPidAtPoint = false
+    /// Replaceable folder-gesture hooks (default to live AX/CGWindowList checks).
+    var resolveBoundFolderHit: (ElementEntry<AXNode>, pid_t, CGPoint) -> FileRowHit? = { Executor.boundFolderHit($0, pid: $1, point: $2) }
+    var resolveFolderReceiver: (CGPoint, pid_t) -> Int? = { Executor.folderReceiver($0, target: $1) }
+    var areFolderModifiersClear: () -> Bool = { FolderMenu.modifiersClear() }
+
+    static func isValidBounds(_ rect: CGRect) -> Bool {
+        [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height].allSatisfy(\.isFinite)
+            && !rect.isEmpty && !rect.isInfinite && !rect.isNull
+    }
+
+    /// On-screen focusable windows for `pid` in Quartz global points, including overlays
+    /// and SecurityAgent dialogs up to cursor level while excluding system non-focus owners,
+    /// StarDive's own full-screen overlays, and menu-bar status icons (`layer == 25`).
+    static func onScreenWindows(for pid: pid_t) -> [CGRect] {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return onScreenWindows(from: info, for: pid, ownPID: getpid(),
+                               menuBars: SecureFieldMask.MenuBars.shared.current,
+                               path: SecureFieldMask.processPath)
+    }
+
+    static func onScreenWindows(
+        from info: [[String: Any]],
+        for pid: pid_t,
+        ownPID: pid_t = getpid(),
+        menuBars: [CGRect] = SecureFieldMask.MenuBars.shared.current,
+        path: (pid_t) -> String? = SecureFieldMask.processPath
+    ) -> [CGRect] {
+        let cursorLayer = Int(CGWindowLevelForKey(.cursorWindow))
+        let ownOverlayLayer = Int(CGWindowLevelForKey(.screenSaverWindow)) - 1
+        return info.compactMap { w in
+            let owner = (w[kCGWindowOwnerPID as String] as? pid_t) ?? (w[kCGWindowOwnerPID as String] as? Int).map(pid_t.init)
+            guard owner == pid else { return nil }
+            if SecureFieldMask.isSystemNonFocusOwner(name: w[kCGWindowOwnerName as String] as? String, pid: pid, path: path) {
+                return nil
+            }
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            guard layer >= 0 && layer < cursorLayer else { return nil }
+            if pid == ownPID && layer >= ownOverlayLayer { return nil }
+            if let alpha = w[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { return nil }
+            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return nil }
+            let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            guard isValidBounds(rect), rect.width >= 16, rect.height >= 16 else { return nil }
+            guard !SecureFieldMask.isMenuBarStatusItem(layer: layer, rect: rect, menuBars: menuBars) else { return nil }
+            return rect
+        }
+    }
+
+    /// Evaluates AX focus bounds precedence lazily: enclosing AXWindow -> focused element
+    /// frame (catches popovers/panels without AXWindow) -> app focused/main window.
+    static func resolveFocusedBoundsOnSharedDisplay(
+        sharedArea: CGRect,
+        focusedWindow: () -> CGRect?,
+        focusedRole: () -> String?,
+        focusedElement: () -> CGRect?,
+        appFocusedWindow: () -> CGRect?,
+        appMainWindow: () -> CGRect?
+    ) -> Bool? {
+        if let rect = focusedWindow(), isValidBounds(rect) {
+            return sharedArea.contains(CGPoint(x: rect.midX, y: rect.midY))
+        }
+        if focusedRole() != "AXScrollArea", let rect = focusedElement(), isValidBounds(rect),
+           rect.width <= sharedArea.width * 1.15 && rect.height <= sharedArea.height * 1.15 {
+            return sharedArea.contains(CGPoint(x: rect.midX, y: rect.midY))
+        }
+        if let rect = appFocusedWindow(), isValidBounds(rect) {
+            return sharedArea.contains(CGPoint(x: rect.midX, y: rect.midY))
+        }
+        if let rect = appMainWindow(), isValidBounds(rect) {
+            return sharedArea.contains(CGPoint(x: rect.midX, y: rect.midY))
+        }
+        return nil
+    }
+
+    static func liveSystemFocusedPID() -> pid_t? {
+        guard AXPermission.trusted else { return nil }
+        var focusedApp: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &focusedApp)
+        guard err == .success, let focusedApp, CFGetTypeID(focusedApp) == AXUIElementGetTypeID() else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(focusedApp as! AXUIElement, &pid) == .success, pid > 0 else { return nil }
+        return pid
+    }
+
+    /// Resolves whether `pid`'s keyboard focus lies on `sharedDisplay`.
+    /// Verifies `sharedDisplay` is still present in `allDisplays` (by exact ID and bounds),
+    /// short-circuits allow on single-display Macs whose sole display matches `sharedDisplay`,
+    /// prefers enclosing AX windows, and falls back to `CGWindowList` when AX is unavailable.
+    static func resolveWindowOnSharedDisplay(
+        pid: pid_t,
+        sharedDisplay: DisplayGeometry,
+        allDisplays: [DisplayGeometry],
+        windowBoundsForPID: (pid_t) -> [CGRect]
+    ) -> Bool {
+        guard allDisplays.contains(sharedDisplay) else { return false }
+        if allDisplays.count == 1 { return true }
+        let sharedArea = CGRect(x: sharedDisplay.x, y: sharedDisplay.y, width: sharedDisplay.widthPt, height: sharedDisplay.heightPt)
+        if AXPermission.trusted {
+            let root = AXNode.application(pid: pid)
+            AXUIElementSetMessagingTimeout(root.element, 0.1)
+            let focused = root.focused
+            if let focused { AXUIElementSetMessagingTimeout(focused.element, 0.1) }
+            if let decision = resolveFocusedBoundsOnSharedDisplay(
+                sharedArea: sharedArea,
+                focusedWindow: {
+                    guard let win = focused?.node(kAXWindowAttribute) else { return nil }
+                    AXUIElementSetMessagingTimeout(win.element, 0.1)
+                    return win.frame
+                },
+                focusedRole: { focused?.role },
+                focusedElement: { focused?.frame },
+                appFocusedWindow: {
+                    guard let win = root.node(kAXFocusedWindowAttribute) else { return nil }
+                    AXUIElementSetMessagingTimeout(win.element, 0.1)
+                    return win.frame
+                },
+                appMainWindow: {
+                    guard let win = root.node(kAXMainWindowAttribute) else { return nil }
+                    AXUIElementSetMessagingTimeout(win.element, 0.1)
+                    return win.frame
+                }
+            ) {
+                return decision
+            }
+        }
+        // Fallback when AX returns nil / times out (background Electron, Web, Qt, Open/Save panels):
+        // allow iff the process has on-screen windows on the shared screen and NONE on unshared displays.
+        let wins = windowBoundsForPID(pid)
+        guard !wins.isEmpty else { return false }
+        let hasOnShared = wins.contains { sharedArea.contains(CGPoint(x: $0.midX, y: $0.midY)) }
+        let hasOnUnshared = wins.contains { !sharedArea.contains(CGPoint(x: $0.midX, y: $0.midY)) }
+        return hasOnShared && !hasOnUnshared
+    }
+
+    private func isSharedDisplayActive(_ display: DisplayGeometry) -> Bool {
+        let displays = activeDisplays()
+        if poster is CGEventPoster || !displays.isEmpty {
+            return displays.contains(display)
+        }
+        return true
     }
 
     /// Frame coordinates cannot constrain a keystroke. Check its actual
-    /// destination on each chunk, including two windows of the same app.
-    func acceptsLinkedKey(_ pid: pid_t?) -> Bool {
-        guard let display = linkedDisplay else { return true }
-        guard let pid, pid != ownPID, let rect = focusedBounds(pid),
-              !rect.isEmpty, !rect.isInfinite, !rect.isNull else { return false }
-        return CGRect(x: display.x, y: display.y, width: display.widthPt, height: display.heightPt).contains(rect)
+    /// destination on the enclosing window, including two windows of the same
+    /// app on different displays.
+    func acceptsSharedDisplayKey(_ pid: pid_t?) -> Bool {
+        let (display, required) = stateLock.withLock { (_sharedDisplay, _requireSharedDisplay) }
+        guard let display else { return !required }
+        guard isSharedDisplayActive(display) else { return false }
+        guard let pid, pid != ownPID else { return false }
+        let area = CGRect(x: display.x, y: display.y, width: display.widthPt, height: display.heightPt)
+        if hasCustomFocusedBounds {
+            guard let rect = focusedBounds(pid), Self.isValidBounds(rect) else { return false }
+            return area.contains(CGPoint(x: rect.midX, y: rect.midY))
+        }
+        return Self.resolveWindowOnSharedDisplay(
+            pid: pid,
+            sharedDisplay: display,
+            allDisplays: activeDisplays(),
+            windowBoundsForPID: windowBoundsForPID
+        )
     }
-    /// App name or bundle id to aim background input at; nil = the app under the point.
-    public var targetApp: String?
+
+    /// Effective Drive keyboard focus PID: prefers a non-activating panel (`systemFocusedPID`)
+    /// when distinct from `frontmostPID`.
+    func effectiveDriveFocusPID() -> pid_t? {
+        let front = frontmostPID()
+        if let sys = systemFocusedPID(), sys != front { return sys }
+        return front
+    }
+
+    /// For Drive-mode HID keyboard events, also check the system-wide focused PID so
+    /// non-activating panels (Spotlight, Raycast, 1Password) on an unshared display are blocked.
+    func acceptsSharedDisplayHIDKey() -> Bool {
+        let (display, required) = stateLock.withLock { (_sharedDisplay, _requireSharedDisplay) }
+        guard display != nil || required else { return true }
+        return acceptsSharedDisplayKey(effectiveDriveFocusPID())
+    }
+
+    /// Checks whether a global Quartz point sits on the currently active shared display.
+    func acceptsSharedDisplayPoint(_ point: CGPoint?) -> Bool {
+        let (display, required) = stateLock.withLock { (_sharedDisplay, _requireSharedDisplay) }
+        guard let display else { return !required }
+        guard isSharedDisplayActive(display) else { return false }
+        guard let point, point.x.isFinite && point.y.isFinite else { return false }
+        return display.contains(point.x, point.y)
+    }
+
+    /// Checks whether a global Quartz rectangle (e.g., an AX element's frame) sits on the shared display.
+    func acceptsSharedDisplayRect(_ rect: CGRect?) -> Bool {
+        let (display, required) = stateLock.withLock { (_sharedDisplay, _requireSharedDisplay) }
+        guard let display else { return !required }
+        guard isSharedDisplayActive(display) else { return false }
+        guard let rect, Self.isValidBounds(rect) else { return false }
+        let area = CGRect(x: display.x, y: display.y, width: display.widthPt, height: display.heightPt)
+        return area.contains(CGPoint(x: rect.midX, y: rect.midY))
+    }
     /// Optional client-side AX pre-click guard (`ClickPacing` countdown) for zero-server-gate modes.
     public var localAXGuard: LocalAXGuard?
     public let poster: EventPoster
@@ -128,59 +339,6 @@ public final class Executor {
         get { stateLock.withLock { _selectedAll } }
         set { stateLock.withLock { _selectedAll = newValue } }
     }
-    /// Drive mode with a target app refuses clicks that would land on another
-    /// app's window. Sessions set this from the capture mode: on in Private
-    /// mode, off when the whole screen is shared (the agent may act on any window).
-    public var restrictClicksToTarget = true
-    /// Drive mode with a target app: every on-screen window that can take the
-    /// click now, front to back, marked when the target owns it; nil when the
-    /// target is not running. Replaceable in tests.
-    public lazy var windowStack: () -> [StackedWindow]? = { [unowned self] in
-        guard let name = self.targetApp, let pid = Apps.find(name)?.processIdentifier else { return nil }
-        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
-        let own = OwnWindows.snapshot()
-        return Self.clickStack(info, target: pid, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks)
-    }
-
-    /// The windows a HID click can land on, front to back, from
-    /// CGWindowListCopyWindowInfo rows (already front to back, all layers):
-    /// floating panels, banners, the Dock, menus and popovers count like any
-    /// window, so another app's on top of the target blocks the point. Rows
-    /// with alpha 0 are dropped. StarDive's own windows are dropped only when
-    /// they ignore mouse events (`ownClickThrough`, by window number), and
-    /// the parts of those that still take clicks (`ownTakingClicks`, Quartz
-    /// global points) go on top as blocking.
-    static func clickStack(_ info: [[String: Any]], target pid: pid_t, own: pid_t,
-                           ownClickThrough: Set<Int>, ownTakingClicks: [CGRect]) -> [StackedWindow] {
-        var out = ownTakingClicks.map {
-            StackedWindow(x: Double($0.minX), y: Double($0.minY), w: Double($0.width), h: Double($0.height), isTarget: false, owner: "StarDive")
-        }
-        for w in info {
-            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
-            if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0 { continue }
-            let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
-            if owner == own, let n = (w[kCGWindowNumber as String] as? NSNumber)?.intValue, ownClickThrough.contains(n) { continue }
-            out.append(StackedWindow(x: Double(b["X"] ?? 0), y: Double(b["Y"] ?? 0), w: Double(b["Width"] ?? 0), h: Double(b["Height"] ?? 0),
-                                     isTarget: owner == pid && owner != own, owner: w[kCGWindowOwnerName as String] as? String))
-        }
-        return out
-    }
-    /// The `off_target_window` error line for the brain, plus a note for the
-    /// user only. Another app's name never goes to the brain or a model: the
-    /// error says just "blocked by another app's window", and the owner's name
-    /// (kCGWindowOwnerName; "Window Server" for the menu bar) goes into the
-    /// local note for the client log and the pill.
-    static func offTarget(app: String, blocker: StackedWindow?) -> (error: String, localNote: String?) {
-        guard let blocker else {
-            return ("off_target_window: that point is not on a visible part of \(app)'s windows (a gap or the border "
-                + "around them); aim inside a visible part of the app", nil)
-        }
-        let name = blocker.owner.flatMap { $0.isEmpty ? nil : $0 }
-        return ("off_target_window: blocked by another app's window", name.map { "Blocked by \($0)" } ?? "Blocked by another window")
-    }
-
     /// The real pointer (Quartz points), where a press without a point lands.
     public var pointerLocation: () -> (x: Double, y: Double) = {
         let p = CGEvent(source: nil)?.location ?? .zero
@@ -188,11 +346,16 @@ public final class Executor {
     }
 
     /// The frontmost app's pid: where drive-mode key events land.
-    public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
-    /// Private mode: the process instance capture is bound to (the app the
-    /// user shares). The session sets it; nil falls back to the target app
-    /// by name, taken once per command.
-    public var boundTarget: () -> ProcessIdentity? = { nil }
+    public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier } {
+        didSet { hasCustomFrontmostPID = true }
+    }
+    private var hasCustomFrontmostPID = false
+    /// Frontmost app's bundle identifier for classifying security prompts vs transient system helpers.
+    public var frontmostBundleID: () -> String?
+    /// Checks macOS `IsSecureEventInputEnabled()` right before posting keyboard/unicode events.
+    public var isSecureInputEnabled: () -> Bool
+    /// Suppresses macOS double-space-to-period substitution while typing consecutive spaces.
+    public var periodSubstitutionGuard: PeriodSubstitutionGuard?
     /// The process instance is still the one running under its pid.
     public var targetAlive: (ProcessIdentity) -> Bool = { ProcessIdentity.stillBound($0, current: ProcessIdentity.of($0.pid)) }
 
@@ -200,27 +363,14 @@ public final class Executor {
         Apps.pidAt(point, excluding: [self.ownPID]).flatMap { ProcessIdentity.of($0) }
     }
 
-    // Resolve the process before reading any AX attributes. Private capture
-    // never falls back to a name, a previous click or the frontmost window.
     func clickProcess(at point: CGPoint) -> ProcessIdentity? {
-        let process: ProcessIdentity?
-        if targetApp != nil {
-            process = restrictClicksToTarget ? boundTarget() : keyTarget()
-        } else {
-            process = screenClickProcess(point)
-        }
-        guard let process, process.pid != ownPID, targetAlive(process) else { return nil }
+        guard let process = screenClickProcess(point), process.pid != ownPID, targetAlive(process) else { return nil }
         return process
     }
 
-    func keyTarget() -> ProcessIdentity? {
-        if let bound = boundTarget() { return bound }
-        return targetApp.flatMap { Apps.find($0)?.processIdentifier }.flatMap { ProcessIdentity.of($0) }
-    }
-
     struct TargetLeftFront: Error {}
+    struct SecureInputActive: Error {}
     struct FinalReviewVetoed: Error { let error: String }
-    public enum WindowCheck { case ready, advanced, denied }
     /// Keys refused before they are posted; `message` is the outcome's error.
     struct RefusedKeys: Error { let message: String }
     static let sessionChordRefused = "bad_command: system chord (lock, log out or Force Quit) is never sent"
@@ -278,7 +428,7 @@ public final class Executor {
         if let current = ProcessIdentity.of(target.pid) { return target != current }
         return kill(target.pid, 0) == -1 && errno == ESRCH
     }
-    var quitSettleTimeout: TimeInterval = 1
+    var quitSettleTimeout: TimeInterval = 4.0
     enum QuitWindow: Equatable {
         case standard(AXTargetSnapshot.Identity)
         case blocked, unavailable
@@ -375,37 +525,123 @@ public final class Executor {
         return appOnly && appOnlyChords.contains(set) ? appOnlyChordRefused : nil
     }
     static func isSessionChord(_ keys: [String]) -> Bool { sessionChords.contains(chordKeys(keys)) }
-    /// Keys go only to the shared app: Private Drive and Background.
-    var keysStayInApp: Bool { mode == .background || (mode == .drive && targetApp != nil && restrictClicksToTarget) }
+    /// Keys stay in the receiving app in Background mode.
+    var keysStayInApp: Bool { mode == .background }
     /// cmd or control is down, so typed text would run shortcuts.
     var shortcutModifierHeld: Bool { !Self.chordKeys(held.keys).isDisjoint(with: ["cmd", "control"]) }
     static let shortcutFlags = (Keys.modifierFlags["cmd"] ?? 0) | (Keys.modifierFlags["control"] ?? 0)
-    /// Private Drive: the shared app's pid once keys went to it.
+    /// Drive scoped-shortcut target PID while a shortcut batch is posting.
     private var _keyPID: pid_t?
     var keyPID: pid_t? {
         get { stateLock.withLock { _keyPID } }
         set { stateLock.withLock { _keyPID = newValue } }
     }
     static func isKey(_ e: OSEvent) -> Bool { e.kind == .keyDown || e.kind == .keyUp || e.kind == .unicode }
-    static let keysOffTarget = "target_not_front: the shared app is not in front; keys would reach another app"
-    static let targetChanged = "target_changed: the shared app left the front while typing; stopped and released held keys"
+    static let targetChanged = "target_changed: the front window changed while typing; stopped and released held keys"
     /// How long drive mode waits for the target to come forward after a click.
-    public var frontmostWait: Double = 0.5
+    public var frontmostWait: Double = 1.5
     /// Allow asynchronous editors time to confirm a write. A timeout is
     /// inconclusive, so the executor must not insert the same text again.
-    public var axTypeSettleTimeout: Double = 0.2
+    public var axTypeSettleTimeout: Double = 0.8
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
+    /// Lightweight single-element read-only AX snapshot for foreground `drive` `type` verification.
+    /// Zero tree traversal, bounded 50ms IPC timeout, never reads secure fields, never leaks text.
+    struct DriveFocusedTextSnapshot {
+        let before: String
+        let readAfter: () -> String?
+    }
+    /// Bounded post-type readback window for foreground `drive` `type` (seconds).
+    var driveTypeReadbackTimeout: TimeInterval = 0.06
+    /// Character ceiling for foreground `drive` AX text readback to avoid large-document IPC/copy stalls.
+    static let driveTypeMaxAXChars = 32_768
+    var readDriveFocusedText: (pid_t) -> DriveFocusedTextSnapshot?
     /// Bounded read-only recheck window for Finder's File -> Open (⌘O) menu item
     /// after selecting a row from an initially empty selection (G8). Never replays input.
-    public var folderMenuSettleTimeout: Double = 0.25
+    public var folderMenuSettleTimeout: Double = 0.8
     var folderMenuSettleStepUs: useconds_t = 15_000
     var folderMenuSleep: (useconds_t) -> Void = { usleep($0) }
 
-    public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
+    public init(mode: InputMode, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
-        self.targetApp = targetApp
-        self.poster = poster ?? CGEventPoster()
+        let resolvedPoster = poster ?? CGEventPoster()
+        self.poster = resolvedPoster
         self.clock = clock
+        let isLivePoster = resolvedPoster is CGEventPoster
+        let secureCheck: () -> Bool = isLivePoster ? { IsSecureEventInputEnabled() } : { false }
+        self.frontmostBundleID = isLivePoster ? { Apps.frontmost?.bundleIdentifier } : { nil }
+        self.activeDisplays = isLivePoster ? { Displays.all() } : { [] }
+        self.windowBoundsForPID = isLivePoster ? { Self.onScreenWindows(for: $0) } : { _ in [] }
+        self.systemFocusedPID = isLivePoster ? { Self.liveSystemFocusedPID() } : { nil }
+        self.isSecureInputEnabled = secureCheck
+        self.periodSubstitutionGuard = isLivePoster ? PeriodSubstitutionGuard.shared : nil
+        self.readDriveFocusedText = isLivePoster
+            ? { pid in Self.defaultReadDriveFocusedText(pid: pid, isSecureInputEnabled: secureCheck) }
+            : { _ in nil }
+    }
+
+    /// Reads ONLY role, subrole, and character count BEFORE ever touching `kAXValueAttribute`
+    /// so password/secure fields and huge documents never trigger a value IPC read (ADR 0001).
+    private static func defaultReadDriveFocusedText(
+        pid: pid_t,
+        isSecureInputEnabled: @escaping () -> Bool
+    ) -> DriveFocusedTextSnapshot? {
+        guard AXPermission.trusted, !isSecureInputEnabled() else { return nil }
+        let app = AXNode.application(pid: pid)
+        AXUIElementSetMessagingTimeout(app.element, 0.05)
+        guard let focused = app.focused, focused.pid == pid else { return nil }
+        AXUIElementSetMessagingTimeout(focused.element, 0.05)
+        let meta = focused.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXNumberOfCharactersAttribute])
+        let role = meta.string(kAXRoleAttribute) ?? ""
+        let subrole = meta.string(kAXSubroleAttribute) ?? ""
+        guard AXNode.textRoles.contains(role), !AXSearch.isSecure(role: role, subrole: subrole) else { return nil }
+        if let count = (meta.values[kAXNumberOfCharactersAttribute] as? NSNumber)?.intValue,
+           count > driveTypeMaxAXChars {
+            return nil
+        }
+        guard !isSecureInputEnabled(), let before = focused.value,
+              before.utf16.count <= driveTypeMaxAXChars else { return nil }
+        return DriveFocusedTextSnapshot(before: before, readAfter: {
+            guard !isSecureInputEnabled(), focused.pid == pid else { return nil }
+            let postMeta = focused.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXNumberOfCharactersAttribute])
+            let postRole = postMeta.string(kAXRoleAttribute) ?? ""
+            let postSubrole = postMeta.string(kAXSubroleAttribute) ?? ""
+            guard AXNode.textRoles.contains(postRole),
+                  !AXSearch.isSecure(role: postRole, subrole: postSubrole) else { return nil }
+            if let count = (postMeta.values[kAXNumberOfCharactersAttribute] as? NSNumber)?.intValue,
+               count > driveTypeMaxAXChars + 4096 {
+                return nil
+            }
+            return focused.value
+        })
+    }
+
+    private func verifyDriveTypeReadback(_ text: String, snapshot: DriveFocusedTextSnapshot) -> Bool {
+        guard !isSecureInputEnabled(), snapshot.before.utf16.count <= Self.driveTypeMaxAXChars else { return false }
+        let normText = Self.normalizeAXText(text)
+        guard !normText.isEmpty else { return false }
+        let normBefore = Self.normalizeAXText(snapshot.before)
+        let beforeContains = normBefore.contains(normText)
+        let beforeCount = beforeContains ? Self.occurrenceCount(of: normText, in: normBefore) : 0
+        let maxAfterLen = Self.driveTypeMaxAXChars + text.utf16.count + 256
+        let deadline = clock.now() + max(0, driveTypeReadbackTimeout)
+        let stepUs: useconds_t = 15_000
+        let maxAttempts = max(1, Int((driveTypeReadbackTimeout * 1000 / 15).rounded()) + 1)
+        var attempt = 0
+        while attempt < maxAttempts {
+            if cancelled || isSecureInputEnabled() { return false }
+            if attempt > 0 && clock.now() > deadline { break }
+            if let after = snapshot.readAfter(), after.utf16.count <= maxAfterLen {
+                let normAfter = Self.normalizeAXText(after)
+                if normAfter != normBefore, normAfter.contains(normText),
+                   (!beforeContains || Self.occurrenceCount(of: normText, in: normAfter) > beforeCount) {
+                    return true
+                }
+            }
+            attempt += 1
+            if attempt >= maxAttempts || clock.now() + Double(stepUs) / 1_000_000 > deadline { break }
+            axTypeSleep(stepUs)
+        }
+        return false
     }
 
     public var inputBackend: String {
@@ -424,12 +660,15 @@ public final class Executor {
     /// Only input may wait for a pending Background launch and consume it.
     /// A state report runs on the main thread that updates the running app list.
     func targetPID(at point: CGPoint?, waitForLaunch: Bool) -> pid_t? {
-        if let name = targetApp {
-            guard let app = Apps.find(name), !app.isTerminated else { return nil }
-            let pid = app.processIdentifier
-            return pid > 0 ? pid : nil
+        if let p = point {
+            let hit = hasCustomPidAtPoint ? pidAtPoint(p) : Apps.pidAt(p, excluding: [ownPID])
+            if let pid = hit { return pid > 0 ? pid : nil }
+            // In single-screen mode, never fall back from empty wallpaper / uncovered point
+            // on the shared display to an app on an unshared display or an unrelated lastPID.
+            if (sharedDisplay != nil || requireSharedDisplay), poster is CGEventPoster || hasCustomPidAtPoint {
+                return nil
+            }
         }
-        if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid > 0 ? pid : nil }
         if let path = launchingPath {
             // A Background `open` of an app still launching: its keys wait for
             // it, and never go to the app used before or the one in front.
@@ -440,6 +679,10 @@ public final class Executor {
         }
         // A present but invalid PID must not fall through to the app in front.
         if let last = lastPID { return last > 0 ? last : nil }
+        if hasCustomFrontmostPID {
+            if let pid = frontmostPID(), pid > 0, pid != ownPID { return pid }
+            return nil
+        }
         if let app = Apps.frontmost, !app.isTerminated {
             let pid = app.processIdentifier
             if pid > 0, pid != ownPID { return pid }
@@ -460,8 +703,8 @@ public final class Executor {
 
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
                         commandID: String? = nil, afterClick: String? = nil,
+                        afterClickMaxAgeMs: Double = 5000,
                         folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil,
-                        singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil,
                         frameRecipient: ProcessIdentity? = nil,
                         preDispatchCheck: (() -> String?)? = nil) -> ExecOutcome {
         // Evaluate pre-dispatch fence BEFORE clearing `cancelled`, so a stale command
@@ -488,10 +731,10 @@ public final class Executor {
         // path (AX, pid or HID), including keys held earlier. Where keys go only
         // to the shared app, no system shortcut either. Text typed while cmd or
         // control is held would be shortcuts too.
-        if case .holdMouse = cmd, let display = linkedDisplay {
+        if case .holdMouse = cmd, sharedDisplay != nil || requireSharedDisplay {
             let current = pointerLocation()
             let p = mode == .drive ? CGPoint(x: current.x, y: current.y) : lastPoint
-            guard let p, display.contains(p.x, p.y) else {
+            guard acceptsSharedDisplayPoint(p) else {
                 return ExecOutcome(ok: false, error: "off_target_window", via: "none")
             }
         }
@@ -514,24 +757,16 @@ public final class Executor {
         if case .type = cmd, shortcutModifierHeld {
             return ExecOutcome(ok: false, error: Self.modifiedTypeRefused, via: "none")
         }
-        if singleWindow != nil {
-            guard mode == .background, restrictClicksToTarget, targetApp != nil, linkedDisplay == nil,
-                  held.isEmpty, folder == nil, afterClick == nil, !directPixels, case .press(let keys) = cmd,
-                  keys.count == 1, ["left", "right", "up", "down"].contains(keys[0]) else {
-                return ExecOutcome(ok: false, error: "stale_target", via: "none")
-            }
-        }
-        if folder != nil && !((mode == .background || (mode == .drive && restrictClicksToTarget)) &&
+        if folder != nil && !((mode == .background || mode == .drive) &&
             preferAX && held.isEmpty && !directPixels &&
-            commandID == nil && afterClick == nil && targetApp != nil && linkedDisplay == nil && Self.isFolderGesture(cmd)) {
+            commandID == nil && afterClick == nil && Self.isFolderGesture(cmd)) {
             return ExecOutcome(ok: false, error: "stale_target", via: "none")
         }
         if let afterClick {
             guard case .type(let text) = cmd, mode == .background, preferAX, held.isEmpty,
                   let binding, binding.id == afterClick, binding.target.pid == lastPID,
                   targetAlive(binding.target), matchesLiveOpen(binding.target.pid, commandID: commandID),
-                  acceptsLinkedKey(binding.target.pid), clock.ms(since: binding.time) <= 5000,
-                  targetApp == nil || (restrictClicksToTarget ? boundTarget() : keyTarget()) == binding.target,
+                  acceptsSharedDisplayKey(binding.target.pid), clock.ms(since: binding.time) <= afterClickMaxAgeMs,
                   let outcome = binding.insert(self, text) else {
                 return ExecOutcome(ok: false, error: "focus_unverified", via: "none")
             }
@@ -556,6 +791,26 @@ public final class Executor {
         }
         if cmd.isShow {  // points and ink: the overlay draws them, in every mode
             return ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), cursor: cursor)
+        }
+        // Strict single-screen pointer isolation across all modes (StarDive, planner, drive, background):
+        // verify the shared display is still active and all pointer targets stay inside it before any AX guard or dispatch.
+        if sharedDisplay != nil || requireSharedDisplay {
+            switch cmd {
+            case .click, .double, .move, .scroll:
+                guard acceptsSharedDisplayPoint(cursor) else {
+                    return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                }
+            case .drag(_, _, let x2, let y2):
+                let drop = mapping.map { m -> CGPoint in
+                    let g = m.toGlobal(Double(x2), Double(y2))
+                    return CGPoint(x: g.x, y: g.y)
+                }
+                guard acceptsSharedDisplayPoint(cursor), acceptsSharedDisplayPoint(drop) else {
+                    return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                }
+            default:
+                break
+            }
         }
         if case .wait(let ms) = cmd {
             guard waitCancelable(ms: ms) else {
@@ -597,93 +852,78 @@ public final class Executor {
                     ExecOutcome(ok: false, error: "off_target_window", via: "none",
                                 observed: ["ax_result": reason], cursor: cursor)
                 }
-                guard let capture = boundTarget(), let cursor, capture.pid != ownPID,
+                guard let capture = processIdentity(folder.snapshot.pid), let cursor, capture.pid != ownPID,
                       frontmostPID() == capture.pid, targetAlive(capture) else {
                     return refuseFolder("target_not_front")
                 }
-                guard let hit = Self.boundFolderHit(folder, pid: capture.pid, point: cursor),
-                      hit.listFocused(), hit.stillMatches(), FolderMenu.modifiersClear() else {
+                if (sharedDisplay != nil || requireSharedDisplay), !acceptsSharedDisplayKey(capture.pid) {
+                    return refuseFolder("target_not_front")
+                }
+                guard let hit = resolveBoundFolderHit(folder, capture.pid, cursor),
+                      hit.listFocused(), hit.stillMatches(), areFolderModifiersClear() else {
                     return refuseFolder("row_changed")
                 }
-                guard let window = Self.folderReceiver(cursor, target: capture.pid) else {
+                guard let window = resolveFolderReceiver(cursor, capture.pid) else {
                     return refuseFolder("receiver_blocked")
                 }
                 beforeDown = { [unowned self] in
-                    !self.cancelled && self.boundTarget() == capture && self.targetAlive(capture)
-                        && hit.stillMatches() && hit.listFocused() && FolderMenu.modifiersClear()
-                        && Self.folderReceiver(cursor, target: capture.pid) == window
+                    !self.cancelled && self.targetAlive(capture)
+                        && hit.stillMatches() && hit.listFocused() && self.areFolderModifiersClear()
+                        && self.resolveFolderReceiver(cursor, capture.pid) == window
                         && self.frontmostPID() == capture.pid && !self.cancelled
                 }
             }
-            // A release without a point (`release_mouse`) always goes through.
-            if beforeDown == nil, targetApp != nil, restrictClicksToTarget, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
-                // HID events land on the frontmost window under the point:
-                // refuse any where that is not the target app's.
-                guard let stack = windowStack() else {
-                    return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
-                }
-                if let off = CaptureSource.offTarget(planned, stack: stack, pointer: pointerLocation()) {
-                    let msg = Self.offTarget(app: targetApp ?? "the target app", blocker: off.blocker)
-                    var out = ExecOutcome(ok: false, error: msg.error, via: "none", planned: planned, cursor: cursor)
-                    out.localNote = msg.localNote
-                    return out
-                }
-            }
-            // Private mode: HID keys go to whatever app is in front, and focus
-            // can move between the chunks of one long `type`. Each key down
-            // and each typed chunk first checks the bound target is still the
-            // frontmost app; on a change nothing more is typed and held keys
-            // are let go. Whole-display shortcuts use the source frame instead.
-            // Keys go to the shared app's process, not the HID stream, so a
-            // panel that takes keyboard focus while the app stays in front
-            // (Spotlight, Alfred, the emoji picker) and system shortcuts
-            // (screenshots) never get them. Clicks stay HID events.
+            // Whole-display shortcuts use the source frame recipient when known.
             var keyGuard: (() -> Bool)?
             var keysTo: PostTarget?
             var quitTarget: ProcessIdentity?
+            let isCmdO: Bool = {
+                if case .press(let keys) = cmd { return Self.chordKeys(keys) == ["cmd", "o"] }
+                return false
+            }()
+            let directoryProof: FileRowSelection? = isCmdO ? directory : nil
             let scopedShortcut = !keysStayInApp && (closing != nil || (frameRecipient != nil && isAppShortcut(cmd)))
             defer { if scopedShortcut { keyPID = nil } }
+            var keyGuardError = "stale_target"
             if scopedShortcut {
                 guard held.isEmpty, let target = frameRecipient, target.pid > 0, target.pid != ownPID,
-                      frontmostPID() == target.pid, targetAlive(target) else {
+                      effectiveDriveFocusPID() == target.pid,
+                      (closing == nil || frontmostPID() == target.pid),
+                      targetAlive(target) else {
                     releaseAll()
                     return ExecOutcome(ok: false, error: "stale_target", via: "none")
                 }
-                keyGuard = { [unowned self] in
-                    self.frontmostPID() == target.pid && self.targetAlive(target)
+                if (sharedDisplay != nil || requireSharedDisplay), !acceptsSharedDisplayKey(target.pid) {
+                    releaseAll()
+                    return ExecOutcome(ok: false, error: "off_target_window", via: "none")
                 }
+                if let directoryProof, !directoryProof.valid(target) {
+                    releaseAll()
+                    return ExecOutcome(ok: false, error: "selection_unverified", via: "none")
+                }
+                keyGuard = { [unowned self] in
+                    self.effectiveDriveFocusPID() == target.pid
+                        && (closing == nil || self.frontmostPID() == target.pid)
+                        && self.targetAlive(target)
+                        && (directoryProof?.valid(target) ?? true)
+                }
+                keyGuardError = directoryProof != nil ? "selection_unverified" : Self.targetChanged
                 if closing == .quit { quitTarget = target }
                 keyPID = target.pid
                 keysTo = .process(target.pid)
-            } else if targetApp != nil, restrictClicksToTarget {
-                if planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }) {
-                    guard let target = keyTarget() else {
-                        releaseAll()  // keys an earlier `hold` line left down
-                        return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
-                    }
-                    // A click just before may still be bringing it forward: wait
-                    // for the first key only, never once anything was typed.
-                    guard target.pid > 0, target.pid != ownPID, waitFrontmost(target.pid), targetAlive(target) else {
-                        releaseAll()
-                        return ExecOutcome(ok: false, error: Self.keysOffTarget, via: "none", planned: planned, cursor: cursor)
-                    }
-                    let proof: FileRowSelection?
-                    if case .press(let keys) = cmd, Self.chordKeys(keys) == ["cmd", "o"] {
-                        proof = directory
-                    } else { proof = nil }
-                    keyGuard = { [unowned self] in
-                        self.frontmostPID() == target.pid && self.targetAlive(target)
-                            && (proof?.valid(target) ?? true)
-                    }
-                    if closing == .quit { quitTarget = target }
-                    keyPID = target.pid
-                }
-                // A release goes where its key went down.
-                keysTo = keyPID.map { .process($0) }
             }
-            // Keys posted to the shared app's process are not HID events.
             let via = planned.isEmpty ? "noop"
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
+            let driveTextSnapshot: DriveFocusedTextSnapshot?
+            if case .type(let text) = cmd, !text.isEmpty, preferAX, held.isEmpty, !isSecureInputEnabled(),
+               let pid = keyPID ?? effectiveDriveFocusPID(), pid > 0, pid != ownPID {
+                if (sharedDisplay != nil || requireSharedDisplay), !acceptsSharedDisplayKey(pid) {
+                    return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                }
+                driveTextSnapshot = readDriveFocusedText(pid)
+            } else {
+                driveTextSnapshot = nil
+            }
             let sentBefore = postedCount
             var secondTap: String?
             var t = clock.now()
@@ -694,18 +934,14 @@ public final class Executor {
                 } else {
                     t = try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard, beforeDown: beforeDown) ?? t
                 }
-            } catch is TargetLeftFront {
-                if beforeDown != nil {
-                    return ExecOutcome(ok: false, error: "press_unverified", via: "hid-events",
-                                       postedAt: t, observed: ["ax_result": "receiver_changed",
-                                                               "posted": String(postedCount - sentBefore)],
-                                       planned: planned, cursor: cursor)
-                }
-                // Keys stop only on the pid path, so what went out went to the pid.
-                return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
-                                   postedAt: t, planned: planned, cursor: cursor)
+            } catch is TargetLeftFront where beforeDown != nil {
+                return ExecOutcome(ok: false, error: "press_unverified", via: postedCount > sentBefore ? "hid-events" : "none",
+                                   postedAt: t, observed: ["ax_result": "receiver_changed",
+                                                           "posted": String(postedCount - sentBefore)],
+                                   planned: planned, cursor: cursor)
             } catch {
-                return postingFailure(error, since: sentBefore, via: via, at: t, planned: planned, cursor: cursor)
+                return postingFailure(error, since: sentBefore, via: via, at: t, planned: planned, cursor: cursor,
+                                      targetError: keyGuardError)
             }
             if let quitTarget {
                 let count = postedCount - sentBefore
@@ -721,13 +957,19 @@ public final class Executor {
                let down = planned.first(where: { $0.kind == .mouseDown }), let x = down.x, let y = down.y {
                 observed = ["screen_x": String(x), "screen_y": String(y)]
             }
+            if let driveTextSnapshot, case .type(let text) = cmd,
+               verifyDriveTypeReadback(text, snapshot: driveTextSnapshot) {
+                observed["ax_result"] = "insertion_verified"
+            }
             return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
                               directPixels: directPixels && cursor != nil, commandID: commandID, directory: directory,
-                              folder: folder, reviewedProcess: reviewedProcess, singleWindow: singleWindow)
+                              folder: folder, reviewedProcess: reviewedProcess)
         }
     }
+
+    private struct OffSharedDisplay: Error {}
 
     /// Any event that left the process rules out a zero-delivery refusal,
     /// including cancellation and errors that occur between two events.
@@ -735,19 +977,23 @@ public final class Executor {
                                 planned: [OSEvent], cursor: CGPoint?, observed: [String: String] = [:],
                                 targetError: String = "stale_target") -> ExecOutcome {
         let reason: String
+        var extraObserved = observed
         switch error {
         case let veto as FinalReviewVetoed: reason = veto.error
         case let refused as RefusedKeys: reason = refused.message
+        case is SecureInputActive:
+            reason = "stale_target"
+            extraObserved["reason"] = "secure_input_active"
+        case is OffSharedDisplay: reason = "off_target_window"
         case is TargetLeftFront: reason = targetError
         case is CancellationError: reason = "stale_context"
         default: reason = String(describing: error)
         }
         guard postedCount > start else {
-            return ExecOutcome(ok: false, error: reason, via: "none", planned: planned, cursor: cursor)
+            return ExecOutcome(ok: false, error: reason, via: "none", observed: extraObserved, planned: planned, cursor: cursor)
         }
-        var receipt = observed
-        receipt["posted"] = String(postedCount - start)
-        return ExecOutcome(ok: false, error: reason, via: via, postedAt: time, observed: receipt,
+        extraObserved["posted"] = String(postedCount - start)
+        return ExecOutcome(ok: false, error: reason, via: via, postedAt: time, observed: extraObserved,
                            planned: planned, cursor: cursor)
     }
 
@@ -769,14 +1015,21 @@ public final class Executor {
     /// `beforeKey`: checked before each key down and unicode chunk; false
     /// stops the batch (held keys are released) with `TargetLeftFront`.
     /// `keysTo`: where key and unicode events go instead of `target`
-    /// (Private Drive: the shared app's pid).
+    /// (Drive scoped shortcuts: the frame recipient's pid).
     /// Returns the drop timestamp for drags. A frame showing motion while
     /// the button is still down cannot show the result of the drop.
     @discardableResult
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil,
                  beforeKey: (() -> Bool)? = nil, beforeDown: (() -> Bool)? = nil) throws -> Double? {
+        let typedText = evs.compactMap { $0.kind == .unicode ? $0.text : nil }.joined()
+        let activePeriodGuard = (!typedText.isEmpty && PeriodSubstitutionGuard.needsGuard(for: typedText))
+            ? periodSubstitutionGuard : nil
+        var periodGuardEntered = false
+        defer { if periodGuardEntered { activePeriodGuard?.end() } }
+
         var droppedAt: Double?
         var prevKind: OSEvent.Kind?
+        var lastUnicodeScopeCheck: (pid: pid_t?, at: Double)?
         do {
             for e in evs {
                 // Let the receiver process the first up before the second
@@ -791,13 +1044,27 @@ public final class Executor {
                 }
                 prevKind = e.kind
                 if cancelled { throw CancellationError() }
-                if linkedDisplay != nil, e.kind == .keyDown || e.kind == .unicode {
-                    let pid: pid_t?
+                if sharedDisplay != nil || requireSharedDisplay, e.kind == .keyDown || e.kind == .unicode {
+                    let checkNow = clock.now()
+                    let ok: Bool
                     switch keysTo ?? target {
-                    case .system: pid = frontmostPID()
-                    case .process(let id): pid = id
+                    case .system:
+                        let sys = systemFocusedPID()
+                        let front = frontmostPID()
+                        let effectivePID = (sys != nil && sys != front) ? sys : front
+                        if e.kind == .unicode, let prev = lastUnicodeScopeCheck,
+                           prev.pid == effectivePID, checkNow - prev.at < 0.15 {
+                            ok = true
+                        } else {
+                            ok = acceptsSharedDisplayKey(effectivePID)
+                            if ok && e.kind == .unicode { lastUnicodeScopeCheck = (effectivePID, checkNow) }
+                        }
+                    case .process(let id):
+                        // Background mode does not interrupt on user mouse/keyboard input, so check every
+                        // chunk live to prevent mid-typing focus switch to an unshared window of the same app.
+                        ok = acceptsSharedDisplayKey(id)
                     }
-                    guard acceptsLinkedKey(pid) else { throw TargetLeftFront() }
+                    guard ok else { throw OffSharedDisplay() }
                 }
                 if let beforeDown, e.kind == .mouseDown, !beforeDown() { throw TargetLeftFront() }
                 if let beforeKey, e.kind == .keyDown || e.kind == .unicode, !beforeKey() { throw TargetLeftFront() }
@@ -812,8 +1079,16 @@ public final class Executor {
                     throw RefusedKeys(message: Self.modifiedTypeRefused)
                 }
                 // Window, focus and AX checks can block. Fence after these
-                // reads, including cancellation that arrived during a read.
+                // reads, including cancellation and Secure Event Input changes.
                 if let veto = activePreDispatchCheck?() { throw FinalReviewVetoed(error: veto) }
+                if e.kind == .keyDown || e.kind == .unicode, isSecureInputEnabled() {
+                    ClientLogs.log(.input, level: .warning, "refused keyboard dispatch: secure event input active")
+                    throw SecureInputActive()
+                }
+                if e.kind == .unicode, !periodGuardEntered, let activePeriodGuard {
+                    activePeriodGuard.begin()
+                    periodGuardEntered = true
+                }
                 if e.kind == .sleep {
                     if poster is CGEventPoster {
                         guard waitCancelable(ms: e.ms) else { throw CancellationError() }
@@ -873,8 +1148,7 @@ public final class Executor {
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
                     directPixels: Bool, commandID: String? = nil, directory: FileRowSelection? = nil,
-                    folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil,
-                    singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil) -> ExecOutcome {
+                    folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -886,7 +1160,11 @@ public final class Executor {
             }
             return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), planned: planned)
         case .inspect:
-            guard let p = cursor, let pid = targetPID(at: p) else { return fail("no_target_app") }
+            guard let p = cursor else { return fail("no_target_app") }
+            if sharedDisplay != nil || requireSharedDisplay {
+                guard acceptsSharedDisplayPoint(p) else { return fail("off_target_window") }
+            }
+            guard let pid = targetPID(at: p) else { return fail("no_target_app") }
             let node = AXNode.application(pid: pid).element(at: p)
             return ExecOutcome(ok: true, via: "ax-read", postedAt: clock.now(), observed: node?.summary ?? [:], planned: planned, cursor: cursor)
         default:
@@ -900,10 +1178,6 @@ public final class Executor {
             guard let cursor, clickProcess(at: cursor) == reviewedProcess else { return fail("stale_target") }
             pid = reviewedProcess.pid
             capture = reviewedProcess
-        } else if singleWindow != nil {
-            guard let target = boundTarget(), targetAlive(target) else { return fail("stale_target") }
-            pid = target.pid
-            capture = target
         } else if let cursor, commandID != nil, stateLock.withLock({ openedLive != nil }) {
             // Never fall back to the last keyboard target for a covered or empty point.
             guard let owner = clickProcess(at: cursor) else { return fail("opened_app_not_at_target") }
@@ -911,25 +1185,11 @@ public final class Executor {
             capture = owner
             reviewedProcess = owner
         } else if directPixels, let cursor {
-            // A background pixel belongs to this capture, never the last app
-            // used for keyboard input or an AX ancestor of the point.
-            if targetApp != nil {
-                let target = restrictClicksToTarget ? boundTarget() : keyTarget()
-                guard let target, target.pid != ownPID, targetAlive(target) else { return fail("stale_target") }
-                pid = target.pid
-                capture = target
-            } else {
-                guard let owner = Apps.pidAt(cursor, excluding: [ownPID]) else { return fail("no_target_app") }
-                pid = owner
-                guard let instance = ProcessIdentity.of(owner) else { return fail("stale_target") }
-                capture = instance
-            }
+            guard let instance = clickProcess(at: cursor) else { return fail("stale_target") }
+            pid = instance.pid
+            capture = instance
         } else {
             guard let target = targetPID(at: cursor) else { return fail("no_target_app") }
-            if let bound = boundTarget() {
-                guard target == bound.pid, targetAlive(bound) else { return fail("stale_target") }
-                capture = bound
-            }
             pid = target
         }
         if pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
@@ -940,18 +1200,24 @@ public final class Executor {
             releaseAll()
             return fail("target_changed")
         }
-        lastPID = pid
-        launchingPath = nil  // a click on another app names where keys go now
-        if linkedDisplay != nil, planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }),
-           !acceptsLinkedKey(pid) {
+        let isKeyCommand: Bool = {
+            switch cmd {
+            case .type, .press, .hold: return true
+            default: return planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode })
+            }
+        }()
+        if (sharedDisplay != nil || requireSharedDisplay), isKeyCommand, !acceptsSharedDisplayKey(pid) {
             releaseAll()
             return fail("off_target_window")
         }
+        lastPID = pid
+        launchingPath = nil  // a click on another app names where keys go now
         if let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
         if let folder {
-            guard let capture, let cursor, let hit = Self.boundFolderHit(folder, pid: pid, point: cursor)
+            guard let capture = capture ?? processIdentity(pid), let cursor,
+                  let hit = Self.boundFolderHit(folder, pid: pid, point: cursor)
             else { return fail("stale_target") }
             return openFolder(hit, at: cursor, target: capture) { FolderMenu.lookup(pid) }
         }
@@ -969,8 +1235,6 @@ public final class Executor {
                 if let insert = hit?.insert, let id = commandID, !id.isEmpty {
                     textTarget = ClickedField(id: id, target: capture, time: clock.now(), insert: insert)
                 }
-            } else if targetApp != nil, let capture, let hit = Self.fileRowHit(pid: pid, point: p) {
-                return selectFileRow(hit, at: p, target: capture, planned: planned)
             } else if let hit = app.elementOrDeepest(at: p),
                       let out = axClick(hit, planned: planned, cursor: p) {
                 return out
@@ -997,7 +1261,7 @@ public final class Executor {
         if cancelled || capture.map({ !targetAlive($0) }) == true { return fail("stale_target") }
         if let reviewedProcess {
             guard let cursor, clickProcess(at: cursor) == reviewedProcess else { return fail("stale_target") }
-        } else if !directPixels, let capture, boundTarget() != capture { return fail("stale_target") }
+        }
         guard matchesLiveOpen(pid, commandID: commandID) else { return fail("opened_app_not_at_target") }
         var beforeKey: (() -> Bool)?
         var quitTarget: ProcessIdentity?
@@ -1008,38 +1272,26 @@ public final class Executor {
             beforeKey = { [unowned self] in self.targetAlive(target) }
             if closing == .quit { quitTarget = target }
         }
+        var beforeKeyError = "stale_target"
         if let directory, case .press(let keys) = cmd, Self.chordKeys(keys) == ["cmd", "o"] {
-            guard let capture, planHeld.isEmpty, commandID == nil else { return fail("selection_unverified") }
+            guard let capture = capture ?? processIdentity(pid), planHeld.isEmpty, commandID == nil else {
+                return fail("selection_unverified")
+            }
             beforeKey = { directory.valid(capture) }
+            beforeKeyError = "selection_unverified"
         }
-        // Direct pixel receipts stay scoped to the bound process. Only
+        // Direct pixel receipts stay scoped to the process. Only
         // planned input needs the additional dispatch diagnostics.
         var observed = ["pid": String(pid)]
-        if !directPixels && reviewedProcess == nil && singleWindow == nil { observed["front"] = frontmostPID() == pid ? "1" : "0" }
+        if !directPixels && reviewedProcess == nil { observed["front"] = frontmostPID() == pid ? "1" : "0" }
         let sentBefore = postedCount
         var t = clock.now()
-        var windowCheck = WindowCheck.denied
-        if let singleWindow {
-            guard let capture else { return fail("stale_target") }
-            beforeKey = { [unowned self] in
-                let check = singleWindow(capture)
-                guard boundTarget() == capture, targetAlive(capture), !cancelled else { return false }
-                windowCheck = check
-                t = clock.now()
-                return check == .ready
-            }
-        }
         do {
             t = try postAll(planned, to: .process(pid), beforeKey: beforeKey) ?? t
         } catch {
-            if error is TargetLeftFront, singleWindow != nil {
-                // Only a bare arrow can reach this check, before its first OS event.
-                return fail(windowCheck == .advanced && postedCount == sentBefore && !cancelled
-                            ? "strategy_frame_advanced" : "stale_target")
-            }
             return postingFailure(error, since: sentBefore, via: "pid-events", at: t,
                                   planned: planned, cursor: cursor, observed: observed,
-                                  targetError: beforeKey == nil ? "off_target_window" : "selection_unverified")
+                                  targetError: beforeKeyError)
         }
         if let quitTarget {
             return quitReceipt(quitTarget, postedAt: t, since: sentBefore, planned: planned)
@@ -1050,7 +1302,7 @@ public final class Executor {
             clickedField = textTarget
             return true
         }) { observed["text_target"] = "bound" }
-        if !directPixels, reviewedProcess == nil, singleWindow == nil, let f = app.focused {
+        if !directPixels, reviewedProcess == nil, let f = app.focused {
             observed.merge(f.summary.mapValues { $0 }, uniquingKeysWith: { a, _ in a })
         }
         return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "pid-events", postedAt: t, observed: observed, planned: planned, cursor: cursor)
@@ -1566,8 +1818,6 @@ public final class Executor {
         return failed ? "open_failed" : nil
     }
 
-    /// Set by the session. Missing capture identity must never select a default browser.
-    public var targetBrowser: () -> URL? = { nil }
     /// Only an active task can remember its last successful app open.
     /// Direct commands with no task leave the default browser alone.
     struct TaskOpens {
@@ -1584,32 +1834,17 @@ public final class Executor {
     }
     public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
-    /// With a target app, `open` may only bring that app forward.
-    func isTargetApp(_ path: String) -> Bool {
-        guard let t = targetApp?.lowercased() else { return true }
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        if let running = Apps.find(t)?.bundleURL?.standardizedFileURL, running == url { return true }
-        if url.deletingPathExtension().lastPathComponent.lowercased() == t { return true }
-        return Bundle(url: url)?.bundleIdentifier?.lowercased() == t
-    }
-
     /// `open "name"`: no input events. Background opens without bringing
-    /// anything forward; drive brings it forward. A session with a target app
-    /// opens only that app. Drive reports only the opened app's display name
-    /// for verification.
+    /// anything forward; drive brings it forward. Drive reports only the opened
+    /// app's display name for verification.
     func open(_ name: String, bindLive: Bool = false) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         let target: OpenTarget
         do {
             if let url = try OpenTarget.linkURL(name) {
                 var browser: URL?
-                if targetApp != nil {
-                    guard url.scheme?.lowercased() != "mailto", let app = targetBrowser() else {
-                        return fail("off_target_app")
-                    }
-                    browser = app
-                } else if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-                          let opened = taskOpens?.lastApp, isBrowser(opened, url) {
+                if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                   let opened = taskOpens?.lastApp, isBrowser(opened, url) {
                     // "open Safari, then the page": the page belongs in the
                     // browser this task just opened. Without one it goes to
                     // the default browser, even when another browser is in front.
@@ -1629,12 +1864,10 @@ public final class Executor {
         switch target {
         case .link(let url, _):
             kind = url.scheme?.lowercased() == "mailto" ? "draft" : "url"
-        case .app(let path):
+        case .app:
             kind = "app"
-            if !isTargetApp(path) { return fail("off_target_app") }
         case .folder:
             kind = "folder"
-            if targetApp != nil { return fail("off_target_app") }
         }
         if let veto = activePreDispatchCheck?() { return fail(veto) }
         let t = clock.now()
@@ -1644,22 +1877,12 @@ public final class Executor {
         case .folder: taskOpens?.lastApp = nil
         case .link: break
         }
-        // Background opens without bringing the app forward, so nothing says
-        // where the next keys go: a `press cmd+l` straight after `open
-        // "Safari"` came back as no_target_app, or went to the app used before.
-        // The app just opened is now the one that receives pointless commands
-        // (keys, typing) until a click names another.
         if mode == .background, held.isEmpty {
             launchingPath = nil
             switch target {
             case .app(let path):
-                // NSWorkspace's list of running apps catches up on the main
-                // run loop, after the launch completes: an app that was not
-                // running can be missing from it here. Keys then went to the
-                // app in front ("open calculator and add 2 and 2" typed into
-                // Finder, public benchmark). Its keys wait for it instead.
                 let running = runningPID(path)
-                if bindLive, targetApp == nil {
+                if bindLive {
                     let instance = running.flatMap(processIdentity)
                     stateLock.withLock { openedLive = (path, instance) }
                 }
@@ -1670,7 +1893,6 @@ public final class Executor {
                     launchingPath = path
                 }
             case .link(let url, let browser):
-                // A following key must not go to the app used before the link.
                 lastPID = (browser ?? defaultHandler(url)).flatMap { runningPID($0.path) }
             case .folder: break
             }
@@ -1781,16 +2003,20 @@ public final class Executor {
         let pid: pid_t
         if visibleOnly {
             guard axOnly, held.isEmpty, selection == nil, isCurrent(), !node.isSecure else { return fail("stale_target") }
-            if let name = targetApp {
-                guard let match = Apps.find(name) else { return fail("no_target_app") }
-                pid = match.processIdentifier
-            } else {
-                guard let front = Apps.frontmost else { return fail("stale_target") }
-                pid = front.processIdentifier
-            }
+            guard let front = Apps.frontmost else { return fail("stale_target") }
+            pid = front.processIdentifier
         } else {
-            guard let name = targetApp, let match = Apps.find(name) else { return fail("no_target_app") }
-            pid = match.processIdentifier
+            guard let front = Apps.frontmost else { return fail("no_target_app") }
+            pid = front.processIdentifier
+        }
+        if sharedDisplay != nil || requireSharedDisplay {
+            let elementOnShared: Bool
+            if let frame = node.frame, Self.isValidBounds(frame) {
+                elementOnShared = acceptsSharedDisplayRect(frame)
+            } else {
+                elementOnShared = acceptsSharedDisplayKey(pid)
+            }
+            guard elementOnShared else { return fail("off_target_window") }
         }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         if pid == ownPID, !cmd.isShow { return refuseOwnInput([]) }
@@ -1859,13 +2085,6 @@ public final class Executor {
 
         switch cmd {
         case .pressElement:
-            if mode == .background || (mode == .drive && restrictClicksToTarget && linkedDisplay == nil),
-               preferAX, held.isEmpty, node.isText, let center,
-               let capture = boundTarget(), capture.pid == pid,
-               let hit = Self.fileRowHit(pid: pid, point: center, expected: node) {
-                if axOnly { return Self.axFocusFailed }
-                return selectFileRow(hit, at: center, target: capture, planned: [])
-            }
             if node.isText {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             } else if node.actions.contains(kAXPressAction) {
@@ -1944,13 +2163,26 @@ public final class Executor {
         return execute(.type(text: text), mapping: mapping)  // keys to the focused field
     }
 
+    var waitNow: () -> Date = { Date() }
+    var waitSleep: (useconds_t) -> Void = { usleep($0) }
+
     func waitFrontmost(_ pid: pid_t) -> Bool {
-        let deadline = Date().addingTimeInterval(frontmostWait)
+        var deadline = waitNow().addingTimeInterval(frontmostWait)
+        var extendedForHelper = false
         while true {
             if cancelled { return false }
             if frontmostPID() == pid { return true }
-            if !(Date() < deadline) { return false }  // `<` only: see #1167
-            usleep(20_000)
+            switch TransientFocusPolicy.classify(bundleID: frontmostBundleID()) {
+            case .securityPrompt:
+                return false
+            case .benignHelper where !extendedForHelper && frontmostWait > 0:
+                extendedForHelper = true
+                deadline = deadline.addingTimeInterval(min(frontmostWait, 0.25))
+            default:
+                break
+            }
+            if !(waitNow() < deadline) { return false }  // `<` only: see #1167
+            waitSleep(20_000)
         }
     }
 
@@ -1983,18 +2215,35 @@ public final class Executor {
         }
     }
 
-    public func postRelease(_ plan: ReleasePlan) {
-        guard !plan.names.isEmpty else { return }
-        postLock.withLock {
+    /// A release plan clears the in-memory state before posting. Only successful
+    /// keyUp/mouseUp submissions belong in the receipt, in original press order.
+    private func postReleaseLocked(_ plan: ReleasePlan) -> [String] {
+        guard !plan.names.isEmpty else { return [] }
+        var posted = Set<String>()
+        for event in plan.events {
+            let target: PostTarget
             switch mode {
             case .drive:
-                // Private Drive posted keys to the shared app: release them there.
-                let keys: PostTarget = plan.keysPID.map { .process($0) } ?? .system
-                for e in plan.events { try? poster.post(e, to: Self.isKey(e) ? keys : .system) }
+                target = Self.isKey(event) ? plan.keysPID.map { .process($0) } ?? .system : .system
             case .background:
-                if let pid = plan.bgPID { for e in plan.events { try? poster.post(e, to: .process(pid)) } }
+                guard let pid = plan.bgPID else { return [] }
+                target = .process(pid)
+            }
+            do {
+                try poster.post(event, to: target)
+                if event.kind == .keyUp, let key = event.key { posted.insert(key) }
+                if event.kind == .mouseUp { posted.insert("mouse_\(event.button.rawValue)") }
+            } catch {
+                // Keep trying the other held inputs. Do not retry an ambiguous post.
+                continue
             }
         }
+        return plan.names.filter(posted.contains)
+    }
+
+    @discardableResult
+    public func postRelease(_ plan: ReleasePlan) -> [String] {
+        postLock.withLock { postReleaseLocked(plan) }
     }
 
     /// Release every held key and button. Returns the names released
@@ -2003,17 +2252,6 @@ public final class Executor {
     /// can be posted after release completes.
     @discardableResult
     public func releaseAll() -> [String] {
-        postLock.withLock {
-            let plan = takeHeldForRelease()
-            guard !plan.names.isEmpty else { return [] }
-            switch mode {
-            case .drive:
-                let keys: PostTarget = plan.keysPID.map { .process($0) } ?? .system
-                for e in plan.events { try? poster.post(e, to: Self.isKey(e) ? keys : .system) }
-            case .background:
-                if let pid = plan.bgPID { for e in plan.events { try? poster.post(e, to: .process(pid)) } }
-            }
-            return plan.names
-        }
+        postLock.withLock { postReleaseLocked(takeHeldForRelease()) }
     }
 }

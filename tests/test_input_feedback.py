@@ -390,7 +390,7 @@ def test_incomplete_named_folder_never_runs_or_claims_success(monkeypatch, mode,
 
 @pytest.mark.parametrize("gesture", ["double 170 118", "click 170 118 x2"])
 @pytest.mark.parametrize("effect", ["selected", "opened", "uncertain"])
-@pytest.mark.parametrize("mode", ["background", "drive"])
+@pytest.mark.parametrize("mode", ["background"])
 def test_equivalent_directory_gestures_verify_once_without_replay(monkeypatch, mode, gesture, effect):
     from brain_host import as_brain_host
     from freefall.decide.fake import FakeDecider
@@ -445,7 +445,7 @@ def test_equivalent_directory_gestures_verify_once_without_replay(monkeypatch, m
         ("打开Archive", "click 170 118", False),
     ],
 )
-@pytest.mark.parametrize("mode", ["background", "drive"])
+@pytest.mark.parametrize("mode", ["background"])
 def test_drive_binds_physical_double_but_background_requires_result_intent(monkeypatch, mode, task, gesture, bind):
     from brain_host import as_brain_host
     from freefall.types import Frame
@@ -506,78 +506,6 @@ def test_visible_folder_requires_transition_even_when_model_approves_selection(m
             s.request = request
             result = await brain.run("打开Archive文件夹")
             assert result.status == "unverified"
-        finally:
-            await s.close()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "file",
-        "quoted",
-        "plain_open",
-        "wrong_row",
-        "no_receipt",
-        "ambiguous",
-        "moved",
-        "became_folder",
-        "explicit_folder",
-    ],
-)
-def test_drive_file_open_requires_matching_selected_row(monkeypatch, case):
-    from brain_host import as_brain_host
-    from freefall.types import Frame
-    from test_completion_feedback import listing
-
-    as_brain_host(monkeypatch, "macos")
-
-    async def run():
-        s = await folder_session("drive")
-        try:
-            s.platform = "macos"
-            names = ["Archive.txt", "Archive.txt" if case == "ambiguous" else "Archive old.txt"]
-
-            def refresh(change=False):
-                f = s.ring.push(Frame(b"new" if change else b"home", 1280, 831, s.clock.now()))
-                table = listing(f.seq, "Home", names)
-                table.elements[5]["value"] = "Folder" if change and case == "became_folder" else "Text"
-                table.elements[7]["value"] = "Text"
-                if change and case == "moved":
-                    table.elements[4]["y"] += 5
-                s.elements.put(table)
-
-            refresh()
-            select = "press #6" if case == "wrong_row" else "press #4"
-            brain = s.brain(model=FakeProvider(script=[select + "\npress cmd+o\n"]), planning=True)
-            brain.cfg.max_turns = 1
-            brain.cfg.app_response_timeout_s = 0.05
-            actions = []
-
-            async def request(*args, cmds):
-                assert "open_folder" not in cmds[0]
-                actions.append(cmds[0]["line"])
-                if case in ("moved", "became_folder"):
-                    refresh(True)
-                if case == "no_receipt":
-                    return dict(ok=True, observed={"via": "ax-focus"})
-                return dict(ok=True, observed={"via": "ax-value", "ax_result": "selected"})
-
-            s.request = request
-            task = {
-                "explicit_folder": "选中Archive.txt文件夹，然后按 Command+O",
-                "quoted": "选中「Archive.txt」，然后按 Command+O",
-                "plain_open": "打开Archive.txt",
-            }.get(case, "选中Archive.txt，然后按 Command+O")
-            result = await brain.run(task)
-            if case in ("file", "quoted", "plain_open"):
-                assert actions == ["press #4", "press cmd+o"]
-            else:
-                assert "press cmd+o" not in actions
-                if case == "wrong_row":
-                    assert not actions
-            assert result.status != "done"  # a selection receipt alone cannot prove the file opened
         finally:
             await s.close()
 

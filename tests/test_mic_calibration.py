@@ -134,8 +134,9 @@ def test_profile_priority_and_recovery(tmp_path, monkeypatch):
     store.select_mic("second", "USB")
     assert store.get_profile().mic_uid == "second"
     assert store.get_profile("first").sensitivity_mode == "quiet"
-    assert store.path.parent.stat().st_mode & 0o777 == 0o700
-    doc = json.loads(store.path.read_text())
+    if os.name == "posix":
+        assert store.path.parent.stat().st_mode & 0o777 == 0o700
+    doc = json.loads(store.path.read_text(encoding="utf-8"))
     doc["profiles"]["second"]["sensitivity_mode"] = "not-a-mode"
     store.path.write_text(json.dumps(doc))
     assert store.resolve_gate_profile()[0] == gate_profile_for(None)
@@ -208,13 +209,13 @@ def test_eval(monkeypatch, tmp_path):
         async with live(monkeypatch, [peer]) as (a, client, mic, dial):
             a.duplex.audio_eval = log
             await mic.feed(3000, SILENCE)
-            assert json.loads(path.read_text())["duration_s"] == 60
+            assert json.loads(path.read_text(encoding="utf-8"))["duration_s"] == 60
             a.duplex.rebind = True
             await mic.say(secret)
             await until(lambda: a.turn and a.turn.done())
 
     asyncio.run(run())
-    raw = path.read_text()
+    raw = path.read_text(encoding="utf-8")
     assert secret not in raw and "private-uid" not in raw and "transcript" not in raw
     rows = [json.loads(x) for x in raw.splitlines()]
     assert [r["kind"] for r in rows] == ["window", "utterance", "window"]
@@ -231,12 +232,15 @@ def test_eval(monkeypatch, tmp_path):
             "utterance",
             dict(rows[1], close_reason="speaker_rejected", outcome="discarded", speaker_reason=spk_reason),
         )
-        assert json.loads(path.read_text().splitlines()[-1])["speaker_reason"] == spk_reason
+        assert json.loads(path.read_text(encoding="utf-8").splitlines()[-1])["speaker_reason"] == spk_reason
     with path.open("ab") as f:
         f.write((raw.encode() * (2100000 // len(raw.encode()) + 1)))
     log.write("window", rows[0])
-    assert 1000000 < path.stat().st_size < 1200000 and path.stat().st_mode & 0o777 == 0o600
-    assert all(json.loads(x)["kind"] for x in path.read_text().splitlines())
+    # Windows does not represent private NTFS ACLs as Unix permission bits.
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert 1000000 < path.stat().st_size < 1200000
+    assert all(json.loads(x)["kind"] for x in path.read_text(encoding="utf-8").splitlines())
 
 
 def test_cli(monkeypatch, tmp_path, capsys):
@@ -248,8 +252,13 @@ def test_cli(monkeypatch, tmp_path, capsys):
         "enroll_16k",
         lambda self, pcm: np.ones(speaker_embedding.DIM, dtype=np.float32) / np.sqrt(speaker_embedding.DIM),
     )
-    backend = speaker_profile.MemoryProfileBackend()
-    monkeypatch.setattr(speaker_profile, "KeychainProfileBackend", lambda: backend)
+    backends: dict[str, speaker_profile.MemoryProfileBackend] = {}
+
+    def make_backend(*, mic_uid=None):
+        acct = speaker_profile.speaker_account_for_mic(mic_uid)
+        return backends.setdefault(acct, speaker_profile.MemoryProfileBackend())
+
+    monkeypatch.setattr(speaker_profile, "KeychainProfileBackend", make_backend)
     orig = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda n: True if n == "sherpa_onnx" else orig(n))
 
@@ -260,7 +269,8 @@ def test_cli(monkeypatch, tmp_path, capsys):
     assert not run("status")["calibrated"]
     assert run("select", "--mic-uid", "usb", "--mic-name", "无线")["device_name"] == "无线"
     assert run("set-mode", "quiet")["sensitivity_mode"] == "quiet"
-    store = speaker_profile.MacSpeakerProfileStore()
+    store = speaker_profile.MacSpeakerProfileStore(mic_uid="usb")
+    other_store = speaker_profile.MacSpeakerProfileStore(mic_uid="builtin")
     for enabled in (False, True):
         if enabled:
             store.set_enabled(True, expected_model_sha256=speaker_embedding.MODEL_SHA256)
@@ -268,10 +278,12 @@ def test_cli(monkeypatch, tmp_path, capsys):
         result = run("calibrate", "--mic-uid", "usb", "--also-enroll-speaker")
         assert result["speaker_updated"] and result["calibrated"]
         assert store.load(expected_model_sha256=speaker_embedding.MODEL_SHA256).enabled == enabled
+        assert other_store.load(expected_model_sha256=speaker_embedding.MODEL_SHA256) is None
     assert run("status")["sensitivity_mode"] == "quiet"
     assert not run("delete", "--mic-uid", "usb")["calibrated"]
     assert run("report", "--days", "1", "--json") == []
-    assert (tmp_path / "data/mic-profiles.json").stat().st_mode & 0o777 == 0o600
+    if os.name == "posix":
+        assert (tmp_path / "data/mic-profiles.json").stat().st_mode & 0o777 == 0o600
 
 
 def test_session(monkeypatch, tmp_path):
@@ -286,11 +298,66 @@ def test_session(monkeypatch, tmp_path):
         for mode in ("nearfield", "auto"):
             await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
             try:
-                assert s.live.duplex.gate.profile.sensitivity_mode == mode
-                assert s.live.duplex.audio_eval.path.parent == tmp_path
+                ctrl = s.live.native_vad or s.live.duplex
+                assert ctrl.gate.profile.sensitivity_mode == mode
+                assert ctrl.audio_eval.path.parent == tmp_path
             finally:
                 await s.live_stop()
             store.path.write_text("{broken")
+
+    asyncio.run(run())
+
+
+def test_session_switches_speaker_lock_per_mic_uid(monkeypatch, tmp_path):
+    from freefall.server import session as server_session
+
+    backends: dict[str, speaker_profile.MemoryProfileBackend] = {}
+
+    def make_backend(*, mic_uid=None):
+        acct = speaker_profile.speaker_account_for_mic(mic_uid)
+        return backends.setdefault(acct, speaker_profile.MemoryProfileBackend())
+
+    monkeypatch.setattr(speaker_profile, "KeychainProfileBackend", make_backend)
+    monkeypatch.setattr(
+        server_session,
+        "_default_mac_speaker_store",
+        lambda mic_uid=None: (
+            speaker_profile.MacSpeakerProfileStore(mic_uid=mic_uid)
+            if mic_uid
+            else speaker_profile.MacSpeakerProfileStore()
+        ),
+    )
+    monkeypatch.setattr(speaker_embedding, "_sherpa", lambda: None)
+    monkeypatch.setattr(speaker_embedding, "models_ready", lambda root: True)
+    monkeypatch.setattr(Config, "api_key", lambda *args: "offline")
+
+    owner = np.ones(speaker_embedding.DIM, dtype=np.float32) / np.sqrt(speaker_embedding.DIM)
+    speaker_profile.MacSpeakerProfileStore(mic_uid="usb-lav").save_enrollment(
+        owner, model_sha256=speaker_embedding.MODEL_SHA256, enabled=True
+    )
+
+    async def run():
+        s = Client("success").session
+        s.owner = True
+        s.platform = "macos"
+        s.cfg.data_dir = str(tmp_path)
+        mic_store = MicProfileStore(tmp_path)
+
+        # Active mic has an enrolled & enabled voiceprint -> speaker lock active.
+        mic_store.select_mic("usb-lav", "DJI Wireless")
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
+        try:
+            assert s.live.speaker_lock.state.status == "idle"
+        finally:
+            await s.live_stop()
+
+        # Switching to an unenrolled built-in mic -> speaker lock cleanly disabled (zero false rejects).
+        mic_store.select_mic("BuiltInMicrophoneDevice", "MacBook Pro")
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime")
+        try:
+            assert s.live.speaker_lock.state.status == "disabled"
+        finally:
+            await s.live_stop()
 
     asyncio.run(run())
 
@@ -369,7 +436,7 @@ def test_eval_partial_tail_and_device_privacy(tmp_path):
     (group,) = summarize_eval_log(log.path)
     assert group["opens"] == 2 and group["speaker_rejections"] == 1
     assert group["snr_db_live"] == 12
-    assert group["device_name"] == "麦克风" and "line1" not in log.path.read_text()
+    assert group["device_name"] == "麦克风" and "line1" not in log.path.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("queued", [False, True])
@@ -401,7 +468,7 @@ def test_close_during_speech(monkeypatch, tmp_path, queued):
             a.duplex.current.transcript = secret
 
     asyncio.run(run())
-    raw = path.read_text()
+    raw = path.read_text(encoding="utf-8")
     assert secret not in raw and "private-uid" not in raw and "transcript" not in raw
     rows = [json.loads(line) for line in raw.splitlines()]
     (u,) = [r for r in rows if r["kind"] == "utterance"]
@@ -458,7 +525,7 @@ def test_cancelled_queued_utterance_never_inherits_prior_speaker_verdict(monkeyp
             await asyncio.sleep(0)
 
     asyncio.run(run())
-    rows = [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
+    rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     utts = [r for r in rows if r["kind"] == "utterance"]
     assert len(utts) == 2
     assert utts[0]["close_reason"] == "speaker_rejected" and utts[0]["speaker_reason"] == "mismatch"

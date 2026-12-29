@@ -58,7 +58,6 @@ private func watchState(_ mic: FakeMic, edition: AppEdition = .openSource) -> Ap
         s.provider = "OpenAI"
         s.model = "gpt-6-luna"
     }
-    s.captureMode = .screen
     s.voiceOn = true
     s.consent = Disclosure.Consent(accepted: Set(s.recipients(includeLive: true)))
     s.startAudioWatch = { _ in { } }  // no timer in tests: tests call the check directly
@@ -248,6 +247,65 @@ func menuBarShowsMissingAudioWithTheCompanionHidden(live: Bool, packets: Int) {
 }
 
 // MARK: - Push to talk
+
+@MainActor @Test func partialPushToTalkOffersRetryInsteadOfWaitingForReply() throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let client = try #require(state.session)
+    state.wire(client)
+    client.connection.maxInFlightAudio = 0
+    state.startListening()
+    mic.emit()
+    state.stopListening()
+    #expect(!state.listening && state.answerIsProblem)
+    #expect(state.answer?.contains(tr("语音传输不完整", "Incomplete audio")) == true)
+    #expect(state.overlay.model.state == .error)
+}
+
+@MainActor @Test func inputTapLossDoesNotScheduleAutomaticReconnect() async throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    let client = try #require(state.session)
+    state.wire(client)
+    state.scheduleReconnect = { _, _ in Issue.record("Tap failure must not retry automatically") }
+    client.start(installTap: { _ in true }, ready: {})
+    state.startListening()
+    try #require(state.listening)
+    let tap = try #require(client.tap)
+    #expect(!tap.handleTapDisabled(type: .tapDisabledByTimeout, reenable: { false }))
+    await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+    }
+    #expect(state.session == nil && state.status == .off && !state.listening)
+    #expect(state.answerIsProblem && state.problemPane == .privacy)
+    #expect(state.answer?.contains(tr("输入监控", "Input Monitoring")) == true)
+    #expect(mic.stops == 1)
+}
+
+@MainActor @Test func queuedTextCountsOnlyAfterTheFrameAndTransportWrite() throws {
+    let state = watchState(FakeMic(), edition: .official)
+    state.raixisStatus = .signedIn(.init(email: "synthetic@example.com", displayName: "Synthetic", credits: 1))
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+    let client = try #require(state.session)
+    state.wire(client)
+    var calls = 0
+    state.runRaixisCLI = { args, _, done in
+        if args.prefix(2) == ["funnel", "first_command_sent"] { calls += 1 }
+        done(0, Data(), Data(), false)
+        return {}
+    }
+    state.ask("test")
+    try #require(!state.pendingText.isEmpty)
+    state.expirePending(state.pendingTicket)
+    #expect(state.draft == "test" && calls == 0)
+    var writes = 0
+    client.connection.sentTap = { env in if env.type == EventType.inputTextAppend { writes += 1 } }
+    state.ask("retry")
+    #expect(writes == 0 && calls == 0)
+    deliverWakeFrame(client)
+    #expect(writes == 1 && calls == 1)
+    #expect(state.pendingText.isEmpty)
+}
 
 @MainActor @Test func pushToTalkWarnsWhenNoPCMArrivesAndClearsOnRecovery() {
     let mic = FakeMic()
@@ -1029,8 +1087,7 @@ func localRecordingUsesTheAlreadySharedDisplayAcrossReconnects() async throws {
     let source = TestRunCapture()
     state.testRoot = root
     state.makeTestCapture = { archive, _ in source.archive = archive; return source }
-    var config = SessionConfig()
-    config.captureMode = .screen
+    let config = SessionConfig()
     let session = ClientSession(config: config)
     defer { session.close() }
     state.session = session
@@ -1355,7 +1412,7 @@ func islandWakeWaitsForConnectionAndFrameOnlyOnce() throws {
 }
 
 @MainActor @Test(arguments: ["stop", "dismiss", "edit", "configuration", "timeout", "disconnect",
-                             "scope", "mode", "approval", "work", "local", "permission"])
+                             "mode", "approval", "work", "local", "permission"])
 func islandWakeRejectsLateFrames(reason: String) throws {
     let mic = FakeMic()
     let island = doubaoIsland(mic)
@@ -1388,7 +1445,6 @@ func islandWakeRejectsLateFrames(reason: String) throws {
         state.scheduleReconnect = { _, _ in }
         client.events.disconnected("lost")
         state.status = .connected
-    case "scope": client.events.willMoveCapture()
     case "local": state.brainReportsVoiceLocal = true
     default: state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .denied) }
     }

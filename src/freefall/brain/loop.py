@@ -15,7 +15,7 @@ import sys
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from typing import Awaitable, Callable, TextIO, Protocol
+from typing import Any, Callable, Protocol, TextIO
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -272,12 +272,6 @@ class BrainConfig:
     # cannot hide a password field, or Accessibility is off) before it stops
     # and names the cause.
     frames_held_max_s: float = 30.0
-    # Drive in Private mode (one shared app): keys go to that app's pid, so
-    # system shortcuts and screenshot chords would do nothing or, posted to
-    # the system, reach another app or copy the whole screen. Refused here
-    # like Background's, with the rest of that turn.
-    private_drive: bool = False
-    private_capture: bool = False
 
     def __post_init__(self) -> None:
         self.mode = parse_mode(self.mode)
@@ -356,17 +350,6 @@ def opens_by_double_click(cmd: Command) -> bool:
     return cmd.verb == "double" or (
         cmd.verb == "click" and cmd.args.get("button") == "left" and cmd.args.get("count") == 2
     )
-
-
-def private_drive_shortcut(cmd: Command, platform: str | None = None) -> bool:
-    """True for a `press` Private Drive refuses: a system-wide shortcut, or
-    on macOS a screenshot chord."""
-    if global_shortcut(cmd, platform):
-        return True
-    if cmd.verb != "press" or resolve_platform(platform) != "macos":
-        return False
-    keys = chord_keys(cmd.args["keys"])
-    return keys in SCREENSHOT_COMBOS
 
 
 def global_shortcut(cmd: Command, platform: str | None = None) -> bool:
@@ -472,6 +455,7 @@ class Brain:
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
+        wait_frame_meta: Callable[[Frame], Any] | None = None,
     ):
         self.completion_trace: Callable[[str], None] | None = None
         self._trace_start = 0.0
@@ -494,6 +478,7 @@ class Brain:
         self.frames_held = frames_held
         self._verify_held: str | None = None  # why the last done check was not judged
         self.frame_ready = frame_ready
+        self.wait_frame_meta = wait_frame_meta
         # Reads and activates the frontmost app (act/focus.py); the CLI sets
         # it in live mode. None: keyboard lines are never refocused.
         self.front_app = front_app
@@ -565,7 +550,6 @@ class Brain:
         self._turn_zooms: dict[tuple, Frame] | None = None
         self.agent_trace_sink: Callable[[str], None] | None = None
         self._trace_task_id: str = ""
-        self.display_context: Callable[[], Awaitable[list[Frame]]] | None = None
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
         # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
@@ -792,12 +776,6 @@ class Brain:
             and (self._refused_turn or global_shortcut(cmd, self.cfg.platform))
         ):
             return True
-        if (
-            self.cfg.private_drive
-            and not self._releasing
-            and (self._refused_turn or private_drive_shortcut(cmd, self.cfg.platform))
-        ):
-            return True
         if not self._releasing and (self._refused_turn or self._type_too_long(cmd)):
             return True  # a type line too long for this backend, and the rest of its turn
         return False
@@ -840,22 +818,6 @@ class Brain:
                 self.feedback.append(f"{why} The rest of that turn was skipped.")
                 self.print(f"  REFUSED type of {n} characters: too long for one type line")
                 self._log("type_too_long", chars=n)
-                self._finish_timing(timing)
-                return
-            if self.cfg.private_drive:
-                self.confirmed.append(f"{cmd.as_written} (refused: private mode)")
-                if resolve_platform(self.cfg.platform) == "macos":
-                    why = (
-                        "in Private mode keys go only to the shared app, so system shortcuts (app search, "
-                        "the app switcher) and screenshots do nothing"
-                    )
-                else:
-                    why = "in Private mode system shortcuts and screenshots are not sent"
-                self.feedback.append(
-                    f"{cmd.as_written} refused: {why}. Work inside the shared app. The rest of that turn was skipped."
-                )
-                self.print(f"  REFUSED {cmd.raw}: private mode")
-                self._log("private_refused", line=cmd.raw)
                 self._finish_timing(timing)
                 return
             self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
@@ -1232,7 +1194,6 @@ class Brain:
             return True
         if err in {
             "approval_stale",
-            "read_only_display",
             "readonly_mode",
             "skipped:readonly_mode",
             "stale_context",
@@ -1240,8 +1201,6 @@ class Brain:
             "local_ax_guard_timeout",
             "no_frame_mapping",
             "no element table",
-            "strategy_frame_advanced",
-            "display_answer_changed",
             "selection_unverified",
             "folder_target_changed",
             "folder_target_mismatch",
@@ -1772,7 +1731,7 @@ class Brain:
             timing.extra["error"] = "no_pointer"
             self.confirmed.append(f"{cmd.raw} (error: no pointer lane)")
             self.feedback.append(
-                "point is unavailable here: it needs FREEFALL_POINTER and a client with a target app. "
+                "point is unavailable here: it is disabled in single-screen mode. "
                 "Use click/move/scroll lines instead."
             )
             self._finish_timing(timing)
@@ -2001,7 +1960,27 @@ class Brain:
         self.draw_budget.new_turn()
         while True:
             frames = self.ring.latest(self.cfg.frames_per_turn)
+            if not frames:
+                if (why := await self._wait_frames()) is not None:
+                    if not self._stopping():
+                        self.killswitch.trigger(f"the app stopped sending the screen: {why}")
+                    return 0, True
+                deadline = self.clock.now() + self.cfg.frames_held_max_s
+                while not self.ring.newest():
+                    if self._stopping():
+                        return 0, True
+                    if self.frames_held and self.frames_held() is not None:
+                        break
+                    rem = deadline - self.clock.now()
+                    if rem <= 0:
+                        if not self._stopping():
+                            self.killswitch.trigger("the app stopped sending the screen: no screen frame")
+                        return 0, True
+                    await self.ring.wait_first(timeout=min(0.1, rem))
+                continue
             frame = frames[-1]
+            if self.wait_frame_meta is not None:
+                await self.wait_frame_meta(frame)
             self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
             # A new turn: lines that move focus have run, and client_focus() reads
             # their time against the client's reports instead.
@@ -2037,13 +2016,6 @@ class Brain:
                 and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq
             ):
                 t.feedback_t = request_t
-        references = await self.display_context() if self.display_context else []
-        if self.display_context and (self.killswitch.stopped or (self.frame_ready and not self.frame_ready(frame))):
-            return 0, False
-        # Transport priority determines which views arrive. Stable screen
-        # numbers determine presentation. Do not turn the fastest reference
-        # into the first screen when a model counts attachments in order.
-        references.sort(key=lambda f: f.meta.get("ordinal", 65))
         coordinate_image = len(frames)
         if self.extra_images:
             if len(self.extra_images) > 1:
@@ -2053,32 +2025,11 @@ class Brain:
                 self.extra_images = [self.extra_images[i] for i in sorted(last.values())]
             # The number of full screenshots is only known on this turn.
             zooms = ". ".join(
-                f"Image {i} shows {crop.label}"
-                for i, crop in enumerate(self.extra_images, coordinate_image + len(references) + 1)
+                f"Image {i} shows {crop.label}" for i, crop in enumerate(self.extra_images, coordinate_image + 1)
             )
             self.feedback.append(
                 f"Use image {coordinate_image} for screen coordinates. "
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
-            )
-        if references:
-            labels = ", ".join(
-                f"image {i} = thumbnail index for screens {f.meta['overview']}. Ask for the screen number if details are too small"
-                if "overview" in f.meta
-                else f"image {i} = screen {f.meta['ordinal']} (display {f.meta['display']}, origin {f.meta['origin']})"
-                for i, f in enumerate(references, coordinate_image + 1)
-            )
-            history = (
-                f"The first {coordinate_image - 1} images show earlier states of screen 1. "
-                if coordinate_image > 1
-                else ""
-            )
-            self.feedback.append(
-                history
-                + f"Use only image {coordinate_image} (screen 1, display {frame.meta['display']}, origin {frame.meta['origin']}) for input and coordinates. "
-                f"Other shared screens are read-only context ({labels}). Never click or type into them. "
-                "When comparing screens, report each requested screen with its own number and visible contents. "
-                "If the target is on another screen, ask the user to select it for input. "
-                "If more than one screen matches, ask which. Screens may have different capture times."
             )
         landmarks = [] if local_lines else await self._frame_hints(frame)
         if landmarks and (self.killswitch.stopped or (self.frame_ready and not self.frame_ready(frame))):
@@ -2113,9 +2064,7 @@ class Brain:
             and not self._actions_run
         ):
             goal, issue = FolderGoal.resolve(self.task, table)
-            if issue and self.cfg.private_capture and unresolved_folder(self.task, table, issue):
-                # Do not turn an ambiguous folder request into unbound pixels
-                # or let a completion score substitute for a unique source row.
+            if issue and unresolved_folder(self.task, table, issue):
                 self._folder_issue = issue
                 self._progress(check="folder_unconfirmed", reason=issue)
                 return 0, True
@@ -2133,7 +2082,7 @@ class Brain:
         )
         self.feedback = []
         zoom_count = len(self.extra_images)
-        images = list(frames) + references + self.extra_images
+        images = list(frames) + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
             self.space,
@@ -2148,11 +2097,6 @@ class Brain:
         )
         if note := getattr(self.provider, "planner_note", ""):
             prompt += "\n" + note
-        if self.display_context and not self.cfg.draw:
-            prompt += (
-                '\nFor a screen-reading question, put the complete answer in one done "answer" line. '
-                'Use say "question" if you need clarification. Do not act to answer a read-only question.'
-            )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
@@ -3439,12 +3383,12 @@ class Brain:
         """Allow a client with a bound receipt to finish before speculative planning."""
         return False
 
-    async def _early_done(self) -> float | None:
+    async def _early_done(self, *, accept_frame: Callable[[Frame], bool] | None = None) -> float | None:
         """step_done about the whole task on the settled frame."""
         if self._frames_held_now():
             return None  # the newest frame may be stale; the turn waits for a fresh one
         frame = self.ring.newest()
-        if frame is None:
+        if frame is None or (accept_frame is not None and not accept_frame(frame)):
             return None
         if self._app_check():
             return 0.0
@@ -3455,17 +3399,39 @@ class Brain:
         state = await self._app_state(frame, wait_s=self._app_state_wait_s)
         if self._stopping() or self._frames_held_now():
             return None
-        answers = await self._decide(
-            [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
-            + ("\n" + NAVIGATION_CHECK if self._navigation else "")
-            + state,
-            images=[frame],
-        )
-        if not answers or answers[0].probability is None:
-            return None
-        self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
-        return answers[0].probability
+
+        async def _judge(target_frame: Frame, app_state: str) -> float | None:
+            answers = await self._decide(
+                [dq.step_done()],
+                text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
+                + ("\n" + NAVIGATION_CHECK if self._navigation else "")
+                + app_state,
+                images=[target_frame],
+            )
+            if not answers or answers[0].probability is None:
+                return None
+            self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
+            return answers[0].probability
+
+        p = await _judge(frame, state)
+        threshold = self.cfg.early_done_threshold
+        need = max(threshold if threshold is not None else self.cfg.done_threshold, self.cfg.done_threshold)
+        if (p is None or p < need) and not self._stopping() and not self._frames_held_now() and not self._app_check():
+            latest = self.ring.newest()
+            if (
+                latest is not None
+                and latest.seq > frame.seq
+                and latest.jpeg != frame.jpeg
+                and (accept_frame is None or accept_frame(latest))
+            ):
+                if self._observing:
+                    self._last_check_seq = latest.seq
+                latest_state = await self._app_state(latest, wait_s=self._app_state_wait_s)
+                if not self._stopping() and not self._frames_held_now() and not self._app_check():
+                    rechecked = await _judge(latest, latest_state)
+                    if rechecked is not None:
+                        p = rechecked
+        return p
 
     async def _verify_done(self, summary: str) -> float | None:
         # The caller settled: the done turn may have acted, judge the frame that shows it.
@@ -3482,20 +3448,39 @@ class Brain:
         frame = self.ring.newest()
         if frame is None:
             return None
-        answers = await self._decide(
-            [dq.step_done()],
-            text=(
-                f"Task: {self.task}\n{NAVIGATION_CHECK}\nUnverified planner report: {quote(summary)}"
-                if self._navigation
-                else f"Task: {self.task}\nExpected effect: {summary}"
+
+        async def _judge(target_frame: Frame) -> float | None:
+            app_state = await self._app_state(target_frame)
+            if self._stopping() or self._frames_held_now():
+                return None
+            answers = await self._decide(
+                [dq.step_done()],
+                text=(
+                    f"Task: {self.task}\n{NAVIGATION_CHECK}\nUnverified planner report: {quote(summary)}"
+                    if self._navigation
+                    else f"Task: {self.task}\nExpected effect: {summary}"
+                )
+                + app_state,
+                images=[target_frame],
             )
-            + await self._app_state(frame),
-            images=[frame],
-        )
-        if not answers or answers[0].probability is None:
-            return None
-        p = answers[0].probability
-        self.print(f"step_done p={p:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
+            if not answers or answers[0].probability is None:
+                return None
+            score = answers[0].probability
+            self.print(f"step_done p={score:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
+            return score
+
+        p = await _judge(frame)
+        if (
+            (p is None or p < self.cfg.done_threshold)
+            and not self._stopping()
+            and not self._frames_held_now()
+            and not self._app_check()
+        ):
+            latest = self.ring.newest()
+            if latest is not None and latest.seq > frame.seq and latest.jpeg != frame.jpeg:
+                rechecked = await _judge(latest)
+                if rechecked is not None:
+                    p = rechecked
         return p
 
     # -------------------------------------------------------------------- run
@@ -3614,9 +3599,7 @@ class Brain:
             and requested_target.endswith("文件夹")
             and requested_target != "文件夹"
         )
-        self._navigation = self._folder_request and (
-            self.cfg.mode.is_background or self.cfg.private_drive or self._named_folder
-        )
+        self._navigation = self._folder_request and (self.cfg.mode.is_background or self._named_folder)
         if self.tasks.active() is None:
             if self.note_task_id is None:
                 self.tasks.add(task, activate=True)

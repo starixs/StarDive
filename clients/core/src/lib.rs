@@ -6,6 +6,7 @@
 //! `stardive-linux` crates add the real capture, accessibility and input
 //! backends behind the traits in [`backend`].
 
+pub mod ax_diff;
 pub mod ax_guard;
 pub mod backend;
 pub mod backpressure;
@@ -26,6 +27,7 @@ pub mod session;
 pub mod tile_diff;
 #[cfg(windows)]
 pub mod timing;
+pub mod transient_focus;
 pub mod transport;
 
 pub use session::{Client, ClientConfig};

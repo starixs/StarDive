@@ -39,6 +39,10 @@ VERBS = frozenset(
         "ask",
         "note",
         "load_history",
+        "vfs_list",
+        "vfs_read",
+        "vfs_search",
+        "vfs_patch",
         "draw_box",
         "draw_circle",
         "draw_arrow",
@@ -488,6 +492,15 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         fields = _SEPARATOR.split(rest)
         if len(fields) == 2 and (coords := _coordinates(fields, 2)) is not None:
             return ActionCommand("inspect", {"x": coords[0], "y": coords[1]}, raw=raw)
+        if len(fields) == 4 and (coords := _coordinates(fields, 4)) is not None:
+            x, y, w, h = coords
+            if (x + w > 1000 or y + h > 1000) and w > x and h > y:
+                w, h = w - x, h - y
+            w = min(w, 1000 - x)
+            h = min(h, 1000 - y)
+            if w <= 0 or h <= 0:
+                return None
+            return ActionCommand("inspect", {"x": x, "y": y, "w": w, "h": h}, raw=raw)
         return None
 
     if verb == "load_history":
@@ -495,6 +508,111 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         if nums is None:
             return None
         return ActionCommand("load_history", {"step_id": int(float(nums[0]))}, raw=raw)
+
+    if verb == "vfs_list":
+        return ActionCommand("vfs_list", {}, raw=raw) if not rest else None
+
+    if verb == "vfs_read":
+        payload_text = rest.strip()
+        if not payload_text:
+            return None
+        if payload_text.startswith("{"):
+            try:
+                parsed = json.loads(payload_text)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(parsed, dict):
+                return None
+            path_val = parsed.get("path")
+            if not isinstance(path_val, str) or not path_val.strip():
+                return None
+            args_out: dict[str, Any] = {"path": path_val}
+            for key in ("start_line", "max_lines"):
+                if key in parsed and parsed[key] is not None:
+                    val = parsed[key]
+                    if type(val) is not int or val < 1:
+                        return None
+                    args_out[key] = val
+            return ActionCommand("vfs_read", args_out, raw=raw)
+        toks = _draw_tokens(payload_text.translate(_SMART))
+        if isinstance(toks, Bad) or not toks or len(toks) > 3:
+            return None
+        path_val = _unquote(toks[0]) if _quoted(toks[0]) else toks[0]
+        if not path_val.strip():
+            return None
+        args_out = {"path": path_val.strip()}
+        if len(toks) >= 2:
+            if not re.fullmatch(r"[1-9][0-9]{0,5}", toks[1]):
+                return None
+            args_out["start_line"] = int(toks[1])
+        if len(toks) == 3:
+            if not re.fullmatch(r"[1-9][0-9]{0,3}", toks[2]):
+                return None
+            args_out["max_lines"] = int(toks[2])
+        return ActionCommand("vfs_read", args_out, raw=raw)
+
+    if verb == "vfs_search":
+        payload_text = rest.strip()
+        if not payload_text:
+            return None
+        if payload_text.startswith("{"):
+            try:
+                parsed = json.loads(payload_text)
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(parsed, dict):
+                return None
+            query_val = parsed.get("query")
+            if not isinstance(query_val, str) or not query_val.strip():
+                return None
+            args_out = {"query": query_val.strip()}
+            if "path" in parsed and parsed["path"] is not None:
+                if not isinstance(parsed["path"], str) or not parsed["path"].strip():
+                    return None
+                args_out["path"] = parsed["path"]
+            if "max_matches" in parsed and parsed["max_matches"] is not None:
+                val = parsed["max_matches"]
+                if type(val) is not int or val < 1:
+                    return None
+                args_out["max_matches"] = val
+            return ActionCommand("vfs_search", args_out, raw=raw)
+        if payload_text[:1].translate(_SMART) in "\"'" and _scan_quote_state(payload_text) is not None:
+            return None
+        query_val = _strip_quotes(payload_text).strip()
+        return ActionCommand("vfs_search", {"query": query_val}, raw=raw) if query_val else None
+
+    if verb == "vfs_patch":
+        payload_text = rest.strip()
+        if not payload_text.startswith("{"):
+            return None
+        try:
+            parsed = json.loads(payload_text)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        path_val = parsed.get("path")
+        old_val = parsed.get("old")
+        new_val = parsed.get("new")
+        if (
+            not isinstance(path_val, str)
+            or not path_val.strip()
+            or not isinstance(old_val, str)
+            or not isinstance(new_val, str)
+        ):
+            return None
+        args_out = {"path": path_val, "old": old_val, "new": new_val}
+        if "expected_revision" in parsed and parsed["expected_revision"] is not None:
+            rev = parsed["expected_revision"]
+            if type(rev) is not int or rev < 0:
+                return None
+            args_out["expected_revision"] = rev
+        create_raw = parsed.get("create_if_missing", parsed.get("create", False))
+        if type(create_raw) is not bool:
+            return None
+        if create_raw:
+            args_out["create_if_missing"] = True
+        return ActionCommand("vfs_patch", args_out, raw=raw)
 
     if verb == "draw_ink":
         fields = _SEPARATOR.split(rest)

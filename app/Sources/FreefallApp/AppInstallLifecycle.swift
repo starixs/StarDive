@@ -175,16 +175,50 @@ enum AppInstallLifecycle {
         return stopped
     }
 
+    /// Copies `sourceURL` to a sibling staging path and atomically replaces
+    /// `targetURL` without sending the superseded bundle to Trash, so macOS
+    /// LaunchServices and Privacy settings never keep a duplicate `.app` copy.
+    nonisolated static func installStagedBundle(
+        from sourceURL: URL,
+        to targetURL: URL,
+        fileManager fm: FileManager = .default
+    ) throws {
+        let targetDir = targetURL.deletingLastPathComponent()
+        let stagingURL = targetDir.appendingPathComponent(".StarDive-install-\(UUID().uuidString.prefix(8)).app")
+        do {
+            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            if (try? fm.attributesOfItem(atPath: stagingURL.path)) != nil {
+                try fm.removeItem(at: stagingURL)
+            }
+            try fm.copyItem(at: sourceURL, to: stagingURL)
+
+            // Inspect with `lstat` so a dangling symlink at `targetURL` is unlinked
+            // rather than causing `moveItem` to fail with `fileExists`.
+            let existingType = (try? fm.attributesOfItem(atPath: targetURL.path))?[.type] as? FileAttributeType
+            if existingType == .typeSymbolicLink {
+                try fm.removeItem(at: targetURL)
+                try fm.moveItem(at: stagingURL, to: targetURL)
+            } else if existingType != nil {
+                _ = try fm.replaceItemAt(targetURL, withItemAt: stagingURL, backupItemName: nil,
+                                         options: [.usingNewMetadataOnly])
+            } else {
+                try fm.moveItem(at: stagingURL, to: targetURL)
+            }
+        } catch {
+            try? fm.removeItem(at: stagingURL)
+            throw error
+        }
+    }
+
     /// Safely copies the running bundle to `targetPath` on a background queue
-    /// (trashing any older copy there only after the copy succeeds), removes
-    /// quarantine attributes, registers it with LaunchServices, and relaunches
-    /// without blocking the main RunLoop.
+    /// (replacing any older copy atomically without leaving a Trash duplicate),
+    /// removes quarantine attributes, registers it with LaunchServices, and
+    /// relaunches without blocking the main RunLoop.
     @discardableResult
     static func moveToApplicationsAndRelaunch(targetPath: String, onFailure: (@MainActor () -> Void)? = nil) -> Bool {
         guard !isMoving else { return true }
         let sourceURL = Bundle.main.bundleURL
         let targetURL = URL(fileURLWithPath: targetPath)
-        let targetDir = targetURL.deletingLastPathComponent()
 
         guard AppInstallGuard.normalizedPath(sourceURL.path) != AppInstallGuard.normalizedPath(targetURL.path) else {
             return false
@@ -205,21 +239,12 @@ enum AppInstallLifecycle {
         isMoving = true
         showMoveProgress()
         let readOnlySource = isReadOnlyVolume(sourceURL)
-        let stagingURL = targetDir.appendingPathComponent(".StarDive-install-\(UUID().uuidString.prefix(8)).app")
 
         DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
             do {
-                try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
-                if fm.fileExists(atPath: stagingURL.path) { try fm.removeItem(at: stagingURL) }
-                try fm.copyItem(at: sourceURL, to: stagingURL)
-
-                if fm.fileExists(atPath: targetURL.path) {
-                    try fm.trashItem(at: targetURL, resultingItemURL: nil)
-                }
-                try fm.moveItem(at: stagingURL, to: targetURL)
+                try installStagedBundle(from: sourceURL, to: targetURL, fileManager: fm)
             } catch {
-                try? fm.removeItem(at: stagingURL)
                 let message = error.localizedDescription
                 DispatchQueue.main.async {
                     hideMoveProgress()
@@ -305,11 +330,13 @@ enum AppInstallLifecycle {
     nonisolated private static func clearQuarantine(at url: URL) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        p.arguments = ["-dr", "com.apple.quarantine", url.path]
+        p.arguments = ["-drs", "--", "com.apple.quarantine", url.path]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
+        do {
+            try p.run()
+            p.waitUntilExit()
+        } catch {}
     }
 
     /// Wait for this process to exit so the duplicate-install guard does not

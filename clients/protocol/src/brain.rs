@@ -22,13 +22,6 @@ pub enum Platform {
     Linux,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Capture {
-    Screen,
-    App,
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Display {
@@ -51,11 +44,7 @@ pub struct SessionCreate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_app: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture: Option<Capture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmations: Option<bool>,
     /// Absent: the brain assumes its own OS.
@@ -79,6 +68,8 @@ pub struct InputAudioEnd {
     pub pointer: Option<Point>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcribe_only: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -185,7 +176,8 @@ pub struct ClientState {
     /// The bundle id of the app `frontmost_app` names (macOS), same rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontmost_bundle: Option<String>,
-    pub pointer: Point,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<Point>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ax_focus: Option<AxFocus>,
     /// While the client holds frames (a password field it cannot hide, or
@@ -212,8 +204,6 @@ pub struct FrameMeta {
     pub changed_rect: Option<Vec<i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<[f64; 4]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub windows: Option<u32>,
     /// When the pixels were captured, on the client clock of `ts` and a
     /// command result's `at` (never later than `ts`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +220,10 @@ pub struct FrameMeta {
     pub diff_tiles: Option<Vec<[u32; 5]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_tile_overflow: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_region: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspect_id: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -280,20 +274,6 @@ pub struct AxElement {
     pub y: i64,
     pub w: i64,
     pub h: i64,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct AxElements {
-    pub table: String,
-    pub frame_seq: u64,
-    pub frame: [u32; 2],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub elements: Option<Vec<AxElement>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unchanged: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -434,7 +414,6 @@ pub enum ClientEvent {
     LiveStart(LiveStart),
     LiveStop(LiveStop),
     AxResult(AxResult),
-    AxElements(AxElements),
     MemorySet(MemorySet),
     RoutinesSet(RoutinesSet),
     AnswerInsert(AnswerInsert),
@@ -463,7 +442,28 @@ impl ClientEvent {
             serde_json::from_value(data).map_err(|e| format!("bad {kind} data: {e}"))
         }
         Ok(match kind {
-            ev::SESSION_CREATE => ClientEvent::SessionCreate(d(kind, data)?),
+            ev::SESSION_CREATE => {
+                let sc: SessionCreate = d(kind, data)?;
+                if sc.displays.as_ref().is_some_and(|ds| ds.len() > 1) {
+                    return Err("bad session.create data: at most one display is allowed".into());
+                }
+                const FORBIDDEN_CAPS: &[&str] = &[
+                    "live.shared-displays",
+                    "screen.segments.v1",
+                    "ax.elements",
+                    "input.single_window",
+                    "input.private_click",
+                    "input.bound_type",
+                ];
+                if let Some(cap) = sc
+                    .capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.iter().find(|c| FORBIDDEN_CAPS.contains(&c.as_str())))
+                {
+                    return Err(format!("bad session.create data: unsupported capability {cap}"));
+                }
+                ClientEvent::SessionCreate(sc)
+            }
             ev::INPUT_TEXT_APPEND => ClientEvent::InputTextAppend(d(kind, data)?),
             ev::INPUT_AUDIO_END => ClientEvent::InputAudioEnd(d(kind, data)?),
             ev::COMMAND_RESULTS => ClientEvent::CommandResults(d(kind, data)?),
@@ -473,11 +473,17 @@ impl ClientEvent {
             ev::TASK_FINISH => ClientEvent::TaskFinish(d(kind, data)?),
             ev::CONFIRM_REPLY => ClientEvent::ConfirmReply(d(kind, data)?),
             ev::CLIENT_STATE => ClientEvent::ClientState(d(kind, data)?),
-            ev::FRAME_META => ClientEvent::FrameMeta(d(kind, data)?),
+            ev::FRAME_META => {
+                let tagged = data.get("inspect_id").is_some();
+                let meta: FrameMeta = d(kind, data)?;
+                if tagged && (meta.inspect_id.is_none() || meta.crop_region.is_none()) {
+                    return Err("media.frame.meta: expected inspect_id with crop_region".into());
+                }
+                ClientEvent::FrameMeta(meta)
+            }
             ev::LIVE_START => ClientEvent::LiveStart(d(kind, data)?),
             ev::LIVE_STOP => ClientEvent::LiveStop(d(kind, data)?),
             ev::AX_RESULT => ClientEvent::AxResult(d(kind, data)?),
-            ev::AX_ELEMENTS => ClientEvent::AxElements(d(kind, data)?),
             ev::MEMORY_SET => ClientEvent::MemorySet(d(kind, data)?),
             ev::ROUTINES_SET => ClientEvent::RoutinesSet(d(kind, data)?),
             ev::ANSWER_INSERT => ClientEvent::AnswerInsert(d(kind, data)?),
@@ -505,7 +511,6 @@ impl ClientEvent {
             ClientEvent::LiveStart(_) => ev::LIVE_START,
             ClientEvent::LiveStop(_) => ev::LIVE_STOP,
             ClientEvent::AxResult(_) => ev::AX_RESULT,
-            ClientEvent::AxElements(_) => ev::AX_ELEMENTS,
             ClientEvent::MemorySet(_) => ev::MEMORY_SET,
             ClientEvent::RoutinesSet(_) => ev::ROUTINES_SET,
             ClientEvent::AnswerInsert(_) => ev::ANSWER_INSERT,
@@ -672,6 +677,8 @@ pub struct LiveTranscript {
     pub confirm_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_seq: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

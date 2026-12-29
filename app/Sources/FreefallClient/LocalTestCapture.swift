@@ -33,11 +33,9 @@ public final class LocalTestCapture {
     }
 
     private enum ScopeError: LocalizedError {
-        case multiple, missingApp, changed
+        case changed
         var errorDescription: String? {
             switch self {
-            case .multiple: return "本地录制暂不支持多屏共享，请选择一个屏幕。"
-            case .missingApp: return "请先选择要录制的应用。"
             case .changed: return "共享目标已变化，请重新选择录制范围。"
             }
         }
@@ -45,18 +43,9 @@ public final class LocalTestCapture {
 
     private func options(_ config: SessionConfig) throws -> CaptureOptions? {
         guard config.captureEnabled else { return nil }
-        guard config.linkedDisplays == nil else { throw ScopeError.multiple }
         var o = config.capture
-        o.mode = config.captureMode
-        o.targetApp = o.targetApp ?? config.targetApp
-        switch o.mode {
-        case .app:
-            guard let target = o.targetApp, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { throw ScopeError.missingApp }
-        case .screen:
-            o.displayID = config.sharedDisplayID ?? source?.options.displayID
-                ?? Displays.containing(Displays.pointer)?.id ?? o.displayID
-        }
+        o.displayID = config.sharedDisplayID ?? source?.options.displayID
+            ?? Displays.containing(Displays.pointer)?.id ?? o.displayID
         return o
     }
 
@@ -185,9 +174,7 @@ public final class LocalTestCapture {
                 guard let self, self.frameEpoch == epoch, let current = self.source, !current.stopped else { return }
                 let active = self.screens()
                 guard let display = active.first(where: { $0.id == frame.display.id }),
-                      ScreenCapturer.validRegion(frame.display, capturedOn: display, active: active),
-                      options.mode == .app ? current.bound != nil :
-                        (options.displayID == display.id && frame.display == display) else {
+                      options.displayID == display.id && frame.display == display else {
                     self.pauseFrames()
                     self.onIssue(ScopeError.changed.localizedDescription)
                     return
@@ -215,16 +202,10 @@ public final class LocalTestCapture {
                     self.onIssue("画面录制再次中断，请重新选择共享范围。")
                     return
                 }
-                var pinned = options
-                if options.mode == .app {
-                    guard let id = c.bound else { self.onIssue(ScopeError.changed.localizedDescription); return }
-                    pinned.targetApp = String(id.pid)
-                    pinned.requiredProcess = id
-                }
                 let paused = self.frameEpoch
                 self.onIssue("画面录制中断，正在尝试恢复原共享目标。")
                 guard self.frameEpoch == paused else { return }
-                do { try await self.open(pinned, retry: false) }
+                do { try await self.open(options, retry: false) }
                 catch { self.onIssue("画面恢复失败，请重新选择共享范围。") }
             }
         }

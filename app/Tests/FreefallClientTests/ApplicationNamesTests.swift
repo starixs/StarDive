@@ -130,80 +130,17 @@ import Testing
         #expect(ApplicationNames.installed("Gamma", directories: [one.path, two.path]) == nil)
     }
 
-    // MARK: - Private mode: only the shared app opens, whatever name is used
-
-    private func executor(target: String, dir: URL, mode: InputMode = .drive) -> (Executor, () -> [OpenTarget]) {
-        let ex = Executor(mode: mode, targetApp: target, poster: RecordingPoster())
-        ex.resolveOpen = { ApplicationNames.installed($0, directories: [dir.path]) }
-        var opened: [OpenTarget] = []
-        ex.performOpen = { target, _ in opened.append(target); return nil }
-        ex.runningPID = { _ in nil }
-        return (ex, { opened })
-    }
-
-    @Test func privateModeOpensTheSharedAppByItsLocalizedOrBundleName() throws {
+    @Test func openingByLocalizedNameResolvesAndOpensTheApp() throws {
         let dir = tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let shared = try writeApp(in: dir, file: "SharedApp", id: "example.sharedapp", localized: "Partagé")
-        for target in ["SharedApp", "example.sharedapp"] {
-            for query in ["Partagé", "example.sharedapp", "SharedApp"] {
-                let (ex, opened) = executor(target: target, dir: dir, mode: .background)
-                let out = ex.open(query)
-                #expect(out.ok, "target \(target), open \(query): \(out.error ?? "")")
-                #expect(opened().map(path) == [real(shared)])
-            }
-        }
-    }
-
-    @Test func privateModeRefusesOtherAppsByLocalizedOrBundleName() throws {
-        let dir = tempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        try writeApp(in: dir, file: "SharedApp", id: "example.sharedapp")
-        // Excluded: every app but the shared one, including one whose
-        // translated name is the shared app's name or bundle identifier.
-        try writeApp(in: dir, file: "Other", id: "example.other", localized: "Autre")
-        let impostor = tempDir()
-        defer { try? FileManager.default.removeItem(at: impostor) }
-        try writeApp(in: impostor, file: "Impostor", id: "example.impostor", localized: "SharedApp")
-        try writeApp(in: impostor, file: "Impostor2", id: "example.impostor2", localized: "example.sharedapp")
-        for target in ["SharedApp", "example.sharedapp"] {
-            for query in ["Autre", "example.other", "Other"] {
-                let (ex, opened) = executor(target: target, dir: dir, mode: .background)
-                #expect(ex.open(query).error == "off_target_app", "target \(target), open \(query)")
-                #expect(opened().isEmpty)
-            }
-            // The shared app is not installed here: its name must not reach the impostors.
-            for query in ["SharedApp", "example.sharedapp"] {
-                let (ex, opened) = executor(target: target, dir: impostor, mode: .background)
-                #expect(ex.open(query).error == "off_target_app", "target \(target), open \(query)")
-                #expect(opened().isEmpty)
-            }
-        }
-    }
-
-    /// A translated name only picks the app `open` targets: the shared app
-    /// (targetApp, which decides capture and input in Private mode) is the
-    /// same afterwards, and a session without one does not gain one.
-    @Test func openingByLocalizedNameNeverChangesTheSharedApp() throws {
-        let dir = tempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let shared = try writeApp(in: dir, file: "SharedApp", id: "example.sharedapp", localized: "Partagé")
         let other = try writeApp(in: dir, file: "Other", id: "example.other", localized: "Autre")
         for mode in InputMode.allCases {
-            for target in ["SharedApp", "example.sharedapp"] {
-                let (ex, opened) = executor(target: target, dir: dir, mode: mode)
-                #expect(ex.open("Partagé").ok)
-                #expect(ex.open("Autre").error == "off_target_app")
-                #expect(ex.targetApp == target)
-                #expect(opened().map(path) == [real(shared)])
-            }
             let ex = Executor(mode: mode, poster: RecordingPoster())
             ex.resolveOpen = { ApplicationNames.installed($0, directories: [dir.path]) }
             var opened: [OpenTarget] = []
             ex.performOpen = { target, _ in opened.append(target); return nil }
             ex.runningPID = { _ in nil }
             #expect(ex.open("Autre").ok)
-            #expect(ex.targetApp == nil)
             #expect(opened.map(path) == [real(other)])
         }
     }

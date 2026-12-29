@@ -429,7 +429,7 @@ async def run_task(monkeypatch, script, platform="macos", reply=None, sent=None,
     ran = []
     as_brain_host(monkeypatch, platform)
     async with client(decider="fake", platform=platform) as (ws, s):
-        await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
+        s.elements.receive(payload(FIELD, SEARCH, SEND))
         await asyncio.sleep(0.05)
         await send(ws, "input.text.append", text="Search for Jev")
         async with asyncio.timeout(5):

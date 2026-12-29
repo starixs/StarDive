@@ -137,6 +137,7 @@ def test_stop_words(text):
         "停止播放",
         "请不要停止。",
         "先停一下音乐",
+        "你不做了？",
         "請打開「停止」按鈕",
         "取消订阅",
         "输入停一下",
@@ -244,8 +245,6 @@ def wire(cfg, body, monkeypatch):
                     "session.create",
                     mode="background",
                     modes=["drive", "background"],
-                    target_app="FixtureApp",
-                    capture="app",
                     platform="macos",
                 )
                 await ws.send(HEADER.pack(1, 0.5, 1) + buf.getvalue())
@@ -408,7 +407,9 @@ def test_cloud_speech_names_openai_and_sends_the_audio_once(offline, monkeypatch
     assert offline == []
 
 
-@pytest.mark.parametrize("word", ["停", "停止", "停下", "别动", "取消", "やめて", "止めて", "ストップ", "止まれ"])
+@pytest.mark.parametrize(
+    "word", ["停", "停止", "停下", "别动", "取消", "请停止", "先别动", "やめて", "止めて", "ストップ", "止まれ"]
+)
 def test_repeated_stop_with_optional_separators(word):
     for text in (word * 2, word * 3, f"{word}，{word * 2}", f"{word * 2}、{word}"):
         assert is_stop(text + "！"), text

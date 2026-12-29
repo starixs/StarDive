@@ -133,9 +133,19 @@ public enum EventPlanner {
             for ch in text {
                 let u = ch.utf16.count
                 if units + u > typeChunk {
-                    evs.append(OSEvent(.unicode, flags: f, text: chunk))
-                    chunk = ""
-                    units = 0
+                    // Carry back the entire trailing ASCII space run when it fits so
+                    // consecutive unicode chunks never split a multi-space run (e.g. 4-space indent).
+                    if ch == " ", chunk.last == " ", let lastNonSpace = chunk.lastIndex(where: { $0 != " " }) {
+                        let splitIdx = chunk.index(after: lastNonSpace)
+                        let carried = String(chunk[splitIdx...])
+                        evs.append(OSEvent(.unicode, flags: f, text: String(chunk[..<splitIdx])))
+                        chunk = carried
+                        units = carried.utf16.count
+                    } else {
+                        evs.append(OSEvent(.unicode, flags: f, text: chunk))
+                        chunk = ""
+                        units = 0
+                    }
                 }
                 chunk.append(ch)
                 units += u

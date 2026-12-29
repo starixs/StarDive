@@ -37,6 +37,25 @@ class FrameRing:
         self._wake(waiters)
         return frame
 
+    def pop_seq(self, seq: int) -> Frame | None:
+        """Remove and return the frame with `seq`, preserving the monotonic `_seq` high-water mark."""
+        with self._lock:
+            removed: Frame | None = None
+            for f in self._frames:
+                if f.seq == seq:
+                    removed = f
+                    self._frames.remove(f)
+                    break
+            if removed is None:
+                return None
+            if removed.changed:
+                if self.changes > 0:
+                    self.changes -= 1
+                self.last_changed_t = next((f.t for f in reversed(self._frames) if f.changed), None)
+            waiters = self._take_waiters()
+        self._wake(waiters)
+        return removed
+
     def notify(self) -> None:
         """Wake readers after a kept frame changed in place (its metadata arrived
         after the pixels): a predicate may match it now without a new push."""
@@ -104,6 +123,28 @@ class FrameRing:
             except TimeoutError:
                 # A push may have won the lock just before the timeout callback.
                 # Scan once more against the same deadline.
+                continue
+            finally:
+                with self._lock:
+                    self._waiters.discard((loop, ready))
+
+    async def wait_condition(self, condition: Callable[[], bool], timeout: float) -> bool:
+        """Wait until `condition()` is truthy, waking on any push/pop/notify (even if ring is empty)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            with self._lock:
+                if condition():
+                    return True
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return False
+                ready = asyncio.Event()
+                self._waiters.add((loop, ready))
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await ready.wait()
+            except TimeoutError:
                 continue
             finally:
                 with self._lock:

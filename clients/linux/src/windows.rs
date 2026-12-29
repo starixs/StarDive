@@ -285,54 +285,6 @@ mod tests {
         assert_eq!(t.keep_painted(vec![(7, "seven"), (8, "eight")]), vec!["eight"]);
     }
 
-    #[test]
-    fn no_frame_is_sent_after_a_resize_right_after_tracking() {
-        use freefall_client_core::fakes::{self, FakeCapture};
-        use freefall_client_core::privacy::CaptureScope;
-        use freefall_client_core::transport::{Transport, mem_pair};
-        use freefall_client_core::{Client, ClientConfig};
-        use std::time::Duration;
-
-        let target = TargetBinding {
-            pid: 10,
-            start_time: 100,
-        };
-        let probe = Probe(HashMap::from([(10, 100)]));
-        let owned = owned(&[win(1, Some(10), [100, 100, 400, 300])], &probe);
-        let frame = owned[0].win.frame;
-        let mut paint = PaintTracker::default();
-        paint.track(frame, [0, 0, 400, 300], [400, 300]);
-        paint.on_damage(frame, [0, 0, 400, 300]);
-        paint.on_configure(frame, 500, 300);
-
-        let (mut backends, _) = fakes::backends(Some(target));
-        let mut capture = FakeCapture::new();
-        capture.owner = Some(target);
-        capture.windows = private_infos(&owned, Some(target), |f| paint.painted(f));
-        let grabs = capture.grabs.clone();
-        backends.capture = Box::new(capture);
-        let (client_end, mut brain) = mem_pair();
-        let created = r#"{"type":"session.created","id":"e","session":"s_1","ts":1.0,"data":{"session":"s_1","brain":"freefall/0.2"}}"#;
-        brain.send_text(created.into()).unwrap();
-        let mut cfg = ClientConfig::new("stardive-linux");
-        cfg.scope = CaptureScope::Private {
-            display: 1,
-            binding: target,
-            name: "app".into(),
-        };
-        let mut c = Client::new(cfg, client_end, backends);
-        c.start(Duration::from_secs(1)).unwrap();
-        assert!(
-            !c.capture_once().unwrap(),
-            "the resized window is not painted: no frame"
-        );
-        assert_eq!(*grabs.borrow(), 0, "nothing was grabbed or sent");
-
-        // Once the app has drawn the new pixmap, the window shows again.
-        paint.on_damage(frame, [0, 0, 500, 300]);
-        assert!(private_infos(&owned, Some(target), |f| paint.painted(f))[0].on_screen);
-    }
-
     struct Probe(HashMap<u32, u64>);
     impl ProcessProbe for Probe {
         fn start_time(&self, pid: u32) -> Option<u64> {

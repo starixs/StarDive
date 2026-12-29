@@ -91,7 +91,6 @@ struct SettingsView: View {
     @ViewState var updateSpeaker = false
     @ViewState var showSpeakerProfile = false
     @ViewState var hover: Pane?
-    @ViewState var apps: [String] = []
     var selected: Pane { state.settingsPane ?? .general }
 
     var body: some View {
@@ -350,8 +349,7 @@ struct SettingsView: View {
                     destination(tr("连续语音", "Live voice"), detail, .voice)
                     SeedInsetDivider(leading: 16)
                 }
-                destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy,
-                            dot: state.needsTarget ? P.hold : nil)
+                destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy)
                 SeedInsetDivider(leading: 16)
                 destination(tr("系统权限", "Permissions"), tr("查看授权", "Review permissions"), .privacy)
                 SeedInsetDivider(leading: 16)
@@ -392,7 +390,7 @@ struct SettingsView: View {
                              tr("按 Esc 清除，点击单个标注可关闭。", "Esc clears all. Click a mark to dismiss."), $state.drawingOn)
             if !RaixisAccount.isRaixisOnly(edition: state.edition) {
                 PreferenceSwitch(tr("让模型看到自己的标注", "Include annotations in captures"),
-                                 tr("单应用共享时自动排除标注。", "Automatically excluded in one-app sharing."),
+                                 tr("开启后标注会随共享屏幕画面发送给模型。", "When enabled, annotations appear in shared screen captures."),
                                  $state.drawingsVisible)
             }
         }
@@ -400,7 +398,11 @@ struct SettingsView: View {
     }
 
     var setup: some View {
-        PreferenceGroup(tr("首次设置", "Setup"), icon: "rectangle.on.rectangle") {
+        PreferenceGroup(tr("使用与设置", "Guide & setup"), icon: "book") {
+            PreferenceRow(tr("使用指南", "Quick guide")) {
+                Button(tr("查看指南", "Open guide")) { state.showGuide() }
+                    .accessibilityHint(tr("查看快捷键、静音提醒和执行注意事项。", "Review shortcuts, muting reminders, and usage tips."))
+            }
             PreferenceRow(tr("设置向导", "Onboarding")) {
                 Button(tr("重新打开", "Run again")) { state.runOnboarding() }
                     .accessibilityHint(tr("保留原有设置和授权。", "Your settings and consent stay."))

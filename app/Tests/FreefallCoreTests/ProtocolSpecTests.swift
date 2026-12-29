@@ -38,7 +38,6 @@ import Testing
         "LiveStop": { _ = try JSONDecoder().decode(LiveStop.self, from: $0) },
         "AXElementInfo": { _ = try JSONDecoder().decode(AXElementInfo.self, from: $0) },
         "AXResult": { _ = try JSONDecoder().decode(AXResult.self, from: $0) },
-        "AXElements": { _ = try JSONDecoder().decode(AXElements.self, from: $0) },
         "SessionCreated": { _ = try JSONDecoder().decode(SessionCreated.self, from: $0) },
         "LabelUpdated": { _ = try JSONDecoder().decode(LabelUpdated.self, from: $0) },
         "CommandsEvent": { _ = try JSONDecoder().decode(CommandsEvent.self, from: $0) },
@@ -75,6 +74,16 @@ import Testing
         #expect(Set(defs.values.compactMap { $0["x-swift"] as? String }) == Set(Self.decoders.keys))
     }
 
+    @Test func inspectIdentifierRequiresARegionAndPositiveUInt32() throws {
+        let decoder = JSONDecoder()
+        for invalid in ["0", "null", "-1", "true", "4294967296"] {
+            let json = #"{"max_edge":1280,"region":[10,10,100,100],"inspect_id":\#(invalid)}"#
+            #expect(throws: DecodingError.self) { try decoder.decode(FrameRequest.self, from: Data(json.utf8)) }
+        }
+        let full = #"{"max_edge":1280,"inspect_id":21}"#
+        #expect(throws: DecodingError.self) { try decoder.decode(FrameRequest.self, from: Data(full.utf8)) }
+    }
+
     @Test func clientPayloadsEncodeOnlySpecKeys() throws {
         let defs = try Self.defs()
         func keys(_ value: some Encodable) throws -> Set<String> {
@@ -85,7 +94,7 @@ import Testing
             Set((defs[def]?["properties"] as? [String: Any])?.keys ?? [:].keys)
         }
         let create = SessionCreate(displays: [DisplayInfo(id: 1, widthPt: 10, heightPt: 10, scale: 2, originX: 0, originY: 0)],
-                                   mode: .background, inputBackend: "ax+pid", targetApp: "FixtureApp")
+                                   mode: .background, inputBackend: "ax+pid")
         #expect(try keys(create).isSubset(of: known("SessionCreate")))
         let state = ClientState(held: [], frontmostApp: nil, pointerX: 1, pointerY: 2, axFocus: (role: "AXButton", title: "Go"),
                                 focusContext: "Delete it?", focusAfterCmd: "c_000000000001")
@@ -93,13 +102,17 @@ import Testing
         let focusProps = (stateProps?["ax_focus"] as? [String: Any])?["properties"] as? [String: Any]
         #expect(try keys(state.ax_focus!) == Set(focusProps?.keys ?? [:].keys))
         #expect(try keys(state).isSubset(of: known("ClientState")))
-        let meta = FrameMeta(seq: 1, width: 2, height: 3, display: 1, scale: 2, changedRect: [], region: [0, 0, 1, 1], windows: 1,
+        let stateOffDisplay = ClientState(held: [], frontmostApp: nil, pointer: nil)
+        #expect(try keys(stateOffDisplay).isSubset(of: known("ClientState")))
+        let meta = FrameMeta(seq: 1, width: 2, height: 3, display: 1, scale: 2, changedRect: [], region: [0, 0, 1, 1],
                              captured: 0.5, tileGrid: "AAAA", tileDiffRatio: 0.03125, tileRGBDiffRatio: 0.046875,
-                             diffTiles: [[34, 142, 210, 14, 36]], diffTileOverflow: false)
+                             diffTiles: [[34, 142, 210, 14, 36]], diffTileOverflow: false,
+                             cropRegion: [121.0, 383.5, 589.5, 325.9], inspectID: 21)
         #expect(try keys(meta).isSubset(of: known("FrameMeta")))
+        let req = FrameRequest(max_edge: 1280, region: [120, 380, 560, 340], inspectID: 21)
+        #expect(try keys(req).isSubset(of: known("FrameRequest")))
         let el = AXElementInfo(role: "AXButton", title: "Go", x: 1, y: 2, w: 3, h: 4, n: 1, enabled: false,
                                help: "Go there", ancestor: "Toolbar", dialog: "Delete it?")
-        #expect(try keys(AXElements(table: "t", frameSeq: 1, frame: [2, 3], elements: [el], truncated: true)).isSubset(of: known("AXElements")))
         #expect(try keys(el).isSubset(of: known("AXElement")))
         #expect(try keys(CommandResult(cmdID: "c", ok: true, at: 1, error: "x", observed: [:])).isSubset(of: known("CommandResult")))
         #expect(try keys(InputNack(scope: .escape, cmdIDs: [], released: [])).isSubset(of: known("InputNack")))

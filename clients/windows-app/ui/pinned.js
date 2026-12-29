@@ -7,6 +7,8 @@
   const stack = document.getElementById("pinnedStack");
   if (!stack) return;
 
+  const timerUpdates = [];
+  let layoutFrame = null;
   const store = globalThis.StarDiveSurface.createStore({
     onAction(payload){
       Promise.resolve(invoke("ui_action", {
@@ -19,21 +21,28 @@
     onInsert(text){
       Promise.resolve(invoke("answer_insert", { text })).catch(() => {});
     },
+    onTick(){
+      for (const update of timerUpdates) update();
+    },
     onChange(){
       render();
     },
   });
 
   function render(){
+    if (layoutFrame !== null) cancelAnimationFrame(layoutFrame);
+    layoutFrame = null;
+    timerUpdates.length = 0;
     stack.replaceChildren();
     if (!store.pinned.length){
       Promise.resolve(invoke("pinned_layout", { visible: false, height: 84 })).catch(() => {});
       return;
     }
     for (const entry of store.pinned){
-      stack.appendChild(globalThis.StarDiveSurface.renderEntryDom(document, entry, store, { compact: true }));
+      stack.appendChild(globalThis.StarDiveSurface.renderEntryDom(document, entry, store, { compact: true, timerUpdates }));
     }
-    requestAnimationFrame(() => {
+    layoutFrame = requestAnimationFrame(() => {
+      layoutFrame = null;
       const h = Math.max(72, Math.min(420, Math.ceil(stack.getBoundingClientRect().height) + 16));
       Promise.resolve(invoke("pinned_layout", { visible: true, height: h })).catch(() => {});
     });

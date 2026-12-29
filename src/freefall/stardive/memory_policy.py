@@ -36,6 +36,13 @@ def _unlink_corrupt_sqlite_files(disk_path: Path) -> None:
                 _while_shared(candidate.unlink)
 
 
+def clear_legacy_store(directory: Path) -> None:
+    """Only on explicit clear, remove the pre-rename database and its sidecars."""
+    legacy = directory / _PRE_STARDIVE_DB_FILENAME
+    if legacy.exists() and not legacy.is_symlink():
+        _unlink_corrupt_sqlite_files(legacy)
+
+
 def open_managed_cold_store(
     disk_path: Path,
     *,
@@ -122,12 +129,22 @@ def upgrade_context_to_managed_disk(
     Returns `(old_store, purged_pending)`.
     """
     old_store: ColdMemoryStore = context.store
+    old_prefix: str = getattr(context, "_prefix", "")
     new_store = open_managed_cold_store(disk_path, encrypt=True, reuse_frames=True)
     purged = False
     if pending_purge:
         with suppress(Exception):
             new_store.purge_scope("", vacuum=False)
             purged = True
+
+    # Snapshot any custom user VFS files created in RAM before swapping stores.
+    extra_vfs_files: dict[str, str] = {}
+    with suppress(Exception):
+        for rel_path, content in old_store.list_files(
+            prefix=old_prefix, include_internal=False, max_age_s=old_store.ttl_seconds
+        ).items():
+            if rel_path.startswith("vfs/") and rel_path not in ("vfs/notes.md", "vfs/compacted.md"):
+                extra_vfs_files[rel_path] = content
 
     # Drain any pending writes that captured `old_store` (`:memory:` writes run
     # synchronously on the event loop, never in a worker thread, so draining
@@ -139,8 +156,12 @@ def upgrade_context_to_managed_disk(
         if item is None:
             shutdown_pending = True
 
-    # Bump generation so any in-flight closure referencing `old_store` becomes a no-op.
+    # Bump generation so any in-flight closure referencing `old_store` becomes a no-op,
+    # and resolve any pending VFS write futures so callers never hang.
     context._rev += 1
+    fail_vfs = getattr(context, "_fail_pending_vfs_futures", None)
+    if callable(fail_vfs):
+        fail_vfs("memory_disabled")
     if hasattr(context, "_pending"):
         context._pending.clear()
     if hasattr(context, "_archive_ids"):
@@ -152,7 +173,11 @@ def upgrade_context_to_managed_disk(
     context._hydration_error = ""
 
     has_ram_state = bool(
-        context._primary_goal is not None or context._live_notes or context._window_turns or context._compacted_summary
+        context._primary_goal is not None
+        or context._live_notes
+        or context._window_turns
+        or context._compacted_summary
+        or extra_vfs_files
     )
     if not has_ram_state:
         context._hydrate_from_store()
@@ -197,6 +222,7 @@ def upgrade_context_to_managed_disk(
                     context._prefix + "voice_goal",
                     context._primary_goal.text,
                     context._primary_goal.status,
+                    scope=context._prefix,
                 ),
                 generation=gen,
             )
@@ -204,27 +230,33 @@ def upgrade_context_to_managed_disk(
         if notes:
             context._enqueue_write(
                 None,
-                partial(new_store.write_file, context._prefix + "vfs/notes.md", notes),
+                partial(new_store.write_file, context._prefix + "vfs/notes.md", notes, scope=context._prefix),
                 generation=gen,
             )
         elif context._primary_goal is not None:
             # Avoid Frankenstein context where a new RAM goal inherits stale disk notes.
             context._enqueue_write(
                 None,
-                partial(new_store.delete_file, context._prefix + "vfs/notes.md"),
+                partial(new_store.delete_file, context._prefix + "vfs/notes.md", scope=context._prefix),
                 generation=gen,
             )
         compacted = context._compacted_summary.strip()
         if compacted:
             context._enqueue_write(
                 None,
-                partial(new_store.write_file, context._prefix + "vfs/compacted.md", compacted),
+                partial(new_store.write_file, context._prefix + "vfs/compacted.md", compacted, scope=context._prefix),
                 generation=gen,
             )
         elif context._primary_goal is not None:
             context._enqueue_write(
                 None,
-                partial(new_store.delete_file, context._prefix + "vfs/compacted.md"),
+                partial(new_store.delete_file, context._prefix + "vfs/compacted.md", scope=context._prefix),
+                generation=gen,
+            )
+        for rel_path, content in extra_vfs_files.items():
+            context._enqueue_write(
+                None,
+                partial(new_store.write_file, context._prefix + rel_path, content, redact=True, scope=context._prefix),
                 generation=gen,
             )
         for turn in list(context._window_turns):

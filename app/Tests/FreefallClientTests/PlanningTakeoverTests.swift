@@ -264,11 +264,11 @@ extension PlanningTakeoverTests {
 }
 
 extension PlanningTakeoverTests {
-    @Test func backgroundPixelsUseOnlyTheBoundProcess() {
+    @Test func backgroundPixelsUseOnlyTheScreenClickProcess() {
         let poster = RecordingPoster()
-        let executor = Executor(mode: .background, targetApp: "Canvas", poster: poster)
+        let executor = Executor(mode: .background, poster: poster)
         let bound = ProcessIdentity(pid: 2147483647, startSec: 1, startUsec: 0)
-        executor.boundTarget = { bound }
+        executor.screenClickProcess = { _ in bound }
         executor.targetAlive = { $0 == bound }
         let map = Mapping(shotW: 1512, shotH: 982, display: PointerDispatchTests.display)
         let click = Command.click(x: 30, y: 45, button: .left, count: 1)
@@ -283,7 +283,7 @@ extension PlanningTakeoverTests {
         }
         executor.targetAlive = { _ in false }
         #expect(executor.execute(click, mapping: map, directPixels: true).error == "stale_target")
-        executor.boundTarget = { nil }
+        executor.screenClickProcess = { _ in nil }
         #expect(executor.execute(click, mapping: map, directPixels: true).error == "stale_target")
         #expect(poster.log.isEmpty)
     }
@@ -319,79 +319,6 @@ extension PlanningTakeoverTests {
 
 extension PlanningTakeoverTests {
     @MainActor @Test(arguments: InputMode.allCases)
-    func seedFrameTablesFollowSafetyAndDelegation(mode: InputMode) async throws {
-        var config = SessionConfig()
-        config.mode = mode
-        config.recordInputOnly = true
-        config.captureEnabled = false
-        config.targetApp = "2147483647" // No such macOS PID, so no real AX windows.
-        let s = ClientSession(config: config)
-        let connection = s.connection
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.invalidateAndCancel() }
-        // Exercise sendFrame without resuming a socket.
-        let socket = session.webSocketTask(with: connection.url)
-        connection.task = socket
-        connection.urlSession(session, webSocketTask: socket, didOpenWithProtocol: nil)
-        connection.task = nil
-        connection.mediaTap = { _ in }
-        try #require(connection.isOpen && socket.state == .suspended)
-        var sent = [AXElements]()
-        connection.sentTap = { event in
-            if event.type == EventType.axElements, let table = try? event.payload(AXElements.self) {
-                sent.append(table)
-            }
-        }
-        func frame(_ seq: UInt32) {
-            s.sendFrame(CapturedFrame(jpeg: Data(), seq: seq, ts: s.clock.now(), width: 100, height: 100,
-                                      display: PointerDispatchTests.display))
-        }
-        @MainActor func drain() async {
-            let deadline = Date().addingTimeInterval(2)
-            while s.readingElements && Date() < deadline {
-                try? await Task.sleep(nanoseconds: 5_000_000)
-            }
-            #expect(!s.readingElements)
-        }
-        frame(1)
-        await drain()
-        let first = try #require(sent.first)
-        // Frame 2’s completion cannot reach the main queue until after Seed starts.
-        frame(2)
-        frame(3)
-        s.startLive(provider: LiveProviders.seedRealtime)
-        s.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": .string(LiveProviders.seedRealtime)]))
-        await drain()
-        frame(4)
-        await drain()
-        frame(5)
-        await drain()
-        #expect(connection.sentFrames == 5)
-        if mode == .drive || mode == .background {
-            #expect(sent.map(\.frame_seq) == [1, 2, 3, 4, 5])
-            return
-        }
-        #expect(s.elementReads.count == 2)
-        #expect(sent.map(\.frame_seq) == [1])
-        s.handle(Envelope(type: EventType.taskUpdated, ts: 1, data: ["task_id": 7, "state": "active"]))
-        frame(6)
-        await drain()
-        #expect(sent.map(\.frame_seq) == [1, 6])
-        #expect(sent.last?.table != first.table && sent.last?.elements != nil)
-        s.handle(Envelope(type: EventType.taskUpdated, ts: 2, data: ["task_id": 7, "state": "done"]))
-        frame(7)
-        await drain()
-        #expect(s.elementReads.count == 3)
-        s.stopLive()
-        frame(8)
-        await drain()
-        #expect(sent.map(\.frame_seq) == [1, 6, 8])
-        #expect(sent.last?.elements != nil)
-    }
-}
-
-extension PlanningTakeoverTests {
-    @MainActor @Test(arguments: InputMode.allCases)
     func hostedVoiceDoesNotOwnPlannerQueue(mode: InputMode) async {
         var config = SessionConfig()
         config.mode = mode
@@ -415,5 +342,44 @@ extension PlanningTakeoverTests {
         #expect(s.inputUnfinished)
         s.userStop()
         #expect(!s.inputUnfinished)
+    }
+
+    @MainActor @Test func ordinaryTakeoverRefusesDirectReviewCommandsWithStaleContext() {
+        var config = SessionConfig()
+        config.mode = .drive
+        config.recordInputOnly = true
+        config.captureEnabled = false
+        let s = ClientSession(config: config)
+        var results = [CommandResult]()
+        s.connection.sentTap = { event in
+            if event.type == EventType.commandResults,
+               let batch = try? event.payload(CommandResults.self) {
+                results += batch.results
+            }
+        }
+        s.startLive(provider: LiveProviders.qwenDirect)
+        s.handle(Envelope(type: EventType.liveState, ts: 0, data: [
+            "on": true, "provider": .string(LiveProviders.qwenDirect)
+        ]))
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+        s.userInput(.interrupt)
+        #expect(results.isEmpty)
+
+        s.handle(Envelope(type: EventType.commands, ts: 1, data: [
+            "epoch": 2,
+            "cmds": [["cmd_id": "late-direct", "line": "click 10 10", "mode": "drive"]]
+        ]))
+        #expect(results.count == 1)
+        #expect(results.first?.cmd_id == "late-direct")
+        #expect(results.first?.ok == false)
+        #expect(results.first?.error == "stale_context")
+        #expect(!s.busy && s.queue.isEmpty)
+
+        // Duplicate delivery of the same cmd_id is not answered twice.
+        s.handle(Envelope(type: EventType.commands, ts: 2, data: [
+            "epoch": 2,
+            "cmds": [["cmd_id": "late-direct", "line": "click 10 10", "mode": "drive"]]
+        ]))
+        #expect(results.count == 1)
     }
 }

@@ -22,7 +22,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native import apps, dismissible_dialog, focus_bound_app, prepare_bound_app, screens, u
+from native import apps, dismissible_dialog, screens, u
 from freefall.windows_timing import Timeline
 from freefall.config import ARK_SEED, DEFAULT_BASE_URLS, RAIXIS_SEED, _is_loopback, check_base_url
 from freefall.raixis_auth import _windows_session_bytes, is_official_build
@@ -948,6 +948,8 @@ def first_key_refused(phases):
 def task_args(mode, app, text, *, island=False):
     if mode not in MODES or not text.strip() or len(text) > 2000 or "\0" in text:
         raise Failure("请检查操作模式和指令。")
+    if app:
+        raise Failure("仅支持共享一个屏幕，请重新选择共享范围。")
     if island and any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
         raise Failure("请使用单行指令。")
     if not island and mode == "drive":
@@ -955,27 +957,24 @@ def task_args(mode, app, text, *, island=False):
     args = []
     if island:
         args.append("--island-task")
-    elif not app and mode == "background":
+    elif mode == "background":
         args.append("--desktop-background")
-    if app:
-        args += ["--private", app]
-    cli_mode = "drive" if (island or (not app and mode == "background")) else mode
+    cli_mode = "drive" if (island or mode == "background") else mode
     return args + ["--mode", cli_mode, "--seconds", "150", "--yes"] + ([] if island else ["--text", text])
 
 
 def scope(req):
-    key = req["target"]
-    if req["scope"] == "app":
-        for item in apps():
-            if item["key"] == key:
-                exec_name = item.get("exec") or item["label"]
-                display = item.get("display_name") or item["label"]
-                return exec_name, "仅共享应用 " + display + " 的窗口", {"STARDIVE_BOUND_INSTANCE": key}
-        raise Failure("所选应用已关闭或重启，请重新选择。")
-    if req["scope"] == "screen":
-        for item in screens():
-            if item["pointer"] if key == "pointer" else item["key"] == key:
-                return None, item["label"] + " 上所有可见内容（可跨应用）", {"STARDIVE_DISPLAY": item["key"]}
+    if req.get("scope") != "screen":
+        raise Failure("仅支持共享一个屏幕，请重新选择共享范围。")
+    raw_target = req.get("target")
+    key = "pointer" if raw_target is None else raw_target
+    all_screens = screens()
+    for item in all_screens:
+        if item["pointer"] if key == "pointer" else item["key"] == key:
+            return None, "共享一个屏幕（" + item["label"] + "）", {"STARDIVE_DISPLAY": item["key"]}
+    if key == "pointer" and all_screens:
+        item = all_screens[0]
+        return None, "共享一个屏幕（" + item["label"] + "）", {"STARDIVE_DISPLAY": item["key"]}
     raise Failure("请重新选择共享范围。")
 
 
@@ -1876,15 +1875,11 @@ class Task:
             if (
                 not island
                 or route[0] != "raixis"
-                or route[1] not in ("raixis-live", "local-live")
+                or route[1] != "raixis-live"
                 or req.get("mode") not in ("drive", "background")
                 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(req.get("stream")))
             ):
                 raise Failure("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台或后台模式。")
-            if is_official_build() and route[1] != "raixis-live":
-                raise Failure("官方发行版仅支持星图锐识实时语音。")
-            if req["speech"] == "local-live":
-                local_model(req)
             self.live_id = req["stream"]
             self.reply_voice = False
             req = dict(req, provider="raixis", text="Raixis-Live")
@@ -1952,30 +1947,8 @@ class Task:
         if self.live_id:
             self.record("live_connect")
         self.record(mode)
-        foreground = island and mode == "drive"
-        focus = app
-        if foreground and self.binding and self.binding != (focus, pin.get("STARDIVE_BOUND_INSTANCE")):
-            raise Failure("重新定位时目标已变化，未重试。")
-        if foreground and focus:
-            if self.cancelled.is_set():
-                raise Failure("已停止。")
-            self.binding = (focus, pin["STARDIVE_BOUND_INSTANCE"])
-            state = focus_bound_app(*self.binding, pin.get("STARDIVE_DISPLAY"))
-            self.record(state)
-            if state == "target_other_display":
-                raise Failure("目标窗口不在所选显示器，未发送键鼠操作。")
-            if state not in ("target_ready", "target_focused"):
-                raise Failure("所选窗口已变化或无法切到前台，未执行任何操作。")
-        elif focus:
-            if self.cancelled.is_set():
-                raise Failure("已停止。")
-            state = prepare_bound_app(
-                focus, pin["STARDIVE_BOUND_INSTANCE"], mode=mode, display=pin.get("STARDIVE_DISPLAY")
-            )
-            if state in ("target_restored", "target_woken"):
-                self.record(state)
-            elif state == "target_other_display":
-                raise Failure("目标窗口不在所选显示器，未发送键鼠操作。")
+        if self.cancelled.is_set():
+            raise Failure("已停止。")
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = str(s.getsockname()[1])
@@ -2022,8 +1995,6 @@ class Task:
             if speaker == "saved" and not default_windows_profile_path().is_file():
                 raise Failure("请先在语音设置里录入声纹，或改为仅本次通话。")
             env["STARDIVE_SPEAKER"] = speaker
-            if req.get("speech") == "local-live":
-                env["STARDIVE_WINDOWS_ASR"] = local_model(req)
         options = dict(creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.PIPE, stderr=sp.DEVNULL)
         emit("status", text="正在连接本机服务")
         previous = None
@@ -2272,6 +2243,8 @@ def run(req, extra=b""):
             raise
         except (OSError, ValueError, RuntimeError):
             raise Failure("声纹操作失败。录入时请单独连续说话至少 4 秒，并检查本机模型。") from None
+    if op == "mic_profile":
+        return _mic_profile(req)
     if op == "voice_profile":
         try:
             action = req.get("action")
@@ -2354,21 +2327,21 @@ def run(req, extra=b""):
         from freefall import __version__, hotfix
 
         st = hotfix.runtime_status(brain_dir=ROOT / "brain")
+        shell = st["bundled_version"] or __version__
         return dict(
-            version=st["effective_version"] or __version__,
-            bundled_version=st["bundled_version"] or __version__,
-            patch_version=st["patch_version"],
-            patch_healthy=st["patch_healthy"],
+            version=shell,
+            bundled_version=shell,
+            patch_version=None,
+            patch_healthy=False,
         )
     if op == "update_check":
         from freefall import __version__, hotfix, update
 
         st = hotfix.runtime_status(brain_dir=ROOT / "brain")
-        current = st["effective_version"] or __version__
         shell = st["bundled_version"] or __version__
         try:
             out = update._pick_combined_update(
-                current,
+                shell,
                 "windows-x64",
                 shell_version=shell,
                 deps_sha256=st["deps_sha256"],
@@ -2381,7 +2354,7 @@ def run(req, extra=b""):
         return dict(
             status=out.get("status", "error"),
             kind=out.get("kind", "installer"),
-            current=out.get("current", current),
+            current=out.get("current", shell),
             version=out.get("version"),
             size=asset.get("size"),
             source=out.get("source"),
@@ -2390,26 +2363,7 @@ def run(req, extra=b""):
             message=out.get("message") or "",
         )
     if op == "update_apply":
-        from freefall import __version__, hotfix, update
-
-        st = hotfix.runtime_status(brain_dir=ROOT / "brain")
-        current = st["effective_version"] or __version__
-        shell = st["bundled_version"] or __version__
-        try:
-            out = hotfix.download_and_apply(
-                current,
-                shell_version=shell,
-                deps_sha256=st["deps_sha256"],
-                platform="windows-x64",
-            )
-        except update.UpdateError as exc:
-            raise Failure(f"热更新失败：{exc}") from None
-        return dict(
-            status=out.get("status", "applied"),
-            version=out.get("version"),
-            current=current,
-            files=out.get("files", 0),
-        )
+        raise Failure("Windows 桌面版请通过完整安装包更新，请先点击「检查更新」下载新版安装包。")
     if op == "update_download":
         return download_windows_installer(req)
     if op == "history":
@@ -2673,7 +2627,7 @@ def download_windows_installer(req):
     from freefall import __version__, hotfix, update
 
     st = hotfix.runtime_status(brain_dir=ROOT / "brain")
-    current = st["effective_version"] or __version__
+    current = st["bundled_version"] or __version__
     cur4 = hotfix.parse_version4(current)
     base_current_3 = f"{cur4[0]}.{cur4[1]}.{cur4[2]}"
     expected = str(req.get("version") or "").strip()
@@ -3017,6 +2971,68 @@ def fetch_feedback_qr(req, *, cache_path=None, fetcher=None):
     return dict(ok=True, source="bundled", dataUrl="")
 
 
+def _mic_uid(req):
+    uid = req.get("micProfile", "default")
+    if not isinstance(uid, str) or not re.fullmatch(r"default|[0-9a-f]{64}", uid):
+        raise Failure("麦克风标识无效，请重新选择设备。")
+    return uid
+
+
+def _mic_profile(req):
+    """Local capture only. Never forward samples to a provider or the runtime journal."""
+    from freefall.audio.mic_calibration import MicProfileStore, analyze_calibration
+
+    uid = _mic_uid(req)
+    store = MicProfileStore()
+    action = req.get("action")
+    if action == "set-mode":
+        mode = req.get("mode")
+        if mode not in ("auto", "quiet", "nearfield"):
+            raise Failure("请选择有效的收音灵敏度。")
+        store.set_mode(uid, mode)
+    elif action == "delete":
+        store.delete_profile(uid)
+    elif action == "calibrate":
+        from freefall.audio.silero import SileroDetector
+        from freefall.live.base import resample_pcm16
+
+        raw = req.get("pcm")
+        if not isinstance(raw, str) or len(raw) != 13 * 48000 * 4 // 3:
+            raise Failure("录音不完整，请重新校准。")
+        try:
+            pcm = base64.b64decode(raw, validate=True)
+            if len(pcm) != 13 * 48000:
+                raise ValueError
+        except ValueError:
+            raise Failure("校准录音无效，请重试。") from None
+        speech = pcm[3 * 48000 :]
+        try:
+            vad = SileroDetector(require_firered=True)
+            if not vad.available or vad.backend != "firered":
+                raise Failure("语音检测模型未就绪，请先准备模型。")
+            analysis = analyze_calibration(
+                resample_pcm16(pcm[: 3 * 48000], 24000, 16000),
+                resample_pcm16(speech, 24000, 16000),
+                vad=vad,
+            )
+        except ValueError:
+            raise Failure("有效人声不足，请靠近麦克风自然朗读。") from None
+        except RuntimeError:
+            raise Failure("语音检测失败，请检查本机语音模型。") from None
+        store.save_calibration(uid, "", analysis)
+        if req.get("updateSpeaker") is True:
+            # Only use already installed models. Updating a template never opts the user in.
+            if not _windows_voice_models_ready():
+                raise Failure("麦克风已校准。请先下载声纹模型，再更新个人声纹。")
+            try:
+                _enroll_voice_profile(speech, enabled=_voice_profile_status()["enabled"])
+            except Failure as exc:
+                raise Failure(f"麦克风已校准，声纹未更新。{exc}") from None
+    elif action != "status":
+        raise Failure("未知麦克风设置操作。")
+    return store.status_payload(uid)
+
+
 def _voice_profile_store():
     from freefall.audio.speaker_profile import DpapiProfileBackend, SpeakerProfileStore
 
@@ -3237,12 +3253,9 @@ if __name__ == "__main__":
             private_row(
                 dict(
                     event="route",
-                    speech=route
-                    if route in ("local", "local-live", "whisper-local", "raixis", "raixis-live")
-                    else None,
+                    speech=route if route in ("local", "whisper-local", "raixis", "raixis-live") else None,
                     model=model
-                    if route in ("local", "local-live")
-                    and model in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b")
+                    if route == "local" and model in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b")
                     else None,
                 )
             )

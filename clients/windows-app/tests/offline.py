@@ -160,14 +160,15 @@ def test_denial():
         + bridge.RECIPIENT
         + "\nhosted services extra"
     )
-    with patch.object(bridge, "apps", return_value=[dict(key="12,34", label="fixture")]):
-        try:
-            bridge.scope(dict(scope="app", target="12,33"))
-        except bridge.Failure:
-            pass
-        else:
-            raise AssertionError("stale PID accepted")
-    print("PASS changed recipient and stale instance denied")
+    with patch.object(bridge, "screens", return_value=[dict(key="1,0,0,1920,1080", label="显示器 1", pointer=True)]):
+        for bad_req in (dict(scope="app", target="12,33"), dict(scope="screen", target="")):
+            try:
+                bridge.scope(bad_req)
+            except bridge.Failure:
+                pass
+            else:
+                raise AssertionError(f"invalid scope/target accepted: {bad_req}")
+    print("PASS changed recipient, single-app scope and empty screen target denied")
 
 
 def test_raixis_only_surface():

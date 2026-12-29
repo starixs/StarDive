@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, SampleResult};
 use freefall_client_core::pacing::{Decision, FramePacer, LOCAL_SAMPLE_INTERVAL};
-use freefall_client_core::privacy::{CaptureScope, TargetBinding, plan_capture};
+use freefall_client_core::privacy::{CaptureScope, plan_capture};
 use freefall_windows::win::capture::WinCapture;
 use freefall_windows::win::probe;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -125,20 +125,11 @@ impl Drop for BenchWindow {
 fn live_wgc_30fps_sampling_and_4fps_video_cap() {
     let _com = freefall_windows::win::init().expect("COM + DPI init");
     let win = BenchWindow::spawn();
-    let pid = std::process::id();
-    let binding = TargetBinding {
-        pid,
-        start_time: probe::start_time(pid).expect("own start_time"),
-    };
-    let scope = CaptureScope::Private {
-        display: 1,
-        binding,
-        name: "stardive_sampling_bench".into(),
-    };
-    let mut cap = WinCapture::new(Some(binding)).expect("WinCapture::new");
+    let scope = CaptureScope::FullScreen { display: 1 };
+    let mut cap = WinCapture::new().expect("WinCapture::new");
     cap.refresh();
     let bounds = cap.display_bounds(1).expect("display 1 bounds");
-    let plan = plan_capture(&scope, bounds, &cap.windows()).expect("plan_capture");
+    let plan = plan_capture(&scope, bounds);
 
     // Initial grab establishes baseline.
     let mut pacer = FramePacer::default();

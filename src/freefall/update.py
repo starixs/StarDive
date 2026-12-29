@@ -1055,6 +1055,34 @@ def _pick_combined_update(
     status = hotfix.runtime_status(patch_root=patch_root)
     eff_shell = shell_version or status["bundled_version"] or current
     eff_deps = deps_sha256 or status["deps_sha256"]
+    if windows_desktop:
+        # Windows desktop uses an independent version sequence and its own signed
+        # EXE channel under stardive/windows/. Never mix in the root mainline
+        # brain hotfix feed or let a legacy root patch version hide a newer EXE.
+        if platform != "windows-x64" or feed is not None:
+            raise UpdateError("Unexpected Windows desktop update channel")
+        win4 = hotfix.parse_version4(eff_shell)
+        win_current = f"{win4[0]}.{win4[1]}.{win4[2]}"
+        desktop = Feed.starixs_mirror(OFFICIAL_OSS_BASE + "/windows")
+        try:
+            installer_out = check(win_current, platform, feed=desktop)
+        except UpdateError as exc:
+            if not exc.recoverable:
+                raise
+            mirror = Feed.starixs_mirror(OFFICIAL_MIRROR_BASE + "/windows")
+            installer_out = check(win_current, platform, feed=mirror)
+        if installer_out.get("status") == "available":
+            asset = installer_out.get("asset") or {}
+            if (
+                asset.get("name") != "StarDive-windows-x64.exe"
+                or asset.get("publisher") != "Beijing Starixs Technology Co., Ltd"
+            ):
+                raise UpdateError("Unexpected Windows installer or publisher")
+            return {**installer_out, "kind": "installer", "current": win_current}
+        if installer_out.get("status") == "up_to_date":
+            return {**installer_out, "current": win_current}
+        return installer_out
+
     eff_current = current
     if status["patch_version"] and hotfix.parse_version4(status["patch_version"]) > hotfix.parse_version4(eff_current):
         eff_current = status["patch_version"]
@@ -1065,28 +1093,7 @@ def _pick_combined_update(
     installer_err: UpdateError | None = None
     installer_out: dict | None = None
     try:
-        if windows_desktop:
-            # The root manifest serves the CLI MSI and brain hotfixes. Only
-            # full Windows GUI installers have their own signed EXE channel.
-            if platform != "windows-x64" or feed is not None:
-                raise UpdateError("Unexpected Windows desktop update channel")
-            desktop = Feed.starixs_mirror(OFFICIAL_OSS_BASE + "/windows")
-            try:
-                installer_out = check(base_current_3, platform, feed=desktop)
-            except UpdateError as exc:
-                if not exc.recoverable:
-                    raise
-                mirror = Feed.starixs_mirror(OFFICIAL_MIRROR_BASE + "/windows")
-                installer_out = check(base_current_3, platform, feed=mirror)
-            if installer_out.get("status") == "available":
-                asset = installer_out.get("asset") or {}
-                if (
-                    asset.get("name") != "StarDive-windows-x64.exe"
-                    or asset.get("publisher") != "Beijing Starixs Technology Co., Ltd"
-                ):
-                    raise UpdateError("Unexpected Windows installer or publisher")
-        else:
-            installer_out = check(base_current_3, platform, feed=feed)
+        installer_out = check(base_current_3, platform, feed=feed)
     except UpdateError as exc:
         if not exc.recoverable:
             raise

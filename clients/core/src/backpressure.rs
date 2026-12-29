@@ -161,13 +161,29 @@ impl OutboundState {
     }
 }
 
+/// Result of checking whether the OS desktop currently permits outbound
+/// packets on the transport writer thread.
+///
+/// - [`Allow`](Self::Allow): ordinary interactive desktop; send all traffic.
+/// - [`HoldVideo`](Self::HoldVideo): unverified foreground (`Reason::Unknown`);
+///   withhold video frames (never upload unverified pixels) without latching a
+///   permanent transport revocation or killing audio/control (1:1 with macOS `SecureFieldMask`).
+/// - [`Deny`](Self::Deny): confirmed desktop switch, elevated target, or stalled
+///   hook; latch permanent revocation immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaGuardVerdict {
+    Allow,
+    HoldVideo,
+    Deny,
+}
+
 struct Shared {
     cfg: BackpressureConfig,
     state: Mutex<OutboundState>,
     wake: Condvar,
     metrics: AtomicMetrics,
     guard_failed: std::sync::atomic::AtomicBool,
-    media_allowed: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    media_allowed: std::sync::OnceLock<Box<dyn Fn() -> MediaGuardVerdict + Send + Sync>>,
 }
 
 impl Shared {
@@ -185,8 +201,12 @@ impl Shared {
         }
     }
 
-    fn allow_media(&self) -> bool {
-        self.desktop_allowed() && self.run_active()
+    fn allow_audio(&self) -> bool {
+        self.desktop_verdict() != MediaGuardVerdict::Deny && self.run_active()
+    }
+
+    fn allow_video(&self) -> bool {
+        self.desktop_verdict() == MediaGuardVerdict::Allow && self.run_active()
     }
 
     // A stop may have raced a slow Win32 probe after dequeue. Never hold
@@ -195,18 +215,26 @@ impl Shared {
         self.state.lock().is_ok_and(|s| !s.revoked())
     }
 
-    fn desktop_allowed(&self) -> bool {
+    fn desktop_verdict(&self) -> MediaGuardVerdict {
         // Only the writer probes. Once denied, even a recovered desktop or
         // a replacement monitor cannot authorize this connection's backlog.
         if self.guard_failed.load(Ordering::Acquire) {
-            return false;
+            return MediaGuardVerdict::Deny;
         }
-        if self.media_allowed.get().is_some_and(|check| !check()) {
+        let verdict = self
+            .media_allowed
+            .get()
+            .map_or(MediaGuardVerdict::Allow, |check| check());
+        if verdict == MediaGuardVerdict::Deny {
             self.guard_failed.store(true, Ordering::Release);
-            return false;
+            return MediaGuardVerdict::Deny;
         }
         // A shutdown can race the probe itself.
-        !self.guard_failed.load(Ordering::Acquire)
+        if self.guard_failed.load(Ordering::Acquire) {
+            MediaGuardVerdict::Deny
+        } else {
+            verdict
+        }
     }
 
     // The control lane also carries AX trees, user text and approval replies.
@@ -217,7 +245,7 @@ impl Shared {
         if matches!(frame, ControlFrame::Emergency(_)) {
             return true;
         }
-        let allowed = self.desktop_allowed();
+        let allowed = self.desktop_verdict() != MediaGuardVerdict::Deny;
         if !self.run_active() {
             return false;
         }
@@ -307,6 +335,30 @@ impl PrioritizedSender {
         }
     }
 
+    /// Completed push-to-talk clips cannot use the lossy realtime queue. Queue bounded
+    /// chunks in the same FIFO as input.audio.end so the end cannot pass the audio.
+    pub fn send_recording(&self, ts: f64, pcm: &[u8]) -> Result<u32, String> {
+        if !(9600..=1_440_000).contains(&pcm.len()) || pcm.len() & 1 != 0 {
+            return Err("invalid recording length".into());
+        }
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| "transport state poisoned".to_string())?;
+        guard.check_writable()?;
+        let mut seq = 0;
+        for chunk in pcm.chunks(48_000) {
+            seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            guard
+                .control
+                .push_back(ControlFrame::Binary(media::encode(MediaKind::AudioIn, ts, seq, chunk)));
+        }
+        self.shared.wake.notify_all();
+        Ok(seq)
+    }
+
     /// Encode and enqueue one 20 ms 24 kHz mono PCM16LE audio frame (`MediaKind::AudioIn`, kind 2).
     pub fn send_audio_pcm16(&self, ts: f64, seq: u32, pcm: &[u8]) -> Result<(), String> {
         let frame = media::encode(MediaKind::AudioIn, ts, seq, pcm);
@@ -376,7 +428,15 @@ impl PrioritizedSender {
         Ok(())
     }
 
-    /// Clear any pending queued media frames (e.g. after barge-in or mute) without
+    /// Muting the microphone must preserve queued screenshots and their paired
+    /// metadata while a task waits for verification.
+    pub fn clear_pending_audio(&self) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.audio.clear();
+        }
+    }
+
+    /// Clear any pending queued media frames (e.g. after barge-in) without
     /// touching control frames.
     pub fn clear_pending_media(&self) {
         if let Ok(mut guard) = self.shared.state.lock() {
@@ -528,6 +588,18 @@ impl PrioritizedTransport {
     /// pending packet cannot outlive its sharing permission. Only emergency
     /// control remains writable after the guard rejects a packet.
     pub fn set_media_guard(&mut self, check: impl Fn() -> bool + Send + Sync + 'static) {
+        self.set_media_guard_verdict(move || {
+            if check() {
+                MediaGuardVerdict::Allow
+            } else {
+                MediaGuardVerdict::Deny
+            }
+        });
+    }
+
+    /// Install a three-state desktop guard that can withhold video frames
+    /// during transient focus transitions without latching permanent teardown.
+    pub fn set_media_guard_verdict(&mut self, check: impl Fn() -> MediaGuardVerdict + Send + Sync + 'static) {
         assert!(self.shared.media_allowed.set(Box::new(check)).is_ok());
     }
 
@@ -747,7 +819,8 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
                     }
                 }
             }
-            NextWork::Audio(_) | NextWork::Video(_) if !shared.allow_media() => continue,
+            NextWork::Audio(_) if !shared.allow_audio() => continue,
+            NextWork::Video(_) if !shared.allow_video() => continue,
             NextWork::Audio(bytes) => match backend.send_binary(bytes) {
                 Ok(()) => {
                     shared.metrics.sent_audio.fetch_add(1, Ordering::Relaxed);
@@ -764,7 +837,7 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
                 }
                 shared.metrics.sent_video.fetch_add(1, Ordering::Relaxed);
                 if let Some(meta) = pkt.meta
-                    && shared.allow_media()
+                    && shared.allow_audio()
                 {
                     if let Err(err) = backend.send_text(meta) {
                         shared.fail(err, &incoming_tx);
@@ -785,6 +858,23 @@ mod tests {
     use tungstenite::Message;
 
     use crate::protocol::SESSION_PATH;
+
+    #[test]
+    fn mute_keeps_control_and_pending_frame_with_its_metadata() {
+        let sender = PrioritizedSender {
+            shared: Arc::new(Shared::new(BackpressureConfig::default())),
+        };
+        sender.send_video_binary(vec![1]).unwrap();
+        sender.send_audio_binary(vec![2]).unwrap();
+        sender.send_control_text("control".into()).unwrap();
+        sender.clear_pending_audio();
+        sender.send_frame_meta("meta".into()).unwrap();
+        let state = sender.shared.state.lock().unwrap();
+        assert!(state.audio.is_empty());
+        assert_eq!(state.control.len(), 1);
+        assert_eq!(state.video.len(), 1);
+        assert_eq!(state.video[0].meta.as_deref(), Some("meta"));
+    }
 
     #[test]
     fn emergency_revokes_queued_approval_audio_and_video_behind_a_blocked_send() {
@@ -968,7 +1058,7 @@ mod tests {
         use crate::protocol::ev;
         let payload = |kind: &str| serde_json::json!({"type":kind,"data":{}}).to_string();
         for kind in [
-            ev::AX_ELEMENTS,
+            ev::AX_RESULT,
             ev::INPUT_TEXT_APPEND,
             ev::CONFIRM_REPLY,
             ev::INPUT_NACK,
@@ -1194,5 +1284,53 @@ mod tests {
 
         let _ = release_tx.send(());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn hold_video_withholds_frames_without_revoking_audio_control_or_future_video() {
+        use crate::transport::mem_pair;
+        use std::sync::atomic::AtomicU8;
+        let mode = Arc::new(AtomicU8::new(1)); // 0 = Allow, 1 = HoldVideo, 2 = Deny
+        let probe_mode = Arc::clone(&mode);
+
+        let (client, mut peer) = mem_pair();
+        let mut transport = PrioritizedTransport::from_transport(client, BackpressureConfig::default());
+        transport.set_media_guard_verdict(move || match probe_mode.load(Ordering::Acquire) {
+            0 => MediaGuardVerdict::Allow,
+            1 => MediaGuardVerdict::HoldVideo,
+            _ => MediaGuardVerdict::Deny,
+        });
+        let tx = transport.sender();
+
+        // While in HoldVideo (transient focus gap): video is skipped, audio & control pass,
+        // and the transport is NOT permanently closed.
+        tx.send_video_binary(b"held-video".to_vec()).unwrap();
+        tx.send_audio_pcm16(0.02, 1, &[0x11; 640]).unwrap();
+        tx.send_control_text(r#"{"type":"ping"}"#.into()).unwrap();
+
+        let first = peer.recv(Duration::from_secs(2)).unwrap();
+        let second = peer.recv(Duration::from_secs(2)).unwrap();
+        assert!(matches!(first, Some(Incoming::Text(ref t)) if t.contains("ping")));
+        assert!(matches!(second, Some(Incoming::Binary(ref b)) if media::decode(b).unwrap().0 == MediaKind::AudioIn));
+        assert!(
+            peer.recv(Duration::from_millis(50)).unwrap().is_none(),
+            "held video must not be sent"
+        );
+        assert!(!tx.is_closed());
+
+        // Recovering to Allow immediately resumes video delivery on the same transport.
+        mode.store(0, Ordering::Release);
+        tx.send_video_binary(b"resumed-video".to_vec()).unwrap();
+        let resumed = peer.recv(Duration::from_secs(2)).unwrap();
+        assert_eq!(resumed, Some(Incoming::Binary(b"resumed-video".to_vec())));
+
+        // Switching to Deny latches permanent revocation even if the callback later flips back.
+        mode.store(2, Ordering::Release);
+        tx.send_audio_pcm16(0.04, 2, &[0x22; 640]).unwrap();
+        assert!(peer.recv(Duration::from_millis(50)).unwrap().is_none());
+        mode.store(0, Ordering::Release);
+        tx.send_video_binary(b"late-video".to_vec()).unwrap();
+        assert!(peer.recv(Duration::from_millis(50)).unwrap().is_none());
+        assert!(tx.is_closed());
     }
 }

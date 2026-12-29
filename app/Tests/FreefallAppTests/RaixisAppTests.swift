@@ -512,7 +512,6 @@ private func raixisTestState(
     #expect(!liveRecipients.contains("Google"))
 
     // Privacy captureNote and voice speech note must name Raixis, never Volcengine Ark or Doubao Seed.
-    state.captureMode = .screen
     let settings = SettingsView(state: state)
     #expect(settings.captureNote.contains(tr("星图锐识", "Raixis")))
     #expect(!settings.captureNote.contains("Volcengine Ark"))
@@ -1125,7 +1124,6 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
         realtimeAvailable: true,
         stardiveAvailable: false
     ))
-    state.privateApp = "Notes"
     state.mode = .background
     state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
 

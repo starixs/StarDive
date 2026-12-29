@@ -29,8 +29,19 @@ function island(prefs,reply,official=true,media={}){
   });
   return {events,ids,tasks,focusCalls,panels};
 }
-const p={drive:true,mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"};
+const p={drive:true,mode:"drive",scope:"screen",label:"显示器 1",target:"screen-1",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
+// Legacy single-app preferences auto-migrate to single-screen pointer scope.
+{
+  const {ids,tasks}=island({mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"});
+  ids.keyboard.onclick();
+  ids.prompt.value="测试迁移";
+  ids.prompt.onkeydown(enter);
+  assert.equal(tasks.length,1);
+  assert.equal(tasks[0].scope,"screen");
+  assert.equal(tasks[0].target,"pointer");
+  assert.match(ids.destination.textContent,/单屏 鼠标所在屏/);
+}
 for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","openai","anthropic","gemini","openrouter","unavailable"]){
   const {ids,tasks}=island({...p,provider,providerModels:{[provider]:"custom-m"},providerBaseUrls:{[provider]:"https://proxy.example.test/v1"}});
   ids.keyboard.onclick();
@@ -116,7 +127,7 @@ for(const path of ["keyboard","caption","shortcut"]){
   assert.equal(tasks.length,0,"opening the editor must not launch a task or a permission dialog");
   assert.equal(ids.prompt.hidden,false);
   assert.equal(focusCalls.at(-1),true,"opening the editor must allow island focus");
-  assert.match(ids.destination.textContent,/锐识网关.*Sample/);
+  assert.match(ids.destination.textContent,/锐识网关.*显示器 1/);
   ids.prompt.onkeydown(enter);
   assert.equal(tasks.length,0);
   assert.equal(focusCalls.at(-1),true,"blank Enter keeps editor open");
@@ -221,7 +232,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   }
   const sample=island({...p,speech:"local"},async()=>{
     return sample.tasks.at(-1)?.op==="voice"?{text:"样例"}:{text:"任务完成"};
-  },true,media);
+  },false,media);
   const click=()=>sample.ids.mic.onclick({isTrusted:true});
   const first=click();
   await click();
@@ -258,12 +269,14 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   await click();
   await started[1].stopped;
   assert.deepEqual(sample.tasks.map(t=>t.op),["voice","task"]);
+  assert.equal(sample.tasks[0].speech,"local");
+  assert.equal(sample.tasks[0].asrModel,"sensevoice:small");
   assert.equal(sample.tasks[1].text,"样例");
   assert.equal(sample.ids.prompt.hidden,true,"voice dictation executes directly without pausing in the text editor");
   console.log("PASS pending microphone cancellation, stale permission result and direct voice execution");
 
-  // voice-toggle shortcut in non-Raixis single-shot mode uses single recording (start + stop -> voice -> task), never live.
-  {
+  // Both the shortcut and the island keep local preferences on single-shot ASR.
+  for(const [provider,speech] of [["ollama","local"],["raixis","local"],["raixis","local-live"],["raixis","whisper-local"]]){
     const startedRec=[];
     const toggleMedia={
       navigator:{mediaDevices:{getUserMedia:async()=>microphone()}},
@@ -273,18 +286,19 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       },
       Blob,btoa,OfflineAudioContext:class{async decodeAudioData(){return {getChannelData:()=>Float32Array.of(.5)};}}
     };
-    const oss=island({...p,provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"},async()=>{
+    const oss=island({...p,provider,ollamaModel:"qwen3-vl:4b-instruct",speech},async()=>{
       return oss.tasks.at(-1)?.op==="voice"?{text:"单次快捷键指令"}:{text:"完成"};
     },false,toggleMedia);
     await oss.events["voice-toggle"]();
     assert.equal(startedRec.length,1,"first voice-toggle must start single-shot MediaRecorder");
-    assert.equal(oss.tasks.length,0,"must not invoke live op on non-Raixis single-shot mode");
+    assert.equal(oss.tasks.length,0,"local transcription must not invoke Live");
     await oss.events["voice-toggle"]();
     await startedRec[0].stopped;
     assert.deepEqual(oss.tasks.map(t=>t.op),["voice","task"]);
+    assert.equal(oss.tasks[0].speech,speech==="local-live"?"local":speech);
     assert.equal(oss.tasks[1].text,"单次快捷键指令");
   }
-  console.log("PASS voice-toggle single-shot recording for non-Raixis providers");
+  console.log("PASS local voice-toggle stays single-shot, including legacy local-live");
   for(const [title,reply] of [
     ["回复",()=>Promise.resolve({text:"任务结束"})],
     ["待核对",()=>Promise.reject("已尝试提交，未核实新增消息。")]
@@ -425,10 +439,17 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream:liveStream,active:false}]));
     assert.equal(panelCalls.filter(x=>x?.action==="stop").length,stopsBeforeMute,"muting must not trigger panel stop");
     assert.equal(ids.voiceSignal.dataset.phase,"idle");
+    // A successful IPC send is not a pause acknowledgement. Do not reopen the mic early.
+    await ids.mic.onclick({isTrusted:true});
+    assert.equal(openedMics.length,1);
+    events.live({payload:{stream:liveStream,kind:"audio_paused",paused:true,taskActive:true}});
     // Unmuting re-acquires microphone and sends live_audio active=true.
     await ids.mic.onclick({isTrusted:true});
     assert.equal(openedMics.length,2,"unmuting opens fresh mic track");
     const beforeResume=pcmFrames.length;
+    await feed(new Float32Array(1024).fill(.25));
+    assert.equal(pcmFrames.length,beforeResume,"no PCM before resume acknowledgement");
+    events.live({payload:{stream:liveStream,kind:"state",on:true}});
     await feed(new Float32Array(1024));
     assert.equal(pcmFrames.length,beforeResume+2);
     assert.deepEqual(pcmFrames[beforeResume],Buffer.alloc(960),"no old samples after mute");
@@ -504,13 +525,21 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.ok(nativeCalls.some(([k,v])=>k==="stop"&&v===stream),"mute must stop native WASAPI mic");
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream,active:false}]));
     await ids.mic.onclick({isTrusted:true});
+    assert.equal(nativeCalls.filter(([k])=>k==="start").length,1,"wait for native pause state");
+    events.live({payload:{stream,kind:"audio_paused",paused:true,taskActive:true}});
+    await ids.mic.onclick({isTrusted:true});
     assert.equal(nativeCalls.filter(([k])=>k==="start").length,2,"unmute must restart native WASAPI mic");
+    assert.equal(nativeCalls.filter(([k,v])=>k==="gate"&&v).length,1);
+    events.live({payload:{stream,kind:"state",on:true}});
+    assert.equal(nativeCalls.filter(([k,v])=>k==="gate"&&v).length,2);
+    events.live({payload:{stream,kind:"status",label:"Listening"}});
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream,active:false},{stream,active:true}]));
     const idleTimers=[...timers].filter(([,ms])=>ms===5*60*1000);
     assert.equal(idleTimers.length,1,"resume must arm exactly one idle timer");
     idleTimers[0][0]();
     await new Promise(resolve=>setImmediate(resolve));
     assert.equal(liveAudio.at(-1).active,false,"idle timeout must mute the resident session");
+    assert.equal(liveAudio.at(-1).idle,true,"idle timeout must discard unfinished speech");
     assert.equal(nativeCalls.filter(([k])=>k==="stop").length,2);
     assert.equal(tasks.length,1,"idle pause must preserve the live session");
   }

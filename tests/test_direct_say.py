@@ -25,7 +25,7 @@ async def connected():
 
     s.emit = emit
     try:
-        await s.create({"mode": "drive", "target_app": "fixture.editor"})
+        await s.create({"mode": "drive"})
         s.ring.push(Frame(b"jpeg", 100, 100, s.clock.now()), seq=2)
         s.elements.receive({"table": "previous", "frame_seq": 1, "frame": [100, 100], "elements": []})
         events.clear()

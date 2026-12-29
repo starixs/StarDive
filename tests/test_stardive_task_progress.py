@@ -67,7 +67,12 @@ def test_typing_receipt_is_not_field_readback(monkeypatch, reply):
     assert [i for i, text in enumerate(requests) if "核对目标输入框" in text] == [1]
     assert "prev_receipt: type->dispatched_check_new_frame" in requests[1]
     assert "不要重复输入" in requests[1]
-    assert client.answers == [
+    assert client.answers == (["下一句"] if reply == "done" else ["ok", "下一句"])
+
+    # Without any post-typing visual change, the unverified warning still fires.
+    frozen_client, frozen_requests = asyncio.run(exercise(monkeypatch, replies, outcome="frozen", utterances=2))
+    assert "prev_receipt: type->dispatched_no_visual_change" in frozen_requests[1]
+    assert frozen_client.answers == [
         "未能核实文字是否写入目标输入框。" + ("" if reply == "done" else "\n模型回复「ok」"),
         "下一句",
     ]
@@ -84,7 +89,9 @@ def test_repeated_type_is_dispatched_but_not_verified_by_a_changed_frame(monkeyp
     client, requests = asyncio.run(exercise(monkeypatch, replies))
     assert client.commands == ['type "7"'] * 2
     assert len(requests) == 4
-    assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「ok」"]
+    assert "prev_receipt: type->dispatched_check_new_frame" in requests[1]
+    assert "field_value_verified" not in "\n".join(requests)
+    assert client.answers == ["ok"]
 
 
 def test_new_utterance_can_request_the_same_text_again(monkeypatch):
@@ -284,3 +291,90 @@ def test_page_revisit_beyond_short_ring_tolerates_low_bit_and_clock_noise(channe
                 assert verdict.progressed and not verdict.is_cycle
     assert verdict.is_cycle and verdict.stall_reason == "page_revisit"
     assert progress.consume_inspect_flag() == ("watchdog", None)
+
+
+def test_single_point_repeat_small_clicks_allow_two_and_intercept_on_third():
+    """Two consecutive clicks on the same spot with small local updates are allowed
+    (e.g. typing '00' or pressing backspace twice), while the 3rd triggers click_cycle Watchdog
+    even if an intervening click had no_visual_change."""
+    same_luma = bytes([120] * 1024)
+    jpegs = [_jpeg(320, 200, (120, 120, 120 + i)) for i in range(6)]
+
+    # Case 1: 3 consecutive small-change clicks on the same spot -> 1st & 2nd pass, 3rd intercepts.
+    progress = TaskProgress()
+    progress.seed_initial_state(jpegs[0], frame_luma=same_luma, page_key=("App", "Main"))
+    v1 = progress.evaluate_step(
+        verbs=["click"],
+        before_jpeg=jpegs[0],
+        after_jpeg=jpegs[1],
+        before_luma=same_luma,
+        after_luma=same_luma,
+        page_key=("App", "Main"),
+        verified_pixel_change=True,
+        click_points=[(500, 600)],
+    )
+    v2 = progress.evaluate_step(
+        verbs=["click"],
+        before_jpeg=jpegs[1],
+        after_jpeg=jpegs[2],
+        before_luma=same_luma,
+        after_luma=same_luma,
+        page_key=("App", "Main"),
+        verified_pixel_change=True,
+        click_points=[(504, 598)],
+    )
+    v3 = progress.evaluate_step(
+        verbs=["click"],
+        before_jpeg=jpegs[2],
+        after_jpeg=jpegs[3],
+        before_luma=same_luma,
+        after_luma=same_luma,
+        page_key=("App", "Main"),
+        verified_pixel_change=True,
+        click_points=[(502, 601)],
+    )
+    assert v1.progressed and not v1.is_cycle
+    assert v2.progressed and not v2.is_cycle
+    assert v3.is_cycle and v3.stall_reason == "click_cycle"
+    assert "[Watchdog]" in v3.watchdog_hint
+    assert progress.consume_inspect_flag() == ("watchdog", None)
+
+    # Case 2: Alternating small-change -> no_visual_change -> small-change on same spot
+    # must still catch on the 3rd total same-spot click.
+    alt = TaskProgress()
+    alt.seed_initial_state(jpegs[0], frame_luma=same_luma, page_key=("App", "Main"))
+    a1 = alt.evaluate_step(
+        verbs=["click"],
+        before_jpeg=jpegs[0],
+        after_jpeg=jpegs[1],
+        before_luma=same_luma,
+        after_luma=same_luma,
+        page_key=("App", "Main"),
+        verified_pixel_change=True,
+        click_points=[(500, 600)],
+    )
+    a2 = alt.evaluate_step(
+        verbs=["click"],
+        receipts=["click->dispatched_no_visual_change"],
+        before_jpeg=jpegs[1],
+        after_jpeg=jpegs[1],
+        before_luma=same_luma,
+        after_luma=same_luma,
+        page_key=("App", "Main"),
+        verified_pixel_change=False,
+        click_points=[(500, 600)],
+    )
+    a3 = alt.evaluate_step(
+        verbs=["click"],
+        before_jpeg=jpegs[1],
+        after_jpeg=jpegs[2],
+        before_luma=same_luma,
+        after_luma=same_luma,
+        page_key=("App", "Main"),
+        verified_pixel_change=True,
+        click_points=[(500, 600)],
+    )
+    assert a1.progressed and not a1.is_cycle
+    assert not a2.is_cycle
+    assert a3.is_cycle and a3.stall_reason == "click_cycle"
+    assert alt.consume_inspect_flag() == ("watchdog", None)

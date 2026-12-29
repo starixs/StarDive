@@ -180,7 +180,6 @@ fn client_payloads_round_trip_with_every_field() {
     check::<FrameMeta>(&s, "FrameMeta");
     check::<LiveStart>(&s, "LiveStart");
     check::<AxElement>(&s, "AXElement");
-    check::<AxElements>(&s, "AXElements");
     check::<AxResult>(&s, "AXResult");
     check::<MemorySet>(&s, "MemorySet");
     check::<RoutinesSet>(&s, "RoutinesSet");
@@ -238,6 +237,14 @@ fn unknown_fields_and_wrong_directions_are_refused() {
     assert!(ClientEvent::decode("say", json!({"text": "hi"})).is_err());
     assert!(ClientEvent::decode("no.such.event", json!({})).is_err());
     assert!(ClientEvent::decode("live.stop", json!({"x": 1})).is_err());
+    // Single-screen-only protocol constraints: removed event and removed fields fail decoding.
+    assert!(ClientEvent::decode("ax.elements", json!({"table": "t1", "frame_seq": 1, "frame": [10, 10]})).is_err());
+    assert!(ClientEvent::decode("session.create", json!({"mode": "drive", "modes": ["drive"], "capture": "app"})).is_err());
+    assert!(ClientEvent::decode("session.create", json!({"mode": "drive", "modes": ["drive"], "target_app": "Notes"})).is_err());
+    let off_display_state = ClientEvent::decode("client.state", json!({"held": [], "frontmost_app": null})).unwrap();
+    assert!(matches!(off_display_state, ClientEvent::ClientState(st) if st.pointer.is_none()));
+    let null_ptr_state = ClientEvent::decode("client.state", json!({"held": [], "pointer": null})).unwrap();
+    assert!(matches!(null_ptr_state, ClientEvent::ClientState(st) if st.pointer.is_none()));
     let task = ClientEvent::decode("task.finish", json!({"task_id": "7"})).unwrap();
     assert_eq!(
         task,
@@ -323,4 +330,57 @@ fn frames_parse_and_encode() {
         assert!(encode_brain(kind, "i", "s", 0.0, &json!({})).is_ok());
     }
     assert!(encode_brain("session.create", "i", "s", 0.0, &json!({})).is_err());
+}
+
+#[test]
+fn single_screen_protocol_decode_constraints() {
+    let d1 = json!({"id": 1, "width_pt": 1920.0, "height_pt": 1080.0, "scale": 1.0, "origin": [0.0, 0.0]});
+    let d2 = json!({"id": 2, "width_pt": 1920.0, "height_pt": 1080.0, "scale": 1.0, "origin": [1920.0, 0.0]});
+    assert!(
+        ClientEvent::decode(
+            "session.create",
+            json!({"mode": "drive", "modes": ["drive"], "displays": [d1.clone()]})
+        )
+        .is_ok()
+    );
+    assert!(
+        ClientEvent::decode(
+            "session.create",
+            json!({"mode": "drive", "modes": ["drive"], "displays": [d1, d2]})
+        )
+        .is_err()
+    );
+    for forbidden in [
+        "live.shared-displays",
+        "screen.segments.v1",
+        "ax.elements",
+        "input.single_window",
+        "input.private_click",
+        "input.bound_type",
+    ] {
+        assert!(
+            ClientEvent::decode(
+                "session.create",
+                json!({"mode": "drive", "modes": ["drive"], "capabilities": [forbidden]})
+            )
+            .is_err(),
+            "forbidden capability {forbidden} must be rejected"
+        );
+    }
+    assert!(
+        ClientEvent::decode(
+            "client.state",
+            json!({"held": [], "frontmost_app": null, "pointer": null, "ax_focus": null})
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn tagged_frame_metadata_is_only_for_crops() {
+    let decode = |v| ClientEvent::decode("media.frame.meta", v);
+    assert!(decode(json!({"seq": 7, "inspect_id": 1})).is_err());
+    for invalid in [json!(null), json!(0), json!(-1), json!(true), json!(4294967296u64)] {
+        assert!(decode(json!({"seq": 7, "inspect_id": invalid, "crop_region":[10,10,100,100]})).is_err());
+    }
 }

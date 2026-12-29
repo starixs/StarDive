@@ -155,24 +155,33 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     }
 
     public func send(_ env: Envelope) {
+        send(env, onSent: nil)
+    }
+
+    func send(_ env: Envelope, onSent: (() -> Void)?) {
         guard let text = try? env.encoded() else { return }
-        sendTextFrame(text, event: env)
+        sendTextFrame(text, event: env, onSent: onSent)
     }
 
-    func send(elements: AXElements, session: String?, ts: Double) {
-        guard let text = try? Envelope.encodedElements(elements, session: session, ts: ts) else { return }
-        sendTextFrame(text)
-    }
-
-    private func sendTextFrame(_ text: String, event: Envelope? = nil) {
+    private func sendTextFrame(_ text: String, event: Envelope? = nil, onSent: (() -> Void)? = nil) {
         let (t, tap): (URLSessionWebSocketTask?, ((Envelope) -> Void)?) = lock.withLock {
             _sentEvents += 1
             return (task, _sentTap)
         }
         if let tap, let captured = event ?? (try? Envelope.decode(text)) { tap(captured) }
-        guard let t else { return }
+        guard let t else {
+            if tap != nil { onSent?() } // Offline test transport.
+            return
+        }
         t.send(.string(text)) { [weak self] err in
-            if let err { self?.closed("send failed: \(err.localizedDescription)", for: t) }
+            if let err {
+                self?.closed("send failed: \(err.localizedDescription)", for: t)
+            } else if let onSent {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.lock.withLock({ self.task === t }) else { return }
+                    onSent()
+                }
+            }
         }
     }
 
@@ -182,7 +191,7 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     /// connected or when the in-flight backpressure cap is reached.
     @discardableResult
     public func send(media: MediaFrame, completion: ((Bool) -> Void)? = nil) -> Bool {
-        let isVideo = media.kind == .jpeg || media.kind == .displaySegment
+        let isVideo = media.kind == .jpeg
         enum DispatchPlan {
             case rejected
             case live(URLSessionWebSocketTask, ((MediaFrame) -> Void)?)

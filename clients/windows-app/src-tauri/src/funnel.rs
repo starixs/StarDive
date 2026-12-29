@@ -23,27 +23,6 @@ impl Stage {
     pub(crate) fn user_task(state: &str, origin: Option<&str>) -> Option<Self> {
         (state == "active" && origin == Some("user")).then_some(Self::Command)
     }
-
-    // The local transcription runner refuses to start live without a first frame.
-    // Session.emit forwards only origin=user task events to its desktop pipe.
-    pub(crate) fn local_live(msg: &Value, listening: bool) -> Option<Self> {
-        match msg["kind"].as_str()? {
-            "state" if msg["on"] == true => Some(Self::Permissions),
-            "task" if msg["state"] == "active" => Some(Self::Command),
-            "transcript"
-                if final_voice(
-                    listening,
-                    msg["role"].as_str()?,
-                    msg["final"] == true,
-                    msg["after_reply"].as_bool(),
-                ) =>
-            {
-                Some(Self::Command)
-            }
-            "user_turn" if msg["manual_input"] != true => Some(Self::Command),
-            _ => None,
-        }
-    }
 }
 
 pub(crate) fn final_voice(listening: bool, role: &str, is_final: bool, after_reply: Option<bool>) -> bool {
@@ -101,6 +80,16 @@ fn already_reported(home: &std::path::Path, key: &str, stage: Stage) -> bool {
         .is_file()
 }
 
+/// A single task can encounter several held frames before its first successful capture.
+pub(crate) fn once_captured(report: impl FnOnce()) -> impl FnMut(bool) {
+    let mut pending = Some(report);
+    move |sent| {
+        if sent && let Some(report) = pending.take() {
+            report();
+        }
+    }
+}
+
 pub(crate) fn report(app: &AppHandle, profile: Option<&RaixisProfile>, provider: &str, stage: Stage, mode: &str) {
     let Some(request) = payload(profile, provider, stage, mode) else {
         return;
@@ -124,6 +113,18 @@ pub(crate) fn report(app: &AppHandle, profile: Option<&RaixisProfile>, provider:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_follows_the_first_success_even_after_a_held_frame() {
+        let count = std::cell::Cell::new(0);
+        let mut frame = once_captured(|| count.set(count.get() + 1));
+        frame(false);
+        frame(false);
+        assert_eq!(count.get(), 0);
+        frame(true);
+        frame(true);
+        assert_eq!(count.get(), 1);
+    }
 
     #[test]
     fn webview_can_only_confirm_a_share_from_settings() {
@@ -165,40 +166,18 @@ mod tests {
         assert_eq!(Stage::user_task("active", Some("model")), None);
         assert_eq!(Stage::user_task("active", None), None);
         assert_eq!(Stage::user_task("done", Some("user")), None);
-        assert_eq!(
-            Stage::local_live(&json!({"kind":"state","on":true}), true),
-            Some(Stage::Permissions)
-        );
-        assert_eq!(Stage::local_live(&json!({"kind":"state","on":false}), true), None);
-        assert_eq!(
-            Stage::local_live(&json!({"kind":"transcript","role":"user"}), true),
-            None
-        );
-        assert_eq!(
-            Stage::local_live(&json!({"kind":"task","state":"active"}), true),
-            Some(Stage::Command)
-        );
     }
 
     #[test]
     fn voice_only_needs_a_final_user_line_or_end_of_speech() {
-        let line = json!({"kind":"transcript","role":"user","final":true});
-        assert_eq!(Stage::local_live(&line, true), Some(Stage::Command));
-        assert_eq!(Stage::local_live(&line, false), None);
+        assert!(final_voice(true, "user", true, None));
+        assert!(!final_voice(false, "user", true, None));
         assert!(!final_voice(true, "agent", true, None));
         assert!(!final_voice(true, "user", true, Some(true)));
         assert!(voice_end(Some("user"), Some(false), None));
         assert!(!voice_end(Some("user"), Some(false), Some(true)));
         assert!(!voice_end(Some("user"), Some(true), None));
         assert!(!voice_end(Some("agent"), Some(false), None));
-        assert_eq!(
-            Stage::local_live(&json!({"kind":"user_turn","manual_input":true}), true),
-            None
-        );
-        assert_eq!(
-            Stage::local_live(&json!({"kind":"user_turn"}), true),
-            Some(Stage::Command)
-        );
     }
 
     #[test]

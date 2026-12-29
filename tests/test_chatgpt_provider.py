@@ -923,7 +923,6 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
                         "session.create",
                         mode="drive",
                         modes=["drive", "background"],
-                        target_app="FixtureApp",
                     )
                     await ws.send(jpeg_frame())
                     await send(ws, "input.text.append", text="open a new Safari tab")

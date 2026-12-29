@@ -27,20 +27,69 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       }catch{}
     }
     assert.ok(browser,"WebView2 did not open");
-    let island;
+    let island,answer;
     for(let i=0;i<40;i++){
       await sleep(200);
       const pages=browser.contexts()[0].pages().filter(p=>/^https?:\/\/tauri.localhost\//.test(p.url()));
       settings=pages.find(p=>p.url().endsWith("/")||p.url().endsWith("/index.html"));
       island=pages.find(p=>p.url().endsWith("/island.html"));
-      if(settings&&island)break;
+      answer=pages.find(p=>p.url().endsWith("/answer.html"));
+      if(settings&&island&&answer)break;
     }
-    assert.ok(island&&settings,"Missing WebViews");
+    assert.ok(island&&settings&&answer,"Missing WebViews");
     const errors=[];
     for(const p of [settings,island]){
       p.setDefaultTimeout(5000);p.on("pageerror",e=>errors.push(e.message));
       if(p===island)await p.locator(".pill").hover();
-      await p.waitForSelector("#stop");
+      await p.waitForSelector(p===island?"#keyboard":"#stop");
+    }
+    answer.on("pageerror",e=>errors.push(e.message));
+    answer.on("console",m=>{if(m.type()==="error")console.error("Answer console",m.text());});
+    answer.setDefaultTimeout(12000);
+    const publish=card=>island.evaluate(card=>window.__TAURI__.core.invoke("answer_publish",{card}),card);
+    assert.ok(await island.evaluate(()=>window.__TAURI__.core.invoke("answer_available")));
+    assert.ok(await answer.evaluate(()=>window.__TAURI__.core.invoke("panel",{action:"settings"}).then(()=>false,()=>true)));
+    assert.ok(await settings.evaluate(()=>window.__TAURI__.core.invoke("answer_current").then(()=>false,()=>true)));
+    await publish({id:"sample",kind:"reply",text:"## 今日计划\n- 核对窗口尺寸\n- 检查小岛与回复小窗的联动",options:[]});
+    // A hidden WebView may throttle animation frames until the native layout command shows it.
+    await answer.waitForFunction(()=>document.querySelector("#reading .item")&&Math.abs(innerWidth-380)<=1&&innerHeight>120,
+      null,{polling:100}).catch(async error=>{
+        console.error("Answer layout",await answer.evaluate(async()=>[innerWidth,innerHeight,document.readyState,document.visibilityState,document.querySelector("#card")?.outerHTML.slice(0,100),await window.__TAURI__.core.invoke("answer_current"),performance.getEntriesByType("resource").map(r=>r.name)]),errors);
+        throw error;
+      });
+    await answer.screenshot({path:path.join(evidence,"native-reply.png"),omitBackground:true});
+    await publish({id:"readonly",kind:"approval",text:"是否允许本次操作？"});
+    await answer.waitForFunction(()=>document.querySelector("#card").dataset.kind==="approval");
+    assert.equal(await answer.locator("button:visible").count(),0);
+    for(const [id,action] of [["sample","dismiss"],["readonly","choose"]]){
+      assert.ok(await answer.evaluate(({id,action})=>window.__TAURI__.core.invoke("answer_event",{id,action,data:0}).then(()=>false,()=>true),{id,action}));
+    }
+    await publish(null);
+    await answer.waitForSelector("#card",{state:"hidden"});
+    for(let i=0;i<3;i++){
+      const text="再次打开 "+i;
+      await publish({id:"repeat-"+i,kind:"problem",text});
+      await answer.waitForFunction(text=>document.querySelector("#reading").textContent===text&&Math.abs(innerWidth-456)<=1,text,{polling:100});
+      await publish(null);
+      await answer.waitForSelector("#card",{state:"hidden"});
+    }
+    await island.waitForFunction(()=>!document.querySelector(".pill").getAnimations().length,null,{polling:100});
+    assert.ok(await island.locator("#caption strong").evaluate(el=>el.scrollWidth<=el.clientWidth),"shortcut clipped");
+    await island.screenshot({path:path.join(evidence,"native-island.png"),omitBackground:true});
+    assert.deepEqual(errors,[]);
+    console.log("PASS WebView2 island, reply window, approval, stale events and permissions");
+    if(process.argv.includes("--overlays-only")){
+      await island.mouse.move(0,0);
+      await island.waitForFunction(()=>document.querySelector(".pill").offsetWidth===132&&
+        document.querySelector("#islandHandle").offsetHeight===34,null,{timeout:18000});
+      await island.screenshot({path:path.join(evidence,"native-compact.png"),omitBackground:true});
+      await island.locator("#islandHandle").hover();
+      await island.waitForSelector("#keyboard");
+      assert.equal(await island.isVisible("#editor"),false);
+      assert.equal(await island.getAttribute("#voiceSignal","data-phase"),"idle");
+      assert.deepEqual(errors,[]);
+      console.log("PASS WebView2 compact idle and hover wake without microphone");
+      return;
     }
     await settings.waitForSelector("#modes button");
     if(await settings.isVisible("#onboardingModal")){
@@ -93,7 +142,7 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       await settings.fill("#providerKey","discard-this-draft");
       await click(settings,'#tabs button:last-child');
       assert.equal(await settings.inputValue("#providerKey"),"");
-      assert.equal(await settings.isDisabled("#speechMode"),true);
+      assert.equal(await settings.isVisible("#gatewayVoice"),false);
       await settings.screenshot({path:path.join(evidence,"speech.png")});
       await click(settings,'#tabs button:first-child');
       await click(settings,'[data-provider="deepseek"]');
@@ -120,8 +169,8 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
     assert.equal(await settings.isChecked("#drive"),false);
     await click(settings,'#tabs button:first-child');
     await settings.waitForFunction(()=>document.querySelector("#target").options.length>=3);
-    await click(settings,"#scopes button:last-child");
-    await settings.waitForFunction(()=>document.querySelector("#scopeNote").textContent.startsWith("只共享"));
+    assert.equal(await settings.locator("#scopes").count(),0);
+    await settings.selectOption("#target","");
     await click(island,"#keyboard");
     assert.equal(await settings.inputValue("#target"),"");
     await island.locator("#prompt").fill("Sample 007");
@@ -133,7 +182,7 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
     await island.waitForFunction(()=>document.querySelector("strong").textContent==="已停止");
     await click(settings,'nav button:first-child');
     await click(settings,'button[data-mode="background"]');
-    await island.waitForFunction(()=>document.querySelector("small").textContent.includes("后台"));
+    await island.waitForFunction(()=>document.querySelector("#more").title.includes("后台"));
     assert.deepEqual(errors,[]);
     console.log("WebView2 passed: settings, drive gate, screens/apps IPC, shared preferences, draft, stop");
   }finally{

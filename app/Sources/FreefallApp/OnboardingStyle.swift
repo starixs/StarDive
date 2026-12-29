@@ -54,6 +54,7 @@ enum SetupTheme {
             ("accent on selected card", accentTextHex, cardOnHex),
             ("ok on card", okHex, cardHex), ("ok on surface", okHex, surfaceHex),
             ("ok on positive pill", okHex, positiveHex),
+            ("hold on card", holdHex, cardHex),
             ("hold on warning pill", holdHex, warningHex),
             ("danger on negative pill", dangerHex, negativeHex),
             ("button text", actionTextHex, actionHex),

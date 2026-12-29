@@ -288,7 +288,8 @@ def test_prestream_rejection_does_not_reupload(gateway, monkeypatch):
         from test_qwen_direct_session import _pcm24k_tone
         from freefall.audio.silero import SileroDetector
 
-        agent.duplex.gate.detector = SileroDetector(probability=lambda _: 1)
+        ctrl = agent.native_vad or agent.duplex
+        ctrl.gate.detector = SileroDetector(probability=lambda _: 1)
         agent.feed_audio(_pcm24k_tone(200))
         agent.flush_audio()
         async with asyncio.timeout(2):
@@ -356,5 +357,63 @@ def test_connected_duplex_stops_mic_unconditionally_on_fatal_hosted_errors(gatew
             assert agent.duplex.disconnect is None
             assert g.s.live is agent
             await g.s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_native_vad_tx_audio_4401_emits_error_stops_live_and_redacts_close_reason(gateway, monkeypatch, caplog):
+    """S8 + C2: Fatal hosted 4401 during native audio append must surface error, stop live, and not log raw reason."""
+    g = gateway
+
+    async def run():
+        g.s.platform = "macos"
+        g.s.capabilities = {"seed.direct"}
+        await g.s.live_start(SPEC)
+        agent = g.s.live
+        assert agent is not None and agent.native_vad is not None
+        g.client.frame(1)
+
+        orig_connect = wire.hosted_connect
+
+        async def connect_with_tx_4401(url, **kwargs):
+            ws = await orig_connect(url, **kwargs)
+            orig_send = ws.send
+            orig_recv = ws.recv
+            hold_recv = asyncio.Event()
+
+            async def recv_wait():
+                if ws.events:
+                    return await orig_recv()
+                await hold_recv.wait()
+                return json.dumps({"type": "response.done", "response": {"status": "completed"}})
+
+            async def fail_on_audio(raw):
+                ev = json.loads(raw)
+                if ev.get("type") == "input_audio_buffer.append":
+                    raise ConnectionClosedError(Close(4401, g.token), None, None)
+                return await orig_send(raw)
+
+            monkeypatch.setattr(ws, "send", fail_on_audio)
+            monkeypatch.setattr(ws, "recv", recv_wait)
+            return ws
+
+        monkeypatch.setattr(wire, "hosted_connect", connect_with_tx_4401)
+        from freefall.audio.silero import SileroDetector
+        from test_qwen_direct_session import _pcm24k_tone
+
+        agent.native_vad.gate.detector = SileroDetector(probability=lambda _: 1)
+        with caplog.at_level("WARNING"):
+            agent.feed_audio(_pcm24k_tone(200))
+            async with asyncio.timeout(2):
+                # live_stop detaches the agent before stream cleanup and the final client notification.
+                while g.s.live is not None or not g.client.answers or not g.client.states or g.client.states[-1]["on"]:
+                    await asyncio.sleep(0.01)
+
+        assert g.s.live is None
+        assert g.client.states[-1]["on"] is False
+        assert "登录" in g.client.states[-1]["error"]
+        assert any("登录" in ans for ans in g.client.answers)
+        assert len(g.calls) == 1
+        assert g.token not in caplog.text
 
     asyncio.run(run())
