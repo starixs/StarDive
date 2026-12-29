@@ -1802,6 +1802,7 @@ fn owner_drive_live_sessions_advertise_seed_direct_but_never_implicit_jev() {
         let mut cfg = ClientConfig::new("stardive-windows/0.2");
         cfg.mode = mode;
         cfg.advertise_live = live;
+        cfg.advertise_seed_direct = true;
         cfg.owner_token = owner.map(str::to_string);
         let mut c = Client::new(cfg, tx, b);
         if let Some(tok) = owner {

@@ -44,6 +44,9 @@ pub struct ClientConfig {
     /// Advertise `"seed.jev"` (TypeSafe Jev grounding). Only when the user opted
     /// in and saw the Jev disclosure, matching macOS `SessionConfig.seedJev`.
     pub advertise_jev: bool,
+    /// Advertise `"seed.direct"`. The host sets it with the macOS rule
+    /// (`!usesRaixis || hostedStarDive`): off for routes not validated as direct.
+    pub advertise_seed_direct: bool,
     /// Advertise `"ui.surface.v1"` (ephemeral island micro-surfaces) in `session.create`.
     pub advertise_ui_surface: bool,
     /// Advertise `"ui.pinned.v1"` (top-right pinned desktop widgets) in `session.create`.
@@ -76,6 +79,7 @@ impl ClientConfig {
             confirmations: None,
             advertise_live: false,
             advertise_jev: false,
+            advertise_seed_direct: false,
             advertise_ui_surface: false,
             advertise_ui_pinned: false,
             pointer_visual: false,
@@ -790,7 +794,7 @@ impl<T: Transport> Client<T> {
         if self.cfg.advertise_live {
             capabilities.push(CAPABILITIES[1].to_string()); // "live"
             capabilities.push(CAPABILITIES[2].to_string()); // "voice.out"
-            if self.cfg.owner_token.is_some() && self.cfg.mode == Mode::Drive {
+            if self.cfg.advertise_seed_direct && self.cfg.owner_token.is_some() && self.cfg.mode == Mode::Drive {
                 capabilities.push("seed.direct".into());
                 if self.cfg.advertise_jev {
                     capabilities.push("seed.jev".into());
