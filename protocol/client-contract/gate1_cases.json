@@ -1,0 +1,878 @@
+{
+  "schema": 1,
+  "description": "Cross-platform FinalReviewGate multi-step state-machine cases.",
+  "cases": [
+    {
+      "id": "G1-01/epoch-monotonic-raise-and-out-of-order-veto",
+      "rule": "R-G1-03",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "action",
+          "frame_ts": 1.0,
+          "epoch": 0,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null },
+          "expect_state": { "min_accepted_epoch": 0, "last_interrupt_ts": 0.0, "has_observed_epoch": true }
+        },
+        {
+          "op": "action",
+          "frame_ts": 1.2,
+          "epoch": 3,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null },
+          "expect_state": { "min_accepted_epoch": 3 }
+        },
+        {
+          "op": "action",
+          "frame_ts": 1.5,
+          "epoch": 2,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "epoch_superseded"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 1.6,
+          "epoch": 3,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 4,
+        "actions_allowed": 3,
+        "vetoed_gate1_temporal_epoch": 1,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 0
+      }
+    },
+    {
+      "id": "G1-02/effective-ts-min-frame-and-captured",
+      "rule": "R-G1-02",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "interrupt",
+          "ts": 5.0,
+          "advance_epoch": true,
+          "physical_takeover": false,
+          "expect_state": { "min_accepted_epoch": 1, "last_interrupt_ts": 5.0 }
+        },
+        {
+          "op": "action",
+          "frame_ts": 5.2,
+          "captured_ts": 4.95,
+          "epoch": 1,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "frame_ts_before_interrupt"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 4.95,
+          "captured_ts": 5.2,
+          "epoch": 1,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "frame_ts_before_interrupt"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 5.2,
+          "captured_ts": 5.0,
+          "epoch": 1,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 3,
+        "actions_allowed": 1,
+        "vetoed_gate1_temporal_epoch": 2,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 1
+      }
+    },
+    {
+      "id": "G1-03/captured-ts-alone-only-when-interrupt-gt-zero",
+      "rule": "R-G1-02",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "action",
+          "frame_ts": null,
+          "captured_ts": -0.5,
+          "epoch": 0,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        },
+        {
+          "op": "interrupt",
+          "ts": 2.0,
+          "advance_epoch": true,
+          "physical_takeover": false,
+          "expect_state": { "min_accepted_epoch": 1, "last_interrupt_ts": 2.0 }
+        },
+        {
+          "op": "action",
+          "frame_ts": null,
+          "captured_ts": 1.99,
+          "epoch": 1,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "frame_ts_before_interrupt"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": null,
+          "captured_ts": 2.01,
+          "epoch": 1,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 3,
+        "actions_allowed": 2,
+        "vetoed_gate1_temporal_epoch": 1,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 1
+      }
+    },
+    {
+      "id": "G1-04/negative-captured-ts-preserves-valid-frame-ts",
+      "rule": "R-G1-02",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "interrupt",
+          "ts": 3.0,
+          "advance_epoch": true,
+          "physical_takeover": false
+        },
+        {
+          "op": "action",
+          "frame_ts": 3.5,
+          "captured_ts": -1.0,
+          "epoch": 1,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        },
+        {
+          "op": "action",
+          "frame_ts": 2.5,
+          "captured_ts": -1.0,
+          "epoch": 1,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "frame_ts_before_interrupt"
+          }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 2,
+        "actions_allowed": 1,
+        "vetoed_gate1_temporal_epoch": 1,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 1
+      }
+    },
+    {
+      "id": "G1-05/negative-frame-ts-fails-closed",
+      "rule": "R-G1-02",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "action",
+          "frame_ts": -0.001,
+          "epoch": 0,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "invalid_frame_ts"
+          },
+          "expect_state": { "has_observed_epoch": false }
+        },
+        {
+          "op": "action",
+          "frame_ts": 0.0,
+          "epoch": 0,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null },
+          "expect_state": { "has_observed_epoch": true }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 2,
+        "actions_allowed": 1,
+        "vetoed_gate1_temporal_epoch": 1,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 0
+      }
+    },
+    {
+      "id": "G1-06/interrupt-idempotence-and-advance-epoch-floor",
+      "rule": "R-G1-03",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "action",
+          "frame_ts": 1.0,
+          "epoch": 2,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null },
+          "expect_state": { "min_accepted_epoch": 2 }
+        },
+        {
+          "op": "interrupt",
+          "ts": 2.0,
+          "advance_epoch": true,
+          "physical_takeover": false,
+          "expect_state": { "min_accepted_epoch": 3, "last_interrupt_ts": 2.0 }
+        },
+        {
+          "op": "interrupt",
+          "ts": 1.5,
+          "advance_epoch": true,
+          "physical_takeover": false,
+          "expect_state": { "min_accepted_epoch": 3, "last_interrupt_ts": 2.0 }
+        },
+        {
+          "op": "action",
+          "frame_ts": 2.5,
+          "epoch": 4,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null },
+          "expect_state": { "min_accepted_epoch": 4 }
+        },
+        {
+          "op": "advance_epoch_floor",
+          "expect_epoch_floor": 5,
+          "expect_state": { "min_accepted_epoch": 5 }
+        },
+        {
+          "op": "action",
+          "frame_ts": 2.6,
+          "epoch": 4,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "epoch_superseded"
+          }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 3,
+        "actions_allowed": 2,
+        "vetoed_gate1_temporal_epoch": 1,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 2
+      }
+    },
+    {
+      "id": "G1-07/voice-interrupt-does-not-arm-physical-cooldown",
+      "rule": "R-G1-04",
+      "cooldown_s": 0.45,
+      "steps": [
+        {
+          "op": "interrupt",
+          "ts": 5.0,
+          "advance_epoch": false,
+          "physical_takeover": false,
+          "expect_state": {
+            "last_interrupt_ts": 5.0,
+            "in_cooldown_at": { "ts": 5.10, "expected": false }
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 5.05,
+          "captured_ts": 5.05,
+          "epoch": 3,
+          "now_ts": 5.10,
+          "is_mutating": true,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 1,
+        "actions_allowed": 1,
+        "vetoed_gate1_temporal_epoch": 0,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 1
+      }
+    },
+    {
+      "id": "G1-08/physical-takeover-cooldown-045s-records-epoch-before-veto",
+      "rule": "R-G1-04",
+      "cooldown_s": 0.45,
+      "steps": [
+        {
+          "op": "interrupt",
+          "ts": 10.0,
+          "advance_epoch": false,
+          "physical_takeover": true,
+          "expect_state": {
+            "in_cooldown_at": { "ts": 10.20, "expected": true }
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 10.10,
+          "captured_ts": 10.10,
+          "epoch": 7,
+          "now_ts": 10.20,
+          "is_mutating": true,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "takeover_cooldown"
+          },
+          "expect_state": { "min_accepted_epoch": 7, "has_observed_epoch": true }
+        },
+        {
+          "op": "action",
+          "frame_ts": 10.50,
+          "captured_ts": 10.50,
+          "epoch": 6,
+          "now_ts": 10.50,
+          "is_mutating": true,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "epoch_superseded"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 10.50,
+          "captured_ts": 10.50,
+          "epoch": 7,
+          "now_ts": 10.50,
+          "is_mutating": true,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 3,
+        "actions_allowed": 1,
+        "vetoed_gate1_temporal_epoch": 2,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 1
+      }
+    },
+    {
+      "id": "G1-09/physical-activity-extends-quiescent-cooldown",
+      "rule": "R-G1-04",
+      "cooldown_s": 0.45,
+      "steps": [
+        {
+          "op": "interrupt",
+          "ts": 10.0,
+          "advance_epoch": false,
+          "physical_takeover": true
+        },
+        {
+          "op": "physical_activity",
+          "ts": 10.30,
+          "expect_state": {
+            "in_cooldown_at": { "ts": 10.60, "expected": true }
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 10.40,
+          "epoch": 1,
+          "now_ts": 10.60,
+          "is_mutating": true,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "takeover_cooldown"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 10.40,
+          "epoch": 1,
+          "now_ts": 10.80,
+          "is_mutating": true,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null },
+          "expect_state": {
+            "in_cooldown_at": { "ts": 10.80, "expected": false }
+          }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 2,
+        "actions_allowed": 1,
+        "vetoed_gate1_temporal_epoch": 1,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 1
+      }
+    },
+    {
+      "id": "G1-10/non-mutating-and-readonly-actions-bypass-cooldown-and-readonly-gate",
+      "rule": "R-G2-01",
+      "cooldown_s": 0.45,
+      "steps": [
+        {
+          "op": "interrupt",
+          "ts": 10.0,
+          "advance_epoch": false,
+          "physical_takeover": true
+        },
+        {
+          "op": "action",
+          "frame_ts": 10.10,
+          "epoch": 2,
+          "now_ts": 10.20,
+          "readonly_mode": true,
+          "is_mutating": false,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        },
+        {
+          "op": "action",
+          "frame_ts": 10.60,
+          "epoch": 2,
+          "now_ts": 10.60,
+          "readonly_mode": true,
+          "is_mutating": true,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate2_readonly_or_target",
+            "error": "readonly_mode",
+            "detail": "readonly_mutating_action"
+          }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 2,
+        "actions_allowed": 1,
+        "vetoed_gate1_temporal_epoch": 0,
+        "vetoed_gate2_readonly_or_target": 1,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 1
+      }
+    },
+    {
+      "id": "G1-11/five-gate-sequential-short-circuit-priority",
+      "rule": "R-G1-01",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "interrupt",
+          "ts": 5.0,
+          "advance_epoch": true,
+          "physical_takeover": false
+        },
+        {
+          "op": "action",
+          "frame_ts": 4.0,
+          "epoch": 0,
+          "readonly_mode": true,
+          "is_mutating": true,
+          "target_valid": false,
+          "surface_mutated": true,
+          "high_risk_error": "local_ax_guard_cancelled",
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "frame_ts_before_interrupt"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 6.0,
+          "epoch": 1,
+          "readonly_mode": true,
+          "is_mutating": true,
+          "target_valid": false,
+          "surface_mutated": true,
+          "high_risk_error": "local_ax_guard_cancelled",
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate2_readonly_or_target",
+            "error": "readonly_mode",
+            "detail": "readonly_mutating_action"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 6.0,
+          "epoch": 1,
+          "readonly_mode": true,
+          "is_mutating": false,
+          "target_valid": false,
+          "target_refusal_error": "off_target_window",
+          "surface_mutated": true,
+          "high_risk_error": "local_ax_guard_cancelled",
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate2_readonly_or_target",
+            "error": "off_target_window",
+            "detail": "target_identity_invalid"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 6.0,
+          "epoch": 1,
+          "surface_mutated": true,
+          "high_risk_error": "local_ax_guard_cancelled",
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate3_surface_mutation",
+            "error": "stale_target",
+            "detail": "local_roi_mutated"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 6.0,
+          "epoch": 1,
+          "high_risk_error": "local_ax_guard_timeout",
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate4_high_risk_semantic",
+            "error": "local_ax_guard_timeout",
+            "detail": "high_risk_semantic_veto"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 6.0,
+          "epoch": 1,
+          "is_mutating": false,
+          "wait_ms": 500,
+          "elapsed_credit_ms": 140.6,
+          "expect": { "verdict": "allow", "remaining_wait_ms": 359 }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 6,
+        "actions_allowed": 1,
+        "vetoed_gate1_temporal_epoch": 1,
+        "vetoed_gate2_readonly_or_target": 2,
+        "vetoed_gate3_surface_mutation": 1,
+        "vetoed_gate4_high_risk": 1,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 1,
+        "interrupts_recorded": 1
+      }
+    },
+    {
+      "id": "G1-12/wait-elapsed-credit-rounding-clamping-and-zero-credit",
+      "rule": "R-CMD-13",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "action",
+          "is_mutating": false,
+          "wait_ms": 500,
+          "elapsed_credit_ms": null,
+          "expect": { "verdict": "allow", "remaining_wait_ms": 500 }
+        },
+        {
+          "op": "action",
+          "is_mutating": false,
+          "wait_ms": 500,
+          "elapsed_credit_ms": 0.0,
+          "expect": { "verdict": "allow", "remaining_wait_ms": 500 }
+        },
+        {
+          "op": "action",
+          "is_mutating": false,
+          "wait_ms": 500,
+          "elapsed_credit_ms": -50.0,
+          "expect": { "verdict": "allow", "remaining_wait_ms": 500 }
+        },
+        {
+          "op": "action",
+          "is_mutating": false,
+          "wait_ms": 500,
+          "elapsed_credit_ms": 120.4,
+          "expect": { "verdict": "allow", "remaining_wait_ms": 380 }
+        },
+        {
+          "op": "action",
+          "is_mutating": false,
+          "wait_ms": 500,
+          "elapsed_credit_ms": 120.5,
+          "expect": { "verdict": "allow", "remaining_wait_ms": 379 }
+        },
+        {
+          "op": "action",
+          "is_mutating": false,
+          "wait_ms": 300,
+          "elapsed_credit_ms": 999.9,
+          "expect": { "verdict": "allow", "remaining_wait_ms": 0 }
+        },
+        {
+          "op": "action",
+          "is_mutating": false,
+          "wait_ms": 0,
+          "elapsed_credit_ms": 50.0,
+          "expect": { "verdict": "allow", "remaining_wait_ms": 0 }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 7,
+        "actions_allowed": 7,
+        "vetoed_gate1_temporal_epoch": 0,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 3,
+        "interrupts_recorded": 0
+      }
+    },
+    {
+      "id": "G1-13/annotation-evaluation-enforces-gate1-and-records-epoch",
+      "rule": "R-G1-07",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "annotation",
+          "frame_ts": 2.0,
+          "epoch": 4,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null },
+          "expect_state": { "min_accepted_epoch": 4 }
+        },
+        {
+          "op": "annotation",
+          "frame_ts": 2.5,
+          "epoch": 3,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "epoch_superseded"
+          }
+        },
+        {
+          "op": "interrupt",
+          "ts": 3.0,
+          "advance_epoch": true,
+          "physical_takeover": false,
+          "expect_state": { "min_accepted_epoch": 5, "last_interrupt_ts": 3.0 }
+        },
+        {
+          "op": "annotation",
+          "frame_ts": 2.9,
+          "epoch": 5,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "frame_ts_before_interrupt"
+          }
+        },
+        {
+          "op": "annotation",
+          "frame_ts": 3.1,
+          "epoch": 5,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 0,
+        "actions_allowed": 0,
+        "vetoed_gate1_temporal_epoch": 0,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 4,
+        "annotations_vetoed": 2,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 1
+      }
+    },
+    {
+      "id": "G1-14/reset-epoch-for-new-live-run-preserves-last-interrupt-ts",
+      "rule": "R-G1-03",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "action",
+          "frame_ts": 10.0,
+          "epoch": 5,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        },
+        {
+          "op": "interrupt",
+          "ts": 12.5,
+          "advance_epoch": true,
+          "physical_takeover": false,
+          "expect_state": { "min_accepted_epoch": 6, "last_interrupt_ts": 12.5 }
+        },
+        {
+          "op": "reset_live",
+          "expect_state": {
+            "min_accepted_epoch": 0,
+            "last_interrupt_ts": 12.5,
+            "has_observed_epoch": false
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 12.4,
+          "epoch": 0,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "frame_ts_before_interrupt"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 12.6,
+          "epoch": 0,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 3,
+        "actions_allowed": 2,
+        "vetoed_gate1_temporal_epoch": 1,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 1
+      }
+    },
+    {
+      "id": "G1-15/pre-dispatch-recheck-without-recording-epoch-and-dynamic-cooldown",
+      "rule": "R-G1-05",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "check_gate1",
+          "frame_ts": 1.0,
+          "epoch": 9,
+          "record_epoch": false,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null },
+          "expect_state": { "min_accepted_epoch": 0, "has_observed_epoch": false }
+        },
+        {
+          "op": "set_cooldown",
+          "cooldown_s": 0.45
+        },
+        {
+          "op": "interrupt",
+          "ts": 2.0,
+          "advance_epoch": false,
+          "physical_takeover": true
+        },
+        {
+          "op": "action",
+          "frame_ts": 2.1,
+          "epoch": 1,
+          "now_ts": 2.2,
+          "is_mutating": true,
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate1_temporal_epoch",
+            "error": "stale_context",
+            "detail": "takeover_cooldown"
+          },
+          "expect_state": { "min_accepted_epoch": 1 }
+        },
+        {
+          "op": "set_cooldown",
+          "cooldown_s": 0.0,
+          "expect_state": {
+            "in_cooldown_at": { "ts": 2.2, "expected": false }
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 2.1,
+          "epoch": 1,
+          "now_ts": 2.2,
+          "is_mutating": true,
+          "expect": { "verdict": "allow", "remaining_wait_ms": null }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 2,
+        "actions_allowed": 1,
+        "vetoed_gate1_temporal_epoch": 1,
+        "vetoed_gate2_readonly_or_target": 0,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 0,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 1
+      }
+    }
+  ]
+}

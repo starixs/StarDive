@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "about": [
+    "Known divergences between Swift FreefallCore on baseline 2ad94b32 and protocol/client-contract/ fixtures.",
+    "Unlisted divergences fail immediately.",
+    "Every listed (suite, id) MUST still diverge; once a fix lands and the case passes, ClientContractTests fails until the entry is removed."
+  ],
+  "cases": []
+}

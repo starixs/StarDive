@@ -1,0 +1,687 @@
+{
+  "schema": 1,
+  "description": "Canonical Brain<->Client error code catalog, delivery classes, brain zero-delivery receipt cases, and Rust client wire receipt probes.",
+  "codes": [
+    {
+      "code": "stale_target",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Target frame, local 64x64 ROI, display surface, element table, or confirm_token is stale."
+    },
+    {
+      "code": "stale_context",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Gate 1 veto: frame/capture predates interrupt, epoch superseded, invalid timestamp, takeover cooldown, or cancelled wait."
+    },
+    {
+      "code": "readonly_mode",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Gate 2 veto: mutating, move, or release command rejected in readonly_mode."
+    },
+    {
+      "code": "read_only_display",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": false,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Target display is not writable or no writable display is selected."
+    },
+    {
+      "code": "mode_unavailable",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Client is stopped or command mode does not match session mode."
+    },
+    {
+      "code": "local_ax_guard_confirm",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": true,
+      "summary": "Gate 4 high-risk action paused for brain verbal confirmation handoff with single-use confirm_token."
+    },
+    {
+      "code": "local_ax_guard_cancelled",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Gate 4 high-risk action refused locally or user declined confirmation."
+    },
+    {
+      "code": "local_ax_guard_timeout",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Gate 4 local AX/UIA probe exceeded budget on sensitive turn or confirmation timed out."
+    },
+    {
+      "code": "no_frame_mapping",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Coordinate or element command cannot map coordinates because no frame mapping exists."
+    },
+    {
+      "code": "no_target_app",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Background mode has no bound target application receiving input."
+    },
+    {
+      "code": "off_target_window",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Target point falls outside the shared display or outside the bound target window."
+    },
+    {
+      "code": "off_target_app",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Target application lies outside the allowed session scope."
+    },
+    {
+      "code": "off_target_element",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Referenced accessibility element does not belong to the active target application."
+    },
+    {
+      "code": "target_not_front",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Target application was not frontmost before the first key event was posted."
+    },
+    {
+      "code": "target_changed",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Target application left focus mid-dispatch; held keys were released."
+    },
+    {
+      "code": "opened_app_not_at_target",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Background click did not land on the application opened in the current turn."
+    },
+    {
+      "code": "element_disabled",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Accessibility target control is disabled on an AX/UIA action path (never foreground Drive pixel clicks)."
+    },
+    {
+      "code": "ax_focus_failed",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Control refused accessibility focus on an ax_only command."
+    },
+    {
+      "code": "focus_unverified",
+      "origin": "shared",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Bound text input focus could not be verified before typing."
+    },
+    {
+      "code": "selection_unverified",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "AX select-all readback could not confirm selection."
+    },
+    {
+      "code": "replacement_unverified",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "AX value replacement readback did not match expected edit."
+    },
+    {
+      "code": "insertion_unverified",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "AX text insertion readback could not confirm inserted text."
+    },
+    {
+      "code": "press_unverified",
+      "origin": "client",
+      "delivery": "partial_or_posted",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Action was posted but AX press or receiver stability could not be confirmed."
+    },
+    {
+      "code": "effect_unknown",
+      "origin": "client",
+      "delivery": "partial_or_posted",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Close or quit chord was posted, but target exit remained unverified (e.g. unsaved prompt)."
+    },
+    {
+      "code": "post_permission_denied",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "OS blocked input injection (missing Accessibility permission, UIPI elevation, or secure desktop)."
+    },
+    {
+      "code": "event_creation_failed",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "OS input event object could not be constructed."
+    },
+    {
+      "code": "bad_command",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Command line grammar/bounds error or prohibited system/modifier chord."
+    },
+    {
+      "code": "background_focus",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": false,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Focusing the element would foreground its window, which Background mode refuses."
+    },
+    {
+      "code": "open_not_found",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Requested application or folder name could not be resolved during lookup."
+    },
+    {
+      "code": "open_needs_location",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Application lookup requires visual location on screen rather than catalog launch."
+    },
+    {
+      "code": "open_invalid_url",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Malformed URL target in open command."
+    },
+    {
+      "code": "open_scheme_refused",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": false,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "URL scheme is outside the permitted http/https/mailto set."
+    },
+    {
+      "code": "open_failed",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "OS workspace or shell launch call returned an error."
+    },
+    {
+      "code": "open_timeout",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "OS launch completion did not return before the client launch deadline."
+    },
+    {
+      "code": "ambiguous_app",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Multiple matching application entries could not be disambiguated."
+    },
+    {
+      "code": "unsupported_app",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Target string is not an openable application entry on this client."
+    },
+    {
+      "code": "copy_failed",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": false,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Writing the cropped region picture to the OS clipboard failed."
+    },
+    {
+      "code": "strategy_frame_advanced",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": false,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Frame advanced before strategy key dispatch; nothing was posted."
+    },
+    {
+      "code": "draw_limit",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": false,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Overlay annotation count exceeded client limit."
+    },
+    {
+      "code": "draw_secure_field",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": false,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Overlay annotation overlaps a secure/password text field."
+    },
+    {
+      "code": "draw_paused",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": false,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Overlay annotations are currently paused by the user."
+    },
+    {
+      "code": "app_not_in_front",
+      "origin": "brain",
+      "delivery": "brain_internal",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Brain-side foreground verification check failed."
+    },
+    {
+      "code": "invalid_app_name",
+      "origin": "brain",
+      "delivery": "brain_internal",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Brain rejected empty or invalid open target name before wire dispatch."
+    },
+    {
+      "code": "stale_view",
+      "origin": "brain",
+      "delivery": "brain_internal",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Brain invalidated a retained view prior to dispatch."
+    },
+    {
+      "code": "superseded_by_user",
+      "origin": "brain",
+      "delivery": "brain_internal",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Turn superseded by newer user speech or takeover."
+    },
+    {
+      "code": "invalid_action_or_missing_view",
+      "origin": "brain",
+      "delivery": "brain_internal",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Model emitted an action without a valid retained source view."
+    },
+    {
+      "code": "invalid_grid_or_outside_shared_pixels",
+      "origin": "brain",
+      "delivery": "brain_internal",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Normalized grid coordinate fell outside shared screen bounds."
+    },
+    {
+      "code": "type_target_mismatch",
+      "origin": "brain",
+      "delivery": "partial_or_posted",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Typed field metadata did not match expected element table entry."
+    },
+    {
+      "code": "invalid_arguments",
+      "origin": "brain",
+      "delivery": "brain_internal",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Model tool call failed schema/argument validation."
+    },
+    {
+      "code": "invalid_cua_program",
+      "origin": "brain",
+      "delivery": "brain_internal",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Model CUA program could not be compiled into valid DSL steps."
+    },
+    {
+      "code": "invalid_pixel_target",
+      "origin": "brain",
+      "delivery": "brain_internal",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Resolved pixel coordinate failed brain-side validation."
+    },
+    {
+      "code": "target_unverified",
+      "origin": "brain",
+      "delivery": "brain_internal",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": false,
+      "requires_confirm_token": false,
+      "summary": "Visual or AX grounder could not verify target before dispatch."
+    }
+  ],
+  "zero_delivery_receipt_cases": [
+    {
+      "id": "RCPT-01/stale-target-zero-delivery",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "stale_target",
+        "observed": { "via": "none", "posted": "0" }
+      },
+      "expect_code": "stale_target",
+      "expect_not_executed": true
+    },
+    {
+      "id": "RCPT-02/stale-target-without-observed-is-not-proven-unexecuted",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "stale_target"
+      },
+      "expect_code": "stale_target",
+      "expect_not_executed": false
+    },
+    {
+      "id": "RCPT-03/stale-context-with-detail-zero-delivery",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "stale_context: takeover_cooldown",
+        "observed": { "via": "none", "posted": "0" }
+      },
+      "expect_code": "stale_context",
+      "expect_not_executed": true
+    },
+    {
+      "id": "RCPT-04/readonly-mode-canonical-zero-delivery",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "readonly_mode",
+        "observed": { "via": "none", "posted": "0" }
+      },
+      "expect_code": "readonly_mode",
+      "expect_not_executed": true
+    },
+    {
+      "id": "RCPT-05/readonly-mode-legacy-prefix-compat",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "skipped:readonly_mode"
+      },
+      "expect_code": "readonly_mode",
+      "expect_not_executed": true
+    },
+    {
+      "id": "RCPT-06/confirm-handoff-requires-explicit-zero-posted",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "local_ax_guard_confirm",
+        "observed": {
+          "via": "none",
+          "posted": "0",
+          "confirm_token": "cfm_0123456789abcdef",
+          "confirm_summary": "Delete item"
+        }
+      },
+      "expect_code": "local_ax_guard_confirm",
+      "expect_not_executed": true
+    },
+    {
+      "id": "RCPT-07/confirm-handoff-without-posted-count-not-trusted",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "local_ax_guard_confirm",
+        "observed": {
+          "via": "none",
+          "confirm_token": "cfm_0123456789abcdef"
+        }
+      },
+      "expect_code": "local_ax_guard_confirm",
+      "expect_not_executed": false
+    },
+    {
+      "id": "RCPT-08/partial-delivery-target-changed-mid-typing",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "target_changed: target left front while typing",
+        "observed": { "via": "hid-events", "posted": "4" }
+      },
+      "expect_code": "target_changed",
+      "expect_not_executed": false
+    },
+    {
+      "id": "RCPT-09/effect-unknown-after-close-chord",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "effect_unknown",
+        "observed": { "via": "hid-events", "quit": "unverified" }
+      },
+      "expect_code": "effect_unknown",
+      "expect_not_executed": false
+    },
+    {
+      "id": "RCPT-10/bad-command-with-via-none-zero-delivery",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "bad_command: point outside the frame",
+        "observed": { "via": "none", "posted": "0" }
+      },
+      "expect_code": "bad_command",
+      "expect_not_executed": true
+    },
+    {
+      "id": "RCPT-11/accessibility-sentence-normalized-to-post-permission-denied",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "no permission to post events (Accessibility)",
+        "observed": { "via": "none", "posted": "0" }
+      },
+      "expect_code": "post_permission_denied",
+      "expect_not_executed": true
+    },
+    {
+      "id": "RCPT-12/non-canonical-error-maps-to-other",
+      "reply": {
+        "ok": false,
+        "at": 10.2,
+        "error": "input: interrupted"
+      },
+      "expect_code": "other",
+      "expect_not_executed": false
+    }
+  ],
+  "rust_client_probes": [
+    {
+      "id": "ERR-PROBE-01/readonly-mode-zero-delivery",
+      "rule": "R-RCPT-03",
+      "capture_initial_frame": false,
+      "setup_cmd": null,
+      "cmd": { "cmd_id": "c1", "line": "press a", "readonly_mode": true },
+      "expect": { "ok": false, "code": "readonly_mode", "via": "none", "posted": "0" }
+    },
+    {
+      "id": "ERR-PROBE-02/stale-context-superseded-epoch",
+      "rule": "R-G1-03",
+      "capture_initial_frame": false,
+      "setup_cmd": { "cmd_id": "c0", "line": "wait 0", "epoch": 5 },
+      "cmd": { "cmd_id": "c1", "line": "press a", "epoch": 2 },
+      "expect": { "ok": false, "code": "stale_context", "via": "none", "posted": "0" }
+    },
+    {
+      "id": "ERR-PROBE-03/stale-target-unshared-display",
+      "rule": "R-G2-03",
+      "capture_initial_frame": true,
+      "setup_cmd": null,
+      "cmd": { "cmd_id": "c1", "line": "press a", "frame_seq": 1, "target": { "x": 10.0, "y": 20.0, "display": 99 } },
+      "expect": { "ok": false, "code": "stale_target", "via": "none", "posted": "0" }
+    },
+    {
+      "id": "ERR-PROBE-04/wait-zero-returns-noop-via",
+      "rule": "R-RCPT-02",
+      "capture_initial_frame": false,
+      "setup_cmd": null,
+      "cmd": { "cmd_id": "c1", "line": "wait 0" },
+      "expect": { "ok": true, "code": null, "via": "noop", "posted": null }
+    },
+    {
+      "id": "ERR-PROBE-05/bad-command-carries-zero-delivery-observed",
+      "rule": "R-RCPT-02",
+      "capture_initial_frame": true,
+      "setup_cmd": null,
+      "cmd": { "cmd_id": "c1", "line": "click 1 2 sideways", "frame_seq": 1 },
+      "expect": { "ok": false, "code": "bad_command", "via": "none", "posted": "0" }
+    },
+    {
+      "id": "ERR-PROBE-06/no-frame-mapping-carries-zero-delivery-observed",
+      "rule": "R-RCPT-02",
+      "capture_initial_frame": false,
+      "setup_cmd": null,
+      "cmd": { "cmd_id": "c1", "line": "click 10 20" },
+      "expect": { "ok": false, "code": "no_frame_mapping", "via": "none", "posted": "0" }
+    },
+    {
+      "id": "ERR-PROBE-07/mode-mismatch-returns-mode-unavailable",
+      "rule": "R-ERR-03",
+      "capture_initial_frame": true,
+      "setup_cmd": null,
+      "cmd": { "cmd_id": "c1", "line": "press a", "frame_seq": 1, "mode": "background" },
+      "expect": { "ok": false, "code": "mode_unavailable", "via": "none", "posted": "0" }
+    },
+    {
+      "id": "ERR-PROBE-08/evicted-explicit-frame-seq-returns-stale-target",
+      "rule": "R-ERR-04",
+      "capture_initial_frame": true,
+      "setup_cmd": null,
+      "cmd": { "cmd_id": "c1", "line": "press a", "frame_seq": 999 },
+      "expect": { "ok": false, "code": "stale_target", "via": "none", "posted": "0" }
+    },
+    {
+      "id": "ERR-PROBE-09/frameless-keyboard-command-executes",
+      "rule": "R-ERR-04",
+      "capture_initial_frame": true,
+      "setup_cmd": null,
+      "cmd": { "cmd_id": "c1", "line": "press a" },
+      "expect": { "ok": true, "code": null, "via": "hid-events", "posted": null }
+    }
+  ]
+}
