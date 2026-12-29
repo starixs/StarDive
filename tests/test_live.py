@@ -529,7 +529,7 @@ def test_live_wakes_on_a_matching_table_but_uses_fresh_coordinates(monkeypatch, 
 
     async def run():
         s, _ = local_session()
-        s.local, s.target_app = False, "FixtureApp"
+        s.local = False
         asked, release = asyncio.Event(), asyncio.Event()
         results = [dict(e, n=i) for i, e in enumerate(FIXTURE[4:], 1)]
 
@@ -549,7 +549,7 @@ def test_live_wakes_on_a_matching_table_but_uses_fresh_coordinates(monkeypatch, 
             lookup = asyncio.create_task(s.live.resolver.find("second result", wait_s=30))
             await asyncio.wait_for(asked.wait(), 2)
             data = dict(table="t1", frame_seq=1, frame=[1280, 831], elements=results)
-            await s.receive(json.dumps(dict(type="ax.elements", data=data)))
+            s.elements.receive(data)
             release.set()
             found = await asyncio.wait_for(lookup, 2)
             assert (found.x, found.y) == (445, 640)
@@ -1621,21 +1621,19 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
 
 
 @pytest.mark.parametrize(
-    "platform, mode, scope, target, local, opens",
+    "platform, mode, local, opens",
     [
-        ("macos", "drive", "screen", None, False, True),
-        ("macos", "background", "screen", None, False, True),
-        ("macos", "drive", "app", "Fixture", False, False),
-        ("macos", "background", "app", None, False, False),
-        ("macos", "drive", "screen", None, True, False),
-        ("windows", "drive", "screen", None, False, False),
-        ("linux", "background", "screen", None, False, False),
+        ("macos", "drive", False, True),
+        ("macos", "background", False, True),
+        ("macos", "drive", True, False),
+        ("windows", "drive", False, False),
+        ("linux", "background", False, False),
     ],
 )
-def test_live_prompt_uses_the_clients_keyboard_and_scope(platform, mode, scope, target, local, opens):
+def test_live_prompt_uses_the_clients_keyboard_and_scope(platform, mode, local, opens):
     async def run():
         s = Session(Config(provider="fake", decider="local"), ws=None if local else AsyncMock())
-        s.mode, s.platform, s.capture_mode, s.target_app = mode, platform, scope, target
+        s.mode, s.platform = mode, platform
         backend = FakeLiveBackend()
         agent = LiveAgent(s, backend, None, None)
         try:
@@ -1699,12 +1697,10 @@ def test_live_keyboard_hint_never_changes_session_authority(client, platform, ke
 
 
 def test_live_prompt_offers_windows_open_for_verified_desktop_drive():
-    from freefall.server import windows_ui
-
     async def run():
         s = Session(Config(provider="fake", decider="local"), ws=AsyncMock())
-        s.mode, s.platform, s.capture_mode, s.target_app = "drive", "windows", "screen", None
-        s.owner, s.desktop, s.owner_proof = True, windows_ui, "verified"
+        s.mode, s.platform, s.capture_mode = "drive", "windows", "screen"
+        s.owner, s.desktop, s.owner_proof = True, None, "verified"
         s.capabilities.add("input.open_app")
         backend = FakeLiveBackend()
         agent = LiveAgent(s, backend, None, None)

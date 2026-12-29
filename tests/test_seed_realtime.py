@@ -255,7 +255,6 @@ def test_seed_frame_pacing_counts_a_blocking_send_from_its_start(monkeypatch):
         monkeypatch.setattr(seed_agent, "asyncio", FakeAsyncio())
         monkeypatch.setattr(seed_agent, "_focus", lambda session: None)
         monkeypatch.setattr(seed_agent, "shared_cursor", lambda session, frame: None)
-        monkeypatch.setattr(seed_agent, "timeline_mark", lambda *args: None)
         await asyncio.wait_for(agent._frames(), timeout=1.0)
         assert writes == pytest.approx([0.0, 0.5])
 

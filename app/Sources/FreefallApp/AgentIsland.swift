@@ -531,12 +531,12 @@ struct AgentIsland: View {
                 if state.mode != item { state.mode = item }
             }
         }
-        let target = state.captureMode == .app ? (state.sharedApp ?? tr("选择应用", "Choose app")) : tr("整个屏幕", "Entire screen")
+        let target = state.shortSharingScope
         let scopeSection = SeedMenuSection([
             SeedMenuItem(
                 id: "scope",
                 title: tr("共享范围：\(target)", "Scope: \(target)"),
-                symbol: state.captureMode == .app ? "macwindow" : "display"
+                symbol: "display"
             ) {
                 state.showSettings(.privacy)
             }

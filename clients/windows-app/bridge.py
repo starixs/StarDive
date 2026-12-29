@@ -22,7 +22,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native import apps, dismissible_dialog, focus_bound_app, prepare_bound_app, screens, u
+from native import apps, dismissible_dialog, screens, u
 from freefall.windows_timing import Timeline
 from freefall.config import ARK_SEED, DEFAULT_BASE_URLS, RAIXIS_SEED, _is_loopback, check_base_url
 from freefall.raixis_auth import _windows_session_bytes, is_official_build
@@ -760,6 +760,8 @@ def task_base_url(provider, req):
 def task_service(provider, req):
     """Select the disclosed task destination. No key comes from the task request."""
     if provider == "raixis":
+        if not is_official_build():
+            raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号接入。")
         return RAIXIS_SEED, "星图锐识", "由星图锐识处理", {}
     if is_official_build():
         raise Failure("官方版仅支持锐识账号接入，请先登录锐识账号。")
@@ -946,6 +948,8 @@ def first_key_refused(phases):
 def task_args(mode, app, text, *, island=False):
     if mode not in MODES or not text.strip() or len(text) > 2000 or "\0" in text:
         raise Failure("请检查操作模式和指令。")
+    if app:
+        raise Failure("仅支持共享一个屏幕，请重新选择共享范围。")
     if island and any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
         raise Failure("请使用单行指令。")
     if not island and mode == "drive":
@@ -953,27 +957,24 @@ def task_args(mode, app, text, *, island=False):
     args = []
     if island:
         args.append("--island-task")
-    elif not app and mode == "background":
+    elif mode == "background":
         args.append("--desktop-background")
-    if app:
-        args += ["--private", app]
-    cli_mode = "drive" if (island or (not app and mode == "background")) else mode
+    cli_mode = "drive" if (island or mode == "background") else mode
     return args + ["--mode", cli_mode, "--seconds", "150", "--yes"] + ([] if island else ["--text", text])
 
 
 def scope(req):
-    key = req["target"]
-    if req["scope"] == "app":
-        for item in apps():
-            if item["key"] == key:
-                exec_name = item.get("exec") or item["label"]
-                display = item.get("display_name") or item["label"]
-                return exec_name, "仅共享应用 " + display + " 的窗口", {"STARDIVE_BOUND_INSTANCE": key}
-        raise Failure("所选应用已关闭或重启，请重新选择。")
-    if req["scope"] == "screen":
-        for item in screens():
-            if item["pointer"] if key == "pointer" else item["key"] == key:
-                return None, item["label"] + " 上所有可见内容（可跨应用）", {"STARDIVE_DISPLAY": item["key"]}
+    if req.get("scope") != "screen":
+        raise Failure("仅支持共享一个屏幕，请重新选择共享范围。")
+    raw_target = req.get("target")
+    key = "pointer" if raw_target is None else raw_target
+    all_screens = screens()
+    for item in all_screens:
+        if item["pointer"] if key == "pointer" else item["key"] == key:
+            return None, "共享一个屏幕（" + item["label"] + "）", {"STARDIVE_DISPLAY": item["key"]}
+    if key == "pointer" and all_screens:
+        item = all_screens[0]
+        return None, "共享一个屏幕（" + item["label"] + "）", {"STARDIVE_DISPLAY": item["key"]}
     raise Failure("请重新选择共享范围。")
 
 
@@ -1868,6 +1869,8 @@ class Task:
         threading.Thread(target=self.commands, daemon=True).start()
         island = os.environ.pop("STARDIVE_ISLAND_INPUT", "") == "1" and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
         if req.get("op") == "live":
+            if not is_official_build():
+                raise Failure("开源自编译版不提供锐识连续语音，请使用本机单次语音或打字。")
             route = (req.get("provider", "raixis"), req.get("speech"))
             if (
                 not island
@@ -1944,30 +1947,8 @@ class Task:
         if self.live_id:
             self.record("live_connect")
         self.record(mode)
-        foreground = island and mode == "drive"
-        focus = app
-        if foreground and self.binding and self.binding != (focus, pin.get("STARDIVE_BOUND_INSTANCE")):
-            raise Failure("重新定位时目标已变化，未重试。")
-        if foreground and focus:
-            if self.cancelled.is_set():
-                raise Failure("已停止。")
-            self.binding = (focus, pin["STARDIVE_BOUND_INSTANCE"])
-            state = focus_bound_app(*self.binding, pin.get("STARDIVE_DISPLAY"))
-            self.record(state)
-            if state == "target_other_display":
-                raise Failure("目标窗口不在所选显示器，未发送键鼠操作。")
-            if state not in ("target_ready", "target_focused"):
-                raise Failure("所选窗口已变化或无法切到前台，未执行任何操作。")
-        elif focus:
-            if self.cancelled.is_set():
-                raise Failure("已停止。")
-            state = prepare_bound_app(
-                focus, pin["STARDIVE_BOUND_INSTANCE"], mode=mode, display=pin.get("STARDIVE_DISPLAY")
-            )
-            if state in ("target_restored", "target_woken"):
-                self.record(state)
-            elif state == "target_other_display":
-                raise Failure("目标窗口不在所选显示器，未发送键鼠操作。")
+        if self.cancelled.is_set():
+            raise Failure("已停止。")
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = str(s.getsockname()[1])
@@ -2204,6 +2185,8 @@ def local_model(req):
 def run(req, extra=b""):
     op = req["op"]
     if op == "recharge":
+        if not is_official_build():
+            raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。")
         from freefall import raixis_auth
 
         # Do not accept a URL from the WebView. Request a short-lived single-use
@@ -2324,6 +2307,8 @@ def run(req, extra=b""):
         provider = req.get("provider", "raixis")
         if provider != "raixis" and is_official_build():
             raise Failure("官方版仅支持锐识账号服务。")
+        if provider == "raixis" and not is_official_build():
+            raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。")
         if provider not in ("raixis", "ark"):
             raise Failure("当前模型服务没有本机记忆。")
         try:
@@ -2386,6 +2371,8 @@ def run(req, extra=b""):
     if op == "diagnostic_report":
         return build_diagnostic_report(req)
     if op == "funnel":
+        if not is_official_build():
+            raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。")
         return _report_activation_funnel(req)
     if op == "feedback_qr":
         return fetch_feedback_qr(req)
@@ -2456,6 +2443,8 @@ def run(req, extra=b""):
             raise
         finally:
             timeline.close()
+    if not is_official_build():
+        raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。")
     return account(op, extra)
 
 
@@ -3174,6 +3163,8 @@ def transcribe_voice(req, timeline):
 
     if is_official_build() and req.get("speech") != "raixis":
         raise Failure("官方发行版仅支持星图锐识云端语音服务。")
+    if not is_official_build() and req.get("speech") == "raixis":
+        raise Failure("开源自编译版仅支持本机离线语音或本机 Whisper，不提供锐识云端语音。")
     pcm = base64.b64decode(req["pcm"], validate=True)
     if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or max(map(abs, memoryview(pcm).cast("h"))) < 100:
         raise Failure("录音太短或声音太轻，请重试。")

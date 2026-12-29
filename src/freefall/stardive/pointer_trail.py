@@ -284,9 +284,7 @@ class HumanPointerTrail:
         return None
 
     def latest_in_frame(self, session: Any, frame: Any, *, now: float | None = None) -> tuple[int, int] | None:
-        """Map the latest verified human pointer into pixel coordinates of `frame` (screen capture only)."""
-        if getattr(session, "capture_mode", None) != "screen":
-            return None
+        """Map the latest verified human pointer into pixel coordinates of `frame`."""
         t = time.monotonic() if now is None else float(now)
         state_t = float(getattr(session, "state_t", 0.0) or 0.0)
         sample = self.latest_human_pointer(now=t)

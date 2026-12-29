@@ -11,7 +11,7 @@ import msgpack
 import pytest
 from PIL import Image
 
-from ws_test_server import socket_dir, ws_connection, ws_endpoint
+from ws_test_server import socket_dir, ws_endpoint
 
 from freefall.act.executor import Executor
 from freefall.act.quartz import RecordingBackend
@@ -410,63 +410,6 @@ def test_pointer_lines_cannot_nest_a_point():
     assert backend.posted == [] and len(pointer.calls) == 1
 
 
-def test_background_point_goes_through_session_brain_and_wire_sink(monkeypatch):
-    """A point line in background mode: each pointer line gets a cmd id, the
-    gate and a computer.commands round trip in background mode; nothing else."""
-    from freefall.server import Hub
-    from freefall.server.session import HEADER
-
-    pointer = ScriptedPointer(["move 150 100", "click 200 150"])
-    monkeypatch.setattr(Session, "pointer", lambda self: pointer if self.target_app else None)
-
-    async def send(ws, kind, **data):
-        await ws.send(json.dumps(dict(type=kind, data=data)))
-
-    async def run():
-        hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
-        with socket_dir() as tmp:
-            async with ws_connection(hub.websocket, tmp + "/ws") as ws:
-                await send(
-                    ws, "session.create", mode="background", modes=["drive", "background"], target_app="FixtureApp"
-                )
-                async with asyncio.timeout(3):
-                    while json.loads(await ws.recv())["type"] != "session.created":
-                        pass
-                await ws.send(HEADER.pack(1, 0.5, 17) + masked_jpeg())
-                s = next(iter(hub.sessions))
-                await s.ring.wait_first()
-                assert s.target_app == "FixtureApp" and s.mode == "background"
-                work = asyncio.create_task(s.call("act", lines=['point "Click the Search button"']))
-                sent, safety = [], 0
-                async with asyncio.timeout(5):
-                    while not work.done():
-                        try:
-                            event = json.loads(await asyncio.wait_for(ws.recv(), 0.2))
-                        except TimeoutError:
-                            continue
-                        data = event["data"]
-                        if event["type"] == "computer.safety.started":
-                            safety += 1
-                        elif event["type"] == "confirm.request":
-                            await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=True)
-                        elif event["type"] == "computer.commands":
-                            item = data["cmds"][0]
-                            sent.append((item["line"], item["mode"], item.get("target")))
-                            await send(
-                                ws,
-                                "computer.command.results",
-                                results=[dict(cmd_id=item["cmd_id"], at=1, ok=True, error="")],
-                            )
-                return await work, sent, safety
-
-    confirmed, sent, safety = asyncio.run(run())
-    assert [(line, mode) for line, mode, _ in sent] == [("move 150 100", "background"), ("click 200 150", "background")]
-    assert sent[1][2]["x"] == 200 and sent[1][2]["y"] == 150  # pixels, never a grid rewrite
-    assert safety == 2  # one gate per pointer line; the point line itself is never sent
-    assert pointer.calls == [("Click the Search button", False)]  # live mode: no stop after press
-    assert confirmed[-1].startswith('point "Click the Search button" (pointer done')
-
-
 # ------------------------------------------------------ config and session
 @pytest.mark.parametrize(
     ("client", "host", "expected"),
@@ -486,17 +429,11 @@ def test_dexter_config_names_the_client_platform(monkeypatch, client, host, expe
     monkeypatch.setattr(DexterPointer, "_open", AsyncMock(return_value=ws))
 
     async def run():
-        session = Session(cfg, ws=AsyncMock())
-        try:
-            data = {"mode": "drive", "target_app": "FixtureApp"}
-            if client is not None:
-                data["platform"] = client
-            await session.create(data)
-            dispatch = AsyncMock()
-            await session.pointer().point("Move", frames=ring_with(masked_jpeg()), dispatch=dispatch)
-            dispatch.assert_not_awaited()
-        finally:
-            session.tasks.close()
+        pointer = get_pointer(cfg.pointer, cfg, platform=client or host)
+        assert isinstance(pointer, DexterPointer)
+        dispatch = AsyncMock()
+        await pointer.point("Move", frames=ring_with(masked_jpeg()), dispatch=dispatch)
+        dispatch.assert_not_awaited()
 
     asyncio.run(run())
     ws.send.assert_awaited_once()
@@ -506,38 +443,31 @@ def test_dexter_config_names_the_client_platform(monkeypatch, client, host, expe
     assert packet["platform"] == expected
 
 
-def test_session_builds_a_pointer_only_for_a_target_app_client(monkeypatch):
+def test_session_pointer_is_disabled_in_single_screen_mode(monkeypatch):
     cfg = Config(pointer="dexter:ws://127.0.0.1:8770/ws")
     local = Session(cfg)
-    assert local.pointer() is None  # local capture is the whole display
+    assert local.pointer() is None
     remote = Session(cfg, ws=object())
-    assert remote.pointer() is None  # no target app
-    remote.target_app = "FixtureApp"
-    assert remote.pointer() is None  # whole-screen capture: never the pointer lane
-    remote.capture_mode = "app"  # Private mode: only the app's windows
-    assert isinstance(remote.pointer(), DexterPointer)
-    remote.cfg = Config()
-    assert remote.pointer() is None  # off by default
+    assert remote.pointer() is None
 
-    async def create(target, **extra):
+    async def create(**extra):
         s = Session(cfg, ws=None)
         s.ws = None
         s.local = False
-        await s.create({"modes": ["drive"], "target_app": target, **extra})
+        await s.create({"modes": ["drive"], **extra})
         return s
 
-    assert asyncio.run(create("FixtureApp")).target_app == "FixtureApp"
-    # A client from before capture modes limited capture to its target app.
-    assert asyncio.run(create("FixtureApp")).private_capture
-    assert asyncio.run(create("FixtureApp", capture="app")).private_capture
-    assert not asyncio.run(create("FixtureApp", capture="screen")).private_capture
-    assert asyncio.run(create(None)).capture_mode == "screen"
+    assert asyncio.run(create()).capture_mode == "screen"
+    assert asyncio.run(create(target_app="")).capture_mode == "screen"
+    with pytest.raises(ValueError, match="single-app"):
+        asyncio.run(create(target_app="FixtureApp"))
+    with pytest.raises(ValueError, match="single-screen"):
+        asyncio.run(create(capture="app"))
     with pytest.raises(ValueError):
-        asyncio.run(create("FixtureApp", capture="everything"))
-    assert asyncio.run(create("")).target_app is None  # no target app: no pointer
+        asyncio.run(create(capture="everything"))
     for bad in (5, "x" * 300, "a\nb"):
         with pytest.raises(ValueError):
-            asyncio.run(create(bad))
+            asyncio.run(create(target_app=bad))
 
 
 @pytest.fixture

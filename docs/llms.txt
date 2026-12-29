@@ -4,8 +4,8 @@ StarDive 0.0.30 supports macOS, Windows and Linux. The macOS and Windows desktop
 
 ## Product
 
-- [Current source and Chinese guide](https://github.com/starixs/StarDive)
-- [English introduction](https://github.com/starixs/StarDive/blob/main/README.en.md)
+- [Current source and English guide](https://github.com/starixs/StarDive)
+- [Chinese introduction](https://github.com/starixs/StarDive/blob/main/README.zh-CN.md)
 - [macOS setup and Raixis sign-in](https://github.com/starixs/StarDive/blob/main/DOUBAO.zh-CN.md)
 - [Mac and Windows desktop downloads](https://www.starixs.com/downloads/stardive/en)
 - [Legacy Windows desktop app (0.0.6)](https://github.com/starixs/StarDive/blob/main/windows-ui/README.md)

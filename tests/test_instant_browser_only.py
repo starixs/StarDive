@@ -133,37 +133,3 @@ def test_reload_with_a_browser_in_front_runs_locally(monkeypatch):
 
     asyncio.run(run())
     assert net.calls == []
-
-
-@pytest.mark.parametrize("target, front, instant_reload", [("Xcode", "Safari", False), ("Google Chrome", None, True)])
-def test_the_target_app_decides_over_the_frontmost_report(monkeypatch, target, front, instant_reload):
-    """With a target app, input goes there: a Safari report in front does
-    not make reload instant when the target is Xcode, and a browser target
-    needs no report."""
-    as_brain_host(monkeypatch, "macos")
-    seen, models = [], []
-    real = instant.match
-
-    def to_the_model(*args, **kwargs):
-        models.append(args[:1])
-        raise ValueError("test: the phrase reached the model")
-
-    monkeypatch.setattr("freefall.server.session.get_provider", to_the_model)
-    # The session's planner spec (openai:) must pass the missing-key check to
-    # reach the stand-in above; nothing is sent.
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setattr(instant, "match", lambda *a, **k: seen.append(k.get("app")) or real(*a, **k))
-
-    async def run():
-        async with client("drive") as (ws, s):
-            s.target_app = target
-            await send(ws, "client.state", held=[], frontmost_app=front)
-            await send(ws, "input.text.append", text="reload")
-            if instant_reload:
-                assert (await until(ws, "computer.safety.finished"))["outcome"] == "allow"
-            else:
-                await until(ws, "error")
-
-    asyncio.run(run())
-    assert seen == [target]
-    assert bool(models) is not instant_reload

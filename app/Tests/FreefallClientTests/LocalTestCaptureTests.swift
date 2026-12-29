@@ -15,6 +15,18 @@ final class LocalMic: MicrophoneStreaming {
 
 @MainActor
 @Suite final class LocalTestCaptureTests {
+    nonisolated static let layout = DisplayTopology([
+        ScreenEndpoint(id: 7, rect: CGRect(x: 0, y: 0, width: 1280, height: 800), scale: 2),
+        ScreenEndpoint(id: 3, rect: CGRect(x: 1280, y: 0, width: 1920, height: 1080), scale: 1),
+    ], main: 7)!
+
+    nonisolated static func sampleFrame(_ displayID: UInt32, seq: UInt32 = 1) -> CapturedFrame {
+        let d = layout.geometries.first(where: { $0.id == displayID })
+            ?? DisplayGeometry(id: displayID, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 2)
+        return CapturedFrame(jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), seq: seq, ts: 1,
+                             width: 1280, height: 800, display: d, changedRect: nil)
+    }
+
     let mic = LocalMic()
     var sources: [ScreenCapturer] = []
     var events: [String] = []
@@ -33,7 +45,7 @@ final class LocalMic: MicrophoneStreaming {
         })
         c.mic = mic
         c.resolveDevice = { $0 ?? 42 }
-        c.screens = { LinkedDisplayTests.layout.geometries }
+        c.screens = { Self.layout.geometries }
         c.begin = { [weak self] in self?.sources.append($0) }
         return c
     }()
@@ -52,37 +64,30 @@ final class LocalMic: MicrophoneStreaming {
         #expect(mic.starts == 1 && mic.deviceID == 42 && sources.count == 1)
         let old = try #require(sources.first)
         let pcm = try #require(mic.onChunk)
-        old.onFrame(LinkedDisplayTests.frame(7))
+        old.onFrame(Self.sampleFrame(7))
         await drain()
-        old.onFrame(LinkedDisplayTests.frame(7))
+        old.onFrame(Self.sampleFrame(7))
         capture.pauseFrames()
         pcm(Data([1]))
         await drain()
         #expect(old.stopped && events == ["frame7", "pcm1"])
         config.sharedDisplayID = 3
         await capture.changeScope(config)
-        old.onFrame(LinkedDisplayTests.frame(7))
+        old.onFrame(Self.sampleFrame(7))
         let next = try #require(sources.last)
-        next.onFrame(LinkedDisplayTests.frame(3))
+        next.onFrame(Self.sampleFrame(3))
         await drain()
         capture.stop()
         capture.stop()
         pcm(Data())
-        next.onFrame(LinkedDisplayTests.frame(3))
+        next.onFrame(Self.sampleFrame(3))
         next.onError?("late")
         await drain()
         #expect(events == ["frame7", "pcm1", "frame3"])
         #expect(next.stopped && mic.stops == 1)
     }
 
-    @Test func refusesBroaderScopes() async throws {
-        config.captureMode = .app
-        config.targetApp = "  "
-        await #expect(throws: (any Error).self) { try await capture.start(config: config, deviceID: nil) }
-        config.captureMode = .screen
-        config.linkedDisplays = LinkedDisplayTests.selection
-        await #expect(throws: (any Error).self) { try await capture.start(config: config, deviceID: nil) }
-        #expect(sources.isEmpty && mic.starts == 0)
+    @Test func disabledCaptureRecordsAudioOnly() async throws {
         config.captureEnabled = false
         try await capture.start(config: config, deviceID: nil)
         mic.onChunk?(Data())
@@ -111,7 +116,7 @@ final class LocalMic: MicrophoneStreaming {
         capture.stop()
         pending?.resume()
         await second.value
-        sources[1].onFrame(LinkedDisplayTests.frame(3))
+        sources[1].onFrame(Self.sampleFrame(3))
         await drain()
         #expect(sources[1].stopped && mic.stops == 1 && events.isEmpty)
     }
@@ -146,30 +151,11 @@ final class LocalMic: MicrophoneStreaming {
     @Test func wrongScreenPausesFramesOnly() async throws {
         try await capture.start(config: config, deviceID: nil)
         let source = try #require(sources.first)
-        source.onFrame(LinkedDisplayTests.frame(3))
+        source.onFrame(Self.sampleFrame(3))
         mic.onChunk?(Data())
         await drain()
         #expect(source.stopped && events.count == 2 && events.contains("pcm0"))
         #expect(!events.contains("frame3"))
-        capture.stop()
-    }
-
-    @Test func privateRecoveryRequiresOriginalInstance() async throws {
-        var iterator = issues.stream.makeAsyncIterator()
-        config.captureMode = .app
-        config.targetApp = "Example"
-        try await capture.start(config: config, deviceID: nil)
-        let first = try #require(sources.first)
-        #expect(first.options.mode == .app && first.options.targetApp == "Example")
-        let process = ProcessIdentity(pid: 15, startSec: 2, startUsec: 3)
-        first.bound = process
-        first.onStop?(CancellationError())
-        _ = await iterator.next()
-        let next = try #require(sources.last)
-        #expect(next.options.requiredProcess == process && next.options.targetApp == "15")
-        next.onStop?(ScreenCaptureInterruption.stopped)
-        _ = await iterator.next()
-        #expect(next.stopped && sources.count == 2)
         capture.stop()
     }
 

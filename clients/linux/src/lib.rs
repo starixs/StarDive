@@ -1,23 +1,15 @@
 //! StarDive client for Linux.
 //!
 //! The session, protocol, safety and privacy rules come from
-//! `freefall-client-core`. This crate adds the Linux backends:
+//! `freefall-client-core`. This crate adds the Linux single-screen backends:
 //!
-//! - X11 ([`x11`]): full screen from the root window (the default); Private
-//!   mode pastes only the bound process's own window pixmaps (Composite,
-//!   `_NET_WM_PID` plus the /proc start time) onto a black frame, and fails
-//!   closed: a window shows only after the Damage extension reports the app
-//!   drew into it. Drive-mode input with XTest. Esc twice from XInput2 raw events.
-//! - Wayland ([`portal_dbus`]): the ScreenCast portal (monitor source for full
-//!   screen, window source for Private mode) with frames from PipeWire
-//!   (`pipewire` feature); drive-mode input through the RemoteDesktop portal;
-//!   the GlobalShortcuts portal binds the stop shortcut by default. GNOME
-//!   46 Background sessions can opt into the local Shell extension.
-//! - Accessibility on both ([`atspi`], [`ax`], [`atspi_dbus`]): AT-SPI over
-//!   D-Bus, only the target's own connections (pid plus start time), checked
-//!   again for every bus name met while walking. Background mode acts through
-//!   Action, EditableText and Component.GrabFocus, never the pointer. Password
-//!   text is never read. Full-screen sessions do not touch AT-SPI at all.
+//! - X11 ([`x11`]): single-screen full-screen capture from the root window.
+//!   Drive-mode input with XTest. Esc twice from XInput2 raw events.
+//! - Wayland ([`portal_dbus`]): the ScreenCast portal (monitor source for one
+//!   screen) with frames from PipeWire (`pipewire` feature); drive-mode input
+//!   through the RemoteDesktop portal; the GlobalShortcuts portal binds the
+//!   stop shortcut by default. GNOME 46 Background sessions can opt into the
+//!   local Shell extension.
 //!
 //! `platform: "linux"` in session.create comes from the client name (core
 //! `platform_of`). User input reaches the session through the core runner's
@@ -54,9 +46,8 @@ pub mod x11;
 use freefall_client_core::backend::Backends;
 use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
-use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use freefall_client_core::runner::{self, Args, RunHooks};
 use freefall_client_core::session::UserMonitor;
 
 use crate::monitor::ChannelMonitor;
@@ -77,21 +68,16 @@ pub fn disclosure(a: &Args) -> String {
 }
 
 fn sharing_notice(a: &Args, stop: &str) -> String {
-    let what = match &a.private {
-        Some(name) => format!("only the windows of {name} (Private mode)"),
-        None => "your full screen (display 1)".into(),
-    };
     format!(
-        "StarDive is sharing {what} with the brain at {} until this run ends. {stop}",
+        "StarDive is sharing your full screen (display 1) with the brain at {} until this run ends. {stop}",
         a.brain
     )
 }
 
-/// The real backends for one run, with the app instance `--private` resolved
-/// to and the user-input monitor (None when none could start).
+/// The real backends for one run and the user-input monitor (None when none
+/// could start).
 pub struct Real {
     pub backends: Backends,
-    pub target: Option<TargetBinding>,
     pub monitor: Option<ChannelMonitor>,
     /// Why no monitor started; folded into the "needs a way to stop" refusal
     /// so a portal error (for example "An app id is required") is visible.
@@ -154,9 +140,15 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
     Ok((rest, width))
 }
 
+const BACKGROUND_UNSUPPORTED: &str =
+    "background mode is not supported on Linux in single-screen mode; use --mode drive";
+
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
-    let real = real_backends(a.mode, a.private.as_deref())?;
+    if a.mode == Mode::Background {
+        return Err(BACKGROUND_UNSUPPORTED.into());
+    }
+    let real = real_backends(a.mode)?;
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
     let notice = if monitor.uses_gnome_shortcut() {
         sharing_notice(a, "Press Ctrl+Super+Escape to stop everything.")
@@ -164,8 +156,6 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         disclosure(a)
     };
     let hooks = RunHooks {
-        // Unused without --private (full screen binds nothing).
-        target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(notice)),
@@ -211,6 +201,10 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    if a.mode == Mode::Background {
+        eprintln!("{BACKGROUND_UNSUPPORTED}");
+        return 2;
+    }
     if let Some(width) = max_width {
         pixels::set_frame_width(width);
     }
@@ -220,7 +214,7 @@ pub fn main() -> i32 {
     // and a PipeWire stream), so the fake ones stand in and no frame is sent.
     // --stay needs the real ones: a driver reads this client's captures.
     let result = if a.fake || a.connection_check() {
-        let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
+        let backends = fakes::backends().0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
         run_real(&a, print)
@@ -228,33 +222,18 @@ pub fn main() -> i32 {
     runner::exit_code(result)
 }
 
-/// Wayland compositors do not expose window-at-point or focused-process identity
-/// to clients, so `--private` + `--mode drive` cannot enforce target window
-/// boundaries there and must fail closed at entry. X11 enforces focus and hit-test
-/// ownership per command in `XTestInput::post`.
-pub fn check_private_drive_policy(
-    server: display::DisplayServer,
-    mode: Mode,
-    private: Option<&str>,
-) -> Result<(), String> {
-    if server == display::DisplayServer::Wayland && mode == Mode::Drive && private.is_some() {
-        return Err(
-            "Wayland cannot enforce --private window boundaries in drive mode (use --mode background with --private, or drop --private for full-screen drive)"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 /// The Linux backends for this session.
-pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+pub fn real_backends(mode: Mode) -> Result<Real, String> {
+    if mode == Mode::Background {
+        return Err(BACKGROUND_UNSUPPORTED.into());
+    }
     #[cfg(target_os = "linux")]
     {
-        linux::build(mode, private)
+        linux::build(mode)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (mode, private);
+        let _ = mode;
         Err("the real Linux backends run on Linux only; use --fake here".into())
     }
 }
@@ -263,65 +242,29 @@ pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> 
 mod linux {
     use super::*;
     use freefall_client_core::backend::{Accessibility, AxAction, Input};
-    use freefall_client_core::privacy::{AxNode, ProcessProbe};
+    use freefall_client_core::privacy::{AxNode, TargetBinding};
     use freefall_client_core::protocol::AxElement;
 
     use crate::display::{self, DisplayServer};
     use crate::gnome_stop;
     use crate::proc::ProcProbe;
-    use crate::target::{self, Candidate};
 
-    /// How long `--private NAME` waits for the app to register on the AT-SPI
-    /// bus after `DbusSource::connect` turned accessibility on, and how often
-    /// it looks (see [`target::resolve_waiting`]).
-    const REGISTER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-    const REGISTER_POLL: std::time::Duration = std::time::Duration::from_millis(250);
-
-    pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
-        let atspi_candidates = |src: &mut atspi_dbus::DbusSource, probe: &ProcProbe| -> Vec<Candidate> {
-            target::registered_apps(src, private)
-                .into_iter()
-                .filter_map(|(pid, name)| {
-                    let start_time = probe.start_time(pid)?;
-                    let mut names = crate::proc::names(pid);
-                    names.push(name);
-                    Some(Candidate {
-                        binding: TargetBinding { pid, start_time },
-                        names,
-                    })
-                })
-                .collect()
-        };
+    pub fn build(mode: Mode) -> Result<Real, String> {
+        if mode == Mode::Background {
+            return Err(BACKGROUND_UNSUPPORTED.into());
+        }
         let server = display::detect(&|k| std::env::var(k).ok());
         if server == DisplayServer::Wayland {
             require_pipewire()?;
         }
-        check_private_drive_policy(server, mode, private)?;
-        let probe = ProcProbe;
-        // AT-SPI only in Private mode: full screen reads no app's tree, so it
-        // neither connects to the accessibility bus nor turns it on.
-        let mut atspi = match private {
-            Some(_) => Some(
-                atspi_dbus::DbusSource::connect()
-                    .map_err(|err| format!("Private mode needs the AT-SPI bus (at-spi2-core): {err}"))?,
-            ),
-            None => None,
-        };
         match server {
             DisplayServer::None => Err("no graphical session (DISPLAY or WAYLAND_DISPLAY is not set)".into()),
             DisplayServer::X11 => {
                 let x = x11::X11::connect()?;
-                let target = match (private, atspi.as_mut()) {
-                    (Some(name), Some(a)) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
-                        let mut candidates = x.candidates(&probe);
-                        candidates.extend(atspi_candidates(a, &probe));
-                        candidates
-                    })?),
-                    _ => None,
-                };
-                let capture = x11::X11Capture::new(x, target)?;
+                let capture = x11::X11Capture::new(x);
+                let shared_bounds = capture.selected_bounds();
                 let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(x11::XTestInput::new(x11::X11::connect()?)?)
+                    Box::new(x11::XTestInput::with_bounds(x11::X11::connect()?, shared_bounds)?)
                 } else {
                     Box::new(input::ElementsOnly)
                 };
@@ -333,27 +276,20 @@ mod linux {
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: Box::new(NoAccessibility),
                         input,
                         probe: Box::new(ProcProbe),
                         overlay: None,
                     },
-                    target,
                     monitor,
                     monitor_error,
                 })
             }
             DisplayServer::Wayland => {
-                let target = match (private, atspi.as_mut()) {
-                    (Some(name), Some(a)) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
-                        atspi_candidates(a, &probe)
-                    })?),
-                    _ => None,
-                };
-                let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive)?;
+                let mut session = portal_dbus::Portal::connect()?.start(mode == Mode::Drive)?;
                 let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, &session.stream)?;
                 let session = std::rc::Rc::new(session);
-                let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
+                let capture = portal_dbus::PortalCapture::new(session.clone(), frames);
                 let input: Box<dyn Input> = if mode == Mode::Drive {
                     Box::new(portal_dbus::RemoteInput::new(session))
                 } else {
@@ -379,23 +315,15 @@ mod linux {
                 Ok(Real {
                     backends: Backends {
                         capture: Box::new(capture),
-                        ax: ax_backend(atspi),
+                        ax: Box::new(NoAccessibility),
                         input,
                         probe: Box::new(ProcProbe),
                         overlay: None,
                     },
-                    target,
                     monitor,
                     monitor_error,
                 })
             }
-        }
-    }
-
-    fn ax_backend(atspi: Option<atspi_dbus::DbusSource>) -> Box<dyn Accessibility> {
-        match atspi {
-            Some(src) => Box::new(ax::AtspiAx::new(src, Box::new(ProcProbe))),
-            None => Box::new(NoAccessibility),
         }
     }
 
@@ -509,8 +437,7 @@ mod tests {
     fn disclosure_platform_and_the_stop_monitor_rule() {
         let full = runner::parse_args(&["--fake".to_string()]).unwrap();
         assert!(disclosure(&full).contains("full screen") && disclosure(&full).contains("Esc twice"));
-        let private = runner::parse_args(&["--private".to_string(), "gedit".to_string()]).unwrap();
-        assert!(disclosure(&private).contains("only the windows of gedit"));
+        assert!(runner::parse_args(&["--private".to_string(), "gedit".to_string()]).is_err());
         assert_eq!(platform_of(CLIENT_NAME), Some("linux"));
         assert!(
             require_monitor(Mode::Drive, None)
@@ -538,7 +465,21 @@ mod tests {
         assert_eq!(events.len(), 2, "a stop reaches the session as Esc twice");
         assert!(poll().is_empty());
         #[cfg(not(target_os = "linux"))]
-        assert!(real_backends(Mode::Drive, None).err().unwrap().contains("Linux only"));
+        assert!(real_backends(Mode::Drive).err().unwrap().contains("Linux only"));
+    }
+
+    #[test]
+    fn background_mode_fails_fast_on_linux() {
+        let a = runner::parse_args(&[
+            "--mode".into(),
+            "background".into(),
+            "--text".into(),
+            "hello".into(),
+        ])
+        .unwrap();
+        assert_eq!(a.mode, Mode::Background);
+        assert_eq!(run_real(&a, |_| {}).err().as_deref(), Some(BACKGROUND_UNSUPPORTED));
+        assert_eq!(real_backends(Mode::Background).err().as_deref(), Some(BACKGROUND_UNSUPPORTED));
     }
 
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -560,7 +501,7 @@ mod tests {
             brain.send_text(created.into()).unwrap();
             let mut cfg = ClientConfig::new(CLIENT_NAME);
             cfg.mode = mode;
-            let mut c = Client::new(cfg, client_end, fakes::backends(None).0);
+            let mut c = Client::new(cfg, client_end, fakes::backends().0);
             let (m, _tx) = ChannelMonitor::new();
             c.set_user_monitor(user_monitor(require_monitor(mode, Some(m)).unwrap()));
             c.start(Duration::from_secs(1)).unwrap();
@@ -575,16 +516,5 @@ mod tests {
             }
             assert!(!c.stopped());
         }
-    }
-
-    #[test]
-    fn wayland_refuses_private_drive_while_allowing_background_fullscreen_and_x11() {
-        use crate::display::DisplayServer;
-
-        assert!(check_private_drive_policy(DisplayServer::Wayland, Mode::Drive, Some("gedit")).is_err());
-        assert!(check_private_drive_policy(DisplayServer::Wayland, Mode::Background, Some("gedit")).is_ok());
-        assert!(check_private_drive_policy(DisplayServer::Wayland, Mode::Drive, None).is_ok());
-        assert!(check_private_drive_policy(DisplayServer::X11, Mode::Drive, Some("gedit")).is_ok());
-        assert!(check_private_drive_policy(DisplayServer::X11, Mode::Background, Some("gedit")).is_ok());
     }
 }

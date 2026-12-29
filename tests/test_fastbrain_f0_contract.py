@@ -517,7 +517,7 @@ def test_fastbrain_qwen_text_agent_preserves_monotonic_epoch_across_scope_recrea
 
         # Seed initial text agent and simulate two interrupts advancing epoch to 2.
         s._qwen_text_agent = QwenDirectLiveAgent(s, spec, adapter=_StubAdapter([]), stream_audio_live=False)
-        s._qwen_text_scope = (spec, s.mode, s.capture_mode, s.target_app, s.voice_session_id, s.memory)
+        s._qwen_text_scope = (spec, s.mode, s.voice_session_id, s.memory)
         s._qwen_text_agent.cancel_tools()
         s._qwen_text_agent.cancel_tools()
         assert s._qwen_text_agent._interrupt_seq == 2

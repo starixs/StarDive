@@ -304,7 +304,7 @@ def test_mac_element_guidance_allows_list_gestures_without_changing_other_client
         assert "press #N selects" not in other
 
 
-@pytest.mark.parametrize("mode", ["background", "private_drive"])
+@pytest.mark.parametrize("mode", ["background"])
 @pytest.mark.parametrize("task", ["打开百度云盘 PDF", "打开蚯蚓 APP"])
 def test_named_folder_context_across_mac_modes(mode, task):
     from freefall.elements import ElementStore
@@ -314,8 +314,7 @@ def test_named_folder_context_across_mac_modes(mode, task):
         ['say "ok"\n'],
         platform="macos",
         app_client=True,
-        mode="background" if mode == "background" else "drive",
-        private_drive=mode == "private_drive",
+        mode=mode,
         max_turns=1,
     )
     brain.elements = ElementStore()
@@ -328,7 +327,7 @@ def test_named_folder_context_across_mac_modes(mode, task):
     assert "double 185 150" in provider.calls[0]["messages"][1].content
 
 
-@pytest.mark.parametrize("mode", ["private_drive", "background"])
+@pytest.mark.parametrize("mode", ["background"])
 @pytest.mark.parametrize("case", ["ambiguous", "stale", "multistep", "other_platform", "missing_kind"])
 def test_no_inferred_folder_when_evidence_is_insufficient(mode, case, monkeypatch):
     from freefall.elements import ElementStore
@@ -339,8 +338,7 @@ def test_no_inferred_folder_when_evidence_is_insufficient(mode, case, monkeypatc
         ['say "ok"\n'],
         platform="windows" if case == "other_platform" else "macos",
         app_client=True,
-        mode="background" if mode == "background" else "drive",
-        private_drive=mode == "private_drive",
+        mode=mode,
         max_turns=1,
     )
     brain.elements = ElementStore()
@@ -450,7 +448,7 @@ def test_screen_navigation_rechecks_changed_view_without_new_input(mode, opened)
     assert len(result.timings) == 1
 
 
-@pytest.mark.parametrize("mode", ["background", "drive"])
+@pytest.mark.parametrize("mode", ["background"])
 @pytest.mark.parametrize(
     "effect, expected",
     [

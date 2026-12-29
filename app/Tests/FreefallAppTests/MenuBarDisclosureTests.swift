@@ -5,7 +5,6 @@ import Testing
 @MainActor @Test func aMenuRefreshUsesOneRecipientListAndTheNextReadsAgain() {
     let state = onboardingState()
     state.status = .connected
-    state.captureMode = .screen
     state.label = .thinking
     var requests: [Bool] = []
     func recipients(_ live: Bool) -> [String] {

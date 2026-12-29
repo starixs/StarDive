@@ -53,7 +53,7 @@ async def act(monkeypatch, lines, ack=lambda line, ran: True):
     monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", json.dumps({"risk": LOW, "step_done": 1.0}))
     ran = []
     async with client(decider="fake") as (ws, s):
-        await send(ws, "ax.elements", **payload(REPORT, DELETE))
+        s.elements.receive(payload(REPORT, DELETE))
         await asyncio.sleep(0.05)
         work = asyncio.create_task(s.call("act", lines=lines))
         await _drive(ws, ran, work.done, ack)
@@ -93,7 +93,7 @@ def test_a_stopped_task_with_a_stalled_move_back_still_sends_the_release(monkeyp
     async def go():
         ran = []
         async with client(decider="fake") as (ws, s):
-            await send(ws, "ax.elements", **payload(REPORT, DELETE))
+            s.elements.receive(payload(REPORT, DELETE))
             await asyncio.sleep(0.05)
             await send(ws, "input.text.append", text="Tidy up.")
             stopping = []

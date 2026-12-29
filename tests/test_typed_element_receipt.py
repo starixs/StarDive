@@ -27,7 +27,7 @@ def table(*fields, name="t1", seq=1, truncated=False):
 async def session():
     cfg = Config(provider="fake", decider="fake", app_notes=False, max_turns=2, app_response_timeout_s=0.005)
     s = Session(cfg, ws=AsyncMock())
-    await s.create(dict(mode="background", modes=["background"], target_app="FixtureApp"))
+    await s.create(dict(mode="background", modes=["background"]))
     s.ring.push(Frame(b"synthetic", 128, 96, s.clock.now()))
     s.elements.receive(table(DRAFT, NOTES))
     return s

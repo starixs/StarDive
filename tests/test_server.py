@@ -36,7 +36,7 @@ def frame(seq=17, color="white", size=(128, 96)):
 
 
 @pytest.mark.parametrize("phase", ["active", "working"])
-@pytest.mark.parametrize("change", ["same", "display", "crop", "new-display", "new-same"])
+@pytest.mark.parametrize("change", ["same", "crop", "new-same"])
 def test_instant_pointer_keeps_its_frame_mapping(phase, change):
     async def run():
         s = Session(Config(provider="fake", decider="fake", grounder=""), ws=AsyncMock())
@@ -59,15 +59,15 @@ def test_instant_pointer_keeps_its_frame_mapping(phase, change):
             delivered = True
             if change.startswith("new-"):
                 s.media(frame(18))
-                await meta(18, 8 if change == "new-display" else 7)
+                await meta(18, 7)
             elif change == "crop":
                 await meta(17, 7, region=[105, 55, 64, 48])
             else:
-                await meta(17, 8 if change == "display" else 7)
+                await meta(17, 7)
 
         s.emit = emit
         try:
-            displays = [dict(id=d, origin=[x, 50], width_pt=64, height_pt=48) for d, x in [(7, 100), (8, 164)]]
+            displays = [dict(id=7, origin=[100, 50], width_pt=64, height_pt=48)]
             await s.create(dict(mode="drive", capture="screen", displays=displays))
             s.media(frame(17))
             if change.startswith("new-"):
@@ -137,8 +137,6 @@ def test_instant_pointer_preserves_windows_approval_and_mapping_checks(case, exp
                 assert (item["seq"], item["frame_seq"], item["line"]) == (seq, seq, "click 20 20")
             else:
                 s.request.assert_not_awaited()
-                if approved:
-                    s.desktop.send.assert_any_call("approval_stale", cause="geometry" if seq == 17 else "pixels")
         finally:
             await s.close()
 
@@ -408,69 +406,6 @@ def test_frontmost_app_included_in_planner_hints():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    "text, delivery, expected",
-    [
-        ("click", "crop", "click 5 5"),
-        ("scroll down", "crop", "scroll 5 5 0 360"),
-        ("scroll down", "outside", "scroll 64 48 0 360"),
-        ("scroll down", "moved", None),
-        ("click", "uncropped", "click 40 0"),
-        ("click", "short", None),
-        ("click", "absent", None),
-        ("click", "stop", None),
-    ],
-)
-def test_private_instant_uses_its_own_first_mapping(text, delivery, expected):
-    async def run():
-        sent = []
-
-        async def record(message):
-            event = json.loads(message)
-            if event["type"] == "task.updated" and event["data"]["state"] == "active" and delivery == "moved":
-                await s.receive(frame(18))
-                meta = dict(seq=18, display=7, scale=1, region=[420, 0, 128, 96])
-                await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
-            if event["type"] == "computer.commands":
-                (cmd,) = event["data"]["cmds"]
-                sent.append((cmd["line"], cmd["frame_seq"]))
-                reply = dict(results=[dict(cmd_id=cmd["cmd_id"], ok=True, at=0.5)])
-                await s.receive(json.dumps(dict(type="computer.command.results", data=reply)))
-                if cmd["line"].startswith("scroll"):
-                    await s.receive(HEADER.pack(1, 0.6, 18) + frame(18, "gray")[HEADER.size :])
-                    meta = dict(seq=18, display=7, scale=1, region=[400, 0, 128, 96], captured=0.6)
-                    await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
-
-        s = Session(Config(provider="fake", decider="fake"), ws=SimpleNamespace(send=record))
-        try:
-            display = dict(id=7, origin=[0, 0], width_pt=1280, height_pt=960)
-            await s.create(dict(mode="drive", capture="app", target_app="Fixture", displays=[display]))
-            await s.receive(frame(17))
-            x = 50 if delivery in ("outside", "moved") else 405
-            data = dict(text=text, pointer=dict(x=x, y=5))
-            await s.receive(json.dumps(dict(type="input.text.append", data=data)))
-            # Let the job enter its first wait without depending on a delay.
-            checkpoint = asyncio.Event()
-            asyncio.get_running_loop().call_soon(checkpoint.set)
-            await checkpoint.wait()
-            assert not sent
-            if delivery == "stop":
-                await s.stop()
-            if delivery != "absent":
-                meta = dict(seq=17, display=7, scale=1)
-                if delivery != "uncropped":
-                    meta["region"] = [400, 0, 128] if delivery == "short" else [400, 0, 128, 96]
-                await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
-            if delivery != "stop":
-                await asyncio.wait_for(s.job, 1)
-            assert sent == ([(expected, 17)] if expected else [])
-            assert (await s.call("tasks"))[0]["state"] == ("done" if expected else "stopped")
-        finally:
-            await s.close()
-
-    asyncio.run(run())
-
-
 def test_rejected_followup_cannot_move_an_instant_waiting_for_its_first_frame():
     async def run():
         sent = []
@@ -484,13 +419,13 @@ def test_rejected_followup_cannot_move_an_instant_waiting_for_its_first_frame():
                 await s.receive(json.dumps(dict(type="computer.command.results", data=reply)))
                 if cmd["line"].startswith("scroll"):
                     await s.receive(HEADER.pack(1, 0.6, 18) + frame(18, "gray")[HEADER.size :])
-                    meta = dict(seq=18, display=7, scale=1, region=[400, 0, 128, 96], captured=0.6)
+                    meta = dict(seq=18, display=7, scale=1, captured=0.6)
                     await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
 
         s = Session(Config(provider="fake", decider="fake"), ws=SimpleNamespace(send=record))
         try:
-            display = dict(id=7, origin=[0, 0], width_pt=1280, height_pt=960)
-            await s.create(dict(mode="drive", capture="app", target_app="Fixture", displays=[display]))
+            display = dict(id=7, origin=[400, 0], width_pt=128, height_pt=96)
+            await s.create(dict(mode="drive", capture="screen", displays=[display]))
 
             async def click(x, y):
                 data = dict(text="click", pointer=dict(x=x, y=y))
@@ -500,7 +435,7 @@ def test_rejected_followup_cannot_move_an_instant_waiting_for_its_first_frame():
             with pytest.raises(ValueError, match="busy"):
                 await click(415, 8)
             await s.receive(frame(17))
-            meta = dict(seq=17, display=7, scale=1, region=[400, 0, 128, 96])
+            meta = dict(seq=17, display=7, scale=1)
             await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
             await s.job
             assert [c["line"] for c in sent] == ["click 5 5"]
@@ -530,17 +465,17 @@ def test_transcript_keeps_the_release_pointer_across_a_typed_request(monkeypatch
                 await s.receive(json.dumps(dict(type="computer.command.results", data=reply)))
                 if cmd["line"].startswith("scroll"):
                     await s.receive(HEADER.pack(1, 0.6, 18) + frame(18, "gray")[HEADER.size :])
-                    meta = dict(seq=18, display=7, scale=1, region=[400, 0, 128, 96], captured=0.6)
+                    meta = dict(seq=18, display=7, scale=1, captured=0.6)
                     await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
 
         monkeypatch.setattr("freefall.audio.stt.FakeSTT.transcribe", transcribe)
         cfg = Config(stt="fake:fixture", stt_early="on" if early else "off", provider="fake", decider="fake")
         s = Session(cfg, ws=SimpleNamespace(send=record))
         try:
-            display = dict(id=7, origin=[0, 0], width_pt=1280, height_pt=960)
-            await s.create(dict(mode="drive", capture="app", target_app="Fixture", displays=[display]))
+            display = dict(id=7, origin=[400, 0], width_pt=128, height_pt=96)
+            await s.create(dict(mode="drive", capture="screen", displays=[display]))
             await s.receive(frame(17))
-            meta = dict(seq=17, display=7, scale=1, region=[400, 0, 128, 96])
+            meta = dict(seq=17, display=7, scale=1)
             await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
             await s.receive(HEADER.pack(2, 0.3, 1) + b"\x00\x10\x00\xf0" * 7200 + bytes(19200))
             if early:
@@ -731,19 +666,10 @@ def test_mapping_changes_while_sending_the_working_label(line):
 
 @pytest.mark.parametrize("arrival", ["waiting", "working", "same_frame", "moved"])
 def test_desktop_step_matches_the_dispatched_pointer(arrival):
-    from freefall.server import windows_ui
-
     async def run():
         s = Session(Config(decider="fake"), ws=AsyncMock())
         s.cmd_id = "test"
         s.request = AsyncMock(return_value={"ok": True})
-        steps = []
-
-        def send(event, **data):
-            if event == "step":
-                steps.append(data)
-
-        s.desktop = SimpleNamespace(send=send, surface=windows_ui.surface)
 
         async def meta(seq, display):
             data = dict(seq=seq, display=display, scale=1, region=[300, 0, 128, 96])
@@ -782,16 +708,13 @@ def test_desktop_step_matches_the_dispatched_pointer(arrival):
             if arrival == "moved":
                 assert result.error == "stale_target"
                 s.request.assert_not_awaited()
-                assert steps == []
             else:
                 assert result.error is None
                 s.request.assert_awaited_once()
-                (step,) = steps
                 (cmd,) = s.request.await_args.kwargs["cmds"]
-                assert step["cmd_id"] == cmd["cmd_id"] == "test"
-                assert step["point"] == cmd["target"] == {"x": 5, "y": 5, "display": 7}
-                assert step["surface"]["region"] == [300, 0, 128, 96]
-                assert step["surface"]["seq"] == cmd["frame_seq"] == 17
+                assert cmd["cmd_id"] == "test"
+                assert cmd["target"] == {"x": 5, "y": 5, "display": 7}
+                assert cmd["frame_seq"] == 17
         finally:
             await s.close()
 
@@ -808,8 +731,6 @@ def test_desktop_step_matches_the_dispatched_pointer(arrival):
     ],
 )
 def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, floor, error):
-    from freefall.server import windows_ui
-
     as_brain_host(monkeypatch, "windows")
 
     async def run():
@@ -820,8 +741,7 @@ def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, f
         s.cmd_id = "test"
         s.mapping_floor = floor
         s.request = AsyncMock(return_value={"ok": True})
-        events = []
-        s.desktop = SimpleNamespace(send=lambda name, **data: events.append((name, data)), surface=windows_ui.surface)
+        s.desktop = SimpleNamespace()
 
         try:
             s.media(frame(17))
@@ -847,20 +767,12 @@ def test_desktop_mapping_checks_precede_the_step(monkeypatch, moved, approved, f
             assert result.error == error
             if error:
                 s.request.assert_not_awaited()
-                if error == "approval_stale":
-                    assert events == [("approval_stale", {"cause": "geometry"})]
-                elif error == "no_frame_mapping":
-                    assert events == [("frame_refresh", {"same": False}), ("input_refused", {"reason": error})]
-                else:
-                    assert events == []
             else:
                 s.request.assert_awaited_once()
                 (sent,) = s.request.await_args.kwargs["cmds"]
-                (name, step), ack = events
-                assert ack == ("ack", {"cmd_id": sent["cmd_id"], "verb": "click"})
-                assert name == "step" and step["surface"]["seq"] == sent["frame_seq"] == 18
-                assert step["cmd_id"] == sent["cmd_id"] == "test"
-                assert step["point"] == sent["target"] == {"x": 5, "y": 5, "display": 7}
+                assert sent["cmd_id"] == "test"
+                assert sent["seq"] == sent["frame_seq"] == 18
+                assert sent["target"] == {"x": 5, "y": 5, "display": 7}
         finally:
             await s.close()
 
@@ -1076,75 +988,6 @@ def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
             for mode in ("guide", "dry-run"):
                 with pytest.raises(ValueError):
                     await bridge.call("set_mode", mode=mode)
-        finally:
-            await bridge.close()
-
-    asyncio.run(run())
-
-
-def test_observe_returns_the_element_table(monkeypatch, tmp_path):
-    """MCP observe hands the driver the same #N table the planner sees."""
-    from freefall.mcp import Bridge
-    from freefall.capture.capturer import Capturer
-    from freefall.types import DisplayGeometry, Frame
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("freefall.server.session.sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr("freefall.mcp.socket_path", lambda _: "unused")
-    monkeypatch.setattr("freefall.mcp.load_config", lambda: Config(provider="fake", decider="fake"))
-    display = DisplayGeometry(1, 0, 0, 128, 96, 1)
-    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda _: display)
-    monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *_: None)
-
-    def fake_start(self):
-        self.ring.push(Frame(frame()[13:], 128, 96, 0, display=display))
-        return self
-
-    monkeypatch.setattr(Capturer, "start", fake_start)
-
-    async def run():
-        bridge = Bridge()
-        try:
-            # A local session has no element source: no key, not an empty list
-            # an agent could read as "this app has no controls" (#1685).
-            assert "elements" not in (await bridge.call("observe"))
-            s = bridge.local
-            s.local = False  # as a real client bound to one app reports
-            assert "elements" not in (await bridge.call("observe"))  # still no target app
-            s.target_app = "FixtureApp"
-            s.elements.receive(
-                {
-                    "table": "t0",
-                    "frame_seq": 0,
-                    "frame": [64, 48],
-                    "elements": [{"n": 1, "role": "AXButton", "x": 1, "y": 1, "w": 4, "h": 4}],
-                }
-            )
-            assert (await bridge.call("observe"))["elements"] == []  # a table for another frame size
-            s.elements.receive(
-                {
-                    "table": "t1",
-                    "frame_seq": 0,
-                    "frame": [128, 96],
-                    "elements": [
-                        {"n": 2, "role": "AXButton", "x": 10, "y": 10, "w": 20, "h": 10, "title": "Search"},
-                        # A secure field a buggy client sent anyway: never in the tool output.
-                        {
-                            "n": 3,
-                            "role": "AXTextField",
-                            "x": 10,
-                            "y": 40,
-                            "w": 60,
-                            "h": 10,
-                            "secure": True,
-                            "value": "hunter2",
-                        },
-                    ],
-                }
-            )
-            elements = (await bridge.call("observe"))["elements"]
-            assert elements == ['#2 button "Search" @20,15']
-            assert "hunter2" not in " ".join(elements)
         finally:
             await bridge.close()
 

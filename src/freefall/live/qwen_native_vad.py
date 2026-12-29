@@ -125,6 +125,9 @@ class NativeVoiceTurn:
     response_ready: asyncio.Event = field(default_factory=asyncio.Event)
     telemetry: TurnTelemetry | None = None
     error: BaseException | None = None
+    frame_discarded: bool = False
+    uploaded_frames: list[Any] = field(default_factory=list)
+    session_ws: Any = None
     audio_only_confirm: bool = False
     pending_confirm_summary: str = ""
     metrics: dict[str, Any] = field(default_factory=dict)
@@ -139,33 +142,53 @@ class NativeVoiceTurn:
     def authorized(self) -> bool:
         return self.permit is not None and self.permit.can_dispatch_action(*self.key)
 
+    def has_discarded_frame(self) -> bool:
+        if self.frame_discarded:
+            return True
+        if self.raw_frame is not None and self.raw_frame.meta.get("discarded"):
+            return True
+        return any(f.meta.get("discarded") for f in self.uploaded_frames)
+
     async def iter_deltas(self, *, cancel_event: asyncio.Event | None = None) -> AsyncIterator[str]:
         """Yield model response.text.delta chunks from the live native-VAD reader."""
         cancelled_locally = False
         try:
             while True:
-                if cancel_event is not None and cancel_event.is_set():
+                ext_cancelled = cancel_event is not None and cancel_event.is_set()
+                if ext_cancelled or self.cancel_event.is_set():
                     cancelled_locally = True
                     self.cancel_event.set()
+                    if not ext_cancelled and not self.frame_discarded:
+                        if self.session_task is not None:
+                            await self.session_task
+                        if self.error is not None:
+                            raise self.error
                     return
-                if cancel_event is not None:
-                    get_task = asyncio.create_task(self.delta_queue.get())
-                    wait_task = asyncio.create_task(cancel_event.wait())
-                    done, pending = await asyncio.wait(
-                        {get_task, wait_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for p in pending:
-                        p.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    if wait_task in done:
-                        cancelled_locally = True
-                        self.cancel_event.set()
-                        return
-                    delta = get_task.result()
-                else:
-                    delta = await self.delta_queue.get()
+                get_task = asyncio.create_task(self.delta_queue.get())
+                own_wait_task = asyncio.create_task(self.cancel_event.wait())
+                wait_set = {get_task, own_wait_task}
+                ext_wait_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+                if ext_wait_task is not None:
+                    wait_set.add(ext_wait_task)
+                done, pending = await asyncio.wait(
+                    wait_set,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                ext_done = ext_wait_task is not None and ext_wait_task in done
+                if own_wait_task in done or ext_done:
+                    cancelled_locally = True
+                    self.cancel_event.set()
+                    if not ext_done and not self.frame_discarded:
+                        if self.session_task is not None:
+                            await self.session_task
+                        if self.error is not None:
+                            raise self.error
+                    return
+                delta = get_task.result()
                 if delta is None:
                     break
                 yield delta
@@ -174,7 +197,7 @@ class NativeVoiceTurn:
             if self.error is not None:
                 raise self.error
         finally:
-            if cancelled_locally or (cancel_event is not None and cancel_event.is_set()):
+            if cancelled_locally or self.cancel_event.is_set() or (cancel_event is not None and cancel_event.is_set()):
                 self.cancel_event.set()
                 self.stop_tx()
                 if self.session_task is not None and not self.session_task.done():
@@ -239,6 +262,44 @@ class QwenNativeVadDuplex:
         self._gate_max_in_flight = 16
         self._closed = False
         self._ws_serial = 0
+        self._uploaded_ws_frames: list[tuple[Any, Any]] = []
+
+    def _record_uploaded_frame(self, ws: Any, frame: Any) -> None:
+        buf = getattr(self, "_uploaded_ws_frames", None)
+        if buf is None:
+            buf = []
+            self._uploaded_ws_frames = buf
+        buf.append((ws, frame))
+        if len(buf) > 8:
+            del buf[:-8]
+
+    def retire_if_uploaded(self, frame: Any) -> None:
+        """Retire the hot socket if a late-discarded frame was uploaded to it."""
+        buf = getattr(self, "_uploaded_ws_frames", None)
+        if not buf:
+            return
+        cur_ws = getattr(self.agent.adapter, "_ws", None)
+        if cur_ws is None:
+            return
+        matched = any(ws is cur_ws and f is frame for ws, f in buf)
+        if not matched:
+            return
+        self._uploaded_ws_frames = [(ws, f) for ws, f in buf if f is not frame]
+        target_ws = cur_ws
+        if getattr(self.agent.adapter, "arch", "") == "realtime_ws" and hasattr(self.agent.adapter, "retire_socket"):
+            async def _retire_bound() -> None:
+                if getattr(self.agent.adapter, "_ws", None) is target_ws:
+                    with suppress(Exception):
+                        await self.agent.adapter.retire_socket(
+                            abort=True,
+                            preserve_goal=not getattr(self.agent, "_memory_revoked", False)
+                            and not getattr(self.agent, "_closed", False),
+                        )
+
+            with suppress(RuntimeError):
+                task = asyncio.create_task(_retire_bound(), name="qwen-native-vad-discard-retire")
+                if hasattr(self, "_track_cleanup"):
+                    self._track_cleanup(task)
 
     def _track_cleanup(self, task: asyncio.Task[Any]) -> None:
         self.cleanup.add(task)
@@ -459,7 +520,13 @@ class QwenNativeVadDuplex:
         ):
             return False
         if frame is not None:
-            if c.audio_only_confirm or a._pending_confirm is not None or a._sharing_disabled():
+            if frame.meta.get("discarded"):
+                return False
+            displays = getattr(a.s, "displays", None)
+            if isinstance(displays, dict) and displays and frame.meta.get("meta_received"):
+                if frame.meta.get("display") not in displays:
+                    return False
+            if c.audio_only_confirm or a._pending_confirm is not None:
                 return False
             if a.s.frame_hold(frame) is not None:
                 return False
@@ -1061,6 +1128,7 @@ class QwenNativeVadDuplex:
             )
             if adapter._ws is not None:
                 self.connected = True
+                c.session_ws = adapter._ws
             if c.cancel_event.is_set() or self._closed:
                 return
 
@@ -1082,7 +1150,7 @@ class QwenNativeVadDuplex:
                     "If the user says to continue/resume, continue that earlier goal using the latest screen; "
                     "if the user gives a new instruction, follow the new instruction.]"
                 )
-            if not c.audio_only_confirm and a._pending_confirm is None and a.s.capture_mode == "screen":
+            if not c.audio_only_confirm and a._pending_confirm is None:
                 cursor = a._cursor_from_pointer()
                 if cursor is not None:
                     c.sent_cursor = cursor
@@ -1140,8 +1208,18 @@ class QwenNativeVadDuplex:
                             if not c.audio_only_confirm and a._pending_confirm is None:
                                 cand_init = a.s.ring.newest() or a._latest_frame
                                 if cand_init is not None and self._can_upload_turn(c, frame=cand_init):
-                                    initial = cand_init
-                                    initial_scaled = await self._encode_frame_for_wire(cand_init)
+                                    displays = getattr(a.s, "displays", None)
+                                    if (
+                                        isinstance(displays, dict)
+                                        and displays
+                                        and not cand_init.meta.get("meta_received")
+                                        and not cand_init.meta.get("discarded")
+                                        and hasattr(a.s, "wait_for_frame_meta")
+                                    ):
+                                        await a.s.wait_for_frame_meta(cand_init)
+                                    if self._can_upload_turn(c, frame=cand_init):
+                                        initial = cand_init
+                                        initial_scaled = await self._encode_frame_for_wire(cand_init)
                             if not self._can_upload_turn(c):
                                 c.cancel_event.set()
                                 break
@@ -1156,7 +1234,19 @@ class QwenNativeVadDuplex:
                                 and initial_scaled is not None
                                 and self._can_upload_turn(c, frame=initial)
                             ):
-                                if await adapter.push_native_vad_image(initial_scaled):
+                                ws_before = getattr(adapter, "_ws", None)
+                                if ws_before is not None:
+                                    c.session_ws = ws_before
+                                c.uploaded_frames.append(initial)
+                                self._record_uploaded_frame(ws_before, initial)
+                                if hasattr(a, "_record_uploaded_frame"):
+                                    a._record_uploaded_frame(ws_before, initial)
+                                pushed_init = await adapter.push_native_vad_image(initial_scaled)
+                                if initial.meta.get("discarded"):
+                                    c.frame_discarded = True
+                                    c.cancel_event.set()
+                                    break
+                                if pushed_init:
                                     c.raw_frame = initial
                                     c.scaled_frame = initial_scaled
                                     c.last_frame_seq = initial.seq
@@ -1183,9 +1273,32 @@ class QwenNativeVadDuplex:
                             and (self.clock() - c.last_frame_sent_at) < self.frame_sync_interval_s
                         ):
                             continue
+                        displays = getattr(a.s, "displays", None)
+                        if (
+                            isinstance(displays, dict)
+                            and displays
+                            and not cand.meta.get("meta_received")
+                            and not cand.meta.get("discarded")
+                            and hasattr(a.s, "wait_for_frame_meta")
+                        ):
+                            await a.s.wait_for_frame_meta(cand)
+                        if not self._can_upload_turn(c, frame=cand) or cand.seq <= c.last_frame_seq:
+                            continue
                         scaled = await self._encode_frame_for_wire(cand)
                         if scaled is not None and self._can_upload_turn(c, frame=cand) and cand.seq > c.last_frame_seq:
-                            if await adapter.push_native_vad_image(scaled):
+                            ws_before = getattr(adapter, "_ws", None)
+                            if ws_before is not None:
+                                c.session_ws = ws_before
+                            c.uploaded_frames.append(cand)
+                            self._record_uploaded_frame(ws_before, cand)
+                            if hasattr(a, "_record_uploaded_frame"):
+                                a._record_uploaded_frame(ws_before, cand)
+                            pushed_cand = await adapter.push_native_vad_image(scaled)
+                            if cand.meta.get("discarded"):
+                                c.frame_discarded = True
+                                c.cancel_event.set()
+                                break
+                            if pushed_cand:
                                 c.raw_frame = cand
                                 c.scaled_frame = scaled
                                 c.last_frame_seq = cand.seq
@@ -1306,6 +1419,21 @@ class QwenNativeVadDuplex:
                     await asyncio.gather(eof_watchdog, return_exceptions=True)
             with suppress(asyncio.QueueFull):
                 c.delta_queue.put_nowait(None)
+            if c.has_discarded_frame():
+                c.frame_discarded = True
+                cur_ws = getattr(a.adapter, "_ws", None)
+                if (
+                    c.session_ws is not None
+                    and cur_ws is c.session_ws
+                    and getattr(a.adapter, "arch", "") == "realtime_ws"
+                    and hasattr(a.adapter, "retire_socket")
+                ):
+                    with suppress(Exception):
+                        await a.adapter.retire_socket(
+                            abort=True,
+                            preserve_goal=not getattr(a, "_memory_revoked", False)
+                            and not getattr(a, "_closed", False),
+                        )
             if not c.enqueued:
                 if self.current is c:
                     self.current = None
@@ -1315,22 +1443,63 @@ class QwenNativeVadDuplex:
     async def run(self, c: NativeVoiceTurn) -> None:
         a = self.agent
         self.active = c
+        retired_for_discard = False
         try:
+            async def _retire_if_discarded(*, notify: bool) -> bool:
+                nonlocal retired_for_discard
+                if not c.has_discarded_frame():
+                    return False
+                c.frame_discarded = True
+                c.cancel_event.set()
+                c.stop_tx()
+                if c.session_task is not None and not c.session_task.done():
+                    await asyncio.gather(c.session_task, return_exceptions=True)
+                cur_ws = getattr(a.adapter, "_ws", None)
+                if (
+                    not retired_for_discard
+                    and cur_ws is not None
+                    and (c.session_ws is None or cur_ws is c.session_ws)
+                    and getattr(a.adapter, "arch", "") == "realtime_ws"
+                    and hasattr(a.adapter, "retire_socket")
+                ):
+                    retired_for_discard = True
+                    await a.adapter.retire_socket(
+                        abort=True,
+                        preserve_goal=not getattr(a, "_memory_revoked", False)
+                        and not getattr(a, "_closed", False),
+                    )
+                if (
+                    notify
+                    and c.authorized()
+                    and not getattr(a, "_closed", False)
+                    and not getattr(getattr(a, "s", None), "stopping", False)
+                    and not (hasattr(a, "_cancel_event") and a._cancel_event.is_set())
+                    and hasattr(a, "_reject_blocked")
+                ):
+                    await a._reject_blocked("frame_held")
+                return True
+
             if not c.authorized() or a._authority_block_reason(c.authority):
                 c.cancel_event.set()
                 c.stop_tx()
                 if c.session_task is not None and not c.session_task.done():
                     await asyncio.gather(c.session_task, return_exceptions=True)
+                await _retire_if_discarded(notify=False)
+                return
+            if await _retire_if_discarded(notify=True):
                 return
             # No separate ASR request or timeout. If the first token races a
             # transcript, the existing reader buffers until response completion.
             if c.session_task is not None and not c.audio_only_confirm and a._pending_confirm is None:
                 await c.response_ready.wait()
+                if await _retire_if_discarded(notify=True):
+                    return
                 if c.cancel_event.is_set() or a._authority_block_reason(c.authority) or not c.authorized():
                     c.cancel_event.set()
                     c.stop_tx()
                     if not c.session_task.done():
                         await asyncio.gather(c.session_task, return_exceptions=True)
+                    await _retire_if_discarded(notify=False)
                     return
             if c.steering:
                 a.context.steering = True
@@ -1349,4 +1518,18 @@ class QwenNativeVadDuplex:
         finally:
             a.context.steering = False
             self.active = None
+            if not retired_for_discard and c.has_discarded_frame():
+                cur_ws = getattr(a.adapter, "_ws", None)
+                if (
+                    cur_ws is not None
+                    and (c.session_ws is None or cur_ws is c.session_ws)
+                    and getattr(a.adapter, "arch", "") == "realtime_ws"
+                    and hasattr(a.adapter, "retire_socket")
+                ):
+                    with suppress(Exception):
+                        await a.adapter.retire_socket(
+                            abort=True,
+                            preserve_goal=not getattr(a, "_memory_revoked", False)
+                            and not getattr(a, "_closed", False),
+                        )
             self.arm_idle_disconnect()

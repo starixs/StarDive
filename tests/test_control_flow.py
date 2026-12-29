@@ -12,18 +12,16 @@ from freefall.server.dispatch import SessionBrain, WireGate
 from freefall.types import Frame
 
 
-@pytest.mark.parametrize("scope", ["screen", "app"])
 @pytest.mark.parametrize("mode", ["drive", "background"])
 @pytest.mark.parametrize("source", ["voice", "typed"])
 @pytest.mark.parametrize("reply", ["", "第二个", "changed", "model", "button"])
-def test_control_roundtrip(monkeypatch, scope, mode, source, reply):
+def test_control_roundtrip(monkeypatch, mode, source, reply):
     as_brain_host(monkeypatch, "macos")
 
     async def run():
         async with hosted(monkeypatch, mode=mode) as (s, peer, messages):
             s.platform = None
-            s.capture_mode = scope
-            s.target_app = "Fixture" if scope == "app" else None
+            s.capture_mode = "screen"
             s.capabilities = set(s.capabilities) | {"ax.controls", "ax.query", "ax.controls.confirm"}
             s.voice_context.restore("test-account", False)
             model = FakeProvider(script=['say "候选 #2"\npress #1\n'] * 3)
@@ -112,7 +110,6 @@ def test_single_button_proposal_asks_once_and_never_autoexecutes(monkeypatch, ac
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.controls", "ax.controls.confirm"}
             s.platform = None
             s.capture_mode = "screen"
-            s.target_app = None
             model = FakeProvider(script=['say "候选 #1"\npress #1\n'])
             monkeypatch.setattr("freefall.server.session.get_provider", lambda *args: model)
             monkeypatch.setattr(s, "_require_key_async", AsyncMock())
@@ -168,7 +165,6 @@ def test_folder_offer_never_sends_a_local_name_or_replays_an_old_location(monkey
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.directory", "ax.directory.local", "ax.controls"}
             s.platform = None
             s.capture_mode = "screen"
-            s.target_app = None
             mock = FakeProvider(script=['say "unexpected"\n'])
             monkeypatch.setattr("freefall.server.session.get_provider", lambda *args: mock)
             monkeypatch.setattr(s, "_require_key_async", AsyncMock())
@@ -222,7 +218,7 @@ def test_screen_drive_authorizes_only_spending_and_deletion(monkeypatch, source,
     async def run():
         async with hosted(monkeypatch) as (s, peer, messages):
             s.platform = None
-            s.capture_mode, s.target_app = "screen", None
+            s.capture_mode = "screen"
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.controls", "ax.controls.confirm"}
             s.voice_context.restore("test-account", False)
             model = FakeProvider(script=['done "ok"\n'])
@@ -278,7 +274,7 @@ def test_visible_controls_without_compatible_text_field_leaves_planner_unconstra
     async def run():
         async with hosted(monkeypatch, mode="drive") as (s, _, _):
             s.platform = None
-            s.capture_mode, s.target_app = "screen", None
+            s.capture_mode = "screen"
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.controls", "ax.controls.confirm"}
             s.voice_context.restore("test-account", False)
             model = FakeProvider(script=['click 320 420\ntype "你好"\n', 'done "ok"\n'])
@@ -326,7 +322,7 @@ def test_visible_control_ax_focus_failed_falls_back_to_visual_planner(monkeypatc
     async def run():
         async with hosted(monkeypatch, mode="drive") as (s, _, _):
             s.platform = None
-            s.capture_mode, s.target_app = "screen", None
+            s.capture_mode = "screen"
             s.capabilities = set(s.capabilities) | {"ax.query", "ax.controls", "ax.controls.confirm"}
             s.voice_context.restore("test-account", False)
             model = FakeProvider(script=['click 320 420\ntype "你好"\n', 'done "ok"\n'])

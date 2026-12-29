@@ -39,7 +39,7 @@ def test_background_receipt_does_not_override_no_change_feedback(monkeypatch):
         client = SimpleNamespace(send=session.receive)
         try:
             await session.create(
-                dict(mode="background", modes=["background"], platform="macos", target_app="FixtureApp")
+                dict(mode="background", modes=["background"], platform="macos")
             )
             session.media(first)
             await session.brain(planning=True, model=Planner()).run("Check the panel")

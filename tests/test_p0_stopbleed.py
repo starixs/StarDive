@@ -1055,66 +1055,6 @@ def test_qwen_duplex_send_waits_for_draining_and_catches_audio_gate_error(monkey
     asyncio.run(run())
 
 
-def test_qwen_direct_does_not_clear_live_audio_before_strategy_confirms(monkeypatch):
-    async def run():
-        s = Session(Config(provider="fake", decider="fake"))
-        try:
-            s.owner = True
-            s.mode = "drive"
-            s.modes.add("drive")
-            buf = io.BytesIO()
-            Image.new("RGB", (128, 96), "white").save(buf, "JPEG")
-            s.media(HEADER.pack(1, 1.0, 1) + buf.getvalue())
-
-            adapter = wire.QwenRealtimeAdapter("test")
-            clear_calls = []
-
-            async def fail_clear():
-                clear_calls.append(1)
-
-            adapter.clear_live_audio = fail_clear  # type: ignore[method-assign]
-            agent = QwenDirectLiveAgent(s, adapter=adapter)
-            retire_reasons: list[str] = []
-            orig_retire = agent.duplex.retire
-
-            def spy_retire(reason, *, preserve_goal=True):
-                retire_reasons.append(reason)
-                return orig_retire(reason, preserve_goal=preserve_goal)
-
-            agent.duplex.retire = spy_retire  # type: ignore[method-assign]
-
-            # Case 1: strategy candidate does NOT confirm takeover -> must NOT call clear_live_audio or retire!
-            s.live_strategy_options = lambda _text: ["merge_2048"]  # type: ignore[attr-defined]
-            s.try_live_strategy = AsyncMock(return_value=None)  # type: ignore[attr-defined]
-
-            async def fake_stream(kwargs, authority):
-                yield "done ok\n"
-
-            agent.duplex.stream = fake_stream  # type: ignore[method-assign]
-            await agent._run_utterance(
-                b"\x00\x01" * 320,
-                prestreamed_audio=True,
-                local_transcript="玩一下 2048",
-            )
-            assert clear_calls == []
-            assert "live_strategy" not in retire_reasons
-
-            # Case 2: strategy DOES confirm takeover -> retires via duplex.retire("live_strategy"), never raw clear.
-            s.try_live_strategy = AsyncMock(return_value="done")  # type: ignore[attr-defined]
-            await agent._run_utterance(
-                b"\x00\x01" * 320,
-                prestreamed_audio=True,
-                local_transcript="玩一下 2048",
-            )
-            assert clear_calls == []
-            assert "live_strategy" in retire_reasons
-            await agent.close()
-        finally:
-            s.tasks.close()
-
-    asyncio.run(run())
-
-
 def test_keychain_non_44_raises_and_qwen_direct_degrades_cleanly_to_memory_only(tmp_path, monkeypatch, caplog):
     monkeypatch.delenv("STARDIVE_MEMORY_KEY", raising=False)
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)

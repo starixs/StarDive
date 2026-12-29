@@ -92,8 +92,6 @@ fn client_payloads_fit_the_spec() {
             modes: vec![Mode::Background],
             mode: Mode::Background,
             input_backend: "uia".into(),
-            target_app: Some("FixtureApp".into()),
-            capture: Some(brain::Capture::App),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             confirmations: Some(true),
             platform: Some("windows".into()),
@@ -119,7 +117,6 @@ fn client_payloads_fit_the_spec() {
             scale: 1.0,
             changed_rect: Some(vec![]),
             region: Some([0.0; 4]),
-            windows: Some(1),
             captured: Some(0.5),
             mapping_floor: Some(1),
             tile_grid: Some("AAAA".into()),
@@ -166,7 +163,16 @@ fn client_payloads_fit_the_spec() {
         &ClientState {
             held: vec![],
             frontmost_app: None,
-            pointer: Point { x: 1.0, y: 2.0 },
+            pointer: Some(Point { x: 1.0, y: 2.0 }),
+        },
+    );
+    keys_fit(
+        &s,
+        "ClientState",
+        &ClientState {
+            held: vec![],
+            frontmost_app: None,
+            pointer: None,
         },
     );
     keys_fit(
@@ -195,18 +201,6 @@ fn client_payloads_fit_the_spec() {
     for e in &els {
         keys_fit(&s, "AXElement", e);
     }
-    keys_fit(
-        &s,
-        "AXElements",
-        &AxElements {
-            table: "t1".into(),
-            frame_seq: 1,
-            frame: [10, 10],
-            elements: Some(els.clone()),
-            truncated: Some(true),
-            unchanged: None,
-        },
-    );
     keys_fit(
         &s,
         "AXResult",

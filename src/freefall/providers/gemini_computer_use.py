@@ -132,7 +132,14 @@ def scroll_pixels(magnitude: int | float, axis_size: int) -> int:
     return max(1, min(axis_size, MAX_SCROLL_PIXELS, int(round(abs(magnitude)))))
 
 
-def normalize_gemini_key(raw: str) -> str | None:
+def _is_windows_platform(platform: str | None) -> bool:
+    if platform is None:
+        return sys.platform == "win32"
+    p = platform.strip().lower()
+    return p in {"windows", "win32", "win"}
+
+
+def normalize_gemini_key(raw: str, *, platform: str | None = None) -> str | None:
     """Normalize a Gemini Computer Use key name to `freefall.act.keys`."""
     if not isinstance(raw, str):
         return None
@@ -147,7 +154,7 @@ def normalize_gemini_key(raw: str) -> str | None:
     token = _GEMINI_KEY_ALIASES.get(token, token)
     key = normalize_key(token)
     # The adapter emits a command line that the parser will normalize again.
-    return "backspace" if sys.platform == "win32" and key == "delete" else key
+    return "backspace" if _is_windows_platform(platform) and key == "delete" else key
 
 
 def _extract_xy(
@@ -178,6 +185,7 @@ def action_to_lines(
     width: int,
     height: int,
     require_confirmation_blocks: bool = True,
+    platform: str | None = None,
 ) -> list[str]:
     """Convert one Gemini Computer Use function call into StarDive command lines.
 
@@ -295,7 +303,7 @@ def action_to_lines(
                 return [_unsupported_say(action, data, "invalid x/y for type")]
             lines.append(f"click {pt[0]} {pt[1]}")
         if data.get("clear_before_typing"):
-            lines.append("press ctrl+a" if sys.platform == "win32" else "press cmd+a")
+            lines.append("press ctrl+a" if _is_windows_platform(platform) else "press cmd+a")
             lines.append("press delete")
         text = data.get("text")
         if isinstance(text, str) and text:
@@ -314,7 +322,7 @@ def action_to_lines(
 
     if action == "press_key":
         raw_key = data.get("key")
-        norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
+        norm = normalize_gemini_key(raw_key, platform=platform) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
         return [f"press {norm}"]
@@ -331,7 +339,7 @@ def action_to_lines(
             return [_unsupported_say(action, data, "missing keys")]
         normalized: list[str] = []
         for p in parts:
-            norm = normalize_gemini_key(p)
+            norm = normalize_gemini_key(p, platform=platform)
             if norm is None:
                 return [_unsupported_say(action, data, f"unknown key {p!r} in {raw_keys!r}")]
             normalized.append(norm)
@@ -339,14 +347,14 @@ def action_to_lines(
 
     if action == "key_down":
         raw_key = data.get("key")
-        norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
+        norm = normalize_gemini_key(raw_key, platform=platform) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
         return [f"hold {norm}"]
 
     if action == "key_up":
         raw_key = data.get("key")
-        norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
+        norm = normalize_gemini_key(raw_key, platform=platform) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
         return [f"release {norm}"]
@@ -470,6 +478,7 @@ class GeminiComputerUseProvider:
         enable_prompt_injection_detection: bool | None = None,
         thinking_level: str | None = "auto",
         require_confirmation_blocks: bool = True,
+        platform: str | None = None,
     ) -> None:
         self.model = (model or DEFAULT_MODEL).removeprefix("models/")
         self.name = f"gemini-computer-use:{self.model}"
@@ -486,6 +495,7 @@ class GeminiComputerUseProvider:
         else:
             self.thinking_level = thinking_level
         self.require_confirmation_blocks = require_confirmation_blocks
+        self.platform = platform
         self.timing = StreamTiming()
 
     async def stream(
@@ -573,6 +583,7 @@ class GeminiComputerUseProvider:
                                     width=width,
                                     height=height,
                                     require_confirmation_blocks=self.require_confirmation_blocks,
+                                    platform=self.platform,
                                 )
                                 for line in lines:
                                     self.timing.mark_token()
@@ -603,9 +614,10 @@ class GeminiComputerUseProvider:
             return
 
 
-def create(model: str, config: Any) -> GeminiComputerUseProvider:
+def create(model: str, config: Any, *, platform: str | None = None) -> GeminiComputerUseProvider:
     return GeminiComputerUseProvider(
         model=model or DEFAULT_MODEL,
         api_key=config.api_key("gemini"),
         base_url=config.base_url("gemini") or DEFAULT_BASE_URL,
+        platform=platform,
     )

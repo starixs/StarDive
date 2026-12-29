@@ -28,7 +28,6 @@ private func readinessState(_ p: InputReadiness.Permissions, mic: CountingMic = 
     s.keyIsSaved = { _ in false }
     s.provider = "OpenAI"
     s.model = "gpt-6-luna"
-    s.captureMode = .screen
     s.consent = Disclosure.Consent(accepted: Set(s.recipients(includeLive: true)))
     s.startAudioWatch = { _ in { } }
     s.readPermissions = { p }
