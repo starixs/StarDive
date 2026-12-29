@@ -82,13 +82,16 @@ def test_bad_history_is_not_empty(bridge, bad):
     assert path.read_bytes() == bad
 
 
-@pytest.mark.parametrize("change", [
-    dict(action="add", text="use blue"),
-    dict(action="edit", old_text="use red", text="use blue"),
-    dict(action="remove", kind="preferences", text="use red"),
-    dict(action="toggle", enabled=False),
-    dict(action="clear"),
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(action="add", text="use blue"),
+        dict(action="edit", old_text="use red", text="use blue"),
+        dict(action="remove", kind="preferences", text="use red"),
+        dict(action="toggle", enabled=False),
+        dict(action="clear"),
+    ],
+)
 def test_bridge_memory_write_uses_one_locked_snapshot(bridge, monkeypatch, change):
     monkeypatch.setattr(bridge, "is_official_build", lambda: False)
     store = wm.Memory("ark")

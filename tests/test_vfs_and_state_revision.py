@@ -755,8 +755,11 @@ def test_inflight_vfs_read_discards_revoked_result(tmp_path, line, invalidate):
     async def run():
         session = Session(Config(provider="fake:demo", decider="fake", stt="off"), _FakeWS())
         agent = QwenDirectLiveAgent(
-            session, spec="qwen-direct:test", adapter=_ScriptedAdapter([]),
-            db_path=tmp_path / "read.sqlite", encrypt_memory=False,
+            session,
+            spec="qwen-direct:test",
+            adapter=_ScriptedAdapter([]),
+            db_path=tmp_path / "read.sqlite",
+            encrypt_memory=False,
         )
         ctx = agent.context
         cmd = parse_dsl_line(line)

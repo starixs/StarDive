@@ -428,8 +428,11 @@ class AccountTests(unittest.TestCase):
             run.return_value = SimpleNamespace(returncode=0, stdout=b'{"ok":true,"logged_out":true}')
             self.assertEqual(bridge.run({"op": "logout"}), dict(signed=False))
             run.assert_called_once_with(
-                [*bridge.CLI, "logout", "--json"], capture_output=True, stdin=bridge.sp.DEVNULL,
-                timeout=35, creationflags=bridge.sp.CREATE_NO_WINDOW,
+                [*bridge.CLI, "logout", "--json"],
+                capture_output=True,
+                stdin=bridge.sp.DEVNULL,
+                timeout=35,
+                creationflags=bridge.sp.CREATE_NO_WINDOW,
             )
 
     @patch.object(bridge, "is_official_build", return_value=True)
