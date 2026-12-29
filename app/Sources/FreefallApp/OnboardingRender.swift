@@ -191,10 +191,14 @@ enum OnboardingRender {
             official.quietSessions = true
             official.keyIsSaved = { _ in false }
             official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 1280))
-            official.acceptDisclosure()
+            official.acceptDisclosure(connectIfNeeded: false)
             for scheme in [ColorScheme.light, .dark] {
                 writePNG(OnboardingView(state: official, flow: .walked(to: .practice), previewGrants: [true, true, true]),
                          name: "3-guide-official", scheme: scheme)
+                writePNG(OnboardingView(state: official, flow: .walked(to: .practice), previewGrants: [false, false, true]),
+                         name: "3-guide-permissions", scheme: scheme)
+                writePNG(OnboardingView(state: official, flow: .walked(to: .practice), previewGrants: [true, true, false]),
+                         name: "3-guide-typing", scheme: scheme)
                 writePNG(QuickGuideWindowView(state: official, dismiss: {}, openShortcuts: {}),
                          name: "quick-guide-window", scheme: scheme)
             }

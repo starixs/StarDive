@@ -29,6 +29,33 @@ def test_scoped_control_proof():
     )
 
 
+@pytest.mark.parametrize("prefix", ["请", "请你", "帮我", "请帮我", "请你帮我", "麻烦你", "你帮我", "Please "])
+@pytest.mark.parametrize(
+    "words,expected",
+    [
+        ("点击设置", "press #3"),
+        ("点击帮助链接", "press #5"),
+        ("在搜索框里输入苹果", 'type #4 "苹果"'),
+    ],
+)
+def test_polite_prefixes_keep_direct_commands(prefix, words, expected):
+    from freefall.server.controls import Request, resolve
+
+    items = table(
+        row(1, "下载"), row(2, "下载"), row(3, "设置"), row(4, "搜索", "AXSearchField"), row(5, "帮助", "AXLink")
+    )
+    polite = prefix + words
+    assert Request.parse(polite) is not None
+    assert resolve(Request.parse(polite), items).line() == expected
+
+
+@pytest.mark.parametrize("words", ["请你点击下载然后提交", "请你在输入框里输入你好并回车", "请你不要点击设置"])
+def test_polite_prefix_does_not_promote_complex_requests(words):
+    from freefall.server.controls import Request
+
+    assert Request.parse(words) is None
+
+
 @pytest.mark.parametrize(
     "words,expected",
     [

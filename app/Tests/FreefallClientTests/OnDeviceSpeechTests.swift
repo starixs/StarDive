@@ -87,6 +87,7 @@ final class FakeRecognizer: OnDeviceRecognizer {
         var sent: [Envelope] = []
         var errors: [ErrorEvent] = []
         s.connection.sentTap = { sent.append($0) }
+        s.connection.mediaTap = { _ in } // Simulate a transport accepting the recording.
         s.events.error = { errors.append($0) }
         return (s, { sent }, { errors })
     }

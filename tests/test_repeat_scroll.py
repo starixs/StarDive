@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -9,6 +10,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from freefall.config import Config
 from freefall.mcp import build
 from freefall.providers.fake import FakeProvider
+from freefall.types import Frame
 from test_mcp_decide_label import session as local_session
 from test_server import ack, client, until
 
@@ -66,21 +68,28 @@ def test_again_in_a_live_delegate(planner, tab):
 
 
 @pytest.mark.parametrize("tab", [True, False], ids=["tab", "reply"])
-def test_again_in_a_local_mcp_run(planner, tab):
+def test_again_in_a_local_mcp_run(planner, tab, monkeypatch):
     async def run():
         s = local_session(Config(provider="fake", decider="fake"))
         s.cfg.app_response_timeout_s = 0.01
+        wait_for_change = s.ring.wait_change_after
+        changes = []
+
+        async def page_moved(t, timeout, client_t=None):
+            # The MCP task ID may arrive after the scroll has already timed out.
+            # Let the synthetic display respond at the actual post-input wait.
+            stamp = max(s.clock.now(), math.nextafter(t, math.inf))
+            frame = s.ring.push(Frame(f"changed-{s.ring.seq + 1}".encode(), 64, 40, stamp))
+            changes.append(frame.seq)
+            return await wait_for_change(t, timeout, client_t)
+
+        monkeypatch.setattr(s.ring, "wait_change_after", page_moved)
         async with asyncio.timeout(10), create_connected_server_and_client_session(build(s)) as mcp:
 
             async def task(text):
                 started = await mcp.call_tool("freefall_run_task", {"text": text, "mode": "drive"})
                 assert not started.isError
                 task_id = json.loads(started.content[0].text)["task_id"]
-                if text in ("scroll down", "again"):
-                    from freefall.types import Frame
-
-                    await asyncio.sleep(0.005)
-                    s.ring.push(Frame(b"changed-" + str(s.ring.seq + 1).encode(), 64, 40, s.clock.now()))
                 await s.job
                 result = await mcp.call_tool("freefall_task_status", {"id": task_id})
                 assert not result.isError
@@ -99,6 +108,7 @@ def test_again_in_a_local_mcp_run(planner, tab):
                 assert await task("Describe this page") == ["planned"]
 
             assert await task("again") == (["planned"] if tab else first)
+            assert len(changes) == (1 if tab else 2)
             assert requests(planner) == (["Task: again"] if tab else ["Task: Describe this page"])
 
     asyncio.run(run())

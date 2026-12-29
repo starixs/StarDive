@@ -134,11 +134,25 @@ struct OnboardingView: View {
 
     private var isOfficial: Bool { RaixisAccount.isRaixisOnly(edition: state.edition) }
 
+    var missingDesktopPermissions: [String] {
+        guard flow.step == .practice, state.provider != "Demo" else { return [] }
+        var missing: [String] = []
+        if !axGranted { missing.append(ControlPermission.displayName()) }
+        if !screenGranted { missing.append(tr("屏幕录制", "Screen Recording")) }
+        return missing
+    }
+
+    var backTitle: String {
+        flow.step == .practice && grantedCount < 3 && state.provider != "Demo"
+            ? tr("返回检查权限", "Back to permissions") : tr("返回", "Back")
+    }
+
     var primaryTitle: String {
         switch flow.step {
         case .agent:
             return tr("继续", "Continue")
         case .practice:
+            if !missingDesktopPermissions.isEmpty { return tr("稍后授权", "Set up later") }
             return tr("开始使用", "Start using StarDive")
         default:
             return isOfficial ? tr("继续", "Continue") : tr("同意并继续", "Agree and continue")
@@ -166,6 +180,9 @@ struct OnboardingView: View {
         case .agent:
             return tr("选择共享范围和系统权限。", "Choose permissions and sharing.")
         case .practice:
+            if !missingDesktopPermissions.isEmpty {
+                return tr("关闭引导。使用前请到隐私设置补齐权限。", "Close setup. Grant the missing permissions in Privacy before use.")
+            }
             return tr("完成设置并开始使用 StarDive。", "Finish setup and start using StarDive.")
         default:
             return tr("确认共享内容和接收方，进入使用指南。", "Accept the sharing scope and recipients to view the quick guide.")
@@ -236,22 +253,23 @@ struct OnboardingView: View {
         HStack(spacing: 12) {
             if flow.canGoBack {
                 Button { move { $0.back() } } label: {
-                    Label(tr("返回", "Back"), systemImage: "chevron.left").labelStyle(.titleAndIcon)
+                    Label(backTitle, systemImage: "chevron.left").labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(SetupTextButton())
                 .keyboardShortcut(.cancelAction)
-                .obControl(tr("返回", "Back"), hint: tr("回到上一步，也可按 Esc。", "Goes to the previous step. Esc also goes back."))
+                .obControl(backTitle, hint: tr("回到上一步，也可按 Esc。", "Goes to the previous step. Esc also goes back."))
             }
             Spacer()
             if let note = footerNote {
-                Text(note).font(T.callout).foregroundStyle(P.ink2)
+                Text(note).font(T.callout).foregroundStyle(missingDesktopPermissions.isEmpty ? P.ink2 : P.hold)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             let promotePrimary = flow.step == .agent || flow.step == .practice || grantedCount == 3
             if promotePrimary {
                 Button { primary() } label: {
                     HStack(spacing: 8) {
                         Text(primaryTitle)
-                        Image(systemName: flow.step == .practice ? "checkmark" : "arrow.right")
+                        Image(systemName: flow.step == .practice && missingDesktopPermissions.isEmpty ? "checkmark" : "arrow.right")
                             .font(.system(size: 12, weight: .semibold))
                     }
                 }
@@ -301,6 +319,14 @@ struct OnboardingView: View {
         if flow.step == .practice {
             if !flow.canFinish(facts) {
                 return tr("共享范围或模型已变化，请返回上一步重新确认", "Sharing scope or model changed—go back to review and confirm")
+            }
+            let missing = missingDesktopPermissions
+            if !missing.isEmpty {
+                let names = missing.joined(separator: SeedLanguage.chinese ? "、" : " and ")
+                return tr("使用前还需开启\(names)", "Before you start, allow \(names).")
+            }
+            if !micGranted && state.provider != "Demo" {
+                return tr("麦克风未开启，可先打字使用。", "Microphone off. You can type requests.")
             }
             return tr("随时可从菜单栏或小岛菜单重新查看", "Reopen anytime from the menu bar or island menu")
         }

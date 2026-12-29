@@ -49,7 +49,7 @@ extension OnboardingView {
                             .accessibilityHidden(true)
                     }
                     let active = activeTab == tab
-                    let done = tab.rawValue < activeTab.rawValue
+                    let done = tab.rawValue < activeTab.rawValue && (tab != .permissions || grantedCount == 3)
                     let label = tab.shortLabel(edition: state.edition)
                     HStack(spacing: 6) {
                         if done {

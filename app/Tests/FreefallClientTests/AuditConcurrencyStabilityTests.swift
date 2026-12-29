@@ -86,7 +86,8 @@ import Testing
         } else {
             releasedNames = []
         }
-        #expect(releasedNames.contains("shift"))
+        // The post is still blocked. A cleared in-memory plan is not a release receipt.
+        #expect(releasedNames.isEmpty)
 
         // Once the blocked poster finishes, emergencyReleaseQueue completes keyUp off-main.
         poster.allowMoveFinish.signal()

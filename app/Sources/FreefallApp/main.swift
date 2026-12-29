@@ -704,6 +704,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if name == "onboarding" {
                 self?.state.connect()
                 self?.showInvitation()
+            } else if name == "disclosure", let self, self.state.onboarded,
+                      !self.state.canStop, !self.state.needsDisclosure {
+                // Passive wake never starts the mic or submits a draft after review.
+                if !self.state.draft.isEmpty { self.island.send(.edit) }
+                else { self.island.invite() }
             }
         }
         w.isReleasedWhenClosed = false

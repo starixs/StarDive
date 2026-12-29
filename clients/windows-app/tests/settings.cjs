@@ -21,7 +21,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   });
   await page.addInitScript(()=>{
     window.calls=[];
-    window.funnel=[];
+    window.funnel=[];window.setupWakes=0;
     window.owner=JSON.parse(sessionStorage.getItem("ownerFixture")||"null");
     window.micRequests=0;
     if(sessionStorage.loggedOut)window.account={signed:false};
@@ -42,6 +42,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     window.prepares=0;
     window.__TAURI__={event:{listen(name,fn){if(name==="voice-model-progress")window.modelProgress=fn;}},core:{invoke:async(name,args={})=>{
       const {req}=args||{};
+      if(name==="panel"&&args.action==="setup-complete"){window.setupWakes++;return;}
       if(name==="island_activity")return window.islandActive===true;
       if(name==="official_build")return localStorage.edition!=="opensource";
       if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
@@ -234,6 +235,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.inputValue("#obTarget"),"one");
   await page.click("#obClose");
   assert.deepEqual(await page.evaluate(()=>funnel),[],"cancelling the guide grants nothing");
+  assert.equal(await page.evaluate(()=>setupWakes),0);
   assert.equal(await page.evaluate(()=>localStorage.prefs),undefined);
   await page.reload();
   await page.waitForSelector("#modes button");
@@ -960,6 +962,9 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#vwCancel");
   await page.waitForSelector("#obSharing");
   assert.equal(await page.evaluate(()=>owner.migrated&&!owner.enrolled),true);
+  await page.click("#obNext:enabled");
+  assert.equal(await page.evaluate(()=>setupWakes),1,"wake the island only after the user finishes setup");
+  assert.equal(await page.evaluate(()=>micRequests),1,"the guide must never start a new recording");
   await page.evaluate(()=>{
     sessionStorage.removeItem("loggedOut");
     sessionStorage.removeItem("ownerFixture");
