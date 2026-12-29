@@ -1,0 +1,216 @@
+{
+  "schema": 1,
+  "description": "Cross-platform key alias normalization and press-combo parsing contract cases.",
+  "cases": [
+    {
+      "id": "KEY-01/canonical-delete-is-backspace",
+      "rule": "R-CMD-09",
+      "kind": "normalize",
+      "input": "delete",
+      "expect_key": "delete"
+    },
+    {
+      "id": "KEY-02/canonical-forwarddelete",
+      "rule": "R-CMD-09",
+      "kind": "normalize",
+      "input": "forwarddelete",
+      "expect_key": "forwarddelete"
+    },
+    {
+      "id": "KEY-03a/canonical-control-trimmed",
+      "rule": "R-CMD-08",
+      "kind": "normalize",
+      "input": "  Control  ",
+      "expect_key": "control"
+    },
+    {
+      "id": "KEY-03b/canonical-cmd-uppercase",
+      "rule": "R-CMD-10",
+      "kind": "normalize",
+      "input": "CMD",
+      "expect_key": "cmd"
+    },
+    {
+      "id": "KEY-03c/canonical-option-mixedcase",
+      "rule": "R-CMD-08",
+      "kind": "normalize",
+      "input": "Option",
+      "expect_key": "option"
+    },
+    {
+      "id": "KEY-04a/canonical-escape",
+      "rule": "R-CMD-08",
+      "kind": "normalize",
+      "input": "Escape",
+      "expect_key": "escape"
+    },
+    {
+      "id": "KEY-04b/canonical-return",
+      "rule": "R-CMD-08",
+      "kind": "normalize",
+      "input": "Return",
+      "expect_key": "return"
+    },
+    {
+      "id": "KEY-04c/canonical-pageup",
+      "rule": "R-CMD-08",
+      "kind": "normalize",
+      "input": "PageUp",
+      "expect_key": "pageup"
+    },
+    {
+      "id": "KEY-04d/canonical-f4",
+      "rule": "R-CMD-08",
+      "kind": "normalize",
+      "input": "F4",
+      "expect_key": "f4"
+    },
+    {
+      "id": "KEY-05/whitespace-only-key-rejected",
+      "rule": "R-CMD-07",
+      "kind": "normalize",
+      "input": "   ",
+      "expect_key": null
+    },
+    {
+      "id": "KEY-06/combo-canonical-multi-modifier",
+      "rule": "R-CMD-07",
+      "kind": "combo",
+      "input": "cmd+shift+t",
+      "expect_combo": ["cmd", "shift", "t"]
+    },
+    {
+      "id": "KEY-07/combo-spaced-canonical-keys",
+      "rule": "R-CMD-07",
+      "kind": "combo",
+      "input": "control + option + delete",
+      "expect_combo": ["control", "option", "delete"]
+    },
+    {
+      "id": "KEY-08/combo-trailing-double-plus",
+      "rule": "R-CMD-07",
+      "kind": "combo",
+      "input": "cmd++",
+      "expect_combo": ["cmd", "+"]
+    },
+    {
+      "id": "KEY-09/combo-punctuation-comma",
+      "rule": "R-CMD-07",
+      "kind": "combo",
+      "input": "cmd+,",
+      "expect_combo": ["cmd", ","]
+    },
+    {
+      "id": "KEY-10/combo-lone-plus-rejected",
+      "rule": "R-CMD-07",
+      "kind": "combo",
+      "input": "+",
+      "expect_combo": null
+    },
+    {
+      "id": "KEY-11/combo-middle-double-plus-rejected",
+      "rule": "R-CMD-07",
+      "kind": "combo",
+      "input": "a++b",
+      "expect_combo": null
+    },
+    {
+      "id": "KEY-12/combo-trailing-single-plus-rejected",
+      "rule": "R-CMD-07",
+      "kind": "combo",
+      "input": "cmd+",
+      "expect_combo": null
+    },
+    {
+      "id": "KEY-13/combo-leading-plus-rejected",
+      "rule": "R-CMD-07",
+      "kind": "combo",
+      "input": "+t",
+      "expect_combo": null
+    },
+    {
+      "id": "KEY-14/alias-backspace-to-delete",
+      "rule": "R-CMD-09",
+      "kind": "normalize",
+      "input": "backspace",
+      "expect_key": "delete"
+    },
+    {
+      "id": "KEY-15/alias-bksp-to-delete",
+      "rule": "R-CMD-09",
+      "kind": "normalize",
+      "input": "bksp",
+      "expect_key": "delete"
+    },
+    {
+      "id": "KEY-16/alias-del-to-forwarddelete",
+      "rule": "R-CMD-09",
+      "kind": "normalize",
+      "input": "del",
+      "expect_key": "forwarddelete"
+    },
+    {
+      "id": "KEY-17/alias-ctrl-to-control",
+      "rule": "R-CMD-11",
+      "kind": "normalize",
+      "input": "ctrl",
+      "expect_key": "control"
+    },
+    {
+      "id": "KEY-18/alias-alt-to-option",
+      "rule": "R-CMD-11",
+      "kind": "normalize",
+      "input": "alt",
+      "expect_key": "option"
+    },
+    {
+      "id": "KEY-19/alias-win-to-cmd",
+      "rule": "R-CMD-10",
+      "kind": "normalize",
+      "input": "win",
+      "expect_key": "cmd"
+    },
+    {
+      "id": "KEY-20/alias-esc-to-escape",
+      "rule": "R-CMD-11",
+      "kind": "normalize",
+      "input": "esc",
+      "expect_key": "escape"
+    },
+    {
+      "id": "KEY-21/alias-enter-to-return",
+      "rule": "R-CMD-11",
+      "kind": "normalize",
+      "input": "enter",
+      "expect_key": "return"
+    },
+    {
+      "id": "KEY-22/unknown-single-key-rejected",
+      "rule": "R-CMD-07",
+      "kind": "normalize",
+      "input": "boguskey",
+      "expect_key": null
+    },
+    {
+      "id": "KEY-23/combo-aliases-ctrl-alt-del-normalized",
+      "rule": "R-CMD-09",
+      "kind": "combo",
+      "input": "ctrl + alt + del",
+      "expect_combo": ["control", "option", "forwarddelete"]
+    },
+    {
+      "id": "KEY-24/combo-win-shift-enter-normalized",
+      "rule": "R-CMD-10",
+      "kind": "combo",
+      "input": "win+shift+enter",
+      "expect_combo": ["cmd", "shift", "return"]
+    },
+    {
+      "id": "KEY-25/combo-unknown-key-rejected",
+      "rule": "R-CMD-07",
+      "kind": "combo",
+      "input": "cmd+nope",
+      "expect_combo": null
+    }
+  ]
+}

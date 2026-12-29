@@ -166,7 +166,10 @@ pub trait Capture {
         None
     }
     fn copy_region(&mut self, _seq: u32, _rect: [u32; 4]) -> Result<(), String> {
-        Err("clipboard_unavailable".into())
+        Err("copy_failed".into())
+    }
+    fn copy_image(&mut self, _png_base64: &str) -> Result<(), String> {
+        Err("copy_failed".into())
     }
     /// Gate 3 (`<0.5 ms`): compare a `64x64` (`radius`) patch around `(x, y)` in
     /// frame pixels between `source_seq` and the latest live captured frame.
@@ -317,6 +320,12 @@ pub trait Input {
     /// Take the timestamp sampled immediately before the last actual OS/UIA
     /// input dispatch, clearing it so it cannot be reused by a later command.
     fn take_posted_at(&mut self) -> Option<Instant> {
+        None
+    }
+    /// Take the actual transport channel (`"hid-events"`, `"pid-events"`,
+    /// `"ax-press"`, `"windows-app"`) used by the last dispatched OS/UIA action,
+    /// clearing it so it cannot be reused by a later command.
+    fn take_posted_via(&mut self) -> Option<&'static str> {
         None
     }
     /// Take whether the last foreground Drive `type` command was verified by

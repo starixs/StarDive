@@ -55,6 +55,50 @@ def test_all_committed_suites_and_optional_synthetic_reproduction():
     assert r["timed_successes"] == 1 and r["median_ms"] == 200
 
 
+@pytest.mark.parametrize("fixture_ids", [False, True])
+def test_export_refuses_a_missing_scenario_even_when_remaining_runs_are_complete(tmp_path, capsys, fixture_ids):
+    data = sample()
+    data["args"]["scenario"] = "all"
+    data["results"] = {
+        case: [{"run": 1, "ok": True}, {"run": 2, "ok": case != "find"}]
+        for case in ("search", "answer", "scroll", "find", "click")
+    }
+    assert bench.summary(data, fixture_ids)["summary"]["failed"] == 1
+    del data["results"]["find"]
+    source, dest = tmp_path / "input.json", tmp_path / "output.json"
+    source.write_text(json.dumps(data), encoding="utf-8")
+    opts = ["--fixture-ids"] if fixture_ids else []
+    with pytest.raises(SystemExit) as exc:
+        bench.main([str(source), "--out", str(dest), *opts])
+    assert exc.value.code == 2 and not dest.exists()
+    assert "export refused" in capsys.readouterr().err
+
+
+def test_named_speed_export_checks_the_selection_and_keeps_legacy_reports():
+    data = sample()
+    legacy = bench.summary(data)
+    data["args"]["scenario"] = "search"
+    assert bench.summary(data) == legacy
+    data["args"]["scenario"] = "find"
+    with pytest.raises(ValueError):
+        bench.summary(data)
+    data["results"]["find"] = data["results"]["search"]
+    with pytest.raises(ValueError):
+        bench.summary(data)
+
+
+def test_endpoint_replay_always_covers_the_audio_suite():
+    # --replay runs every recording even if --scenario selects one task.
+    path = Path(__file__).resolve().parents[1] / "benchmarks" / "endpoint-baseline.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    expected = bench.summary(data)
+    data["args"]["scenario"] = "click"
+    assert bench.summary(data) == expected
+    del data["results"]["scroll+cough"]
+    with pytest.raises(ValueError):
+        bench.summary(data)
+
+
 def test_live_drops_free_text_and_handles_guards():
     r = RunResult("planner", 1, notes=["placeholder note"], actions=["placeholder command"])
     doc = {"summary": summary([r]), "runs": [asdict(r)]}
@@ -228,6 +272,50 @@ def test_a_negative_trial_does_not_contribute_a_click_clock():
     doc["summary"]["p"]["trials"] += 1
     info = bench.summary(doc)["summary"]
     assert info["passed"] == 3 and info["timed_successes"] == 2 and info["median_ms"] == 11.5
+
+
+@pytest.mark.parametrize("defect", ["missing", "different"])
+def test_click_export_requires_the_same_cases_for_every_provider(tmp_path, capsys, defect):
+    doc = click_group("PRIVATE_A", "no_position_check")
+    other = click_group("PRIVATE_B", "no_position_check")
+    doc["summary"].update(other["summary"])
+    doc["trials"] += other["trials"]
+    doc["trials"][-1].update(status="miss", first_correct=False, first_hit_ms=None)
+    assert bench.summary(doc)["summary"]["failed"] == 1
+
+    # Recounting the surviving trials can hide a missing case from one provider.
+    if defect == "missing":
+        doc["trials"].pop()
+        doc["summary"]["PRIVATE_B"]["trials"] = 1
+    else:
+        doc["trials"][-1]["case_id"] = "PRIVATE_OTHER"
+    src, dest = tmp_path / "click.json", tmp_path / "summary.json"
+    src.write_text(json.dumps(doc), encoding="utf-8")
+    for action in (["--out", str(dest)], ["--match", "a" * 64]):
+        with pytest.raises(SystemExit) as exc:
+            bench.main([str(src), *action])
+        assert exc.value.code == 2
+        assert "PRIVATE" not in capsys.readouterr().err
+        assert not dest.exists()
+
+
+@pytest.mark.parametrize("runs,repeat", [(2, 1), (1, 2), (1, True), (True, 1)])
+def test_legacy_click_export_checks_declared_repeats(runs, repeat):
+    doc = click_group("p", "observed")
+    doc["summary"] = {"p": {"trials": 2}}
+    doc["runs"] = runs
+    doc["trials"][0]["repeat"] = repeat
+    with pytest.raises(ValueError):
+        bench.summary(doc)
+
+
+def test_click_export_without_runs_keeps_valid_trials_but_rejects_boolean_counts():
+    doc = {"schema": "click-v1", "summary": {"p": {"trials": 1}}}
+    doc["trials"] = [dict(provider="p", case_id="a", repeat=2, status="timeout")]
+    assert bench.summary(doc)["summary"]["failed"] == 1
+    doc["summary"]["p"]["trials"] = True
+    with pytest.raises(ValueError):
+        bench.summary(doc)
 
 
 def test_legacy_click_duration_must_be_nonnegative():

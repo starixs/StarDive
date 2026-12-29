@@ -184,7 +184,7 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
     await click(island,"#keyboard");
     assert.equal(await island.inputValue("#prompt"),"Sample 007");
     await click(island,"#stop");
-    await island.waitForFunction(()=>["暂停聆听","按住说话","点麦克风说话"].some(t=>document.querySelector("#caption strong").textContent.includes(t))||document.querySelector("#caption strong").textContent==="");
+    await island.waitForFunction(()=>["暂停聆听","开始说话","点麦克风说话"].some(t=>document.querySelector("#caption strong").textContent.includes(t))||document.querySelector("#caption strong").textContent==="");
     await click(settings,'nav button:first-child');
     await click(settings,'button[data-mode="background"]');
     await island.waitForFunction(()=>document.querySelector("#more").title.includes("后台"));

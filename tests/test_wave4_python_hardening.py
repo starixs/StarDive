@@ -81,12 +81,10 @@ def test_p0_1_macos_windows_audio_gates_and_duplex_feed_enforce_600s_cap(monkeyp
     monkeypatch.setattr(silero_mod, "SileroDetector", _FakeFireRedDetector)
 
     s = _make_local_session(tmp_path)
-    mac_gate = Session._real_make_macos_audio_gate(s, None)
-    win_gate = Session._real_make_windows_audio_gate(s, None)
+    live_gate = Session._real_make_live_audio_gate(s, None)
     expected_samples = 16 * audio_gate.DEFAULT_PRODUCTION_MAX_UTTERANCE_MS
     assert audio_gate.DEFAULT_PRODUCTION_MAX_UTTERANCE_MS == 600_000
-    assert mac_gate.max_samples == expected_samples
-    assert win_gate.max_samples == expected_samples
+    assert live_gate.max_samples == expected_samples
 
     async def run():
         from test_qwen_direct_session import _StubAdapter

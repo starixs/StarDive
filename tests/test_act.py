@@ -9,7 +9,7 @@ from freefall.act.keys import KEY_CODES, MODIFIER_FLAGS, parse_combo
 from freefall.act.mapping import Mapping
 from freefall.act.quartz import RecordingBackend
 from freefall.clock import SessionClock
-from freefall.commands import parse_line
+from freefall.commands import Command, parse_line
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 from brain_host import as_brain_host
@@ -203,6 +203,43 @@ def test_type_chunks_and_scroll_direction():
     sc = plan("scroll 10 10 0 400")[1]
     assert sc.kind == "scroll" and sc.dy < 0  # positive DY = scroll down = negative wheel
     assert plan("scroll 10 10 0 -5")[1].dy == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "units", "chars"),
+    [
+        ("\U0001f600" * 11, [20, 2], [10, 1]),
+        ("a" * 19 + "\U0001f600" + "bb", [19, 4], [19, 3]),
+        ("a" * 15 + "\U0001f600" * 5, [19, 6], [17, 3]),
+        ("e\u0301" * 12, [20, 4], [20, 4]),
+    ],
+)
+def test_type_chunks_count_utf16_units_without_splitting_characters(text, units, chars):
+    evs = plan(f'type "{text}"')
+    assert [len(e.text.encode("utf-16-le")) // 2 for e in evs] == units
+    assert [len(e.text) for e in evs] == chars
+    assert "".join(e.text for e in evs) == text
+
+
+def test_type_chunks_keep_crlf_pair_in_one_event():
+    # WindowsBackend normalizes CRLF per event, so a CRLF split across two
+    # events would post two Returns instead of one.
+    for prefix in ["a" * k for k in range(0, 60)] + [
+        "a" * 17 + "\U0001f600",
+        "a" * 16 + "\U0001f600",
+        "e\u0301" * 9,
+        "\U00020000" * 9,
+    ]:
+        for suffix in ["\r\nb", "\r\n", "\r\n\r\nc", "b\r\nc"]:
+            text = prefix + suffix
+            cmd = Command("type", {"text": text}, f"type {text!r}")
+            evs = [e for e in plan_events(cmd, RETINA, HeldState()) if e.kind == "unicode"]
+            assert all(len(e.text.encode("utf-16-le")) // 2 <= 20 for e in evs), text
+            assert "".join(e.text for e in evs) == text
+            # Per-event Windows CRLF normalization must preserve every newline.
+            normalized = "".join(e.text.replace("\r\n", "\n") for e in evs)
+            assert normalized.count("\n") == text.count("\n"), text
+            assert normalized.count("\r") == text.count("\r") - text.count("\r\n"), text
 
 
 def test_drag_has_down_moves_up():

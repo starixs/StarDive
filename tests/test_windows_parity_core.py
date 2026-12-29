@@ -84,7 +84,7 @@ def test_windows_stardive_defaults_to_semantic_vad_ec_matching_macos(monkeypatch
                 ),
             ),
         )
-        monkeypatch.setattr(s, "_make_windows_audio_gate", lambda _settings: _FakeGate())
+        monkeypatch.setattr(s, "_make_live_audio_gate", lambda _settings: _FakeGate())
         try:
             await s.live_start("raixis-realtime:qwen3.8-omni-flash-realtime", speak=False)
         finally:
@@ -205,7 +205,7 @@ def test_windows_ws_20ms_fastbrain_wires_audio_gate_speaker_lock_and_decouples_w
         monkeypatch.setattr("freefall.stardive.adapters.qwen_realtime.ws_connect", dial)
         monkeypatch.setattr(Config, "api_key", lambda self, vendor: "offline")
         monkeypatch.setattr(
-            "freefall.server.session.Session._make_windows_audio_gate",
+            "freefall.server.session.Session._make_live_audio_gate",
             lambda self, settings: AudioGate(
                 __import__("freefall.audio.silero", fromlist=["SileroDetector"]).SileroDetector(
                     probability=lambda samples: 1.0
@@ -219,6 +219,16 @@ def test_windows_ws_20ms_fastbrain_wires_audio_gate_speaker_lock_and_decouples_w
         b = s.brain(planning=False, live_step=1)
         assert isinstance(b.gate, WireGate)
         assert b.gate.direct is False
+
+        # Advertising seed.direct without input.local_confirm (while confirmations=True) stays non-direct;
+        # pairing seed.direct + input.local_confirm enables direct_live_client + WireGate(direct=True).
+        s.capabilities.add("seed.direct")
+        assert s.direct_live_client is False
+        s.capabilities.add("input.local_confirm")
+        assert s.direct_live_client is True
+        b_direct = s.brain(planning=False, live_step=1)
+        assert isinstance(b_direct.gate, WireGate)
+        assert b_direct.gate.direct is True
 
         await s.live_start(live_spec, speak=False)
         try:
@@ -315,7 +325,7 @@ def test_windows_planner_timeout_is_bounded_and_retryable_before_output(monkeypa
     from freefall.providers.ark import ArkProvider
     from freefall.providers.base import ProviderError, StreamTiming, blip_delay
 
-    monkeypatch.setenv("STARDIVE_DESKTOP_UI", "1")
+    monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
     seen_timeouts = []
 
     class FakeClient:
@@ -344,7 +354,7 @@ def test_windows_planner_timeout_is_bounded_and_retryable_before_output(monkeypa
         return exc.value
 
     err = asyncio.run(call_real_sse())
-    assert seen_timeouts == [_http.WINDOWS_PLANNER_TIMEOUT]
+    assert seen_timeouts == [_http.PLANNER_TIMEOUT]
     assert "internal-upstream-diagnostic-marker" not in str(err)
     assert "internal-upstream-diagnostic-marker" not in repr(err.__cause__)
     assert blip_delay(err) is not None

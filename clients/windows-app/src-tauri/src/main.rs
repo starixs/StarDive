@@ -755,10 +755,12 @@ struct RunningSlotGuard<'a> {
     active_child: &'a ActiveChild,
     control_writer: &'a BridgeControlWriter,
     pid: Option<u32>,
+    held_stdin: Option<ChildStdin>,
 }
 
 impl Drop for RunningSlotGuard<'_> {
     fn drop(&mut self) {
+        drop(self.held_stdin.take());
         if let Some(pid) = self.pid {
             self.control_writer.deactivate_session();
             self.runtime.0.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -782,6 +784,8 @@ fn official_build() -> bool {
     option_env!("STARDIVE_EDITION").is_some_and(|v| v.trim().eq_ignore_ascii_case("official"))
 }
 
+const MAX_LIVE_TEXT_CHARS: usize = 2000;
+
 fn key_operation(op: &str) -> bool {
     matches!(
         op.split_once('_'),
@@ -790,6 +794,41 @@ fn key_operation(op: &str) -> bool {
             "status" | "save" | "verify" | "remove"
         ))
     )
+}
+
+fn is_key_mutation_op(op: &str) -> bool {
+    key_operation(op) && (op.ends_with("_save") || op.ends_with("_remove"))
+}
+
+fn is_destructive_brain_mutation(op: &str) -> bool {
+    matches!(op, "login" | "logout" | "update_apply") || is_key_mutation_op(op)
+}
+
+fn check_bridge_op_allowed(op: &str, exclusive_running: bool, task_executing: bool) -> Result<bool, &'static str> {
+    let destructive = is_destructive_brain_mutation(op);
+    if destructive && (exclusive_running || task_executing) {
+        return Err("请先停止当前任务");
+    }
+    Ok(destructive)
+}
+
+fn validate_live_text_payload(stream: &str, text: &str) -> Result<String, &'static str> {
+    let trimmed = text.trim();
+    if stream.len() != 36 || trimmed.is_empty() || trimmed.chars().count() > MAX_LIVE_TEXT_CHARS {
+        return Err("拒绝请求");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn check_live_input_allowed(activate: bool, exclusive_running: bool) -> Result<(), &'static str> {
+    if activate && exclusive_running {
+        return Err("请先停止当前任务");
+    }
+    Ok(())
+}
+
+fn stop_dispatch_plan(session_active: bool, has_running: bool) -> (bool, bool) {
+    (!session_active, !session_active || has_running)
 }
 
 fn set_window_capture_excluded(window: &WebviewWindow, exclude: bool) -> bool {
@@ -1023,8 +1062,12 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 fn stop(app: &AppHandle) {
     let active = app.state::<session_host::SessionHost>().stop_active();
-    if !active {
+    let has_running = app.state::<Running>().0.lock().is_ok_and(|l| l.is_some());
+    let (run_cancel_local, run_notify_stop) = stop_dispatch_plan(active, has_running);
+    if run_cancel_local {
         cancel_local(app, None);
+    }
+    if run_notify_stop {
         let bg = app.clone();
         let _ = std::thread::Builder::new()
             .name("stardive-stop".into())
@@ -1560,27 +1603,12 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     {
         return Err("未知操作".into());
     }
-    // An automatic account lookup must not occupy the island's task/stop pipe.
-    let memory_op = matches!(op, "memory" | "notes");
-    let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
-    let job = !(read_memory
-        || (key_op && op.ends_with("_status"))
-        || (matches!(op, "voice_profile" | "mic_profile") && req["action"] == "status")
-        || matches!(
-            op,
-            "screens"
-                | "apps"
-                | "whoami"
-                | "asr_model"
-                | "version_info"
-                | "update_check"
-                | "update_download"
-                | "history"
-                | "diagnostic_report"
-                | "feedback_qr"
-                | "feedback_submit"
-                | "funnel"
-        ));
+    // Safe runtime operations (memory, notes, speaker, voice/mic profile, whoami, diagnostics,
+    // history, feedback, catalog checks) do not restart the resident Brain or touch desktop input,
+    // so they never occupy the exclusive `Running` slot and remain available during an open Live session.
+    // Only destructive Brain-restarting mutations (`login`, `logout`, `update_apply`, `<provider>_save/remove`)
+    // claim the exclusive `Running` slot and are blocked while a task is actively executing.
+    let read_memory = op == "memory" && req["action"] == "read";
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
     let use_boot = !matches!(
@@ -1589,8 +1617,15 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     );
     let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?, use_boot)?;
     let mut lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
-    if job && (lock.is_some() || app.state::<session_host::SessionHost>().is_busy()) {
-        return Err("请先停止当前任务".into());
+    let host = app.state::<session_host::SessionHost>();
+    let task_exec = host.is_task_executing();
+    let exclusive_job = check_bridge_op_allowed(op, lock.is_some(), task_exec).map_err(str::to_string)?;
+    if exclusive_job && host.is_busy() {
+        app.state::<NativeMicGate>().open.store(false, Ordering::Release);
+        host.pause_live_audio_for_exclusive_op();
+        if host.is_task_executing() {
+            return Err("请先停止当前任务".into());
+        }
     }
     let mut child = cmd.spawn().map_err(|err| {
         log_bridge_error("bridge_spawn", Some(op), err.raw_os_error(), None);
@@ -1618,7 +1653,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     let active_child = app.state::<ActiveChild>();
     let control_writer = app.state::<BridgeControlWriter>();
     let child_pid = child.id();
-    let _running_guard = if job {
+    let _running_guard = if exclusive_job {
         *lock = Some(pipe);
         active_child.set(child_pid);
         control_writer.activate_session(&app);
@@ -1627,14 +1662,16 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             active_child: &active_child,
             control_writer: &control_writer,
             pid: Some(child_pid),
+            held_stdin: None,
         }
     } else {
-        drop(pipe);
+        // Hold stdin open until child.wait() finishes so bridge watch_shutdown() never sees early EOF.
         RunningSlotGuard {
             runtime: &runtime,
             active_child: &active_child,
             control_writer: &control_writer,
             pid: None,
+            held_stdin: Some(pipe),
         }
     };
     drop(lock);
@@ -1688,7 +1725,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     let status = child.wait().ok().and_then(|s| s.code());
     // Clear the tracked child PID immediately after wait() reaps it so a recycled
     // OS PID can never be targeted while writing logs or journal rows below.
-    if job {
+    if exclusive_job {
         active_child.clear_if(child_pid);
     }
     if status != Some(0) || result.is_err() {
@@ -1723,7 +1760,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         app.state::<session_host::SessionHost>().disconnect();
         app.state::<brain_manager::BrainManager>().stop_resident();
     }
-    if key_op && job && result.is_ok() {
+    if is_key_mutation_op(op) && result.is_ok() {
         app.state::<session_host::SessionHost>().disconnect();
         app.state::<brain_manager::BrainManager>().stop_resident();
     }
@@ -1805,6 +1842,8 @@ async fn live_audio(
     if window.label() != "island" || stream.len() != 36 {
         return Err("拒绝请求".into());
     }
+    let exclusive_running = app.state::<Running>().0.lock().is_ok_and(|l| l.is_some());
+    check_live_input_allowed(active, exclusive_running).map_err(str::to_string)?;
     let by_idle = by_idle_silence.or(idle).unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<session_host::SessionHost>();
@@ -1825,16 +1864,12 @@ fn live_playback(app: AppHandle, window: WebviewWindow, stream: String, enabled:
 
 #[tauri::command]
 async fn live_text(app: AppHandle, window: WebviewWindow, stream: String, text: String) -> Result<(), String> {
-    let trimmed = text.trim();
-    if window.label() != "island"
-        || !island::is_hwnd_visible(&window)
-        || stream.len() != 36
-        || trimmed.is_empty()
-        || trimmed.chars().count() > 200
-    {
+    if window.label() != "island" || !island::is_hwnd_visible(&window) {
         return Err("拒绝请求".into());
     }
-    let payload = trimmed.to_string();
+    let payload = validate_live_text_payload(&stream, &text).map_err(str::to_string)?;
+    let exclusive_running = app.state::<Running>().0.lock().is_ok_and(|l| l.is_some());
+    check_live_input_allowed(true, exclusive_running).map_err(str::to_string)?;
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<session_host::SessionHost>();
         host.send_live_text(stream, payload)
@@ -2853,5 +2888,86 @@ mod shell_tests {
             );
         }
         assert!(ensure_upgrade_version(env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_VERSION")).is_err());
+    }
+
+    #[test]
+    fn bridge_op_policy_allows_non_restart_ops_during_live_and_guards_destructive_mutations() {
+        for op in [
+            "screens",
+            "apps",
+            "memory",
+            "notes",
+            "speaker",
+            "voice_profile",
+            "mic_profile",
+            "whoami",
+            "recharge",
+            "asr_model",
+            "version_info",
+            "update_check",
+            "update_download",
+            "history",
+            "diagnostic_report",
+            "feedback_qr",
+            "feedback_submit",
+            "funnel",
+            "ark_status",
+            "ark_verify",
+            "openai-compatible_status",
+            "openai-compatible_verify",
+        ] {
+            assert!(!is_destructive_brain_mutation(op), "safe op: {op}");
+            assert_eq!(check_bridge_op_allowed(op, false, false), Ok(false));
+            assert_eq!(check_bridge_op_allowed(op, false, true), Ok(false));
+            assert_eq!(check_bridge_op_allowed(op, true, true), Ok(false));
+        }
+
+        let blocked = Err("请先停止当前任务");
+        for op in [
+            "login",
+            "logout",
+            "update_apply",
+            "ark_save",
+            "ark_remove",
+            "openai_save",
+            "openai-compatible_remove",
+        ] {
+            assert!(is_destructive_brain_mutation(op), "destructive op: {op}");
+            assert_eq!(check_bridge_op_allowed(op, false, false), Ok(true));
+            assert_eq!(check_bridge_op_allowed(op, false, true), blocked);
+            assert_eq!(check_bridge_op_allowed(op, true, false), blocked);
+        }
+    }
+
+    #[test]
+    fn live_text_validation_accepts_up_to_2000_chars() {
+        let stream = "12345678-1234-1234-1234-1234567890ab";
+        let trimmed = validate_live_text_payload(stream, "  继续执行  ");
+        assert_eq!(trimmed.as_deref(), Ok("继续执行"));
+        let cjk_500 = "好".repeat(500);
+        assert_eq!(validate_live_text_payload(stream, &cjk_500), Ok(cjk_500));
+        let cjk_2000 = "长".repeat(2000);
+        assert_eq!(validate_live_text_payload(stream, &cjk_2000), Ok(cjk_2000));
+        let cjk_2001 = "超".repeat(2001);
+        assert_eq!(validate_live_text_payload(stream, &cjk_2001), Err("拒绝请求"));
+        assert_eq!(validate_live_text_payload(stream, "   "), Err("拒绝请求"));
+        assert_eq!(validate_live_text_payload("short-stream", "你好"), Err("拒绝请求"));
+    }
+
+    #[test]
+    fn live_input_and_stop_plan_respect_exclusive_running_jobs() {
+        assert_eq!(check_live_input_allowed(true, false), Ok(()));
+        assert_eq!(check_live_input_allowed(false, false), Ok(()));
+        // Muting (`activate == false`) remains permitted even during an exclusive Running job.
+        assert_eq!(check_live_input_allowed(false, true), Ok(()));
+        // Unmuting or sending live_text (`activate == true`) is blocked while Running is occupied.
+        assert_eq!(check_live_input_allowed(true, true), Err("请先停止当前任务"));
+
+        // stop() runs cancel_local only when no SessionHost run is active, while notify_stop
+        // fires whenever SessionHost is inactive OR an exclusive Running bridge child is active.
+        assert_eq!(stop_dispatch_plan(false, false), (true, true));
+        assert_eq!(stop_dispatch_plan(false, true), (true, true));
+        assert_eq!(stop_dispatch_plan(true, false), (false, false));
+        assert_eq!(stop_dispatch_plan(true, true), (false, true));
     }
 }
