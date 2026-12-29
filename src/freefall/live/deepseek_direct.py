@@ -66,6 +66,12 @@ class DeepSeekDirectBackend:
         self._speaking = False
         self._quiet_s = 0.0
         self._task: asyncio.Task | None = None
+        self._current: asyncio.Task | None = None
+        self._current_kind = ""
+        self._generation = 0
+        # Queue items are (kind, generation, coro). Kinds: "user" chat
+        # generation (barge-in cancellable), "voice" ASR (protected: speech
+        # must not be dropped), "tool" continuation (serialized, protected).
         self._queue: asyncio.Queue = asyncio.Queue()
         self._pending_tool_calls: set[str] = set()
         self._closed = False
@@ -78,7 +84,9 @@ class DeepSeekDirectBackend:
     async def close(self) -> None:
         self._closed = True
         while not self._queue.empty():
-            self._queue.get_nowait().close()
+            self._queue.get_nowait()[2].close()
+        if self._current and not self._current.done():
+            self._current.cancel()
         if self._task and not self._task.done():
             self._task.cancel()
         await self.q.put(LiveEvent("closed"))
@@ -135,11 +143,16 @@ class DeepSeekDirectBackend:
         self._speaking = False
         self._quiet_s = 0.0
         await self.q.put(LiveEvent("activity", active=False))
-        self._spawn(self._voice_turn(pcm, rate))
+        # The utterance itself is the barge-in: stale reply generation is
+        # superseded now, but the ASR turn is protected until the
+        # transcript lands, so speech is never dropped.
+        self._barge_in()
+        self._spawn("voice", self._voice_turn(pcm, rate))
 
     async def send_text(self, text: str) -> None:
         if text.strip():
-            self._spawn(self._chat_turn(text.strip()))
+            self._barge_in()
+            self._spawn("user", self._chat_turn(text.strip()))
 
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         self._history.append(
@@ -149,23 +162,49 @@ class DeepSeekDirectBackend:
         # Parallel tool_calls: the API rejects a continuation until every
         # tool result is in history, so wait for the full set.
         if not self._pending_tool_calls:
-            self._spawn(self._chat_turn(None))
+            self._spawn("tool", self._chat_turn(None))
 
-    def _spawn(self, coro) -> None:
-        # Serialize turns instead of cancelling: a tool result arriving
-        # mid-utterance must not drop the user's speech (and vice versa).
-        self._queue.put_nowait(coro)
+    def _barge_in(self) -> None:
+        # New user input supersedes queued and in-flight reply generation.
+        # ASR ("voice") and tool-result continuation ("tool") are not
+        # cancelled: speech must not be dropped, and tool history must be
+        # continued in order. Their turns stay serialized in the queue.
+        self._generation += 1
+        kept = []
+        while not self._queue.empty():
+            kind, generation, coro = self._queue.get_nowait()
+            if kind == "user":
+                coro.close()  # stale queued reply: never generated
+            else:
+                kept.append((kind, generation, coro))
+        for item in kept:
+            self._queue.put_nowait(item)
+        if self._current_kind == "user" and self._current and not self._current.done():
+            self._current.cancel()
+
+    def _spawn(self, kind: str, coro) -> None:
+        self._queue.put_nowait((kind, self._generation, coro))
         if self._task is None or self._task.done():
             self._task = asyncio.get_running_loop().create_task(self._worker())
 
     async def _worker(self) -> None:
         while not self._queue.empty():
-            coro = self._queue.get_nowait()
-            try:
-                await coro
-            except asyncio.CancelledError:
+            kind, generation, coro = self._queue.get_nowait()
+            if kind == "user" and generation < self._generation:
                 coro.close()
-                raise
+                continue
+            self._current_kind = kind
+            self._current = asyncio.get_running_loop().create_task(coro)
+            try:
+                await self._current
+            except asyncio.CancelledError:
+                if self._closed:
+                    raise
+                # Barge-in cancelled a stale reply generation; the new
+                # user turn is already queued behind it. Keep working.
+            finally:
+                self._current = None
+                self._current_kind = ""
 
     # ---------------------------------------------------------------- turns
     def _client(self) -> httpx.AsyncClient:
@@ -194,7 +233,11 @@ class DeepSeekDirectBackend:
             await self.q.put(LiveEvent("error", text="DeepSeek ASR returned an empty transcript"))
             return
         await self.q.put(LiveEvent("transcript_in", text=transcript, final=True))
-        await self._chat_turn(transcript)
+        # Enqueue as a normal user turn at the current generation: it was
+        # already the barge-in at flush time, and input that arrived while
+        # ASR ran stays ahead of it instead of being superseded by speech
+        # that started earlier. The transcript itself is never dropped.
+        self._spawn("user", self._chat_turn(transcript))
 
     async def _chat_turn(self, user_text: str | None) -> None:
         history_before = len(self._history)

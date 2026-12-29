@@ -322,3 +322,90 @@ def test_base_url_with_v1_does_not_double_v1_for_asr():
     paths = [c.url.path for c in calls]
     assert "/v1/tools/asr" in paths
     assert not any("/v1/v1/" in p for p in paths)
+
+
+def _slow_chat_handler(calls, *, delay=0.6, transcript="算了取消第一条"):
+    """Chat replies echo the last user text after `delay`; ASR is instant."""
+    async def handle(request):
+        calls.append(request)
+        if request.url.path.endswith("/v1/tools/asr"):
+            return httpx.Response(200, json={"text": transcript})
+        payload = json.loads(request.content)
+        texts = [
+            part["text"]
+            for m in payload["messages"] if m["role"] == "user"
+            for part in (m["content"] if isinstance(m["content"], list) else [{"text": m["content"]}])
+            if part.get("type", "text") == "text"
+        ]
+        await asyncio.sleep(delay)
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": f"回复:{texts[-1] if texts else '工具续聊'}"}}],
+            "usage": {},
+        })
+    return handle
+
+
+def test_new_text_barges_in_and_cancels_stale_reply():
+    """Regression (#849 retest): FIFO queue made barge-in wait for the old
+    reply. New user input must cancel the in-flight chat request; the stale
+    reply is never emitted and the new turn does not queue behind it."""
+    calls = []
+    backend = DeepSeekDirectBackend("deepseek-flash", api_key="test-key",
+        transport=httpx.MockTransport(_slow_chat_handler(calls)), silence_ms=100)
+    async def run():
+        await backend.connect("system", [])
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        await backend.send_text("第一条指令")
+        await asyncio.sleep(0.1)
+        await backend.send_text("算了取消第一条")
+        events = await _collect(backend, 3, timeout=3)  # transcript_out+usage+turn_complete
+        elapsed = loop.time() - t0
+        await backend.close()
+        return events, elapsed
+    events, elapsed = asyncio.run(run())
+    outs = [e.text for e in events if e.kind == "transcript_out"]
+    assert outs == ["回复:算了取消第一条"], f"stale reply emitted: {outs}"
+    # Two 0.6 s generations serialized would take >=1.2 s; barge-in ~0.7 s.
+    assert elapsed < 1.05, f"new turn queued behind stale reply ({elapsed:.2f}s)"
+    assert len(calls) == 2
+
+
+def test_voice_barge_in_keeps_asr_and_cancels_stale_reply():
+    """Speaking over a generating reply: ASR result is kept (transcript_in)
+    and its chat turn cancels the stale generation instead of queueing."""
+    calls = []
+    backend = DeepSeekDirectBackend("deepseek-flash", api_key="test-key",
+        transport=httpx.MockTransport(_slow_chat_handler(calls)), silence_ms=100)
+    async def run():
+        await backend.connect("system", [])
+        await backend.send_text("第一条指令")
+        await asyncio.sleep(0.1)
+        await backend.send_audio(_pcm(0.2), 16000)
+        await backend.send_audio(_silence(0.2), 16000)
+        events = await _collect(backend, 6, timeout=3)
+        await backend.close()
+        return events
+    events = asyncio.run(run())
+    assert any(e.kind == "transcript_in" and e.text == "算了取消第一条" for e in events)
+    outs = [e.text for e in events if e.kind == "transcript_out"]
+    assert outs == ["回复:算了取消第一条"], f"stale reply emitted: {outs}"
+
+
+def test_tool_continuation_stays_serialized_not_barged():
+    """Tool-result continuation is protected: user text arriving while it
+    generates queues behind it (history order), it is not cancelled."""
+    calls = []
+    backend = DeepSeekDirectBackend("deepseek-flash", api_key="test-key",
+        transport=httpx.MockTransport(_slow_chat_handler(calls, delay=0.3)), silence_ms=100)
+    async def run():
+        await backend.connect("system", [])
+        await backend.send_tool_result("call_1", "act", {"ok": True})
+        await asyncio.sleep(0.05)
+        await backend.send_text("下一条")
+        events = await _collect(backend, 6, timeout=3)
+        await backend.close()
+        return events
+    events = asyncio.run(run())
+    outs = [e.text for e in events if e.kind == "transcript_out"]
+    assert outs == ["回复:工具续聊", "回复:下一条"], outs
