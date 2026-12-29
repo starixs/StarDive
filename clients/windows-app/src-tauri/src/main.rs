@@ -11,15 +11,22 @@ mod live_mic;
 mod session_host;
 mod session_lock;
 mod storage;
+mod update_cleanup;
 mod voice_shortcut;
 
 use freefall_windows::draw as native_draw;
+use freefall_windows::spawn_breakaway_with;
 use freefall_windows::win::audio as native_audio;
 use freefall_windows::win::overlay as native_overlay;
+#[cfg(test)]
+use freefall_windows::{CREATE_BREAKAWAY_FROM_JOB, ERROR_ACCESS_DENIED};
+use update_cleanup::ensure_upgrade_version;
+#[cfg(test)]
+use update_cleanup::parse_semver3;
 
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Write},
     os::windows::io::AsRawHandle,
     os::windows::process::CommandExt,
@@ -29,7 +36,11 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
+use tauri::{
+    AppHandle, Emitter, Manager, WebviewWindow,
+    menu::{Menu, MenuBuilder, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 #[derive(Default)]
@@ -39,6 +50,428 @@ struct Running(Mutex<Option<ChildStdin>>);
 // Like the session host, this flag lives for one application process only.
 #[derive(Default)]
 struct IslandActivity(AtomicBool);
+
+const TRAY_ID: &str = "stardive-tray";
+static PROGRAMMATIC_ISLAND_MOVE: AtomicBool = AtomicBool::new(false);
+static PROGRAMMATIC_PINNED_MOVE: AtomicBool = AtomicBool::new(false);
+static LAST_ISLAND_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+static ISLAND_POS_SAVE_PENDING: AtomicBool = AtomicBool::new(false);
+static MAIN_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static START_MONO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn current_tid() -> u32 {
+    // SAFETY: read-only Win32 thread ID query.
+    unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+fn mono_ms() -> u64 {
+    START_MONO.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TrayState {
+    lang: String,
+    live: bool,
+    muted: bool,
+    busy: bool,
+    paused_unified: bool,
+    update_available: bool,
+    tooltip: String,
+}
+
+impl Default for TrayState {
+    fn default() -> Self {
+        Self {
+            lang: "zh-Hans".into(),
+            live: false,
+            muted: false,
+            busy: false,
+            paused_unified: false,
+            update_available: false,
+            tooltip: "StarDive".into(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TrayStore(Mutex<TrayState>);
+
+#[derive(Default)]
+struct IslandPositions(Mutex<HashMap<String, [i32; 2]>>);
+
+#[derive(Default)]
+struct PinnedDragPos(Mutex<Option<(i32, i32)>>);
+
+pub(crate) fn set_pinned_pos_programmatic(pinned: &WebviewWindow, x: i32, y: i32) {
+    PROGRAMMATIC_PINNED_MOVE.store(true, Ordering::Release);
+    let _ = island::set_pos_no_activate(pinned, x, y);
+    PROGRAMMATIC_PINNED_MOVE.store(false, Ordering::Release);
+}
+
+fn set_pinned_bounds_programmatic(pinned: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
+    PROGRAMMATIC_PINNED_MOVE.store(true, Ordering::Release);
+    let _ = island::set_bounds_no_activate(pinned, x, y, w, h);
+    PROGRAMMATIC_PINNED_MOVE.store(false, Ordering::Release);
+}
+
+fn schedule_save_island_positions(app: &AppHandle) {
+    if ISLAND_POS_SAVE_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let handle = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("stardive-save-island-pos".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            ISLAND_POS_SAVE_PENDING.store(false, Ordering::Release);
+            if let Ok(map) = handle.state::<IslandPositions>().0.lock() {
+                save_island_positions(&map);
+            }
+        });
+}
+
+fn monitor_containing_point(window: &tauri::Window, x: i32, y: i32) -> Option<tauri::Monitor> {
+    if let Ok(monitors) = window.available_monitors() {
+        for m in monitors {
+            let pos = m.position();
+            let size = m.size();
+            if x >= pos.x && x < pos.x + size.width as i32 && y >= pos.y && y < pos.y + size.height as i32 {
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+fn island_positions_path() -> Option<PathBuf> {
+    service_home_dir().map(|home| home.join(".stardive").join("island-pos.json"))
+}
+
+fn load_island_positions() -> HashMap<String, [i32; 2]> {
+    let Some(path) = island_positions_path() else {
+        return HashMap::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_island_positions(map: &HashMap<String, [i32; 2]>) {
+    let Some(path) = island_positions_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(map) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn monitor_key(m: &tauri::Monitor) -> String {
+    let area = m.work_area();
+    format!(
+        "{}:{}:{}:{}",
+        area.position.x, area.position.y, area.size.width, area.size.height
+    )
+}
+
+fn default_island_pos(m: &tauri::Monitor, width: i32) -> (i32, i32) {
+    let area = m.work_area();
+    let x = area.position.x + (area.size.width as i32 - width) / 2;
+    let y = area.position.y + (5.0 * m.scale_factor()).round() as i32;
+    (x, y)
+}
+
+fn clamp_island_pos(m: &tauri::Monitor, x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+    let area = m.work_area();
+    let min_x = area.position.x;
+    let max_x = (area.position.x + area.size.width as i32 - width).max(min_x);
+    let min_y = area.position.y;
+    let max_y = (area.position.y + area.size.height as i32 - height).max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+fn monitor_at_cursor(island: &WebviewWindow) -> Option<tauri::Monitor> {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let mut pt = POINT::default();
+    // SAFETY: read-only cursor position query.
+    let has_pt = unsafe { GetCursorPos(&mut pt).is_ok() };
+    if has_pt && let Ok(monitors) = island.available_monitors() {
+        for m in monitors {
+            let pos = m.position();
+            let size = m.size();
+            if pt.x >= pos.x && pt.x < pos.x + size.width as i32 && pt.y >= pos.y && pt.y < pos.y + size.height as i32 {
+                return Some(m);
+            }
+        }
+    }
+    island
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| island.primary_monitor().ok().flatten())
+}
+
+fn place_island_on_monitor(app: &AppHandle, island: &WebviewWindow, monitor: &tauri::Monitor, use_saved: bool) {
+    let Ok(size) = island.outer_size() else { return };
+    let (w, h) = (size.width as i32, size.height as i32);
+    let key = monitor_key(monitor);
+    let saved = if use_saved {
+        app.state::<IslandPositions>()
+            .0
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&key).copied())
+    } else {
+        None
+    };
+    let (raw_x, raw_y) = saved
+        .map(|[x, y]| (x, y))
+        .unwrap_or_else(|| default_island_pos(monitor, w));
+    let (x, y) = clamp_island_pos(monitor, raw_x, raw_y, w, h);
+    PROGRAMMATIC_ISLAND_MOVE.store(true, Ordering::Release);
+    let _ = island::set_pos_no_activate(island, x, y);
+    PROGRAMMATIC_ISLAND_MOVE.store(false, Ordering::Release);
+    let _ = app.emit_to("island", "island-moved", json!({"custom": saved.is_some()}));
+    let _ = answer::position(app);
+}
+
+fn wake_island_on_ui_thread(app: &AppHandle, emit_wake: bool) {
+    let Some(island) = app.get_webview_window("island") else {
+        return;
+    };
+    LAST_ISLAND_WAKE_MS.store(mono_ms(), Ordering::Release);
+    let was_visible = island::is_hwnd_visible(&island);
+    if !was_visible {
+        if let Some(m) = monitor_at_cursor(&island) {
+            place_island_on_monitor(app, &island, &m, true);
+        }
+        let _ = island::show_no_activate(&island);
+    }
+    if emit_wake {
+        let _ = app.emit_to("island", "island-wake", ());
+    }
+}
+
+pub(crate) fn wake_island_no_activate(app: &AppHandle, emit_wake: bool) {
+    let main_tid = MAIN_THREAD_ID.load(Ordering::Acquire);
+    if main_tid == 0 || current_tid() == main_tid {
+        wake_island_on_ui_thread(app, emit_wake);
+        return;
+    }
+    // Off-thread caller (e.g. WH_KEYBOARD_LL shortcut dispatch or SessionHost worker):
+    // marshal synchronously onto the main UI thread so the HWND is guaranteed visible
+    // before `voice-toggle` / `request("live")` executes.
+    let app_clone = app.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    if app
+        .run_on_main_thread(move || {
+            wake_island_on_ui_thread(&app_clone, emit_wake);
+            let _ = tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = rx.recv_timeout(Duration::from_millis(250));
+    } else {
+        wake_island_on_ui_thread(app, emit_wake);
+    }
+}
+
+fn hide_island_window(app: &AppHandle, force: bool) {
+    if !force {
+        // Guard against stale 140 ms fade-out hide IPCs racing a fresh wake/voice-toggle
+        // or hiding an active listening/busy/confirming session.
+        if mono_ms().saturating_sub(LAST_ISLAND_WAKE_MS.load(Ordering::Acquire)) < 400 {
+            return;
+        }
+        if app
+            .state::<TrayStore>()
+            .0
+            .lock()
+            .is_ok_and(|t| (t.live && !t.muted) || t.busy)
+        {
+            return;
+        }
+        if app.state::<IslandActivity>().0.load(Ordering::Acquire) || app.state::<session_host::SessionHost>().is_busy()
+        {
+            return;
+        }
+    }
+    answer::clear_and_hide(app);
+    let Some(island) = app.get_webview_window("island") else {
+        return;
+    };
+    island::set_no_activate(&island, true);
+    let _ = island::set_click_through(&island, true);
+    island::hide_no_activate(&island);
+    app.state::<island::FocusTracker>().restore_external_focus(None);
+}
+
+pub(crate) fn reposition_pinned_default(app: &AppHandle) {
+    let Some(pinned) = app.get_webview_window("pinned") else {
+        return;
+    };
+    if !island::is_hwnd_visible(&pinned) {
+        return;
+    }
+    if let Some((ux, uy)) = app.state::<PinnedDragPos>().0.lock().ok().and_then(|slot| *slot) {
+        set_pinned_pos_programmatic(&pinned, ux, uy);
+        return;
+    }
+    let monitor = app
+        .get_webview_window("island")
+        .and_then(|i| i.current_monitor().ok().flatten())
+        .or_else(|| pinned.primary_monitor().ok().flatten());
+    let Some(m) = monitor else { return };
+    let area = m.work_area();
+    let scale = m.scale_factor();
+    let width_px = pinned
+        .outer_size()
+        .map(|s| s.width as i32)
+        .unwrap_or_else(|_| (304.0 * scale).round() as i32);
+    let margin_x = (16.0 * scale).round() as i32;
+    let margin_y = (14.0 * scale).round() as i32;
+    set_pinned_pos_programmatic(
+        &pinned,
+        (area.position.x + area.size.width as i32 - width_px - margin_x).max(area.position.x),
+        area.position.y + margin_y,
+    );
+}
+
+fn reset_island_position(app: &AppHandle) {
+    let Some(island) = app.get_webview_window("island") else {
+        return;
+    };
+    let Some(m) = island
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| island.primary_monitor().ok().flatten())
+    else {
+        return;
+    };
+    let key = monitor_key(&m);
+    if let Ok(mut map) = app.state::<IslandPositions>().0.lock() {
+        map.remove(&key);
+        save_island_positions(&map);
+    }
+    place_island_on_monitor(app, &island, &m, false);
+}
+
+fn build_tray_menu(app: &AppHandle, state: &TrayState) -> tauri::Result<Menu<tauri::Wry>> {
+    let en = state.lang == "en";
+    let t = |zh: &'static str, en_s: &'static str| if en { en_s } else { zh };
+    let title = MenuItem::with_id(app, "tray-title", "StarDive", false, None::<&str>)?;
+    let history = MenuItem::with_id(app, "history", t("任务记录", "History"), true, None::<&str>)?;
+    let wake = MenuItem::with_id(
+        app,
+        "wake-island",
+        t("唤起 Agent Island", "Show Agent Island"),
+        true,
+        None::<&str>,
+    )?;
+    let mut builder = MenuBuilder::new(app)
+        .item(&title)
+        .separator()
+        .item(&history)
+        .item(&wake);
+    if state.live && !state.muted {
+        let mute = MenuItem::with_id(
+            app,
+            "tray-toggle-voice",
+            t("静音麦克风", "Mute microphone"),
+            true,
+            None::<&str>,
+        )?;
+        builder = builder.item(&mute);
+    } else if (state.live && state.muted) || state.paused_unified {
+        let unmute = MenuItem::with_id(
+            app,
+            "tray-toggle-voice",
+            t("取消静音", "Unmute microphone"),
+            true,
+            None::<&str>,
+        )?;
+        builder = builder.item(&unmute);
+    }
+    if state.busy {
+        let stop_id = if state.live { "stop-task-only" } else { "stop" };
+        let stop_item = MenuItem::with_id(app, stop_id, t("停止任务", "Stop Task"), true, None::<&str>)?;
+        builder = builder.item(&stop_item);
+    }
+    let update = MenuItem::with_id(
+        app,
+        "check-update",
+        if state.update_available {
+            t("查看更新…", "View Update…")
+        } else {
+            t("检查更新…", "Check for Updates…")
+        },
+        true,
+        None::<&str>,
+    )?;
+    let guide = MenuItem::with_id(app, "guide", t("使用指南…", "Quick Guide…"), true, None::<&str>)?;
+    let feedback = MenuItem::with_id(app, "feedback", t("反馈与报障…", "Send Feedback…"), true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", t("设置…", "Settings…"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", t("退出 StarDive", "Quit StarDive"), true, None::<&str>)?;
+    builder
+        .item(&update)
+        .separator()
+        .item(&guide)
+        .item(&feedback)
+        .item(&settings)
+        .item(&quit)
+        .build()
+}
+
+#[tauri::command]
+fn sync_tray_state(app: AppHandle, window: WebviewWindow, state: Value) -> Result<(), String> {
+    if !matches!(window.label(), "island" | "main") {
+        return Err("拒绝请求".into());
+    }
+    let next = TrayState {
+        lang: if state["lang"].as_str() == Some("en") {
+            "en".into()
+        } else {
+            "zh-Hans".into()
+        },
+        live: state["live"].as_bool().unwrap_or(false),
+        muted: state["muted"].as_bool().unwrap_or(false),
+        busy: state["busy"].as_bool().unwrap_or(false),
+        paused_unified: state["pausedUnified"].as_bool().unwrap_or(false),
+        update_available: state["updateAvailable"].as_bool().unwrap_or(false),
+        tooltip: state["tooltip"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("StarDive")
+            .into(),
+    };
+    {
+        let store = app.state::<TrayStore>();
+        let mut guard = store.0.lock().map_err(|_| "托盘不可用")?;
+        if *guard == next {
+            return Ok(());
+        }
+        *guard = next.clone();
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        if let Ok(menu) = build_tray_menu(&app, &next) {
+            let _ = tray.set_menu(Some(menu));
+        }
+        let _ = tray.set_tooltip(Some(&next.tooltip));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn copy_clipboard_text(window: WebviewWindow, text: String) -> Result<(), String> {
+    if !matches!(window.label(), "island" | "main") || text.len() > 131_072 {
+        return Err("拒绝请求".into());
+    }
+    answer::copy_text(&window, &text)
+}
 
 #[tauri::command]
 fn island_activity(app: AppHandle, window: WebviewWindow, active: Option<bool>) -> Result<bool, String> {
@@ -373,7 +806,7 @@ fn set_window_capture_excluded(window: &WebviewWindow, exclude: bool) -> bool {
 
 // 设置页和悬浮窗都可能在 setup 注册原生浮层前发来偏好。
 #[derive(Default)]
-struct OverlayVisibility(AtomicBool);
+pub(crate) struct OverlayVisibility(pub(crate) AtomicBool);
 
 fn apply_overlay_visibility(app: &AppHandle, visible_to_model: bool) {
     app.state::<OverlayVisibility>()
@@ -391,7 +824,9 @@ fn sync_overlay_visibility(app: &AppHandle) -> bool {
     };
     let exclude = !app.state::<OverlayVisibility>().0.load(Ordering::Acquire);
     let mut ok = true;
-    if let Some(main) = app.get_webview_window("main") {
+    if let Some(main) = app.get_webview_window("main")
+        && island::is_hwnd_visible(&main)
+    {
         ok &= set_window_capture_excluded(&main, false);
     }
     if let Some(island) = app.get_webview_window("island") {
@@ -431,6 +866,14 @@ fn set_voice_shortcut(window: WebviewWindow, spec: String) -> Result<String, Str
 }
 
 #[tauri::command]
+fn set_task_shortcut(window: WebviewWindow, spec: String) -> Result<String, String> {
+    if !matches!(window.label(), "main" | "island") {
+        return Err("拒绝请求".into());
+    }
+    voice_shortcut::set_task_binding(&spec)
+}
+
+#[tauri::command]
 fn set_voice_shortcut_suspended(window: WebviewWindow, suspended: bool) -> Result<(), String> {
     if window.label() != "main" {
         return Err("拒绝请求".into());
@@ -442,11 +885,17 @@ fn set_voice_shortcut_suspended(window: WebviewWindow, suspended: bool) -> Resul
 fn show(app: &AppHandle, label: &str) {
     app.state::<island::FocusTracker>().observe_foreground();
     if let Some(window) = app.get_webview_window(label) {
+        log_bridge_note("INFO", "win_show", Some(label), None, None);
+        if label == "main" {
+            island::show_main_window(&window);
+            return;
+        }
         if label == "island" {
             island::set_no_activate(&window, false);
         }
         let _ = window.unminimize();
         let _ = window.show();
+        island::wake_webview(&window);
         let _ = window.set_focus();
     }
 }
@@ -456,8 +905,8 @@ fn bring_main_to_front_after_login(app: &AppHandle) {
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(window) = app_ui.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.show();
+            log_bridge_note("INFO", "win_show", Some("main_login"), None, None);
+            island::show_main_window(&window);
             // Briefly pulse topmost so Windows foreground lock cannot leave the app behind the browser.
             let _ = window.set_always_on_top(true);
             let _ = window.set_focus();
@@ -469,26 +918,10 @@ fn bring_main_to_front_after_login(app: &AppHandle) {
 static BRIDGE_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 fn service_home_dir() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("StarDiveIslandTest007")
-            .join("Service"),
-    )
+    brain_manager::default_service_home_dir()
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-const ERROR_ACCESS_DENIED: i32 = 5;
-
-fn spawn_breakaway_with<T, F>(base_flags: u32, mut attempt: F) -> std::io::Result<T>
-where
-    F: FnMut(u32) -> std::io::Result<T>,
-{
-    match attempt(base_flags | CREATE_BREAKAWAY_FROM_JOB) {
-        Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED) => attempt(base_flags),
-        other => other,
-    }
-}
 
 fn spawn_breakaway(cmd: &mut Command, base_flags: u32) -> std::io::Result<Child> {
     spawn_breakaway_with(base_flags, |flags| cmd.creation_flags(flags).spawn())
@@ -667,11 +1100,25 @@ fn begin_quit(app: &AppHandle) {
 fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
     match action {
         "stop" => stop(&app),
+        "stop-task-only" => {
+            let _ = app.state::<session_host::SessionHost>().stop_task_only();
+            let _ = app.emit_to("island", "task-stop", ());
+        }
         "cancel-login" => notify(&app, json!({"cancel_login":true})),
-        "settings" => show(&app, "main"),
-        "general-settings" | "privacy-settings" => {
+        "settings" => {
+            show(&app, "main");
+            let _ = app.emit_to("main", "open-settings", ());
+        }
+        "general-settings" | "privacy-settings" | "account-settings" | "login-account" | "refresh-account" => {
             show(&app, "main");
             let _ = app.emit_to("main", action, ());
+        }
+        "guide" => {
+            show(&app, "main");
+            let _ = app.emit_to("main", "open-guide", ());
+        }
+        "copy-diagnostic" => {
+            let _ = app.emit_to("main", "copy-diagnostic", ());
         }
         "feedback" => {
             show(&app, "main");
@@ -694,14 +1141,34 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
             island::show_no_activate(&island)?;
             app.emit_to("island", "setup-complete", ()).map_err(|e| e.to_string())?;
         }
+        "wake-island" => {
+            wake_island_no_activate(&app, true);
+        }
+        "invoke-island" => {
+            wake_island_no_activate(&app, true);
+            let _ = app.emit_to("island", "island-invoke", ());
+        }
+        "hide-island" => {
+            hide_island_window(&app, false);
+        }
+        "reset-island-position" => {
+            reset_island_position(&app);
+        }
+        "tray-toggle-voice" => {
+            wake_island_no_activate(&app, true);
+            let _ = app.emit_to("island", "voice-toggle", ());
+        }
         "input" => {
-            show(&app, "island");
+            // Wake without stealing focus; app.js openInput() calls island_focus(true)
+            // only if typing is actually permitted (no active approval/recording/working).
+            wake_island_no_activate(&app, true);
             let _ = app.emit_to("island", "input", ());
         }
         "hide" => {
+            voice_shortcut::set_suspended(false);
             let _ = app.emit_to("main", "cancel-recording", ());
             if let Some(main_win) = app.get_webview_window("main") {
-                let _ = main_win.hide();
+                island::hide_main_window(&main_win);
             }
             app.state::<island::FocusTracker>().restore_external_focus(None);
         }
@@ -734,11 +1201,19 @@ fn panel(app: AppHandle, window: WebviewWindow, action: &str) -> Result<(), Stri
 
 #[tauri::command]
 fn confirm_reply(app: AppHandle, window: WebviewWindow, confirm_id: String, approved: bool) -> Result<(), String> {
+    // Dialogue Consent (macOS parity): the WebView has no click-approval path;
+    // any attempt to send `approved == true` fails closed immediately as a decline.
     if window.label() != "island" || confirm_id.is_empty() || confirm_id.len() > 128 {
         return Err("拒绝请求".into());
     }
+    if approved {
+        let _ = app
+            .state::<session_host::SessionHost>()
+            .reply_confirm(confirm_id, false);
+        return Err("拒绝请求".into());
+    }
     app.state::<session_host::SessionHost>()
-        .reply_confirm(confirm_id, approved)
+        .reply_confirm(confirm_id, false)
 }
 
 #[tauri::command]
@@ -783,8 +1258,27 @@ fn island_resize(window: WebviewWindow, height: u32) -> Result<(), String> {
     if window.label() != "island" {
         return Err("拒绝请求".into());
     }
-    let clamped = height.clamp(82, 472) as f64;
-    let _ = window.set_size(tauri::LogicalSize::new(540.0, clamped));
+    let clamped = height.clamp(82, 520) as f64;
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let _ = island::set_size_no_activate(
+        &window,
+        (540.0 * scale).round() as i32,
+        (clamped * scale).round() as i32,
+    );
+    if let Ok(Some(m)) = window.current_monitor()
+        && let Ok(pos) = window.outer_position()
+        && let Ok(size) = window.outer_size()
+    {
+        let (cx, cy) = clamp_island_pos(&m, pos.x, pos.y, size.width as i32, size.height as i32);
+        if cx != pos.x || cy != pos.y {
+            PROGRAMMATIC_ISLAND_MOVE.store(true, Ordering::Release);
+            let _ = island::set_pos_no_activate(&window, cx, cy);
+            PROGRAMMATIC_ISLAND_MOVE.store(false, Ordering::Release);
+        }
+    }
+    if height <= 140 {
+        let _ = answer::position(window.app_handle());
+    }
     Ok(())
 }
 
@@ -793,28 +1287,85 @@ fn pinned_layout(window: WebviewWindow, visible: bool, height: u32) -> Result<()
     if window.label() != "pinned" {
         return Err("拒绝请求".into());
     }
+    let app = window.app_handle();
     if !visible {
-        let _ = window.hide();
+        if let Ok(mut slot) = app.state::<PinnedDragPos>().0.lock() {
+            *slot = None;
+        }
+        freefall_windows::win::monitor::set_pinned_window(0);
+        let _ = island::set_click_through(&window, true);
+        island::hide_no_activate(&window);
         return Ok(());
     }
-    let was_visible = window.is_visible().unwrap_or(false);
+    let was_visible = island::is_hwnd_visible(&window);
     let clamped = height.clamp(68, 420) as f64;
-    let _ = window.set_size(tauri::LogicalSize::new(320.0, clamped));
+    if let Ok(raw) = window.hwnd() {
+        freefall_windows::win::monitor::set_pinned_window(raw.0 as isize);
+    }
     if !was_visible {
-        if let Ok(Some(m)) = window.primary_monitor() {
+        let monitor = app
+            .get_webview_window("island")
+            .and_then(|i| monitor_at_cursor(&i))
+            .or_else(|| window.primary_monitor().ok().flatten());
+        if let Some(m) = monitor {
+            let area = m.work_area();
             let scale = m.scale_factor();
-            let width_px = (320.0 * scale).round() as i32;
+            let bounds = [
+                area.position.x,
+                area.position.y,
+                area.size.width as i32,
+                area.size.height as i32,
+            ];
+            let width_px = (304.0 * scale).round() as i32;
+            let height_px = (clamped * scale).round() as i32;
             let margin_x = (16.0 * scale).round() as i32;
             let margin_y = (14.0 * scale).round() as i32;
-            let _ = window.set_position(PhysicalPosition::new(
-                m.position().x + m.size().width as i32 - width_px - margin_x,
-                m.position().y + margin_y,
-            ));
+            let (mut px, mut py) = app
+                .state::<PinnedDragPos>()
+                .0
+                .lock()
+                .ok()
+                .and_then(|slot| *slot)
+                .unwrap_or_else(|| {
+                    (
+                        (area.position.x + area.size.width as i32 - width_px - margin_x).max(area.position.x),
+                        area.position.y + margin_y,
+                    )
+                });
+            if let Some(ans) = app.get_webview_window("answer")
+                && island::is_hwnd_visible(&ans)
+                && let Ok(apos) = ans.outer_position()
+                && let Ok(asize) = ans.outer_size()
+                && let Some([wx, wy]) = answer::avoid_answer(
+                    [px, py, width_px, height_px],
+                    [apos.x, apos.y, asize.width as i32, asize.height as i32],
+                    bounds,
+                    scale,
+                )
+            {
+                px = wx;
+                py = wy;
+            }
+            set_pinned_bounds_programmatic(&window, px, py, width_px, height_px);
+        } else {
+            let scale = window.scale_factor().unwrap_or(1.0);
+            let _ = island::set_size_no_activate(
+                &window,
+                (304.0 * scale).round() as i32,
+                (clamped * scale).round() as i32,
+            );
         }
-        island::set_no_activate(&window, true);
-        let _ = window.show();
+        let _ = island::set_click_through(&window, false);
+        let _ = island::show_no_activate(&window);
+    } else {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let _ = island::set_size_no_activate(
+            &window,
+            (304.0 * scale).round() as i32,
+            (clamped * scale).round() as i32,
+        );
     }
-    let _ = answer::position(window.app_handle());
+    let _ = answer::position(app);
     Ok(())
 }
 
@@ -839,9 +1390,7 @@ fn open_bridge_stderr(home: &std::path::Path) -> Stdio {
 }
 
 pub(crate) fn launch(root: &std::path::Path, use_boot: bool) -> Result<Command, String> {
-    let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法确定本机用户目录")?)
-        .join("StarDiveIslandTest007")
-        .join("Service");
+    let home = service_home_dir().ok_or("无法确定本机用户目录")?;
     std::fs::create_dir_all(&home).map_err(|_| "无法打开账号目录")?;
     let mut cmd = Command::new(root.join("brain/python/python.exe"));
     for (key, _) in std::env::vars_os() {
@@ -894,7 +1443,12 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     if op == "apps" {
         return desktop_enum::apps_json();
     }
-    if !official_build() && matches!(op, "login" | "logout" | "whoami" | "recharge" | "funnel") {
+    if !official_build()
+        && matches!(
+            op,
+            "login" | "logout" | "whoami" | "recharge" | "funnel" | "feedback_submit"
+        )
+    {
         return Err("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。".into());
     }
     if op == "voice" {
@@ -1000,6 +1554,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             | "history"
             | "diagnostic_report"
             | "feedback_qr"
+            | "feedback_submit"
             | "funnel"
     ) && (!key_op || official_build())
     {
@@ -1023,13 +1578,14 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
                 | "history"
                 | "diagnostic_report"
                 | "feedback_qr"
+                | "feedback_submit"
                 | "funnel"
         ));
     let runtime = app.state::<Running>();
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
     let use_boot = !matches!(
         op,
-        "version_info" | "update_check" | "update_apply" | "update_download" | "feedback_qr"
+        "version_info" | "update_check" | "update_apply" | "update_download" | "feedback_qr" | "feedback_submit"
     );
     let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?, use_boot)?;
     let mut lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
@@ -1146,20 +1702,10 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         && !read_memory
         && let Ok(ref snapshot) = result
     {
-        let action = req["action"].as_str().unwrap_or("");
-        let (ctx_text, enabled) = session_host::LocalMemory::format_from_snapshot(snapshot);
-        if action == "clear" {
-            // Cascade-clear short-term history, VoiceContext, and StarDive 4-table store.
-            app.state::<session_host::SessionHost>()
-                .sync_memory(String::new(), Some(enabled), Some(true));
-        } else if !enabled {
-            // Memory toggled off: send memory.set("", enabled=false) to revoke all layers in resident Brain.
-            app.state::<session_host::SessionHost>()
-                .sync_memory(String::new(), Some(false), None);
-        } else {
-            app.state::<session_host::SessionHost>()
-                .sync_memory(ctx_text, Some(true), None);
-        }
+        let provider = req["provider"].as_str().unwrap_or("raixis");
+        let (text, enabled) = session_host::LocalMemory::format_from_snapshot(snapshot);
+        app.state::<session_host::SessionHost>()
+            .sync_memory(provider, text, enabled, req["action"] == "clear");
     }
     if matches!(op, "whoami" | "login")
         && let Ok(ref val) = result
@@ -1231,7 +1777,7 @@ fn decode_pcm(input: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for quad in bytes.chunks_exact(4) {
+    for quad in bytes.as_chunks::<4>().0 {
         let a = val(quad[0])?;
         let b = val(quad[1])?;
         out.push(((a << 2) | (b >> 4)) as u8);
@@ -1253,14 +1799,16 @@ async fn live_audio(
     window: WebviewWindow,
     stream: String,
     active: bool,
+    by_idle_silence: Option<bool>,
     idle: Option<bool>,
 ) -> Result<(), String> {
     if window.label() != "island" || stream.len() != 36 {
         return Err("拒绝请求".into());
     }
+    let by_idle = by_idle_silence.or(idle).unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<session_host::SessionHost>();
-        host.set_live_audio(stream, active, idle.unwrap_or(false))
+        host.set_live_audio(stream, active, by_idle)
     })
     .await
     .map_err(|_| "实时语音控制失败".to_string())?
@@ -1279,7 +1827,7 @@ fn live_playback(app: AppHandle, window: WebviewWindow, stream: String, enabled:
 async fn live_text(app: AppHandle, window: WebviewWindow, stream: String, text: String) -> Result<(), String> {
     let trimmed = text.trim();
     if window.label() != "island"
-        || !window.is_visible().unwrap_or(false)
+        || !island::is_hwnd_visible(&window)
         || stream.len() != 36
         || trimmed.is_empty()
         || trimmed.chars().count() > 200
@@ -1452,26 +2000,38 @@ fn launch_at_login(window: WebviewWindow, action: String, enabled: Option<bool>)
         return Err("拒绝请求".into());
     }
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    const RUN_NAME: &str = "StarDiveIslandTest007";
+    const RUN_NAME: &str = "StarDive";
+    const LEGACY_RUN_NAME: &str = "StarDiveIslandTest007";
     let exe = std::env::current_exe().map_err(|_| "无法定位客户端")?;
     let expected = format!("\"{}\"", exe.display());
+    let exe_lower = exe.display().to_string().to_ascii_lowercase();
     let reg_exe = system32_exe("reg.exe");
     if action == "set" {
         let on = enabled.unwrap_or(false);
         let status = if on {
-            Command::new(&reg_exe)
+            let st = Command::new(&reg_exe)
                 .args(["add", RUN_KEY, "/v", RUN_NAME, "/t", "REG_SZ", "/d", &expected, "/f"])
                 .creation_flags(0x08000000)
                 .status()
                 .map_err(|err| {
                     log_bridge_error("launch_at_login_set", None, err.raw_os_error(), None);
                     "无法更新登录启动设置".to_string()
-                })?
+                })?;
+            if st.success() {
+                // Remove legacy test-era Run entry so Windows never double-launches StarDive.
+                let _ = Command::new(&reg_exe)
+                    .args(["delete", RUN_KEY, "/v", LEGACY_RUN_NAME, "/f"])
+                    .creation_flags(0x08000000)
+                    .status();
+            }
+            st
         } else {
-            let _ = Command::new(&reg_exe)
-                .args(["delete", RUN_KEY, "/v", RUN_NAME, "/f"])
-                .creation_flags(0x08000000)
-                .status();
+            for name in [RUN_NAME, LEGACY_RUN_NAME] {
+                let _ = Command::new(&reg_exe)
+                    .args(["delete", RUN_KEY, "/v", name, "/f"])
+                    .creation_flags(0x08000000)
+                    .status();
+            }
             return Ok(false);
         };
         if !status.success() {
@@ -1480,21 +2040,40 @@ fn launch_at_login(window: WebviewWindow, action: String, enabled: Option<bool>)
         }
         return Ok(true);
     }
-    let out = Command::new(&reg_exe)
-        .args(["query", RUN_KEY, "/v", RUN_NAME])
-        .creation_flags(0x08000000)
-        .output()
-        .map_err(|err| {
-            log_bridge_error("launch_at_login_query", None, err.raw_os_error(), None);
-            "无法读取登录启动设置".to_string()
-        })?;
-    if !out.status.success() {
-        return Ok(false);
+    let query_matches = |name: &str| -> Result<bool, String> {
+        let out = Command::new(&reg_exe)
+            .args(["query", RUN_KEY, "/v", name])
+            .creation_flags(0x08000000)
+            .output()
+            .map_err(|err| {
+                log_bridge_error("launch_at_login_query", None, err.raw_os_error(), None);
+                "无法读取登录启动设置".to_string()
+            })?;
+        if !out.status.success() {
+            return Ok(false);
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(stdout.to_ascii_lowercase().contains(&exe_lower))
+    };
+    if query_matches(RUN_NAME)? {
+        return Ok(true);
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    Ok(stdout
-        .to_ascii_lowercase()
-        .contains(&exe.display().to_string().to_ascii_lowercase()))
+    if query_matches(LEGACY_RUN_NAME)? {
+        // Auto-migrate legacy startup entry to the production "StarDive" value name.
+        if Command::new(&reg_exe)
+            .args(["add", RUN_KEY, "/v", RUN_NAME, "/t", "REG_SZ", "/d", &expected, "/f"])
+            .creation_flags(0x08000000)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let _ = Command::new(&reg_exe)
+                .args(["delete", RUN_KEY, "/v", LEGACY_RUN_NAME, "/f"])
+                .creation_flags(0x08000000)
+                .status();
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn is_valid_release_version(text: &str) -> bool {
@@ -1516,6 +2095,8 @@ fn is_allowed_external_url(url: &str) -> bool {
         "https://github.com/starixs/StarDive"
             | "https://github.com/starixs/StarDive/blob/main/NOTICE.md"
             | "https://github.com/starixs/StarDive/issues/new?template=bug_report.yml"
+            | "https://github.com/starixs/StarDive/issues/new?template=feature_request.yml"
+            | "https://github.com/starixs/StarDive/security/advisories/new"
             | "https://github.com/starixs/StarDive/releases"
             | "https://www.raixis.com"
             | "https://www.starixs.com/downloads/stardive"
@@ -1546,33 +2127,6 @@ fn open_external(window: WebviewWindow, url: String) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_semver3(version: &str) -> Result<(u32, u32, u32), String> {
-    if version != version.trim() {
-        return Err("无效的版本号".into());
-    }
-    let parts: Vec<&str> = version.split('.').collect();
-    if parts.len() != 3
-        || parts.iter().any(|p| {
-            p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()) || (p.len() > 1 && p.starts_with('0'))
-        })
-    {
-        return Err("无效的版本号".into());
-    }
-    let major = parts[0].parse::<u32>().map_err(|_| "无效的版本号".to_string())?;
-    let minor = parts[1].parse::<u32>().map_err(|_| "无效的版本号".to_string())?;
-    let patch = parts[2].parse::<u32>().map_err(|_| "无效的版本号".to_string())?;
-    Ok((major, minor, patch))
-}
-
-fn ensure_upgrade_version(target_version: &str, current_version: &str) -> Result<(u32, u32, u32), String> {
-    let target = parse_semver3(target_version)?;
-    let current = parse_semver3(current_version)?;
-    if target <= current {
-        return Err("不允许降级或重复安装旧版本更新".into());
-    }
-    Ok(target)
-}
-
 #[tauri::command]
 async fn install_update(app: AppHandle, window: WebviewWindow, version: String) -> Result<(), String> {
     if window.label() != "main" {
@@ -1588,12 +2142,8 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
     }
     let ver = version.clone();
     let installer = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
-        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法确定本机用户目录")?)
-            .join("StarDiveIslandTest007")
-            .join("Service")
-            .join(".stardive")
-            .join("updates")
-            .join(&ver);
+        let home = service_home_dir().ok_or("无法确定本机用户目录")?;
+        let dir = home.join(".stardive").join("updates").join(&ver);
         let exe = dir.join("StarDive-windows-x64.exe");
         let receipt_path = dir.join("verified.json");
         if !exe.is_file() || !receipt_path.is_file() {
@@ -1634,6 +2184,9 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
     })
     .await
     .map_err(|_| "验证安装包时发生异常")??;
+    if let Some(home) = service_home_dir() {
+        let _ = update_cleanup::record_pending_installer_update(&home, env!("CARGO_PKG_VERSION"), &version);
+    }
     let mut installer_cmd = Command::new(&installer);
     installer_cmd.current_dir(installer.parent().ok_or("无法定位更新目录")?);
     spawn_breakaway(&mut installer_cmd, 0).map_err(|err| {
@@ -1652,10 +2205,10 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
     if !matches!(window.label(), "main" | "island")
         || (req["op"].as_str().is_some_and(key_operation) && window.label() != "main")
         || (matches!(req["op"].as_str(), Some("voice" | "live"))
-            && (window.label() != "island" || !window.is_visible().unwrap_or(false)))
+            && (window.label() != "island" || !island::is_hwnd_visible(&window)))
         || (req["op"] == "task"
             && (window.label() != "island"
-                || !window.is_visible().unwrap_or(false)
+                || !island::is_hwnd_visible(&window)
                 || req["text"]
                     .as_str()
                     .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 2000)))
@@ -1678,12 +2231,16 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
                     | "history"
                     | "diagnostic_report"
                     | "feedback_qr"
+                    | "feedback_submit"
             )
         ) && window.label() != "main")
     {
         return Err("拒绝请求".into());
     }
     if req["op"] == "funnel" {
+        if !official_build() {
+            return Err("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。".into());
+        }
         let mode = funnel::share_mode(window.label(), &req).ok_or("拒绝请求")?;
         let profile = app.state::<session_host::SessionHost>().cached_raixis_profile();
         funnel::report(&app, profile.as_ref(), "raixis", funnel::Stage::Share, mode);
@@ -1710,6 +2267,12 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
 }
 
 fn main() {
+    // Migrate legacy WebView2 profile folder before Tauri initializes WebView2 so upgrading
+    // users keep localStorage preferences, shortcuts, and onboarding state.
+    let first_webview_launch = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).is_some_and(|p| {
+        let _ = brain_manager::migrate_legacy_webview_profile(&p);
+        !p.join(brain_manager::WEBVIEW_PROFILE_DIR).exists() && !p.join(brain_manager::SERVICE_APP_DIR).exists()
+    });
     let overlay_indicator = native_overlay::allocate_overlay_indicator();
     native_overlay::register_active_overlay_indicator(overlay_indicator);
     let overlay_service = native_overlay::NativeOverlayService::spawn(true, Some(overlay_indicator));
@@ -1738,7 +2301,19 @@ fn main() {
         .manage(answer::Answer::default())
         .manage(island::HitArea::default())
         .manage(island::FocusTracker::default())
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, "main")))
+        .manage(TrayStore::default())
+        .manage(IslandPositions(Mutex::new(load_island_positions())))
+        .manage(PinnedDragPos::default())
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if app
+                .get_webview_window("main")
+                .is_some_and(|w| island::is_hwnd_visible(&w))
+            {
+                show(app, "main");
+            } else {
+                wake_island_no_activate(app, true);
+            }
+        }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _, event| {
@@ -1765,11 +2340,14 @@ fn main() {
             answer::answer_event,
             set_overlay_visible,
             set_voice_shortcut,
+            set_task_shortcut,
             set_voice_shortcut_suspended,
             island::island_shape,
             island::island_focus,
             official_build,
             island_activity,
+            sync_tray_state,
+            copy_clipboard_text,
             launch_at_login,
             open_external,
             install_update,
@@ -1782,50 +2360,106 @@ fn main() {
             native_mic_gate,
             native_mic_stop,
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            MAIN_THREAD_ID.store(current_tid(), Ordering::Release);
             let handle = app.handle().clone();
-            let island = app.get_webview_window("island").unwrap();
-            if let Some(m) = island.primary_monitor()? {
-                island.set_position(PhysicalPosition::new(
-                    m.work_area().position.x
-                        + (m.work_area().size.width as i32 - island.outer_size()?.width as i32) / 2,
-                    m.work_area().position.y + (5.0 * m.scale_factor()).round() as i32,
-                ))?;
+            if let Some(main_win) = handle.get_webview_window("main") {
+                let was_vis = island::is_hwnd_visible(&main_win);
+                let guarded = island::install_main_visibility_guard(&main_win);
+                log_bridge_note(
+                    "INFO",
+                    "startup_main_vis",
+                    Some(if guarded { "guarded" } else { "unguarded" }),
+                    None,
+                    Some(i64::from(was_vis)),
+                );
+                island::hide_main_window(&main_win);
+                if first_webview_launch {
+                    show(&handle, "main");
+                }
             }
-            use tauri::menu::{Menu, MenuItem};
-            let items = ["打开指令框", "任务记录", "检查更新", "设置", "停止", "退出"]
-                .into_iter()
-                .zip(["input", "history", "check-update", "settings", "stop", "quit"])
-                .map(|(label, id)| MenuItem::with_id(app, id, label, true, None::<&str>))
-                .collect::<tauri::Result<Vec<_>>>()?;
-            let menu = Menu::with_items(app, &[&items[0], &items[1], &items[2], &items[3], &items[4], &items[5]])?;
-            tauri::tray::TrayIconBuilder::new()
+            let island = app.get_webview_window("island").unwrap();
+            if let Ok(raw) = island.hwnd() {
+                freefall_windows::win::monitor::set_island_window(raw.0 as isize);
+            }
+            if let Some(m) = island.primary_monitor()? {
+                place_island_on_monitor(&handle, &island, &m, true);
+            }
+            let initial_tray = TrayState::default();
+            let menu = build_tray_menu(&handle, &initial_tray)?;
+            TrayIconBuilder::with_id(TRAY_ID)
                 .tooltip("StarDive")
                 .menu(&menu)
+                .show_menu_on_left_click(false)
                 .icon(app.default_window_icon().unwrap().clone())
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if app
+                            .get_webview_window("island")
+                            .is_some_and(|w| island::is_hwnd_visible(&w))
+                        {
+                            let _ = app.emit_to("island", "island-tray-toggle", ());
+                        } else {
+                            let _ = panel_inner(app.clone(), "invoke-island");
+                        }
+                    }
+                })
                 .on_menu_event(|app, e| {
-                    let _ = panel_inner(app.clone(), e.id().as_ref());
+                    let id = e.id().as_ref();
+                    let mapped = if id == "wake-island" { "invoke-island" } else { id };
+                    let _ = panel_inner(app.clone(), mapped);
                 })
                 .build(app)?;
-            if handle.global_shortcut().register("Ctrl+Shift+Space").is_err()
+            // Official unified mode retires Ctrl+Shift+Space (Mac main.swift parity);
+            // only register the legacy open-command-box shortcut in open-source builds.
+            if !official_build()
+                && handle.global_shortcut().register("Ctrl+Shift+Space").is_err()
                 && let Some(main_win) = handle.get_webview_window("main")
             {
                 let _ = main_win.set_title("StarDive · 指令快捷键已占用");
             }
             let voice_handle = handle.clone();
-            voice_shortcut::start(move || {
-                if let Some(island) = voice_handle.get_webview_window("island") {
-                    let _ = island.unminimize();
-                    let _ = island.show();
+            voice_shortcut::start(move |kind| match kind {
+                voice_shortcut::TriggerKind::VoiceToggle => {
+                    wake_island_no_activate(&voice_handle, true);
+                    let _ = voice_handle.emit_to("island", "voice-toggle", ());
                 }
-                let _ = voice_handle.emit_to("island", "voice-toggle", ());
+                voice_shortcut::TriggerKind::StopTask => {
+                    let _ = voice_handle.state::<session_host::SessionHost>().stop_task_only();
+                    let _ = voice_handle.emit_to("island", "task-stop", ());
+                }
             });
             let lock_handle = handle.clone();
             session_lock::start(move |reason| {
                 log_bridge_note("INFO", "session_lock_stop", Some(reason), None, None);
-                let active = lock_handle.state::<session_host::SessionHost>().stop_active();
+                let normalized = if reason == "display_off" { "display_off" } else { "lock" };
+                let active = lock_handle
+                    .state::<session_host::SessionHost>()
+                    .stop_active_with_reason(Some(normalized));
                 if !active {
-                    cancel_local(&lock_handle, Some("已停止：系统锁屏或休眠，已自动停止监听。"));
+                    let local_active = lock_handle.state::<IslandActivity>().0.load(Ordering::Acquire)
+                        || lock_handle.state::<NativeMicGate>().open.load(Ordering::Acquire)
+                        || lock_handle
+                            .state::<TrayStore>()
+                            .0
+                            .lock()
+                            .is_ok_and(|t| t.live || t.busy)
+                        || lock_handle.state::<Running>().0.lock().is_ok_and(|r| r.is_some());
+                    if !local_active {
+                        return;
+                    }
+                    let notice = if normalized == "display_off" {
+                        "已停止：显示器已关闭，已自动暂停监听。"
+                    } else {
+                        "已停止：系统锁屏或休眠，已自动停止监听。"
+                    };
+                    cancel_local(&lock_handle, Some(notice));
                     let bg = lock_handle.clone();
                     let _ = std::thread::Builder::new()
                         .name("stardive-lock-stop".into())
@@ -1833,19 +2467,90 @@ fn main() {
                 }
             });
             sync_overlay_visibility(&handle);
+            let _ = std::thread::Builder::new()
+                .name("stardive-update-cleanup".into())
+                .spawn(|| {
+                    if let Some(home) = service_home_dir() {
+                        let report =
+                            update_cleanup::reclaim_completed_update_artifacts(&home, env!("CARGO_PKG_VERSION"));
+                        if let Some((_from, to)) = report.completed_upgrade {
+                            log_bridge_note("INFO", "update_completed", Some(&to), None, None);
+                        }
+                        if !report.pruned_versions.is_empty() {
+                            log_bridge_note(
+                                "INFO",
+                                "update_cache_pruned",
+                                None,
+                                None,
+                                Some(report.pruned_versions.len() as i64),
+                            );
+                        }
+                    }
+                });
             island::start(island.clone())?;
-            island.show()?;
-            show(&handle, "main");
+            let _ = island::show_no_activate(&island);
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "island"
-                && matches!(
-                    event,
-                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
-                )
+            if window.label() == "pinned"
+                && let tauri::WindowEvent::Moved(pos) = event
+                && !PROGRAMMATIC_PINNED_MOVE.load(Ordering::Acquire)
+                && window
+                    .app_handle()
+                    .get_webview_window("pinned")
+                    .is_some_and(|w| island::is_hwnd_visible(&w))
+                && let Ok(mut slot) = window.app_handle().state::<PinnedDragPos>().0.lock()
             {
-                let _ = answer::position(window.app_handle());
+                *slot = Some((pos.x, pos.y));
+            }
+            if window.label() == "island" {
+                match event {
+                    tauri::WindowEvent::Moved(pos) => {
+                        if !PROGRAMMATIC_ISLAND_MOVE.load(Ordering::Acquire)
+                            && window
+                                .app_handle()
+                                .get_webview_window("island")
+                                .is_some_and(|w| island::is_hwnd_visible(&w))
+                            && let Ok(size) = window.outer_size()
+                        {
+                            let (w, h) = (size.width as i32, size.height as i32);
+                            // Allow free cross-monitor dragging without snapping back to the source display:
+                            // pick the display containing the island's center and persist debounced coordinates.
+                            let target_m = monitor_containing_point(window, pos.x + w / 2, pos.y + h / 2)
+                                .or_else(|| window.current_monitor().ok().flatten())
+                                .or_else(|| window.primary_monitor().ok().flatten());
+                            if let Some(m) = target_m {
+                                let (cx, cy) = clamp_island_pos(&m, pos.x, pos.y, w, h);
+                                let (dx, dy) = default_island_pos(&m, w);
+                                let custom = (cx - dx).abs() > 8 || (cy - dy).abs() > 8;
+                                let key = monitor_key(&m);
+                                let mut changed = false;
+                                if let Ok(mut map) = window.app_handle().state::<IslandPositions>().0.lock() {
+                                    if custom {
+                                        if map.get(&key).copied() != Some([cx, cy]) {
+                                            map.insert(key, [cx, cy]);
+                                            changed = true;
+                                        }
+                                    } else if map.remove(&key).is_some() {
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    schedule_save_island_positions(window.app_handle());
+                                }
+                                let _ =
+                                    window
+                                        .app_handle()
+                                        .emit_to("island", "island-moved", json!({"custom": custom}));
+                            }
+                        }
+                        let _ = answer::position(window.app_handle());
+                    }
+                    tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                        let _ = answer::position(window.app_handle());
+                    }
+                    _ => {}
+                }
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -1855,25 +2560,47 @@ fn main() {
                 }
                 if window.label() == "island" {
                     stop(window.app_handle());
-                    // Closing the floating control stops the job. Keep the control reachable.
-                    let _ = window.unminimize();
-                    let _ = window.show();
+                    hide_island_window(window.app_handle(), true);
+                    return;
+                } else if window.label() == "pinned" {
+                    if let Some(pinned_wv) = window.app_handle().get_webview_window("pinned") {
+                        island::hide_no_activate(&pinned_wv);
+                    }
                     return;
                 } else if window.label() == "main" {
+                    voice_shortcut::set_suspended(false);
                     let _ = window.emit("cancel-recording", ());
-                }
-                let _ = window.hide();
-                if window.label() == "main" {
+                    if let Some(main_wv) = window.app_handle().get_webview_window("main") {
+                        island::hide_main_window(&main_wv);
+                    } else {
+                        let _ = window.hide();
+                    }
                     window
                         .app_handle()
                         .state::<island::FocusTracker>()
                         .restore_external_focus(None);
+                    return;
                 }
+                let _ = window.hide();
             }
         })
         .build(tauri::generate_context!())
         .expect("StarDive WebView2");
     app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Ready)
+            && !island::main_show_allowed()
+            && let Some(main_win) = app_handle.get_webview_window("main")
+        {
+            let ready_vis = island::is_hwnd_visible(&main_win);
+            log_bridge_note(
+                "INFO",
+                "startup_main_vis",
+                Some("ready"),
+                None,
+                Some(i64::from(ready_vis)),
+            );
+            island::hide_main_window(&main_win);
+        }
         if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. })
             && !SHUTTING_DOWN.swap(true, Ordering::AcqRel)
         {
@@ -1925,6 +2652,74 @@ mod overlay_tests {
         assert_eq!(protected("island"), Some(true));
         assert_eq!(protected("answer"), Some(true));
         assert_eq!(protected("ink"), None);
+    }
+
+    #[test]
+    fn main_window_starts_hidden_without_initial_focus() {
+        let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let windows = conf["app"]["windows"].as_array().unwrap();
+        let main = windows
+            .iter()
+            .find(|w| w["label"].as_str() == Some("main"))
+            .expect("missing main window");
+        assert_eq!(main["visible"].as_bool(), Some(false), "main must start hidden");
+        assert_eq!(
+            main["focus"].as_bool(),
+            Some(false),
+            "main must disable initial focus so wry does not MoveFocus() an unpainted hidden window at startup"
+        );
+        assert_ne!(
+            main.get("focusable").and_then(|v| v.as_bool()),
+            Some(false),
+            "main must remain focusable when opened later"
+        );
+    }
+
+    #[test]
+    fn overlay_windows_and_capabilities_are_wired_for_corner_answer() {
+        let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let windows = conf["app"]["windows"].as_array().unwrap();
+        let pos = |label: &str| windows.iter().position(|w| w["label"].as_str() == Some(label));
+        let island_idx = pos("island").expect("missing island window");
+        let answer_idx = pos("answer").expect("missing answer window");
+        let pinned_idx = pos("pinned").expect("missing pinned window");
+        assert!(
+            answer_idx < island_idx && pinned_idx < island_idx,
+            "answer ({answer_idx}) and pinned ({pinned_idx}) must precede island ({island_idx}) in tauri.conf.json so island cannot race answer_available at boot"
+        );
+        for label in ["island", "answer", "pinned"] {
+            let win = windows
+                .iter()
+                .find(|w| w["label"].as_str() == Some(label))
+                .unwrap_or_else(|| panic!("missing overlay window {label}"));
+            assert_eq!(win["visible"].as_bool(), Some(false), "{label} must start hidden");
+            assert_eq!(win["alwaysOnTop"].as_bool(), Some(true), "{label} must be alwaysOnTop");
+            assert_eq!(win["focusable"].as_bool(), Some(false), "{label} must be non-focusable");
+            assert_eq!(win["transparent"].as_bool(), Some(true), "{label} must be transparent");
+        }
+        let default_cap: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let answer_cap: Value = serde_json::from_str(include_str!("../capabilities/answer.json")).unwrap();
+        assert!(
+            default_cap["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("island"))
+        );
+        assert!(
+            answer_cap["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("answer"))
+        );
+        assert!(
+            answer_cap["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("core:event:allow-listen"))
+        );
     }
 }
 

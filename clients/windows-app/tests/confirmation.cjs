@@ -1,15 +1,17 @@
 // Offline Edge/WebView assets, synthetic cards and a stub Tauri bridge only.
+// Dialogue Consent (macOS parity): no #confirmBar click approval buttons or countdown;
+// read-only approval state on black island, Esc declines with approved=false, backend dismiss restores surfaces.
 const {chromium}=require("playwright");
 const path=require("node:path"),assert=require("node:assert/strict");
 (async()=>{
   const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
   try{
-    const page=await browser.newPage({viewport:{width:540,height:82}});
+    const page=await browser.newPage({viewport:{width:540,height:82},locale:"zh-CN"});
     const errors=[];
     page.on("pageerror",e=>errors.push(e.message));
     await page.route("**/*",route=>{
       const u=new URL(route.request().url());
-      if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+      if(u.hostname!=="island.invalid"||!["/island.html","/i18n.js","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
       return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
     });
     await page.addInitScript(()=>{
@@ -20,11 +22,16 @@ const path=require("node:path"),assert=require("node:assert/strict");
           if(location.search==="?offline")throw new Error("IPC unavailable");
           return true;
         }
+        if(name==="panel"&&args?.action==="dismiss-ink"){
+          // Mirror native main.rs:1194 echoing dismiss-ink back as answer_escape.
+          handlers.answer_escape?.({payload:null});
+        }
         if(name==="request"&&args.req.op==="task"){
           window.taskId=args.req.journalId;
           return new Promise(resolve=>window.finishTask=resolve);
         }
         if(name==="confirm_reply"){
+          if(args.approved)throw new Error("UI approval forbidden");
           if(args.confirmId==="fail")throw new Error("no connection");
           decisions.push(args);
         }
@@ -47,31 +54,27 @@ const path=require("node:path"),assert=require("node:assert/strict");
     await surface("更新后的提示");
     assert.equal(await page.isVisible("#surfaceSlot"),false);
     await page.evaluate(()=>handlers.progress({payload:{event:"status",text:"等待操作确认"}}));
-    await page.waitForSelector("#confirmBar .allow:enabled");
-    await page.waitForFunction(()=>{
-      const pill=document.querySelector(".pill");
-      return pill.offsetWidth===530&&pill.offsetHeight===70&&!pill.getAnimations().some(a=>a.playState==="running");
-    });
-    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    // No #confirmBar click buttons or countdown timer under Dialogue Consent.
+    assert.equal(await page.isVisible("#confirmBar"),false);
+    assert.equal(await page.locator("#confirmBar button").count(),0);
+    assert.equal(await page.textContent("#caption strong"),"等待确认");
+    assert.equal(await page.textContent("#caption small"),"等你回答");
     if(process.argv[2])await page.screenshot({path:path.resolve(process.argv[2],"confirmation-card.png")});
-    assert.match(await page.innerText("#confirmBar"),/秒后拒绝/);
-    assert.match(await page.innerText("#caption strong"),/确认敏感操作（可在设置.*隐私与安全.*安全中关闭）/);
-    assert.equal(await page.locator("#caption strong").evaluate(el=>el.scrollWidth<=el.clientWidth),true);
-    assert.equal(await page.locator("#confirmBar").evaluate(el=>el.scrollWidth<=el.clientWidth),true);
-    await page.click("#confirmBar .allow");
+    // Pressing Escape on the island declines (approved: false) and restores the deferred ephemeral surface.
+    await page.keyboard.press("Escape");
+    assert.deepEqual(await page.evaluate(()=>decisions),[{confirmId:"sample",approved:false}]);
     assert.match(await page.innerText("#surfaceSlot"),/更新后的提示/);
     await page.evaluate(()=>handlers.ui_surface_close({payload:{surface_id:"sample-card"}}));
     assert.equal(await page.isVisible("#surfaceSlot"),false);
-    await showCard("expire",1000);
-    await page.waitForSelector("#confirmBar",{state:"hidden",timeout:3000});
-    assert.deepEqual(await page.evaluate(()=>decisions),[
-      {confirmId:"sample",approved:true},{confirmId:"expire",approved:false}
-    ]);
+    // Already-expired request fails closed immediately without displaying confirmation state.
+    await showCard("expired-now",0);
+    assert.deepEqual(await page.evaluate(()=>decisions.at(-1)),{confirmId:"expired-now",approved:false});
+    // Cancel clears active confirmation and rejects late events for the stopped task.
     await showCard("cancel",10000);
     await page.evaluate(()=>handlers.cancel());
     assert.equal(await page.isVisible("#confirmBar"),false);
     await showCard("late",5000);
-    assert.equal(await page.isVisible("#confirmBar"),false);
+    assert.equal(await page.textContent("#caption strong"),"暂停聆听");
     const stoppedId=await page.evaluate(()=>{
       localStorage.removeItem("raixisBalanceRefresh");
       finishTask({text:"已停止"});
@@ -79,23 +82,23 @@ const path=require("node:path"),assert=require("node:assert/strict");
     });
     await page.waitForFunction(()=>!document.querySelector("#keyboard").disabled);
     assert.ok(await page.evaluate(()=>Boolean(localStorage.getItem("raixisBalanceRefresh"))),"submitTask should trigger raixisBalanceRefresh");
+    // IPC failure on decline surfaces clear error without retry; next card recovers cleanly.
     await page.evaluate(()=>handlers.input());
     await page.fill("#prompt","重启后的模拟任务");
     await page.press("#prompt","Enter");
     await page.waitForFunction(old=>window.taskId&&window.taskId!==old,stoppedId);
     await showCard("fail",5000);
-    await page.click("#confirmBar .allow");
+    await page.keyboard.press("Escape");
     await page.waitForFunction(()=>document.querySelector("#caption strong").textContent==="确认回传失败");
     assert.equal(await page.evaluate(()=>decisions.length),2);
-    await page.evaluate(()=>localStorage.prefs=JSON.stringify({confirmReviewed:true,confirmRisky:false}));
     await showCard("recover",5000);
-    assert.equal(await page.textContent("#caption strong"),"确认敏感操作");
-    await page.click("#confirmBar .deny");
+    assert.equal(await page.textContent("#caption strong"),"等待确认");
+    await page.evaluate(()=>handlers.answer_escape({}));
     assert.deepEqual(await page.evaluate(()=>decisions.at(-1)),{confirmId:"recover",approved:false});
     await page.goto("https://island.invalid/island.html?offline");
     assert.match(await page.textContent("#caption strong"),/已暂停操作/);
     assert.equal(await page.evaluate(()=>!!handlers.confirm_request),false);
     assert.deepEqual(errors,[]);
-    console.log("PASS island approval, timeout, stop, IPC failure, recovery and unknown edition");
+    console.log("PASS island dialogue consent, no click buttons, Esc decline, stop, IPC failure and unknown edition");
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

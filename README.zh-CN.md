@@ -4,7 +4,11 @@
 
 <p align="center"><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <a href="README.md">English</a> · <b>简体中文</b></p>
 
-<p align="center">对标 <b>OpenAI Skydive</b> 的 <b>macOS · Windows</b> 原生语音桌面 AI Agent（支持中英文）<br />开源版免登录可用自有密钥与本地模型 · <a href="#why-stardive">核心优势</a> · <a href="#editions">版本对比</a> · <a href="#modes">工作方式</a> · <a href="#install">下载指南</a> · <a href="#community">社区交流</a></p>
+<h1 align="center">StarDive 智能语音助手</h1>
+
+<p align="center"><b>一句话，解放双手</b><br />对标 <b>OpenAI Skydive</b> 的 <b>macOS · Windows</b> 原生语音桌面 AI Agent（支持中英文）。<br />问它按钮在哪儿，请它预演步骤，或授权让它帮你点击和输入。</p>
+
+<p align="center"><b><a href="https://www.starixs.com/downloads/stardive">打开 StarDive 官方下载页</a></b> · <a href="#why-stardive">核心优势</a> · <a href="#editions">版本对比</a> · <a href="#modes">工作方式</a> · <a href="#install">下载指南</a> · <a href="#community">社区交流</a></p>
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
@@ -12,7 +16,33 @@
 
 <p align="center"><a href="https://www.starixs.com/downloads/stardive"><img src="https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%E6%A1%8C%E9%9D%A2%E7%89%88-macOS%20%C2%B7%20Windows-1D4ED8?style=for-the-badge&logo=apple&logoColor=white&labelColor=111827" height="34" alt="下载桌面版" /></a> <a href="DOUBAO.zh-CN.md"><img src="https://img.shields.io/badge/%E9%A6%96%E6%AC%A1%E8%AE%BE%E7%BD%AE-Quick%20Start-18181B?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=334155" height="34" alt="首次设置" /></a> <a href="https://github.com/starixs/StarDive/discussions"><img src="https://img.shields.io/badge/GitHub-Discussions-0F766E?style=for-the-badge&logo=github&logoColor=white&labelColor=18181B" height="34" alt="GitHub Discussions" /></a> <a href="#community"><img src="https://img.shields.io/badge/QQ-%E4%BA%A4%E6%B5%81%E7%BE%A4-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white&labelColor=18181B" height="34" alt="QQ 交流群" /></a> <a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=for-the-badge&logo=github&logoColor=white&label=GitHub%20Stars&color=1D4ED8&labelColor=18181B" height="34" alt="Star on GitHub" /></a></p>
 
-<p align="center"><sub>macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac 2027.01 适配中</sub></p>
+<p align="center"><sub>Mac v0.0.30 · macOS 14+（Apple 芯片） · Windows 10 / 11 x64（v0.0.29） · 独立发行版<br />macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac 2027.01 适配中</sub></p>
+
+<p align="center">
+  <img src="assets/readme-introduction/general-settings.png" width="760" alt="StarDive 通用与快捷键设置" /><br />
+  <sub>StarDive 随行小岛与操作设置</sub>
+</p>
+
+<br />
+
+<a id="contribute"></a>
+
+## 致开发者的四项承诺
+
+1. **长期公开源码**  
+   我们承诺 StarDive 项目源码永久全部公开。
+2. **持续投入维护**  
+   我们将长期投入人力和资源，维护、更新和改进 StarDive。
+3. **认真审阅每个 PR**  
+   我们会及时反馈，并持续合并有价值的改进。
+4. **持续适配国产大模型**  
+   我们会改进中文语音识别、屏幕理解和桌面操作的可靠性。
+
+### 意见反馈
+
+安装卡住的步骤、容易听错的测试短句、新的模型接入，或 Intel Mac 适配，都可以是你的第一个 PR。
+
+[阅读贡献指南](CONTRIBUTING.md) · [GitHub Discussions](https://github.com/starixs/StarDive/discussions) · [查看 Issues](https://github.com/starixs/StarDive/issues) · [提交 PR](https://github.com/starixs/StarDive/compare)
 
 ---
 
@@ -31,38 +61,46 @@
 | **多模型、本机语音与中英双语** | **中英双语**；自有 Key、**Ollama / vLLM**、Codex CLI、本机 **Qwen3-ASR / SenseVoice / Whisper** | 仅 OpenAI 模型 | 国际 API + Ollama |
 | **外部 Coding Agent 接入（MCP）** | **11 个 stdio MCP 工具**，直连 Claude Code / Cursor / Codex + 单屏严格隔离 | 无 | MCP 工具 |
 
-<br />
+---
 
-<h3 align="center">随行小岛，自然中文打断，后台前台双模式</h3>
+## 从一句话到桌面操作
 
-<p align="center">按下快捷键开口即达，单次语音说完直接执行；按需切换 <b>后台静默</b> 与 <b>前台可控</b> 双模式。<br />内置 <b>10 秒声纹</b>、双端小岛歧义点选与锁屏停麦，双击 <code>Esc</code> 立即暂停、6 秒自动收起。</p>
+<a id="随行小岛自然中文打断后台前台双模式"></a>
+
+<h3 align="center">用中文说出您想做的事</h3>
+
+<p align="center">您可以按快捷键打开浮窗，单次指令在说完即执行。<br />可切换后台静默或前台可控模式，连续语音下也能随时补充或打断。<br />遇到多个操作目标时，可在浮窗点选。锁屏后自动停止收音。</p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" />
-    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island 随行小岛与后台前台双模式" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme-introduction/agent-island.png" />
+    <img src="assets/readme-introduction/agent-island.png" width="100%" alt="Agent Island 随行小岛与后台前台双模式" />
   </picture>
 </p>
 
 <br />
 
-<h3 align="center">每一步全量留痕，安全边界锁死执行端</h3>
+<a id="每一步全量留痕安全边界锁死执行端"></a>
 
-<p align="center">每次指令、命中应用与批准步骤全量留痕，支持检索复制；单屏严格隔离下绝不观察或操作其余屏幕。<br />语音明确说「只看 / 框出 / 等我确认」时硬拦截键鼠，四表敏感字段加密并默认开启覆盖层防自拍。</p>
+<h3 align="center">您可以确认共享范围和系统操作权限</h3>
+
+<p align="center">您可以自由选择要共享的单一屏幕，其余屏幕全程严格隔离。<br />任务记录中可以随时查找指令、所用应用和已批准的步骤。<br />当您说出不确定词语时，系统会自动拦截键鼠操作。<br />点浮窗里的「停止」或连按两次 <code>Esc</code>，可随时接管电脑。</p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-dark.webp" />
-    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-light.webp" width="100%" alt="StarDive 任务记录深浅色界面" />
+    <img src="assets/readme-introduction/task-history.png" width="100%" alt="StarDive 任务记录深浅色界面" />
   </picture>
 </p>
 
 <br />
 
-<h3 align="center">快脑本地低延迟感知 × 全模型自由接入</h3>
+<a id="快脑本地低延迟感知--全模型自由接入"></a>
 
-<p align="center">macOS <b>Swift Metal 32×32</b> 帧差 + Windows <b>30fps</b> 本地采样，按需 2048px 抓拍与 16px 防打转。<br />开源自编译版免登录即可使用全云端自有密钥（支持自定义 Base URL）、本地 Ollama 与 Codex CLI。</p>
+<h3 align="center">支持模型的自由选择</h3>
+
+<p align="center">官方发行版通过锐识账号开箱即用。<br />源码构建版可使用您自己的云端模型密钥、自定义服务地址、本地 Ollama / vLLM 或 Codex CLI，无需登录锐识账号。</p>
 
 <p align="center">
   <picture>
@@ -267,19 +305,6 @@ FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp
 
 ---
 
-<a id="contribute"></a>
-
-## 致开发者的四项承诺
-
-1. **StarDive 项目源码永久全部公开。**
-2. 我们将长期投入人力和资源，负责项目的维护、更新与优化。
-3. 我们会认真审阅每一个 PR，及时反馈并持续合并有价值的改进。
-4. 我们将持续适配国产大模型，让语音识别、屏幕理解和操作执行更可靠。
-
-安装卡住的步骤、一句容易听错的离线测试、新的国产模型适配，或 **Intel Mac（macOS 14+）适配计划**，都可以成为你的第一个 PR。[阅读贡献指南](CONTRIBUTING.md) · [GitHub Discussions](https://github.com/starixs/StarDive/discussions) · [挑一个 Issue](https://github.com/starixs/StarDive/issues) · **[一起提 PR](https://github.com/starixs/StarDive/compare)**
-
----
-
 <a id="community"></a>
 
 ## 社区与贡献
@@ -334,6 +359,6 @@ Starixs 在本仓库新增的 StarDive 原创代码与改动采用 [PolyForm Non
 
 ## [Starixs 对 Anthropic 的立场](NOTICE.md#anthropic-zh)
 
-我们坚定支持「No Claude」倡议，坚决反对 Anthropic 的技术封锁与双重标准，明确禁止 Anthropic 及其关联机构将 Starixs 的原创代码和文档用于任何形式的模型训练、微调或评测。
+我们坚定支持「No Claude」倡议，坚决反对Anthropic的技术封锁与双重标准，并明确禁止Anthropic及其关联机构将Starixs的原创代码和文档用于任何形式的模型训练、微调或评测。
 
-我们强烈谴责 Anthropic 一边享受全球开源社区的技术成果，一边以安全为名构筑技术壁垒、压制公平竞争、限制他人创新的行为！我们拒绝为其技术垄断提供任何形式的支持，并呼吁全球开发者共同抵制此类行为！
+我们强烈谴责Anthropic一边享受全球开源社区的技术成果，一边以安全为名构筑技术壁垒、压制公平竞争、限制他人创新的不道德行为！我们拒绝为其技术垄断提供任何形式的支持，并呼吁全球开发者共同抵制此类行为！！！
