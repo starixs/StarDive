@@ -1,5 +1,6 @@
 import Foundation
 import FreefallCore
+import LocalAuthentication
 import Security
 
 public enum KeychainWrite {
@@ -176,6 +177,7 @@ public enum KeychainStore {
     }
 
     public static let memoryKeyAccount = "STARDIVE_MEMORY_KEY"
+    public static let endpointIntegrityKeyAccount = "ENDPOINT_INTEGRITY_KEY"
 
     /// Returns the 32-byte base64 memory encryption key owned by this app,
     /// migrating any legacy entry or generating a fresh CSPRNG key if absent.
@@ -193,6 +195,47 @@ public enum KeychainStore {
             return read(account: memoryKeyAccount)
         }
         return encoded
+    }
+
+    /// Non-interactive Keychain read that fails immediately instead of showing
+    /// an authorization prompt (used during early launch checks).
+    public static func readNonInteractive(account: String) -> String? {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecAttrAccount as String: account, kSecReturnData as String: true,
+                                kSecMatchLimit as String: kSecMatchLimitOne,
+                                kSecUseAuthenticationContext as String: context]
+        var out: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        recordStatus(status, operation: "SecItemCopyMatchingNonInteractive", ignoreNotFound: true)
+        guard status == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    /// Returns the 32-byte HMAC key used to sign sensitive endpoint settings
+    /// persisted in `UserDefaults`, generating a fresh CSPRNG key on first use.
+    public static func ensureEndpointIntegrityKey() -> Data? {
+        if let existing = readNonInteractive(account: endpointIntegrityKeyAccount),
+           let decoded = Data(base64Encoded: existing),
+           decoded.count == 32 {
+            return decoded
+        }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            return nil
+        }
+        let keyData = Data(bytes)
+        let encoded = keyData.base64EncodedString()
+        if save(encoded, account: endpointIntegrityKeyAccount, replaceExisting: false) {
+            return keyData
+        }
+        if let existing = readNonInteractive(account: endpointIntegrityKeyAccount),
+           let decoded = Data(base64Encoded: existing),
+           decoded.count == 32 {
+            return decoded
+        }
+        return nil
     }
 
     /// The account names saved under this app's service (never the values).
