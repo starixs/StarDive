@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="assets/social-preview.png" width="100%" alt="StarDive · 对标 OpenAI Skydive 的 macOS 与 Windows 原生语音桌面 AI Agent" />
+  <img src="assets/social-preview.png" width="100%" alt="StarDive · 对标 OpenAI Skydive 与 Freefall 的 macOS 与 Windows 原生语音桌面 AI Agent" />
 </p>
 
 <p align="center"><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <a href="README.md">English</a> · <b>简体中文</b></p>
 
-<h1 align="center">StarDive 智能语音助手</h1>
+<h1 align="center">StarDive — OpenAI Skydive 与 Freefall 开源跨平台替代方案</h1>
 
-<p align="center"><b>一句话，解放双手</b><br />对标 <b>OpenAI Skydive</b> 的 <b>macOS · Windows</b> 原生语音桌面 AI Agent（支持中英文）。<br />问它按钮在哪儿，请它预演步骤，或授权让它帮你点击和输入。</p>
+<p align="center"><b>一句话，解放双手</b><br />面向 <b>macOS · Windows</b> 的原生 <b>Skydive / Freefall</b> 语音桌面 AI Agent（支持中英文）。<br />默认后台静默执行不抢鼠标，按需授权前台接管，双击 <code>Esc</code> 随时叫停。</p>
 
-<p align="center"><b><a href="https://www.starixs.com/downloads/stardive">打开 StarDive 官方下载页</a></b> · <a href="#why-stardive">核心优势</a> · <a href="#editions">版本对比</a> · <a href="#modes">工作方式</a> · <a href="#install">下载指南</a> · <a href="#community">社区交流</a></p>
+<p align="center"><b><a href="https://www.starixs.com/downloads/stardive">打开 StarDive 官方下载页</a></b> · <a href="#demos">实拍演示</a> · <a href="#why-stardive">核心优势</a> · <a href="#editions">版本对比</a> · <a href="#modes">工作方式</a> · <a href="#install">下载指南</a> · <a href="#community">社区交流</a></p>
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
@@ -18,10 +18,29 @@
 
 <p align="center"><sub>Mac v0.0.30 · macOS 14+（Apple 芯片） · Windows 10 / 11 x64（v0.0.29） · 独立发行版<br />macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac 2027.01 适配中</sub></p>
 
+<a id="demos"></a>
+
+<p align="center">
+  <a href="assets/readme/demo-keynote.mp4">
+    <img src="assets/readme/demo-keynote.webp" width="820" alt="StarDive 语音操控 macOS Keynote 演示：调整页序、修改标题并开始播放" />
+  </a><br />
+  <sub><b>语音操控 Keynote 演示（20 秒）：</b>「把极光那一页移到最前面」→「标题改成『追光之旅』，然后播放」 · <a href="assets/readme/demo-keynote.mp4">720p 原画 MP4</a></sub>
+</p>
+
+<p align="center">
+  <a href="assets/readme/demo-notes.mp4">
+    <img src="assets/readme/demo-notes.webp" width="820" alt="StarDive 六步完整流程演示：用语音将备忘录转为核对清单" />
+  </a><br />
+  <sub><b>六步端到端流程演示（38 秒）：</b>选择共享范围 → 语音下达指令 → 选中转为核对清单 → 随时补充与叫停 · <a href="assets/readme/demo-notes.mp4">720p 原画 MP4</a></sub>
+</p>
+
+<details>
+<summary>查看 StarDive 通用与快捷键设置界面</summary>
 <p align="center">
   <img src="assets/readme-introduction/general-settings.png" width="760" alt="StarDive 通用与快捷键设置" /><br />
   <sub>StarDive 随行小岛与操作设置</sub>
 </p>
+</details>
 
 <br />
 
@@ -60,6 +79,8 @@
 | **跨平台原生桌面客户端** | **macOS 14+（Swift 6）** + **Windows 10/11（Rust + Tauri 2）** + Linux CLI | 仅 macOS（闭源测试） | macOS（Win/Linux 预览） |
 | **多模型、本机语音与中英双语** | **中英双语**；自有 Key、**Ollama / vLLM**、Codex CLI、本机 **Qwen3-ASR / SenseVoice / Whisper** | 仅 OpenAI 模型 | 国际 API + Ollama |
 | **外部 Coding Agent 接入（MCP）** | **11 个 stdio MCP 工具**，直连 Claude Code / Cursor / Codex + 单屏严格隔离 | 无 | MCP 工具 |
+
+> 正在找 **Freefall Windows 版**，或可接本地模型的 **OpenAI Skydive** 开源替代？StarDive 同时提供原生 macOS（Swift 6）与 Windows（Rust + Tauri 2）桌面端，免绑定云端模型。
 
 ---
 
@@ -165,7 +186,7 @@
 
 ## 系统架构
 
-围绕 **OpenAI Skydive** 开启的实时流式桌面交互范式，StarDive 将端侧低延迟感知、全双工语音仲裁与客户端五道 FinalReviewGate 终审解耦到 macOS、Windows 与 Linux 原生执行层：
+围绕 **OpenAI Skydive** 开启的实时流式桌面交互范式并基于 **Freefall** 公开核心持续演进，StarDive 将端侧低延迟感知、全双工语音仲裁与客户端五道 FinalReviewGate 终审解耦到 macOS、Windows 与 Linux 原生执行层：
 
 <p align="center">
   <img src="assets/readme/architecture-zh.png" width="100%" alt="StarDive 系统架构图" />

@@ -36,9 +36,17 @@ import Testing
         #expect(!BrainLaunch.brainKeyAccounts(provider: "OpenAI", liveProvider: LiveProviders.seedRealtime).contains(account))
         let base = [account: "inherited"]
         let arkOnly = BrainLaunch.childEnvironment(base: base, keys: [Doubao.key: "planner"])
-        #expect(arkOnly[account] == nil)
+        #expect(arkOnly[account] == nil && arkOnly[Doubao.key] == nil)
+        #expect(arkOnly["FREEFALL_APP_KEYS"] == Doubao.key)
+        #expect(arkOnly[BrainLaunch.secretsStdinEnv] == "1")
         let both = BrainLaunch.childEnvironment(base: base, keys: [Doubao.key: "planner", account: "voice"])
-        #expect(both[account] == "voice" && both[Doubao.key] == "planner")
+        #expect(both[account] == nil && both[Doubao.key] == nil)
+        #expect(both["FREEFALL_APP_KEYS"] == "\(Doubao.key),\(account)")
+        let payload = try? JSONSerialization.jsonObject(
+            with: BrainLaunch.secretsPayload(ownerToken: nil, keys: [Doubao.key: "planner", account: "voice"])
+        ) as? [String: Any]
+        let payloadKeys = payload?["keys"] as? [String: String]
+        #expect(payloadKeys?[account] == "voice" && payloadKeys?[Doubao.key] == "planner")
     }
 
     @Test func brainGetsTheSelectedProvidersKeyNotEveryKey() {
@@ -81,9 +89,15 @@ import Testing
                     "FREEFALL_DEXTER_KEY": "own-server", "FREEFALL_PROVIDER": "ollama:m"]
         let env = BrainLaunch.childEnvironment(base: base,
                                                keys: ["OPENROUTER_API_KEY": Self.fake, "OPENAI_API_KEY": ""])
-        #expect(env["OPENROUTER_API_KEY"] == Self.fake)  // saved in the Keychain: still reaches the brain
+        // Secrets stay out of child process environment variables and go over stdin instead.
+        #expect(env["OPENROUTER_API_KEY"] == nil)
         #expect(env["OPENAI_API_KEY"] == nil)  // inherited, and an empty Keychain value adds nothing
         #expect(env["openai_api_key"] == nil && env["ANTHROPIC_API_KEY"] == nil && env["TYPESAFE_API_KEY"] == nil)
+        #expect(env[BrainLaunch.secretsStdinEnv] == "1")
+        let payload = try? JSONSerialization.jsonObject(
+            with: BrainLaunch.secretsPayload(keys: ["OPENROUTER_API_KEY": Self.fake, "OPENAI_API_KEY": ""])
+        ) as? [String: Any]
+        #expect((payload?["keys"] as? [String: String]) == ["OPENROUTER_API_KEY": Self.fake])
         // Not a model key: the user's own pointer server and other settings stay.
         #expect(env["FREEFALL_DEXTER_KEY"] == "own-server" && env["FREEFALL_PROVIDER"] == "ollama:m")
         #expect(env["FREEFALL_APP_KEYS"] == "OPENROUTER_API_KEY")
@@ -98,11 +112,14 @@ import Testing
         #expect(a.count == 64 && b.count == 64 && a != b)
         #expect(a.allSatisfy { $0.isHexDigit })
         let env = BrainLaunch.childEnvironment(base: ["PATH": "/usr/bin"], keys: [:], ownerToken: a)
-        #expect(env[BrainLaunch.ownerTokenEnv] == a)
+        #expect(env[BrainLaunch.ownerTokenEnv] == nil)
+        #expect(env[BrainLaunch.secretsStdinEnv] == "1")
         // A token inherited from the app's own environment never reaches a brain.
         let stale = BrainLaunch.childEnvironment(base: [BrainLaunch.ownerTokenEnv: b], keys: [:])
         #expect(stale[BrainLaunch.ownerTokenEnv] == nil)
-        #expect(BrainLaunch.childEnvironment(base: [BrainLaunch.ownerTokenEnv: b], keys: [:], ownerToken: a)[BrainLaunch.ownerTokenEnv] == a)
+        #expect(BrainLaunch.childEnvironment(base: [BrainLaunch.ownerTokenEnv: b], keys: [:], ownerToken: a)[BrainLaunch.ownerTokenEnv] == nil)
+        let payload = try? JSONSerialization.jsonObject(with: BrainLaunch.secretsPayload(ownerToken: a)) as? [String: Any]
+        #expect(payload?["owner_token"] as? String == a)
     }
 
     @Test func keyFingerprintChangesWithTheKey() {

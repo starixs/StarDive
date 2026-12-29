@@ -375,6 +375,10 @@ def test_end_to_end_hotfix_check_apply_fallback_and_health_rollback(tmp_path):
         )
         st = hotfix.runtime_status(patch_root=patch_root, brain_dir=brain_dir)
         assert st["patch_version"] == "0.0.12.1" and st["effective_version"] == "0.0.12.1"
+        boot_mod = _load_module("brain_boot_e2e", "scripts/brain_boot.py")
+        overlay_path, active_meta = boot_mod.select_overlay(patch_root, "0.0.12", mac_sha, keys_file=keys_file)
+        assert overlay_path is not None and active_meta is not None
+        assert active_meta["patch_version"] == "0.0.12.1"
 
         # 5. Two startup failures roll back cleanly to bundled version.
         assert hotfix.record_health(patch_root=patch_root, ok=False)["status"] == "watching"
@@ -390,6 +394,70 @@ def test_end_to_end_hotfix_check_apply_fallback_and_health_rollback(tmp_path):
                 "0.0.12", shell_version="0.0.12", deps_sha256=mac_sha, platform="macos-arm64", feed=feed
             )
         assert not exc_info.value.recoverable
+
+
+def _install_signed_test_overlay(
+    tmp_path: Path,
+    brain_dir: Path,
+    patch_root: Path,
+    *,
+    bundled_ver: str,
+    patch_ver: str,
+    deps_sha: str,
+    files: dict[str, str],
+) -> tuple[Path, Path]:
+    """Create an Ed25519-signed test hotfix overlay under ``patch_root`` and install its public key in ``brain_dir``."""
+    signer = _load_module("sign_update_manifest", "scripts/sign_update_manifest.py")
+    keys_dir = tmp_path / f"keys-{patch_ver}"
+    keys_dir.mkdir(parents=True, exist_ok=True)
+    key_path, keys_file = _make_keypair(keys_dir)
+    (brain_dir / "update_keys.json").write_bytes(keys_file.read_bytes())
+
+    verified_dir = patch_root / "verified" / patch_ver
+    verified_dir.mkdir(parents=True, exist_ok=True)
+    archive_name = f"stardive-brain-{patch_ver}.tar.gz"
+    archive_path = verified_dir / archive_name
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for arcname, content in sorted(files.items()):
+            raw = content.encode("utf-8")
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(raw)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(raw))
+
+    manifest = signer.build_hotfix_manifest(
+        version=patch_ver,
+        min_shell_version=bundled_ver,
+        brain_archive=archive_path,
+        deps_sha256={
+            "macos-arm64": deps_sha,
+            "windows-x64": deps_sha,
+            "linux-x86_64": deps_sha,
+        },
+    )
+    signer.sign_hotfix_manifest(manifest, key_path, verified_dir, keys_file=keys_file)
+
+    overlay_root = patch_root / "versions" / patch_ver
+    if overlay_root.exists():
+        import shutil
+
+        shutil.rmtree(overlay_root)
+    hotfix.extract_brain_archive(archive_path, overlay_root)
+
+    active = {
+        "schema": 1,
+        "patch_version": patch_ver,
+        "base_version": bundled_ver,
+        "deps_sha256": deps_sha,
+        "path": f"versions/{patch_ver}",
+        "verified": f"verified/{patch_ver}",
+        "archive": archive_name,
+        "sha256": manifest["asset"]["sha256"],
+        "failures": 0,
+        "healthy": False,
+    }
+    (patch_root / "active.json").write_text(json.dumps(active), encoding="utf-8")
+    return overlay_root / "freefall", verified_dir
 
 
 def test_brain_boot_loads_verified_overlay_and_falls_back_on_broken_patch(tmp_path):
@@ -416,19 +484,15 @@ def test_brain_boot_loads_verified_overlay_and_falls_back_on_broken_patch(tmp_pa
     )
 
     patch_root = tmp_path / "patches"
-    overlay = patch_root / "versions" / patch_ver / "freefall"
-    overlay.mkdir(parents=True)
-    (overlay / "__init__.py").write_text(f'__version__ = "{patch_ver}"\n', encoding="utf-8")
-    active = {
-        "schema": 1,
-        "patch_version": patch_ver,
-        "base_version": bundled_ver,
-        "deps_sha256": deps_sha,
-        "path": f"versions/{patch_ver}",
-        "failures": 0,
-        "healthy": False,
-    }
-    (patch_root / "active.json").write_text(json.dumps(active), encoding="utf-8")
+    overlay, verified_dir = _install_signed_test_overlay(
+        tmp_path,
+        brain_dir,
+        patch_root,
+        bundled_ver=bundled_ver,
+        patch_ver=patch_ver,
+        deps_sha=deps_sha,
+        files={"freefall/__init__.py": f'__version__ = "{patch_ver}"\n'},
+    )
 
     def run_boot(*extra: str) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -438,7 +502,7 @@ def test_brain_boot_loads_verified_overlay_and_falls_back_on_broken_patch(tmp_pa
             check=True,
         )
 
-    # Valid overlay overrides freefall.__version__.
+    # Valid signed overlay overrides freefall.__version__.
     ok = run_boot()
     assert ok.stdout.strip() == f"{patch_ver} {patch_ver}"
 
@@ -453,8 +517,39 @@ def test_brain_boot_loads_verified_overlay_and_falls_back_on_broken_patch(tmp_pa
     assert refused.stdout.strip() == bundled_ver
     evil_bin.unlink()
 
-    # Broken overlay raising ImportError falls back immediately in the same run and increments failures.
-    (overlay / "__init__.py").write_text("import nonexistent_broken_module_xyz\n", encoding="utf-8")
+    # Tampering an extracted .py file (1 byte changed) causes boot.py to refuse the overlay.
+    orig_init = (overlay / "__init__.py").read_text(encoding="utf-8")
+    (overlay / "__init__.py").write_text(orig_init + "# tampered\n", encoding="utf-8")
+    assert run_boot().stdout.strip() == bundled_ver
+    (overlay / "__init__.py").write_text(orig_init, encoding="utf-8")
+    assert run_boot().stdout.strip() == f"{patch_ver} {patch_ver}"
+
+    # Planting an extra .py file outside the signed archive causes boot.py to refuse the overlay.
+    extra_py = overlay / "injected.py"
+    extra_py.write_text("x = 1\n", encoding="utf-8")
+    assert run_boot().stdout.strip() == bundled_ver
+    extra_py.unlink()
+
+    # Missing or forged signature causes boot.py to refuse the overlay.
+    sig_file = verified_dir / "stardive-hotfix.json.sig"
+    orig_sig = sig_file.read_bytes()
+    sig_file.write_bytes(base64.b64encode(b"\x00" * 64))
+    assert run_boot().stdout.strip() == bundled_ver
+    sig_file.unlink()
+    assert run_boot().stdout.strip() == bundled_ver
+    sig_file.write_bytes(orig_sig)
+    assert run_boot().stdout.strip() == f"{patch_ver} {patch_ver}"
+
+    # Signed broken overlay raising ImportError falls back immediately in the same run and increments failures.
+    _install_signed_test_overlay(
+        tmp_path / "broken",
+        brain_dir,
+        patch_root,
+        bundled_ver=bundled_ver,
+        patch_ver=patch_ver,
+        deps_sha=deps_sha,
+        files={"freefall/__init__.py": "import nonexistent_broken_module_xyz\n"},
+    )
     fallback = run_boot()
     assert fallback.stdout.strip() == bundled_ver
     assert "falling back to bundled brain" in fallback.stderr
@@ -477,29 +572,22 @@ def test_brain_boot_dispatches_stardive_console_entry_with_hotfix(tmp_path):
     )
 
     patch_root = tmp_path / "patches"
-    overlay = patch_root / "versions" / patch_ver / "freefall"
-    overlay.mkdir(parents=True)
-    (overlay / "__init__.py").write_text(f'__version__ = "{patch_ver}"\n', encoding="utf-8")
-    (overlay / "cli.py").write_text(
-        "import os, sys\n"
-        "def main(argv=None):\n"
-        "    print('stardive-entry', sys.argv[0], *sys.argv[1:], os.environ.get('STARDIVE_PATCH_VERSION', ''))\n"
-        "    return 0\n",
-        encoding="utf-8",
-    )
-    (patch_root / "active.json").write_text(
-        json.dumps(
-            {
-                "schema": 1,
-                "patch_version": patch_ver,
-                "base_version": bundled_ver,
-                "deps_sha256": deps_sha,
-                "path": f"versions/{patch_ver}",
-                "failures": 0,
-                "healthy": False,
-            }
-        ),
-        encoding="utf-8",
+    _install_signed_test_overlay(
+        tmp_path,
+        brain_dir,
+        patch_root,
+        bundled_ver=bundled_ver,
+        patch_ver=patch_ver,
+        deps_sha=deps_sha,
+        files={
+            "freefall/__init__.py": f'__version__ = "{patch_ver}"\n',
+            "freefall/cli.py": (
+                "import os, sys\n"
+                "def main(argv=None):\n"
+                "    print('stardive-entry', sys.argv[0], *sys.argv[1:], os.environ.get('STARDIVE_PATCH_VERSION', ''))\n"
+                "    return 0\n"
+            ),
+        },
     )
 
     out = subprocess.run(
@@ -615,7 +703,8 @@ def test_packaging_parity_and_windows_desktop_hardening():
     assert "sign_update_manifest.py sign-hotfix" in wf
     assert "sign_update_manifest.py verify-hotfix" in wf
     assert "cryptography==47.0.1" not in wf
-    assert "CRYPTO_PIN=" in wf
+    assert "--only-binary=:all: --require-hashes --no-deps -r scripts/ci/requirements-signer.txt" in wf
+    assert "CRYPTO_PIN=" not in wf
 
     pkg_ps1 = (ROOT / "windows-ui/package.ps1").read_text(encoding="utf-8")
     assert "SILERO-LICENSE" in pkg_ps1
@@ -657,22 +746,14 @@ def test_hotfix_fallback_never_resurrects_broken_patch_and_rolls_back_on_second_
     )
 
     patch_root = tmp_path / "patches"
-    overlay = patch_root / "versions" / patch_ver / "freefall"
-    overlay.mkdir(parents=True)
-    (overlay / "__init__.py").write_text("import nonexistent_broken_module_abc123\n", encoding="utf-8")
-    (patch_root / "active.json").write_text(
-        json.dumps(
-            {
-                "schema": 1,
-                "patch_version": patch_ver,
-                "base_version": bundled_ver,
-                "deps_sha256": deps_sha,
-                "path": f"versions/{patch_ver}",
-                "failures": 0,
-                "healthy": False,
-            }
-        ),
-        encoding="utf-8",
+    _install_signed_test_overlay(
+        tmp_path,
+        brain_dir,
+        patch_root,
+        bundled_ver=bundled_ver,
+        patch_ver=patch_ver,
+        deps_sha=deps_sha,
+        files={"freefall/__init__.py": "import nonexistent_broken_module_abc123\n"},
     )
 
     def run_boot() -> dict:

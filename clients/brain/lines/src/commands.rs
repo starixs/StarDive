@@ -692,13 +692,24 @@ pub fn parse_line(
             )
         }
         "drag" => {
-            let Some(v) = nums(&tokens, 4) else {
+            let lead = tokens.iter().take_while(|t| res().num.fullmatch(t).is_some()).count();
+            if lead < 4 || lead % 2 != 0 || lead > 80 {
+                return bad("drag needs X1 Y1 X2 Y2".into());
+            }
+            let Some(v) = nums(&tokens, lead) else {
                 return bad("drag needs X1 Y1 X2 Y2".into());
             };
-            if !(bounds.contains(v[0], v[1]) && bounds.contains(v[2], v[3])) {
-                return bad("drag point outside screenshot".into());
+            for pair in v.chunks_exact(2) {
+                if !bounds.contains(pair[0], pair[1]) {
+                    return bad("drag point outside screenshot".into());
+                }
             }
-            cmd("drag", args! {"x1" => v[0], "y1" => v[1], "x2" => v[2], "y2" => v[3]})
+            let mut a = args! {"x1" => v[0], "y1" => v[1], "x2" => v[v.len() - 2], "y2" => v[v.len() - 1]};
+            if v.len() > 4 {
+                let pts: Vec<Value> = v.chunks_exact(2).map(|p| json!([p[0], p[1]])).collect();
+                a.insert("points".into(), Value::Array(pts));
+            }
+            cmd("drag", a)
         }
         "scroll" => {
             let Some(v) = nums(&tokens, 4) else {
@@ -850,7 +861,20 @@ pub fn format_command(cmd: &Command) -> String {
             let tail = format!(" {button}") + &if count > 1 { format!(" x{count}") } else { String::new() };
             format!("click {} {}{tail}", a("x"), a("y"))
         }
-        "drag" => format!("drag {} {} {} {}", a("x1"), a("y1"), a("x2"), a("y2")),
+        "drag" => {
+            if let Some(pts) = cmd.args.get("points").and_then(Value::as_array).filter(|p| p.len() > 2) {
+                let parts: Vec<String> = pts
+                    .iter()
+                    .filter_map(|p| {
+                        let arr = p.as_array()?;
+                        Some(format!("{} {}", arr.first()?.as_i64()?, arr.get(1)?.as_i64()?))
+                    })
+                    .collect();
+                format!("drag {}", parts.join(" "))
+            } else {
+                format!("drag {} {} {} {}", a("x1"), a("y1"), a("x2"), a("y2"))
+            }
+        }
         "scroll" => format!("scroll {} {} {} {}", a("x"), a("y"), a("dx"), a("dy")),
         v if RECT_VERBS.contains(&v) => format!("{v} {} {} {} {}", a("x"), a("y"), a("w"), a("h")),
         "point_at" => {
@@ -879,6 +903,20 @@ pub fn grid_to_frame(cmd: Command, width: i64, height: i64) -> Parsed {
         if let (Some(x), Some(y)) = (a.get(kx).and_then(Value::as_i64), a.get(ky).and_then(Value::as_i64)) {
             a.insert(kx.into(), json!(grid_to_px(x, width)));
             a.insert(ky.into(), json!(grid_to_px(y, height)));
+        }
+    }
+    if cmd.verb == "drag" {
+        if let Some(pts) = a.get("points").and_then(Value::as_array).cloned() {
+            let mapped: Vec<Value> = pts
+                .iter()
+                .filter_map(|p| {
+                    let arr = p.as_array()?;
+                    let x = grid_to_px(arr.first()?.as_i64()?, width);
+                    let y = grid_to_px(arr.get(1)?.as_i64()?, height);
+                    Some(json!([x, y]))
+                })
+                .collect();
+            a.insert("points".into(), Value::Array(mapped));
         }
     }
     if RECT_VERBS.contains(&cmd.verb.as_str()) {

@@ -164,7 +164,8 @@ public enum Disclosure {
     public static func recipients(provider: String, model: String? = nil, liveProvider: String?, openAIKey: Bool,
                                   localBaseURL: String? = nil, voiceLocal: Bool = false,
                                   decider: String? = nil,
-                                  brainSpecs: [String] = [], baseURL: (String) -> String? = { _ in nil }) -> [String] {
+                                  brainSpecs: [String] = [], baseURL: (String) -> String? = { _ in nil },
+                                  brainURL: String? = nil) -> [String] {
         var out: [String] = []
         func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
         let vendor = vendor(for: provider)
@@ -176,6 +177,15 @@ public enum Disclosure {
         add(deciderCompany(decider))
         if openAIKey { add("OpenAI") }
         brainSpecs.forEach { add(recipient(spec: $0, baseURL: baseURL)) }
+        if let rawBrain = brainURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawBrain.isEmpty,
+           let parsed = URL(string: rawBrain),
+           let scheme = parsed.scheme?.lowercased(),
+           scheme == "ws" || scheme == "wss",
+           let host = parsed.host, !host.isEmpty,
+           !isLoopback(host: host) {
+            add("the StarDive server at \(host)")
+        }
         return out
     }
 
@@ -329,10 +339,11 @@ public enum Disclosure {
     /// Turning Live on later asks again with it named (`Consent`).
     public static func firstRun(provider: String, model: String?, liveProvider: String, liveOn: Bool,
                                 openAIKey: Bool, localBaseURL: String? = nil, voiceLocal: Bool = false,
-                                memoryOn: Bool = false, decider: String? = nil) -> String {
+                                memoryOn: Bool = false, decider: String? = nil,
+                                brainURL: String? = nil) -> String {
         firstRun(recipients: recipients(provider: provider, model: model, liveProvider: liveOn ? liveProvider : nil,
                                         openAIKey: openAIKey, localBaseURL: localBaseURL, voiceLocal: voiceLocal,
-                                        decider: decider),
+                                        decider: decider, brainURL: brainURL),
                  voiceLocal: voiceLocal, memoryOn: memoryOn)
     }
 
