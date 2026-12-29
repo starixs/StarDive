@@ -26,3 +26,24 @@ of running instantly. The branch matches the longest polite forms first
 (`请你/请您/麻烦你/麻烦您/你帮我/您帮我/请/麻烦/帮我`), allows spaces or
 commas after them, and keeps non-command sentences, bare `你...` and the
 browser-only shortcut scope unchanged.
+
+## Fast-lane guard boundary
+
+The same script also replays the fast-lane guards (`match_fast_lane`, drive
+mode, macOS, no prior scroll) for ambiguous recall (`撤回` in 微信/飞书) and
+non-browser pagination (`下一页`/`上一页` in Keynote/PowerPoint), each behind
+nine polite lead-ins (bare plus `请`, `请你`, `请您`, `麻烦你`, `麻烦您`,
+`麻烦您，`, `请帮我`, `豆包，`), alongside 27 controls that must still match
+locally (explicit `撤销` in 微信, `下一页`/`上一页` in Safari/Chrome).
+
+| checkout | guarded phrases blocked | leaked to local command | controls still matched |
+| --- | --- | --- | --- |
+| 12238f30 (`main` baseline) | 4 / 36 | 32 / 36 | 27 / 27 |
+| branch | 36 / 36 | 0 / 36 | 27 / 27 |
+
+On the baseline the guards compare the raw phrase against `撤回`, `下一页`,
+`上一页` before `instant.match` strips the polite lead-in, so any prefixed
+form (`请你撤回` in 微信, `请你下一页` in Keynote) fired `press cmd+z` or a
+scroll command locally instead of going to the planner. The branch routes the
+guard check through `instant.strip_polite_prefix`, the same normalization
+`match` applies, while still passing the original text to `instant.match`.

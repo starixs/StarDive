@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 
 from freefall import instant
+from freefall.stardive.fast_lane import match_fast_lane
 
 BASES = [
     ("刷新页面", "press", dict(keys=("cmd", "r"))),
@@ -27,6 +29,53 @@ GUARDS = [
     "你刷新页面",
     "麻烦你把窗口最大化",
 ]
+
+
+# Fast-lane boundary: these phrases must reach the cloud model no matter which
+# polite lead-in precedes them (bare forms were already guarded on main).
+FAST_PREFIXES = ["", "请", "请你", "请您", "麻烦你", "麻烦您", "麻烦您，", "请帮我", "豆包，"]
+FAST_GUARDED = [
+    ("撤回", "微信"),
+    ("撤回", "飞书"),
+    ("下一页", "Keynote"),
+    ("上一页", "Microsoft PowerPoint"),
+]
+FAST_ALLOWED = [
+    ("撤销", "微信"),
+    ("下一页", "Safari"),
+    ("上一页", "Google Chrome"),
+]
+
+
+def run_fast_lane(now: float) -> dict:
+    guarded = []
+    for prefix in FAST_PREFIXES:
+        for base, app in FAST_GUARDED:
+            text = prefix + base
+            intent, _ = match_fast_lane(text, mode="drive", platform="macos", app=app, last_scroll=None, now=now)
+            guarded.append(
+                dict(
+                    text=text,
+                    app=app,
+                    blocked=intent is None,
+                    emitted=None if intent is None else intent.kind,
+                )
+            )
+    allowed = []
+    for prefix in FAST_PREFIXES:
+        for base, app in FAST_ALLOWED:
+            text = prefix + base
+            intent, _ = match_fast_lane(text, mode="drive", platform="macos", app=app, last_scroll=None, now=now)
+            allowed.append(dict(text=text, app=app, emitted=intent is not None))
+    return dict(
+        guarded=len(guarded),
+        blocked=sum(case["blocked"] for case in guarded),
+        leaked=[case["text"] + " in " + case["app"] for case in guarded if not case["blocked"]],
+        allowed=len(allowed),
+        allowed_emitted=sum(case["emitted"] for case in allowed),
+        cases=guarded,
+        allowed_cases=allowed,
+    )
 
 
 def run() -> dict:
@@ -59,6 +108,7 @@ def run() -> dict:
         guards_rejected=sum(g["rejected"] for g in guards),
         guards=len(guards),
         browser_scope_preserved=scope is None,
+        fast_lane=run_fast_lane(time.monotonic()),
         results=results,
         guard_results=guards,
     )

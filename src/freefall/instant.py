@@ -380,6 +380,22 @@ def _quoted(s: str) -> str | None:
     return None
 
 
+def strip_polite_prefix(text: str) -> str:
+    """The phrase `match` evaluates after polite lead-ins and trailing punctuation.
+
+    Exposed for fast-lane guards that must inspect the same phrase `match` sees
+    (`请你撤回` -> `撤回`), while the caller keeps the original text for planning
+    and logs.
+    """
+    if not isinstance(text, str):
+        return ""
+    request = _POLITE.sub("", text.strip())
+    if please := _PLEASE_SUFFIX.search(request):
+        request = request[: please.start()].rstrip().removesuffix(",")
+    s = request.replace("’", "'").rstrip(" .!。！").strip()
+    return _ZH_POLITE_PREFIX.sub("", s).strip()
+
+
 def match(
     text: str,
     *,
