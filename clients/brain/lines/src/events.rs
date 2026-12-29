@@ -294,9 +294,7 @@ pub fn plan_events(
             while let Some(ch) = it.next() {
                 let u = ch.len_utf16();
                 let crlf_pair = ch == '\r' && it.peek() == Some(&'\n');
-                if units + u > TYPE_CHUNK
-                    || (crlf_pair && !chunk.is_empty() && units + u + 1 > TYPE_CHUNK)
-                {
+                if units + u > TYPE_CHUNK || (crlf_pair && !chunk.is_empty() && units + u + 1 > TYPE_CHUNK) {
                     evs.push(OsEvent {
                         text: Some(std::mem::take(&mut chunk)),
                         flags: f,
