@@ -96,6 +96,7 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
     await settings.screenshot({path:path.join(evidence,"settings.png")});
     await island.screenshot({path:path.join(evidence,"island.png"),omitBackground:true});
     const click=(p,s)=>p.locator(s).evaluate(b=>b.click());
+    await click(settings,'#uiLanguage [data-lang="zh-Hans"]'); // Later checks match Chinese UI text.
     const official=await settings.evaluate(()=>window.__TAURI__.core.invoke("official_build"));
     const checkModel=async(provider,model)=>{
       assert.equal(await settings.getAttribute(`[data-provider="${provider}"]`,"aria-pressed"),"true");
@@ -182,8 +183,10 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
     await island.locator("#prompt").press("Enter");
     await answer.waitForFunction(()=>document.querySelector("#reading").textContent.includes("选择共享范围"));
     await click(island,"#keyboard");
+    await island.waitForSelector("#prompt");
     assert.equal(await island.inputValue("#prompt"),"Sample 007");
     await click(island,"#stop");
+    await island.waitForSelector("#editor",{state:"hidden"});
     await island.waitForFunction(()=>["暂停聆听","开始说话","点麦克风说话"].some(t=>document.querySelector("#caption strong").textContent.includes(t))||document.querySelector("#caption strong").textContent==="");
     await click(settings,'nav button:first-child');
     await click(settings,'button[data-mode="background"]');
