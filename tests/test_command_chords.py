@@ -1,9 +1,11 @@
 """Key chords that mix whitespace and "+" in command lines."""
 
+import asyncio
+
 import pytest
 
 from freefall import instant
-from freefall.commands import Command, LineParser, Rejected, parse_line
+from freefall.commands import Command, LineParser, Rejected, parse_line, wire_line
 
 
 def keys(line):
@@ -82,3 +84,96 @@ def test_line_parser_streams_whitespace_chord():
     p = LineParser(width=1280, height=800)
     assert p.feed("press ctrl shift+t\n")[0].args["keys"] == ["control", "shift", "t"]
     assert parse_line("press ctrl shift+t").source is None
+
+
+def desktop_press_keys(line):
+    """Mirror the desktop parsers (`clients/core/src/lines.rs` combo and Swift
+    `Keys.parseCombo`): only "+" joins keys, `cmd++` is cmd and "+"."""
+    assert line.startswith("press "), line
+    rest = line[len("press ") :]
+    if "+" not in rest:
+        return [rest.split()[0].lower()]
+    text = "".join(rest.split()).lower()
+    keys = text.split("+")
+    if text.endswith("++"):
+        keys = keys[:-2] + ["+"]
+    assert all(keys), line
+    return keys
+
+
+@pytest.mark.parametrize(
+    "line, wire",
+    [
+        ("press ctrl shift+t", "press control+shift+t"),
+        ("press shift n", "press shift+n"),
+        ("press option shift+n", "press option+shift+n"),
+        ("press cmd shift p", "press cmd+shift+p"),
+        ("press shift cmd+4", "press shift+cmd+4"),
+        ("press command shift t", "press cmd+shift+t"),
+        ("press cmd shift 4", "press cmd+shift+4"),
+        ("press shift enter", "press shift+return"),
+        ("press control shift tab", "press control+shift+tab"),
+        ("press cmd option esc", "press cmd+option+escape"),
+        ("press ctrl shift + t", "press control+shift+t"),
+        ("press command shift + plus", "press cmd+shift++"),
+        ("press cmd + +", "press cmd++"),
+        ("press cmd++", "press cmd++"),
+        ("press cmd + shift + t", "press cmd+shift+t"),
+        ("press shift + t", "press shift+t"),
+        ("press cmd + l", "press cmd+l"),
+        ("hotkey ctrl shift+t", "press control+shift+t"),
+        ("Key cmd shift 4", "press cmd+shift+4"),
+        ("press cmd+shift+t", "press cmd+shift+t"),
+        ("press enter (skipped: an earlier line was refused)", "press return"),
+    ],
+)
+def test_wire_line_serializes_chords_for_desktop_parsers(line, wire):
+    # The desktop parsers only join keys with "+"; the raw whitespace chord
+    # lost keys there (`press shift n` pressed only shift, `press ctrl
+    # shift+t` pressed ctrlshift+t). The wire line must keep every planned key,
+    # and the model text stays on Command.raw for display.
+    cmd = parse_line(line)
+    assert isinstance(cmd, Command) and cmd.verb == "press"
+    assert cmd.raw == line
+    out = wire_line(cmd)
+    assert out == wire
+    assert desktop_press_keys(out) == cmd.args["keys"]
+
+
+def test_wire_line_leaves_other_lines_alone():
+    for line in ("click 10 20", 'type "hello"', "waited", "scroll 10 20 0 -3"):
+        cmd = parse_line(line)
+        if cmd is not None:
+            assert wire_line(cmd) == cmd.raw
+    # A literal "+" key alone stays as written: a bare "press +" is invalid.
+    plus = parse_line("press plus")
+    assert plus.args["keys"] == ["+"]
+    assert wire_line(plus) == "press plus"
+
+    class Table:
+        table = "t1"
+
+        def get(self, n):
+            return dict(role="AXButton", title="Send") if n == 2 else None
+
+    assert wire_line(parse_line("press #2", elements=Table())) == "press #2"
+
+
+def test_session_sends_plus_chord_to_the_desktop(monkeypatch):
+    from brain_host import as_brain_host
+    from test_elements import client
+    from test_server import send, until
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with client() as (ws, s):
+            work = asyncio.create_task(s.call("act", lines=["press ctrl shift+t"]))
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "press control+shift+t"
+            assert desktop_press_keys(c["line"]) == ["control", "shift", "t"]
+            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+            out = await work
+            assert out[-1].startswith("press ctrl shift+t")  # display keeps model text
+
+    asyncio.run(run())

@@ -38,3 +38,25 @@ behavior.
 The shared Rust/Python line parity fixture recorded two `press command shift t`
 cases as `["cmd"]`; both are updated to `["cmd", "shift", "t"]`, and
 `clients/brain/lines/src/commands.rs` mirrors the new rule.
+
+## Desktop handoff
+
+The client runs the emitted `computer.commands` `line`, not the brain's
+parsed keys. Both desktop parsers (`clients/core/src/lines.rs` `combo` and
+Swift `FreefallCore/Commands.swift` / `Keys.parseCombo`) only join keys with
+`+`, so a whitespace chord parsed by the brain still lost keys on the wire.
+The benchmark mirrors the desktop `+` chord parser and compares the raw line
+with `commands.wire_line` (the line sent to the client; `cmd.raw` stays the
+model text for display):
+
+| checkout | desktop keys match model request |
+| --- | --- |
+| raw line (`main` wire) | 5 / 20 |
+| `wire_line` (branch) | 20 / 20 |
+
+On `main` the wire line was the raw text: `press shift n` sent keys
+`["shift"]`, `press ctrl shift+t` sent `["ctrlshift", "t"]`, and `hotkey ...`
+/ `Key ...` were not `press` lines at all. The branch serializes `press`
+commands as `press key+key` (literal plus stays `press cmd++`; a lone `+` key
+keeps its raw `press plus`), while `press #N`, clicks, typing and other lines
+are unchanged and `cmd.raw` still feeds labels, logs and feedback.

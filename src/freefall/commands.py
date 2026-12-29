@@ -215,6 +215,22 @@ class Rejected:
 
 Parsed = Union[Command, Rejected]
 
+
+def wire_line(cmd: "Command") -> str:
+    """The line sent to the desktop client for `cmd`.
+
+    Desktop parsers (Rust `clients/core/src/lines.rs`, Swift
+    `FreefallCore/Commands.swift`) read press chords as `key+key+key`.
+    The brain also accepts whitespace-separated chords; serialize them
+    with `+` so the client presses every key the brain planned. `cmd.raw`
+    keeps the model's text for display, logs and feedback.
+    """
+    keys = cmd.args.get("keys") if cmd.verb == "press" else None
+    if not keys or list(keys) == ["+"]:
+        return cmd.raw
+    return "press " + "+".join(keys)
+
+
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
 _SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})

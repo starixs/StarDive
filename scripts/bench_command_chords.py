@@ -7,6 +7,26 @@ import json
 
 from freefall.commands import Command, Rejected, parse_line
 
+try:
+    from freefall.commands import wire_line
+except ImportError:  # main before the wire boundary fix
+    wire_line = None
+
+
+def desktop_press_keys(line: str) -> list[str] | None:
+    """Mirror the Rust/Swift desktop parsers: only "+" joins keys."""
+    if not line.startswith("press "):
+        return None
+    rest = line[len("press ") :]
+    if "+" not in rest:
+        words = rest.split()
+        return [words[0].lower()] if words else None
+    text = "".join(rest.split()).lower()
+    keys = text.split("+")
+    if text.endswith("++"):
+        keys = keys[:-2] + ["+"]
+    return keys if all(keys) else None
+
 
 def positive_cases() -> list[tuple[str, list[str]]]:
     return [
@@ -85,6 +105,23 @@ def run() -> dict:
     for line, expected in legacy_cases():
         status, keys = resolve(line)
         legacy.append(dict(line=line, expected=expected, got=keys, preserved=keys == expected))
+    handoff = []
+    for line, expected in positive_cases():
+        parsed = parse_line(line)
+        if not (isinstance(parsed, Command) and parsed.args.get("keys") == expected):
+            continue
+        wire = wire_line(parsed) if wire_line else parsed.raw
+        handoff.append(
+            dict(
+                line=line,
+                raw_keys=desktop_press_keys(parsed.raw),
+                wire=wire,
+                wire_keys=desktop_press_keys(wire),
+                expected=expected,
+                raw_ok=desktop_press_keys(parsed.raw) == expected,
+                wire_ok=desktop_press_keys(wire) == expected,
+            )
+        )
     return dict(
         cases=len(results),
         summary=summary,
@@ -92,9 +129,13 @@ def run() -> dict:
         guards=len(guards),
         legacy_preserved=sum(x["preserved"] for x in legacy),
         legacy=len(legacy),
+        handoff_cases=len(handoff),
+        raw_wire_ok=sum(h["raw_ok"] for h in handoff),
+        wire_ok=sum(h["wire_ok"] for h in handoff),
         results=results,
         guard_results=guards,
         legacy_results=legacy,
+        handoff_results=handoff,
     )
 
 
