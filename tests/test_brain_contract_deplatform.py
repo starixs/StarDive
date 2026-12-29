@@ -1021,7 +1021,7 @@ def test_unified_session_live_and_drive_capabilities_have_zero_platform_forks(mo
             s.owner_proof = "a" * 64
             s.mode = "drive"
             s.modes = {"drive", "background"}
-            s.capabilities = {"live", "seed.direct", "seed.jev", "input.local_confirm"}
+            s.capabilities = {"live", "seed.direct", "input.local_confirm"}
 
             assert s.direct_live_client is True
             assert s.stream_audio_live_client is True
@@ -1072,7 +1072,7 @@ def test_unified_session_live_and_drive_capabilities_have_zero_platform_forks(mo
             # Unverified owner=False stays False across all four properties.
             s.owner = False
             s.mode = "drive"
-            s.capabilities = {"live", "seed.direct", "seed.jev", "input.local_confirm"}
+            s.capabilities = {"live", "seed.direct", "input.local_confirm"}
             assert s.direct_live_client is False
             assert s.stream_audio_live_client is False
             assert s.direct_ws_drive_client is False
@@ -1124,7 +1124,7 @@ def test_unified_session_live_and_drive_capabilities_have_zero_platform_forks(mo
             s.owner_proof = "a" * 64
             s.mode = "drive"
             s.modes = {"drive"}
-            s.capabilities = {"live", "seed.direct", "seed.jev", "input.local_confirm"}
+            s.capabilities = {"live", "seed.direct", "input.local_confirm"}
             frame = s.ring.push(
                 Frame(_jpeg_bytes(), 1280, 800, s.clock.now(), meta={"display": 1, "scale": 1.0, "meta_received": True})
             )
