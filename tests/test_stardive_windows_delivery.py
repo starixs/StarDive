@@ -1,129 +1,35 @@
 """Offline Windows StarDive delivery through the native mapping and UI boundaries."""
 
 import asyncio
+import io
 import json
 from functools import partial
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from PIL import Image
 import pytest
 
 from brain_host import as_brain_host
 
 from freefall.config import RAIXIS_STARDIVE
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.server import windows_click
 from freefall.server.dispatch import LiveStep
 from freefall.server.session import NoModel
 from freefall.types import Frame
 from test_qwen_live_control import Client
-from test_windows_click_history import jpeg
 
 
-def desktop():
-    s = Client("success").session
-    s.platform, s.owner, s.desktop = "windows", True, SimpleNamespace()
-    s.brain = partial(s.brain, model=NoModel())
-    s.cfg.provider = "raixis:test"
-    s.voice_session_id = "offline"
-    s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
-    s.ws.send = AsyncMock()
-    return s
-
-
-@pytest.mark.parametrize("case", ["blink", "evicted", "both", "focus", "covered"])
-def test_windows_live_click(monkeypatch, case):
-    as_brain_host(monkeypatch, "windows")
-
-    async def run():
-        s = desktop()
-        monkeypatch.setattr(windows_click, "foreground", lambda point=None: 2 if point and case == "focus" else 1)
-        s.request = AsyncMock(return_value={"ok": False, "error": "stale_target"})
-        count = 2 if case == "blink" else 20
-        for seq in range(1, count + 1):
-            x = 8 if seq == count and case != "evicted" else None
-            if case == "covered" and seq == 3:
-                x = 150
-            f = s.ring.push(Frame(jpeg(x), 640, 360, s.clock.now()))
-            if seq == 1:
-                source = f
-            data = dict(seq=seq, display=1, scale=1, mapping_floor=max(0, seq - 15))
-            await s.receive(json.dumps(dict(type="media.frame.meta", data=data)))
-        assert not s.direct_live_client
-        step = LiveStep(source, "drive")
-        await s.live_act(["click 150 95"], step=step)
-        if case in ("focus", "covered"):
-            assert not step.sent
-            s.request.assert_not_awaited()
-        else:
-            s.request.assert_awaited_once()
-            item = s.request.await_args.kwargs["cmds"][0]
-            assert item["frame_seq"] == item["seq"] == (1 if count == 2 else 20)
-            assert item["line"] == "click 150 95"
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize(
-    "line,fg_changes,expect_sent",
-    [
-        ('open "计算器"', False, True),
-        ('open "计算器"', True, True),
-        ("press ArrowLeft", False, True),
-        ('type "2048"', False, True),
-        ("press ArrowLeft", True, False),
-        ('type "2048"', True, False),
-    ],
-)
-def test_windows_live_open_and_drive_input_survive_pixel_blink(monkeypatch, line, fg_changes, expect_sent):
-    as_brain_host(monkeypatch, "windows")
-
-    async def run():
-        s = desktop()
-        if line.startswith("open "):
-            s.owner_proof = "verified"
-            s.capabilities.add("input.open_app")
-            if not fg_changes:
-                s.desktop = None
-        fg_state = [1]
-        monkeypatch.setattr(windows_click, "foreground", lambda point=None: fg_state[0])
-        s.request = AsyncMock(
-            return_value={
-                "ok": True,
-                "observed": {"via": "windows-app", "open": "app", "opened_app": "计算器"}
-                if line.startswith("open ")
-                else {"via": "hid-events"},
-            }
-        )
-        source = s.ring.push(Frame(jpeg(None), 640, 360, s.clock.now()))
-        await s.receive(
-            json.dumps(
-                dict(
-                    type="media.frame.meta",
-                    data=dict(seq=1, display=1, scale=1, region=[0, 0, 640, 360], mapping_floor=0),
-                )
-            )
-        )
-        if fg_changes:
-            fg_state[0] = 2
-        s.ring.push(Frame(jpeg(8), 640, 360, s.clock.now()))
-        await s.receive(
-            json.dumps(
-                dict(
-                    type="media.frame.meta",
-                    data=dict(seq=2, display=1, scale=1, region=[0, 0, 640, 360], mapping_floor=0),
-                )
-            )
-        )
-        step = LiveStep(source, "drive")
-        await s.live_act([line], step=step)
-        assert step.sent is expect_sent
-        if expect_sent:
-            s.request.assert_awaited_once()
-        else:
-            s.request.assert_not_awaited()
-
-    asyncio.run(run())
+def jpeg(mark_x: int | None = None, size: tuple[int, int] = (640, 360)) -> bytes:
+    im = Image.new("RGB", size, (230, 232, 235))
+    if mark_x is not None:
+        for dx in range(6):
+            for dy in range(6):
+                x = min(size[0] - 1, max(0, mark_x + dx))
+                y = min(size[1] - 1, max(0, 20 + dy))
+                im.putpixel((x, y), (20, 40, 200))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
 
 
 def test_progress_cross_step_clicks_and_stale_recovery_do_not_false_stall():
@@ -223,9 +129,8 @@ def test_windows_direct_ws_drive_survives_pixel_blink_and_scaled_inspect(monkeyp
         s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
         s.request = AsyncMock(return_value={"ok": True, "observed": {"via": "hid-events"}})
 
-        # WireGate remains non-direct on Windows while direct-WS Drive is enabled.
         assert s.direct_live_client is False
-        assert s.windows_direct_ws_drive_client is True
+        assert s.direct_ws_drive_client is True
         b = s.brain(planning=False, live_step=1)
         assert isinstance(b.gate, WireGate) and b.gate.direct is False
 
@@ -273,9 +178,9 @@ def test_windows_direct_ws_drive_fails_closed_on_security_boundaries(monkeypatch
         s.request = AsyncMock(return_value={"ok": True, "observed": {"via": "hid-events"}})
 
         if case in ("no_owner_proof", "background"):
-            assert s.windows_direct_ws_drive_client is False
+            assert s.direct_ws_drive_client is False
         else:
-            assert s.windows_direct_ws_drive_client is True
+            assert s.direct_ws_drive_client is True
 
         source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
         await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=1, display=1, scale=1.0))))
@@ -401,9 +306,8 @@ def test_windows_direct_ws_drive_delegates_deletion_confirm_to_client_dialogue_c
         s.brain = partial(s.brain, model=NoModel())
         s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
 
-        # Keep direct_live_client / WireGate.direct False on Windows while delegating confirm handoff.
         assert s.direct_live_client is False
-        assert s.windows_direct_ws_drive_client is True
+        assert s.direct_ws_drive_client is True
         assert s.stream_audio_live_client is True
 
         source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
@@ -516,8 +420,8 @@ def test_windows_direct_ws_drive_without_local_confirm_keeps_server_confirm_requ
         s.brain = partial(s.brain, model=NoModel())
         s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
 
-        assert s.windows_direct_ws_drive_client is True
-        assert s.windows_dialogue_confirm_client is False
+        assert s.direct_ws_drive_client is True
+        assert s.dialogue_confirm_client is False
 
         source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
         await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=1, display=1, scale=1.0))))
@@ -539,8 +443,8 @@ def test_windows_direct_ws_drive_without_local_confirm_keeps_server_confirm_requ
     asyncio.run(run())
 
 
-def test_windows_dialogue_confirm_client_covers_oss_qwen_and_excludes_background(monkeypatch):
-    """Canonical `windows_dialogue_confirm_client` aligns OSS BYOK `qwen-direct` in Drive mode
+def test_dialogue_confirm_client_covers_oss_qwen_and_excludes_background(monkeypatch):
+    """Canonical `dialogue_confirm_client` aligns OSS BYOK `qwen-direct` in Drive mode
     (including `stream_audio_live_client` + `semantic_vad_ec` parity) and stays synchronized
     with `dispatch._local_review_enabled`, while keeping Background sessions on single
     server-side confirmation."""
@@ -554,16 +458,11 @@ def test_windows_dialogue_confirm_client_covers_oss_qwen_and_excludes_background
     s.capabilities = {"live", "input.local_confirm"}
     s.mode = "drive"
     assert s.stream_audio_live_client is True
-    assert s.windows_dialogue_confirm_client is True
-    assert _local_review_enabled(s) is True
-
-    # Embedded desktop handle must never desynchronize WireGate and WireSink handoff.
-    s.desktop = object()
-    assert s.windows_dialogue_confirm_client is True
+    assert s.dialogue_confirm_client is True
     assert _local_review_enabled(s) is True
 
     # Switching to Background keeps streaming audio but disables client Gate 4 dialogue handoff.
     s.mode = "background"
     assert s.stream_audio_live_client is True
-    assert s.windows_dialogue_confirm_client is False
+    assert s.dialogue_confirm_client is False
     assert _local_review_enabled(s) is False

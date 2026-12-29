@@ -3,7 +3,6 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
-import os
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
@@ -120,7 +119,7 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
-        desktop_deepseek = self.vendor == "deepseek" and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
+        is_deepseek = self.vendor == "deepseek"
         truncated = False
         self.timing = StreamTiming()
         received = False
@@ -132,13 +131,13 @@ class OpenAICompatibleProvider:
             finish="finish_reason",
             base_url=self.base_url,
             model_spec=self.name,
-            map_http_error=_deepseek_error if desktop_deepseek else None,
+            map_http_error=_deepseek_error if is_deepseek else None,
         ):
             # Even a tool fragment or an unfinished line is already output.
             received = received or bool(ev.get("choices") or ev.get("usage"))
             if "error" in ev:
                 err = ev["error"]
-                if desktop_deepseek:
+                if is_deepseek:
                     message = "DeepSeek stream failed"
                 else:
                     msg = err.get("message", "") if isinstance(err, dict) else str(err)

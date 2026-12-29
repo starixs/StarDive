@@ -111,7 +111,7 @@ def test_keyboard_failure_stops_and_preserves_error(monkeypatch, error):
 
     async def run():
         s = session(monkeypatch)
-        s.desktop, s.owner = Mock(), True
+        s.owner, s.owner_proof = True, "verified"
         s.emit = AsyncMock()
         b = s.brain(planning=True, model=FakeProvider())
         b._check_workflow = True
@@ -137,33 +137,6 @@ def test_keyboard_failure_stops_and_preserves_error(monkeypatch, error):
     asyncio.run(run())
 
 
-def test_gateway_history_is_local_and_cleared_on_capture_change(monkeypatch):
-    import json
-
-    from freefall.server import windows_click
-    from freefall.server.session import ArkConversation
-
-    async def run():
-        s = session(monkeypatch)
-        s.desktop, s.owner = Mock(), True
-        s.live = Mock(spec=ArkConversation)
-        s.cfg.provider = "raixis:test"
-        monkeypatch.setattr(windows_click, "foreground", lambda: 1)
-        for seq in range(2, 23):
-            frame = s.ring.push(Frame(b"fixture", 320, 180, s.clock.now()))
-            data = dict(seq=seq, display=1, scale=1, mapping_floor=max(0, seq - 15))
-            await s.receive(json.dumps(dict(type="media.frame.meta", data=data)))
-            assert s.click_history.frames[-1][0] is frame
-        assert len(s.click_history.frames) == 21 and s.mapping_floor == 7
-        s.mode = "background"
-        s.ring.push(Frame(b"fixture", 320, 180, s.clock.now()))
-        data["seq"] = 23
-        await s.receive(json.dumps(dict(type="media.frame.meta", data=data)))
-        assert s.click_history is None
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize(
     "error", ["open_needs_location", "open_not_found", "focus_unverified", "open_failed", "off_target_window"]
 )
@@ -173,8 +146,7 @@ def test_visual_open_only_after_explicit_no_input(error, route, monkeypatch):
 
     async def run():
         s = session(monkeypatch)
-        s.desktop = Mock()
-        s.owner = True
+        s.owner, s.owner_proof = True, "verified"
         s.live = Mock(spec=ArkConversation)
         s.live.job = asyncio.current_task()
         s.cfg.provider = "raixis:test"
@@ -214,8 +186,7 @@ def test_visual_open_only_after_explicit_no_input(error, route, monkeypatch):
 def test_instant_followup_is_private_and_respects_memory(success, monkeypatch):
     async def run():
         s = session(monkeypatch)
-        s.desktop, s.desktop_memory = Mock(), Mock()
-        s.desktop_memory.context.return_value = ""
+        s._client_memory_enabled = True
         s.emit = s.fresh = s.publish_tasks = s.label = AsyncMock()
         text = "打开飞书"
         task = s.tasks.add(text, activate=True)
@@ -238,7 +209,7 @@ def test_instant_followup_is_private_and_respects_memory(success, monkeypatch):
         prompt = "\n".join(b.private_hints)
         assert text in prompt and "private diagnostic" not in prompt
         assert ("focus_unverified" in prompt) == (not success)
-        s.desktop_memory = None
+        s._client_memory_enabled = False
         assert not s.history
 
     asyncio.run(run())
@@ -250,7 +221,7 @@ def test_foreground_prompt_uses_element_table_budget(count, monkeypatch):
 
     async def run():
         s = session(monkeypatch)
-        s.desktop, s.owner = Mock(), True
+        s.owner, s.owner_proof = True, "verified"
         s.capabilities = {"ax.query"}
         b = s.brain(planning=True, model=FakeProvider())
         b.task = "找到工具栏中的目标"
@@ -260,7 +231,7 @@ def test_foreground_prompt_uses_element_table_budget(count, monkeypatch):
             for i in range(count)
         ]
         s.request = AsyncMock(return_value=dict(frame=[320, 180], windows=[[0, 0, 320, 180]], elements=items))
-        hints = await b._frame_hints(frame)
+        hints = await b._foreground_controls(s, frame)
         prompt = build_context(
             task=b.task, frame=frame, turn=1, max_turns=1, held="", confirmed=[], feedback=[], hints=hints
         )

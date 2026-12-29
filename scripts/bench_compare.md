@@ -33,6 +33,12 @@ clock. Endpoint-only replays have no task success flag and are not accepted.
   `right_only`. It omits transitions and paired estimates. Equal counts
   do not establish a tie. Each summary count is checked against that
   side's recorded rows, regardless of where its run numbers start.
+- Each click-v1 provider is scheduled for the same cases and repeats.
+  The selected provider must cover every case recorded anywhere in its
+  file. If both sides omit a case that another provider recorded, the
+  comparison still reports missing rows and omits paired estimates.
+  A case absent from all rows cannot be inferred from adjusted totals.
+  Planned counts in all three report formats must be positive integers.
 - A recorded click-v1 first-hit time must be finite and nonnegative,
   including in older reports. A paired difference can still be negative.
 - For click-v1, a provider with no position check or no passed check

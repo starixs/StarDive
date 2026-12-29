@@ -20,6 +20,7 @@ function normalizeIdlePauseMinutes(value){
 }
 const DEFAULT_VOICE_SHORTCUT="LeftShift+Z";
 const DEFAULT_TASK_SHORTCUT="LeftShift+X";
+const RAIXIS_AUTH_STATE_KEY="raixis-auth-state";
 const SHORTCUT_KEY_NAMES={
   Space:"Space",Enter:"Enter",Tab:"Tab",Backspace:"Backspace",Delete:"Delete",
   Home:"Home",End:"End",PageUp:"PageUp",PageDown:"PageDown",
@@ -1887,7 +1888,8 @@ function settings(){
     if(!$("memoryOn").closest("section").hidden)memoryAction("read");
   });
   const buttons=official?["login","whoami","logout","recharge"].map($):[];
-  let accountBusy=false,lowCredits=false;
+  let accountBusy=false,accountOp=null,accountToken=0,lowCredits=false;
+  try{if(localStorage.getItem(RAIXIS_AUTH_STATE_KEY)==="signing_in")localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
   const balanceRefresh=$("balanceRefresh"),balanceError=$("balanceError");
   async function recharge(){
     if(!official)return;
@@ -1901,8 +1903,23 @@ function settings(){
     }
   }
   async function accountAction(op){
-    if(!official||accountBusy)return;
+    if(!official){
+      if(op==="login"){
+        try{if(localStorage.getItem(RAIXIS_AUTH_STATE_KEY)==="signing_in")localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
+      }
+      return;
+    }
+    if(accountBusy){
+      if(!(op==="login"&&accountOp==="whoami")){
+        if(op==="login"&&accountOp!=="login"){
+          try{if(localStorage.getItem(RAIXIS_AUTH_STATE_KEY)==="signing_in")localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
+        }
+        return;
+      }
+    }
+    const myToken=++accountToken;
     accountBusy=true;
+    accountOp=op;
     balanceRefresh.disabled=true;
     balanceRefresh.textContent="刷新中…";
     balanceError.hidden=true;
@@ -1911,9 +1928,15 @@ function settings(){
     $("cancelLogin").hidden=op!=="login";
     buttons.forEach(x=>x.disabled=true);
     $("accountNote").textContent=op==="whoami"?"正在同步账号…":op==="login"?"请在浏览器中完成登录授权…":"正在退出…";
+    if(op==="login"){try{localStorage.setItem(RAIXIS_AUTH_STATE_KEY,"signing_in");}catch{}}
     try{
       const a=await request(op);
+      if(myToken!==accountToken)return;
       signedIn=a.signed===true;
+      try{
+        if(signedIn)localStorage.setItem(RAIXIS_AUTH_STATE_KEY,"signed_in");
+        else localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);
+      }catch{}
       lowCredits=signedIn&&(a.debt>0||a.credits<=0);
       balanceRefresh.hidden=!official||!lowCredits;
       $("accountDescription").hidden=signedIn;
@@ -1992,6 +2015,7 @@ function settings(){
       }
       render();
     }catch(e){
+      if(myToken!==accountToken)return;
       if(op==="whoami"&&lowCredits){
         // Keep the last known balance until the server confirms recovery or sign-out.
         balanceError.textContent="刷新失败，显示上次余额。请检查网络后重试。";
@@ -2007,20 +2031,29 @@ function settings(){
         $("login").hidden=false;
         $("logout").hidden=true;
       }
+      if(op==="login"){
+        try{
+          if(/已取消登录/.test(String(e||"")))localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);
+          else localStorage.setItem(RAIXIS_AUTH_STATE_KEY,"signin_failed");
+        }catch{}
+      }
       $("accountNote").textContent=String(e);
     }finally{
-      accountBusy=false;
-      balanceRefresh.disabled=false;
-      balanceRefresh.textContent="刷新余额";
-      $("accountBannerAction").disabled=false;
-      $("cancelLogin").hidden=true;
-      buttons.forEach(x=>x.disabled=false);
-      if(op==="login"&&signedIn)loginPending=true;
-      if(!signedIn)loginPending=false;
-      updateFeedbackUiVisibility?.();
-      syncSetup();
-      checkVoiceGuide();
-      globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
+      if(myToken===accountToken){
+        accountBusy=false;
+        accountOp=null;
+        balanceRefresh.disabled=false;
+        balanceRefresh.textContent="刷新余额";
+        $("accountBannerAction").disabled=false;
+        $("cancelLogin").hidden=true;
+        buttons.forEach(x=>x.disabled=false);
+        if(op==="login"&&signedIn)loginPending=true;
+        if(!signedIn)loginPending=false;
+        updateFeedbackUiVisibility?.();
+        syncSetup();
+        checkVoiceGuide();
+        globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
+      }
     }
   }
   if(official){
@@ -3039,6 +3072,24 @@ function island(){
   // and returns the ID of an actually displayed option, never a new command.
   let cornerEnabled=false,cornerChecked=false,pendingCornerCard=undefined,islandSurfaceStore=null;
   let corner=null,underApproval=null,choiceHandler=null,lastFailedTask="";
+  let raixisProblemState=(()=>{
+    try{
+      const v=localStorage.getItem(RAIXIS_AUTH_STATE_KEY);
+      return v==="signing_in"||v==="signin_failed"?v:undefined;
+    }catch{return undefined;}
+  })();
+  function syncSigninProblemState(rawState){
+    if(rawState==="signed_in"){
+      raixisProblemState=undefined;
+      if(corner?.kind==="problem"&&corner.problemKind==="raixis_signin")dismissOutput();
+      return;
+    }
+    const next=rawState==="signing_in"||rawState==="signin_failed"?rawState:undefined;
+    raixisProblemState=next;
+    if(corner?.kind==="problem"&&corner.problemKind==="raixis_signin"&&corner.problemState!==next){
+      present({...corner,problemState:next,seq:(corner.seq||0)+1});
+    }
+  }
   let pausedByIdleSilence=false,listeningPaused=false,liveConfirmationNote=false;
   let answerRevision=0,lastOutput=null,dismissedOutput=null;
   const bumpAnswerRevision=()=>++answerRevision;
@@ -3145,18 +3196,19 @@ function island(){
     if(!stripped.text)return false;
     const options=kind==="reply"?stripped.options:[];
     question=question||options.length>0;
+    const problemKind=kind==="problem"?classifyProblem(stripped.text):undefined;
+    const problemState=problemKind==="raixis_signin"?raixisProblemState:undefined;
     if(dismissedOutput&&dismissedOutput.revision===revision&&dismissedOutput.kind===kind&&dismissedOutput.text===stripped.text)return true;
     const same=corner&&lastOutput?.revision===revision&&lastOutput.text===stripped.text&&lastOutput.kind===kind;
-    if(same&&corner.question===question&&corner.note===note&&(corner.options||[]).join("\n")===options.join("\n"))return true;
+    if(same&&corner.question===question&&corner.note===note&&corner.problemState===problemState&&(corner.options||[]).join("\n")===options.join("\n"))return true;
     // Streaming reply on the same revision keeps stable card id + monotonic seq so CornerAnswer
     // updates text in-place without destroying scroll position or text selection.
     const sameStream=Boolean(corner&&kind==="reply"&&corner.kind==="reply"&&lastOutput?.revision===revision);
     dismissedOutput=null;
     lastOutput={revision,text:stripped.text,kind};
-    const problemKind=kind==="problem"?classifyProblem(stripped.text):undefined;
     const cardId=sameStream?corner.id:crypto.randomUUID();
     const seq=sameStream?(corner.seq||0)+1:1;
-    present({kind,text:stripped.text,question,options,note,problemKind,id:cardId,seq});
+    present({kind,text:stripped.text,question,options,note,problemKind,problemState,id:cardId,seq});
     if(!editing){
       if(live?.connected)view?.render();
       else ready();
@@ -3198,9 +3250,24 @@ function island(){
     if(m.action==="settings"&&corner.kind==="problem")panel(/权限|共享范围|录屏/.test(corner.text)?"privacy-settings":"settings");
     if(m.action==="privacy-settings"&&corner.kind==="problem"){dismissOutput();panel("privacy-settings");}
     if(m.action==="account-settings"&&corner.kind==="problem"){dismissOutput();panel("account-settings");}
-    if(m.action==="login"&&corner.kind==="problem"){dismissOutput();panel("login-account");}
-    if(m.action==="cancel-login"&&corner.kind==="problem"){dismissOutput();panel("cancel-login");}
-    if(m.action==="refresh-account"&&corner.kind==="problem"){dismissOutput();panel("refresh-account");}
+    if(m.action==="login"&&corner.kind==="problem"){
+      if(corner.problemKind==="raixis_signin"){
+        try{localStorage.setItem(RAIXIS_AUTH_STATE_KEY,"signing_in");}catch{}
+        syncSigninProblemState("signing_in");
+      }else dismissOutput();
+      panel("login-account");
+    }
+    if(m.action==="cancel-login"&&corner.kind==="problem"){
+      if(corner.problemKind==="raixis_signin"){
+        try{localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
+        syncSigninProblemState(undefined);
+      }else dismissOutput();
+      panel("cancel-login");
+    }
+    if(m.action==="refresh-account"&&corner.kind==="problem"){
+      if(corner.problemKind!=="raixis_signin")dismissOutput();
+      panel("refresh-account");
+    }
     if(m.action==="reconnect"&&corner.kind==="problem"){
       dismissOutput();
       const cur=prefs();
@@ -4095,7 +4162,14 @@ function island(){
       say("设置已变化","设置已变化，请重新打开指令框（指令已保留）。","failure_visible");return;
     }
     if(live?.connected){
-      if([...text].length>200){input.setCustomValidity("连续语音中每条指令最多 200 字");input.reportValidity();return;}
+      if([...text].length>2000){
+        const limitMsg=globalThis.StarDiveI18n?.t
+          ?globalThis.StarDiveI18n.t("连续语音中每条指令最多 2000 字","Each live voice message is limited to 2000 characters",p.uiLanguage)
+          :"连续语音中每条指令最多 2000 字";
+        input.setCustomValidity(limitMsg);
+        input.reportValidity();
+        return;
+      }
       const call=live;
       call.lastAnswer="";call.lastQuestion=false;call.replyRevision=0;call.replyDone=false;
       clearOutput();clearChoices();edit(false);
@@ -4266,7 +4340,10 @@ function island(){
       }
     }
   });
-  addEventListener("storage",e=>{if(e.key?.startsWith(prefKey()+"-"))view?.render();});
+  addEventListener("storage",e=>{
+    if(e.key===RAIXIS_AUTH_STATE_KEY){syncSigninProblemState(e.newValue);return;}
+    if(e.key?.startsWith(prefKey()+"-"))view?.render();
+  });
   input.addEventListener?.("input",()=>input.setCustomValidity(""));
   if(!view)$("more").onclick=()=>panel("settings");
   $("keyboard").onclick=e=>input.hidden?openInput():view?edit(false):send(e);

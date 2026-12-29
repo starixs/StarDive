@@ -25,18 +25,20 @@ def store(tmp_path, monkeypatch):
 
 def test_default_on_and_explicit_off_survives_empty_store(store):
     assert store.enabled and wm.Memory("raixis").enabled
+    assert store.path == Path.home() / ".stardive" / "memory.bin"
     assert not store.path.exists()
     store.record("first task")
     assert wm.Memory("ark").tasks == ["first task"]
+    assert wm.Memory("raixis").tasks == ["first task"]
     store.update(dict(action="clear"))
     assert wm.Memory("ark").enabled and not wm.Memory("ark").tasks
     store.update(dict(action="toggle", enabled=False))
     reopened = wm.Memory("ark")
-    assert not reopened.enabled and wm.Memory("raixis").enabled
+    assert not reopened.enabled and not wm.Memory("raixis").enabled
     reopened.record("ignored")
-    assert not wm.Memory("ark").tasks
+    assert not wm.Memory("ark").tasks and not wm.Memory("raixis").tasks
     reopened.update(dict(action="toggle", enabled=True))
-    assert wm.Memory("ark").enabled
+    assert wm.Memory("ark").enabled and wm.Memory("raixis").enabled
 
 
 def test_each_update_merges_intervening_writes(store):
@@ -59,9 +61,9 @@ def test_local_memory_policy(store):
     assert len(store.tasks) == 2
     assert "默认用中文回复".encode() not in store.path.read_bytes()
     assert wm.Memory("ark").context() == store.context()
-    assert not wm.Memory("raixis").context()
+    assert wm.Memory("raixis").context() == store.context()
     store.update(dict(action="toggle", enabled=False))
-    assert not wm.Memory("ark").context()
+    assert not wm.Memory("ark").context() and not wm.Memory("raixis").context()
     store.record("ignored")
     assert "ignored" not in store.tasks
     store.update(dict(action="remove", kind="preferences", text="i use arc"))
@@ -71,7 +73,7 @@ def test_local_memory_policy(store):
     assert not reopened.enabled and not reopened.tasks and not reopened.preferences
 
 
-def test_limits_and_isolation(store):
+def test_limits_and_global_tag_validation(store):
     store.update(dict(action="toggle", enabled=True))
     for i in range(16):
         store.record("我喜欢 " + str(i) + " " + "示例" * 200)
@@ -79,8 +81,8 @@ def test_limits_and_isolation(store):
     assert len(store.tasks[0]) == 200
     assert len(store.context()) == 1500
     assert store.context().startswith("Stated preferences: 我喜欢 15")
-    other = wm.Memory("raixis")
-    other.path.write_bytes(store.path.read_bytes())
+    assert wm.Memory("raixis").tasks == store.tasks
+    store.path.write_bytes(wm._encode(store.snapshot(), b"stardive-memory-wrong-v1\0"))
     with pytest.raises(ValueError):
         wm.Memory("raixis")
 
@@ -210,7 +212,7 @@ def test_windows_memory_edit_preference_and_reject_secrets(store):
     assert wm.Memory("ark").preferences == ["回复尽量简短"]
 
 
-def test_failed_stopped_and_asked_tasks_never_pollute_windows_memory(store, monkeypatch):
+def test_fastbrain_task_events_report_completion_semantics_for_client_memory(store, monkeypatch):
     from freefall.config import ARK_SEED, Config
     from freefall.server.session import Session
 
@@ -225,33 +227,38 @@ def test_failed_stopped_and_asked_tasks_never_pollute_windows_memory(store, monk
             self.events.append(json.loads(raw))
 
     async def run():
-        # 1. Fast-brain task: stopped and asked must NOT write to desktop_memory; done MUST write.
         ws = _SinkWS()
         cfg = Config(provider=ARK_SEED, decider="local", stt="none")
         s = Session(cfg, ws)
-        s.desktop_memory = store
         try:
             await s.record_fastbrain_task("请记住：失败的偏好", outcome="stopped")
             await s.record_fastbrain_task("请记住：追问中的偏好", outcome="asked")
-            assert store.tasks == [] and store.preferences == []
-
+            await s.record_fastbrain_task("请记住：sk-secret-key-value", outcome="done")
             await s.record_fastbrain_task("请记住：完成后的偏好", outcome="done")
-            assert store.tasks == ["请记住：完成后的偏好"]
-            assert store.preferences == ["完成后的偏好"]
+
+            finals = [
+                ev["data"]
+                for ev in ws.events
+                if ev["type"] == "task.updated" and ev["data"].get("state") in ("done", "stopped")
+            ]
+            assert [(f["title"], f["state"], bool(f.get("needs_input"))) for f in finals] == [
+                ("请记住：失败的偏好", "stopped", False),
+                ("请记住：追问中的偏好", "done", True),
+                ("请记住：完成后的偏好", "done", False),
+            ]
+            assert store.tasks == [] and store.preferences == []
         finally:
             await s.close()
 
-        # 2. Regular planner task: max_turns / asked must NOT pollute desktop_memory.
-        store.update(dict(action="clear"))
         monkeypatch.setattr(
             "freefall.server.session.get_provider", lambda *_: FakeProvider(script='say "要发给谁？"\n')
         )
         async with client(platform="windows") as (cws, cs):
-            cs.desktop_memory = store
             cs.cfg.provider = "fake"
             await send(cws, "input.text.append", text="记住：别存这条未完成任务")
             await ack(cws, (await until(cws, "computer.commands"))["cmds"][0])
-            await until(cws, "task.updated", state="done")
+            done_ev = await until(cws, "task.updated", state="done")
+            assert done_ev.get("needs_input") is True
             if cs.job:
                 await cs.job
             assert wm.Memory("ark").tasks == []

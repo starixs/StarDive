@@ -20,7 +20,7 @@ if($CaptionVersion){
  $v4 = if($CaptionVersion -match '^\d+\.\d+\.\d+$'){"$CaptionVersion.0"}else{$CaptionVersion}
  $options += "/DCAPTION_VERSION=$v4"
 }
-$specific=@('bridge.py','native.py','LICENSE','LICENSES\Freefall-MIT.txt','brain\python\Lib\site-packages\freefall\server\windows_caption.py')
+$specific=@('bridge.py','native.py','LICENSE','LICENSES\Freefall-MIT.txt')
 $items=Get-ChildItem -LiteralPath $stage -Recurse -Force
 if($items.Count -eq 0 -or ($items | Where-Object {$_.Attributes -band [IO.FileAttributes]::ReparsePoint})){throw 'Invalid stage'}
 $files=@($items | Where-Object {-not $_.PSIsContainer})

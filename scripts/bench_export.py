@@ -20,8 +20,10 @@ from freefall.bench_live import RunResult
 
 if __package__:
     from .bench_click_timing import click_timing, speed_click_timing
+    from .bench_compare import REPLAY_CASES, SPEED_CASES, click_plan_size
 else:
     from bench_click_timing import click_timing, speed_click_timing
+    from bench_compare import REPLAY_CASES, SPEED_CASES, click_plan_size
 
 TIMES = ("action_ms", "feedback_ms", "pointer_ms", "answer_ms", "done_ms", "endpoint_ms")
 SPEED_FIELDS = set(TIMES) | {
@@ -35,7 +37,6 @@ SPEED_FIELDS = set(TIMES) | {
     "decider_frames",
     "replans_skipped",
 }
-SCENARIOS = {"click", "find", "search", "answer", "scroll"}
 STATUSES = {"passed", "miss", "empty", "invalid", "unsupported", "provider_error", "timeout", "diverged", "incomplete"}
 
 
@@ -88,10 +89,19 @@ def summary(data, fixture_ids=False):
         kind, clock = ("endpoint", "endpoint_ms") if endpoint else ("speed", "action_ms")
         planned = data["args"]["runs"]
         require(type(planned) is int and planned > 0)
+        # Per-case run counts cannot detect a whole missing group of failures.
+        if endpoint:
+            require(data["results"].keys() == REPLAY_CASES)
+        elif "scenario" in data["args"]:
+            scenario = data["args"]["scenario"]
+            require(
+                isinstance(scenario, str)
+                and data["results"].keys() == (SPEED_CASES if scenario == "all" else {scenario})
+            )
         for case, runs in data["results"].items():
             require(isinstance(runs, list) and len(runs) == planned)
             if not endpoint:
-                require(case in SCENARIOS)
+                require(case in SPEED_CASES)
             timed = endpoint or case != "click" or speed_click_timing(runs) is None
             withheld += int(not timed)
             for index, row in enumerate(runs, 1):
@@ -121,9 +131,13 @@ def summary(data, fixture_ids=False):
             set(data)
             <= {"schema", "suite_sha256", "prompt_sha256", "runs", "seed", "warmup", "timeout_s", "summary", "trials"}
         )
+        repeats = data.get("runs")
+        if "runs" in data:
+            require(type(repeats) is int and repeats > 0)
         groups = defaultdict(list)
         for r in data["trials"]:
             require(r["status"] in STATUSES)
+            require(type(r["repeat"]) is int and r["repeat"] > 0 and (repeats is None or r["repeat"] <= repeats))
             require(
                 set(r)
                 <= {
@@ -150,8 +164,13 @@ def summary(data, fixture_ids=False):
                 }
             )
             groups[r["provider"]].append(r)
-        require({k: len(rows) for k, rows in groups.items()} == {k: v["trials"] for k, v in data["summary"].items()})
+        require(groups.keys() == data["summary"].keys())
+        if repeats is not None:
+            planned = click_plan_size(data["trials"], repeats)
+            require(all(len(rows) == planned for rows in groups.values()))
         for provider, trials in groups.items():
+            count = data["summary"][provider]["trials"]
+            require(type(count) is int and count == len(trials))
             eligible = click_timing(data, provider, trials) is None
             withheld += int(not eligible)
             for r in trials:

@@ -1,7 +1,8 @@
-"""Windows equivalent of FreefallCore/Memory.swift, scoped to a local user and provider."""
+"""Windows equivalent of FreefallCore/Memory.swift, stored in global ~/.stardive/memory.bin."""
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 import re
 import uuid
@@ -12,21 +13,20 @@ from freefall.raixis_auth import _windows_session_bytes
 from . import windows_storage as storage
 
 _LIMIT = 12
-ALLOWED_PROVIDERS = frozenset(
-    {
-        "raixis",
-        "ark",
-        "ollama",
-        "openai-compatible",
-        "deepseek",
-        "bailian",
-        "openai",
-        "anthropic",
-        "gemini",
-        "openrouter",
-        "chatgpt",
-    }
+_PROVIDER_ORDER = (
+    "raixis",
+    "ark",
+    "ollama",
+    "openai-compatible",
+    "deepseek",
+    "bailian",
+    "openai",
+    "anthropic",
+    "gemini",
+    "openrouter",
+    "chatgpt",
 )
+ALLOWED_PROVIDERS = frozenset(_PROVIDER_ORDER)
 _SENSITIVE = re.compile(
     r"password|passwd|passcode|api[\s_-]*key|secret|token|private[\s_-]*key|credential|"
     r"密码|口令|验证码|密钥|令牌|私钥|助记词|银行卡号|身份证号",
@@ -94,14 +94,30 @@ def _encode(data, tag):
     return _windows_session_bytes(tag + json.dumps(data, ensure_ascii=False, allow_nan=False).encode(), protect=True)
 
 
+def _merge_unique(groups):
+    out = []
+    seen = set()
+    for entries in groups:
+        for item in entries:
+            key = item.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(item)
+            if len(out) >= _LIMIT:
+                return out
+    return out
+
+
 class Memory:
-    def __init__(self, provider, *, recover=True, load=True):
+    def __init__(self, provider: str = "raixis", *, recover=True, load=True):
         if not isinstance(provider, str) or provider not in ALLOWED_PROVIDERS:
             raise ValueError("invalid memory provider")
-        self.path = Path.home() / ".stardive" / f"memory-{provider}.bin"
-        self.tag = f"stardive-memory-{provider}-v1\0".encode()
+        self.provider = provider
+        self.path = Path.home() / ".stardive" / "memory.bin"
+        self.tag = b"stardive-memory-global-v1\0"
         self.pending = self.path.with_suffix(".pending.bin")
-        self.retry_tag = f"stardive-memory-{provider}-pending-v1\0".encode()
+        self.retry_tag = b"stardive-memory-global-pending-v1\0"
         self.loaded = False
         if not load:
             return  # One-shot writers load the latest snapshot inside update().
@@ -110,9 +126,54 @@ class Memory:
             if recover:
                 self._recover()
 
+    def _migrate_legacy(self):
+        parent = self.path.parent
+        scan_order = (self.provider, *(p for p in _PROVIDER_ORDER if p != self.provider))
+        valid = []
+        for p in scan_order:
+            legacy_path = parent / f"memory-{p}.bin"
+            try:
+                lraw = storage.read_existing(legacy_path)
+            except OSError:
+                continue
+            if lraw is None:
+                continue
+            try:
+                ldata = _decode(lraw, f"stardive-memory-{p}-v1\0".encode())
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(ldata.get("enabled"), bool):
+                continue
+            valid.append((p, ldata))
+        if not valid:
+            return None
+        first_prov, first_data = valid[0]
+        if first_prov == self.provider:
+            enabled = first_data["enabled"]
+        else:
+            enabled = False if any(d["enabled"] is False for _, d in valid) else True
+        meta = {k: v for k, v in first_data.items() if k not in ("enabled", "tasks", "preferences")}
+        return {
+            **meta,
+            "enabled": enabled,
+            "tasks": _merge_unique([d["tasks"] for _, d in valid]),
+            "preferences": _merge_unique([d["preferences"] for _, d in valid]),
+        }
+
+    def _unlink_legacy_files(self):
+        parent = self.path.parent
+        for p in _PROVIDER_ORDER:
+            with suppress(OSError):
+                (parent / f"memory-{p}.bin").unlink(missing_ok=True)
+            with suppress(OSError):
+                (parent / f"memory-{p}.pending.bin").unlink(missing_ok=True)
+
     def _reload(self, raw):
         self._raw = raw
-        self._data = _decode(raw, self.tag) if raw is not None else dict(enabled=True, tasks=[], preferences=[])
+        if raw is not None:
+            self._data = _decode(raw, self.tag)
+        else:
+            self._data = self._migrate_legacy() or dict(enabled=True, tasks=[], preferences=[])
         if not isinstance(self._data.get("enabled"), bool):
             raise ValueError("invalid memory format")
         self.enabled = self._data["enabled"]
@@ -189,6 +250,8 @@ class Memory:
                     self.pending.unlink(missing_ok=True)
                 except OSError:
                     pass  # reset epoch was durably recorded first
+            if req.get("action") == "clear":
+                self._unlink_legacy_files()
             return result
 
     def _update(self, req, reset):

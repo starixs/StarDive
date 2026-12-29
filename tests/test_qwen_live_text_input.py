@@ -377,15 +377,12 @@ def test_submit_text_advances_interrupt_seq_and_clears_stale_barge_in(monkeypatc
 
 
 def test_windows_hosted_qwen_text_click_survives_ambient_pixel_change(monkeypatch):
-    from unittest.mock import Mock
     import brain_host
-    from freefall.server import windows_click
 
     brain_host.as_brain_host(monkeypatch, "windows")
 
     async def _run():
         monkeypatch.setattr(auth, "is_official_build", lambda: False)
-        monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 200, 0, 0, 1280, 800))
 
         holder: list[Session | None] = [None]
         ws = _FakeWS(holder)
@@ -393,7 +390,7 @@ def test_windows_hosted_qwen_text_click_survives_ambient_pixel_change(monkeypatc
         s = Session(cfg, ws)
         holder[0] = s
         s.owner = True
-        s.desktop = Mock()
+        s.owner_proof = "a" * 64
         s.platform = "windows"
         s.mode = "drive"
         s.capture_mode = "screen"
@@ -459,7 +456,6 @@ def test_windows_hosted_qwen_text_click_survives_ambient_pixel_change(monkeypatc
         push_frame(1, (235, 235, 235))
         await push_meta(1)
         assert s.live is None
-        assert s.click_history is None
 
         await _send(s, "input.text.append", text="点击中间按钮", live_provider=RAIXIS_STARDIVE)
         assert s.job is not None
@@ -474,7 +470,6 @@ def test_windows_hosted_qwen_text_click_survives_ambient_pixel_change(monkeypatc
         says = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
         assert cmds == ["click 640 400"]
         assert says == ["已点击目标按钮"]
-        assert s.click_history is not None
         await s.close()
 
     asyncio.run(_run())
