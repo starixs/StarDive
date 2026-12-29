@@ -573,7 +573,11 @@ pub fn roi_patch_mutated(
             let o = row + px * 4;
             let l1 = rgb_to_bt601_luma(source_bgra[o + 2], source_bgra[o + 1], source_bgra[o]);
             let l2 = rgb_to_bt601_luma(latest_bgra[o + 2], latest_bgra[o + 1], latest_bgra[o]);
-            let d = l1.abs_diff(l2) as u64;
+            let db = source_bgra[o].abs_diff(latest_bgra[o]);
+            let dg = source_bgra[o + 1].abs_diff(latest_bgra[o + 1]);
+            let dr = source_bgra[o + 2].abs_diff(latest_bgra[o + 2]);
+            let dl = l1.abs_diff(l2);
+            let d = u64::from(dl.max(dr).max(dg).max(db));
             sum_delta += d;
             if d >= 16 {
                 changed += 1;
@@ -1366,5 +1370,32 @@ mod tests {
         scale_tile_diff_coords(&mut summary, 2560, 1440, 1280, 720);
         assert_eq!(summary.changed_rect, Some([100, 50, 200, 100]));
         assert_eq!(summary.diff_tiles, vec![[35, 400, 200, 30, 20]]);
+    }
+
+    #[test]
+    fn roi_patch_mutated_detects_isoluminant_red_green_flip_and_preserves_caret_immunity() {
+        let (w, h) = (128u32, 128u32);
+        let mut red = vec![0u8; (w * h * 4) as usize];
+        let mut green = vec![0u8; (w * h * 4) as usize];
+        // RGB(255, 0, 0) and RGB(0, 130, 0) share identical BT.601 luma (~76).
+        for px in red.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 0, 255, 255]);
+        }
+        for px in green.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 130, 0, 255]);
+        }
+        assert_eq!(rgb_to_bt601_luma(255, 0, 0), rgb_to_bt601_luma(0, 130, 0));
+        assert!(roi_patch_mutated(&red, &green, w, h, 64, 64, 32));
+        assert!(roi_patch_mutated_scaled(&red, w, h, &green, w, h, 64, 64, 32));
+
+        // A narrow 2x20 blinking caret inside the 64x64 ROI stays exempt.
+        let mut caret = red.clone();
+        for py in 54..74 {
+            for px in 63..65 {
+                let o = ((py * w + px) * 4) as usize;
+                caret[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        assert!(!roi_patch_mutated(&red, &caret, w, h, 64, 64, 32));
     }
 }

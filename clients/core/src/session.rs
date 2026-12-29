@@ -786,6 +786,10 @@ impl<T: Transport> Client<T> {
         if self.cfg.advertise_live {
             capabilities.push(CAPABILITIES[1].to_string()); // "live"
             capabilities.push(CAPABILITIES[2].to_string()); // "voice.out"
+            if self.cfg.owner_token.is_some() && self.cfg.mode == Mode::Drive {
+                capabilities.push("seed.direct".into());
+                capabilities.push("seed.jev".into());
+            }
         }
         if self.cfg.advertise_ui_surface {
             capabilities.push("ui.surface.v1".into());
@@ -1192,7 +1196,7 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    pub(crate) fn stop_seed_live(&mut self) -> Result<(), String> {
+    pub fn stop_seed_live(&mut self) -> Result<(), String> {
         self.seed_live = false;
         self.hosted_qwen_text = false;
         self.send(ev::LIVE_STOP, &json!({}))

@@ -328,11 +328,6 @@ pub fn run_with_output(
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
-    let desktop = verified
-        && !a.fake
-        && a.text.is_some()
-        && client_name.starts_with("stardive-windows/")
-        && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1");
     cfg.mode = a.mode;
     if a.mode == Mode::Background && !a.connection_check() {
         if a.fake {
@@ -380,9 +375,6 @@ pub fn run_with_output(
         return Ok(());
     }
     let ready = ready_to_share(&mut c, hooks.consent.as_mut(), &created, &a.brain, &mut output)?;
-    if desktop {
-        println!("SD verified");
-    }
     let sent = ready
         && c.capture_once().map_err(|e| {
             if a.text.is_some() {
@@ -392,9 +384,6 @@ pub fn run_with_output(
             }
         })?;
     if !ready || c.sharing_stopped()? {
-        if desktop {
-            println!("SD terminal escape");
-        }
         output("stopped: Esc pressed twice".into());
         return Ok(());
     }
@@ -402,9 +391,6 @@ pub fn run_with_output(
         output(line);
     }
     if !sent {
-        if desktop {
-            return Err("desktop capture refused".into());
-        }
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
@@ -418,205 +404,16 @@ pub fn run_with_output(
             let start = Instant::now();
             stay_connected(&mut c, Duration::from_secs(a.stay), || start.elapsed())
         }
-        Some(text) if desktop && std::env::var("STARDIVE_LIVE").as_deref() == Ok("1") => {
-            c.start_seed_live(text)?;
-            let start = Instant::now();
-            let live_max = live_max_duration();
-            let mut last = start;
-            let mut pacer = FramePacer::default();
-            pacer.note_sent(start, c.last_frame_captured_at());
-            let mut action_armed_at: Option<Instant> = None;
-            let mut last_sample = start;
-            while live_max.is_none_or(|limit| start.elapsed() < limit) {
-                c.poll_user()?;
-                if c.stopped() {
-                    break;
-                }
-                let now = Instant::now();
-                let mut timeout = if c.has_pending_inspect() {
-                    Duration::ZERO
-                } else {
-                    LOCAL_SAMPLE_INTERVAL
-                        .saturating_sub(now.saturating_duration_since(last_sample))
-                        .min(Duration::from_millis(33))
-                };
-                if let Some(due) = pacer.next_due_in(now) {
-                    timeout = timeout.min(due);
-                }
-                let count = c.results_total();
-                let ev = c.pump(timeout)?;
-                if c.stopped() {
-                    break;
-                }
-                let now = Instant::now();
-                let mut flush_now = false;
-                if let Some(posted) = c.take_action_posted_at() {
-                    action_armed_at = Some(posted);
-                    if pacer.note_boundary_with_verification(Some(posted), true, true) {
-                        flush_now = true;
-                    }
-                }
-                if is_user_turn_boundary(ev.as_ref()) && pacer.note_boundary(None, false) {
-                    flush_now = true;
-                }
-                if is_verification_end_event(ev.as_ref()) {
-                    pacer.end_verification();
-                }
-
-                if let Some(max_edge) = c.take_pending_inspect() {
-                    pacer.note_attempt(now);
-                    let sent = c.capture_inspect(max_edge)?;
-                    if c.stopped() {
-                        break;
-                    }
-                    if sent {
-                        if !c.last_inspect_was_roi() {
-                            let done = Instant::now();
-                            pacer.note_sent(done, c.last_frame_captured_at());
-                            if !pacer.has_action_boundary() {
-                                action_armed_at = None;
-                            }
-                            last = done;
-                            last_sample = done;
-                        }
-                        continue;
-                    }
-                }
-
-                if flush_now {
-                    pacer.note_attempt(now);
-                    let sent = c.capture_once()?;
-                    if c.stopped() {
-                        break;
-                    }
-                    let done = Instant::now();
-                    if sent {
-                        pacer.note_sent(done, c.last_frame_captured_at());
-                        if !pacer.has_action_boundary() {
-                            action_armed_at = None;
-                        }
-                        last = done;
-                    }
-                    last_sample = done;
-                    continue;
-                }
-
-                if now.saturating_duration_since(last_sample) >= LOCAL_SAMPLE_INTERVAL
-                    || pacer.next_due_in(now).is_some_and(|d| d.is_zero())
-                    || action_armed_at.is_some()
-                {
-                    last_sample = now;
-                    match c
-                        .sample_for_pacing()
-                        .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?
-                    {
-                        SampleResult::Unsupported => {
-                            if count != c.results_total() || last.elapsed() >= Duration::from_millis(300) {
-                                let sent = c.capture_once()?;
-                                if c.stopped() {
-                                    break;
-                                }
-                                if sent {
-                                    last = Instant::now();
-                                }
-                            }
-                        }
-                        SampleResult::Sampled {
-                            changed, captured_at, ..
-                        } => {
-                            if pacer.on_sample(changed, now, captured_at, false) == PaceDecision::SendNow {
-                                pacer.note_attempt(now);
-                                let sent = c.capture_once()?;
-                                if c.stopped() {
-                                    break;
-                                }
-                                if sent {
-                                    let done = Instant::now();
-                                    pacer.note_sent_changed(done, c.last_frame_captured_at(), changed.then_some(done));
-                                    if !pacer.has_action_boundary() {
-                                        action_armed_at = None;
-                                    }
-                                    last = done;
-                                }
-                            }
-                        }
-                        SampleResult::Idle { captured_at } => {
-                            // If a real action posted >= 80 ms ago and WGC saw
-                            // zero new frames, treat the screen as confirmed
-                            // unchanged and flush one post-action frame now.
-                            let confirmed_idle = action_armed_at
-                                .filter(|&posted| now.saturating_duration_since(posted) >= ACTION_IDLE_CONFIRM)
-                                .map(|_| now);
-                            let decision = pacer.on_idle(now, confirmed_idle.or(captured_at));
-                            if decision == PaceDecision::SendNow {
-                                pacer.note_attempt(now);
-                                let prev_cap = c.last_frame_captured_at();
-                                let sent = if confirmed_idle.is_some() {
-                                    c.capture_idle_confirm()?
-                                } else {
-                                    c.capture_once()?
-                                };
-                                if c.stopped() {
-                                    break;
-                                }
-                                if sent {
-                                    let done = Instant::now();
-                                    let sent_cap = c.last_frame_captured_at();
-                                    pacer.note_sent(done, sent_cap);
-                                    if !pacer.has_action_boundary()
-                                        || (confirmed_idle.is_some() && sent_cap == prev_cap)
-                                    {
-                                        action_armed_at = None;
-                                    }
-                                    last = done;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !c.stopped() && live_max.is_some_and(|limit| start.elapsed() >= limit) {
-                println!("SD live_limit");
-            }
-            c.stop_seed_live()
-        }
         Some(text) => {
-            let live_provider = if desktop {
-                std::env::var("STARDIVE_TEXT_LIVE_PROVIDER")
-                    .ok()
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-            } else {
-                None
-            };
-            c.send_text_with_live_provider(text, live_provider.as_deref())?;
+            c.send_text_with_live_provider(text, None)?;
             let start = Instant::now();
             let budget = Duration::from_secs(a.seconds);
-            let live_text = live_provider.is_some();
-            wait_for_task_with_live(&mut c, text, live_text, budget, || start.elapsed())
+            wait_for_task_with_live(&mut c, text, false, budget, || start.elapsed())
         }
     };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
-    if desktop {
-        // Separate from all free-form diagnostic, model and service strings.
-        for result in &c.results {
-            println!("SD {}", if result.ok { "accepted" } else { "refused" });
-        }
-        let state = if c.stopped() {
-            "escape"
-        } else {
-            match outcome.as_ref() {
-                Ok(()) => "done",
-                Err(e) if e.starts_with("timed out before") => "timeout",
-                Err(e) if e.ends_with("(capture refresh, task text already sent)") => "capture",
-                Err(e) if e == "task stopped" => "task_stopped",
-                Err(_) => "connection",
-            }
-        };
-        println!("SD terminal {state}");
-    }
     for r in &c.results {
         output(format!(
             "{} ok={} {}",

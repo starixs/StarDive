@@ -12,6 +12,7 @@ use std::{
 struct Desktop {
     evidence: Rc<Cell<u8>>,
     copied: Rc<Cell<Option<[u32; 4]>>>,
+    copied_png: Rc<RefCell<Option<String>>>,
     drawn: Rc<RefCell<Vec<String>>>,
     secure: Rc<Cell<bool>>,
 }
@@ -31,6 +32,10 @@ impl Capture for Desktop {
     fn copy_region(&mut self, seq: u32, r: [u32; 4]) -> Result<(), String> {
         assert_eq!(seq, 1);
         self.copied.set(Some(r));
+        Ok(())
+    }
+    fn copy_image(&mut self, png_base64: &str) -> Result<(), String> {
+        *self.copied_png.borrow_mut() = Some(png_base64.to_owned());
         Ok(())
     }
 }
@@ -272,6 +277,21 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
     assert_eq!(receipt["copied"], "picture");
     assert_eq!(receipt["highlighted"], true);
     assert_eq!(d.copied.get(), Some([1, 2, 40, 30]));
+    // Brain-supplied `image.png` takes precedence over `copy_region` and works without an overlay.
+    d.copied.set(None);
+    c.b.overlay = None;
+    let mut copy_with_img = cmd("copy 1 2 40 30");
+    copy_with_img.image = Some(CommandImage {
+        png: "iVBORw0KGgo=".into(),
+        width: Some(40),
+        height: Some(30),
+    });
+    let img_receipt = c.execute(&copy_with_img).observed.unwrap();
+    assert_eq!(img_receipt["copied"], "picture");
+    assert_eq!(img_receipt["highlighted"], false);
+    assert!(d.copied.get().is_none());
+    assert_eq!(d.copied_png.borrow().as_deref(), Some("iVBORw0KGgo="));
+    c.b.overlay = Some(Box::new(d.clone()));
     c.on_user_event(UserEvent {
         kind: safety::UserEventKind::KeyDown { escape: true },
         tag: 0,
@@ -1738,4 +1758,52 @@ fn round1_pr1_batch_flush_dedup_and_send_chord_guards() {
             ("dialogue_retry_reject", Some("cmd_mismatch"), None)
         ]
     );
+}
+
+#[test]
+fn owner_drive_live_sessions_advertise_seed_direct_and_jev_capabilities() {
+    for (mode, owner, live, expect_seed_direct) in [
+        (Mode::Drive, Some("tok"), true, true),
+        (Mode::Background, Some("tok"), true, false),
+        (Mode::Drive, None, true, false),
+        (Mode::Drive, Some("tok"), false, false),
+    ] {
+        let (tx, mut rx) = mem_pair();
+        let (b, _) = fakes::backends();
+        let mut cfg = ClientConfig::new("stardive-windows/0.2");
+        cfg.mode = mode;
+        cfg.advertise_live = live;
+        cfg.owner_token = owner.map(str::to_string);
+        let mut c = Client::new(cfg, tx, b);
+        if let Some(tok) = owner {
+            // Send dummy reply solely to inspect the outgoing session.create capabilities.
+            let _ = tok;
+            rx.send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s1"),
+                0.0,
+                1,
+                &json!({"session":"s1","brain":"freefall/0.2"}),
+            ))
+            .unwrap();
+            let _ = c.start(Duration::from_millis(10));
+        } else {
+            rx.send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s1"),
+                0.0,
+                1,
+                &json!({"session":"s1","brain":"freefall/0.2"}),
+            ))
+            .unwrap();
+            c.start(Duration::from_millis(10)).unwrap();
+        }
+        let Some(Incoming::Text(raw)) = rx.recv(Duration::ZERO).unwrap() else {
+            panic!("expected session.create");
+        };
+        let msg: Value = serde_json::from_str(&raw).unwrap();
+        let caps = msg["data"]["capabilities"].as_array().unwrap();
+        assert_eq!(caps.contains(&json!("seed.direct")), expect_seed_direct);
+        assert_eq!(caps.contains(&json!("seed.jev")), expect_seed_direct);
+    }
 }

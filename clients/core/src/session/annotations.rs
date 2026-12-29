@@ -19,29 +19,28 @@ impl<T: Transport> Client<T> {
     }
 
     pub(super) fn annotation(&mut self, c: &WireCommand, original: String) -> Result<Value, String> {
-        if !self.b.overlay.as_ref().is_some_and(|o| o.supports_draw())
-            || c.confirm_token.is_some()
-            || c.open_folder.is_some()
-            || c.line.len() > 32768
-        {
+        if c.confirm_token.is_some() || c.open_folder.is_some() || c.line.len() > 32768 {
+            return Err(original);
+        }
+        let has_draw_overlay = self.b.overlay.as_ref().is_some_and(|o| o.supports_draw());
+        let trimmed = c.line.trim();
+        let verb = trimmed
+            .split(|ch: char| !(ch.is_ascii_alphabetic() || ch == '_'))
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if verb != "copy" && !has_draw_overlay {
             return Err(original);
         }
         let can_bind = self.cfg.owner_token.is_some() && self.b.input.screen_background();
         safety::check_mode(self.cfg.mode, c.mode, can_bind)?;
-        if c.line.trim() == "clear" && c.element.is_none() {
+        if trimmed == "clear" && c.element.is_none() {
             self.b.overlay.as_mut().unwrap().clear();
             return Ok(json!({"via":"overlay"}));
         }
         if c.element.is_some() {
             return Err("no_target_app".into());
         }
-        let verb = c
-            .line
-            .trim()
-            .split(|ch: char| !(ch.is_ascii_alphabetic() || ch == '_'))
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
         if verb != "copy" && !draw::is_draw_verb(&draw::alias(&verb)) {
             return Err(original);
         }
@@ -74,7 +73,6 @@ impl<T: Transport> Client<T> {
         if cmd.verb.starts_with("el_") {
             return Err(original);
         }
-        let overlay = self.b.overlay.as_mut().unwrap();
         if cmd.verb == "copy" {
             if c.readonly_mode == Some(true) {
                 self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
@@ -94,15 +92,27 @@ impl<T: Transport> Client<T> {
                 return Err("bad_command: crop outside shared frame".into());
             }
             let mut args = Value::Object(cmd.args);
-            overlay.check_area("box", &args, mapping)?;
-            self.b.capture.copy_region(seq, rect)?;
+            if let Some(overlay) = self.b.overlay.as_mut().filter(|o| o.supports_draw()) {
+                overlay.check_area("box", &args, mapping)?;
+            }
+            if let Some(img) = &c.image {
+                self.b.capture.copy_image(&img.png)?;
+            } else {
+                self.b.capture.copy_region(seq, rect)?;
+            }
             args["color"] = json!("green");
-            let highlighted = overlay.annotate("box", args, mapping).is_ok();
+            let highlighted = self
+                .b
+                .overlay
+                .as_mut()
+                .filter(|o| o.supports_draw())
+                .is_some_and(|overlay| overlay.annotate("box", args, mapping).is_ok());
             return Ok(json!({"via":"clipboard","copied":"picture","highlighted":highlighted}));
         }
         if !draw::is_any_draw_verb(&cmd.verb) {
             return Err(original);
         }
+        let overlay = self.b.overlay.as_mut().ok_or(original)?;
         overlay.annotate(draw::base_verb(&cmd.verb), Value::Object(cmd.args), mapping)?;
         Ok(json!({"via":"overlay"}))
     }

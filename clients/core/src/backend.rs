@@ -166,7 +166,10 @@ pub trait Capture {
         None
     }
     fn copy_region(&mut self, _seq: u32, _rect: [u32; 4]) -> Result<(), String> {
-        Err("clipboard_unavailable".into())
+        Err("copy_failed".into())
+    }
+    fn copy_image(&mut self, _png_base64: &str) -> Result<(), String> {
+        Err("copy_failed".into())
     }
     /// Gate 3 (`<0.5 ms`): compare a `64x64` (`radius`) patch around `(x, y)` in
     /// frame pixels between `source_seq` and the latest live captured frame.

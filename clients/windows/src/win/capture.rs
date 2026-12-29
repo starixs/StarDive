@@ -1613,6 +1613,10 @@ impl Capture for WinCapture {
         super::clipboard::copy(image, rect)
     }
 
+    fn copy_image(&mut self, png_base64: &str) -> Result<(), String> {
+        super::clipboard::copy_png_base64(png_base64)
+    }
+
     fn record_sent_frame(&mut self, seq: u32) {
         if let Some((region, bgra, grid)) = self.last_encoded_bgra.clone() {
             let (w, h) = (bgra.width, bgra.height);
