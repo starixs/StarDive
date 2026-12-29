@@ -81,11 +81,11 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 | Dimension | Open-Source Build (From Source) | Official Release (Installer) |
 |---|---|---|
-| **Sign-in** | **No mandatory sign-in**; Raixis account is optional | Uses **Raixis** account sign-in |
-| **Cloud models** | Defaults to BYOK / Local / Custom: Ark, Qwen, DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter (custom model ID &amp; Base URL) | Built-in **Doubao Seed 2.2 Turbo** screen interpretation &amp; planning via Raixis |
+| **Sign-in** | **No sign-in** (Raixis account login removed) | Uses **Raixis** account sign-in |
+| **Cloud models** | BYOK / Local / Custom only: Ark, Qwen, DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter (custom model ID &amp; Base URL) | Built-in **Doubao Seed 2.2 Turbo** screen interpretation &amp; planning via Raixis |
 | **Local &amp; custom** | Native **Ollama / LM Studio / llama-server / vLLM**, any OpenAI-compatible `/v1` endpoint, and **ChatGPT via Codex CLI** | Fixed Raixis planner without local server setup |
 | **Billing** | Billed directly by your chosen provider (local models are free) | Billed in Raixis credits |
-| **Voice options** | BYOK clip mode, on-device **Qwen3-ASR / SenseVoice / local Whisper**, text, or optional Raixis live voice | **Doubao Live A/V** and **Qwen Live Voice**, with optional on-device **Qwen3-ASR / SenseVoice** |
+| **Voice options** | BYOK clip/realtime mode, on-device **Qwen3-ASR / SenseVoice / local Whisper**, or text | **Doubao Live A/V** and **Qwen Live Voice** out of the box |
 | **How to get** | `git clone` then `make app` (Mac, stable local signing) or [Windows desktop build](clients/windows-app/README.md) | [macOS DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) / Homebrew / One-line script · [Windows EXE](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.29) |
 | **Best for** | Developers, BYOK / Ollama users, custom endpoints &amp; contributors | Everyday users who want live voice desktop control out of the box |
 
@@ -187,7 +187,7 @@ make app && make open
 
 <blockquote>
 
-1. **Choose a model**: verify WebView2 is installed. Official builds sign in to Raixis; [source-built desktop apps](clients/windows-app/README.md) default to BYOK / Ollama / custom OpenAI-compatible endpoints with optional Raixis sign-in.
+1. **Choose a model**: verify WebView2 is installed. Official builds sign in to Raixis; [source-built desktop apps](clients/windows-app/README.md) use BYOK / Ollama / custom OpenAI-compatible endpoints only, with no Raixis sign-in entry.
 2. **Select one shared screen**: pick which display to share under Privacy &amp; Safety (defaults to the display under your pointer at start) and verify the recipient before starting in Background mode.
 3. **Speak**: finish the 3-step wizard and 10s voiceprint enrollment, then record from the floating island or enable continuous voice.
 

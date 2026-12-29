@@ -75,10 +75,17 @@ public enum Disclosure {
         return host == standard ? nil : host
     }
 
+    private static func vendor(for provider: String) -> String {
+        if provider.lowercased() == RaixisAccount.providerName.lowercased() {
+            return "raixis"
+        }
+        return BrainLaunch.provider(named: provider).vendor
+    }
+
     /// The planner's recipient as people read it: "OpenAI", "OpenRouter (Google model)",
     /// or with a custom cloud gateway, "OpenAI (gateway.example.com)".
     public static func plannerName(provider: String, model: String?, baseURL: String? = nil) -> String? {
-        let vendor = BrainLaunch.provider(named: provider).vendor
+        let vendor = vendor(for: provider)
         guard let company = company(vendor: vendor) else { return nil }
         let base: String
         if let model, let routed = modelCompany(model), routed != company {
@@ -160,7 +167,7 @@ public enum Disclosure {
                                   brainSpecs: [String] = [], baseURL: (String) -> String? = { _ in nil }) -> [String] {
         var out: [String] = []
         func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
-        let vendor = BrainLaunch.provider(named: provider).vendor
+        let vendor = vendor(for: provider)
         let plannerBaseURL = defaultHost(vendor: vendor) != nil ? baseURL(vendor) : nil
         add(plannerName(provider: provider, model: model, baseURL: plannerBaseURL))
         if vendor == "ollama" { add(localServer(baseURL: localBaseURL)) }
@@ -296,7 +303,7 @@ public enum Disclosure {
     /// not on this Mac. nil: they stay on this Mac.
     public static func notesRecipient(provider: String, model: String?, localBaseURL: String?,
                                       baseURL: (String) -> String? = { _ in nil }) -> String? {
-        let vendor = BrainLaunch.provider(named: provider).vendor
+        let vendor = vendor(for: provider)
         if vendor == "ollama" { return localServer(baseURL: localBaseURL) }
         if vendor == OpenAICompatible.vendor { return remoteServer(baseURL: baseURL(OpenAICompatible.vendor), label: "OpenAI-compatible") }
         let plannerBaseURL = defaultHost(vendor: vendor) != nil ? baseURL(vendor) : nil

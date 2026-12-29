@@ -41,7 +41,14 @@ task = bridge.Task()
 task.record = Mock()
 with (
     tempfile.TemporaryDirectory() as home,
-    patch.dict(os.environ, HOME=home, USERPROFILE=home, STARDIVE_ISLAND_INPUT="1", STARDIVE_DESKTOP_UI="1"),
+    patch.dict(
+        os.environ,
+        HOME=home,
+        USERPROFILE=home,
+        STARDIVE_EDITION="official",
+        STARDIVE_ISLAND_INPUT="1",
+        STARDIVE_DESKTOP_UI="1",
+    ),
     patch.object(bridge.sp, "CREATE_NO_WINDOW", 0, create=True),
     patch.object(bridge, "screens", return_value=[dict(key="7,-1200,0,0,900", label="Sample", pointer=True)]),
     patch.object(bridge, "allowed_account") as account,
@@ -72,7 +79,7 @@ with (
     account.assert_called_once_with()
     assert spawn.call_args_list[0].args[0][-2:] == ["--provider", bridge.RAIXIS_SEED]
     assert spawn.call_args.kwargs["env"]["STARDIVE_LIVE"] == "1"
-    assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEECH_LANGUAGE"] == "zh"
+    assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEECH_LANGUAGE"] == ""
     assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEAKER"] == "session"
     client.stdin.write.assert_called_once_with(b"drive\tRaixis-Live\n")
     service.stdout = [
@@ -225,6 +232,7 @@ def check_raixis_voice_no_confirm_popup():
         return "打开计算器"
 
     with (
+        patch.dict(os.environ, STARDIVE_EDITION="official"),
         patch.object(bridge, "filter_voice_pcm", side_effect=lambda audio: audio),
         patch("freefall.server.windows_ui.transcribe", side_effect=fake_transcribe),
         patch.object(bridge, "allowed_account", return_value={"signed": True}) as acct,

@@ -44,18 +44,20 @@ private final class FakeMic: MicrophoneStreaming {
 }
 
 @MainActor
-private func watchState(_ mic: FakeMic) -> AppState {
+private func watchState(_ mic: FakeMic, edition: AppEdition = .openSource) -> AppState {
     KeychainStore.service = "com.starixs.StarDive.listening-watch-tests"
     let suite = "com.starixs.StarDive.listening-watch-tests"
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
-    let s = AppState(store: store, mic: mic, edition: .openSource)
+    let s = AppState(store: store, mic: mic, edition: edition)
     s.keyIsSaved = { _ in false }
     s.chatgptSignIn = .chatgpt
     s.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
     s.speechModel = ""
-    s.provider = "OpenAI"
-    s.model = "gpt-6-luna"
+    if edition == .openSource {
+        s.provider = "OpenAI"
+        s.model = "gpt-6-luna"
+    }
     s.voiceOn = true
     s.consent = Disclosure.Consent(accepted: Set(s.recipients(includeLive: true)))
     s.startAudioWatch = { _ in { } }  // no timer in tests: tests call the check directly
@@ -281,8 +283,7 @@ func menuBarShowsMissingAudioWithTheCompanionHidden(live: Bool, packets: Int) {
 }
 
 @MainActor @Test func queuedTextCountsOnlyAfterTheFrameAndTransportWrite() throws {
-    let state = watchState(FakeMic())
-    state.provider = RaixisAccount.providerName
+    let state = watchState(FakeMic(), edition: .official)
     state.raixisStatus = .signedIn(.init(email: "synthetic@example.com", displayName: "Synthetic", credits: 1))
     state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
     let client = try #require(state.session)
@@ -666,10 +667,12 @@ private func runOverlayErrorReset(_ state: AppState) {
 }
 
 @MainActor
-private func doubaoIsland(_ mic: FakeMic) -> IslandSession {
-    let state = watchState(mic)
-    state.provider = Doubao.name
-    state.model = Doubao.model
+private func doubaoIsland(_ mic: FakeMic, edition: AppEdition = .openSource) -> IslandSession {
+    let state = watchState(mic, edition: edition)
+    if edition == .openSource {
+        state.provider = Doubao.name
+        state.model = Doubao.model
+    }
     state.doubaoLive = true
     state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
     state.onboarded = true
@@ -1059,7 +1062,9 @@ func manualRecordingTracksScopeAndStopsBothInputs() async throws {
         #expect(!state.live && mic.stops > 0 && source.stops == 1)
         if change == .account {
             state.provider = RaixisAccount.providerName
-            #expect(state.usesRaixis)
+            #expect(!state.usesRaixis)
+            state.provider = "Local"
+            #expect(state.provider == "Local")
         }
         if change == .ordinaryStop {
             let events = try String(contentsOf: run.archive.directory.appending(path: "part-0001.js"), encoding: .utf8)
@@ -2070,7 +2075,7 @@ func continuousVoiceOverlayStopKeepsStream() throws {
 @MainActor @Test
 func hostedVoiceConsentStopReconnectAndFreeze() {
     let mic = FakeMic()
-    let island = doubaoIsland(mic)
+    let island = doubaoIsland(mic, edition: .official)
     let state = island.state
     let client = state.session!
     state.provider = RaixisAccount.providerName
@@ -2135,7 +2140,7 @@ func hostedVoiceConsentStopReconnectAndFreeze() {
 func hostedVoicePauseListeningGuidanceAndIslandLayout() {
     _ = NSApplication.shared
     let mic = FakeMic()
-    let island = doubaoIsland(mic)
+    let island = doubaoIsland(mic, edition: .official)
     let state = island.state
     let client = state.session!
     state.provider = RaixisAccount.providerName
@@ -2228,7 +2233,7 @@ private final class FakeSpeechForStarDive: SpeechEngine {
 @MainActor @Test
 func raixisStarDiveWaitsForFreshOnAndStopsOnAccountChange() throws {
     let mic = FakeMic()
-    let island = doubaoIsland(mic)
+    let island = doubaoIsland(mic, edition: .official)
     let state = island.state
     let client = try #require(state.session)
     state.provider = RaixisAccount.providerName

@@ -81,11 +81,11 @@
 
 | 对比维度 | 开源自编译版（源码构建） | 官方发行版（安装包直装） |
 |---|---|---|
-| **登录要求** | **无需强制登录**，锐识账号完全可选 | 使用**星图锐识账号**登录 |
-| **云端模型** | 默认「自有密钥 / 本地模型 / 自定义」：火山方舟、千问、DeepSeek、OpenAI、Anthropic、Gemini、OpenRouter（均支持自定义模型 ID 与 Base URL） | 内置通过锐识调用国产大模型理解画面与规划操作，无需自备多套 Key |
+| **登录要求** | **无需登录**（不含锐识账号入口） | 使用**星图锐识账号**登录 |
+| **云端模型** | 纯走「自有密钥 / 本地模型 / 自定义」：火山方舟、千问、DeepSeek、OpenAI、Anthropic、Gemini、OpenRouter（均支持自定义模型 ID 与 Base URL） | 内置通过锐识调用国产大模型理解画面与规划操作，无需自备多套 Key |
 | **本地服务** | 原生支持 **Ollama / LM Studio / llama-server / vLLM**、任意 OpenAI 兼容 `/v1` 接口（免 Key 可选）及 **ChatGPT 订阅（经 Codex CLI）** | 固定走锐识规划模型，免配置本地推理环境 |
 | **计费方式** | 按你自选的云端服务商计费，本地模型零费用 | 按锐识账号积分计费 |
-| **语音方案** | 支持自备密钥按句识别、本机单次转写（**Qwen3-ASR / SenseVoice / 本机 Whisper**）或文字指令；也支持选配锐识实时语音 | 支持**豆包实时音视频**与**千问实时语音**；如需录音留在本机，可切换 **Qwen3-ASR / SenseVoice** 本地转写 |
+| **语音方案** | 支持自备密钥按句/实时识别、本机单次转写（**Qwen3-ASR / SenseVoice / 本机 Whisper**）或文字指令 | 支持**豆包实时音视频**与**千问实时语音**（开箱即用，无需本机转写配置） |
 | **获取方式** | `git clone` 后本地执行 `make app`（Mac，稳定签名免反复授权）或 [Windows 源码构建](clients/windows-app/README.md) | [macOS DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) / Homebrew / 一键脚本，或 [Windows EXE](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.29) |
 | **推荐人群** | 开发者、已有 API Key / 本地模型用户、需要二次开发或私有接口的极客 | 希望 1 分钟开箱体验中文实时语音桌面控制的普通用户 |
 
@@ -188,7 +188,7 @@ make app && make open
 
 <blockquote>
 
-1. **选择模型**：确保已安装 WebView2。官方版在「模型与语音」登录锐识账号；[开源自编译桌面版](clients/windows-app/README.md)默认提供「自有密钥 / 本地模型 / 自定义」，支持本机或远程 Ollama、自定义 OpenAI 兼容接口（API Key 可选）及主流云端自有密钥，锐识账号可选。
+1. **选择模型**：确保已安装 WebView2。官方版在「模型与语音」登录锐识账号；[开源自编译桌面版](clients/windows-app/README.md)纯走「自有密钥 / 本地模型 / 自定义」，支持本机或远程 Ollama、自定义 OpenAI 兼容接口（API Key 可选）及主流云端自有密钥，不含锐识登录入口。
 2. **选择共享屏幕**：在「隐私与安全」中选定一块要共享的屏幕（默认跟随开始共享时鼠标所在屏幕），核对共享范围与接收方，建议先从「后台」模式开始试用。
 3. **开始说话**：完成 3 步引导与 10 秒声纹录入后，点小岛麦克风录音（再点结束、核对后回车）或开启连续语音（支持后台与前台模式）。
 

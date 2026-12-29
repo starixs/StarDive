@@ -1189,7 +1189,7 @@ final class AppState: ObservableObject {
         guard !firstLook, demo != .running, usesStarDive else { return nil }
         return selectedLiveProvider
     }
-    var usesRaixis: Bool { provider == RaixisAccount.providerName }
+    var usesRaixis: Bool { edition == .official && provider == RaixisAccount.providerName }
     var usesArk: Bool { provider == Doubao.name }
     var usesSeedModel: Bool { usesArk || usesRaixis }
     var singlePlatform: Bool { usesSeedModel || provider == Bailian.name }
@@ -1617,9 +1617,18 @@ final class AppState: ObservableObject {
                 ?? ModelChoice.preselectedModel(provider: initialProvider, edition: edition)
         } else if let saved = d.string(forKey: "provider") {
             let normalized = saved == "Doubao (Ark)" ? Doubao.name : saved
-            let selected = BrainLaunch.provider(named: normalized, edition: edition)
-            initialProvider = selected.name
-            model = d.string(forKey: "model") ?? selected.defaultModel
+            if edition.allows(providerName: normalized) {
+                let selected = BrainLaunch.provider(named: normalized, edition: edition)
+                initialProvider = selected.name
+                model = d.string(forKey: "model") ?? selected.defaultModel
+            } else {
+                // Saved provider belongs to the official edition (e.g. Raixis):
+                // migrate cleanly to a local/BYOK default without touching officialModel.
+                let first = ModelChoice.firstWorking(keySaved: { AppState.keyPresence.has($0) }, chatgpt: .unchecked,
+                                                     ollamaModels: [], edition: edition)
+                initialProvider = first.provider
+                model = first.model
+            }
         } else if Self.existingInstall(d) {
             // Before the first-model pick, an implicit source provider meant OpenAI.
             let kept = d.string(forKey: "model") ?? "gpt-6-luna"
@@ -2066,11 +2075,14 @@ final class AppState: ObservableObject {
         menuBarText.title
     }
 
+    /// Test-only JEV gateway flag (`STARDIVE_TEST_GATEWAY=1`); disabled in regular open-source builds.
+    var jevGatewayEnabled: Bool = RaixisAccount.testGateway
+
     /// Keychain accounts handed to the brain we start, as environment variables
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var usesHostedJev: Bool {
-        usesSeedRealtime && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil
+        jevGatewayEnabled && usesSeedRealtime && autoStartBrain && BrainLaunch.localEndpoint(brainURL) != nil
             && defaults.bool(forKey: RaixisAccount.jevPreference)
     }
     var usesJev: Bool { usesHostedJev || (!usesRaixis && !RaixisAccount.testGateway && usesSeedRealtime && keyIsSaved(BrainLaunch.jevKey)) }
@@ -4237,6 +4249,7 @@ final class AppState: ObservableObject {
 
     /// Checks saved Raixis credentials via `stardive whoami --json`.
     func refreshRaixisAccount(showError: Bool = false) {
+        guard edition == .official || jevGatewayEnabled else { return }
         guard raixisStatus != .signingIn, !raixisSigningOut, raixisSignOutCancel == nil else { return }
         if !showError && raixisRefreshCancel != nil { return }
         creditRefreshFailed = false
@@ -4288,6 +4301,7 @@ final class AppState: ObservableObject {
 
     /// Starts browser PKCE login via `stardive login --json`.
     func signInRaixis(forJev: Bool = false) {
+        guard (forJev ? jevGatewayEnabled : edition == .official) else { return }
         guard forJev || testRun == nil, raixisStatus != .signingIn, !raixisSigningOut else { return }
         raixisRefreshCancel?()
         raixisRefreshCancel = nil
@@ -4353,6 +4367,7 @@ final class AppState: ObservableObject {
     /// so the user lands directly on the StarDive recharge page already signed in; falls
     /// back silently to `fallback` on any error or timeout.
     func openRaixisRecharge(fallback: URL) {
+        guard edition == .official else { return }
         guard !raixisSigningOut, raixisRechargeCancel == nil else { return }
         let safeFallback = RaixisAccount.validatedRechargeURL(fallback.absoluteString)
         var finished = false
@@ -4376,6 +4391,7 @@ final class AppState: ObservableObject {
 
     /// Signs out via `stardive logout --json` and stops any active Raixis brain/session/reconnect.
     func signOutRaixis() {
+        guard edition == .official || jevGatewayEnabled else { return }
         guard !raixisSigningOut else { return }
         raixisSignInCancel?()
         raixisSignInCancel = nil

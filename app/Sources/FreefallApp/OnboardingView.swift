@@ -12,7 +12,6 @@ struct OnboardingView: View {
     @ViewState var keyCheck: KeyCheckPhase = .idle
     @ViewState var manualOpen: Bool?
     @ViewState var showAccounts = false
-    @ViewState var lastOpenSourceProvider: String?
     @ViewState var openedPanes: Set<String> = []
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.onboardingStatic) var isStatic

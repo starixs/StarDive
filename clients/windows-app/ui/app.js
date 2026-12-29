@@ -83,8 +83,7 @@ const providers = {
   openai:"OpenAI",
   anthropic:"Anthropic",
   gemini:"Gemini",
-  openrouter:"OpenRouter",
-  raixis:"星图锐识（可选）"
+  openrouter:"OpenRouter"
 };
 const directModels = {
   ark:"coze-2-2-turbo-261215",
@@ -175,16 +174,12 @@ function prefs(raw) {
     p.speechLanguage="";
     p.read=false;
     p.overlayVisible=false;
+  }else if(p.provider==="raixis"){
+    p.provider="ollama";
   }else if(typeof p.provider!=="string"||!Object.hasOwn(providers,p.provider))p.provider="";
   // Older on-device Live preferences must never turn into cloud requests.
   if(!official){
-    if(p.provider==="raixis"&&saved.speech===undefined)p.speech="raixis";
-    if(p.speech==="local-live")p.speech="local";
-    if(p.provider!=="raixis"){
-      if(p.speech!=="whisper-local")p.speech="local";
-    }else if(!["local","whisper-local","raixis","raixis-live"].includes(p.speech)){
-      p.speech="local";
-    }
+    if(p.speech!=="whisper-local")p.speech="local";
   }
   if(!["qwen3-asr:0.6b","qwen3-asr:1.7b"].includes(p.asrModel))p.asrModel="sensevoice:small";
   p.voiceLocal=!official&&(p.speech==="whisper-local"||(p.speech==="local"&&saved.voiceLocal===true));
@@ -1097,23 +1092,15 @@ function settings(){
     $("modelSummary").textContent=summaryLabel+"　〉";
     $("memoryPanel").hidden=$("memorySummary").hidden=!["raixis","ark"].includes(p.provider);
     if(!official){
-      const usingRaixis=p.provider==="raixis";
-      for(const button of $("connectionMode").children){
-        const active=(button.dataset.connection==="raixis")===usingRaixis;
-        button.classList.toggle("active",active);
-        button.setAttribute("aria-pressed",String(active));
-      }
-      $("customProviderArea").hidden=usingRaixis;
       for(const button of $("providers").children){
         const active=button.dataset.provider===p.provider;
         button.classList.toggle("active",active);
         button.setAttribute("aria-pressed",String(active));
       }
       $("chooseProvider").hidden=!!p.provider;
-      $("raixisPanel").hidden=!usingRaixis;
       $("ollamaPanel").hidden=p.provider!=="ollama";
       $("directPanel").hidden=!isDirect(p.provider);
-      $("directSpeech").hidden=usingRaixis||!p.provider;
+      $("directSpeech").hidden=!p.provider;
       if(p.provider==="ollama"){
         $("ollamaModel").value=p.providerModels.ollama||p.ollamaModel||"";
         $("ollamaBaseUrl").value=p.providerBaseUrls.ollama||"";
@@ -1622,10 +1609,11 @@ function settings(){
   listen("memory-changed",()=>{
     if(!$("memoryOn").closest("section").hidden)memoryAction("read");
   });
-  const buttons=["login","whoami","logout","recharge"].map($);
+  const buttons=official?["login","whoami","logout","recharge"].map($):[];
   let accountBusy=false,lowCredits=false;
   const balanceRefresh=$("balanceRefresh"),balanceError=$("balanceError");
   async function recharge(){
+    if(!official)return;
     try{await request("recharge");}
     catch(e){
       $("accountNote").textContent=String(e);
@@ -1636,7 +1624,7 @@ function settings(){
     }
   }
   async function accountAction(op){
-    if(accountBusy)return;
+    if(!official||accountBusy)return;
     accountBusy=true;
     balanceRefresh.disabled=true;
     balanceRefresh.textContent="刷新中…";
@@ -1718,16 +1706,18 @@ function settings(){
       checkVoiceGuide();
     }
   }
-  buttons.filter(b=>b.id!=="recharge").forEach(b=>b.onclick=()=>accountAction(b.id));
-  $("recharge").onclick=recharge;
-  balanceRefresh.onclick=()=>accountAction("whoami");
-  window.addEventListener("focus",()=>{
-    if(lowCredits&&p.provider==="raixis")accountAction("whoami");
-  });
-  $("cancelLogin").onclick=()=>panel("cancel-login");
-  addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh"&&p.provider==="raixis")accountAction("whoami");});
+  if(official){
+    buttons.filter(b=>b.id!=="recharge").forEach(b=>b.onclick=()=>accountAction(b.id));
+    $("recharge").onclick=recharge;
+    balanceRefresh.onclick=()=>accountAction("whoami");
+    window.addEventListener("focus",()=>{
+      if(lowCredits&&p.provider==="raixis")accountAction("whoami");
+    });
+    $("cancelLogin").onclick=()=>panel("cancel-login");
+    addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh"&&p.provider==="raixis")accountAction("whoami");});
+  }
   // Keys are submitted only to the native settings channel. Never store them in preferences or task requests.
-  let keyBusy=false, keySaved=false, lastCustomProvider="ollama";
+  let keyBusy=false, keySaved=false;
   function clearKey(){
     $("providerKey").value="";
     $("providerKey").oninput();
@@ -1749,7 +1739,7 @@ function settings(){
       :{};
     clearKey();
     field.disabled=true;
-    for(const b of [...$("connectionMode").children,...$("providers").children])b.disabled=true;
+    for(const b of $("providers").children)b.disabled=true;
     $("keyNote").textContent=op==="verify"?"等待确认并查询模型列表…":"正在读取本机设置…";
     try{
       const result=await request(provider+"_"+op,data);
@@ -1764,14 +1754,14 @@ function settings(){
       field.placeholder=keySaved
         ?"输入新密钥可替换原密钥"
         :(keyOptional(provider)?"可选：输入 API Key，无鉴权服务可留空":"粘贴你的 "+providers[provider]+" API Key");
-      for(const b of [...$("connectionMode").children,...$("providers").children])b.disabled=false;
+      for(const b of $("providers").children)b.disabled=false;
     }
   }
   const sourceModels=$("sourceModels");
   if(official){
     sourceModels.remove();
   }else{
-    if(p.provider&&p.provider!=="raixis")lastCustomProvider=p.provider;
+    $("raixisPanel")?.remove();
     sourceModels.replaceWith(sourceModels.content.cloneNode(true));
     const box=$("providerKey");
     box.oninput=()=>{
@@ -1805,17 +1795,12 @@ function settings(){
     $("providerBaseUrl").onchange=()=>{if(isDirect(p.provider))syncCustomField(p.provider,$("providerBaseUrl").value,"providerBaseUrls");};
     function chooseProvider(next){
       if(keyBusy||!Object.hasOwn(providers,next)||p.provider===next)return;
-      if(next!=="raixis")lastCustomProvider=next;
       keySaved=false;box.placeholder="";clearKey();
       p.provider=next;
-      if(p.provider!=="raixis"&&p.speech!=="whisper-local")p.speech="local";
+      if(p.speech!=="whisper-local")p.speech="local";
       save(p);render();
-      if(p.provider==="raixis")accountAction("whoami");
-      else if(isDirect(p.provider))keyAction("status");
+      if(isDirect(p.provider))keyAction("status");
     }
-    for(const b of $("connectionMode").children)b.onclick=()=>{
-      chooseProvider(b.dataset.connection==="raixis"?"raixis":lastCustomProvider);
-    };
     for(const b of $("providers").children)b.onclick=()=>chooseProvider(b.dataset.provider);
   }
   const DAILY_UPDATE_INTERVAL_MS=24*60*60*1000;
@@ -2181,9 +2166,11 @@ function settings(){
     $("obVoiceStep").hidden=$("obVoiceArrow").hidden=!includeVoice;
     $("obPermissionStep").firstElementChild.textContent=includeVoice?"3":"2";
     const welcome=official&&!signedIn&&!permissionsOnly;
-    $("accountTitle").textContent=welcome?"看屏、听懂、帮你操作桌面":"星图锐识账号";
-    $("accountIntro").hidden=$("accountHighlights").hidden=!welcome;
-    $("accountDescription").hidden=welcome||signedIn;
+    if(official){
+      $("accountTitle").textContent=welcome?"看屏、听懂、帮你操作桌面":"星图锐识账号";
+      $("accountIntro").hidden=$("accountHighlights").hidden=!welcome;
+      $("accountDescription").hidden=welcome||signedIn;
+    }
     const issue=permissionsOnly?"":setupModelHint();
     $("obNext").hidden=!sharing&&welcome;
     $("obNext").disabled=(!sharing&&includeVoice&&!profileState)||!!issue||(sharing&&!$("obTarget").value);
@@ -2231,9 +2218,11 @@ function settings(){
     if(!permissionsOnly){
       if(!official)clearKey();
       $("modelHome").append($("modelControls"));
-      $("accountTitle").textContent="星图锐识账号";
-      $("accountIntro").hidden=$("accountHighlights").hidden=true;
-      $("accountDescription").hidden=signedIn;
+      if(official){
+        $("accountTitle").textContent="星图锐识账号";
+        $("accountIntro").hidden=$("accountHighlights").hidden=true;
+        $("accountDescription").hidden=signedIn;
+      }
     }
     draftScope=null;
     localStorage.setItem(setupSeen,"1");
@@ -2288,7 +2277,7 @@ function settings(){
   });
   render();page(0);
   voiceCtrl.refresh(true);
-  if(p.provider==="raixis")accountAction("whoami");
+  if(official&&p.provider==="raixis")accountAction("whoami");
   if(firstRun)openSetup(false);
   if(p.dailyUpdates)setTimeout(maybeRunDailyUpdateCheck,3000);
   setInterval(maybeRunDailyUpdateCheck,60*60*1000);

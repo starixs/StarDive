@@ -5,7 +5,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try{
   for(const [isOfficial,provider,speech] of [[true,"raixis","seed"],[true,"ark","raixis-live"],
-      [true,"raixis","raixis-live"],[true,"ark","seed"],[false,"raixis","raixis-live"]]){
+      [true,"raixis","raixis-live"],[true,"ark","seed"]]){
    const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
    const errors=[];
    page.on("pageerror",e=>errors.push(e.message));

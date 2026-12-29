@@ -2190,7 +2190,10 @@ fn execute_live(
         .filter(|s| s.len() == 36)
         .ok_or_else(|| "实时语音会话标识无效。".to_string())?
         .to_string();
-    let provider_name = req["provider"].as_str().unwrap_or("raixis");
+    let provider_name = req["provider"].as_str().unwrap_or(if official { "raixis" } else { "" });
+    if !official {
+        return Err("开源自编译版不提供锐识连续语音，请使用本机单次语音或打字。".into());
+    }
     if provider_name != "raixis" {
         return Err("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台或后台模式。".into());
     }
@@ -2870,8 +2873,14 @@ fn step_frame_pacer(
 // ---------------------------------------------------------------------------
 
 fn resolve_service(req: &Value, official: bool) -> Result<ResolvedService, String> {
-    let provider = req["provider"].as_str().unwrap_or("raixis").trim();
+    let provider = req["provider"]
+        .as_str()
+        .unwrap_or(if official { "raixis" } else { "" })
+        .trim();
     if provider == "raixis" {
+        if !official {
+            return Err("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号接入。".into());
+        }
         return Ok(ResolvedService {
             provider: "raixis".into(),
             spec: RAIXIS_SEED.into(),
@@ -4197,6 +4206,7 @@ mod tests {
         let req_raixis = json!({"provider": "raixis"});
         let resolved = resolve_service(&req_raixis, true).unwrap();
         assert_eq!(resolved.spec, RAIXIS_SEED);
+        assert!(resolve_service(&req_raixis, false).is_err());
         assert!(resolved.base_url.is_none());
         assert!(resolved.keys.is_empty());
 

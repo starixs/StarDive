@@ -25,22 +25,25 @@ import Testing
     }
 
     @Test func raixisProviderDefinitionAndOpenRouterCompatibility() {
-        let raixis = BrainLaunch.provider(named: RaixisAccount.providerName)
+        let raixis = BrainLaunch.provider(named: RaixisAccount.providerName, edition: .official)
         #expect(raixis.name == "Raixis")
         #expect(raixis.vendor == "raixis")
         #expect(raixis.defaultModel == "doubao-seed-2-2-turbo")
         #expect(raixis.keyAccount == nil)
         #expect(!raixis.scripted)
-        #expect(BrainLaunch.spec(provider: RaixisAccount.providerName, model: "") == "raixis:doubao-seed-2-2-turbo")
-        // Unknown providers must continue to fall back to providers[0] ("OpenRouter").
+        #expect(BrainLaunch.spec(provider: RaixisAccount.providerName, model: "", edition: .official) == "raixis:doubao-seed-2-2-turbo")
+        // Unknown providers and Raixis in open-source edition fall back to OpenRouter.
         #expect(BrainLaunch.providers.first?.name == "OpenRouter")
         #expect(BrainLaunch.provider(named: "nonexistent-provider").name == "OpenRouter")
-        // Official AppEdition also permits Raixis.
+        #expect(BrainLaunch.provider(named: RaixisAccount.providerName, edition: .openSource).name == "OpenRouter")
+        // Official AppEdition permits Raixis; open-source AppEdition excludes Raixis.
         #expect(AppEdition.official.allows(provider: raixis))
         #expect(AppEdition.official.allows(providerName: RaixisAccount.providerName))
+        #expect(!AppEdition.openSource.allows(provider: raixis))
+        #expect(!AppEdition.openSource.allows(providerName: RaixisAccount.providerName))
     }
 
-    @Test func officialEditionShowsOnlyRaixisWhileOpenSourceRetainsAllProviders() {
+    @Test func officialEditionShowsOnlyRaixisWhileOpenSourceExcludesRaixis() {
         #expect(!RaixisAccount.officialRaixisOnly)
         #expect(RaixisAccount.isRaixisOnly(edition: .official) == true)
         #expect(RaixisAccount.isRaixisOnly(edition: .openSource) == false)
@@ -50,8 +53,7 @@ import Testing
         #expect(RaixisAccount.openSourceProviders(edition: .official).isEmpty)
 
         let visible = RaixisAccount.visibleProviders(edition: .openSource)
-        #expect(visible.first?.name != RaixisAccount.providerName)
-        #expect(visible.last?.name == RaixisAccount.providerName)
+        #expect(!visible.contains { $0.name == RaixisAccount.providerName })
         let names = Set(visible.map(\.name))
         #expect(names.contains("Doubao"))
         #expect(names.contains("OpenRouter"))
@@ -60,9 +62,10 @@ import Testing
         #expect(names.contains(ChatGPTPlan.providerName))
         #expect(names.contains("Local"))
         #expect(names.contains("Demo"))
-        #expect(visible.count == BrainLaunch.providers.count)
+        #expect(visible.count == BrainLaunch.providers.count - 1)
 
         let openSource = RaixisAccount.openSourceProviders(edition: .openSource)
+        #expect(openSource == visible)
         #expect(!openSource.contains { $0.name == RaixisAccount.providerName })
         #expect(openSource.count == BrainLaunch.providers.count - 1)
         #expect(openSource.contains { $0.name == "OpenAI" })
@@ -90,9 +93,9 @@ import Testing
     }
 
     @Test func raixisHandsNoAPIKeysAndStripsChildEnvironment() {
-        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: "raixis:doubao-seed-2-2-turbo") == [])
-        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: LiveProviders.appDefault) == [])
-        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: "openai-realtime:gpt-realtime") == [])
+        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: "raixis:doubao-seed-2-2-turbo", edition: .official) == [])
+        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: LiveProviders.appDefault, edition: .official) == [])
+        #expect(BrainLaunch.brainKeyAccounts(provider: RaixisAccount.providerName, liveProvider: "openai-realtime:gpt-realtime", edition: .official) == [])
 
         let base = [
             "HOME": "/Users/Shared/tester",
@@ -393,5 +396,5 @@ import Testing
     #expect(RaixisAccount.Profile.parse(old)?.realtimeAvailable == false)
     #expect(RaixisAccount.Profile.parse(hosted)?.realtimeAvailable == true)
     #expect(Disclosure.recipient(spec: LiveProviders.raixisRealtime) == Disclosure.raixisRealtimeRecipient)
-    #expect(BrainLaunch.brainKeyAccounts(provider: "Raixis", liveProvider: LiveProviders.raixisRealtime).isEmpty)
+    #expect(BrainLaunch.brainKeyAccounts(provider: "Raixis", liveProvider: LiveProviders.raixisRealtime, edition: .official).isEmpty)
 }

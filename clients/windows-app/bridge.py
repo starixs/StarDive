@@ -760,6 +760,8 @@ def task_base_url(provider, req):
 def task_service(provider, req):
     """Select the disclosed task destination. No key comes from the task request."""
     if provider == "raixis":
+        if not is_official_build():
+            raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号接入。")
         return RAIXIS_SEED, "星图锐识", "由星图锐识处理", {}
     if is_official_build():
         raise Failure("官方版仅支持锐识账号接入，请先登录锐识账号。")
@@ -1867,6 +1869,8 @@ class Task:
         threading.Thread(target=self.commands, daemon=True).start()
         island = os.environ.pop("STARDIVE_ISLAND_INPUT", "") == "1" and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
         if req.get("op") == "live":
+            if not is_official_build():
+                raise Failure("开源自编译版不提供锐识连续语音，请使用本机单次语音或打字。")
             route = (req.get("provider", "raixis"), req.get("speech"))
             if (
                 not island
@@ -2181,6 +2185,8 @@ def local_model(req):
 def run(req, extra=b""):
     op = req["op"]
     if op == "recharge":
+        if not is_official_build():
+            raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。")
         from freefall import raixis_auth
 
         # Do not accept a URL from the WebView. Request a short-lived single-use
@@ -2301,6 +2307,8 @@ def run(req, extra=b""):
         provider = req.get("provider", "raixis")
         if provider != "raixis" and is_official_build():
             raise Failure("官方版仅支持锐识账号服务。")
+        if provider == "raixis" and not is_official_build():
+            raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。")
         if provider not in ("raixis", "ark"):
             raise Failure("当前模型服务没有本机记忆。")
         try:
@@ -2363,6 +2371,8 @@ def run(req, extra=b""):
     if op == "diagnostic_report":
         return build_diagnostic_report(req)
     if op == "funnel":
+        if not is_official_build():
+            raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。")
         return _report_activation_funnel(req)
     if op == "feedback_qr":
         return fetch_feedback_qr(req)
@@ -2433,6 +2443,8 @@ def run(req, extra=b""):
             raise
         finally:
             timeline.close()
+    if not is_official_build():
+        raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。")
     return account(op, extra)
 
 
@@ -3151,6 +3163,8 @@ def transcribe_voice(req, timeline):
 
     if is_official_build() and req.get("speech") != "raixis":
         raise Failure("官方发行版仅支持星图锐识云端语音服务。")
+    if not is_official_build() and req.get("speech") == "raixis":
+        raise Failure("开源自编译版仅支持本机离线语音或本机 Whisper，不提供锐识云端语音。")
     pcm = base64.b64decode(req["pcm"], validate=True)
     if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or max(map(abs, memoryview(pcm).cast("h"))) < 100:
         raise Failure("录音太短或声音太轻，请重试。")

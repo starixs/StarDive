@@ -742,10 +742,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.match(await page.innerText("#obDisclosure"),/本机 Ollama/);
   await page.click("#obNext");
   await page.click('[data-jump="2"]');
-  const modeLabels=await page.locator("#connectionMode button").allTextContents();
-  assert.match(modeLabels[0],/自有密钥/);
-  assert.match(modeLabels[1],/锐识.*可选/);
-  assert.equal(await page.isVisible("#raixisPanel"),false);
+  assert.equal(await page.locator("#connectionMode,#raixisPanel").count(),0);
   assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
   assert.deepEqual(await page.evaluate(()=>funnel),[],"local provider stays offline");
   assert.equal(await page.inputValue("#ollamaModel"),"qwen3-vl:4b-instruct");
@@ -854,9 +851,18 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click('[data-provider="ollama"]');
   assert.equal(await page.inputValue("#ollamaModel"),"my-local-vision:latest");
   assert.equal(await page.inputValue("#ollamaBaseUrl"),"http://127.0.0.1:18080/v1");
-  await page.click('#connectionMode [data-provider="raixis"]');
-  assert.equal(await page.isVisible("#raixisPanel"),true);
-  assert.equal(await page.evaluate(()=>calls.includes("whoami")),true);
+  assert.equal(await page.locator("#connectionMode,#raixisPanel").count(),0);
+  assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
+  // Legacy persisted "raixis" in prefs-oss migrates cleanly to ollama without invoking whoami.
+  await page.evaluate(()=>{
+    const saved=JSON.parse(localStorage["prefs-oss"]||"{}");
+    localStorage["prefs-oss"]=JSON.stringify({...saved,provider:"raixis",speech:"raixis-live"});
+  });
+  await page.reload();
+  await page.click('[data-jump="2"]');
+  assert.equal(await page.isVisible("#ollamaPanel"),true);
+  assert.equal(await page.locator("#connectionMode,#raixisPanel").count(),0);
+  assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
   await page.click('[data-page="3"]');
   assert.equal(await page.isVisible("#runtimeStackInfo"),true);
   assert.equal(await page.isVisible("#officialLicenseSection"),false);
@@ -879,7 +885,9 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"raixis"}));
   await page.reload();
   await page.click('[data-jump="3"]');
-  assert.equal(await page.locator("#speech option:checked").textContent(),"云端");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).provider),"ollama");
+  assert.equal(await page.locator("#speech option:checked").textContent(),"SenseVoice Small");
+  assert.equal(await page.isVisible("#gatewayVoice"),false);
   await page.waitForSelector('#micMode [data-mode="auto"][aria-pressed="true"]');
   await page.setViewportSize({width:900,height:1900});
   await page.locator("#voicePreferences").screenshot({path:path.join(evidence,"voice-cloud-defaults.png")});
@@ -888,16 +896,12 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"raixis",speech:"local-live",asrModel:"qwen3-asr:1.7b"}));
   await page.reload();
   await page.click('[data-jump="3"]');
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).provider),"ollama");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"local");
   assert.equal(await page.inputValue("#speech"),"qwen3-asr:1.7b");
-  assert.equal(await page.isDisabled("#useLive"),true);
-  await page.selectOption("#speech","");
-  assert.equal(await page.isEnabled("#useLive"),true);
-  await page.check("#useLive");
-  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"raixis-live");
+  assert.equal(await page.isVisible("#gatewayVoice"),false);
   await page.check("#voiceLocal");
-  assert.equal(await page.isChecked("#useLive"),false);
-  assert.equal(await page.isDisabled("#useLive"),true);
+  await page.selectOption("#speech","");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"whisper-local");
   await page.evaluate(()=>localStorage.edition="official");
   await page.reload();

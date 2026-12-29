@@ -88,12 +88,12 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
 
 /// What each screen must give VoiceOver, controls and text.
 let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
-    .agent: ["第 1 步，共 3 步，模型与接入方式", "接入方式，自有密钥或本地模型", "接入方式，锐识账号（可选）", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
+    .agent: ["第 1 步，共 3 步，模型与接入方式", "模型服务商，火山方舟", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
     .share: ["第 2 步，共 3 步，权限与共享范围", "StarDive 会把所选画面", "共享: 共享一个屏幕",
              "\(ControlPermission.chineseName())，已授权", "屏幕录制，未授权", "麦克风，未授权", "返回", "同意并继续"],
     .practice: ["第 3 步，共 3 步，使用指南", "不说话或离开", "先别碰鼠标", "常用快捷键", "返回检查权限", "稍后授权"],
 ] : [
-    .agent: ["Step 1 of 3: Model & connection", "Connection: API key or local model", "Connection: Raixis account (optional)", "Signed in on this Mac", "Use ChatGPT", "Check again",
+    .agent: ["Step 1 of 3: Model & connection", "Provider: Volcengine Ark", "Signed in on this Mac", "Use ChatGPT", "Check again",
              "Configure manually", "Use offline demo model", "Continue"],
     .share: ["Step 2 of 3: Permissions & sharing", "StarDive sends your screen",
              "Share: Share one screen", "\(ControlPermission.name()): allowed",

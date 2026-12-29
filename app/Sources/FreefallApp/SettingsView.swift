@@ -75,7 +75,6 @@ struct SettingsView: View {
     @ViewState var keyDraft = KeychainDraft()
     @ViewState var keyAccount = Doubao.key
     @ViewState var keyCheckPhase: KeyCheckPhase = .idle
-    @ViewState var lastOpenSourceProvider: String?
     @ViewState var microphoneList: [AudioInputDevice] = []
     @ViewState var microphonesLoaded = false
     @ViewState var launchAtLogin = false
@@ -152,11 +151,9 @@ struct SettingsView: View {
         .tint(P.brand).buttonStyle(SeedSecondaryButton()).toggleStyle(SeedSwitch())
         .ignoresSafeArea()
         .onAppear {
-            if !state.usesRaixis { lastOpenSourceProvider = state.provider }
             syncKeyAccount()
         }
-        .onChange(of: state.provider) { _, newValue in
-            if newValue != RaixisAccount.providerName { lastOpenSourceProvider = newValue }
+        .onChange(of: state.provider) { _, _ in
             syncKeyAccount()
         }
     }
@@ -288,7 +285,6 @@ struct SettingsView: View {
     }
 
     private func providerPickerLabel(_ item: BrainLaunch.Provider) -> String {
-        if item.vendor == "raixis" { return tr("星图锐识（可选）", "Raixis (optional)") }
         if item.vendor == "ark" { return tr("火山方舟", "Volcengine Ark") }
         if item.name == Bailian.name { return tr("千问", "Qwen (China)") }
         if item.name == OpenAICompatible.name { return tr("自定义（OpenAI 兼容）", "Custom (OpenAI-compatible)") }
@@ -565,20 +561,6 @@ struct SettingsView: View {
         state.startingLocalService ? nil : state.keyIsSaved(keyAccount)
     }
 
-    private func selectOpenSourceMode() {
-        guard state.usesRaixis else { return }
-        if let saved = lastOpenSourceProvider, saved != RaixisAccount.providerName {
-            selectProvider(saved)
-            return
-        }
-        if let keyed = RaixisAccount.openSourceProviders(edition: state.edition)
-            .first(where: { !$0.keyOptional && ($0.keyAccount.map(state.keyIsSaved) ?? false) }) {
-            selectProvider(keyed.name)
-            return
-        }
-        selectProvider(Doubao.name)
-    }
-
     @ViewBuilder var models: some View {
         if RaixisAccount.isRaixisOnly(edition: state.edition) {
             VStack(alignment: .leading, spacing: 8) {
@@ -586,39 +568,8 @@ struct SettingsView: View {
                 RaixisSignInCard(state: state)
             }
         } else {
-            SeedCard(padding: 12) {
-                PreferenceRow(tr("接入方式", "Connection")) {
-                    SetupSegments(
-                        label: tr("接入方式", "Connection"),
-                        options: [
-                            (false, tr("自有密钥 / 本地模型", "API key / Local model")),
-                            (true, tr("锐识账号（可选）", "Raixis account (optional)")),
-                        ],
-                        selection: Binding(
-                            get: { state.usesRaixis },
-                            set: { useRaixis in
-                                if useRaixis {
-                                    selectProvider(RaixisAccount.providerName)
-                                } else {
-                                    selectOpenSourceMode()
-                                }
-                            }
-                        )
-                    )
-                    .frame(width: 332)
-                    .disabled(state.testRun != nil)
-                    .help(state.testRun == nil ? tr("选择接入方式", "Choose a connection")
-                          : tr("请先停止本机录制，再切换接入方式。", "Stop local recording before switching connections."))
-                }
-            }
-            if state.usesRaixis {
-                VStack(alignment: .leading, spacing: 8) {
-                    PreferenceSectionHeader(title: tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle")
-                    RaixisSignInCard(state: state)
-                }
-            } else {
-                PreferenceGroup(qwenVoiceModel == nil ? tr("桌面模型", "Desktop model")
-                                                      : tr("桌面与语音模型", "Desktop and voice models"), icon: "square.stack.3d.up") {
+            PreferenceGroup(qwenVoiceModel == nil ? tr("桌面模型", "Desktop model")
+                                                  : tr("桌面与语音模型", "Desktop and voice models"), icon: "square.stack.3d.up") {
                     HStack(spacing: 12) {
                         SeedMark(size: 32)
                         VStack(alignment: .leading, spacing: 4) {
@@ -746,7 +697,6 @@ struct SettingsView: View {
                 if state.edition.supportsChatGPTPlan {
                     PreferenceGroup(tr("订阅账号", "Account"), icon: "person.crop.circle") { ChatGPTPlanRow(state: state) }
                 }
-            }
         }
     }
 

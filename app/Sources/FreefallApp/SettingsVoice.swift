@@ -219,7 +219,7 @@ extension SettingsView {
                         }
                         .disabled(state.listening || state.current != nil || state.status == .connecting)
                         if state.seedRealtime {
-                            jevGateway
+                            if state.jevGatewayEnabled { jevGateway }
                             let hasVoiceKey = state.keyIsSaved(Doubao.realtimeKey)
                             PreferenceRow(tr("豆包语音密钥", "Doubao voice key")) {
                                 StatusTag(
