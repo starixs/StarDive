@@ -6173,6 +6173,9 @@ fn friendly_problem_with_code(code: Option<&str>, message: &str, provider: &str)
     if trimmed.is_empty() {
         return "模型请求未完成，请检查网络和服务状态。".into();
     }
+    if trimmed == "Task stopped: annotation unavailable" {
+        return "本次未能显示标注。".into();
+    }
     if provider == "ollama" && is_ollama_unreachable(trimmed) {
         return "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。".into();
     }
@@ -6265,6 +6268,18 @@ mod tests {
         let (q_text, q_opts) = strip_legacy_confirmation("你想查看哪一天？", true, vec!["今天".into(), "明天".into()]);
         assert_eq!(q_text, "你想查看哪一天？");
         assert_eq!(q_opts, vec!["今天", "明天"]);
+    }
+
+    #[test]
+    fn unavailable_annotation_is_not_a_model_failure() {
+        for provider in ["raixis", "ollama"] {
+            assert_eq!(
+                friendly_problem("Task stopped: annotation unavailable", provider),
+                "本次未能显示标注。"
+            );
+        }
+        let other = "Task stopped: step not approved";
+        assert_eq!(friendly_problem(other, "raixis"), other);
     }
 
     fn fake_run() -> (Arc<Run>, mpsc::Receiver<Instant>) {

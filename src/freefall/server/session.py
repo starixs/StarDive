@@ -319,6 +319,8 @@ _COMMAND_STOP_HINTS = {
     "off_target_window": "check the target window",
     "no_target_app": "target window unavailable",
     "background_focus": "cannot focus in Background",
+    "drawing_unavailable": "annotation unavailable",
+    "drawing unavailable": "annotation unavailable",
 }
 
 

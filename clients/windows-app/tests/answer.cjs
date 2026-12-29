@@ -490,6 +490,24 @@ const {chromium}=require("playwright");
     assert.equal(problemAfterMute?.kind,"problem");
     assert.equal(problemAfterMute?.id,problemBeforeMute.id);
     assert.equal(problemAfterMute?.text,"目标窗口已关闭");
+    // An annotation refusal is not a provider or microphone failure.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"state",on:true});
+    for(const [lang,message] of [["en","The annotation could not be displayed."],["zh-Hans","本次未能显示标注。"]]){
+      await island.evaluate(lang=>{
+        const p=JSON.parse(localStorage.getItem(window.__STARDIVE_PREF_KEY__)||"{}");
+        localStorage.setItem(window.__STARDIVE_PREF_KEY__,JSON.stringify({...p,uiLanguage:lang}));
+      },lang);
+      await voice({kind:"task",state:"active",taskId:71});
+      await voice({kind:"turn_error",text:"本次未能显示标注。"});
+      await voice({kind:"task",state:"stopped",taskId:71});
+      await voice({kind:"status",label:"Listening"});
+      const annotation=await display("problem");
+      assert.equal(annotation.text,message);
+      await send("answer_action",{id:annotation.id,action:"dismiss"});
+    }
     // P1-2a: Gateway turn=done followed by user dismiss must stay dismissed when muted call finishes.
     await island.goto("https://island.invalid/island.html");
     await island.click("#mic");

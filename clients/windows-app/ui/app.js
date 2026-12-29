@@ -3304,6 +3304,9 @@ function island(){
     if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
     if(stage==="answer_visible"&&showOutput("reply",note,question))return;
     if(stage==="failure_visible"){
+      if(note==="本次未能显示标注。"){
+        note=globalThis.StarDiveI18n?.t?.(note,"The annotation could not be displayed.",prefs().uiLanguage)??note;
+      }
       // The reading window shows only the message, unlike the two-line island.
       const message=title==="已停止"&&note&&!note.startsWith("已停止")?title+"："+note:note;
       if(showOutput("problem",message))return;

@@ -145,6 +145,8 @@ def test_timeout_is_logged(capsys):
 @pytest.mark.parametrize(
     "code, hint",
     [
+        ("drawing_unavailable", "annotation unavailable"),
+        ("drawing unavailable", "annotation unavailable"),
         ("open_not_found", "check app or folder name"),
         ("off_target_app", "check the shared screen"),
         ("off_target_window", "check the target window"),
