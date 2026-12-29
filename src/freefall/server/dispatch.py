@@ -1891,8 +1891,8 @@ RECOVERY_HINTS = {
     "open_not_found": "no app or folder has that name on this computer. Nothing was posted. Use the exact "
     "installed app name as shown in the Start menu in the computer's display language, never a translation: "
     "on a Chinese Windows write the Chinese name. Or do the job in an app that is already open.",
-    "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
-    "task inside the shared app, or tell the user with say what you need them to share.",
+    "off_target_app": "the target is outside the currently shared screen. Stay within the shared screen, "
+    "or tell the user with say what needs to be moved onto the shared screen.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "

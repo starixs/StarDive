@@ -321,6 +321,23 @@ def test_client_state_clears_omitted_frontmost_app_and_rejects_off_display_point
     asyncio.run(run())
 
 
+def test_prompts_contain_no_multidisplay_or_single_app_instructions():
+    from freefall.live import qwen_direct, seed_agent
+    from freefall.server.dispatch import RECOVERY_HINTS
+    from freefall.stardive.context import DEFAULT_SYSTEM_PROMPT
+
+    assert not hasattr(qwen_direct, "_READONLY_DISPLAY_HINT")
+    for forbidden in ("READ ONLY", "只读参考图", "只读参考屏", "只读屏", "其他共享屏", "操作屏", "未共享区域"):
+        assert forbidden not in seed_agent._INSTRUCTIONS
+        assert forbidden not in DEFAULT_SYSTEM_PROMPT
+    for forbidden in ("多屏", "仅一个应用", "单个应用", "Private mode"):
+        assert forbidden not in seed_agent._INSTRUCTIONS
+        assert forbidden not in DEFAULT_SYSTEM_PROMPT
+    off_app_hint = RECOVERY_HINTS.get("off_target_app", "")
+    assert "limited to one app" not in off_app_hint
+    assert "shared app" not in off_app_hint
+
+
 def test_qwen_duplex_preview_and_utterance_abort_discarded_off_display_frame():
     """Off-display frames rejected mid-vision-encode must never upload in QwenDuplex or QwenDirect."""
     from types import SimpleNamespace
