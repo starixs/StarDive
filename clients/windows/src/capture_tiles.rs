@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use freefall_client_core::tile_diff::{
-    CpuTileDiffer, DEFAULT_LUMA_THRESHOLD, DEFAULT_RGB_THRESHOLD, TILE_GRID_TILES, TileDiffSummary,
+    CpuTileDiffer, DEFAULT_LUMA_THRESHOLD, DEFAULT_RGB_THRESHOLD, TILE_GRID_TILES, TileDiffSummary, TilePixelRect,
     compute_cpu_tile_diff,
 };
 
@@ -15,38 +15,68 @@ use crate::frame::{self, Bgra};
 pub(crate) struct CachedFrame {
     pub(crate) image: Bgra,
     pub(crate) captured_at: Option<Instant>,
-    grid: Option<Arc<TileDiffSummary>>,
+    grid: Option<(Vec<TilePixelRect>, Arc<TileDiffSummary>)>,
 }
 
 impl CachedFrame {
-    pub(crate) fn new(image: Bgra, captured_at: Option<Instant>, grid: Option<TileDiffSummary>) -> Self {
+    pub(crate) fn new(
+        image: Bgra,
+        captured_at: Option<Instant>,
+        grid: Option<(Vec<TilePixelRect>, TileDiffSummary)>,
+    ) -> Self {
         Self {
             image,
             captured_at,
-            grid: grid.map(Arc::new),
+            grid: grid.map(|(mask, summary)| (mask, Arc::new(summary))),
         }
+    }
+
+    pub(crate) fn has_grid_for(&self, redacted: &[TilePixelRect]) -> bool {
+        self.grid
+            .as_ref()
+            .is_some_and(|(cached_mask, _)| cached_mask.as_slice() == redacted)
     }
 
     pub(crate) fn monitor_view(
         &mut self,
         origin: [f64; 2],
         region: [f64; 4],
+        redacted_global: &[[f64; 4]],
         cpu: Option<&mut CpuTileDiffer>,
     ) -> Result<(Bgra, Arc<TileDiffSummary>), String> {
-        let image = frame::crop(&self.image, origin, region)?;
+        let mut image = frame::crop(&self.image, origin, region)?;
+        let tile_redacted =
+            frame::tile_redacted_rects([region[0], region[1]], image.width, image.height, redacted_global);
+        if !tile_redacted.is_empty() {
+            frame::redact_bgra_rects(&mut image, [region[0], region[1]], redacted_global);
+        }
         // Reducing an already-polled CPU image must not stage a new local
-        // baseline. Only an exact full view can reuse the texture's grid.
+        // baseline. Reuse the cached grid whenever the full frame and exact
+        // redaction mask match so Arc::ptr_eq preserves static heartbeats
+        // without ever leaking an outdated mask.
         let full = (image.width, image.height) == (self.image.width, self.image.height);
         let grid = if let Some(cpu) = cpu {
-            cpu.evaluate(&image.data, image.width, image.height, &[], None)
-        } else if full && let Some(grid) = &self.grid {
+            cpu.evaluate(&image.data, image.width, image.height, &tile_redacted, None)
+        } else if full
+            && let Some((cached_mask, grid)) = &self.grid
+            && cached_mask.as_slice() == tile_redacted.as_slice()
+        {
             return Ok((image, Arc::clone(grid)));
         } else {
-            compute_cpu_tile_diff(&image.data, image.width, image.height, &[], None, None, None, None)
+            compute_cpu_tile_diff(
+                &image.data,
+                image.width,
+                image.height,
+                &tile_redacted,
+                None,
+                None,
+                None,
+                None,
+            )
         };
         let grid = Arc::new(grid);
         if full {
-            self.grid = Some(Arc::clone(&grid));
+            self.grid = Some((tile_redacted, Arc::clone(&grid)));
         }
         Ok((image, grid))
     }
@@ -55,17 +85,32 @@ impl CachedFrame {
 #[derive(Default)]
 pub(crate) struct SentTiles {
     previous: Option<Arc<TileDiffSummary>>,
+    previous_source: Option<Arc<TileDiffSummary>>,
     pending: Option<Arc<TileDiffSummary>>,
+    pending_source: Option<Arc<TileDiffSummary>>,
 }
 
 impl SentTiles {
+    #[cfg(test)]
     pub(crate) fn stage(&mut self, grid: Arc<TileDiffSummary>) {
+        let source = Arc::clone(&grid);
+        self.stage_with_source(grid, source);
+    }
+
+    pub(crate) fn stage_with_source(&mut self, grid: Arc<TileDiffSummary>, source: Arc<TileDiffSummary>) {
         self.pending = Some(grid);
+        self.pending_source = Some(source);
     }
 
     pub(crate) fn summary(&self) -> Option<TileDiffSummary> {
         let grid = self.pending.as_ref()?;
-        if self.previous.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, grid)) {
+        let same_frame = self.previous.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, grid))
+            || self
+                .previous_source
+                .as_ref()
+                .zip(self.pending_source.as_ref())
+                .is_some_and(|(prev, cur)| Arc::ptr_eq(prev, cur));
+        if same_frame {
             return Some(grid.as_unchanged());
         }
         let mut out = (**grid).clone();
@@ -104,6 +149,7 @@ impl SentTiles {
     pub(crate) fn commit(&mut self) {
         if let Some(grid) = self.pending.take() {
             self.previous = Some(grid);
+            self.previous_source = self.pending_source.take();
         }
     }
 }
@@ -138,7 +184,7 @@ mod tests {
             let mut cached = CachedFrame::new(flat(value), None, None);
             let region = [0.0, 0.0, 64.0, 64.0];
             let local = (value == 20).then_some(&mut cpu);
-            let (image, grid) = cached.monitor_view([0.0, 0.0], region, local).unwrap();
+            let (image, grid) = cached.monitor_view([0.0, 0.0], region, &[], local).unwrap();
             assert_eq!(image, flat(value));
             assert_eq!(cached.captured_at, None);
             assert_eq!(grid.rgb, vec![value; 3072]);
@@ -146,7 +192,7 @@ mod tests {
             sent.commit();
             cpu.commit();
 
-            let (_, repeat) = cached.monitor_view([0.0, 0.0], region, None).unwrap();
+            let (_, repeat) = cached.monitor_view([0.0, 0.0], region, &[], None).unwrap();
             assert!(Arc::ptr_eq(&grid, &repeat));
             let heartbeat = stage(&mut sent, repeat);
             assert_eq!((heartbeat.rgb_change_ratio, heartbeat.changed_rect), (0.0, None));
@@ -161,15 +207,28 @@ mod tests {
             row[..3].fill(255);
         }
         let gpu = sample(&mut CpuTileDiffer::new(), &image);
-        let mut cached = CachedFrame::new(image, None, Some(gpu));
+        let mut cached = CachedFrame::new(image, None, Some((Vec::new(), gpu)));
         let full = [0.0, 0.0, 64.0, 64.0];
-        let (_, first) = cached.monitor_view([0.0, 0.0], full, None).unwrap();
+        let (_, first) = cached.monitor_view([0.0, 0.0], full, &[], None).unwrap();
         assert!(first.rgb[0] > 0);
-        let (crop, reduced) = cached.monitor_view([0.0, 0.0], [1.0, 0.0, 63.0, 64.0], None).unwrap();
+        let (crop, reduced) = cached
+            .monitor_view([0.0, 0.0], [1.0, 0.0, 63.0, 64.0], &[], None)
+            .unwrap();
         assert_eq!(crop, Bgra::black(63, 64));
         assert_eq!(reduced.rgb, vec![0; 3072]);
-        let (_, last) = cached.monitor_view([0.0, 0.0], full, None).unwrap();
+        let (_, last) = cached.monitor_view([0.0, 0.0], full, &[], None).unwrap();
         assert!(Arc::ptr_eq(&first, &last));
+    }
+
+    #[test]
+    fn redacted_monitor_view_blacks_out_pixels_and_bypasses_unredacted_cached_grid() {
+        let image = flat(220);
+        let gpu = sample(&mut CpuTileDiffer::new(), &image);
+        let mut cached = CachedFrame::new(image, None, Some((Vec::new(), gpu)));
+        let full = [0.0, 0.0, 64.0, 64.0];
+        let (masked, grid) = cached.monitor_view([0.0, 0.0], full, &[full], None).unwrap();
+        assert_eq!(masked, Bgra::black(64, 64));
+        assert_eq!(grid.rgb, vec![0; 3072]);
     }
 
     #[test]
@@ -216,5 +275,61 @@ mod tests {
         sent = SentTiles::default();
         assert!(sent.summary().is_none());
         assert_eq!(stage(&mut sent, grid(71)).rgb_change_ratio, 1.0);
+    }
+
+    #[test]
+    fn downscaled_heartbeat_keeps_unchanged_semantics_via_source_arc_identity() {
+        let mut cpu = CpuTileDiffer::new();
+        let mut sent = SentTiles::default();
+        let first = Arc::new(sample(&mut cpu, &flat(40)));
+        cpu.commit();
+        sent.stage_with_source(Arc::clone(&first), Arc::clone(&first));
+        sent.commit();
+
+        let mut changed = sample(&mut cpu, &flat(200));
+        changed.changed = true;
+        changed.diff_tile_overflow = true;
+        let source_arc = Arc::new(changed);
+
+        // First emission of changed frame (downscaled clone with fresh Arc).
+        let scaled_1 = Arc::new((*source_arc).clone());
+        sent.stage_with_source(scaled_1, Arc::clone(&source_arc));
+        let wire_1 = sent.summary().unwrap();
+        assert!(wire_1.changed);
+        sent.commit();
+
+        // Static heartbeat re-encodes the exact same CachedFrame source_arc into a new scaled Arc:
+        // must report unchanged with cleared diff_tiles/overflow.
+        let scaled_2 = Arc::new((*source_arc).clone());
+        sent.stage_with_source(scaled_2, Arc::clone(&source_arc));
+        let wire_2 = sent.summary().unwrap();
+        assert!(!wire_2.changed);
+        assert_eq!((wire_2.rgb_change_ratio, wire_2.luma_change_ratio), (0.0, 0.0));
+        assert!(wire_2.diff_tiles.is_empty());
+        assert!(!wire_2.diff_tile_overflow);
+    }
+
+    #[test]
+    fn cached_frame_reuses_same_mask_arc_and_invalidates_on_mask_change() {
+        let image = flat(180);
+        let mask_rect = [10.0, 10.0, 20.0, 12.0];
+        let tile_mask = frame::tile_redacted_rects([0.0, 0.0], 64, 64, &[mask_rect]);
+        let mut gpu = sample(&mut CpuTileDiffer::new(), &image);
+        gpu.changed = true;
+        gpu.diff_tile_overflow = true;
+
+        let mut cached = CachedFrame::new(image, None, Some((tile_mask.clone(), gpu)));
+        assert!(cached.has_grid_for(&tile_mask));
+        assert!(!cached.has_grid_for(&[]));
+
+        let full = [0.0, 0.0, 64.0, 64.0];
+        let (_, g1) = cached.monitor_view([0.0, 0.0], full, &[mask_rect], None).unwrap();
+        let (_, g2) = cached.monitor_view([0.0, 0.0], full, &[mask_rect], None).unwrap();
+        assert!(Arc::ptr_eq(&g1, &g2), "identical mask must reuse exact Arc");
+
+        // Clearing password redaction invalidates cached masked grid and recomputes unredacted grid.
+        let (_, g_clear) = cached.monitor_view([0.0, 0.0], full, &[], None).unwrap();
+        assert!(!Arc::ptr_eq(&g1, &g_clear));
+        assert!(cached.has_grid_for(&[]));
     }
 }

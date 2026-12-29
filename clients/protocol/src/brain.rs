@@ -465,7 +465,18 @@ impl ClientEvent {
                 ClientEvent::SessionCreate(sc)
             }
             ev::INPUT_TEXT_APPEND => ClientEvent::InputTextAppend(d(kind, data)?),
-            ev::INPUT_AUDIO_END => ClientEvent::InputAudioEnd(d(kind, data)?),
+            ev::INPUT_AUDIO_END => {
+                let extra_with_transcribe = data
+                    .as_object()
+                    .is_some_and(|m| m.contains_key("transcribe_only") && m.len() > 1);
+                let end: InputAudioEnd = d(kind, data)?;
+                if extra_with_transcribe
+                    || (end.transcribe_only.is_some() && (end.pointer.is_some() || end.discard.is_some()))
+                {
+                    return Err("bad input.audio.end data: transcribe_only allows no other properties".into());
+                }
+                ClientEvent::InputAudioEnd(end)
+            }
             ev::COMMAND_RESULTS => ClientEvent::CommandResults(d(kind, data)?),
             ev::INPUT_NACK => ClientEvent::InputNack(d(kind, data)?),
             ev::TASK_ACTIVATE => ClientEvent::TaskActivate(d(kind, data)?),

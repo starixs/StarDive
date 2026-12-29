@@ -152,8 +152,23 @@ fn every_client_example_decodes_for_each_of_its_events() {
                 let e = ClientEvent::decode(name, ex.clone()).unwrap_or_else(|e| panic!("{def} as {name}: {e}"));
                 assert_eq!(e.kind(), name);
             }
-            // Every property at once, as one event.
-            let obj = full(&s, d);
+            // Every property at once, as one event — except when the schema's
+            // own conditional `if/then` caps `maxProperties` at 1 (e.g.
+            // `InputAudioEnd.transcribe_only`).
+            let mut obj = full(&s, d);
+            if d.pointer("/then/maxProperties").and_then(Value::as_u64) == Some(1)
+                && let Some(req) = d.pointer("/if/required").and_then(Value::as_array)
+            {
+                assert!(
+                    ClientEvent::decode(name, obj.clone()).is_err(),
+                    "{def} as {name} with {obj} must fail maxProperties: 1"
+                );
+                if let Some(map) = obj.as_object_mut() {
+                    for key in req.iter().filter_map(Value::as_str) {
+                        map.remove(key);
+                    }
+                }
+            }
             ClientEvent::decode(name, obj.clone()).unwrap_or_else(|e| panic!("{def} as {name} with {obj}: {e}"));
         }
     }
@@ -239,8 +254,20 @@ fn unknown_fields_and_wrong_directions_are_refused() {
     assert!(ClientEvent::decode("live.stop", json!({"x": 1})).is_err());
     // Single-screen-only protocol constraints: removed event and removed fields fail decoding.
     assert!(ClientEvent::decode("ax.elements", json!({"table": "t1", "frame_seq": 1, "frame": [10, 10]})).is_err());
-    assert!(ClientEvent::decode("session.create", json!({"mode": "drive", "modes": ["drive"], "capture": "app"})).is_err());
-    assert!(ClientEvent::decode("session.create", json!({"mode": "drive", "modes": ["drive"], "target_app": "Notes"})).is_err());
+    assert!(
+        ClientEvent::decode(
+            "session.create",
+            json!({"mode": "drive", "modes": ["drive"], "capture": "app"})
+        )
+        .is_err()
+    );
+    assert!(
+        ClientEvent::decode(
+            "session.create",
+            json!({"mode": "drive", "modes": ["drive"], "target_app": "Notes"})
+        )
+        .is_err()
+    );
     let off_display_state = ClientEvent::decode("client.state", json!({"held": [], "frontmost_app": null})).unwrap();
     assert!(matches!(off_display_state, ClientEvent::ClientState(st) if st.pointer.is_none()));
     let null_ptr_state = ClientEvent::decode("client.state", json!({"held": [], "pointer": null})).unwrap();
@@ -263,10 +290,10 @@ fn brain_event_data_must_be_an_object() {
 
 #[test]
 fn other_brain_events_still_require_object_data() {
-    assert_eq!(
+    assert!(matches!(
         BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"0001"}}"#).unwrap(),
-        BrainEvent::Other("clock.report".into())
-    );
+        BrainEvent::ClockReport(r) if r.cmd_id == "0001"
+    ));
     assert!(BrainEvent::parse(r#"{"type":"clock.report","data":[]}"#).is_err());
 }
 
@@ -374,6 +401,18 @@ fn single_screen_protocol_decode_constraints() {
         )
         .is_ok()
     );
+    // InputAudioEnd `if required: ["transcribe_only"] then maxProperties: 1` enforcement.
+    assert!(ClientEvent::decode("input.audio.end", json!({"transcribe_only": "sensevoice:small"})).is_ok());
+    for extra in [
+        json!({"transcribe_only": "sensevoice:small", "pointer": {"x": 100.0, "y": 200.0}}),
+        json!({"transcribe_only": "sensevoice:small", "pointer": null}),
+        json!({"transcribe_only": "sensevoice:small", "discard": true}),
+    ] {
+        assert!(
+            ClientEvent::decode("input.audio.end", extra.clone()).is_err(),
+            "transcribe_only with extra properties must be rejected: {extra}"
+        );
+    }
 }
 
 #[test]
@@ -383,4 +422,97 @@ fn tagged_frame_metadata_is_only_for_crops() {
     for invalid in [json!(null), json!(0), json!(-1), json!(true), json!(4294967296u64)] {
         assert!(decode(json!({"seq": 7, "inspect_id": invalid, "crop_region":[10,10,100,100]})).is_err());
     }
+}
+
+#[test]
+fn client_types_match_mac_protocol_parity() {
+    let s = spec();
+    // Client-side ClientState supports full macOS parity fields and round-trips through brain::ClientState.
+    let state = freefall_protocol::ClientState {
+        held: vec!["shift".into()],
+        frontmost_app: Some("Notepad".into()),
+        frontmost_bundle: Some("notepad.exe".into()),
+        pointer: Some(freefall_protocol::Point { x: 420.0, y: 315.0 }),
+        ax_focus: Some(freefall_protocol::AxFocus {
+            role: "button".into(),
+            title: "Send".into(),
+            context: Some("Chat".into()),
+            after_cmd: Some("c1".into()),
+        }),
+        frames_held: Some("password".into()),
+        frames_held_since: Some(12.5),
+    };
+    let encoded_state = serde_json::to_value(&state).unwrap();
+    let decoded_brain_state: ClientState = serde_json::from_value(encoded_state.clone()).unwrap();
+    assert_eq!(decoded_brain_state.frontmost_bundle.as_deref(), Some("notepad.exe"));
+    assert_eq!(decoded_brain_state.frames_held.as_deref(), Some("password"));
+    assert_eq!(decoded_brain_state.ax_focus.as_ref().unwrap().title, "Send");
+
+    // Client-side AxElement supports help, ancestor, and layer matching brain::AxElement.
+    let el = freefall_protocol::AxElement {
+        role: "button".into(),
+        title: Some("OK".into()),
+        help: Some("Confirm deletion".into()),
+        ancestor: Some("Toolbar".into()),
+        layer: Some("dialog".into()),
+        x: 10,
+        y: 20,
+        w: 80,
+        h: 30,
+        ..Default::default()
+    };
+    let encoded_el = serde_json::to_value(&el).unwrap();
+    let decoded_brain_el: AxElement = serde_json::from_value(encoded_el).unwrap();
+    assert_eq!(decoded_brain_el.help.as_deref(), Some("Confirm deletion"));
+    assert_eq!(decoded_brain_el.ancestor.as_deref(), Some("Toolbar"));
+    assert_eq!(decoded_brain_el.layer.as_deref(), Some("dialog"));
+
+    // Client-side TaskUpdated parses notes (list or single string), needs_input, routine (object or string).
+    let task_ev = BrainEvent::parse(
+        r#"{"type":"task.updated","data":{"task_id":"t1","state":"done","title":"Check","origin":"user","notes":["step 1"],"needs_input":true,"routine":"daily"}}"#,
+    )
+    .unwrap();
+    match task_ev {
+        BrainEvent::TaskUpdated(t) => {
+            assert_eq!(t.needs_input, Some(true));
+            assert_eq!(t.notes, Some(vec!["step 1".to_string()]));
+            assert_eq!(t.routine, Some(freefall_protocol::TaskRoutine::Name("daily".into())));
+        }
+        other => panic!("expected TaskUpdated, got {other:?}"),
+    }
+    let task_plan_ev = BrainEvent::parse(
+        r#"{"type":"task.updated","data":{"task_id":42,"state":"done","title":"Mail","notes":"single note","routine":{"request":"open mail","target":"Mail","steps":[{"action":"press","role":"button","label":"Send"}]}}}"#,
+    )
+    .unwrap();
+    match task_plan_ev {
+        BrainEvent::TaskUpdated(t) => {
+            assert_eq!(t.notes, Some(vec!["single note".to_string()]));
+            assert!(matches!(
+                t.routine,
+                Some(freefall_protocol::TaskRoutine::Plan(ref p)) if p.target == "Mail" && p.steps.len() == 1
+            ));
+        }
+        other => panic!("expected TaskUpdated with RoutinePlan, got {other:?}"),
+    }
+
+    // BrainEvent decodes safety started/finished and clock.report instead of Other.
+    let started = BrainEvent::parse(
+        r#"{"type":"computer.safety.started","data":{"cmd_id":"c1","target":{"x":100.0,"y":200.0,"display":1},"frame_seq":4}}"#,
+    )
+    .unwrap();
+    assert!(matches!(started, BrainEvent::SafetyStarted(ev) if ev.cmd_id == "c1" && ev.frame_seq == Some(4)));
+
+    let finished = BrainEvent::parse(
+        r#"{"type":"computer.safety.finished","data":{"cmd_id":"c1","risk":0.1,"outcome":"allow","withdrawn":false}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        finished,
+        BrainEvent::SafetyFinished(ev) if ev.cmd_id == "c1" && ev.outcome.as_deref() == Some("allow")
+    ));
+
+    let clock = BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c1","obs":12.0,"net":34.0,"inf":56.0}}"#)
+        .unwrap();
+    assert!(matches!(clock, BrainEvent::ClockReport(r) if r.cmd_id == "c1" && r.obs == Some(12.0)));
+    let _ = s;
 }

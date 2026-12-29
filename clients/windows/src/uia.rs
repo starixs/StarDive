@@ -16,6 +16,8 @@ pub mod control {
     pub const HYPERLINK: i32 = 50005;
     pub const IMAGE: i32 = 50006;
     pub const LIST_ITEM: i32 = 50007;
+    pub const MENU: i32 = 50009;
+    pub const MENU_BAR: i32 = 50010;
     pub const MENU_ITEM: i32 = 50011;
     pub const RADIO_BUTTON: i32 = 50013;
     pub const SLIDER: i32 = 50015;
@@ -166,6 +168,16 @@ fn non_empty(s: &str) -> Option<String> {
 /// node carries the app instance it belongs to and the core can drop nodes
 /// of any other process.
 pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode {
+    let dialog = !e.is_password && is_dialog(e);
+    let layer = if e.is_password {
+        None
+    } else if e.control_type == control::MENU {
+        Some("menu".to_string())
+    } else if dialog {
+        Some("dialog".to_string())
+    } else {
+        None
+    };
     AxNode {
         role: role(e.control_type).to_string(),
         title: non_empty(&e.name),
@@ -173,6 +185,8 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
         placeholder: None,
         id: non_empty(&e.automation_id),
         value: if e.is_password { None } else { e.value.clone() },
+        help: if e.is_password { None } else { non_empty(&e.help_text) },
+        layer,
         enabled: e.is_enabled,
         can_type: None,
         secure: e.is_password,
@@ -181,7 +195,7 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
             start_time,
         }),
         rect: e.rect,
-        dialog: !e.is_password && is_dialog(e),
+        dialog,
         window: (e.top_window != 0).then_some(e.top_window as i64),
         children: if e.is_password {
             Vec::new()
@@ -739,5 +753,84 @@ mod tests {
         assert_eq!(found(&[b.clone(), a]), own, "the other window came in front");
         assert_eq!(found(&[b]), None, "only the other window is left");
         assert_eq!(found(&[window]), None, "a read without a window handle");
+    }
+
+    #[test]
+    fn to_ax_propagates_help_and_menu_or_dialog_layer() {
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 99,
+        };
+        let start = |pid: u32| (pid == 10).then_some(99);
+        let item = UiaElement {
+            handle: 2,
+            control_type: control::MENU_ITEM,
+            name: "Copy".into(),
+            help_text: "Copy selection".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [20, 30, 80, 22],
+            ..Default::default()
+        };
+        let menu = UiaElement {
+            handle: 1,
+            control_type: control::MENU,
+            name: "Context Menu".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [10, 10, 120, 100],
+            children: vec![item],
+            ..Default::default()
+        };
+        let mut dlg = UiaElement {
+            handle: 3,
+            control_type: control::WINDOW,
+            name: "Confirm".into(),
+            is_dialog: true,
+            is_enabled: true,
+            process_id: 10,
+            rect: [150, 10, 200, 120],
+            ..Default::default()
+        };
+        dlg.children.push(UiaElement {
+            handle: 4,
+            control_type: control::BUTTON,
+            name: "OK".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [170, 80, 60, 24],
+            ..Default::default()
+        });
+        dlg.children.push(UiaElement {
+            handle: 5,
+            control_type: control::BUTTON,
+            name: String::new(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [240, 80, 32, 24],
+            ..Default::default()
+        });
+        let root = UiaElement {
+            handle: 0,
+            control_type: control::WINDOW,
+            name: "App".into(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [0, 0, 400, 300],
+            children: vec![menu, dlg],
+            ..Default::default()
+        };
+
+        let (table, _) = element_table(&[to_ax(&root, &start)], me, [400, 300]);
+        let copy = table.iter().find(|e| e.title.as_deref() == Some("Copy")).unwrap();
+        assert_eq!(copy.help.as_deref(), Some("Copy selection"));
+        assert_eq!(copy.layer.as_deref(), Some("menu"));
+        assert_eq!(copy.ancestor, None);
+
+        let ok = table.iter().find(|e| e.title.as_deref() == Some("OK")).unwrap();
+        assert_eq!(ok.layer.as_deref(), Some("dialog"));
+        let unnamed = table.iter().find(|e| e.title.is_none() && e.role == "button").unwrap();
+        assert_eq!(unnamed.layer.as_deref(), Some("dialog"));
+        assert!(unnamed.ancestor.is_some());
     }
 }

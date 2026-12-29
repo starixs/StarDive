@@ -603,6 +603,31 @@ impl PcmPacketizer {
             emit(encode_base64(&raw), rms);
         }
     }
+
+    /// Zero-pad and emit any remaining partial samples at graceful mute stop so
+    /// tail syllables are never dropped while keeping every packet at exact
+    /// `PACKET_BYTES` (2048 B / 2732-char base64) length.
+    pub fn flush<F>(&mut self, mut emit: F)
+    where
+        F: FnMut(String, f32),
+    {
+        if self.pending.is_empty() {
+            return;
+        }
+        let n = self.pending.len().min(PACKET_SAMPLES);
+        let mut raw = [0u8; PACKET_BYTES];
+        let mut sum_sq = 0.0f64;
+        for (idx, &sample) in self.pending[..n].iter().enumerate() {
+            let le = sample.to_le_bytes();
+            raw[idx * 2] = le[0];
+            raw[idx * 2 + 1] = le[1];
+            let f = sample as f64 / 32768.0;
+            sum_sq += f * f;
+        }
+        self.pending.clear();
+        let rms = (sum_sq / n as f64).sqrt() as f32;
+        emit(encode_base64(&raw), rms);
+    }
 }
 
 /// Accumulates 24 kHz mono `f32` samples and emits exact 20 ms (480-sample /
@@ -649,6 +674,31 @@ impl Pcm20msPacketizer {
             let rms = (sum_sq / LIVE_PACKET_SAMPLES as f64).sqrt() as f32;
             emit(raw, rms);
         }
+    }
+
+    /// Zero-pad and emit any remaining partial samples (<20 ms) at graceful mute
+    /// stop so tail syllables reach the brain while preserving exact `LIVE_PACKET_BYTES`
+    /// (960 B) frame framing expected by `LiveAudioBridge::send_20ms`.
+    pub fn flush<F>(&mut self, mut emit: F)
+    where
+        F: FnMut(Vec<u8>, f32),
+    {
+        if self.pending.is_empty() {
+            return;
+        }
+        let n = self.pending.len().min(LIVE_PACKET_SAMPLES);
+        let mut raw = vec![0u8; LIVE_PACKET_BYTES];
+        let mut sum_sq = 0.0f64;
+        for (idx, &sample) in self.pending[..n].iter().enumerate() {
+            let le = sample.to_le_bytes();
+            raw[idx * 2] = le[0];
+            raw[idx * 2 + 1] = le[1];
+            let f = sample as f64 / 32768.0;
+            sum_sq += f * f;
+        }
+        self.pending.clear();
+        let rms = (sum_sq / n as f64).sqrt() as f32;
+        emit(raw, rms);
     }
 }
 
@@ -1044,5 +1094,35 @@ mod tests {
         push_render_pending(&mut pending_out, &[1.0, 2.0, 3.0], 4);
         push_render_pending(&mut pending_out, &[4.0, 5.0, 6.0], 4);
         assert_eq!(pending_out.into_iter().collect::<Vec<_>>(), vec![3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn packetizers_flush_partial_tail_samples_on_graceful_mute() {
+        let mut p20 = Pcm20msPacketizer::new();
+        let mut emitted_20: Vec<Vec<u8>> = Vec::new();
+        p20.push(&vec![0.25f32; 100], |raw, _| emitted_20.push(raw));
+        assert!(emitted_20.is_empty());
+        p20.flush(|raw, rms| {
+            assert!(rms > 0.2);
+            emitted_20.push(raw);
+        });
+        assert_eq!(emitted_20.len(), 1);
+        assert_eq!(emitted_20[0].len(), LIVE_PACKET_BYTES);
+        assert!(emitted_20[0][..200].iter().any(|&b| b != 0));
+        assert!(emitted_20[0][200..].iter().all(|&b| b == 0));
+        // Second flush is a no-op.
+        p20.flush(|raw, _| emitted_20.push(raw));
+        assert_eq!(emitted_20.len(), 1);
+
+        let mut pb64 = PcmPacketizer::new();
+        let mut emitted_b64: Vec<String> = Vec::new();
+        pb64.push(&vec![0.25f32; 120], |b64, _| emitted_b64.push(b64));
+        assert!(emitted_b64.is_empty());
+        pb64.flush(|b64, rms| {
+            assert!(rms > 0.2);
+            emitted_b64.push(b64);
+        });
+        assert_eq!(emitted_b64.len(), 1);
+        assert_eq!(emitted_b64[0].len(), 2732);
     }
 }

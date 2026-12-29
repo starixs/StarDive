@@ -146,16 +146,12 @@ fn off_display_pointer_is_suppressed_in_both_directions() {
     // Selecting display 1 [0..1920, 0..1080]: display 1 pointer passes, display 2 pointer suppressed.
     {
         let (mut client, mut peer, _) = start_two_display(1, Mode::Drive);
-        client
-            .send_state(vec![], Point { x: 500.0, y: 500.0 }, None)
-            .unwrap();
+        client.send_state(vec![], Point { x: 500.0, y: 500.0 }, None).unwrap();
         let on_screen = recv_json(&mut peer);
         assert_eq!(on_screen.kind, ev::CLIENT_STATE);
         assert_eq!(on_screen.data["pointer"], json!({"x": 500.0, "y": 500.0}));
 
-        client
-            .send_state(vec![], Point { x: 2400.0, y: 500.0 }, None)
-            .unwrap();
+        client.send_state(vec![], Point { x: 2400.0, y: 500.0 }, None).unwrap();
         let off_screen = recv_json(&mut peer);
         assert_eq!(off_screen.kind, ev::CLIENT_STATE);
         assert!(
@@ -168,16 +164,12 @@ fn off_display_pointer_is_suppressed_in_both_directions() {
     // Opposite direction: selecting display 2 [1920..3840, 0..1080]: display 2 passes, display 1 suppressed.
     {
         let (mut client, mut peer, _) = start_two_display(2, Mode::Drive);
-        client
-            .send_state(vec![], Point { x: 2400.0, y: 500.0 }, None)
-            .unwrap();
+        client.send_state(vec![], Point { x: 2400.0, y: 500.0 }, None).unwrap();
         let on_screen = recv_json(&mut peer);
         assert_eq!(on_screen.kind, ev::CLIENT_STATE);
         assert_eq!(on_screen.data["pointer"], json!({"x": 2400.0, "y": 500.0}));
 
-        client
-            .send_state(vec![], Point { x: 500.0, y: 500.0 }, None)
-            .unwrap();
+        client.send_state(vec![], Point { x: 500.0, y: 500.0 }, None).unwrap();
         let off_screen = recv_json(&mut peer);
         assert_eq!(off_screen.kind, ev::CLIENT_STATE);
         assert!(
@@ -195,10 +187,7 @@ fn media_decode_rejects_display_segment_kind_4() {
     raw.extend_from_slice(&0.5_f64.to_be_bytes());
     raw.extend_from_slice(&1_u32.to_be_bytes());
     raw.extend_from_slice(&[0_u8; 64]);
-    assert!(
-        media::decode(&raw).is_err(),
-        "kind 4 (DisplaySegment) must be rejected"
-    );
+    assert!(media::decode(&raw).is_err(), "kind 4 (DisplaySegment) must be rejected");
 }
 
 #[test]

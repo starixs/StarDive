@@ -5,15 +5,17 @@
 use std::ffi::c_void;
 
 use freefall_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
+use freefall_client_core::protocol::Point;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WindowFromPhysicalPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -235,8 +237,52 @@ pub fn frontmost() -> Option<TargetBinding> {
     Some(TargetBinding { pid, start_time })
 }
 
+/// Top-level window owner at global physical `(x, y)` (1:1 with macOS `clickProcess(at:)`).
+/// Skips StarDive's own floating/transparent overlay windows so an island or CornerAnswer
+/// surface never masquerades as the desktop target process.
+pub fn process_at(x: i32, y: i32) -> Option<TargetBinding> {
+    let self_pid = std::process::id();
+    // SAFETY: plain read-only hit-test in physical desktop coordinates.
+    let hit = unsafe { WindowFromPhysicalPoint(POINT { x, y }) };
+    if !hit.0.is_null() {
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        let target = if root.0.is_null() { hit } else { root };
+        let (pid, _) = owner_of(target);
+        if pid != 0 && pid != self_pid {
+            let start_time = start_time(pid)?;
+            return Some(TargetBinding { pid, start_time });
+        }
+    }
+    for w in raw_windows() {
+        if !w.visible || w.cloaked || w.iconic || winlist::is_ime_tool_overlay(&w) {
+            continue;
+        }
+        let [l, t, r, b] = w.bounds;
+        if !(l..r).contains(&x) || !(t..b).contains(&y) {
+            continue;
+        }
+        let (pid, _) = winlist::owner(&w);
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        // Fail closed on the topmost non-self window under (x, y): never fall
+        // through past an elevated/inaccessible window to a lower background app.
+        return start_time(pid).map(|st| TargetBinding { pid, start_time: st });
+    }
+    None
+}
+
 /// The real process probe for the frame guard.
-pub struct WinProbe;
+#[derive(Default)]
+pub struct WinProbe {
+    display_spec: Option<String>,
+}
+
+impl WinProbe {
+    pub fn with_display(display_spec: Option<String>) -> Self {
+        Self { display_spec }
+    }
+}
 
 impl ProcessProbe for WinProbe {
     fn start_time(&self, pid: u32) -> Option<u64> {
@@ -244,7 +290,59 @@ impl ProcessProbe for WinProbe {
     }
 
     fn frontmost(&self) -> Option<Option<TargetBinding>> {
+        if let Some(spec) = self.display_spec.as_deref() {
+            // SAFETY: read-only foreground window monitor check for single-screen isolation.
+            let on_shared = unsafe {
+                let front = GetForegroundWindow();
+                if front.is_invalid() {
+                    false
+                } else {
+                    let root = GetAncestor(front, GA_ROOT);
+                    let target_hwnd = if root.0.is_null() { front } else { root };
+                    super::input::selected_monitor_for(target_hwnd, None, Some(spec)).is_some()
+                }
+            };
+            if !on_shared {
+                return Some(None);
+            }
+        }
         Some(frontmost())
+    }
+
+    fn process_at(&self, x: i32, y: i32) -> Option<Option<TargetBinding>> {
+        if let Some(spec) = self.display_spec.as_deref()
+            && super::input::selected_monitor_for(HWND::default(), Some(POINT { x, y }), Some(spec)).is_none()
+        {
+            return Some(None);
+        }
+        Some(process_at(x, y))
+    }
+
+    fn pointer(&self) -> Option<Point> {
+        let mut pt = POINT::default();
+        // SAFETY: plain read-only cursor position query.
+        unsafe { GetCursorPos(&mut pt) }.ok()?;
+        Some(Point {
+            x: f64::from(pt.x),
+            y: f64::from(pt.y),
+        })
+    }
+
+    fn frontmost_bundle(&self, binding: TargetBinding) -> Option<String> {
+        if start_time(binding.pid) != Some(binding.start_time) {
+            return None;
+        }
+        if let Some(aumid) = package_app_id(binding.pid)
+            && !aumid.trim().is_empty()
+        {
+            return Some(aumid);
+        }
+        image_path(binding.pid).and_then(|p| {
+            std::path::Path::new(&p)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+        })
     }
 }
 
