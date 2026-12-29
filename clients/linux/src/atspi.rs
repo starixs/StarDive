@@ -105,6 +105,7 @@ pub struct Accessible {
 /// time); the tree of any other application is never walked.
 pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
     let (role, secure) = role(&a.role_name);
+    let dialog = !secure && (a.dialog || is_dialog_name(&a.role_name));
     AxNode {
         role: role.to_string(),
         title: some(&a.name),
@@ -112,12 +113,14 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
         placeholder: None,
         id: None,
         value: if secure { None } else { a.text.clone() },
+        help: None,
+        layer: dialog.then(|| "dialog".to_string()),
         enabled: a.enabled,
         can_type: a.can_type,
         secure,
         owner: Some(app),
         rect: a.rect,
-        dialog: !secure && (a.dialog || is_dialog_name(&a.role_name)),
+        dialog,
         window: None,
         children: if secure {
             Vec::new()

@@ -186,6 +186,107 @@ pub fn is_shell_window(class: &str) -> bool {
 /// Window classes of a File Explorer folder window.
 pub const FOLDER_CLASSES: [&str; 2] = ["CabinetWClass", "ExploreWClass"];
 
+/// True when two `[x, y, w, h]` rectangles have a non-empty intersection.
+pub fn rect_intersects_region(rect: [f64; 4], region: [f64; 4]) -> bool {
+    let [x, y, w, h] = rect;
+    let [rx, ry, rw, rh] = region;
+    x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && rx.is_finite()
+        && ry.is_finite()
+        && rw.is_finite()
+        && rh.is_finite()
+        && w > 0.0
+        && h > 0.0
+        && rw > 0.0
+        && rh > 0.0
+        && x < rx + rw
+        && x + w > rx
+        && y < ry + rh
+        && y + h > ry
+}
+
+/// True when `pid` owns at least one visible, non-cloaked, non-iconic, non-shell,
+/// non-IME-overlay window (`>= 16x16`) intersecting `region` (1:1 with macOS
+/// `SecureFieldMask.pidHasWindowOnDisplay`).
+pub fn pid_has_window_on_region(raws: &[RawWindow], self_pid: u32, pid: u32, region: [f64; 4]) -> bool {
+    if pid == 0 || pid == self_pid {
+        return false;
+    }
+    raws.iter().any(|w| {
+        if !w.on_screen() || is_ime_tool_overlay(w) || is_shell_window(&w.class) {
+            return false;
+        }
+        let (owner_pid, _) = owner(w);
+        if owner_pid != pid {
+            return false;
+        }
+        let r = w.rect();
+        r[2] >= 16.0 && r[3] >= 16.0 && rect_intersects_region(r, region)
+    })
+}
+
+/// Topmost visible normal app window owner PID intersecting `region` in front-to-back
+/// Z-order, excluding `self_pid`, shell/taskbar chrome, floating tool overlays, and
+/// tiny fragments (`< 64x64`), matching macOS `SecureFieldMask.topWindowOnDisplay`.
+pub fn top_window_pid_on_region(raws: &[RawWindow], self_pid: u32, region: [f64; 4]) -> u32 {
+    raws.iter()
+        .filter(|w| w.on_screen() && !w.tool && !is_ime_tool_overlay(w) && !is_shell_window(&w.class))
+        .find_map(|w| {
+            let (pid, _) = owner(w);
+            if pid == 0 || pid == self_pid {
+                return None;
+            }
+            let r = w.rect();
+            (r[2] >= 64.0 && r[3] >= 64.0 && rect_intersects_region(r, region)).then_some(pid)
+        })
+        .unwrap_or(0)
+}
+
+/// Resolve which PID's windows on `region` must be scanned for visible password fields
+/// (1:1 with macOS `SecureFieldMask.verdict`):
+/// - When `target` is bound, scan `target.pid` only if it has a window on `region`.
+/// - Otherwise scan `front_pid` if it has a window intersecting `region`, falling back to
+///   `top_window_pid_on_region` so clicking an app on an unshared monitor never unmasks
+///   visible password fields on the shared monitor.
+pub fn resolve_secure_scan_pid(
+    raws: &[RawWindow],
+    self_pid: u32,
+    front_pid: u32,
+    target: Option<TargetBinding>,
+    region: [f64; 4],
+) -> u32 {
+    if let Some(t) = target {
+        return if pid_has_window_on_region(raws, self_pid, t.pid, region) {
+            t.pid
+        } else {
+            0
+        };
+    }
+    if pid_has_window_on_region(raws, self_pid, front_pid, region) {
+        front_pid
+    } else {
+        top_window_pid_on_region(raws, self_pid, region)
+    }
+}
+
+/// Visible window roots of `scan_pid` whose bounds intersect `region` for UIA password
+/// subtree scanning (Store/UWP apps resolved via [`owner`], off-screen windows skipped).
+pub fn secure_scan_window_roots(raws: &[RawWindow], self_pid: u32, scan_pid: u32, region: [f64; 4]) -> Vec<isize> {
+    if scan_pid == 0 || scan_pid == self_pid {
+        return Vec::new();
+    }
+    raws.iter()
+        .filter(|w| w.on_screen() && !is_ime_tool_overlay(w) && !is_shell_window(&w.class))
+        .filter_map(|w| {
+            let (owner_pid, root_hwnd) = owner(w);
+            (owner_pid == scan_pid && rect_intersects_region(w.rect(), region)).then_some(root_hwnd)
+        })
+        .collect()
+}
+
 /// Visible normal top-level windows across processes in front-to-back Z-order
 /// for Funnel L1/L2 ROI window framing, excluding StarDive itself, shell/desktop
 /// chrome, floating tool windows, and tiny fragments (`< 64 DIP`).
@@ -2186,5 +2287,41 @@ mod placement_tests {
             list,
             vec![(88, [600.0, 200.0, 360.0, 540.0]), (77, [0.0, 0.0, 1920.0, 1080.0]),]
         );
+    }
+
+    #[test]
+    fn secure_scan_pid_falls_back_to_shared_display_top_window_and_handles_straddling_windows() {
+        let shared = [0.0, 0.0, 1920.0, 1080.0];
+        let mut taskbar = raw(1, 50, [0, 1040, 1920, 1080]);
+        taskbar.class = "Shell_TrayWnd".into();
+        let mut ime = raw(2, 100, [10, 10, 100, 40]);
+        ime.tool = true;
+        ime.class = "MSCTFIME UI".into();
+        // Browser on shared display (PID 100) + a second browser window on unshared display 2.
+        let browser_shared = raw(10, 100, [100, 100, 1400, 900]);
+        let browser_unshared = raw(11, 100, [2000, 100, 3200, 900]);
+        // Notepad on unshared display 2 (PID 200).
+        let notepad_unshared = raw(20, 200, [2100, 150, 2900, 800]);
+        // Window straddling 55% on unshared display 2 and 45% on shared display 1 (PID 300).
+        let straddling = raw(30, 300, [1470, 200, 2470, 800]); // 450px on shared, 550px on unshared
+
+        let raws = [
+            taskbar,
+            ime,
+            notepad_unshared,
+            browser_shared,
+            browser_unshared,
+            straddling.clone(),
+        ];
+
+        // 1. Clicking Notepad (PID 200) on unshared Display 2 must NOT unmask Browser (PID 100)
+        //    on shared Display 1, and must ignore topmost Shell_TrayWnd / IME overlays!
+        assert_eq!(resolve_secure_scan_pid(&raws, 999, 200, None, shared), 100);
+        // 2. Only Browser's window intersecting the shared display is scanned (hwnd 10, NOT 11).
+        assert_eq!(secure_scan_window_roots(&raws, 999, 100, shared), vec![10]);
+        // 3. Straddling window (>50% on Display 2) still intersects Display 1 and is scanned when frontmost!
+        assert!(pid_has_window_on_region(&raws, 999, 300, shared));
+        assert_eq!(resolve_secure_scan_pid(&raws, 999, 300, None, shared), 300);
+        assert_eq!(secure_scan_window_roots(&raws, 999, 300, shared), vec![30]);
     }
 }

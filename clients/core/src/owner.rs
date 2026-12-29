@@ -41,6 +41,11 @@ pub fn random_hex() -> Result<String, String> {
     Ok(hex(&bytes))
 }
 
+/// Lowercase hex SHA-256 digest of `msg`.
+pub fn sha256_hex(msg: &[u8]) -> String {
+    hex(&sha256(msg))
+}
+
 /// HMAC-SHA256(token, role + nonce) as lowercase hex.
 pub fn proof(token: &str, role: Role, nonce: &str) -> String {
     let mut message = role.label().to_vec();
@@ -213,7 +218,7 @@ const K: [u32; 64] = [
     0xc67178f2,
 ];
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
