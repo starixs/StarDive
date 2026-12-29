@@ -1702,20 +1702,10 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         && !read_memory
         && let Ok(ref snapshot) = result
     {
-        let action = req["action"].as_str().unwrap_or("");
-        let (ctx_text, enabled) = session_host::LocalMemory::format_from_snapshot(snapshot);
-        if action == "clear" {
-            // Cascade-clear short-term history, VoiceContext, and StarDive 4-table store.
-            app.state::<session_host::SessionHost>()
-                .sync_memory(String::new(), Some(enabled), Some(true));
-        } else if !enabled {
-            // Memory toggled off: send memory.set("", enabled=false) to revoke all layers in resident Brain.
-            app.state::<session_host::SessionHost>()
-                .sync_memory(String::new(), Some(false), None);
-        } else {
-            app.state::<session_host::SessionHost>()
-                .sync_memory(ctx_text, Some(true), None);
-        }
+        let provider = req["provider"].as_str().unwrap_or("raixis");
+        let (text, enabled) = session_host::LocalMemory::format_from_snapshot(snapshot);
+        app.state::<session_host::SessionHost>()
+            .sync_memory(provider, text, enabled, req["action"] == "clear");
     }
     if matches!(op, "whoami" | "login")
         && let Ok(ref val) = result

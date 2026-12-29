@@ -88,7 +88,7 @@ const providers = {
   chatgpt:"ChatGPT 订阅（Codex CLI）",
   fake:"本地演示（Demo）"
 };
-const isMemoryProvider=provider=>provider==="raixis"||provider==="ark";
+const isMemoryProvider=provider=>official?provider==="raixis":(Boolean(provider)&&Object.hasOwn(providers,provider)&&provider!=="fake");
 let shortcutSyncChain=Promise.resolve();
 function syncShortcutPair(voiceSpec,taskSpec){
   const run=async()=>{

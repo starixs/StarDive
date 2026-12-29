@@ -124,7 +124,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       }
       if(window.denyStorage&&["memory","history"].includes(req.op))throw Error("没有权限访问");
       if(req.op==="memory"){
-        if(!["raixis","ark"].includes(req.provider))throw Error("当前模型服务没有本机记忆。");
+        const memProviders=["raixis","ark","ollama","openai-compatible","deepseek","bailian","openai","anthropic","gemini","openrouter","chatgpt"];
+        if(!memProviders.includes(req.provider)||(localStorage.edition!=="opensource"&&req.provider!=="raixis"))throw Error("当前模型服务没有本机记忆。");
         const m=window.memory??={enabled:true,tasks:["测试任务"],preferences:[]};
         if(req.action==="toggle")m.enabled=req.enabled;
         if(req.action==="add")m.preferences.unshift(req.text);
@@ -771,7 +772,9 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.press("#ollamaBaseUrl","Tab");
   await snap("source-local");
   await page.click('[data-page="2"]');
-  assert.equal(await page.isVisible("#memoryPanel"),false,"standalone PR 3 hides memory panel for non-raixis/ark OSS providers");
+  assert.equal(await page.isVisible("#memoryPanel"),true,"OSS ollama supports local DPAPI memory matching macOS & session_host.rs");
+  await page.waitForSelector("#memoryOn:enabled");
+  assert.equal(await page.isChecked("#memoryOn"),true);
   assert.equal(await page.isVisible("#overlayVisibleSection"),true);
   assert.equal(await page.isVisible("#appNotesSection"),true);
   await page.check("#overlayVisible");

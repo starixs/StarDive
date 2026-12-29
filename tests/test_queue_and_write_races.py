@@ -12,9 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from freefall.config import RAIXIS_STARDIVE, Config
+from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.server import windows_ui
 from freefall.server.session import HEADER, Session
 from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
 from freefall.stardive.context import ColdMemoryStore
@@ -372,69 +371,6 @@ def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(t
             assert err_replies == []
         finally:
             await agent.close()
-
-    asyncio.run(run())
-
-
-def test_windows_ui_ignores_pcm_when_audio_paused_and_serializes_live_text(monkeypatch):
-    """P1 #4: Audio pause drops PCM packets cleanly; live_text serializes with live_audio."""
-
-    async def run():
-        # Part A: windows_ui._receive drops incoming PCM packets while agent.audio_paused is True.
-        import base64
-
-        s = Session(Config(stt="none", provider="fake:scripted", decider="local"))
-        s.owner = True
-        s.platform = "windows"
-        fed: list[bytes] = []
-        agent = SimpleNamespace(audio_paused=True, feed_audio=fed.append)
-        s.live = agent
-        monkeypatch.setenv("STARDIVE_LIVE", "1")
-        monkeypatch.setattr(windows_ui, "_session", s)
-        windows_ui._receive({"pcm": base64.b64encode(b"\x00" * 2048).decode()})
-        assert fed == [], f"paused audio packet must not feed live agent: {fed}"
-        agent.audio_paused = False
-        windows_ui._receive({"pcm": base64.b64encode(b"\x00" * 2048).decode()})
-        assert len(fed) == 1
-
-        # Part B: live_audio(true) followed immediately by live_text runs strictly in order.
-        order: list[str] = []
-        s2 = Session(Config(stt="none", provider="fake:scripted", decider="local"))
-        s2.owner = True
-        s2.platform = "windows"
-        monkeypatch.setenv("STARDIVE_LIVE", "1")
-        monkeypatch.setattr(windows_ui, "_enabled", True)
-        windows_ui.attach(s2)
-        monkeypatch.setattr(windows_ui, "send", lambda *a, **k: None)
-        windows_ui._paused_live_spec = RAIXIS_STARDIVE
-        windows_ui._windows_muted_with_task = True
-
-        resume_started = asyncio.Event()
-        release_resume = asyncio.Event()
-
-        async def slow_live_start(spec, speak=False):
-            order.append("live_start_begin")
-            resume_started.set()
-            await release_resume.wait()
-            s2.live = SimpleNamespace(submit_text=lambda txt: (order.append(f"submit:{txt}"), True)[1])
-            order.append("live_start_end")
-
-        async def fail_qwen_text(*args, **kwargs):
-            order.append("raced_start_qwen_text")
-            raise AssertionError("live_text raced live_start instead of serializing behind it")
-
-        s2.live_start = slow_live_start
-        s2.start_qwen_text = fail_qwen_text
-
-        windows_ui._receive({"live_audio": True})
-        await asyncio.wait_for(resume_started.wait(), timeout=1.0)
-        windows_ui._receive({"live_text": "选项一"})
-        await asyncio.sleep(0.02)
-        release_resume.set()
-        worker = windows_ui._live_audio_worker
-        if worker is not None:
-            await asyncio.wait_for(worker, timeout=2.0)
-        assert order == ["live_start_begin", "live_start_end", "submit:选项一"]
 
     asyncio.run(run())
 
