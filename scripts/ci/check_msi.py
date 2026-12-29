@@ -2,6 +2,7 @@
 
     python3 scripts/ci/check_msi.py tables <StarDive-x.y.z-x64.msi>
     python3 scripts/ci/check_msi.py imports <stardive-windows.exe>
+    python3 scripts/ci/check_msi.py desktop-files <StarDiveDesktop.exe>
 
 The v0.2.0 MSI installed no launcher (no stardive.cmd, no bin\\stardive-brain.cmd),
 no Start menu entry, and showed no setup pages: a progress bar that closed
@@ -23,6 +24,9 @@ On Windows it reads the MSI through msi.dll; elsewhere through msiinfo
 `imports` reads the client's PE import tables and fails when it needs a
 Visual C++ runtime DLL (vcruntime, msvcp, ...), which only ships with
 Windows as a separately installed redistributable.
+
+`desktop-files` lists the Tauri build outputs to stage, one basename per line.
+A dynamically linked WebView2 loader must be present beside the executable.
 """
 
 from __future__ import annotations
@@ -298,10 +302,20 @@ def _print_result(message: str, stream: TextIO) -> None:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 3 or argv[1] not in ("tables", "imports"):
+    if len(argv) != 3 or argv[1] not in ("tables", "imports", "desktop-files"):
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
     target = Path(argv[2])
+    if argv[1] == "desktop-files":
+        files = [target.name]
+        loader = target.with_name("WebView2Loader.dll")
+        if any(name.casefold() == loader.name.casefold() for name in pe_imports(target.read_bytes())):
+            if not loader.is_file():
+                _print_result(f"{target.name} requires {loader.name} in the same build directory", sys.stderr)
+                return 1
+            files.append(loader.name)
+        _print_result("\n".join(files), sys.stdout)
+        return 0
     if argv[1] == "tables":
         found = problems(read_tables(target))
         what = f"{target.name}: the package"
