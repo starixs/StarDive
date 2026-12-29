@@ -124,6 +124,11 @@ mod tests {
         let (backends, _) = fakes::backends();
         let (end, mut peer) = mem_pair();
         let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
+        peer.send_text(
+            json!({"type":"session.created","data":{"session":"s1","brain":"test","discard_audio":true}}).to_string(),
+        )
+        .unwrap();
+        assert!(client.pump(Duration::ZERO).unwrap().is_some());
         let mut mic = LiveMic::Listening;
         mic.request(&mut client, false, true, "test", false).unwrap();
         assert_eq!(next(&mut peer, "input.audio.end"), json!({"discard":true}));

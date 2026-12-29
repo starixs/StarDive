@@ -1,6 +1,9 @@
 """One-shot CLI requests share a database, not a task's notes."""
 
+import sqlite3
 from contextlib import closing
+
+import pytest
 
 from freefall import cli
 from freefall.providers.fake import FakeProvider
@@ -103,3 +106,41 @@ def test_newly_active_task_gets_its_own_note(monkeypatch, tmp_path):
     with closing(TaskStore(tmp_path / "tasks.sqlite")) as store:
         assert store.active().title == "follow up"
         assert store.notes(1) == [] and store.notes(2) == ["review later"]
+
+
+def test_task_changes_and_standalone_log_each_commit_once(tmp_path):
+    path = tmp_path / "tasks.sqlite"
+    with closing(TaskStore(path)) as store, closing(sqlite3.connect(path)) as reader:
+        statements = []
+        store.db.set_trace_callback(statements.append)
+        for action, kind in (
+            (lambda: store.add("job"), "task_add"),
+            (lambda: store.activate(1), "task_activate"),
+            (lambda: store.done(1), "task_done"),
+            (lambda: store.log("event", "text", 1), "event"),
+        ):
+            statements.clear()
+            action()
+            assert statements.count("COMMIT") == 1, kind
+            assert reader.execute("SELECT kind, task_id FROM history ORDER BY id DESC LIMIT 1").fetchone() == (kind, 1)
+
+
+@pytest.mark.parametrize("action", ["add", "activate", "done"])
+def test_history_failure_rolls_back_task_changes(action):
+    with closing(TaskStore()) as store:
+        active = store.add("current")
+        queued = store.add("next")
+        before = store.db.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+        store.db.execute("""
+            CREATE TRIGGER reject_history BEFORE INSERT ON history
+            BEGIN SELECT RAISE(ABORT, 'history failed'); END
+        """)
+        with pytest.raises(sqlite3.IntegrityError):
+            if action == "add":
+                store.add("new", activate=True)
+            elif action == "activate":
+                store.activate(queued.id, revision="revised")
+            else:
+                store.done(active.id)
+        assert store.db.execute("SELECT * FROM tasks ORDER BY id").fetchall() == before
+        assert not store.db.in_transaction
