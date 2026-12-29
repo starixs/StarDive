@@ -319,6 +319,12 @@ pub trait Input {
     fn take_posted_at(&mut self) -> Option<Instant> {
         None
     }
+    /// Take the actual transport channel (`"hid-events"`, `"pid-events"`,
+    /// `"ax-press"`, `"windows-app"`) used by the last dispatched OS/UIA action,
+    /// clearing it so it cannot be reused by a later command.
+    fn take_posted_via(&mut self) -> Option<&'static str> {
+        None
+    }
     /// Take whether the last foreground Drive `type` command was verified by
     /// a content-free single-element UIA value readback (`#721`), clearing the
     /// flag so it can never be reused by a later command.

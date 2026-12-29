@@ -70,6 +70,7 @@ pub struct WinInput {
     /// The button mapping for any presses still held in drive mode.
     swapped: bool,
     posted_at: Option<Instant>,
+    posted_via: Option<&'static str>,
     /// True only when the last foreground Drive `type` passed bounded content-free
     /// UIA value readback (`#721`). Cleared on every subsequent command or take.
     drive_type_verified: bool,
@@ -207,7 +208,9 @@ fn post_background_chord(
     target: TargetBinding,
     mods: background::Modifiers,
     steps: &[background::ChordStep],
-) -> Result<Option<Instant>, String> {
+    posted_at: &mut Option<Instant>,
+    posted_via: &mut Option<&'static str>,
+) -> Result<(), String> {
     if !owned_by(h, target) {
         return Err("off_target_window".into());
     }
@@ -284,43 +287,48 @@ fn post_background_chord(
         }
     });
 
-    let mut posted_at = None;
     let mod_vks = mods.non_alt_vks();
     for &mvk in &mod_vks {
         // SAFETY: pure virtual-key scan mapping.
         let scan = unsafe { MapVirtualKeyW(mvk as u32, MAPVK_VK_TO_VSC) };
         let extended = keys::EXTENDED_VKS.contains(&mvk);
-        posted_at = Some(post(
+        let at = post(
             target,
             h,
             background::WM_KEYDOWN,
             mvk as usize,
             background::key_lparam(background::WM_KEYDOWN, scan, extended),
-        )?);
+        )?;
+        *posted_at = Some(at);
+        *posted_via = Some("pid-events");
     }
     for step in steps {
         // SAFETY: pure virtual-key scan mapping.
         let scan = unsafe { MapVirtualKeyW(step.vk as u32, MAPVK_VK_TO_VSC) };
         let extended = keys::EXTENDED_VKS.contains(&step.vk);
-        posted_at = Some(post(
+        let at = post(
             target,
             h,
             step.msg,
             step.vk as usize,
             background::chord_key_lparam(step.msg, scan, extended, step.alt_down),
-        )?);
+        )?;
+        *posted_at = Some(at);
+        *posted_via = Some("pid-events");
     }
     for &mvk in mod_vks.iter().rev() {
         // SAFETY: pure virtual-key scan mapping.
         let scan = unsafe { MapVirtualKeyW(mvk as u32, MAPVK_VK_TO_VSC) };
         let extended = keys::EXTENDED_VKS.contains(&mvk);
-        posted_at = Some(post(
+        let at = post(
             target,
             h,
             background::WM_KEYUP,
             mvk as usize,
             background::key_lparam(background::WM_KEYUP, scan, extended),
-        )?);
+        )?;
+        *posted_at = Some(at);
+        *posted_via = Some("pid-events");
     }
 
     // Give the target thread's message loop a short bounded window to dequeue
@@ -329,7 +337,7 @@ fn post_background_chord(
     // restores the keyboard state and detaches.
     super::interrupt::pause(Duration::from_millis(25));
     super::interrupt::check()?;
-    Ok(posted_at)
+    Ok(())
 }
 
 fn background(
@@ -337,7 +345,9 @@ fn background(
     target: TargetBinding,
     clicked: Option<isize>,
     display_spec: Option<&str>,
-) -> Result<(&'static str, Option<Instant>), String> {
+    posted_at: &mut Option<Instant>,
+    posted_via: &mut Option<&'static str>,
+) -> Result<&'static str, String> {
     // An optional, restrictive allow-list for local fixture runs. It cannot
     // authorize input, change a binding or relax the normal ownership checks.
     if let Some(allowed) = std::env::var_os("STARDIVE_BACKGROUND_LIMIT") {
@@ -370,8 +380,8 @@ fn background(
         if !base_matches() {
             return Err("off_target_window".into());
         }
-        if let Some((via, posted_at)) = super::ax::background_press(point, target, base_matches)? {
-            return Ok((via, Some(posted_at)));
+        if let Some((via, _)) = super::ax::background_press(point, target, base_matches, posted_at, posted_via)? {
+            return Ok(via);
         }
     }
     let mut focus = clicked.map(probe::hwnd);
@@ -394,7 +404,6 @@ fn background(
     } else {
         background::messages(events)?
     };
-    let mut posted_at = None;
     for m in msgs {
         super::interrupt::check()?;
         match m {
@@ -411,7 +420,9 @@ fn background(
                     return Err("off_target_window".into());
                 }
                 let lp = message_point(h, screen, true)?;
-                posted_at = Some(post(target, h, msg, wparam, lp)?);
+                let at = post(target, h, msg, wparam, lp)?;
+                *posted_at = Some(at);
+                *posted_via = Some("pid-events");
             }
             Msg::Wheel { msg, x, y, delta } => {
                 let screen = POINT {
@@ -425,13 +436,15 @@ fn background(
                 {
                     return Err("off_target_window".into());
                 }
-                posted_at = Some(post(
+                let at = post(
                     target,
                     h,
                     msg,
                     ((delta as u16) as usize) << 16,
                     message_point(h, screen, false)?,
-                )?);
+                )?;
+                *posted_at = Some(at);
+                *posted_via = Some("pid-events");
             }
             Msg::Key { msg, vk } => {
                 let h = match focus {
@@ -444,13 +457,9 @@ fn background(
                 // SAFETY: a pure mapping call.
                 let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
                 let extended = keys::EXTENDED_VKS.contains(&vk);
-                posted_at = Some(post(
-                    target,
-                    h,
-                    msg,
-                    vk as usize,
-                    background::key_lparam(msg, scan, extended),
-                )?);
+                let at = post(target, h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
+                *posted_at = Some(at);
+                *posted_via = Some("pid-events");
             }
             Msg::Chord { mods, steps } => {
                 let h = match focus {
@@ -460,7 +469,7 @@ fn background(
                 if !owned_by(h, target) || (clicked.is_some() && !in_scope_for(h, display_spec)) {
                     return Err("off_target_window".into());
                 }
-                posted_at = post_background_chord(h, target, mods, &steps)?;
+                post_background_chord(h, target, mods, &steps, posted_at, posted_via)?;
             }
             Msg::Char { unit } => {
                 let h = match focus {
@@ -470,15 +479,16 @@ fn background(
                 if !owned_by(h, target) || (clicked.is_some() && !in_scope_for(h, display_spec)) {
                     return Err("off_target_window".into());
                 }
-                posted_at = Some(post(target, h, background::WM_CHAR, unit as usize, 1)?);
+                let at = post(target, h, background::WM_CHAR, unit as usize, 1)?;
+                *posted_at = Some(at);
+                *posted_via = Some("pid-events");
             }
             Msg::Sleep { ms } => {
-                posted_at = None;
                 super::interrupt::pause(Duration::from_millis(ms));
             }
         }
     }
-    Ok(("pid-events", posted_at))
+    Ok("pid-events")
 }
 
 fn input(r: &Record, swapped: bool) -> Option<INPUT> {
@@ -640,8 +650,9 @@ fn guarded_send(
 /// holds its prefix/release grace window so toggling mute never aborts an active step
 /// with `user_modifier_held` (1:1 with macOS `muteModifierHoldActive`).
 fn wait_exempt_shortcut_grace() -> Result<(), String> {
+    let cap = Duration::from_millis(crate::voice_shortcut::DRIVE_EXEMPT_TRIGGER_CAP_MS + 50);
     let start = Instant::now();
-    while crate::voice_shortcut::exempt_modifier_held() && start.elapsed() < Duration::from_millis(450) {
+    while crate::voice_shortcut::exempt_modifier_held() && start.elapsed() < cap {
         super::interrupt::check()?;
         super::interrupt::pause(Duration::from_millis(10));
     }
@@ -674,6 +685,7 @@ impl WinInput {
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         self.drive_type_verified = false;
         self.posted_at = None;
+        self.posted_via = None;
         let display_spec = self.display_filter.resolve();
         let spec = display_spec.as_deref();
         let has_non_release = events.iter().any(|e| {
@@ -685,12 +697,12 @@ impl WinInput {
         if has_non_release {
             super::desktop_guard::require_dispatch()?;
             wait_exempt_shortcut_grace()?;
+            // SAFETY: GetAsyncKeyState only reads key state.
+            keys::modifier_guard(
+                &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
+                &keys::held_vks(&self.held),
+            )?;
         }
-        // SAFETY: GetAsyncKeyState only reads key state.
-        keys::modifier_guard(
-            &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
-            &keys::held_vks(&self.held),
-        )?;
         let _physical = Physical::enter()?;
         let _ = monitor::motion_epoch().ok_or("input: stopped")?;
         let cursor = physical_cursor()?;
@@ -708,30 +720,29 @@ impl WinInput {
                 _ => {}
             }
         }
-        if target.is_some() || spec.is_some() {
-            // Bound target mode keeps both pointer and keys on the bound app;
-            // full-screen single-screen Drive keeps pointer actions on the shared display
-            // while allowing active focus/popups to receive keys (1:1 with macOS `keyGuard = nil`).
-            // SAFETY: plain foreground query.
-            let front = unsafe { GetForegroundWindow() };
-            let on_target = |x: f64, y: f64| {
-                hit_at(
-                    POINT {
-                        x: x.floor() as i32,
-                        y: y.floor() as i32,
-                    },
-                    target,
-                    spec,
-                )
-                .is_ok()
-            };
-            keys::require_on_target(
-                events,
-                (cursor.x as f64, cursor.y as f64),
-                &on_target,
-                target.is_none_or(|t| owned_by(front, t)),
-            )?;
-        }
+        // Bound target mode keeps both pointer and keys on the bound app;
+        // full-screen single-screen Drive enforces own-UI and shared-display
+        // isolation on both pointer and keyboard while allowing same-display
+        // IME/popup windows (1:1 with macOS `acceptsSharedDisplayKey`).
+        // SAFETY: plain foreground query.
+        let front = unsafe { GetForegroundWindow() };
+        let on_target = |x: f64, y: f64| {
+            hit_at(
+                POINT {
+                    x: x.floor() as i32,
+                    y: y.floor() as i32,
+                },
+                target,
+                spec,
+            )
+            .is_ok()
+        };
+        keys::require_on_target(
+            events,
+            (cursor.x as f64, cursor.y as f64),
+            &on_target,
+            target.map_or_else(|| in_scope_for(front, spec), |t| owned_by(front, t)),
+        )?;
         // #632: refuse split close chords (e.g. `hold alt` then `press f4`) and
         // snapshot foreground HWND/owner PID/start_time before Alt+F4 so we can
         // verify whether the window/app actually closed or stayed open (e.g. Save dialog).
@@ -776,9 +787,7 @@ impl WinInput {
         let user_input = monitor::user_input_count;
         // SAFETY: GetAsyncKeyState only reads key state.
         let modifiers = |held: &Held| {
-            if crate::voice_shortcut::exempt_modifier_held() {
-                return Ok(());
-            }
+            wait_exempt_shortcut_grace()?;
             keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held))
         };
         // SAFETY: a plain read.
@@ -852,6 +861,9 @@ impl WinInput {
             &super::interrupt::check,
         );
         self.posted_at = first_posted_at;
+        if first_posted_at.is_some() {
+            self.posted_via = Some("hid-events");
+        }
         self.held_layout.after_batch(&self.held, layout);
         if let Some(reason) = refused.or(dispatch_err) {
             return Err(reason);
@@ -900,9 +912,12 @@ impl Input for WinInput {
 
     fn open_app(&mut self, name: &str) -> Result<(), String> {
         self.posted_at = None;
+        self.posted_via = None;
         self.activated = None;
         let display_spec = self.display_filter.resolve();
         self.activated = super::launch::activate(name, self.supports_open_app(), display_spec.as_deref())?;
+        self.posted_at = Some(Instant::now());
+        self.posted_via = Some("windows-app");
         Ok(())
     }
 
@@ -925,11 +940,17 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         self.posted_at = None;
+        self.posted_via = None;
         if let (Mode::Background, Some(target)) = (mode, target) {
             let display_spec = self.display_filter.resolve();
-            let (via, posted_at) = background(events, target, None, display_spec.as_deref())?;
-            self.posted_at = posted_at;
-            return Ok(via);
+            return background(
+                events,
+                target,
+                None,
+                display_spec.as_deref(),
+                &mut self.posted_at,
+                &mut self.posted_via,
+            );
         }
         match mode {
             Mode::Background => {
@@ -983,8 +1004,14 @@ impl Input for WinInput {
                         (b, id, false)
                     }
                 };
-                let (result, posted_at) = background(events, binding, Some(id), Some(spec))?;
-                self.posted_at = posted_at;
+                let result = background(
+                    events,
+                    binding,
+                    Some(id),
+                    Some(spec),
+                    &mut self.posted_at,
+                    &mut self.posted_via,
+                )?;
                 if !is_wheel {
                     self.clicked = Some((binding, id));
                 }
@@ -1008,6 +1035,10 @@ impl Input for WinInput {
 
     fn take_posted_at(&mut self) -> Option<Instant> {
         self.posted_at.take()
+    }
+
+    fn take_posted_via(&mut self) -> Option<&'static str> {
+        self.posted_via.take()
     }
 
     fn take_drive_type_verified(&mut self) -> bool {

@@ -119,25 +119,37 @@ fn button_name(b: Button) -> &'static str {
 /// `win`/`command`/`super`/`meta` -> `cmd`, `enter`/`ret` -> `return`, `esc` -> `escape`,
 /// `backspace`/`bksp` -> `delete`, `del` -> `forwarddelete`).
 pub fn canonical_plan_key(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "command" | "meta" | "super" | "win" | "windows" | "leftcmd" | "leftwindows" => "cmd".into(),
-        "rightcmd" | "rightcommand" | "rightwindows" => "rightcmd".into(),
-        "ctrl" | "ctl" | "leftctrl" | "leftcontrol" => "control".into(),
+    match raw.trim().to_lowercase().as_str() {
+        "command" | "meta" | "super" | "win" | "windows" | "leftwin" | "leftcmd" | "leftcommand" | "leftwindows"
+        | "⌘" => "cmd".into(),
+        "rightcmd" | "rightcommand" | "rightwin" | "rightwindows" => "rightcmd".into(),
+        "ctrl" | "ctl" | "leftctrl" | "leftcontrol" | "⌃" => "control".into(),
         "rightctrl" | "rightcontrol" => "rightcontrol".into(),
-        "alt" | "opt" | "leftalt" | "leftoption" => "option".into(),
+        "alt" | "opt" | "leftalt" | "leftoption" | "⌥" => "option".into(),
         "rightalt" | "rightoption" => "rightoption".into(),
-        "leftshift" => "shift".into(),
+        "leftshift" | "⇧" => "shift".into(),
         "rightshift" => "rightshift".into(),
-        "enter" | "ret" => "return".into(),
+        "enter" | "ret" | "↩" => "return".into(),
         "esc" => "escape".into(),
         "backspace" | "bksp" => "delete".into(),
         "del" => "forwarddelete".into(),
-        "pgup" => "pageup".into(),
-        "pgdn" => "pagedown".into(),
-        "arrow_left" | "leftarrow" => "left".into(),
-        "arrow_right" | "rightarrow" => "right".into(),
-        "arrow_up" | "uparrow" => "up".into(),
-        "arrow_down" | "downarrow" => "down".into(),
+        "pgup" | "page_up" => "pageup".into(),
+        "pgdn" | "page_down" => "pagedown".into(),
+        "arrowleft" | "arrow_left" | "leftarrow" => "left".into(),
+        "arrowright" | "arrow_right" | "rightarrow" => "right".into(),
+        "arrowup" | "arrow_up" | "uparrow" => "up".into(),
+        "arrowdown" | "arrow_down" | "downarrow" => "down".into(),
+        "spacebar" => "space".into(),
+        "minus" => "-".into(),
+        "equal" | "equals" => "=".into(),
+        "comma" => ",".into(),
+        "period" => ".".into(),
+        "slash" => "/".into(),
+        "backslash" => "\\".into(),
+        "semicolon" => ";".into(),
+        "quote" => "'".into(),
+        "backtick" | "grave" => "`".into(),
+        "plus" => "+".into(),
         other => other.to_string(),
     }
 }
@@ -254,11 +266,13 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
             out.push(MouseDown { button: Button::Left });
             out.push(Sleep { ms: 50 });
             for step in 1..=8 {
-                let t = f64::from(step) / 8.0;
-                out.push(MouseMove {
-                    x: sx + (ex - sx) * t,
-                    y: sy + (ey - sy) * t,
-                });
+                let (mx, my) = if step == 8 {
+                    (ex, ey)
+                } else {
+                    let t = f64::from(step) / 8.0;
+                    (sx + (ex - sx) * t, sy + (ey - sy) * t)
+                };
+                out.push(MouseMove { x: mx, y: my });
                 out.push(Sleep { ms: 12 });
             }
             out.push(MouseUp { button: Button::Left });

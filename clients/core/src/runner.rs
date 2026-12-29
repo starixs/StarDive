@@ -489,15 +489,14 @@ pub fn run_with_output(
                     if c.stopped() {
                         break;
                     }
-                    if !sent {
-                        return Err("desktop capture refused".into());
-                    }
                     let done = Instant::now();
-                    pacer.note_sent(done, c.last_frame_captured_at());
-                    if !pacer.has_action_boundary() {
-                        action_armed_at = None;
+                    if sent {
+                        pacer.note_sent(done, c.last_frame_captured_at());
+                        if !pacer.has_action_boundary() {
+                            action_armed_at = None;
+                        }
+                        last = done;
                     }
-                    last = done;
                     last_sample = done;
                     continue;
                 }
@@ -517,10 +516,9 @@ pub fn run_with_output(
                                 if c.stopped() {
                                     break;
                                 }
-                                if !sent {
-                                    return Err("desktop capture refused".into());
+                                if sent {
+                                    last = Instant::now();
                                 }
-                                last = Instant::now();
                             }
                         }
                         SampleResult::Sampled {
@@ -532,15 +530,14 @@ pub fn run_with_output(
                                 if c.stopped() {
                                     break;
                                 }
-                                if !sent {
-                                    return Err("desktop capture refused".into());
+                                if sent {
+                                    let done = Instant::now();
+                                    pacer.note_sent_changed(done, c.last_frame_captured_at(), changed.then_some(done));
+                                    if !pacer.has_action_boundary() {
+                                        action_armed_at = None;
+                                    }
+                                    last = done;
                                 }
-                                let done = Instant::now();
-                                pacer.note_sent_changed(done, c.last_frame_captured_at(), changed.then_some(done));
-                                if !pacer.has_action_boundary() {
-                                    action_armed_at = None;
-                                }
-                                last = done;
                             }
                         }
                         SampleResult::Idle { captured_at } => {
@@ -562,16 +559,17 @@ pub fn run_with_output(
                                 if c.stopped() {
                                     break;
                                 }
-                                if !sent {
-                                    return Err("desktop capture refused".into());
+                                if sent {
+                                    let done = Instant::now();
+                                    let sent_cap = c.last_frame_captured_at();
+                                    pacer.note_sent(done, sent_cap);
+                                    if !pacer.has_action_boundary()
+                                        || (confirmed_idle.is_some() && sent_cap == prev_cap)
+                                    {
+                                        action_armed_at = None;
+                                    }
+                                    last = done;
                                 }
-                                let done = Instant::now();
-                                let sent_cap = c.last_frame_captured_at();
-                                pacer.note_sent(done, sent_cap);
-                                if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
-                                    action_armed_at = None;
-                                }
-                                last = done;
                             }
                         }
                     }
@@ -991,17 +989,20 @@ fn wait_for_task_with_live<T: Transport>(
             last_sample = wall_now;
             if flush_now {
                 pacer.note_attempt(wall_now);
-                c.capture_once()
+                let sent = c
+                    .capture_once()
                     .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
                 if c.stopped() {
                     return Ok(());
                 }
-                let done = Instant::now();
-                pacer.note_sent(done, c.last_frame_captured_at());
-                if !pacer.has_action_boundary() {
-                    action_armed_at = None;
+                if sent {
+                    let done = Instant::now();
+                    pacer.note_sent(done, c.last_frame_captured_at());
+                    if !pacer.has_action_boundary() {
+                        action_armed_at = None;
+                    }
+                    last_frame = elapsed();
                 }
-                last_frame = elapsed();
                 continue;
             }
             match c
@@ -1017,17 +1018,20 @@ fn wait_for_task_with_live<T: Transport>(
                     pacing_supported = Some(true);
                     if pacer.on_sample(changed, wall_now, captured_at, false) == PaceDecision::SendNow {
                         pacer.note_attempt(wall_now);
-                        c.capture_once()
+                        let sent = c
+                            .capture_once()
                             .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
                         if c.stopped() {
                             return Ok(());
                         }
-                        let done = Instant::now();
-                        pacer.note_sent_changed(done, c.last_frame_captured_at(), changed.then_some(done));
-                        if !pacer.has_action_boundary() {
-                            action_armed_at = None;
+                        if sent {
+                            let done = Instant::now();
+                            pacer.note_sent_changed(done, c.last_frame_captured_at(), changed.then_some(done));
+                            if !pacer.has_action_boundary() {
+                                action_armed_at = None;
+                            }
+                            last_frame = elapsed();
                         }
-                        last_frame = elapsed();
                     }
                     continue;
                 }
@@ -1044,17 +1048,19 @@ fn wait_for_task_with_live<T: Transport>(
                         } else {
                             c.capture_once()
                         };
-                        res.map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
+                        let sent = res.map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
                         if c.stopped() {
                             return Ok(());
                         }
-                        let done = Instant::now();
-                        let sent_cap = c.last_frame_captured_at();
-                        pacer.note_sent(done, sent_cap);
-                        if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
-                            action_armed_at = None;
+                        if sent {
+                            let done = Instant::now();
+                            let sent_cap = c.last_frame_captured_at();
+                            pacer.note_sent(done, sent_cap);
+                            if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
+                                action_armed_at = None;
+                            }
+                            last_frame = elapsed();
                         }
-                        last_frame = elapsed();
                     }
                     continue;
                 }

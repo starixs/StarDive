@@ -317,11 +317,11 @@ impl<'a> TypingWatch<'a> {
             return Err("interrupted: user input while typing".into());
         }
         (self.modifiers)(held)?;
+        let now = (self.front)();
+        if !(self.on_target)(now) {
+            return Err("off_target_window: the foreground window is outside the shared screen".into());
+        }
         if self.enforce_window_lock {
-            let now = (self.front)();
-            if !(self.on_target)(now) {
-                return Err("off_target_window: the foreground window is outside the shared screen".into());
-            }
             match self.window {
                 None => self.window = Some(now),
                 Some(w) if w != now => {
@@ -1634,5 +1634,26 @@ mod tests {
             assert_eq!(swap_buttons(other), other);
         }
         assert_eq!(swap_buttons(move_abs | 0x0002), move_abs | 0x0008);
+    }
+
+    #[test]
+    fn typing_watch_without_window_lock_allows_ime_popups_but_blocks_out_of_scope_focus() {
+        use std::cell::Cell;
+        let user_input = || 0u64;
+        let modifiers = |_: &Held| Ok(());
+        let front_hwnd = Cell::new(100isize);
+        let front = || front_hwnd.get();
+        // HWnds 100 (editor) and 200 (IME candidate popup) are in scope; 999 (own UI / unshared monitor) is not.
+        let on_target = |w: isize| w == 100 || w == 200;
+        let mut watch = TypingWatch::with_window_lock(&user_input, &modifiers, &front, &on_target, false);
+        let held = Held::default();
+        assert_eq!(watch.check(&held), Ok(()));
+        front_hwnd.set(200);
+        assert_eq!(watch.check(&held), Ok(()), "in-scope IME popup must not abort typing");
+        front_hwnd.set(999);
+        assert!(
+            watch.check(&held).is_err_and(|e| e.starts_with("off_target_window")),
+            "own-UI or unshared-monitor focus must still abort typing immediately"
+        );
     }
 }

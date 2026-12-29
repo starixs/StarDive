@@ -442,15 +442,20 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
     let mut until = Instant::now() + base_wait;
     let mut extended_for_helper = false;
     let mut next_probe = Instant::now() + Duration::from_millis(300);
+    let dispatched = |req: bool| req || spawned || activated.is_some() || restored.is_some();
     loop {
-        check(epoch)?;
+        if let Err(e) = check(epoch) {
+            return if dispatched(requested) { Ok(None) } else { Err(e) };
+        }
         // SAFETY: read-only query. No launch retry on timeout or focus refusal.
         let front = unsafe { GetForegroundWindow() };
         if foreground_matches(front, &app, activated, display_spec)
             && restored.is_none_or(|(pid, start)| probe::pid_of(front) == pid && probe::start_time(pid) == Some(start))
             && unsafe { !IsIconic(front).as_bool() && GetForegroundWindow() == front }
         {
-            check(epoch)?;
+            if let Err(e) = check(epoch) {
+                return if dispatched(requested) { Ok(None) } else { Err(e) };
+            }
             let owner = probe::owner_of(front).0;
             return Ok(probe::start_time(owner).map(|start| Activation {
                 hwnd: front.0 as isize,
@@ -464,13 +469,18 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
         // 1:1 with macOS PR #699 Executor.waitFrontmost + TransientFocusPolicy:
         // fail closed immediately on security prompts; grant one bounded extension
         // (min(base_wait, 250ms)) when an IME / text-input helper briefly holds focus.
-        apply_transient_focus_policy(
+        if let Err(e) = apply_transient_focus_policy(
             super::desktop_guard::foreground_owner_kind(),
             base_wait,
             &mut until,
             &mut extended_for_helper,
-        )
-        .map_err(str::to_owned)?;
+        ) {
+            return if dispatched(requested) {
+                Ok(None)
+            } else {
+                Err(e.to_owned())
+            };
+        }
         // A tray restore or launcher can produce a new HWND without taking focus.
         // Re-enumerate, never start a second instance or repeat an activation.
         if let App::Desktop(path) = &app
@@ -485,7 +495,9 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
                 .find(|w| restored.is_none_or(|(pid, start)| w.pid == pid && probe::start_time(pid) == Some(start)))
             {
                 let h = probe::hwnd(w.hwnd);
-                check(epoch)?;
+                if let Err(e) = check(epoch) {
+                    return if dispatched(requested) { Ok(None) } else { Err(e) };
+                }
                 requested = true;
                 request_focus(h);
             }
@@ -503,7 +515,9 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
             let chosen = activation_window(&candidates, pid, &before).or_else(|| candidates.first().map(|(h, _)| *h));
             if let Some(raw) = chosen {
                 let h = probe::hwnd(raw);
-                check(epoch)?;
+                if let Err(e) = check(epoch) {
+                    return if dispatched(requested) { Ok(None) } else { Err(e) };
+                }
                 if foreground_matches(h, &app, activated, display_spec) {
                     requested = true;
                     request_focus(h);
@@ -514,7 +528,7 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
             // Fact-only reporting (R-OPEN-04/05, 1:1 with macOS performOpen): once an app
             // launch or activation request has been dispatched, report `Ok(None)` (`open_state == "unknown"`)
             // so the brain observes the screen and decides whether to wait or retry.
-            if requested || spawned || activated.is_some() || restored.is_some() {
+            if dispatched(requested) {
                 return Ok(None);
             }
             return Err("open_failed".into());

@@ -1981,6 +1981,7 @@ impl<T: Transport> Client<T> {
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
         self.sync_agent_busy(true);
         let _ = self.b.input.take_posted_at();
+        let _ = self.b.input.take_posted_via();
         let _ = self.b.input.take_drive_type_verified();
         let _ = self.b.ax.take_posted_at();
         let mut pointer_anim: Option<(u64, &'static str)> = None;
@@ -2060,6 +2061,7 @@ impl<T: Transport> Client<T> {
             }
         }
         let input_posted = self.b.input.take_posted_at();
+        let input_via = self.b.input.take_posted_via();
         let ax_posted = self.b.ax.take_posted_at();
         let at = post_run.saturating_duration_since(self.started).as_secs_f64();
         match outcome {
@@ -2113,7 +2115,14 @@ impl<T: Transport> Client<T> {
                 } else if error == "effect_unknown" {
                     Some(json!({ "via": "hid-events", "quit": "unverified" }))
                 } else {
-                    let via = if ax_posted.is_some() { "ax-press" } else { "hid-events" };
+                    let mode = c.mode.unwrap_or(self.cfg.mode);
+                    let via = input_via.unwrap_or(if ax_posted.is_some() {
+                        "ax-press"
+                    } else if mode == Mode::Background {
+                        "pid-events"
+                    } else {
+                        "hid-events"
+                    });
                     Some(json!({ "via": via, "posted": "unknown" }))
                 };
                 CommandResult {
@@ -2356,19 +2365,25 @@ impl<T: Transport> Client<T> {
         // Windows OS-critical chord refusals and held-modifier type guard.
         if self.cfg.platform.as_deref() == Some("windows") {
             let held_now = self.b.input.held();
-            let norm_mod = |k: &str| match k.trim().to_ascii_lowercase().as_str() {
-                "ctrl" | "control" | "leftctrl" | "rightctrl" | "leftcontrol" | "rightcontrol" => "control",
-                "alt" | "option" | "leftalt" | "rightalt" | "leftoption" | "rightoption" => "option",
-                "win" | "cmd" | "command" | "meta" | "super" | "windows" | "leftcmd" | "rightcmd" => "cmd",
-                "shift" | "leftshift" | "rightshift" => "shift",
-                "del" | "delete" | "forwarddelete" => "delete",
-                "esc" | "escape" => "escape",
-                _ => "",
+            let norm_mod = |k: &str| -> String {
+                let lower = k.trim().to_lowercase();
+                if matches!(lower.as_str(), "backspace" | "bksp") {
+                    return "backspace".into();
+                }
+                match plan::canonical_plan_key(&lower).as_str() {
+                    "cmd" | "rightcmd" => "cmd".into(),
+                    "control" | "rightcontrol" => "control".into(),
+                    "option" | "rightoption" => "option".into(),
+                    "shift" | "rightshift" => "shift".into(),
+                    "delete" | "forwarddelete" => "delete".into(),
+                    "escape" => "escape".into(),
+                    other => other.to_string(),
+                }
             };
             if matches!(line, Line::Type { .. })
                 && held_now
                     .iter()
-                    .any(|h| matches!(norm_mod(h), "control" | "option" | "cmd"))
+                    .any(|h| matches!(norm_mod(h).as_str(), "control" | "option" | "cmd"))
             {
                 return Err("bad_command: cannot type while a shortcut modifier is held".into());
             }
@@ -2382,14 +2397,7 @@ impl<T: Transport> Client<T> {
                     .iter()
                     .copied()
                     .chain(held_now.iter().map(String::as_str))
-                    .map(|k| {
-                        let m = norm_mod(k);
-                        if m.is_empty() {
-                            k.trim().to_ascii_lowercase()
-                        } else {
-                            m.to_string()
-                        }
-                    })
+                    .map(norm_mod)
                     .collect();
                 let has = |k: &str| all.iter().any(|x| x == k);
                 if (has("control") && has("option") && has("delete"))
