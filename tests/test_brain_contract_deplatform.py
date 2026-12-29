@@ -1262,7 +1262,8 @@ def test_windows_memory_global_store_cross_provider_migration_and_clear_cleanup(
     monkeypatch.setattr(wm, "_windows_session_bytes", fake_dpapi)
 
     stardive_dir = tmp_path / ".stardive"
-    stardive_dir.mkdir(parents=True, exist_ok=True)
+    # Owner-only directory, as the store requires on Windows (a plain mkdir is untrusted).
+    wm.storage.prepare(stardive_dir)
 
     # Seed legacy provider-scoped files plus one corrupt file and one legacy pending file.
     def write_legacy(prov: str, payload: dict[str, Any]) -> Path:
