@@ -2,7 +2,7 @@
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><title>StarDive Answer</title>
 <link rel="stylesheet" href="style.css"><link rel="stylesheet" href="answer.css">
-<script defer src="surface.js"></script><script defer src="answer.js"></script>
+<script defer src="i18n.js"></script><script defer src="surface.js"></script><script defer src="answer.js"></script>
 </head>
 <body id="answer">
 <section id="card" hidden aria-label="StarDive 回复">
@@ -14,7 +14,10 @@
     <button id="copy" title="复制"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a2 2 0 0 0-2-2H5a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2h1"/></svg><span>复制</span></button>
     <button id="dismiss" title="收起" aria-label="收起"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
   </header>
-  <div id="reading" role="region" aria-label="回复内容"></div>
+  <div id="readingWrap">
+    <div id="reading" role="region" aria-label="回复内容"></div>
+    <div id="readingFade" hidden aria-hidden="true"></div>
+  </div>
   <footer id="actions" hidden></footer>
 </section>
 </body></html>

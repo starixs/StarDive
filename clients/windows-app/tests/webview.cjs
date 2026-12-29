@@ -80,32 +80,31 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
     console.log("PASS WebView2 island, reply window, approval, stale events and permissions");
     if(process.argv.includes("--overlays-only")){
       await island.mouse.move(0,0);
-      await island.waitForFunction(()=>document.querySelector(".pill").offsetWidth===132&&
-        document.querySelector("#islandHandle").offsetHeight===34,null,{timeout:18000});
-      await island.screenshot({path:path.join(evidence,"native-compact.png"),omitBackground:true});
-      await island.locator("#islandHandle").hover();
+      await island.waitForFunction(()=>document.visibilityState==="hidden"||document.querySelector("#islandStage")?.classList.contains("hiding"),null,{timeout:18000});
+      await island.evaluate(()=>window.__TAURI__.core.invoke("panel",{action:"wake-island"}));
       await island.waitForSelector("#keyboard");
       assert.equal(await island.isVisible("#editor"),false);
       assert.equal(await island.getAttribute("#voiceSignal","data-phase"),"idle");
       assert.deepEqual(errors,[]);
-      console.log("PASS WebView2 compact idle and hover wake without microphone");
+      console.log("PASS WebView2 Mac idle-hide and wake without microphone");
       return;
     }
     await settings.waitForSelector("#modes button");
-    if(await settings.isVisible("#onboardingModal")){
-      await settings.screenshot({path:path.join(evidence,"setup.png")});
-      await settings.click("#obClose");
-    }
+    await settings.waitForSelector("#onboardingModal[open]");
+    await settings.screenshot({path:path.join(evidence,"setup.png")});
+    await settings.click("#obClose");
     await settings.screenshot({path:path.join(evidence,"settings.png")});
     await island.screenshot({path:path.join(evidence,"island.png"),omitBackground:true});
     const click=(p,s)=>p.locator(s).evaluate(b=>b.click());
     const official=await settings.evaluate(()=>window.__TAURI__.core.invoke("official_build"));
-    assert.match(await settings.textContent("#modelSummary"),official?/锐识/:/Ollama/);
+    assert.match(await settings.textContent("#modelSummary"),official?/锐识|未登录|积分/:/Ollama/);
     await click(settings,'button[data-jump="2"]');
     if(official){
       assert.equal(await settings.locator("[data-provider]").count(),0);
       assert.equal(await settings.evaluate(()=>window.__TAURI__.core.invoke("request",{req:{op:"ark_status"}})
         .then(()=>false,()=>true)),true);
+      await settings.waitForSelector("#raixisPanel");
+      await settings.screenshot({path:path.join(evidence,"raixis.png")});
     }else{
       await click(settings,'[data-provider="ark"]');
       await settings.waitForFunction(()=>document.querySelector("#keyNote").textContent.includes("尚未保存"));
@@ -125,7 +124,7 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       assert.equal(await settings.isEnabled("#keyVerify"),true);
       assert.equal(await settings.inputValue("#providerKey"),"");
       assert.equal(await settings.evaluate(key=>JSON.stringify(localStorage).includes(key),fixture),false);
-      const file=path.join(profile,"StarDiveIslandTest007","Service",".stardive","ark_key.bin");
+      const file=path.join(profile,"StarDive","Service",".stardive","ark_key.bin");
       const encrypted=fs.readFileSync(file);
       assert.ok(!encrypted.includes(fixture));
       const provider=()=>island.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).provider);
@@ -149,24 +148,23 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       await settings.waitForFunction(()=>document.querySelector("#keyNote").textContent.includes("尚未保存"));
       assert.ok(fs.readFileSync(file).equals(encrypted));
       assert.equal(await provider(),"deepseek");
-      await click(settings,'[data-provider="raixis"]');
-      assert.equal(await provider(),"raixis");
+      assert.equal(await settings.locator('[data-provider="raixis"]').count(),0);
     }
-    await settings.waitForSelector("#raixisPanel");
-    await settings.screenshot({path:path.join(evidence,"raixis.png")});
     await click(settings,'nav button:first-child');
     console.log("PASS edition-specific providers, settings-only access and island sync");
     await click(settings,'button[data-mode="drive"]');
     await click(settings,'nav button[data-page="2"]');
     await click(settings,'#tabs button:last-child');
-    await settings.waitForSelector("#drive");
-    assert.equal(await settings.isChecked("#drive"),true);
-    await click(settings,'#drive');
-    assert.equal(await settings.isChecked("#drive"),false);
+    await settings.waitForSelector("#confirmRisky");
+    assert.equal(await settings.isChecked("#confirmRisky"),true);
+    await click(settings,'#confirmRisky');
+    assert.equal(await settings.isChecked("#confirmRisky"),false);
     await click(settings,'nav button:first-child');
     await click(settings,'button[data-mode="drive"]');
-    await settings.waitForSelector("#drive");
-    assert.equal(await settings.isChecked("#drive"),false);
+    await click(settings,'nav button[data-page="2"]');
+    await click(settings,'#tabs button:last-child');
+    await settings.waitForSelector("#confirmRisky");
+    assert.equal(await settings.isChecked("#confirmRisky"),false);
     await click(settings,'#tabs button:first-child');
     await settings.waitForFunction(()=>document.querySelector("#target").options.length>=3);
     assert.equal(await settings.locator("#scopes").count(),0);
@@ -175,11 +173,11 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
     assert.equal(await settings.inputValue("#target"),"");
     await island.locator("#prompt").fill("Sample 007");
     await island.locator("#prompt").press("Enter");
-    await island.waitForFunction(()=>document.querySelector("strong").textContent.includes("请选择"));
+    await answer.waitForFunction(()=>document.querySelector("#reading").textContent.includes("请选择"));
     await click(island,"#keyboard");
     assert.equal(await island.inputValue("#prompt"),"Sample 007");
     await click(island,"#stop");
-    await island.waitForFunction(()=>document.querySelector("strong").textContent==="已停止");
+    await island.waitForFunction(()=>["暂停聆听","按住说话","点麦克风说话"].some(t=>document.querySelector("#caption strong").textContent.includes(t))||document.querySelector("#caption strong").textContent==="");
     await click(settings,'nav button:first-child');
     await click(settings,'button[data-mode="background"]');
     await island.waitForFunction(()=>document.querySelector("#more").title.includes("后台"));
