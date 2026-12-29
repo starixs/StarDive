@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .. import raixis_auth
-from ..act.keys import ALIASES as _KEY_ALIASES, KEY_CODES as _KEY_CODES, MODIFIERS, normalize_key, parse_combo
+from ..act.keys import ALIASES as _KEY_ALIASES, KEY_CODES as _KEY_CODES, MODIFIERS, normalize_key
 from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import is_stop
@@ -32,6 +32,8 @@ from ..capture.ring import shows_after
 from ..commands import Command, MUTATING, parse_line, quote
 from ..platforms import resolve_platform
 from ..config import (
+    LIVE_DEFAULT_CHECKPOINT_SECONDS,
+    LIVE_DEFAULT_CHECKPOINT_TOKENS,
     LIVE_DEFAULT_MAX_SECONDS,
     LIVE_DEFAULT_MAX_STEPS,
     LIVE_DEFAULT_MAX_TOKENS,
@@ -1119,6 +1121,8 @@ class QwenDirectLiveAgent:
         stall_limit: float | None = None,
         max_turn_seconds: float | None = None,
         max_turn_tokens: int | None = None,
+        checkpoint_tokens: int | None = None,
+        checkpoint_seconds: float | None = None,
         milestone_interval: int | None = None,
         cruise_budget: int = CRUISE_TOKEN_BUDGET,
         system_prompt: str | None = None,
@@ -1168,6 +1172,13 @@ class QwenDirectLiveAgent:
         self.max_turn_seconds = float(cfg_secs) if max_turn_seconds is None else float(max_turn_seconds)
         cfg_toks = getattr(cfg, "live_max_tokens", LIVE_DEFAULT_MAX_TOKENS)
         self.max_turn_tokens = int(cfg_toks) if max_turn_tokens is None else int(max_turn_tokens)
+        cfg_ckpt_toks = getattr(cfg, "live_checkpoint_tokens", LIVE_DEFAULT_CHECKPOINT_TOKENS)
+        self.checkpoint_tokens = max(0, int(cfg_ckpt_toks) if checkpoint_tokens is None else int(checkpoint_tokens))
+        cfg_ckpt_secs = getattr(cfg, "live_checkpoint_seconds", LIVE_DEFAULT_CHECKPOINT_SECONDS)
+        self.checkpoint_seconds = max(
+            0.0, float(cfg_ckpt_secs) if checkpoint_seconds is None else float(checkpoint_seconds)
+        )
+        self._current_consecutive_waits = 0
         cfg_ms = getattr(cfg, "live_milestone_interval", LIVE_DEFAULT_MILESTONE_INTERVAL)
         self.milestone_interval = int(cfg_ms) if milestone_interval is None else int(milestone_interval)
         self.cruise_budget = cruise_budget
@@ -4484,6 +4495,7 @@ class QwenDirectLiveAgent:
         if not sensitive_intent and self.context.active_primary_goal_text:
             sensitive_intent = is_sensitive_intent(self.context.active_primary_goal_text)
         progress = TaskProgress(stall_limit=self.stall_limit)
+        self._current_consecutive_waits = 0
         barrier = PostActionBarrier()
         initial_frame = self.s.ring.newest() or self._latest_frame
         if initial_frame is not None:
@@ -4712,9 +4724,26 @@ class QwenDirectLiveAgent:
                         turn_err = "timeout"
                         pause_reason = "time_budget"
                         break
+                    if (
+                        self.max_turn_seconds == 0
+                        and self.checkpoint_seconds > 0
+                        and (time.monotonic() - turn_t0) >= self.checkpoint_seconds
+                    ):
+                        outcome = "timeout"
+                        turn_err = "timeout"
+                        pause_reason = "checkpoint_time"
+                        break
                     if self.max_turn_tokens > 0 and turn_tokens >= self.max_turn_tokens:
                         outcome = "max_steps"
                         pause_reason = "token_budget"
+                        break
+                    if (
+                        self.max_turn_tokens == 0
+                        and self.checkpoint_tokens > 0
+                        and turn_tokens >= self.checkpoint_tokens
+                    ):
+                        outcome = "max_steps"
+                        pause_reason = "checkpoint_tokens"
                         break
                     if self.max_steps > 0 and action_steps >= self.max_steps:
                         outcome = "max_steps"
@@ -6592,7 +6621,7 @@ class QwenDirectLiveAgent:
                 reported_tokens = max(0, int(tel.input_tokens or 0)) + max(0, int(tel.output_tokens or 0))
                 if reported_tokens > 0:
                     turn_tokens += reported_tokens
-                elif self.max_turn_tokens > 0 and not tel.cancelled:
+                elif (self.max_turn_tokens > 0 or self.checkpoint_tokens > 0) and not tel.cancelled:
                     # Conservative fallback when an adapter/endpoint omits usage telemetry
                     # (e.g. doubao_realtime or OpenAI-compatible servers without stream usage).
                     est_in = self.context._last_prepared_est
@@ -6832,6 +6861,7 @@ class QwenDirectLiveAgent:
                     had_failure=False,
                     is_pure_observe=is_pure_observe,
                 )
+                self._current_consecutive_waits = progress.consecutive_waits
                 if verdict.is_observe_only and (self.max_steps <= 0 or observe_steps < self.max_observe_steps):
                     observe_steps += 1
                     self.stats["observe_steps"] += 1
@@ -7867,11 +7897,16 @@ class QwenDirectLiveAgent:
             elapsed_ms = max(0.0, (time.monotonic() - frame_ts) * 1000.0)
             rem = max(0.0, requested_ms - elapsed_ms)
             if rem > 0:
+                started = time.monotonic()
+                if self._current_consecutive_waits >= 2:
+                    # Repeated waits on animated/video screens must not cut short immediately
+                    # on every ambient frame diff; honor the requested sleep bounded by cancel.
+                    await self._sleep_cancelable(min(rem, 5000.0) / 1000.0)
+                    return f"waited({(time.monotonic() - started) * 1000:.0f}ms,paced)", "observe"
                 latest = self._latest_frame
                 newer = None
                 if latest is not None and latest.seq > raw_frame.seq and self.s.frame_hold(latest) is None:
                     newer = latest
-                started = time.monotonic()
                 reason = await self.diff_detector.wait_for_change(raw_frame, rem, newer)
                 if reason:
                     return f"waited({(time.monotonic() - started) * 1000:.0f}ms,{reason})", "observe"

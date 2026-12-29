@@ -13,6 +13,7 @@ import asyncio
 import re
 import sys
 import time
+import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Protocol, TextIO
@@ -46,6 +47,7 @@ from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
+from freefall.providers.raixis import step_request_context
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -1731,8 +1733,7 @@ class Brain:
             timing.extra["error"] = "no_pointer"
             self.confirmed.append(f"{cmd.raw} (error: no pointer lane)")
             self.feedback.append(
-                "point is unavailable here: it is disabled in single-screen mode. "
-                "Use click/move/scroll lines instead."
+                "point is unavailable here: it is disabled in single-screen mode. Use click/move/scroll lines instead."
             )
             self._finish_timing(timing)
             return
@@ -3640,6 +3641,8 @@ class Brain:
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
+        step_request_id: str | None = None
+        step_attempt = 0
         while turn < self._turn_budget:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -3707,7 +3710,11 @@ class Brain:
             # _turn hands these to the model and clears them; a turn planned
             # again after a model blip gets them back.
             feedback_before, images_before = list(self.feedback), list(self.extra_images)
-            turn_task = asyncio.create_task(self._turn(turn))
+            if step_request_id is None:
+                step_request_id = uuid.uuid4().hex
+                step_attempt = 0
+            with step_request_context(step_request_id, step_attempt):
+                turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
                     p = await early
@@ -3756,6 +3763,8 @@ class Brain:
                         "Your last reply could not be read by the model server. Answer in plain command "
                         "lines only, one per line, with no XML or tool-call markup."
                     )
+                    step_request_id = None
+                    step_attempt = 0
                     turn -= 1  # the same turn again
                     continue
                 wait = blip_delay(exc) if self._model_failed else None
@@ -3765,6 +3774,7 @@ class Brain:
                     # nothing ran, so planning the turn once more is safe.
                     # Once per turn; a second failure ends the run below.
                     blip_retried = True
+                    step_attempt += 1
                     self.print(
                         f"model call failed ({error_text(exc, limit=200)}); trying this turn once more in {wait:g} s"
                     )
@@ -3792,6 +3802,8 @@ class Brain:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
             reread = blip_retried = False
+            step_request_id = None
+            step_attempt = 0
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"

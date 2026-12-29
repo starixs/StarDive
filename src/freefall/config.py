@@ -173,6 +173,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "live_max_tokens",
         "live_max_steps",
         "live_max_seconds",
+        "live_checkpoint_tokens",
+        "live_checkpoint_seconds",
         "live_stall_limit",
         "live_milestone_interval",
         "ring_size",
@@ -249,6 +251,8 @@ LIVE_DEFAULT_MAX_STEPS = 0
 LIVE_DEFAULT_STALL_LIMIT = 5.0
 LIVE_DEFAULT_MAX_SECONDS = 0.0
 LIVE_DEFAULT_MAX_TOKENS = 0
+LIVE_DEFAULT_CHECKPOINT_TOKENS = 1_000_000
+LIVE_DEFAULT_CHECKPOINT_SECONDS = 900.0
 LIVE_DEFAULT_MILESTONE_INTERVAL = 12
 
 
@@ -338,6 +342,8 @@ class Config:
     live_stall_limit: float = LIVE_DEFAULT_STALL_LIMIT
     live_max_seconds: float = LIVE_DEFAULT_MAX_SECONDS
     live_max_tokens: int = LIVE_DEFAULT_MAX_TOKENS
+    live_checkpoint_tokens: int = LIVE_DEFAULT_CHECKPOINT_TOKENS
+    live_checkpoint_seconds: float = LIVE_DEFAULT_CHECKPOINT_SECONDS
     live_milestone_interval: int = LIVE_DEFAULT_MILESTONE_INTERVAL
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
@@ -752,6 +758,14 @@ def load_config(
         raise ConfigError("live_max_seconds must be 0 or more (check FREEFALL_LIVE_MAX_SECONDS or the config file)")
     if cfg.live_max_tokens < 0:
         raise ConfigError("live_max_tokens must be 0 or more (check FREEFALL_LIVE_MAX_TOKENS or the config file)")
+    if cfg.live_checkpoint_tokens < 0:
+        raise ConfigError(
+            "live_checkpoint_tokens must be 0 or more (check FREEFALL_LIVE_CHECKPOINT_TOKENS or the config file)"
+        )
+    if cfg.live_checkpoint_seconds < 0:
+        raise ConfigError(
+            "live_checkpoint_seconds must be 0 or more (check FREEFALL_LIVE_CHECKPOINT_SECONDS or the config file)"
+        )
     if cfg.live_milestone_interval < 0:
         raise ConfigError(
             "live_milestone_interval must be 0 or more (check FREEFALL_LIVE_MILESTONE_INTERVAL or the config file)"

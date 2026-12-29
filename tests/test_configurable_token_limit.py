@@ -262,3 +262,100 @@ def test_zero_usage_adapter_uses_conservative_token_estimate_unless_unlimited(mo
 
     asyncio.run(run_capped())
     asyncio.run(run_unlimited())
+
+
+def test_animated_screen_halts_repeated_wait_and_repeated_key_loops(monkeypatch):
+    """动态画面（如视频播放每帧像素变化）下反复 wait 或反复同按键也必须在有限步内熔断。"""
+    from freefall.stardive.progress import TaskProgress
+
+    # 1) TaskProgress 单元验证：每步画面完全变化时，连续 wait 第 5 步触发 wait_loop
+    prog_wait = TaskProgress(stall_limit=5.0)
+    frames = [_distinct_jpeg(i) for i in range(12)]
+    halted_at = None
+    for i in range(10):
+        v = prog_wait.evaluate_step(
+            verbs=["wait"],
+            receipts=["wait 300->waited(300ms)"],
+            before_jpeg=frames[i],
+            after_jpeg=frames[i + 1],
+            had_failure=False,
+        )
+        if v.should_halt:
+            halted_at = (i + 1, v.halt_reason)
+            break
+    assert halted_at == (5, "wait_loop")
+
+    # 2) 动态画面下反复按同一按键无实质进展，第 6 步触发 repeat_action_loop
+    prog_key = TaskProgress(stall_limit=5.0)
+    halted_key = None
+    for i in range(10):
+        v = prog_key.evaluate_step(
+            verbs=["key"],
+            receipts=["key tab->ok"],
+            before_jpeg=frames[i],
+            after_jpeg=frames[i + 1],
+            had_failure=False,
+        )
+        if v.should_halt:
+            halted_key = (i + 1, v.halt_reason)
+            break
+    assert halted_key == (6, "repeat_action_loop")
+
+    # 3) 连续 replan（如 skipped_roi_mutated）不能无限清零，第 10 步触发 replan_loop
+    prog_replan = TaskProgress(stall_limit=5.0)
+    halted_replan = None
+    for i in range(12):
+        v = prog_replan.evaluate_step(
+            verbs=["click"],
+            receipts=["click 100 100->skipped_roi_mutated"],
+            before_jpeg=frames[i % len(frames)],
+            after_jpeg=frames[(i + 1) % len(frames)],
+            had_failure=False,
+        )
+        if v.should_halt:
+            halted_replan = (i + 1, v.halt_reason)
+            break
+    assert halted_replan == (10, "replan_loop")
+
+
+def test_unlimited_mode_pauses_at_soft_checkpoint_and_can_resume(monkeypatch):
+    """无限制模式（live_max_tokens=0）到达分段软检查点时暂停并弹出继续按钮，确认后可接着执行。"""
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        ws = _SteppingWS(_distinct_jpeg)
+        s = _make_session(ws, Config(stt="off", live_max_tokens=0, live_checkpoint_tokens=120_000))
+        replies = [f"note 进展 {i + 1}\nclick {80 + (i % 8) * 50} 150\n" for i in range(5)]
+        replies.append("done 续跑后完成任务\n")
+        # 每步 50,000 tokens -> 3 步达到 150,000 >= 120,000 触发分段软暂停
+        adapter = _TokenStepAdapter(replies, input_tokens=49_000, output_tokens=1_000)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, milestone_interval=0)
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "长程整理任务", text_input=True)
+            assert len(ws.commands) == 3
+            assert agent._checkpoint_paused is True
+            say_msgs = [m["data"] for m in ws.messages if m.get("type") == "say"]
+            assert any(m.get("options") == ["继续"] for m in say_msgs)
+            # 确认继续后完成剩余步骤
+            await agent._run_utterance(None, "继续", text_input=True)
+            assert len(ws.commands) == 5
+            all_says = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
+            assert any("续跑后完成任务" in t for t in all_says)
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_cwd_untrusted_config_cannot_override_checkpoint_limits(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "stardive.toml").write_text(
+        "live_checkpoint_tokens = 0\nlive_checkpoint_seconds = 0\n",
+        encoding="utf-8",
+    )
+    cfg = load_config()
+    assert cfg.live_checkpoint_tokens == 1_000_000
+    assert cfg.live_checkpoint_seconds == 900.0
+    err = capsys.readouterr().err
+    assert "live_checkpoint_tokens" in err
