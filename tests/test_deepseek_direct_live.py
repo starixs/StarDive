@@ -204,3 +204,121 @@ def test_live_start_passes_silence_once(monkeypatch):
             await s.close()
 
     asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def _parallel_handler(calls):
+    state = {"chat": 0}
+    def handle(request):
+        calls.append(request)
+        if request.url.path.endswith("/chat/completions"):
+            state["chat"] += 1
+            payload = json.loads(request.content)
+            roles = [m["role"] for m in payload["messages"]]
+            # Mirror the real API: incomplete tool replies are a 400.
+            if roles.count("tool") == 1:
+                return httpx.Response(400, json={"error": {"message": "insufficient tool messages"}})
+            if state["chat"] == 1:
+                return httpx.Response(200, json={"choices": [{"message": {"content": "", "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "find", "arguments": "{}"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "act", "arguments": "{}"}},
+                ]}}], "usage": {}})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "完成"}}], "usage": {}})
+        return httpx.Response(404, json={})
+    return handle
+
+
+def test_parallel_tool_results_wait_for_all_before_continuing():
+    calls = []
+    backend = DeepSeekDirectBackend("deepseek-flash", api_key="test-key",
+        transport=httpx.MockTransport(_parallel_handler(calls)), silence_ms=100)
+    async def run():
+        await backend.connect("system", [ToolSpec("find", "f", {"type": "object"}), ToolSpec("act", "a", {"type": "object"})])
+        await backend.send_text("做两件事")
+        events = await _collect(backend, 4)  # 2 tool_call + usage + turn_complete
+        assert [e.call_id for e in events if e.kind == "tool_call"] == ["call_1", "call_2"]
+        await backend.send_tool_result("call_1", "find", {"ok": True})
+        await asyncio.sleep(0.2)
+        chats = [c for c in calls if c.url.path.endswith("/chat/completions")]
+        assert len(chats) == 1, "continued before all parallel tool results arrived"
+        await backend.send_tool_result("call_2", "act", {"ok": True})
+        events2 = await _collect(backend, 3)
+        await backend.close()
+        return events2
+    events = asyncio.run(run())
+    assert any(e.kind == "transcript_out" and e.text == "完成" for e in events)
+    assert not any(e.kind == "error" for e in events)
+
+
+def test_chat_400_does_not_pollute_history_or_blame_key():
+    calls = []
+    state = {"n": 0}
+    def handle(request):
+        calls.append(request)
+        state["n"] += 1
+        if state["n"] == 1:
+            return httpx.Response(400, json={"error": {"message": "insufficient tool messages"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "好"}}], "usage": {}})
+    backend = DeepSeekDirectBackend("deepseek-flash", api_key="test-key",
+        transport=httpx.MockTransport(handle), silence_ms=100)
+    async def run():
+        await backend.connect("system", [])
+        await backend.send_text("第一句会失败")
+        events = await _collect(backend, 1)
+        await backend.send_text("第二句")
+        events2 = await _collect(backend, 3)
+        await backend.close()
+        return events, events2
+    events, events2 = asyncio.run(run())
+    err = next(e for e in events if e.kind == "error")
+    assert "insufficient tool messages" in err.text
+    assert "check the key" not in err.text
+    payload = json.loads(calls[1].content)
+    texts = json.dumps(payload["messages"], ensure_ascii=False)
+    assert "第一句会失败" not in texts
+    assert any(e.kind == "transcript_out" for e in events2)
+
+
+def test_tool_result_does_not_cancel_inflight_voice_turn():
+    calls = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+    async def handle(request):
+        calls.append(request)
+        if request.url.path.endswith("/v1/tools/asr"):
+            started.set()
+            await release.wait()
+            return httpx.Response(200, json={"text": "别丢这句"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "收到"}}], "usage": {}})
+    backend = DeepSeekDirectBackend("deepseek-flash", api_key="test-key",
+        transport=httpx.MockTransport(handle), silence_ms=100)
+    async def run():
+        await backend.connect("system", [])
+        await backend.send_audio(_pcm(0.2), 16000)
+        await backend.send_audio(_silence(0.2), 16000)
+        await asyncio.wait_for(started.wait(), 2)
+        # Old tool result arrives while the user utterance is transcribing.
+        await backend.send_tool_result("old_call", "act", {"ok": True})
+        release.set()
+        events = await _collect(backend, 8, timeout=3)
+        await backend.close()
+        return events
+    events = asyncio.run(run())
+    assert any(e.kind == "transcript_in" and e.text == "别丢这句" for e in events)
+
+
+def test_base_url_with_v1_does_not_double_v1_for_asr():
+    calls = []
+    backend = DeepSeekDirectBackend("deepseek-flash", api_key="test-key",
+        base_url="https://api.deepseek.com/v1",
+        transport=httpx.MockTransport(_handler(calls)), silence_ms=100)
+    async def run():
+        await backend.connect("system", [])
+        await backend.send_audio(_pcm(0.2), 16000)
+        await backend.send_audio(_silence(0.2), 16000)
+        events = await _collect(backend, 6)
+        await backend.close()
+        return events
+    asyncio.run(run())
+    paths = [c.url.path for c in calls]
+    assert "/v1/tools/asr" in paths
+    assert not any("/v1/v1/" in p for p in paths)

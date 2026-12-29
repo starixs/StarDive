@@ -66,6 +66,8 @@ class DeepSeekDirectBackend:
         self._speaking = False
         self._quiet_s = 0.0
         self._task: asyncio.Task | None = None
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self._pending_tool_calls: set[str] = set()
         self._closed = False
 
     # ------------------------------------------------------------ lifecycle
@@ -75,6 +77,8 @@ class DeepSeekDirectBackend:
 
     async def close(self) -> None:
         self._closed = True
+        while not self._queue.empty():
+            self._queue.get_nowait().close()
         if self._task and not self._task.done():
             self._task.cancel()
         await self.q.put(LiveEvent("closed"))
@@ -141,12 +145,27 @@ class DeepSeekDirectBackend:
         self._history.append(
             {"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, ensure_ascii=False)}
         )
-        self._spawn(self._chat_turn(None))
+        self._pending_tool_calls.discard(call_id)
+        # Parallel tool_calls: the API rejects a continuation until every
+        # tool result is in history, so wait for the full set.
+        if not self._pending_tool_calls:
+            self._spawn(self._chat_turn(None))
 
     def _spawn(self, coro) -> None:
-        if self._task and not self._task.done():
-            self._task.cancel()
-        self._task = asyncio.get_running_loop().create_task(coro)
+        # Serialize turns instead of cancelling: a tool result arriving
+        # mid-utterance must not drop the user's speech (and vice versa).
+        self._queue.put_nowait(coro)
+        if self._task is None or self._task.done():
+            self._task = asyncio.get_running_loop().create_task(self._worker())
+
+    async def _worker(self) -> None:
+        while not self._queue.empty():
+            coro = self._queue.get_nowait()
+            try:
+                await coro
+            except asyncio.CancelledError:
+                coro.close()
+                raise
 
     # ---------------------------------------------------------------- turns
     def _client(self) -> httpx.AsyncClient:
@@ -158,7 +177,7 @@ class DeepSeekDirectBackend:
         try:
             async with self._client() as client:
                 resp = await client.post(
-                    f"{self.base_url}/v1/tools/asr",
+                    f"{self.base_url.removesuffix('/v1')}/v1/tools/asr",
                     headers={"authorization": f"Bearer {self._key}"},
                     files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
                 )
@@ -178,6 +197,7 @@ class DeepSeekDirectBackend:
         await self._chat_turn(transcript)
 
     async def _chat_turn(self, user_text: str | None) -> None:
+        history_before = len(self._history)
         if user_text is not None:
             content: list[dict] = [{"type": "text", "text": user_text}]
             if self._frame is not None:
@@ -205,14 +225,27 @@ class DeepSeekDirectBackend:
                     json=payload,
                 )
             if resp.status_code >= 400:
+                # Roll back this turn's user message so a failed request
+                # does not pollute history for every later turn.
+                del self._history[history_before:]
+                detail = ""
+                try:
+                    detail = str((resp.json().get("error") or {}).get("message") or "")[:200]
+                except Exception:
+                    detail = ""
+                hint = "; check the key and model" if resp.status_code in (401, 403, 404) else ""
                 await self.q.put(
-                    LiveEvent("error", text=f"DeepSeek chat HTTP {resp.status_code}; check the key and model")
+                    LiveEvent(
+                        "error",
+                        text=f"DeepSeek chat HTTP {resp.status_code}{': ' + detail if detail else ''}{hint}",
+                    )
                 )
                 return
             data = resp.json()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            del self._history[history_before:]
             await self.q.put(LiveEvent("error", text=f"DeepSeek chat failed: {type(exc).__name__}"))
             return
 
@@ -226,6 +259,9 @@ class DeepSeekDirectBackend:
         )
         if message.get("content"):
             await self.q.put(LiveEvent("transcript_out", text=message["content"], final=True))
+        self._pending_tool_calls = {
+            call.get("id") or "" for call in message.get("tool_calls") or []
+        }
         for call in message.get("tool_calls") or []:
             fn = call.get("function") or {}
             try:
