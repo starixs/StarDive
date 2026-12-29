@@ -359,6 +359,8 @@ public enum RaixisAccount {
         )
         env.removeValue(forKey: "FREEFALL_EXIT_WITH_APP")
         env.removeValue(forKey: "FREEFALL_APP_KEYS")
+        env.removeValue(forKey: BrainLaunch.secretsStdinEnv)
+        env.removeValue(forKey: BrainLaunch.keychainOwnerEnv)
         return env
     }
 

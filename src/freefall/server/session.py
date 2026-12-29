@@ -3921,7 +3921,10 @@ class Session:
 
                     if raixis_auth.is_official_build() or os.environ.get("FREEFALL_JEV_GATEWAY") == "raixis":
                         grounder = decider = RaixisJevDecider()
-                    elif key := os.environ.get("TYPESAFE_API_KEY"):
+                    elif key := (
+                        __import__("freefall.secrets_store", fromlist=["get_api_key"]).get_api_key("TYPESAFE_API_KEY")
+                        or os.environ.get("TYPESAFE_API_KEY")
+                    ):
                         grounder = decider = JevDecider(api_key=key)
                     else:
                         raise ValueError("Jev requires a Raixis session or TYPESAFE_API_KEY")

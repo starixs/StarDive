@@ -18,6 +18,16 @@ function normalizeIdlePauseMinutes(value){
   const n=Number(value);
   return IDLE_PAUSE_OPTIONS.includes(n)?n:DEFAULT_IDLE_PAUSE_MINUTES;
 }
+const DEFAULT_TASK_TOKEN_LIMIT=0;
+const TASK_TOKEN_LIMIT_OPTIONS=[0,1000000,2000000,5000000];
+const TASK_TOKEN_LIMIT_BUSY_KEY="task-token-limit-busy";
+function normalizeTaskTokenLimit(value){
+  const n=Number(value);
+  return Number.isInteger(n)&&TASK_TOKEN_LIMIT_OPTIONS.includes(n)?n:DEFAULT_TASK_TOKEN_LIMIT;
+}
+function showsTaskTokenLimitSetting(p){
+  return official||p?.provider==="raixis";
+}
 const DEFAULT_VOICE_SHORTCUT="LeftShift+Z";
 const DEFAULT_TASK_SHORTCUT="LeftShift+X";
 const RAIXIS_AUTH_STATE_KEY="raixis-auth-state";
@@ -156,7 +166,7 @@ let official=true;
 const voiceSectionTitle=()=>official?"账号与语音":"模型与语音";
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:true,confirmTimeout:3,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES};
+  confirmRisky:true,confirmTimeout:3,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT};
 function storedPrefs(raw){
   try{
     const value=JSON.parse((raw===undefined?localStorage.getItem(prefKey()):raw)||"{}");
@@ -186,6 +196,7 @@ function prefs(raw) {
     p.taskShortcut=p.voiceShortcut===DEFAULT_TASK_SHORTCUT?"":DEFAULT_TASK_SHORTCUT;
   }
   p.idlePauseMinutes=normalizeIdlePauseMinutes(p.idlePauseMinutes);
+  p.taskTokenLimit=normalizeTaskTokenLimit(p.taskTokenLimit);
   p.confirmTimeout=Number.isInteger(p.confirmTimeout)?Math.max(1,Math.min(10,p.confirmTimeout)):defaults.confirmTimeout;
   if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
@@ -1322,6 +1333,14 @@ function settings(){
     $("hint").textContent={
       drive:"使用真实键鼠，按回车直接执行。移动鼠标即可接管。",
       background:"在所选屏幕内后台操作，鼠标留给你。"}[p.mode];
+    if($("taskTokenLimitSection")){
+      const showLimit=showsTaskTokenLimitSetting(p);
+      $("taskTokenLimitSection").hidden=!showLimit;
+      if($("taskTokenLimit")){
+        $("taskTokenLimit").value=String(p.taskTokenLimit);
+        $("taskTokenLimit").disabled=!showLimit||localStorage.getItem(TASK_TOKEN_LIMIT_BUSY_KEY)==="1";
+      }
+    }
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
     $("confirmRisky").checked=p.confirmRisky;
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
@@ -1374,6 +1393,21 @@ function settings(){
   if($("idlePause")){
     $("idlePause").onchange=()=>{
       p.idlePauseMinutes=normalizeIdlePauseMinutes(Number($("idlePause").value));
+      save(p);render();
+    };
+  }
+  if($("taskTokenLimit")){
+    $("taskTokenLimit").onchange=()=>{
+      if(!showsTaskTokenLimitSetting(p)||localStorage.getItem(TASK_TOKEN_LIMIT_BUSY_KEY)==="1"){
+        $("taskTokenLimit").value=String(p.taskTokenLimit);
+        return;
+      }
+      const next=normalizeTaskTokenLimit(Number($("taskTokenLimit").value));
+      if(next===p.taskTokenLimit){
+        $("taskTokenLimit").value=String(p.taskTokenLimit);
+        return;
+      }
+      p.taskTokenLimit=next;
       save(p);render();
     };
   }
@@ -2936,9 +2970,13 @@ function settings(){
   listen("refresh-account",()=>{closeQuickGuide();page(2);accountAction("whoami");});
   listen("open-guide",openQuickGuide);
   addEventListener("storage",e=>{
+    if(e.key===TASK_TOKEN_LIMIT_BUSY_KEY){render();return;}
     if(e.key!==prefKey())return;
-    const {mode}=prefs();
-    if(p.mode!==mode){p.mode=mode;render();}
+    const {mode,taskTokenLimit}=prefs();
+    let changed=false;
+    if(p.mode!==mode){p.mode=mode;changed=true;}
+    if(p.taskTokenLimit!==taskTokenLimit){p.taskTokenLimit=taskTokenLimit;changed=true;}
+    if(changed)render();
   });
   function setServiceBadge(text,tone){
     const el=$("service");
@@ -3163,11 +3201,13 @@ function island(){
       pendingCornerCard=next;
       corner=next;
       view?.render();
+      syncTaskTokenLimitBusy();
       return;
     }
     if(!cornerEnabled)return;
     corner=next;
     view?.render();
+    syncTaskTokenLimitBusy();
     Promise.resolve(invoke("answer_publish",{card:next})).catch(()=>{
       if(corner!==next||!next)return;
       if(attempt<1){
@@ -3299,7 +3339,10 @@ function island(){
       declineActiveConfirm(activeConfirmId);
     }
   },true);
-  addEventListener("pagehide",()=>{if(corner)present(null);});
+  addEventListener("pagehide",()=>{
+    try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
+    if(corner)present(null);
+  });
   const say=(title,note,stage="",question=false)=>{
     if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
     if(stage==="answer_visible"&&showOutput("reply",note,question))return;
@@ -3426,6 +3469,7 @@ function island(){
       underApproval=null;
     }
     view?.render();
+    syncTaskTokenLimitBusy();
     if(islandSurfaceStore?.ephemeral&&surfaceSlot?.hidden)renderIslandSurface();
   }
   function showConfirm(m){
@@ -3450,6 +3494,7 @@ function island(){
     const question=/[?？]$/.test(summary)?summary:(en?trimmedBase+". Should I continue?":trimmedBase+"。确定要继续吗？");
     activeConfirmId=id;
     view?.render();
+    syncTaskTokenLimitBusy();
     if(cornerEnabled||!cornerChecked){
       underApproval=corner?.question?null:corner;
       present({kind:"approval",text:question,id:crypto.randomUUID()});
@@ -3785,6 +3830,7 @@ function island(){
       $("mic").classList.remove("listening");
       if(!submitted||finished){live=null;state(false);}
       else{$("mic").disabled=true;}
+      syncTaskTokenLimitBusy();
     }
     function finishGatewayTurn(turnState){
       if(live.problem){reply="";return;}
@@ -3815,6 +3861,7 @@ function island(){
     }
     function receive({payload:m}){
       if(!current()||m.stream!==id)return;
+      try{
       if(m.kind==="route"){
         gateway=m.hosted!==true;
         live.gateway=gateway;
@@ -3969,6 +4016,9 @@ function island(){
         s.onended=()=>{sources.delete(s);s.disconnect();};
         cursor=Math.max(cursor,ctx.currentTime+.025);s.start(cursor);cursor+=buffer.duration;
       }
+      }finally{
+        syncTaskTokenLimitBusy();
+      }
     }
     live=call;state(true);panel("clear");stopSpeech();
     voiceSignal("loading");view?.status("正在连接，麦克风未开","","waking");
@@ -4050,11 +4100,39 @@ function island(){
       .catch(()=>{});
     if(open)input.focus();
   }
+  let lastTaskTokenLimitBusy=null, pendingTaskTokenLimitRestart=false;
+  function isTaskTokenLimitBusy(){
+    return Boolean(
+      recording
+      || activeConfirmId
+      || corner?.question
+      || live?.working
+      || live?.planning
+      || live?.hearing
+      || (live&&!live.connected&&!live.closing)
+      || (busy&&!live&&!cancellingTask)
+    );
+  }
+  function syncTaskTokenLimitBusy(){
+    const busyNow=isTaskTokenLimitBusy();
+    const next=busyNow?"1":"0";
+    if(lastTaskTokenLimitBusy!==next){
+      lastTaskTokenLimitBusy=next;
+      try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,next);}catch{}
+    }
+    if(!busyNow&&pendingTaskTokenLimitRestart){
+      pendingTaskTokenLimitRestart=false;
+      if(live){panel("stop");return;}
+      if(!busy){if(editing)edit(false);ready();}
+    }
+  }
+  syncTaskTokenLimitBusy();
   function publishActivity(){
     view?.render();
     const active=busy||!!recording;
     Promise.resolve(invoke("island_activity",{active})).catch(()=>{});
     localStorage.setItem("state",active?"处理中":"待命");
+    syncTaskTokenLimitBusy();
   }
   function state(value){
     if(busy!==value)resetEscape();
@@ -4203,8 +4281,15 @@ function island(){
     if(m.event==="step"){
       clearChoices();
       if(live?.connected)live.working=true;
+      syncTaskTokenLimitBusy();
+      // Per #819 parity: never display in-flight failed single steps on the pill while the task continues.
+      const rawStepText=String(m.text||"");
+      if(m.ok===false||/^失败\s*·|^Failed\s*·/i.test(rawStepText)){
+        view?.status("正在理解","","thinking");
+        return;
+      }
       const verb=String(m.verb||"").toLowerCase();
-      say("正在执行",m.text||verbs[verb]||"","step");
+      say("正在执行",rawStepText||verbs[verb]||"","step");
       return;
     }
     if(m.event==="error"){
@@ -4315,7 +4400,17 @@ function island(){
     if(!after.read)stopSpeech();
     if(before.read!==after.read)live?.syncPlayback?.();
     if(before.voiceShortcut!==after.voiceShortcut||before.taskShortcut!==after.taskShortcut)view?.render();
-    if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after)))return;
+    const beforeOpts=sessionOptions(before), afterOpts=sessionOptions(after);
+    if(e.newValue&&JSON.stringify(beforeOpts)===JSON.stringify(afterOpts))return;
+    const {taskTokenLimit:_bLimit,...beforeOther}=beforeOpts;
+    const {taskTokenLimit:_aLimit,...afterOther}=afterOpts;
+    const onlyTokenLimitChanged=beforeOpts.taskTokenLimit!==afterOpts.taskTokenLimit
+      &&JSON.stringify(beforeOther)===JSON.stringify(afterOther);
+    if(onlyTokenLimitChanged&&isTaskTokenLimitBusy()){
+      pendingTaskTokenLimitRestart=true;
+      return;
+    }
+    pendingTaskTokenLimitRestart=false;
     if(live){panel("stop");return;}
     if(!busy){if(editing)edit(false);ready();}
   });

@@ -258,25 +258,50 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
         Line::Move { x, y } => vec![at(*x, *y)?],
         Line::Click { x, y, button, count } => std::iter::once(at(*x, *y)?).chain(click(*button, *count)).collect(),
         Line::Double { x, y } => std::iter::once(at(*x, *y)?).chain(click(Button::Left, 2)).collect(),
-        Line::Drag { x1, y1, x2, y2 } => {
-            let (sx, sy) = map.to_global(*x1, *y1)?;
-            let (ex, ey) = map.to_global(*x2, *y2)?;
-            let mut out = Vec::with_capacity(20);
-            out.push(MouseMove { x: sx, y: sy });
-            out.push(MouseDown { button: Button::Left });
-            out.push(Sleep { ms: 50 });
-            for step in 1..=8 {
-                let (mx, my) = if step == 8 {
-                    (ex, ey)
-                } else {
-                    let t = f64::from(step) / 8.0;
-                    (sx + (ex - sx) * t, sy + (ey - sy) * t)
-                };
-                out.push(MouseMove { x: mx, y: my });
-                out.push(Sleep { ms: 12 });
+        Line::Drag { x1, y1, x2, y2, waypoints } => {
+            let (ax, ay) = map.to_global(*x1, *y1)?;
+            let (bx, by) = map.to_global(*x2, *y2)?;
+            let mut evs = vec![
+                MouseMove { x: ax, y: ay },
+                MouseDown { button: Button::Left },
+                Sleep { ms: 50 },
+            ];
+            if waypoints.is_empty() {
+                let steps = (((bx - ax).hypot(by - ay) / 24.0) as usize).clamp(8, 32);
+                let step_ms = if steps > 8 { 8 } else { 12 };
+                for i in 1..=steps {
+                    let (mx, my) = if i == steps {
+                        (bx, by)
+                    } else {
+                        let t = i as f64 / steps as f64;
+                        (ax + (bx - ax) * t, ay + (by - ay) * t)
+                    };
+                    evs.push(MouseMove { x: mx, y: my });
+                    evs.push(Sleep { ms: step_ms });
+                }
+            } else {
+                let mut pts = Vec::with_capacity(waypoints.len() + 2);
+                pts.push((ax, ay));
+                for (wx, wy) in waypoints {
+                    pts.push(map.to_global(*wx, *wy)?);
+                }
+                pts.push((bx, by));
+                let substeps = 2;
+                for seg in pts.windows(2) {
+                    let (sx, sy) = seg[0];
+                    let (ex, ey) = seg[1];
+                    for i in 1..=substeps {
+                        let t = i as f64 / substeps as f64;
+                        evs.push(MouseMove {
+                            x: sx + (ex - sx) * t,
+                            y: sy + (ey - sy) * t,
+                        });
+                        evs.push(Sleep { ms: 8 });
+                    }
+                }
             }
-            out.push(MouseUp { button: Button::Left });
-            out
+            evs.push(MouseUp { button: Button::Left });
+            evs
         }
         Line::Scroll { x, y, dx, dy } => vec![
             at(*x, *y)?,
@@ -333,6 +358,43 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
 mod tests {
     use super::*;
     use crate::lines::parse;
+
+    #[test]
+    fn multipoint_drag_visits_waypoints_in_order() {
+        let line = parse("drag 10 20 30 40 50 60 70 80").unwrap();
+        let evs = plan(&line, &MAP).unwrap();
+        assert_eq!(evs[0], PlannedEvent::MouseMove { x: 105.25, y: 60.25 });
+        assert_eq!(evs[1], PlannedEvent::MouseDown { button: Button::Left });
+        assert_eq!(evs[2], PlannedEvent::Sleep { ms: 50 });
+        let moves: Vec<(f64, f64)> = evs[3..]
+            .iter()
+            .filter_map(|e| match e {
+                PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moves.len(), 6); // 3 segments * 2 substeps
+        assert_eq!(moves[1], (115.25, 70.25));
+        assert_eq!(moves[3], (125.25, 80.25));
+        assert_eq!(moves[5], (135.25, 90.25));
+        assert_eq!(evs.last(), Some(&PlannedEvent::MouseUp { button: Button::Left }));
+    }
+
+    #[test]
+    fn two_point_drag_interpolates_adaptively() {
+        // Short drag (global dist ~70.7) -> 8 steps with 12ms sleep
+        let short = plan(&parse("drag 10 10 110 110").unwrap(), &MAP).unwrap();
+        let short_moves = short.iter().filter(|e| matches!(e, PlannedEvent::MouseMove { .. })).count();
+        assert_eq!(short_moves, 1 + 8); // initial move + 8 drag steps
+        assert!(short.contains(&PlannedEvent::Sleep { ms: 12 }));
+
+        // Long drag across full MAP width (global dist 600) -> 25 steps with 8ms sleep
+        let long = plan(&parse("drag 0 200 1200 200").unwrap(), &MAP).unwrap();
+        let long_moves = long.iter().filter(|e| matches!(e, PlannedEvent::MouseMove { .. })).count();
+        assert_eq!(long_moves, 1 + 25);
+        assert!(long.contains(&PlannedEvent::Sleep { ms: 8 }));
+        assert_eq!(long.last(), Some(&PlannedEvent::MouseUp { button: Button::Left }));
+    }
 
     const MAP: Mapping = Mapping {
         region: [100.0, 50.0, 640.0, 400.0],

@@ -33,6 +33,8 @@ VERBS = frozenset(
         "scroll",
         "type",
         "key",
+        "hold_key",
+        "release_key",
         "copy",
         "wait",
         "inspect",
@@ -81,6 +83,10 @@ _VERB_ALIASES = {
     "right-click": "right_click",
     "press": "key",
     "hotkey": "key",
+    "hold": "hold_key",
+    "keydown": "hold_key",
+    "release": "release_key",
+    "keyup": "release_key",
     "screenshot": "copy",
     "crop": "copy",
     "sleep": "wait",
@@ -101,6 +107,8 @@ _VERB_ALIASES = {
     "拖动": "drag",
     "输入": "type",
     "按键": "key",
+    "按住": "hold_key",
+    "松开": "release_key",
     "截图": "copy",
     "截屏": "copy",
     "复制区域": "copy",
@@ -388,8 +396,20 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
     if verb not in VERBS:
         return None
 
-    if verb in ("click", "double_click", "right_click", "move", "drag", "draw_line"):
-        keys = ("x1", "y1", "x2", "y2") if verb in ("drag", "draw_line") else ("x", "y")
+    if verb == "drag":
+        fields = [f for f in _SEPARATOR.split(rest) if f]
+        if len(fields) < 4 or len(fields) % 2 != 0 or len(fields) > 80:
+            return None
+        nums = _coordinates(fields, len(fields))
+        if nums is None:
+            return None
+        args: dict[str, Any] = {"x1": nums[0], "y1": nums[1], "x2": nums[-2], "y2": nums[-1]}
+        if len(nums) > 4:
+            args["points"] = [[nums[i], nums[i + 1]] for i in range(0, len(nums), 2)]
+        return ActionCommand("drag", args, raw=raw)
+
+    if verb in ("click", "double_click", "right_click", "move", "draw_line"):
+        keys = ("x1", "y1", "x2", "y2") if verb == "draw_line" else ("x", "y")
         nums = _coordinates(_SEPARATOR.split(rest), len(keys))
         if nums is None:
             return None
@@ -485,6 +505,18 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
             else:
                 combo = raw_combo
         return ActionCommand("key", {"combo": combo}, raw=raw) if combo and _KEY_COMBO_RE.fullmatch(combo) else None
+
+    if verb in ("hold_key", "release_key"):
+        raw_key = rest.strip().rstrip(".")
+        if raw_key[:1].translate(_SMART) in "\"'":
+            raw_key = _parse_single_quoted(raw_key) or ""
+        toks = raw_key.split()
+        if len(toks) != 1:
+            return None
+        norm = normalize_key(toks[0])
+        if norm not in MODIFIERS:
+            return None
+        return ActionCommand(verb, {"key": norm}, raw=raw)
 
     if verb == "wait":
         nums = _NUM_RE.search(rest)

@@ -18,23 +18,32 @@ public struct AXTargetSnapshot: Equatable, Sendable {
     public let title: String
     public let label: String
     public let value: String
+    public let help: String
+    public let identifier: String
     public let dialog: String
     /// Title/label of the enclosing dialog/sheet/window default button (`AXDefaultButton`),
     /// activated when the user or agent presses Return/Enter.
     public let defaultButton: String
 
     public init(role: String = "", title: String = "", label: String = "", value: String = "",
+                help: String = "", identifier: String = "",
                 dialog: String = "", defaultButton: String = "") {
         self.role = role
         self.title = title
         self.label = label
         self.value = value
+        self.help = help
+        self.identifier = identifier
         self.dialog = dialog
         self.defaultButton = defaultButton
     }
 
+    public var metadataText: String {
+        [help, identifier].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
     public var combinedText: String {
-        [title, label, value].filter { !$0.isEmpty }.joined(separator: " ")
+        [title, label, value, help, identifier].filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     public var nameText: String {
@@ -434,8 +443,13 @@ public final class LocalAXGuard {
                 ? riskKeywords
                 : nonSendKeywords
             if let matched = matchKeyword(in: snap.nameText, title: snap.title, label: snap.label,
-                                          riskKeywords: effectiveKeywords) {
+                                          help: snap.help, riskKeywords: effectiveKeywords) {
                 return matched
+            }
+            if !snap.metadataText.isEmpty,
+               let metaMatch = matchKeyword(in: snap.metadataText, title: snap.title, label: snap.label,
+                                            help: snap.help, riskKeywords: effectiveKeywords) {
+                return metaMatch
             }
             if !snap.dialog.isEmpty,
                let dialogMatch = matchKeyword(in: snap.dialog, title: snap.dialog, label: "",
@@ -446,9 +460,10 @@ public final class LocalAXGuard {
         }
         // Non-text controls (buttons, menu items, links) match all risk keywords including explicit Send,
         // while excluding passive send navigation/history/settings entries.
-        let controlKeywords = isSafeSendNavigationLabel(snap.combinedText) ? nonSendKeywords : riskKeywords
+        let visibleControlText = [snap.title, snap.label, snap.value].filter { !$0.isEmpty }.joined(separator: " ")
+        let controlKeywords = isSafeSendNavigationLabel(visibleControlText) ? nonSendKeywords : riskKeywords
         if let matched = matchKeyword(in: snap.combinedText, title: snap.title, label: snap.label,
-                                      riskKeywords: controlKeywords) {
+                                      help: snap.help, riskKeywords: controlKeywords) {
             return matched
         }
         if !snap.dialog.isEmpty,
@@ -458,7 +473,8 @@ public final class LocalAXGuard {
         return nil
     }
 
-    private static func matchKeyword(in rawText: String, title: String, label: String, riskKeywords: [String]) -> String? {
+    private static func matchKeyword(in rawText: String, title: String, label: String,
+                                     help: String = "", riskKeywords: [String]) -> String? {
         let lower = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return nil }
         for kw in riskKeywords {
@@ -468,7 +484,7 @@ public final class LocalAXGuard {
             let sanitized = stripSafeCompounds(base, keyword: k)
             guard !sanitized.isEmpty else { continue }
             if exactNames.contains(k) {
-                if [title, label].contains(where: { name in
+                if [title, label, help].contains(where: { name in
                     name.split(separator: "&").contains {
                         $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == k
                     }
@@ -504,7 +520,7 @@ public final class LocalAXGuard {
             return isGenericOrEmpty(AXTargetSnapshot(role: "AXButton", title: snap.defaultButton))
         }
         if isBacksOut(snap) { return false }
-        let fields = [snap.title, snap.label, AXNode.textRoles.contains(snap.role) ? "" : snap.value]
+        let fields = [snap.title, snap.label, AXNode.textRoles.contains(snap.role) ? "" : snap.value, snap.help]
         return fields.allSatisfy {
             let name = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             return name.isEmpty || genericNames.contains(name)
@@ -852,11 +868,60 @@ public final class LocalAXGuard {
         return String(text.prefix(80))
     }
 
+    private static let actionableChildTextRoles: Set<String> = [
+        "AXButton", "AXLink", "AXMenuItem", "AXMenuButton", "AXPopUpButton",
+    ]
+
+    /// Recovers visible text from direct static/image child nodes of an untitled
+    /// actionable control (e.g. Electron/web/SwiftUI icon buttons whose label lives
+    /// in a child `AXStaticText` or `AXImage` node) within the remaining AX budget.
+    private static func childActionLabel(for node: AXNode, deadline: UInt64) -> String {
+        guard prepare(node, until: deadline) else { return "" }
+        var parts: [String] = []
+        for child in node.children.prefix(4) {
+            guard prepare(child, until: deadline) else { break }
+            let childAttrs = child.attributes(
+                [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXHelpAttribute],
+                beforeRead: { prepare(child, until: deadline) }
+            )
+            let childRole = childAttrs.string(kAXRoleAttribute) ?? ""
+            guard childRole == kAXStaticTextRole || childRole == kAXImageRole else { continue }
+            let raw = [
+                childAttrs.string(kAXTitleAttribute),
+                childAttrs.string(kAXDescriptionAttribute),
+                childRole == kAXStaticTextRole ? childAttrs.string(kAXValueAttribute) : nil,
+                childAttrs.string(kAXHelpAttribute),
+            ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            if let raw {
+                parts.append(raw)
+                if parts.count >= 2 { break }
+            }
+        }
+        return String(parts.joined(separator: " ").prefix(80))
+    }
+
+    /// Promotes a top-level window title into dialog context only for generic or
+    /// untitled non-text controls when the window title itself signals payment or
+    /// destructive risk (avoiding false positives on normal editing or settings).
+    static func highRiskWindowContext(for snapshot: AXTargetSnapshot, windowTitle: String) -> String {
+        let trimmed = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, snapshot.dialog.isEmpty else { return snapshot.dialog }
+        let isTextInput = AXNode.textRoles.contains(snapshot.role) || snapshot.role == "AXSearchField" || snapshot.role == "AXComboBox"
+        guard !isTextInput, isGenericOrEmpty(snapshot) else { return "" }
+        let nonSendKeywords = defaultRiskKeywords.filter { !sendRiskKeywords.contains($0.lowercased()) }
+        guard matchKeyword(in: trimmed, title: trimmed, label: "", riskKeywords: nonSendKeywords) != nil else {
+            return ""
+        }
+        return String(trimmed.prefix(120))
+    }
+
     private static func enclosingDialogContext(for node: AXNode, includeDefaultButton: Bool,
-                                               deadline: UInt64) -> (dialog: String, defaultButton: String) {
+                                               deadline: UInt64) -> (dialog: String, defaultButton: String, windowTitle: String) {
         var cursor = prepare(node, until: deadline) ? node.parent : nil
         var dialogText = ""
         var defaultBtn = ""
+        var windowTitle = ""
         for _ in 0..<8 {
             guard let parent = cursor, remainingTimeout(until: deadline) != nil else { break }
             let attrs = parent.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute],
@@ -892,10 +957,16 @@ public final class LocalAXGuard {
                 }
                 break
             }
-            if role == "AXApplication" || role == "AXWindow" { break }
+            if role == "AXWindow" {
+                if let title = attrs.string(kAXTitleAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                    windowTitle = String(title.prefix(120))
+                }
+                break
+            }
+            if role == "AXApplication" { break }
             cursor = prepare(parent, until: deadline) ? parent.parent : nil
         }
-        return (dialogText, defaultBtn)
+        return (dialogText, defaultBtn, windowTitle)
     }
 
     static func reviewValue(role: String, subrole: String, read: () -> String?) -> String {
@@ -911,12 +982,16 @@ public final class LocalAXGuard {
         guard pid > 0 else { return .empty }
         let attrs = node.attributes([
             kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+            kAXHelpAttribute, kAXIdentifierAttribute,
         ], beforeRead: { prepare(node, until: deadline) })
         let role = attrs.string(kAXRoleAttribute) ?? ""
         let title = attrs.string(kAXTitleAttribute) ?? ""
-        let label = attrs.string(kAXDescriptionAttribute) ?? ""
+        var label = attrs.string(kAXDescriptionAttribute) ?? ""
+        let help = attrs.string(kAXHelpAttribute) ?? ""
+        let identifier = attrs.string(kAXIdentifierAttribute) ?? ""
         // Fail closed when the 50 ms budget expires mid-read and yields an empty snapshot.
-        if DispatchTime.now().uptimeNanoseconds >= deadline, role.isEmpty, title.isEmpty, label.isEmpty {
+        if DispatchTime.now().uptimeNanoseconds >= deadline,
+           role.isEmpty, title.isEmpty, label.isEmpty, help.isEmpty, identifier.isEmpty {
             return .timedOut
         }
         let subrole = attrs.string(kAXSubroleAttribute) ?? ""
@@ -925,20 +1000,39 @@ public final class LocalAXGuard {
         let value = reviewValue(role: role, subrole: subrole) {
             prepare(node, until: deadline) ? node.value : nil
         }
+        if actionableChildTextRoles.contains(role),
+           title.isEmpty, label.isEmpty, value.isEmpty, help.isEmpty, identifier.isEmpty {
+            label = childActionLabel(for: node, deadline: deadline)
+        }
         let enclosing = enclosingDialogContext(for: node, includeDefaultButton: includeDefaultButton, deadline: deadline)
+        let provisional = AXTargetSnapshot(
+            role: role,
+            title: title,
+            label: label,
+            value: value,
+            help: help,
+            identifier: identifier,
+            dialog: enclosing.dialog,
+            defaultButton: enclosing.defaultButton
+        )
+        let resolvedDialog = enclosing.dialog.isEmpty
+            ? highRiskWindowContext(for: provisional, windowTitle: enclosing.windowTitle)
+            : enclosing.dialog
         var snapshot = AXTargetSnapshot(
             role: role,
             title: title,
             label: label,
             value: value,
-            dialog: enclosing.dialog,
+            help: help,
+            identifier: identifier,
+            dialog: resolvedDialog,
             defaultButton: enclosing.defaultButton
         )
         // If the 50 ms budget expired before enclosing dialog context could be read,
         // fail closed on empty or generic ("OK" / "确定") controls so a hung destructive
         // dialog cannot silently slip through.
         if DispatchTime.now().uptimeNanoseconds >= deadline,
-           enclosing.dialog.isEmpty, enclosing.defaultButton.isEmpty,
+           resolvedDialog.isEmpty, enclosing.defaultButton.isEmpty,
            Self.isGenericOrEmpty(snapshot) {
             return .timedOut
         }

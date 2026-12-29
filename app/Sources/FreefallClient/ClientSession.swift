@@ -1038,16 +1038,22 @@ public final class ClientSession {
     }
 
     /// Displays or the Mac entered sleep, screen lock, or inactive session:
-    /// drop late frames, halt any in-flight input commands so held keys/buttons
-    /// are released, and defer any pending capture restart until all gates clear.
+    /// drop late frames, halt any active task or in-flight input commands so
+    /// held keys/buttons are released and the brain stops planning while the
+    /// screen is unavailable, and defer any pending capture restart until all
+    /// gates clear.
     private func pauseForScreenUnavailable() {
         wakeRestartScheduled = false
         if captureRestart != nil {
             cancelCaptureRestart()
             capturing = false
         }
-        if inFlight != nil || !queue.isEmpty || !executor.held.isEmpty {
-            halt(nack: .userInput)
+        let hasActiveWork = inFlight != nil || !queue.isEmpty || !executor.held.isEmpty
+            || planning || seedResponding || busy || activeTaskID != nil
+            || initialRequest != nil
+            || overlay?.model.confirm != nil || pendingConfirmApproval != nil
+        if hasActiveWork {
+            halt(nack: .userInput, forceNack: true)
         }
     }
 
@@ -1968,6 +1974,14 @@ public final class ClientSession {
                     if c.sensitive_intent == true { w.sensitive_intent = true }
                     return w
                 }
+                if screensAsleep {
+                    let fresh = prepared.filter { seenCmds.take($0.cmd_id) }
+                    if !fresh.isEmpty {
+                        let refused = ExecOutcome(ok: false, error: "screen_unavailable", via: "none")
+                        send(EventType.commandResults, CommandResults(results: fresh.map { commandResult($0, refused) }))
+                    }
+                    return
+                }
                 if ordinaryTakeover {
                     let direct = prepared.filter { needsDirectReview($0) && seenCmds.take($0.cmd_id) }
                     if !direct.isEmpty {
@@ -2686,7 +2700,7 @@ public final class ClientSession {
                                              mapping: Mapping, history: FrameHistory, afterMove: Bool) -> Bool {
         guard let point = command.point else { return false }
         var targets = [point]
-        if case .drag(_, _, let x, let y) = command { targets.append((x, y)) }
+        if case .drag(_, _, let x, let y, _) = command { targets.append((x, y)) }
         let entries = history.entries
         guard let first = entries.firstIndex(where: { $0.seq == seq }),
               mapping.shotW > 0, mapping.shotH > 0 else { return false }
@@ -2732,7 +2746,7 @@ public final class ClientSession {
 
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
-        guard inFlight == nil, !queue.isEmpty, !muteModifierHoldActive, !stopped, !hasPendingTakeoverStop else { return }
+        guard inFlight == nil, !queue.isEmpty, !muteModifierHoldActive, !stopped, !hasPendingTakeoverStop, !screensAsleep else { return }
         let cmd = queue.removeFirst()
         inFlight = cmd
         overlay?.model.cancelPreview(commandID: cmd.cmd_id)
@@ -2968,7 +2982,7 @@ public final class ClientSession {
             }
         }()
         let dragDropPoint: CGPoint? = {
-            guard clickTargetCommand, case .drag(_, _, let x2, let y2) = command, let m = mapping else { return nil }
+            guard clickTargetCommand, case .drag(_, _, let x2, let y2, _) = command, let m = mapping else { return nil }
             let g = m.toGlobal(Double(x2), Double(y2))
             return CGPoint(x: g.x, y: g.y)
         }()

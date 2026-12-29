@@ -2892,6 +2892,7 @@ fn ensure_connected_session<'a>(
     // and per-mic DPAPI speaker verification work in OSS/single-shot mode too, while typed
     // turns (`op == "task"`) omit them and `BrainFingerprint::can_serve()` reuses the Brain.
     populate_turn_mic_env(&mut fp, req)?;
+    populate_task_token_limit_env(&mut fp, req);
     if !official && let Some(lang) = allowed_speech_language(req["speechLanguage"].as_str()) {
         fp.extra_env.insert("STARDIVE_SPEECH_LANGUAGE".into(), lang.to_string());
     }
@@ -3077,6 +3078,28 @@ fn ensure_connected_session<'a>(
 // Only a completed task can be saved as a successful interaction.
 fn task_completed(state: Option<&str>, needs_input: bool) -> bool {
     state == Some("done") && !needs_input
+}
+
+const ALLOWED_TASK_TOKEN_LIMITS: [u64; 4] = [0, 1_000_000, 2_000_000, 5_000_000];
+
+fn normalized_task_token_limit(raw: Option<&Value>) -> Option<u64> {
+    let value = raw?;
+    if value.is_null() {
+        return None;
+    }
+    let parsed = value.as_u64().unwrap_or(0);
+    Some(if ALLOWED_TASK_TOKEN_LIMITS.contains(&parsed) {
+        parsed
+    } else {
+        0
+    })
+}
+
+fn populate_task_token_limit_env(fp: &mut BrainFingerprint, req: &Value) {
+    if let Some(limit) = normalized_task_token_limit(req.get("taskTokenLimit")) {
+        fp.extra_env
+            .insert("FREEFALL_LIVE_MAX_TOKENS".into(), limit.to_string());
+    }
 }
 
 fn populate_turn_mic_env(fp: &mut BrainFingerprint, req: &Value) -> Result<(), String> {
@@ -6509,6 +6532,52 @@ mod tests {
             fp_voice.can_serve(&fp_task),
             "resident Brain started for single-shot voice must be reusable by follow-up typed task"
         );
+    }
+
+    #[test]
+    fn task_token_limit_normalizes_allowlist_and_restarts_brain_when_changed() {
+        assert_eq!(normalized_task_token_limit(None), None);
+        assert_eq!(normalized_task_token_limit(Some(&Value::Null)), None);
+        assert_eq!(normalized_task_token_limit(Some(&json!(0))), Some(0));
+        assert_eq!(normalized_task_token_limit(Some(&json!(1_000_000))), Some(1_000_000));
+        assert_eq!(normalized_task_token_limit(Some(&json!(2_000_000))), Some(2_000_000));
+        assert_eq!(normalized_task_token_limit(Some(&json!(5_000_000))), Some(5_000_000));
+        assert_eq!(normalized_task_token_limit(Some(&json!(-99))), Some(0));
+        assert_eq!(normalized_task_token_limit(Some(&json!(250_000))), Some(0));
+        assert_eq!(normalized_task_token_limit(Some(&json!("1000000"))), Some(0));
+
+        let mut fp_live_default = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_turn_mic_env(
+            &mut fp_live_default,
+            &json!({"op": "live", "micProfile": "default", "speaker": "off"}),
+        )
+        .unwrap();
+        populate_task_token_limit_env(&mut fp_live_default, &json!({"taskTokenLimit": 0}));
+        assert_eq!(
+            fp_live_default
+                .extra_env
+                .get("FREEFALL_LIVE_MAX_TOKENS")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // Matching typed task reuses the warm live Brain.
+        let mut fp_task_default = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(&mut fp_task_default, &json!({"taskTokenLimit": 0}));
+        assert!(fp_live_default.can_serve(&fp_task_default));
+
+        // Changing the configured limit invalidates the Brain fingerprint so the resident
+        // Python Brain restarts cleanly with the updated FREEFALL_LIVE_MAX_TOKENS value.
+        let mut fp_task_capped = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(&mut fp_task_capped, &json!({"taskTokenLimit": 2_000_000}));
+        assert_eq!(
+            fp_task_capped
+                .extra_env
+                .get("FREEFALL_LIVE_MAX_TOKENS")
+                .map(String::as_str),
+            Some("2000000")
+        );
+        assert!(!fp_live_default.can_serve(&fp_task_capped));
     }
 
     #[test]

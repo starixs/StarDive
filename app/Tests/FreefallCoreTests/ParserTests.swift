@@ -108,4 +108,39 @@ import Testing
         #expect(Keys.flags(for: ["cmd", "shift"]) == 0x0012_0000)
         #expect(Keys.codes["return"] == 36)
     }
+
+    @Test func multipointDragParseAndPlan() throws {
+        let parsed = cmd("drag 100 100 150 50 200 100 150 150", w: 1000, h: 1000)
+        #expect(parsed == .drag(x1: 100, y1: 100, x2: 150, y2: 150,
+                                waypoints: [DragPoint(x: 150, y: 50), DragPoint(x: 200, y: 100)]))
+        #expect(rejected("drag 100 100 150 50 200", w: 1000, h: 1000) == "drag needs X1 Y1 X2 Y2")
+        #expect(rejected("drag 100 100 1500 50 200 100", w: 1000, h: 1000) == "drag point outside screenshot")
+
+        var held = HeldState()
+        let map = Mapping(shotW: 1000, shotH: 1000,
+                          display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 1000, scale: 1))
+        let evs = try EventPlanner.plan(parsed!, mapping: map, held: &held)
+        #expect(evs.first?.kind == .mouseMove)
+        #expect(evs[1].kind == .mouseDown)
+        #expect(evs.last?.kind == .mouseUp)
+        let drags = evs.filter { $0.kind == .mouseDrag }
+        #expect(drags.count == 6)  // 3 segments * 2 substeps
+        #expect(drags[1].x == 150.5 && drags[1].y == 50.5)
+        #expect(drags[3].x == 200.5 && drags[3].y == 100.5)
+        #expect(drags[5].x == 150.5 && drags[5].y == 150.5)
+    }
+
+    @Test func twoPointDragStepsScaleWithDistance() throws {
+        var held = HeldState()
+        let map = Mapping(shotW: 1000, shotH: 1000,
+                          display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 1000, scale: 1))
+        let short = try EventPlanner.plan(.drag(x1: 0, y1: 0, x2: 100, y2: 100), mapping: map, held: &held)
+        #expect(short.filter { $0.kind == .mouseDrag }.count == 8)
+
+        let medium = try EventPlanner.plan(.drag(x1: 0, y1: 500, x2: 600, y2: 500), mapping: map, held: &held)
+        #expect(medium.filter { $0.kind == .mouseDrag }.count == 25)
+
+        let long = try EventPlanner.plan(.drag(x1: 0, y1: 0, x2: 999, y2: 999), mapping: map, held: &held)
+        #expect(long.filter { $0.kind == .mouseDrag }.count == 32)
+    }
 }
