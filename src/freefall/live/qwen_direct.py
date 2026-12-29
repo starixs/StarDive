@@ -1564,7 +1564,8 @@ class QwenDirectLiveAgent:
         try:
             if self.context.store.path == ":memory:":
                 return fn()
-            return await asyncio.to_thread(fn)
+            result = await asyncio.to_thread(fn)
+            return result if not _blocked() else {"ok": False, "error": "memory_disabled"}
         except (sqlite3.Error, ValueError):
             return {"ok": False, "error": "store_error"}
 

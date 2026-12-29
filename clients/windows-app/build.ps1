@@ -180,6 +180,6 @@ foreach ($name in @('firered_vad.onnx', 'cmvn.json')) {
 if ($LASTEXITCODE) { throw 'Bundled FireRedVAD strict smoke check failed' }
 & "$dest/brain/python/python.exe" -I -B -X utf8 "$dest/brain/boot.py" -m freefall.cli --version
 if ($LASTEXITCODE) { throw 'Could not boot the bundled Python service via boot.py' }
-& "$dest/brain/python/python.exe" -I -B -X utf8 -c "from freefall.config import RAIXIS_SEED; from freefall.server import windows_ui; print(RAIXIS_SEED)"
+& "$dest/brain/python/python.exe" -I -B -X utf8 -c "from freefall.config import RAIXIS_SEED; from freefall.server import session; print(RAIXIS_SEED)"
 if ($LASTEXITCODE) { throw 'Could not load the Python service' }
 Get-FileHash "$dest/StarDiveDesktop.exe", "$dest/bin/stardive-windows.exe"

@@ -1,20 +1,18 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>StarDive 小岛</title>
 <link rel="stylesheet" href="style.css">
-<script defer src="surface.js"></script><script defer src="island.js"></script><script defer src="app.js"></script></head>
+<script defer src="i18n.js"></script><script defer src="surface.js"></script><script defer src="island.js"></script><script defer src="app.js"></script></head>
 <body id="island">
+<div id="islandStage">
 <canvas id="islandSurface" aria-hidden="true"></canvas>
 <div class="pill" aria-label="StarDive Agent Island">
   <span id="voiceSignal" data-phase="idle" data-tauri-drag-region role="img" aria-label="麦克风未收音">
     <canvas width="80" height="80" aria-hidden="true"></canvas>
   </span>
-  <button id="islandHandle" type="button" title="悬停或点击展开小岛" hidden>
-    展开小岛<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9l7 7 7-7"/></svg>
-  </button>
-  <button id="caption" title="点击展开输入">
-    <span class="headline"><strong></strong><span id="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></span>
-    <small></small>
-  </button>
+  <div id="caption" data-tauri-drag-region>
+    <span class="headline" data-tauri-drag-region><strong data-tauri-drag-region></strong><span id="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></span>
+    <small data-tauri-drag-region></small>
+  </div>
   <div id="editor" hidden>
     <input id="prompt" maxlength="2000" placeholder="输入指令" aria-label="指令" aria-describedby="destination" hidden>
     <small id="destination" hidden></small>
@@ -27,12 +25,11 @@
     <button id="more" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false"></button>
     <button id="mic" title="语音输入"></button>
     <button id="foldIsland" title="收起" aria-label="收起"><svg viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19"/></svg></button>
-    <button id="stop" title="停止" aria-label="停止" hidden></button>
+    <button id="stop" title="停止任务" aria-label="停止任务" hidden></button>
   </div>
   <div id="starters" hidden><span>试试</span><button>看懂当前屏幕</button><button>整理待办</button><button>润色这段文字</button><button title="收起新手建议" aria-label="收起新手建议">×</button></div>
-  <div id="choices" class="choices" hidden></div>
   <div id="surfaceSlot" class="surface-slot" hidden></div>
-  <div id="confirmBar" class="confirm-bar" hidden></div>
+</div>
 </div>
 <div id="islandMenu" role="menu" aria-label="更多操作" hidden></div>
 </body></html>
