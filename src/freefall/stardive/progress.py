@@ -1076,7 +1076,9 @@ class TaskProgress:
             elif head:
                 parts.append(head[:120])
             else:
-                parts.append(verb)
+                # Without a concrete receipt command or click coordinate, generic verbs
+                # like `key` cannot distinguish distinct inputs and must not false-trip.
+                return ""
         return "|".join(parts)
 
     def consume_inspect_flag(self) -> tuple[str, tuple[int, int] | None] | None:
