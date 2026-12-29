@@ -638,15 +638,16 @@ class AccountTests(unittest.TestCase):
         fake_snap = {"enabled": True, "entries": [], "version": 1}
 
         class FakeMemory:
-            def __init__(self, provider, recover=False):
+            def __init__(self, provider, *, recover=True, load=True):
+                self.load = load
                 self.provider = provider
                 self.recover = recover
 
             def snapshot(self):
-                return dict(fake_snap, provider=self.provider, recover=self.recover)
+                return dict(fake_snap, provider=self.provider, recover=self.recover, load=self.load)
 
             def update(self, req):
-                return {"ok": True, "action": req.get("action")}
+                return dict(action=req["action"], load=self.load, recover=self.recover)
 
         with (
             patch.object(bridge, "is_official_build", return_value=False),
@@ -655,6 +656,11 @@ class AccountTests(unittest.TestCase):
             out = bridge.run({"op": "memory", "action": "read", "provider": "ark"})
             self.assertEqual(out["provider"], "ark")
             self.assertTrue(out["recover"])
+            self.assertTrue(out["load"])
+            self.assertEqual(
+                bridge.run({"op": "memory", "action": "clear", "provider": "ark"}),
+                dict(action="clear", load=False, recover=False),
+            )
             with self.assertRaisesRegex(bridge.Failure, "没有本机记忆"):
                 bridge.run({"op": "memory", "action": "read", "provider": "unknown-provider"})
         with (

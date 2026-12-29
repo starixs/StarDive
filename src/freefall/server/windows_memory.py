@@ -95,13 +95,16 @@ def _encode(data, tag):
 
 
 class Memory:
-    def __init__(self, provider, *, recover=True):
+    def __init__(self, provider, *, recover=True, load=True):
         if not isinstance(provider, str) or provider not in ALLOWED_PROVIDERS:
             raise ValueError("invalid memory provider")
         self.path = Path.home() / ".stardive" / f"memory-{provider}.bin"
         self.tag = f"stardive-memory-{provider}-v1\0".encode()
         self.pending = self.path.with_suffix(".pending.bin")
         self.retry_tag = f"stardive-memory-{provider}-pending-v1\0".encode()
+        self.loaded = False
+        if not load:
+            return  # One-shot writers load the latest snapshot inside update().
         with storage.locked(self.path) as raw:
             self._reload(raw)
             if recover:
@@ -115,6 +118,7 @@ class Memory:
         self.enabled = self._data["enabled"]
         self.tasks = self._data["tasks"].copy()
         self.preferences = self._data["preferences"].copy()
+        self.loaded = True
 
     def _retry(self):
         raw = storage.read_existing(self.pending)

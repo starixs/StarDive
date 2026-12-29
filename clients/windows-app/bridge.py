@@ -1255,18 +1255,19 @@ def run(req, extra=b""):
             raise Failure("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。")
         if provider not in allowed:
             raise Failure("当前模型服务没有本机记忆。")
+        read = req.get("action") == "read"
+        store = None
         try:
-            store = windows_memory.Memory(provider, recover=req.get("action") == "read")
-        except PermissionError:
-            raise Failure("没有权限访问本机记忆，请检查存储权限。") from None
-        except (OSError, ValueError, RecursionError):
-            raise Failure("本机记忆读取或解密失败，已保留原文件。") from None
-        try:
-            return store.snapshot() if req.get("action") == "read" else store.update(req)
-        except (OSError, RecursionError):
+            store = windows_memory.Memory(provider, recover=read, load=read)
+            return store.snapshot() if read else store.update(req)
+        except (OSError, ValueError, RecursionError) as exc:
+            if store is None or not store.loaded:
+                if isinstance(exc, PermissionError):
+                    raise Failure("没有权限访问本机记忆，请检查存储权限。") from None
+                raise Failure("本机记忆读取或解密失败，已保留原文件。") from None
+            if isinstance(exc, ValueError):
+                raise Failure("记忆内容无效、包含敏感信息或已有变动，请刷新后重试。") from None
             raise Failure("本机记忆保存失败，请检查存储权限后重试。") from None
-        except ValueError:
-            raise Failure("记忆内容无效、包含敏感信息或已有变动，请刷新后重试。") from None
     if op == "version_info":
         from freefall import __version__, hotfix
 
