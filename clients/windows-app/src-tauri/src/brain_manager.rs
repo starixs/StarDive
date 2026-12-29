@@ -1273,7 +1273,13 @@ pub fn read_active_hotfix_version(brain_dir: &Path, patch_root: &Path) -> Option
     }
     let patch_version = active.get("patch_version").and_then(serde_json::Value::as_str)?.trim();
     let rel_path = active.get("path").and_then(serde_json::Value::as_str)?.trim();
-    if patch_version.is_empty() || rel_path.is_empty() || rel_path.contains("..") {
+    if patch_version.is_empty()
+        || patch_version.contains("..")
+        || patch_version.contains('/')
+        || patch_version.contains('\\')
+        || rel_path.is_empty()
+        || rel_path.contains("..")
+    {
         return None;
     }
 
@@ -1308,6 +1314,19 @@ pub fn read_active_hotfix_version(brain_dir: &Path, patch_root: &Path) -> Option
     let overlay_init = patch_root.join(rel_path).join("freefall").join("__init__.py");
     if !overlay_init.is_file() {
         return None;
+    }
+    let verified_dir = patch_root.join("verified").join(patch_version);
+    for required in ["stardive-hotfix.json", "stardive-hotfix.json.sig"] {
+        let p = verified_dir.join(required);
+        let Ok(vmeta) = std::fs::symlink_metadata(&p) else {
+            return None;
+        };
+        if vmeta.file_type().is_symlink()
+            || (vmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !vmeta.is_file()
+        {
+            return None;
+        }
     }
     Some(patch_version.to_string())
 }
@@ -2710,6 +2729,10 @@ mod tests {
         let overlay_pkg = paths.patch_root.join("versions").join("0.0.23.1").join("freefall");
         std::fs::create_dir_all(&overlay_pkg).unwrap();
         std::fs::write(overlay_pkg.join("__init__.py"), "__version__ = '0.0.23.1'\n").unwrap();
+        let verified_dir = paths.patch_root.join("verified").join("0.0.23.1");
+        std::fs::create_dir_all(&verified_dir).unwrap();
+        std::fs::write(verified_dir.join("stardive-hotfix.json"), "{}").unwrap();
+        std::fs::write(verified_dir.join("stardive-hotfix.json.sig"), "sig").unwrap();
 
         let active_path = paths.patch_root.join("active.json");
         std::fs::write(
@@ -2974,6 +2997,10 @@ mod tests {
             format!("__version__ = '{patch_ver}'\n"),
         )
         .unwrap();
+        let verified_dir = paths.patch_root.join("verified").join(patch_ver);
+        std::fs::create_dir_all(&verified_dir).unwrap();
+        std::fs::write(verified_dir.join("stardive-hotfix.json"), "{}").unwrap();
+        std::fs::write(verified_dir.join("stardive-hotfix.json.sig"), "sig").unwrap();
         std::fs::create_dir_all(&paths.patch_root).unwrap();
         std::fs::write(
             paths.patch_root.join("active.json"),

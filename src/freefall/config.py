@@ -434,7 +434,7 @@ class Config:
         stricter check of their own (whisper-local: loopback only, in
         audio/stt.loopback_url)."""
         if vendor == "raixis":
-            if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+            if is_official_build() or os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
                 return DEFAULT_BASE_URLS["raixis"]
             env = (os.environ.get("FREEFALL_RAIXIS_BASE_URL") or "").strip()
             if env:
