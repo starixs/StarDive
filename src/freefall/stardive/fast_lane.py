@@ -84,7 +84,6 @@ def match_fast_lane(
     text: str,
     *,
     mode: str,
-    capture_mode: str,
     platform: str | None,
     app: str | None,
     last_scroll: tuple[float, int, int] | None,
@@ -124,7 +123,7 @@ def match_fast_lane(
         return None, (time.perf_counter() - t0) * 1000.0
 
     if intent.kind == "open":
-        if not allow_open or capture_mode != "screen":
+        if not allow_open:
             return None, (time.perf_counter() - t0) * 1000.0
         # Enforce fast-brain `open APP_NAME` contract: reject URLs, paths, and folders.
         target = intent.text.strip()

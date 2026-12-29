@@ -7,31 +7,27 @@ import FreefallCore
 @MainActor
 @Suite struct CaptureStartTests {
     @Test func automaticCaptureCannotPromptBeforeDiscovery() async {
-        for mode in [CaptureMode.screen, .app] {
-            var config = SessionConfig()
-            config.captureMode = mode
-            config.sharedDisplayID = 7
-            if mode == .app { config.targetApp = "FixtureApp" }
-            config.capture.preflight = { false }
-            config.capture.discover = {
-                Issue.record("ScreenCaptureKit discovery can prompt")
-                throw ScreenCaptureInterruption.permission
-            }
-            let session = ClientSession(config: config)
-            defer { session.close() }
-            // A frame from the old stream cannot authorize its replacement.
-            session.noteScreenFrame()
-            session.captureRestarts = 1
-            var errors: [ErrorEvent] = []
-            session.events.error = { errors.append($0) }
-            let reason: ScreenCaptureInterruption = await withCheckedContinuation { done in
-                session.events.captureInterrupted = { done.resume(returning: $0) }
-                session.startCapture()
-            }
-            #expect(reason == .permission)
-            #expect(errors == [ErrorEvent(code: "capture_start", message: "Check Screen Recording permission")])
-            #expect(!session.capturing && session.captureRestart == nil && session.appObservers.isEmpty)
+        var config = SessionConfig()
+        config.sharedDisplayID = 7
+        config.capture.preflight = { false }
+        config.capture.discover = {
+            Issue.record("ScreenCaptureKit discovery can prompt")
+            throw ScreenCaptureInterruption.permission
         }
+        let session = ClientSession(config: config)
+        defer { session.close() }
+        // A frame from the old stream cannot authorize its replacement.
+        session.noteScreenFrame()
+        session.captureRestarts = 1
+        var errors: [ErrorEvent] = []
+        session.events.error = { errors.append($0) }
+        let reason: ScreenCaptureInterruption = await withCheckedContinuation { done in
+            session.events.captureInterrupted = { done.resume(returning: $0) }
+            session.startCapture()
+        }
+        #expect(reason == .permission)
+        #expect(errors == [ErrorEvent(code: "capture_start", message: "Check Screen Recording permission")])
+        #expect(!session.capturing && session.captureRestart == nil)
     }
 
     @Test func matchingServerTextCannotRaiseALocalPermissionEvent() {
@@ -45,78 +41,32 @@ import FreefallCore
         #expect(errors == [ErrorEvent(code: "capture_start", message: message)])
     }
 
-    @Test func linkedDiscoveryChecksPermissionBeforeRequestingAnyScreen() async {
-        var options = CaptureOptions()
-        options.preflight = { false }
-        options.discover = {
-            Issue.record("Linked discovery can prompt")
-            throw ScreenCaptureInterruption.permission
-        }
-        let group = LinkedDisplayCapture(LinkedDisplayTests.selection, options: options, clock: SessionClock())
-        group.inventory = { LinkedDisplayTests.layout }
-        let failure: String = await withCheckedContinuation { done in
-            group.onFailure = { done.resume(returning: $0) }
-            group.start()
-        }
-        #expect(failure == "screen_recording")
-        #expect(group.stream.stopped && group.active == nil)
-    }
-
-    @Test func screenChoiceOverridesPointerButNotAppCapture() {
+    @Test func screenChoiceOverridesPointer() {
         var config = SessionConfig()
         config.captureEnabled = false
-        config.captureMode = .screen
         config.sharedDisplayID = 123456
         #expect(ClientSession(config: config).configCapture().displayID == 123456)
-        config.captureMode = .app
-        config.capture.displayID = 7654
-        config.targetApp = "FixtureApp"
-        let options = ClientSession(config: config).configCapture()
-        #expect(options.displayID == 7654 && options.guardsFrames)
     }
 
     @Test func reportsOneActionableErrorPerFailureAndAllowsRetry() {
-        var config = SessionConfig()
-        config.captureMode = .app
-        config.targetApp = "PrivateTestTarget"
+        let config = SessionConfig()
         let session = ClientSession(config: config)
         let source = ScreenCapturer(options: session.configCapture(), clock: session.clock) { _ in }
         session.capturer = source
         session.capturing = true
         var errors: [ErrorEvent] = []
-        var logs: [String] = []
         session.events.error = { errors.append($0) }
-        session.events.log = { logs.append($0) }
-        let refused = NSError(domain: "StarDive", code: 2, userInfo: [NSLocalizedDescriptionKey: "PrivateTestTarget"])
+        let refused = NSError(domain: "StarDive", code: 2)
         session.captureStartFailed(source, error: refused, permitted: false)
         session.captureStartFailed(source, error: refused, permitted: false)
         #expect(!session.capturing)
         #expect(errors == [ErrorEvent(code: "capture_start", message: "Check Screen Recording permission")])
-        // Once permission is missing, a late failure from the retired source
-        // cannot replace the reason. An explicit retry uses a fresh source.
         session.captureStartFailed(source, error: refused, permitted: true)
         #expect(errors.count == 1)
         let retry = session.newCapturer()
         session.capturer = retry
         session.captureStartFailed(retry, error: refused, permitted: true)
-        #expect(errors.last?.message == "Show the shared app's window")
-        #expect(!logs.joined().contains("PrivateTestTarget"))
-        #expect(session.configCapture().mode == .app)
-        #expect(session.configCapture().targetApp == config.targetApp)
-    }
-
-    @Test func distinguishesMissingSelectionFromOtherCaptureFailures() {
-        var config = SessionConfig()
-        config.captureMode = .app
-        let session = ClientSession(config: config)
-        let source = ScreenCapturer(options: session.configCapture(), clock: session.clock) { _ in }
-        session.capturer = source
-        var errors: [String] = []
-        session.events.error = { errors.append($0.message) }
-        session.captureStartFailed(source, error: NSError(domain: "StarDive", code: 2), permitted: true)
-        session.captureStartFailed(source, error: NSError(domain: "Different", code: 2), permitted: true)
-        #expect(errors == ["Choose an app to share", "Screen capture failed. Try reconnecting."])
-        #expect(session.configCapture().mode == .app && session.configCapture().targetApp == nil)
+        #expect(errors.last?.message == "Screen capture failed. Try reconnecting.")
     }
 
     @Test func ignoresLateFailureAfterReplacementOrClose() {
@@ -142,14 +92,12 @@ import FreefallCore
 
     func recent(_ evidence: PermissionFrameEvidence, now: Double = 11, wallAge: Double = 1,
                 connected: Bool = true, capturing: Bool = true, stopped: Bool = false, held: Bool = false,
-                bound: Bool = true, frameTime: Double = 10, seq: UInt32 = 7, display: UInt32? = 2,
-                foreground: UInt32? = nil, linkedReady: Bool = false) -> Bool {
+                frameTime: Double = 10, seq: UInt32 = 7, display: UInt32? = 2) -> Bool {
         var history = FrameHistory()
         history.record(seq: 7, ts: frameTime, changedRect: [])
         return evidence.recent(now: now, date: date.addingTimeInterval(wallAge), connected: connected,
-                               capturing: capturing, stopped: stopped, held: held, bound: bound,
-                               frame: history.latest, seq: seq, display: display,
-                               foreground: foreground, linkedReady: linkedReady) != nil
+                               capturing: capturing, stopped: stopped, held: held,
+                               frame: history.latest, seq: seq, display: display) != nil
     }
 
     @Test func aFrameNeedsBothClocksAndTheCurrentCapture() {
@@ -166,7 +114,6 @@ import FreefallCore
         #expect(!recent(e, capturing: false))
         #expect(!recent(e, stopped: true))
         #expect(!recent(e, held: true))
-        #expect(!recent(e, bound: false))
         #expect(!recent(e, seq: 8))
         #expect(!recent(e, display: nil))
         e.record(seq: 7, captured: 3, received: date)
@@ -184,15 +131,5 @@ import FreefallCore
             e.record(seq: 7, captured: sent, received: date)
             #expect(recent(e, now: sent, frameTime: sent))
         }
-    }
-
-    @Test func onlyTheActiveInputDisplayCanSupplyLinkedEvidence() {
-        var e = PermissionFrameEvidence()
-        e.reset(at: 1)
-        e.record(seq: 7, captured: 10, received: date)
-        #expect(recent(e, foreground: 2, linkedReady: true))
-        #expect(!recent(e, foreground: 3, linkedReady: true))
-        #expect(!recent(e, foreground: 2, linkedReady: false))
-        #expect(!recent(e, now: 15.01, foreground: 2, linkedReady: true))
     }
 }

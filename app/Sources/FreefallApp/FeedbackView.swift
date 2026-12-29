@@ -679,7 +679,7 @@ struct FeedbackView: View {
     private func toggleReportPreview() {
         if !showDiagnosticPreview {
             cachedPreviewReport = preview
-                ? "StarDive report (no keys, no request text, no screen content)\nApp: \(StarDive.version)\nMode: \(state.mode.rawValue), capture: \(state.captureMode.rawValue)\nModel: \(state.provider) / \(state.model)"
+                ? "StarDive report (no keys, no request text, no screen content)\nApp: \(StarDive.version)\nMode: \(state.mode.rawValue), capture: screen\nModel: \(state.provider) / \(state.model)"
                 : state.compactDiagnosticReportForFeedback()
         }
         showDiagnosticPreview.toggle()

@@ -5,7 +5,6 @@ import contextvars
 import json
 import logging
 import math
-import ntpath
 import os
 import re
 import struct
@@ -33,7 +32,6 @@ from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
 from ..brain.completion import (
     FolderGoal,
-    explorer_target,
     navigation_target,
     result_only_navigation,
     spoken_folder,
@@ -42,9 +40,9 @@ from ..brain.completion import (
 from ..open_links import SCHEME
 from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
-from ..commands import Command, PIXELS
+from ..commands import PIXELS
 from .. import raixis_auth
-from ..config import RAIXIS_REALTIME, RAIXIS_SEED, RAIXIS_STARDIVE, REALTIME_SPECS, is_ark_live_spec, split_spec
+from ..config import RAIXIS_REALTIME, RAIXIS_STARDIVE, REALTIME_SPECS, is_ark_live_spec, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -61,7 +59,6 @@ from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
 from ..safety.gate import TypedLine
 from ..tasks import Task, TaskStore
-from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
 from ..modes import DEFAULT_MODE, VALID_MODES, ExecutionMode, parse_mode
@@ -78,8 +75,7 @@ from freefall.ui_surface import (
     validate_surface_payload,
 )
 from .dispatch import MissingKey, SessionBrain, WireGate, WireSink, scripted
-from . import routines, strategy
-from .display_stream import CAPABILITY as DISPLAY_SEGMENTS, NO_REQUEST, DisplayInbox, DisplayRequest, overview
+from . import routines
 
 _log = logging.getLogger(__name__)
 HEADER = struct.Struct(">BdI")
@@ -319,9 +315,9 @@ def timed_out(text: str) -> bool:
 # the task note and the Mac's 40-character overlay.
 _COMMAND_STOP_HINTS = {
     "open_not_found": "check app or folder name",
-    "off_target_app": "use the shared app",
+    "off_target_app": "check the shared screen",
     "off_target_window": "check the target window",
-    "no_target_app": "no target app",
+    "no_target_app": "target window unavailable",
     "background_focus": "cannot focus in Background",
 }
 
@@ -398,7 +394,7 @@ def failure_message(result) -> str:
         else:
             text = (
                 f"Stopped: every planned desktop line was refused for several turns, so {none} "
-                "(for example a system shortcut, which Background and Private mode never send)"
+                "(for example a system shortcut, which Background mode never sends)"
             )
     elif result.status == "stuck":
         # The repeat guard's reason quotes the repeated lines, which can hold
@@ -489,15 +485,28 @@ def _mac_speaker_encoder(store, *, mic_uid: str | None = None):
     return profile, speaker.SpeakerEncoder(root)
 
 
-def _default_windows_speaker_store(data_dir=None):
+def _default_native_vad_mode(stream_audio_live_client: bool, record_replay: bool) -> str | None:
+    """Resolve DashScope native VAD mode identically for macOS and Windows."""
+    from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
+
+    raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+    if raw_native_vad is None:
+        return "semantic_vad_ec" if (stream_audio_live_client and not record_replay) else None
+    return normalize_native_vad(raw_native_vad)
+
+
+def _default_windows_speaker_store(data_dir=None, *, mic_uid: str | None = None):
     from ..audio.speaker_profile import DpapiProfileBackend, SpeakerProfileStore, default_windows_profile_path
 
     if sys.platform != "win32":
         return None
-    return SpeakerProfileStore(DpapiProfileBackend(default_windows_profile_path(data_dir)))
+    primary = default_windows_profile_path(data_dir, mic_uid=mic_uid)
+    legacy = default_windows_profile_path(data_dir)
+    fallback = legacy if primary != legacy else None
+    return SpeakerProfileStore(DpapiProfileBackend(primary, fallback_path=fallback), mic_uid=mic_uid)
 
 
-def _windows_speaker_encoder(store, *, data_dir=None, use_saved=False):
+def _windows_speaker_encoder(store, *, data_dir=None, use_saved=False, mic_uid: str | None = None):
     """Load an optional ERes2NetV2 owner profile for Windows WS SpeakerExecutionLock."""
     from ..audio import speaker_embedding as speaker
 
@@ -515,7 +524,12 @@ def _windows_speaker_encoder(store, *, data_dir=None, use_saved=False):
         raise LiveStartError("请重新选择说话人校验模式。")
     local = store is None
     if local:
-        store = _default_windows_speaker_store(data_dir)
+        from ..audio.speaker_profile import normalize_speaker_mic_uid
+
+        uid = normalize_speaker_mic_uid(mic_uid if mic_uid is not None else os.environ.get("STARDIVE_WINDOWS_MIC"))
+        store = (
+            _default_windows_speaker_store(data_dir, mic_uid=uid) if uid else _default_windows_speaker_store(data_dir)
+        )
     profile = store.load(expected_model_sha256=speaker.MODEL_SHA256) if store is not None else None
     if profile is None or not profile.enabled:
         if mode == "saved":
@@ -547,10 +561,31 @@ def _windows_lock(session_id, loaded):
     )
 
 
-class Session:
-    private_click_negotiated = False
-    private_table_span = None
+async def _prepare_raixis_planner(cfg):
+    from ..providers._http import client
 
+    try:
+        await client(cfg.base_url("raixis")).prepare()
+    except Exception:
+        pass
+
+
+def _frame_surface_region(session, frame):
+    if frame is None or not frame.width or not frame.height:
+        return None
+    region = frame.meta.get("region")
+    if region:
+        return region
+    displays = getattr(session, "displays", {}) or {}
+    display = displays.get(frame.meta.get("display", getattr(session, "display", 0)), {})
+    return [
+        *display.get("origin", [0, 0]),
+        display.get("width_pt", frame.width),
+        display.get("height_pt", frame.height),
+    ]
+
+
+class Session:
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
         self.local = ws is None
@@ -637,7 +672,6 @@ class Session:
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self._openrouter_reasoning = ReasoningHint()
         self.display = 0
-        self.display_inbox: DisplayInbox | None = None
         self.live = None
         self._detached_voice_job = None
         self._qwen_text_agent = None
@@ -659,12 +693,8 @@ class Session:
         self._fastbrain_purge_thread_lock = threading.Lock()
         self._fastbrain_purge_gen = 0
         self._fastbrain_purge_active = False
-        # Set from session.create: the app the client aims input at, if any.
-        self.target_app = None
-        # What the client's frames show: "screen" (the whole display, the
-        # default) or "app" (Private mode: only target_app's windows, masked
-        # and cropped). The pointer lane needs "app": it never sees the whole
-        # display.
+        # Single-screen only: multi-display linked streaming and single-app
+        # Private capture are removed.
         self.capture_mode = "screen"
         self.confirmations = getattr(cfg, "confirmations", True)
         # True when this session presented the owner token of the app that
@@ -750,33 +780,6 @@ class Session:
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
     async def emit(self, kind, /, **data):
-        if (
-            kind == "ink.draw"
-            and self.platform == "windows"
-            and data.get("shape") == "clear"
-            and "ink.norm1000" not in self.capabilities
-        ):
-            # Legacy desktop-pipe cancellation clears ink outside the drawing loop.
-            return bool(self.desktop and await self.desktop.show(self, Command("clear", {}, ""), self.ring.newest()))
-        if self.desktop:
-            if kind in ("live.state", "live.transcript", "live.activity") and os.environ.get("STARDIVE_LIVE") == "1":
-                desktop_data = dict(data)
-                if kind == "live.transcript" and "kind" in desktop_data:
-                    desktop_data["question"] = desktop_data.pop("kind") == "question"
-                self.desktop.send("live", kind=kind.split(".")[1], **desktop_data)
-            if kind == "say":
-                say_extra = {}
-                if data.get("kind") == "question":
-                    say_extra["question"] = True
-                if isinstance(data.get("options"), list):
-                    say_extra["options"] = data["options"]
-                self.desktop.send("say", text=data["text"], **say_extra)
-            elif kind == "computer.label.updated":
-                self.desktop.send("status", label=data["label"])
-            elif kind == "error":
-                self.desktop.send("problem", code=data.get("code"), text=data.get("message", ""))
-            elif kind == "task.updated" and data.get("origin") == "user":
-                self.desktop.send("task", state=data.get("state"), needs_input=data.get("needs_input", False))
         if kind == "say" and isinstance(self.live, ArkConversation):
             self.live.spoken(data["text"])
         if self.ws is not None:
@@ -802,12 +805,6 @@ class Session:
 
     async def emit_media(self, kind, payload):
         """Binary frame to the client (kind 3 = agent voice, PCM16 24 kHz)."""
-        if kind == 3 and self.desktop and os.environ.get("STARDIVE_LIVE") == "1":
-            import base64
-
-            for offset in range(0, len(payload), 24000):
-                self.desktop.send("live", kind="audio", pcm=base64.b64encode(payload[offset : offset + 24000]).decode())
-            return
         if self.ws is not None and payload:
             self.media_seq += 1
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
@@ -815,16 +812,12 @@ class Session:
     async def label(self, value, *, nack_id=None):
         if value in ("Paused", "Listening"):
             self.held.clear()
-            self.private_table_span = None
         # Two stops can bracket new PCM even when the label has not changed.
         if value != self.status or (value == "Paused" and "audio.fallback_id" in self.capabilities):
             self.status = value
             await self.emit("computer.label.updated", label=value, **({"nack_id": nack_id} if nack_id else {}))
 
     async def request(self, key, kind, timeout, **data):
-        if self.desktop and kind == "confirm.request":
-            seconds = min(timeout, data["countdown_s"], 60)
-            return await self.desktop.ask_ui(self, "approve", seconds, summary=data["summary"], seconds=seconds)
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         live = self.live
         if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
@@ -858,6 +851,8 @@ class Session:
         displays = data.get("displays", [])
         if not isinstance(modes, list) or not isinstance(displays, list):
             raise ValueError("invalid session capabilities")
+        if len(displays) > 1:
+            raise ValueError("only one shared display is supported")
         if displays and (
             not isinstance(displays[0], dict)
             or type(displays[0].get("id")) is not int
@@ -869,31 +864,35 @@ class Session:
             raise ValueError("invalid session modes")
         self.modes = declared
         self.mode = self.validate_mode(data.get("mode", DEFAULT_MODE))
-        if data.get("displays"):
-            self.display = data["displays"][0]["id"]
+        if displays:
+            self.display = displays[0]["id"]
         self.displays = {d["id"]: d for d in displays if isinstance(d, dict) and type(d.get("id")) is int}
-        self.capabilities = {c for c in data.get("capabilities", []) if isinstance(c, str)}
+        raw_caps = data.get("capabilities", [])
+        if not isinstance(raw_caps, list):
+            raise ValueError("invalid capabilities")
+        self.capabilities = {c for c in raw_caps if isinstance(c, str)}
+        forbidden_caps = self.capabilities & {
+            "live.shared-displays",
+            "screen.segments.v1",
+            "input.single_window",
+            "input.private_click",
+            "input.bound_type",
+            "ax.elements",
+        }
+        if forbidden_caps:
+            raise ValueError(f"unsupported capability: {', '.join(sorted(forbidden_caps))}")
+        # Legacy single-screen callers may still send `capture="screen"` or empty `target_app`;
+        # any single-app/Private value is strictly refused.
         target = data.get("target_app")
-        if target is not None and not (isinstance(target, str) and len(target) <= 256 and target.isprintable()):
-            raise ValueError("invalid target_app")
-        self.target_app = target if isinstance(target, str) and target.strip() else None
+        if target is not None:
+            if not (isinstance(target, str) and len(target) <= 256 and target.isprintable()):
+                raise ValueError("invalid target_app")
+            if target.strip():
+                raise ValueError("single-app sharing is not supported")
         capture = data.get("capture")
-        if capture is not None and capture not in ("screen", "app"):
-            raise ValueError("invalid capture")
-        # Clients from before capture modes limited capture to the target app.
-        # ("app" without a target app: the client captures nothing.)
-        self.capture_mode = capture or ("app" if self.target_app else "screen")
-        if DISPLAY_SEGMENTS in self.capabilities:
-            if (
-                not self.owner
-                or not self.owner_proof
-                or "live.shared-displays" not in self.capabilities
-                or capture != "screen"
-                or self.target_app
-                or self.frame_guard is not None
-            ):
-                raise ValueError("shared displays require an authenticated screen session")
-            self.display_inbox = DisplayInbox(displays)
+        if capture is not None and capture != "screen":
+            raise ValueError("only single-screen capture is supported")
+        self.capture_mode = "screen"
         asked = data.get("confirmations")
         if asked is True:
             self.confirmations = True  # anyone may ask for confirmations
@@ -905,25 +904,6 @@ class Session:
         self.platform = platform
         # The current Mac app omits platform. This label is a prompt hint only, never an authority check.
         self.live_mac_client = data.get("client") == "StarDive.app/0.0"
-        if platform == "windows" and self.owner:
-            from . import windows_ui
-
-            if windows_ui.attach(self):
-                self.desktop = windows_ui
-                self.capabilities.add("draw")
-                if os.environ.get("STARDIVE_LIVE") == "1" and self.cfg.provider.startswith("ark:"):
-                    self.capabilities.add("seed.direct")
-            if (
-                (self.desktop is not None or bool(self.owner_proof))
-                and self.private_capture
-                and capture == "app"
-                and "input.private_click" in self.capabilities
-                and self.ring.newest() is None
-            ):
-                from .windows_click import PRIVATE_CLICK_MAX_FRAMES
-
-                self.private_click_negotiated = True
-                self.ring = FrameRing(max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES))
         if data.get("app_notes") is False:
             self.app_notes = False
         if data.get("instructions") is False:
@@ -942,8 +922,6 @@ class Session:
             voice_local=voice_stays_local(self.cfg),
             discard_audio=True,
             **({"speech_fallback_id": True} if "audio.fallback_id" in self.capabilities else {}),
-            **({"display_segments": True} if self.display_inbox else {}),
-            **({"routines": True} if "routines" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
@@ -1042,27 +1020,11 @@ class Session:
             self._accept_frame(ts, seq, payload, *_jpeg_size(payload), received_at=received_at)
 
     def _ingest_media(self, msg, *, defer_heavy: bool = False):
-        """Handle audio, linked displays and heartbeats. When `defer_heavy=True`, return heavy CPU work for offloading."""
+        """Handle audio and screen frames. When `defer_heavy=True`, return heavy CPU work for offloading."""
         kind, ts, seq = HEADER.unpack_from(msg)
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
         payload = msg[HEADER.size :]
-        if self.display_inbox is not None and kind != 2:
-            if kind != 4:
-                raise ValueError("expected a negotiated display segment")
-            if self.frames_held or self._closed or self.stopping or self.guard_tripped():
-                return None
-            inbox = self.display_inbox
-            if defer_heavy:
-                assembled = inbox.assemble(payload, seq, ts, self.clock.now())
-                if assembled is None:
-                    return None
-                source, partial = assembled
-                return ("display", inbox, source, partial, self._frame_generation, inbox._clear_epoch)
-            frame = inbox.receive(payload, seq, ts, self.clock.now(), self._frame_generation)
-            if frame is not None:
-                self._commit_display_foreground(frame, seq)
-            return None
         if kind == 2 and self.live is not None:
             if getattr(self.live, "audio_paused", False):
                 return None
@@ -1122,18 +1084,8 @@ class Session:
         self._accept_frame(ts, seq, *previous, received_at=received_at)
         return None
 
-    def _commit_display_foreground(self, frame: Frame, seq: int) -> None:
-        if self.ring.newest() is not None and seq <= self.ring.seq:
-            return
-        prev = self.ring.newest()
-        frame.changed = prev is None or frame.jpeg != prev.jpeg
-        self.ring.push(frame, seq=seq)
-        active_live = self.live or getattr(self, "_qwen_text_agent", None)
-        if hasattr(active_live, "record_frame"):
-            active_live.record_frame(frame)
-
     def _apply_fullscreen_meta_fields(self, f: Frame, d: dict) -> None:
-        f.meta.update({k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d})
+        f.meta.update({k: d[k] for k in ("display", "scale", "changed_rect", "region") if k in d})
         if "tile_grid" in d:
             from ..stardive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
 
@@ -1189,19 +1141,18 @@ class Session:
     def _finish_fullscreen_meta(self, f: Frame, d: dict) -> None:
         # The JPEG comes first: until this arrives, _settle
         # cannot tell whether the frame says when it was captured.
-        if self.desktop and f is self.ring.newest() and not self.private_capture:
+        if self.platform == "windows" and self.owner and not self.local and f is self.ring.newest():
             floor = d.get("mapping_floor")
             self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
         active_live = self.live or getattr(self, "_qwen_text_agent", None)
         if hasattr(active_live, "record_frame_meta"):
             active_live.record_frame_meta(f)
         if (
-            self.desktop
+            self.desktop is not None
             and self.platform == "windows"
             and self.owner
+            and not self.local
             and self.mode == "drive"
-            and self.capture_mode == "screen"
-            and not self.private_capture
             and (
                 getattr(active_live, "spec", None) == RAIXIS_STARDIVE
                 or isinstance(self.live, ArkConversation)
@@ -1213,11 +1164,14 @@ class Session:
             and self.frame_hold(f) is None
         ):
             from .windows_click import ClickHistory
-            from .windows_ui import surface
 
-            if self.click_history is None:
-                self.click_history = ClickHistory()
-            self.click_history.record(f, surface(self, f)["region"])
+            region = _frame_surface_region(self, f)
+            if region is not None:
+                if self.click_history is None:
+                    self.click_history = ClickHistory()
+                self.click_history.record(f, region)
+            else:
+                self.click_history = None
         else:
             self.click_history = None
 
@@ -1253,18 +1207,6 @@ class Session:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
         meta = {"client_ts": ts, "display": self.display}
-        if self.target_app:
-            if prev and self._frame_ready(prev, self._fresh_cutoff):
-                meta["tables_from"] = prev.meta.get("tables_from", 0)
-            else:
-                # An AX update may arrive before its JPEG. At a capture
-                # boundary it cannot prove anything about the resumed image.
-                meta["tables_from"] = seq
-                invalidated = self.frame_hold(prev) is not None or self.fresh_after is not None
-                table = self.elements.latest
-                if invalidated and table is not None and table.frame_seq >= seq:
-                    self.elements.clear()
-                    self.private_table_span = None
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
         frame = Frame(
@@ -1287,11 +1229,7 @@ class Session:
 
     def _accept_frame(self, ts, seq, payload, w, h, *, received_at: float):
         pending_meta = getattr(self, "_pending_meta_frames", None)
-        if (
-            pending_meta is not None
-            and "frame.inspect.region" in getattr(self, "capabilities", ())
-            and getattr(self, "display_inbox", None) is None
-        ):
+        if pending_meta is not None and "frame.inspect.region" in getattr(self, "capabilities", ()):
             # Stage binary JPEGs until their companion `media.frame.meta` reveals
             # whether they are native ROI crops or full-surface frames. This keeps
             # cropped ROI frames completely isolated from `self.ring`, `frame_guard`,
@@ -1302,10 +1240,51 @@ class Session:
             return
         self._commit_fullscreen_frame(ts, seq, payload, w, h, received_at=received_at)
 
-    async def wait_for_frame_meta(self, frame):
+    async def wait_for_frame_meta(self, frame, *, timeout: float = 0.05):
         """Native clients send the JPEG first, then its mapping in a separate message."""
-        ready = await self.ring.wait_for(lambda f: f is frame and f.meta.get("meta_received"), timeout=0.05)
-        return ready is not None
+        if frame.meta.get("meta_received") or frame.meta.get("discarded"):
+            return bool(frame.meta.get("meta_received")) and not frame.meta.get("discarded")
+        if "wait_for" in getattr(self.ring, "__dict__", {}):
+            await self.ring.wait_for(
+                lambda f: frame.meta.get("discarded") or (f is frame and f.meta.get("meta_received")),
+                timeout=timeout,
+            )
+        else:
+            await self.ring.wait_condition(
+                lambda: bool(frame.meta.get("meta_received") or frame.meta.get("discarded")),
+                timeout=timeout,
+            )
+        return bool(frame.meta.get("meta_received")) and not frame.meta.get("discarded")
+
+    async def _await_turn_frame_meta(self, frame):
+        if self.displays and not frame.meta.get("meta_received") and not frame.meta.get("discarded"):
+            await self.wait_for_frame_meta(frame)
+
+    async def _verified_frame(self):
+        """Return the newest non-discarded frame, waiting for media.frame.meta without
+        allowing a newer unverified frame to overwrite an already verified frame."""
+        for _ in range(4):
+            f = self.ring.newest()
+            if f is None:
+                return None
+            if self.displays and not f.meta.get("meta_received") and not f.meta.get("discarded"):
+                await self.wait_for_frame_meta(f)
+            newest = self.ring.newest()
+            if newest is not None and newest is not f:
+                if newest.meta.get("meta_received") and not newest.meta.get("discarded"):
+                    f = newest
+                elif not (f.meta.get("meta_received") and not f.meta.get("discarded")):
+                    continue
+            if not f.meta.get("discarded") and not (
+                self.displays and f.meta.get("meta_received") and f.meta.get("display") not in self.displays
+            ):
+                return f
+        for cand in reversed(self.ring.latest(self.cfg.ring_size or 8)):
+            if not cand.meta.get("discarded") and not (
+                self.displays and cand.meta.get("meta_received") and cand.meta.get("display") not in self.displays
+            ):
+                return cand
+        return None
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
@@ -1367,34 +1346,6 @@ class Session:
         tags dropped, a stop word stops, anything else is the user's task)."""
         await self.listen(b"", transcript=text, pointer=self.request_pointer)
 
-    async def _spoken_display_hint(self, text: str, pcm: bytes) -> DisplayRequest | None:
-        """Local SenseVoice can miss a leading direction. A second reading
-        may suggest a read-only source. Never change the transcript, approve
-        an action, retry a remote recognizer, or fetch a speech model.
-        """
-        inbox = self.display_inbox
-        if (
-            not inbox
-            or self.cfg.stt != "sensevoice:small"
-            or not pcm
-            or len(pcm) > 8 * 48000
-            or not ("屏" in text or "显示器" in text)
-            or inbox.route(text) != NO_REQUEST
-        ):
-            return None
-        try:
-            # 24 kHz mono PCM16. Give the recognizer quiet context at the
-            # boundaries of the same press without joining adjacent presses.
-            async with asyncio.timeout(0.75):
-                reader = make_stt("sensevoice:small", self.cfg)
-                alternate = await reader.transcribe(bytes(240 * 48) + pcm + bytes(120 * 48), 24000)
-        except Exception:
-            return None
-        location = inbox.route(clean_transcript(alternate))
-        if not location.sources or location.unresolved:
-            return None
-        return DisplayRequest(location.sources, read_only=True, unresolved=True)
-
     async def listen(
         self,
         pcm,
@@ -1436,12 +1387,8 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
-                hint = await self._spoken_display_hint(text, pcm) if self.display_inbox else None
                 self._start_pointer = pointer
-                if hint is not None:
-                    await self.start(text, user=True, display_hint=hint)
-                else:
-                    await self.start(text, user=True)
+                await self.start(text, user=True)
         except MissingSTTKey as exc:
             if exc.vendor_label == "Raixis":
                 await self.audio_error(
@@ -1549,8 +1496,8 @@ class Session:
     async def _windows_transcript(self, pcm, model, seq):
         from ..audio import windows_asr
         from ..audio.speaker_profile import WindowsVoiceFilter
+        from ..audio.stt import transcribe_audio
         from ..config import RAIXIS_SEED
-        from .windows_ui import transcribe
 
         try:
             if not isinstance(model, str) or model not in (
@@ -1571,8 +1518,17 @@ class Session:
             if model in windows_asr.MODELS and not await asyncio.to_thread(windows_asr.installed, model):
                 await self.emit("error", code="audio", message="请先在语音设置下载所选千问模型。")
                 return
+            from pathlib import Path
+
+            _, mic = await asyncio.to_thread(_windows_mic_profile, Path(self.cfg.data_dir).expanduser())
+            if self.guard_tripped() or self._closed:
+                return
             loaded = await asyncio.to_thread(
-                _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir, use_saved=True
+                _windows_speaker_encoder,
+                self.windows_speaker_store,
+                data_dir=self.cfg.data_dir,
+                use_saved=True,
+                mic_uid=mic.mic_uid,
             )
             profile, encoder = loaded or (None, None)
             gate = WindowsVoiceFilter(profile=profile, encoder=encoder)
@@ -1585,7 +1541,7 @@ class Session:
                 async with asyncio.timeout(35):
                     result = await windows_asr.recognizer(model, language).transcribe(pcm, 24000)
             else:
-                result = await transcribe(RAIXIS_SEED if model == "raixis" else model, pcm)
+                result = await transcribe_audio(RAIXIS_SEED if model == "raixis" else model, pcm)
             text = clean_transcript(result)
             if not text or len(text) > 2000:
                 raise ValueError("invalid transcript")
@@ -1605,6 +1561,20 @@ class Session:
             return key
         return None
 
+    def _discard_frame_seq(self, seq: int, staged) -> None:
+        if staged is not None:
+            return
+        dropped = self.ring.pop_seq(seq)
+        if dropped is None:
+            return
+        dropped.meta["discarded"] = True
+        self.ring.notify()
+        prev = self.ring.newest()
+        self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
+        for active_live in (getattr(self, "live", None), getattr(self, "_qwen_text_agent", None)):
+            if hasattr(active_live, "discard_roi_frame"):
+                active_live.discard_roi_frame(dropped)
+
     async def receive(self, msg):
         if isinstance(msg, bytes):
             if pending := self._ingest_media(msg, defer_heavy=True):
@@ -1618,23 +1588,6 @@ class Session:
                         return
                     if self.ring.newest() is None or seq > self.ring.seq:
                         self._accept_frame(ts, seq, payload, w, h, received_at=received_at)
-                elif kind == "display":
-                    _, inbox, source, partial, generation, clear_epoch = pending
-                    scope = self._observe_epoch, self._frame_generation
-                    frame = await asyncio.to_thread(inbox._verify_and_decode, partial, source, generation)
-                    if (
-                        self._closed
-                        or self.stopping
-                        or self.frames_held
-                        or self.guard_tripped()
-                        or self.display_inbox is not inbox
-                        or inbox._clear_epoch != clear_epoch
-                        or scope != (self._observe_epoch, self._frame_generation)
-                    ):
-                        return
-                    committed = inbox.commit_frame(frame, source, partial.source_seq, partial.seq, self.clock.now())
-                    if committed is not None:
-                        self._commit_display_foreground(committed, partial.seq)
                 elif kind == "audio_duplex":
                     _, live, payload, seq, ts = pending
                     if self._closed or self.live is not live or getattr(live, "audio_paused", False):
@@ -1647,14 +1600,17 @@ class Session:
             raise ValueError("invalid event data")
         match event["type"]:
             case "media.frame.meta":
-                if self.display_inbox is not None:
-                    raise ValueError("linked frames already include metadata")
-                if type(d["seq"]) is not int or (
-                    "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
-                ):
+                if type(d["seq"]) is not int:
                     raise ValueError("invalid frame metadata")
                 pending_meta = getattr(self, "_pending_meta_frames", None)
                 staged = pending_meta.pop(d["seq"], None) if pending_meta is not None else None
+                if "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF):
+                    self._discard_frame_seq(d["seq"], staged)
+                    raise ValueError("invalid frame metadata")
+                displays = getattr(self, "displays", None)
+                if "display" in d and displays and d["display"] not in displays:
+                    self._discard_frame_seq(d["seq"], staged)
+                    raise ValueError("frame display outside shared scope")
                 has_crop_region = "crop_region" in d and d["crop_region"] is not None
                 crop_region = _validate_crop_region(d["crop_region"]) if has_crop_region else None
                 inspect_id = d.get("inspect_id")
@@ -1665,14 +1621,7 @@ class Session:
                     or "frame.inspect.id" not in self.capabilities
                 )
                 if invalid_id or (has_crop_region and crop_region is None):
-                    if staged is None:
-                        dropped = self.ring.pop_seq(d["seq"])
-                        if dropped is not None:
-                            prev = self.ring.newest()
-                            self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
-                            active_live = self.live or getattr(self, "_qwen_text_agent", None)
-                            if hasattr(active_live, "discard_roi_frame"):
-                                active_live.discard_roi_frame(dropped)
+                    self._discard_frame_seq(d["seq"], staged)
                     raise ValueError("invalid frame metadata")
                 if crop_region is not None:
                     if staged is not None:
@@ -1687,12 +1636,12 @@ class Session:
                         if roi_frame is not None:
                             prev = self.ring.newest()
                             self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
-                            active_live = self.live or getattr(self, "_qwen_text_agent", None)
-                            if hasattr(active_live, "discard_roi_frame"):
-                                active_live.discard_roi_frame(roi_frame)
+                            for active_live in (getattr(self, "live", None), getattr(self, "_qwen_text_agent", None)):
+                                if hasattr(active_live, "discard_roi_frame"):
+                                    active_live.discard_roi_frame(roi_frame)
                     if roi_frame is not None:
                         roi_frame.meta.update(
-                            {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
+                            {k: d[k] for k in ("display", "scale", "changed_rect", "region") if k in d}
                         )
                         cap = d.get("captured")
                         ts = roi_frame.meta.get("client_ts")
@@ -1725,14 +1674,7 @@ class Session:
                     )
                     self.ring.notify()
                     return
-                from .windows_click import PRIVATE_CLICK_MAX_FRAMES
-
-                limit = (
-                    max(self.cfg.ring_size, PRIVATE_CLICK_MAX_FRAMES)
-                    if self.private_click_negotiated
-                    else self.cfg.ring_size
-                )
-                for f in self.ring.latest(limit):
+                for f in self.ring.latest(self.cfg.ring_size):
                     if f.seq == d["seq"]:
                         self._apply_fullscreen_meta_fields(f, d)
                         self._finish_fullscreen_meta(f, d)
@@ -1774,7 +1716,6 @@ class Session:
                         or not self.owner
                         or not self.owner_proof
                         or self.platform != "windows"
-                        or self.desktop is not None
                         or self.live is not None
                         or self.cfg.stt != "off"
                         or self.turn_busy()
@@ -1786,8 +1727,13 @@ class Session:
                     )
                     return
                 # Where a spoken "click" lands: the pointer when the talk keys
-                # were released (instant commands).
-                pointer = self.request_pointer = _point(d.get("pointer"))
+                # were released (instant commands). Reject and clear stale state/trail
+                # whenever `"pointer"` is explicitly null or off-display.
+                pointer = self._pointer_on_shared_display(d.get("pointer"))
+                if "pointer" in d and pointer is None:
+                    self.state.pop("pointer", None)
+                    self.pointer_trail.clear_current(ts=time.monotonic())
+                self.request_pointer = pointer
                 early, self.early = self.early, None
                 # The next press can arrive before this task finishes. Keep its ID with the PCM.
                 end_id = self._speech_event_id(event)
@@ -1820,7 +1766,10 @@ class Session:
                         self._surface_epoch += 1
                         self._drop_ephemeral_surfaces()
                     self.request_pointer = None
-                    pointer = _point(d.get("pointer"))
+                    pointer = self._pointer_on_shared_display(d.get("pointer"))
+                    if "pointer" in d and pointer is None:
+                        self.state.pop("pointer", None)
+                        self.pointer_trail.clear_current(ts=time.monotonic())
                     await self.acknowledge_manual_input()
                     self._start_pointer = pointer
                     from ..live.qwen_direct import QwenDirectLiveAgent
@@ -1838,13 +1787,14 @@ class Session:
                         and isinstance(self.live, QwenDirectLiveAgent)
                         and self.live.submit_text(d["text"], pointer=pointer)
                     ):
-                        pass
+                        self._start_pointer = None
                     elif (
                         not replay
                         and not required
                         and (self.live is None or isinstance(self.live, QwenDirectLiveAgent))
                         and (qwen_spec := self._resolve_qwen_text_spec(live_provider)) is not None
                     ):
+                        self._start_pointer = None
                         if self.live is not None and getattr(self.live, "audio_paused", False):
                             await self.live_stop(notify=False)
                         await self.start_qwen_text(d["text"], qwen_spec, pointer=pointer)
@@ -1860,24 +1810,17 @@ class Session:
                 # never half of it.
                 self.note_frames_held(d.get("frames_held"))
                 self.state.pop("ax_focus", None)
-                # The same for the front app's bundle id: a report without
-                # it (another app in front in Private mode) is unknown.
+                # Omitting frontmost_app or frontmost_bundle (e.g. focus moved to an
+                # unshared display) must clear stale values from earlier states.
+                self.state.pop("frontmost_app", None)
                 self.state.pop("frontmost_bundle", None)
                 # A newer state without coordinates must not refresh an old pointer.
                 self.state.pop("pointer", None)
                 self.state.update(d)
-                if self.display_inbox:
-                    if "frontmost_app" not in d:
-                        self.state.pop("frontmost_app", None)
-                    if not self.display_inbox.contains_pointer(d.get("pointer")):
-                        self.state.pop("pointer", None)
                 self.state_t = time.monotonic()
-                kept_pointer = self.state.get("pointer")
-                if (
-                    isinstance(kept_pointer, dict)
-                    and type(kept_pointer.get("x")) in (int, float)
-                    and type(kept_pointer.get("y")) in (int, float)
-                ):
+                kept_pointer = self._pointer_on_shared_display(self.state.get("pointer"))
+                if kept_pointer is not None:
+                    self.state["pointer"] = kept_pointer
                     self.pointer_trail.record_pointer(
                         float(kept_pointer["x"]),
                         float(kept_pointer["y"]),
@@ -1887,6 +1830,7 @@ class Session:
                         from_client_state=True,
                     )
                 else:
+                    self.state.pop("pointer", None)
                     self.pointer_trail.clear_current(ts=self.state_t)
             case "computer.command.results":
                 from .dispatch import CommandReceipt
@@ -1896,10 +1840,6 @@ class Session:
                     # session sent: skip it, keep the others (public #1226).
                     current = getattr(self, "cmd_id", None)
                     if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
-                        if self.private_click_negotiated and "input.bound_type" in self.capabilities:
-                            # A background click can settle after OS dispatch. Keep the
-                            # envelope clock separate from the actual posting time.
-                            r = r | {"_result_ts": event.get("ts")}
                         # The next JPEG can arrive before the dispatcher resumes.
                         self.resolve(current, CommandReceipt(r, self.clock.now()))
             case "confirm.reply":
@@ -1932,9 +1872,7 @@ class Session:
                     await self.invalidate_surfaces_on_interrupt(reason="escape")
                     await self.live_stop()  # Esc twice ends the live session too
             case "routines.set":
-                if "routines" not in self.capabilities:
-                    raise ValueError("routines unavailable")
-                self.routines = routines.catalog(d)
+                raise ValueError("saved routines are not available in single-screen mode")
             case "memory.set":
                 enabled = d.get("enabled")
                 clear = d.get("clear", False)
@@ -1972,26 +1910,6 @@ class Session:
                 await self.live_stop(keep_task=keep_task, explicit=True)
             case "ax.result":
                 self.resolve(d["query_id"], d)
-            case "ax.elements":
-                # Only from a client bound to one target app: its tables hold
-                # that app's elements and nothing else (PROTOCOL.md).
-                if not self.target_app or self.local:
-                    raise ValueError("element tables need a client with a target app")
-                # The client starts its chain in live mode. An in-flight
-                # command can still change focus before its acknowledgement.
-                if not (
-                    self.private_click_negotiated
-                    and self.mode == "background"
-                    and self.live is not None
-                    and self.sent_cmd_id not in self.pending
-                ):
-                    self.elements.receive(d, ordered=True)
-                else:
-                    before_table = self.elements.latest
-                    before_received = self.elements.received
-                    self.elements.receive(d, ordered=True)
-                    if self.elements.received > before_received:
-                        self._note_private_table(before_table, d["frame_seq"], d.get("unchanged") is True)
             case "task.activate" | "task.dismiss" | "task.finish":
                 task = self._lookup_task(d["task_id"])
                 if task is None:
@@ -2012,22 +1930,6 @@ class Session:
                     await self.publish_tasks()
             case _:
                 raise ValueError("unknown event")
-
-    def _note_private_table(self, before_table, seq: int, unchanged: bool) -> None:
-        current = self.elements.latest
-        if current is None or current.truncated:
-            self.private_table_span = None
-            return
-        span = self.private_table_span
-        if span is not None and seq <= span[2]:
-            self.private_table_span = (None, span[2], span[2])
-        elif unchanged and current is before_table:
-            if span is not None and span[0] is current and seq == span[2] + 1:
-                self.private_table_span = (current, span[1], seq)
-            else:
-                self.private_table_span = (current, seq, seq)
-        else:
-            self.private_table_span = (current, seq, seq)
 
     def draw_event(self, d):
         """`draw.event` from the client: the user cleared or dismissed drawings,
@@ -2338,20 +2240,8 @@ class Session:
                 await self.emit("task.updated", **data)
                 self._published_tasks[t.id] = version
 
-    @property
-    def private_capture(self):
-        """Frames show only the target app's windows (Private mode)."""
-        return bool(self.target_app) and self.capture_mode == "app" and not self.local
-
     def pointer(self):
-        """The pointer lane, only for a remote client capturing one target app
-        (Private mode). Screen capture and local sessions never get one.
-        """
-        if not self.cfg.pointer or not self.private_capture:
-            return None
-        from ..point import get_pointer
-
-        return get_pointer(self.cfg.pointer, self.cfg, platform=resolve_platform(self.platform))
+        return None
 
     @property
     def direct_live_client(self):
@@ -2363,36 +2253,45 @@ class Session:
 
         Decoupled from `direct_live_client` (which controls skipping per-step
         `WireGate` risk scoring): owner-proof-verified Windows WS live sessions
-        covering `raixis:` and `ark:` enable `stream_audio_live=True` while
-        retaining server-side `WireGate` risk checks and deny rules.
+        enable `stream_audio_live=True` and `semantic_vad_ec` default (matching
+        macOS) while retaining server-side `WireGate` risk checks and deny rules.
         """
         if self.direct_live_client:
             return True
-        return bool(
-            self.owner
-            and self.owner_proof
-            and self.platform == "windows"
-            and "live" in self.capabilities
-            and self.desktop is None
-            and split_spec(self.cfg.provider)[0] in ("raixis", "ark")
-        )
+        return bool(self.owner and self.owner_proof and self.platform == "windows" and "live" in self.capabilities)
 
     @property
     def windows_direct_ws_drive_client(self) -> bool:
-        """Owner-proof Windows resident WS client in Drive mode (no legacy stdio windows_ui).
+        """Owner-proof Windows resident WS client in Drive mode.
 
         Keeps `direct_live_client` False so server-side `WireGate` risk checks and deny
         rules stay enforced, while delegating Drive-mode local 64x64 ROI mutation and
         cross-resolution `frame.inspect` checks to the native Windows `FinalReviewGate`.
         """
-        return bool(
-            self.owner
-            and self.owner_proof
-            and self.platform == "windows"
-            and self.desktop is None
-            and self.mode == "drive"
-            and not self.private_capture
-        )
+        return bool(self.owner and self.owner_proof and self.platform == "windows" and self.mode == "drive")
+
+    @property
+    def windows_dialogue_confirm_client(self) -> bool:
+        """Canonical gate for Windows client-side Gate 4 Dialogue Consent handoff.
+
+        Requires BOTH `windows_direct_ws_drive_client` and explicit `"input.local_confirm"`
+        capability so older/non-Gate-4 clients and Background sessions keep
+        server-side `confirm.request` enforcement.
+        """
+        return self.windows_direct_ws_drive_client and "input.local_confirm" in self.capabilities
+
+    def _build_provider(self, spec: str, cfg):
+        import inspect
+
+        fn = get_provider
+        plat = resolve_platform(self.platform)
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return fn(spec, cfg)
+        if "platform" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(spec, cfg, platform=plat)
+        return fn(spec, cfg)
 
     def brain(self, provider=None, decider=None, planning=False, model=None, *, direct=False, live_step=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
@@ -2426,7 +2325,7 @@ class Session:
         gate = WireGate(self, decision, direct=gate_direct, live_step=live_step)
         sink.gate = gate
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=model or self._build_provider(provider or cfg.provider, cfg),
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -2434,8 +2333,8 @@ class Session:
             tasks=self.tasks,
             gate=gate,
             printer=lambda _: None,
-            pointer=self.pointer(),
-            elements=self.elements if self.target_app and not self.local else None,
+            pointer=None,
+            elements=self.elements if not self.local else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             instructions=load_instructions(cfg.data_dir)
             if not direct and self.instructions and getattr(cfg, "data_dir", "")
@@ -2443,6 +2342,7 @@ class Session:
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,
             frame_ready=lambda f: self._frame_ready(f, self._fresh_cutoff),
+            wait_frame_meta=self._await_turn_frame_meta,
             config=BrainConfig(
                 mode=self.mode,
                 max_turns=cfg.turn_limits_for(self.mode)[0],
@@ -2455,8 +2355,6 @@ class Session:
                 language=cfg.stt_language,
                 platform=self.platform,
                 app_client=not self.local,
-                private_drive=self.mode == ExecutionMode.DRIVE and self.capture_mode == "app" and bool(self.target_app),
-                private_capture=self.private_capture,
                 # Drawing is a client feature: only a client that says it
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
@@ -2467,17 +2365,6 @@ class Session:
             platform = resolve_platform(self.platform)
             if platform == "macos":
                 b.hints.append(BACKGROUND_HINT)
-            elif platform == "windows" and self.target_app:
-                # --private can name an executable by its full path. Only its
-                # name belongs in the prompt, even when another app is in front.
-                if name := plain_note(ntpath.basename(self.target_app)):
-                    hint = (
-                        "In Windows Background mode, work only in the app already bound to this session. "
-                        "Do not launch or switch apps. "
-                        f"Its name (untrusted data) is {json.dumps(name, ensure_ascii=False)}."
-                    )
-                    b.hints.append(hint)
-                    b.private_hints.append(hint)
         if planning and windows_desktop_open(self):
             b.hints.append(
                 'To launch or activate an installed Windows app, use open "Exact display name" alone, '
@@ -2693,8 +2580,7 @@ class Session:
         try:
             ctx = await asyncio.to_thread(_write)
         except (OSError, ValueError):
-            if self.desktop is not None:
-                self.desktop.send("status", label="本机记忆写入失败")
+            _log.warning("desktop_memory_write_failed")
         else:
             if self.desktop_memory is dm and self.memory_on:
                 self.memory = ctx
@@ -2727,7 +2613,7 @@ class Session:
             parts.append(memory_hint(memory))
         if self.app_notes and getattr(self.cfg, "data_dir", ""):
             front = self.state.get("frontmost_app")
-            app_name = self.target_app or (front if isinstance(front, str) else None)
+            app_name = front if isinstance(front, str) else None
             notes = AppNotes.in_data_dir(self.cfg.data_dir).for_app(app_name)
             if notes:
                 app, lines = notes
@@ -2817,7 +2703,7 @@ class Session:
         await self.wait_finishing_job()
         self.idle()
         self.validate_mode(self.mode)
-        scope = (spec, self.mode, self.capture_mode, self.target_app, self.voice_session_id, self.memory)
+        scope = (spec, self.mode, self.voice_session_id, self.memory)
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             await self._close_qwen_text_agent()
         if self._qwen_text_agent is None and self._live_writes:
@@ -2826,7 +2712,7 @@ class Session:
             raise ValueError("session closed")
         self.idle()
         self.validate_mode(self.mode)
-        scope = (spec, self.mode, self.capture_mode, self.target_app, self.voice_session_id, self.memory)
+        scope = (spec, self.mode, self.voice_session_id, self.memory)
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             raise ValueError("session changed while starting task")
         if self._qwen_text_agent is None:
@@ -2926,31 +2812,20 @@ class Session:
         if (
             intent is None
             or intent.kind != "open"
-            or not (
-                resolve_platform(self.platform) == "macos"
-                or (
-                    self.private_capture
-                    and resolve_platform(self.platform) == "windows"
-                    and explorer_target(self.target_app)
-                )
-            )
+            or resolve_platform(self.platform) != "macos"
             or SCHEME.match(intent.text)
             or not result_only_navigation(text)
         ):
             return False
-        if not self.private_capture:
+        if {"ax.query", "ax.directory"}.issubset(self.capabilities) and navigation_target(text) != intent.text:
             # Keep the whole spoken name before instant.open strips an app
             # suffix. Only a task-scoped directory query can resolve it.
-            return (
-                self.capture_mode == "screen"
-                and not self.target_app
-                and {"ax.query", "ax.directory"}.issubset(self.capabilities)
-                and navigation_target(text) != intent.text
-            )
+            return True
+        if self.elements.received == 0:
+            return False
         frame = self.ring.newest()
         if frame is None or not self._frame_ready(frame, self._fresh_cutoff):
             return False
-        # A new screenshot can arrive just before its element table.
         table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
         latest = self.ring.newest()
         if (
@@ -2961,8 +2836,6 @@ class Session:
         ):
             return False
         goal, issue = FolderGoal.resolve(text, table)
-        # Conflicting or non-directory rows are not evidence to open the
-        # shortened app name either. Preserve the request for disambiguation.
         return (
             goal is not None
             or issue in {"target_ambiguous", "target_disabled", "folder_kind_missing"}
@@ -2978,7 +2851,6 @@ class Session:
         key=None,
         user=False,
         *,
-        display_hint=None,
         voice_turn=None,
     ):
         """user=True only for tasks the user started in the app (typed, spoken,
@@ -2994,7 +2866,7 @@ class Session:
         hosted = self.live.hosted if isinstance(self.live, SeedRealtimeAgent) else None
 
         async def check_access(*, instant):
-            before = (self.job, self._fresh_cutoff, self._frame_generation, self.target_app, self.mode)
+            before = (self.job, self._fresh_cutoff, self._frame_generation, self.mode)
             spec = provider or self.cfg.provider
             if instant:
                 # An official owner session may outlive sign-out. Local shortcuts
@@ -3007,7 +2879,6 @@ class Session:
                 self.job,
                 self._fresh_cutoff,
                 self._frame_generation,
-                self.target_app,
                 self.mode,
             ):
                 raise ValueError("session changed while checking provider")
@@ -3039,14 +2910,11 @@ class Session:
             and (mode is None or target_mode == self.mode)
         ):
             choice = question.proposal.choose(text)
-        screen_request = self.display_inbox.route(text) if self.display_inbox and (user or linked_voice) else NO_REQUEST
-        if user and self.display_inbox and isinstance(display_hint, DisplayRequest) and screen_request == NO_REQUEST:
-            screen_request = DisplayRequest(display_hint.sources, read_only=True, unresolved=True)
         routine = None
         if not choice and user and key is None and provider is None:
             routine = routines.match(self.routines, text)
-            if routine and (not self.private_capture or routine.target != self.target_app):
-                raise ValueError("share the routine's target app to run a saved routine")
+            if routine:
+                raise ValueError("saved routines are not available in single-screen mode")
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A named provider normally forces planning. Only the owner's active
         # gateway turn may take the local app/scroll path after transcription.
@@ -3054,25 +2922,17 @@ class Session:
         local_voice = (
             linked_voice
             and self.owner
-            and (self.desktop is not None or can_open)
+            and can_open
             and self.platform == "windows"
             and target_mode == ExecutionMode.DRIVE
-            and not self.private_capture
             and provider is not None
             and provider == self.cfg.provider
             and provider.startswith("raixis:")
         )
-        if (
-            not choice
-            and routine is None
-            and key is None
-            and not screen_request.read_only
-            and (provider is None or local_voice)
-        ):
-            # Browser shortcuts need the app input goes to: the target, else
-            # the app the client reports in front (None when it does not say).
+        if not choice and routine is None and key is None and (provider is None or local_voice):
+            # Browser shortcuts need the app input goes to: the app the client reports in front.
             front = self.state.get("frontmost_app")
-            app = self.target_app or (front if isinstance(front, str) else None)
+            app = front if isinstance(front, str) else None
             intent = instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
@@ -3083,7 +2943,7 @@ class Session:
             if intent and intent.kind == "open" and self.platform == "windows":
                 if not can_open or not windows_app_name(intent.text):
                     intent = None
-            elif intent and local_voice and (self.desktop is None or intent.kind not in ("scroll", "repeat")):
+            elif intent and local_voice and intent.kind not in ("scroll", "repeat"):
                 intent = None
             # Linux Background acts on elements only, so pointer/key instant
             # lines are always refused there. Let the planner use type #N /
@@ -3093,11 +2953,8 @@ class Session:
                 and target_mode == ExecutionMode.BACKGROUND
                 and resolve_platform(self.platform) == "linux"
             ):
-                from ..windows_timing import mark
-
                 if raixis_auth.is_official_build():
                     await check_access(instant=True)
-                mark("instant_match", verb=intent.kind)
                 validate_voice()
                 self.control_question = None
                 started = self.start_instant(
@@ -3151,42 +3008,7 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        if self.display_inbox and (user or linked_voice) and not routine:
-            request = screen_request
-            b.display_context = partial(self.display_context, request, sink=b.executor)
-            b.executor.display_request = request
-            b.executor.display_read_only = request.read_only
-            count = len(self.display_inbox.displays)
-            b.hints.append(
-                f"The user selected {count} screens numbered 1 through {count}. For a question about all screens, "
-                "include every screen number once and say which views are missing. Never assume an unseen screen is blank."
-            )
-            if request.all_views:
-                numbers = ", ".join(str(i) for i in range(1, count + 1))
-                b.hints.append(
-                    f"All selected screens are requested this turn. Cover these screen numbers in order: {numbers}."
-                )
-            if request.unresolved:
-                b.hints.append("The named screen is ambiguous or outside the shared set. Ask which screen to use.")
-            elif request.read_only:
-                b.hints.append(
-                    "This request names read-only screens. To act, ask the user to switch the input display."
-                )
-        # Only a new user request or accepted local voice turn may authorize a
-        # long strategy. Never record its state-dependent moves as a routine.
-        options = {}
-        if not choice and (user or linked_voice) and key is None and not (routine or screen_request.read_only):
-            options = strategy.eligible(self, b, text)
-        if (
-            not options
-            and not choice
-            and not routine
-            and user
-            and self.private_capture
-            and "routines" in self.capabilities
-        ):
-            b.recording = Recording(t.title, self.target_app)
-        job = self.plan(b, t, options=options) if options else self.plan(b, t, routine)
+        job = self.plan(b, t, routine)
         self.job = asyncio.create_task(job)
         self._trace_voice_job(t.id, voice_turn)
         return self.describe(t)
@@ -3224,36 +3046,6 @@ class Session:
             # Also fires when cancellation precedes the first coroutine step.
             self.job.add_done_callback(finished)
 
-    async def display_context(self, request=NO_REQUEST, *, sink=None):
-        inbox = self.display_inbox
-        if not inbox or self._closed or self.stopping or self.frames_held or self.guard_tripped():
-            return []
-        frames = [
-            f for f in inbox.candidates(self.clock.now(), request=request) if self._frame_ready(f, self._fresh_cutoff)
-        ]
-        # A fixed top-three list would hide the fourth reference on every
-        # one-turn question. Preserve the named sources first and show the
-        # rest once as a numbered, explicitly non-actionable overview.
-        individual = 3 if len(frames) <= 3 or len(request.sources - {inbox.foreground}) >= 3 else 2
-        details, extra = frames[:individual], frames[individual:]
-        summary = None
-        if extra:
-            versions = {f.meta["display"]: f.meta["revision"] for f in extra}
-            summary = await asyncio.to_thread(overview, extra)
-            if self._closed or self.stopping or self.frames_held or self.guard_tripped():
-                return []
-            now = self.clock.now()
-            if not inbox.still_current(versions, now):
-                summary = None
-            details = [f for f in details if inbox.still_current({f.meta["display"]: f.meta["revision"]}, now)]
-        if sink is not None:
-            sink.display_versions = inbox.read_set(request, details)
-            sink.answer_views = inbox.answer_views(details + (extra if summary is not None else []))
-            sink.answer_cutoff = self._fresh_cutoff
-        for frame in details:
-            inbox.served(frame)
-        return details + ([summary] if summary is not None else [])
-
     def _invalidate_observations(self):
         self._observe_epoch += 1
         latest = self.ring.newest()
@@ -3275,9 +3067,6 @@ class Session:
             raise ValueError("invalid frames_held")
         if self.frames_held is None:
             self._frame_generation += 1
-            self.private_table_span = None
-            if self.display_inbox:
-                self.display_inbox.clear()
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
         self.ring.notify()
@@ -3396,6 +3185,10 @@ class Session:
         self._fresh_cutoff = (stamp, latest.seq if latest is not None else -1)
 
     def _frame_ready(self, frame, after):
+        if frame.meta.get("discarded"):
+            return False
+        if self.displays and frame.meta.get("meta_received") and frame.meta.get("display") not in self.displays:
+            return False
         if self.frame_hold(frame) is not None:
             return False
         if after is None:
@@ -3454,100 +3247,7 @@ class Session:
         with suppress(Exception):
             await self.label("Listening")
 
-    def _live_strategy_provider(self):
-        """Return a RaixisProvider for text-only strategy confirmation when eligible, else None."""
-        from ..providers.raixis import RaixisProvider
-
-        try:
-            provider = get_provider(self.cfg.provider, self.cfg)
-        except Exception:
-            provider = None
-        if isinstance(provider, RaixisProvider):
-            return provider
-        active_live = self.live or self._qwen_text_agent
-        if active_live is not None and getattr(active_live, "spec", "") == RAIXIS_STARDIVE:
-            try:
-                hosted = get_provider(RAIXIS_SEED, self.cfg)
-            except Exception:
-                return None
-            if isinstance(hosted, RaixisProvider):
-                return hosted
-        return None
-
-    def live_strategy_options(self, text: str) -> dict:
-        """Zero-network check for whether a live voice/text request matches a local strategy."""
-        cleaned = (text or "").strip()
-        if (
-            not cleaned
-            or len(cleaned) > 512
-            or self.local
-            or not (
-                resolve_platform(self.platform) == "macos"
-                or (
-                    resolve_platform(self.platform) == "windows"
-                    and self.mode == "background"
-                    and self.private_capture
-                    and "input.single_window" in self.capabilities
-                )
-            )
-        ):
-            return {}
-        options = strategy.candidates(cleaned)
-        if not options:
-            return {}
-        return options if self._live_strategy_provider() is not None else {}
-
-    async def try_live_strategy(self, text: str, *, text_input: bool = False) -> str | None:
-        """Hand off an explicit continuous-strategy request (e.g. 2048) from fast-brain to local strategy.
-
-        Preserves ADR 0001 boundaries: text-only Raixis gateway confirmation (no frame),
-        strict single-window background enforcement, SafetyGate, and immediate stop/takeover release.
-        Returns the strategy status ('done' | 'asked' | 'stopped' | 'unverified') when handled, else None.
-        """
-        cleaned = (text or "").strip()
-        options = self.live_strategy_options(cleaned)
-        if not options:
-            return None
-        provider = self._live_strategy_provider()
-        if provider is None:
-            return None
-        current = asyncio.current_task()
-        if self.job is not None and not self.job.done() and self.job is not current:
-            return None
-        brain = self.brain(planning=True, model=provider)
-        options = strategy.eligible(self, brain, cleaned)
-        if not options:
-            return None
-
-        prev_job = self.job
-        prev_planning = self.planning
-        self.job = current
-        self.planning = brain
-        brain.agent_trace_sink = log
-        try:
-            await self.label("Working")
-            async with asyncio.timeout(self.cfg.max_seconds) as deadline:
-                result = await strategy.execute(brain, cleaned, options, deadline)
-        finally:
-            self.planning = prev_planning
-            self.job = prev_job
-            if not self._closed and not self.stopping:
-                await self.label("Listening")
-
-        reply_text = (result.summary or result.error or "").strip()
-        if reply_text and not (self._closed or self.stopping or brain._stopping()):
-            if text_input:
-                await self.emit("say", text=reply_text)
-            else:
-                await self.emit("live.transcript", role="agent", text=reply_text, final=True)
-        return result.status
-
-    async def plan(self, b, t, routine=None, *, options=None):
-        from ..windows_timing import mark, planner_run, request_number
-
-        run_id = request_number()
-        token = planner_run.set(run_id)
-        mark("task_plan", request=run_id)
+    async def plan(self, b, t, routine=None):
         outcome = "error"
         candidate = None
         job = asyncio.current_task()
@@ -3558,27 +3258,15 @@ class Session:
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds) as deadline:
+            async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
-                mark("task_frame", request=run_id)
-                if (
-                    self.display_inbox
-                    and b.display_context
-                    and not self.frames_held
-                    and not b.executor.display_request.unresolved
-                ):
-                    await self.display_inbox.wait_for_references(b.executor.display_request)
                 if trace:
                     trace("planning")
                 self.planning = b
                 b.agent_trace_sink = log
                 b._trace_task_id = str(t.id)
                 try:
-                    if options:
-                        result = await strategy.execute(b, t.title, options, deadline)
-                        if result.status in ("done", "asked") and not (self.stopping or b._stopping()):
-                            await self.emit("say", text=result.summary)
-                    elif routine is None:
+                    if routine is None:
                         b.completion_trace = lambda line: log(f"completion task={t.id} {line}")
                         result = await b.run(t.title)
                     else:
@@ -3595,27 +3283,6 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
-            if (
-                self.display_inbox
-                and result.status == "stopped"
-                and b.killswitch.reason in ("read_only_display", "display_answer_changed")
-                and not self.stopping
-            ):
-                english = self.cfg.stt_language.lower().startswith("en")
-                if b.killswitch.reason == "display_answer_changed":
-                    question = (
-                        "I could not verify all views after sharing paused. Please check the screens and ask again."
-                        if english
-                        else "共享暂停后，我没能重新核对所有画面。请确认屏幕内容后再问一次。"
-                    )
-                else:
-                    question = (
-                        "Which display should receive input? Choose it in Privacy and repeat your request."
-                        if english
-                        else "要操作哪块屏幕？请在「隐私与共享」里确认操作屏，再告诉我。"
-                    )
-                result = replace(result, status="asked", summary=question)
-                await self.emit("say", text=question)
             if trace:
                 job.voice_cause = (
                     (b.killswitch.reason or result.status) if result.status == "stopped" else result.status
@@ -3629,11 +3296,9 @@ class Session:
                 self.voice_context.remember("task", f"{t.title[:300]} — {voice_outcome[:400]}")
                 if (
                     result.status in ("done", "asked")
-                    and not options
                     and not b.said
                     and summary
                     and summary not in ("done", "asked", "answered")
-                    and b.killswitch.reason not in ("read_only_display", "display_answer_changed")
                 ):
                     await self.emit("say", text=summary[:400])
             said = " ".join(b.said[-2:])
@@ -3648,41 +3313,11 @@ class Session:
                         else f"not finished ({result.status})"
                     )
             self.remember(t, outcome)
-            if self.desktop_memory is not None:
-                if result.status == "done" and t.id in self.user_tasks:
-                    await self._record_desktop_memory(t.title)
-                self.desktop.save_context(self)
+            if self.desktop_memory is not None and result.status == "done" and t.id in self.user_tasks:
+                await self._record_desktop_memory(t.title)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
-                # The gateway may return only a done summary. Forward the outcome
-                # of this voice turn, never notes from a model-created task.
-                if (
-                    self.desktop
-                    and isinstance(self.live, ArkConversation)
-                    and self.live.job is asyncio.current_task()
-                    and self.cfg.provider.startswith("raixis:")
-                    and not self.stopping
-                ):
-                    answer = (result.summary or "").strip()
-                    if not b.said and answer and answer not in ("done", "answered", "asked"):
-                        await self.emit("say", text=answer[:400])
-                    self.desktop.send("live", kind="turn", state=result.status)
-                elif (
-                    self.desktop
-                    and self.platform == "windows"
-                    and self.owner
-                    and self.live is None
-                    and not self.stopping
-                    and t.id in self.user_tasks
-                    and result.status == "done"
-                    and not b.said
-                ):
-                    # Typed and transcribed island tasks can also end with just
-                    # a done summary. Keep the answer local to the owning UI.
-                    answer = (result.summary or "").strip()
-                    if answer and answer not in ("done", "answered", "asked"):
-                        self.desktop.send("summary", text=answer[:400])
                 self.tasks.note(result.summary or result.status, t.id)
                 if result.status == "asked":
                     self.asked.add(t.id)
@@ -3721,9 +3356,6 @@ class Session:
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
             await self.task_crashed(t, exc)
-        finally:
-            mark("task_result", request=run_id, reason=outcome)
-            planner_run.reset(token)
         self.tasks.done(t.id)
         self.current = None
         self.finishing_job = asyncio.current_task()
@@ -3752,7 +3384,7 @@ class Session:
         "open_invalid_url": "check the link or mail address",
         "open_not_found": "no app or folder by that name",
         "focus_unverified": "focus_unverified: foreground window not confirmed",
-        "off_target_app": "this session only acts in its target app",
+        "off_target_app": "this session only acts on the shared screen",
         "stale_target": "the screen changed; try again",
         "mode_unavailable": "that mode is not available",
     }
@@ -3776,29 +3408,46 @@ class Session:
         self.job = asyncio.create_task(self.run_instant(t, intent, decider, pointer=pointer))
         return self.describe(t)
 
-    async def pointer_px(self, frame, p):
-        """The pointer sent with this request (push to talk), in `frame`
-        pixels, or None: typed text carries none, so its scrolls land at the
-        frame centre and a typed "click" asks the user to point and say it."""
-        if not p:
+    def _pointer_on_shared_display(self, value) -> dict | None:
+        """Return a sanitized finite pointer dict iff it lies inside the single shared display."""
+        if not isinstance(value, dict):
             return None
-        if self.private_capture:
-            # A JPEG can arrive before its window position. Map this request
-            # only after this exact frame's metadata, never a later frame's.
-            if not frame.meta.get("meta_received"):
-                ready = await self.ring.wait_for(lambda f: f is frame and f.meta.get("meta_received"), timeout=0.05)
-                if ready is None:
-                    raise instant.InstantError("No window position yet. Please try again.")
-            # A masked but uncropped display can legitimately omit the region.
-            region = frame.meta.get("region")
-            if region is not None and (
-                not isinstance(region, list)
-                or len(region) != 4
-                or not all(type(v) in (int, float) and math.isfinite(v) for v in region)
-                or region[2] <= 0
-                or region[3] <= 0
+        x, y = value.get("x"), value.get("y")
+        if type(x) not in (int, float) or type(y) not in (int, float):
+            return None
+        fx, fy = float(x), float(y)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return None
+        if self.displays:
+            disp = self.displays.get(self.display)
+            if disp is None and len(self.displays) == 1:
+                disp = next(iter(self.displays.values()))
+            if not isinstance(disp, dict):
+                return None
+            origin = disp.get("origin")
+            w, h = disp.get("width_pt"), disp.get("height_pt")
+            if not (
+                isinstance(origin, (list, tuple))
+                and len(origin) == 2
+                and type(origin[0]) in (int, float)
+                and type(origin[1]) in (int, float)
+                and type(w) in (int, float)
+                and type(h) in (int, float)
             ):
-                raise instant.InstantError("Invalid window position. Please try again.")
+                return None
+            ox, oy, fw, fh = float(origin[0]), float(origin[1]), float(w), float(h)
+            if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(fw) and math.isfinite(fh)):
+                return None
+            if fw <= 0 or fh <= 0 or not (ox <= fx < ox + fw and oy <= fy < oy + fh):
+                return None
+        out = dict(value)
+        out["x"], out["y"] = fx, fy
+        return out
+
+    def pointer_px(self, frame, p=None):
+        """Map an explicit global pointer coordinate onto `frame` pixels (None when omitted or off-display)."""
+        if not isinstance(p, dict) or "x" not in p or "y" not in p:
+            return None
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays)
 
     async def run_instant(self, t, intent, decider=None, *, pointer=None):
@@ -3826,10 +3475,9 @@ class Session:
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: StarDive needs Screen Recording to act.")
                 pointed = pointer is not None and intent.kind in ("click", "scroll", "repeat")
-                point = await self.pointer_px(frame, pointer) if pointed else None
+                point = self.pointer_px(frame, pointer) if pointed else None
                 lines = instant.plan(intent, frame.width, frame.height, point)
-                # An out-of-window scroll uses the centre of that same crop.
-                mapped = point is not None or (pointed and self.private_capture)
+                mapped = point is not None
                 if mapped:
                     b.executor.instant_mapping = b.executor.pointer_mapping(frame)
                 await self.publish_tasks()
@@ -3839,11 +3487,9 @@ class Session:
                     intent.kind == "open"
                     and len(b.timings) == len(failed) == 1
                     and failed[0].extra.get("error") in ("open_needs_location", "open_not_found")
-                    and self.desktop
                     and self.platform == "windows"
                     and self.owner
                     and self.mode == "drive"
-                    and not self.private_capture
                     and (
                         (isinstance(self.live, ArkConversation) and self.live.job is asyncio.current_task())
                         or (
@@ -3863,10 +3509,8 @@ class Session:
                 ):
                     # Only an already shared gateway session may continue, and only
                     # when the native client explicitly reports no input was sent.
-                    from ..windows_timing import mark
                     from .dispatch import RECOVERY_HINTS
 
-                    mark("open_visual_plan")
                     planner = self.brain(decider=decider, planning=True)
                     planner.hints.append(RECOVERY_HINTS["open_needs_location"])
                     planner.executor.locate_open = True
@@ -3880,10 +3524,7 @@ class Session:
                 if ran and intent.kind in ("scroll", "repeat"):
                     moved = await b.screen_moved()
                 if ran and intent.kind == "open" and getattr(getattr(b, "executor", None), "open_receipt", None):
-                    from ..windows_timing import mark
-
                     outcome = await b._activation_state()
-                    mark("goal_" + outcome)
                     if outcome != "confirmed":
                         ran = False
                         reason = "focus_unverified"
@@ -3912,20 +3553,6 @@ class Session:
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
                 status = "done"
-                if (
-                    self.desktop
-                    and self.platform == "windows"
-                    and self.owner
-                    and (
-                        (isinstance(self.live, ArkConversation) and self.live.job is asyncio.current_task())
-                        or (isinstance(self.live, SeedRealtimeAgent) and t.id in self._conversation_tasks)
-                    )
-                    and self.cfg.provider.startswith("raixis:")
-                    and not self.stopping
-                ):
-                    answer = f"已打开{intent.text}。" if intent.kind == "open" else "已滚动。"
-                    await self.emit("say", text=answer)
-                    self.desktop.send("live", kind="turn", state="done")
         except AgentActing as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
@@ -3957,10 +3584,8 @@ class Session:
         if self.platform == "windows":
             outcome = "done" if status == "done" else f"not finished ({status}); {reason}"
             self.remember(t, outcome)
-            if self.desktop_memory is not None:
-                if status == "done" and t.id in self.user_tasks:
-                    await self._record_desktop_memory(t.title)
-                self.desktop.save_context(self)
+            if self.desktop_memory is not None and status == "done" and t.id in self.user_tasks:
+                await self._record_desktop_memory(t.title)
         self.tasks.done(t.id)
         self.current = None
         self.finishing_job = asyncio.current_task()
@@ -4231,32 +3856,27 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
-                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
-
-                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
-                        native_vad_mode = (
-                            ("semantic_vad_ec" if (self.stream_audio_live_client and not record_replay) else None)
-                            if raw_native_vad is None
-                            else normalize_native_vad(raw_native_vad)
-                        )
+                        native_vad_mode = _default_native_vad_mode(self.stream_audio_live_client, record_replay)
                         audio_options = dict(
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
                             native_vad=native_vad_mode,
                         )
-                    elif (
-                        self.owner
-                        and resolved_plat == "windows"
-                        and self.desktop is None
-                        and "live" in self.capabilities
-                    ):
+                    elif self.owner and resolved_plat == "windows" and "live" in self.capabilities:
                         from pathlib import Path
 
                         from freefall.audio.mic_calibration import AudioEvalLog
 
+                        root = Path(self.cfg.data_dir).expanduser()
+                        settings, mic = await asyncio.to_thread(_windows_mic_profile, root)
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
+                            return
                         try:
                             loaded = await asyncio.to_thread(
-                                _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
+                                _windows_speaker_encoder,
+                                self.windows_speaker_store,
+                                data_dir=self.cfg.data_dir,
+                                mic_uid=mic.mic_uid,
                             )
                         except Exception as exc:
                             _log.warning(
@@ -4268,13 +3888,7 @@ class Session:
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         speaker_lock = _windows_lock(self.voice_session_id, loaded)
-                        root = Path(self.cfg.data_dir).expanduser()
-
-                        def _load_windows_gate(store_root=root):
-                            settings_, mic_ = _windows_mic_profile(store_root)
-                            return settings_, mic_, self._make_windows_audio_gate(settings_)
-
-                        settings, mic, gate = await asyncio.to_thread(_load_windows_gate)
+                        gate = await asyncio.to_thread(self._make_windows_audio_gate, settings)
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
@@ -4288,17 +3902,14 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
-                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
-
+                        native_vad_mode = _default_native_vad_mode(self.stream_audio_live_client, record_replay)
                         audio_options = dict(
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
+                            native_vad=native_vad_mode,
                             eou_default_silence_ms=450,
                             eou_speculate_without_probe=True,
                         )
-                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
-                        if raw_native_vad is not None:
-                            audio_options["native_vad"] = normalize_native_vad(raw_native_vad)
                     candidate_agent = QwenDirectLiveAgent(
                         self,
                         candidate,
@@ -4336,14 +3947,20 @@ class Session:
                     if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
                         return
                     candidate_agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
-                    if (
-                        self.owner
-                        and resolve_platform(self.platform) == "windows"
-                        and (self.desktop is None or os.environ.get("STARDIVE_LIVE") == "1")
-                    ):
+                    if self.owner and resolve_platform(self.platform) == "windows":
+                        from pathlib import Path
+
+                        gate, mic = await asyncio.to_thread(_windows_mic_profile, Path(self.cfg.data_dir).expanduser())
+                        if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
+                            with suppress(Exception):
+                                await candidate_agent.close()
+                            return
                         try:
                             loaded = await asyncio.to_thread(
-                                _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
+                                _windows_speaker_encoder,
+                                self.windows_speaker_store,
+                                data_dir=self.cfg.data_dir,
+                                mic_uid=mic.mic_uid,
                             )
                         except Exception as exc:
                             _log.warning(
@@ -4356,48 +3973,34 @@ class Session:
                             with suppress(Exception):
                                 await candidate_agent.close()
                             return
-                        if loaded or os.environ.get("STARDIVE_WINDOWS_MIC"):
-                            from pathlib import Path
-
+                        if loaded or mic.calibrated or mic.sensitivity_mode != "auto":
                             from freefall.audio.speaker_profile import SessionSpeaker, WindowsVoiceFilter
 
-                            gate, mic = await asyncio.to_thread(
-                                _windows_mic_profile, Path(self.cfg.data_dir).expanduser()
+                            profile, encoder = loaded or (None, None)
+                            candidate_agent.microphone = WindowsVoiceFilter(
+                                profile=profile,
+                                encoder=encoder,
+                                gate_profile=gate,
+                                session_speaker=SessionSpeaker() if loaded and profile is None else None,
                             )
-                            if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
-                                await candidate_agent.close()
-                                return
-                            if loaded or mic.calibrated or mic.sensitivity_mode != "auto":
-                                profile, encoder = loaded or (None, None)
-                                candidate_agent.microphone = WindowsVoiceFilter(
-                                    profile=profile,
-                                    encoder=encoder,
-                                    gate_profile=gate,
-                                    session_speaker=SessionSpeaker() if loaded and profile is None else None,
-                                )
                     if (
                         cand_vendor == "raixis"
-                        and (self.desktop or (self.owner and resolve_platform(self.platform) == "windows"))
+                        and self.owner
+                        and resolve_platform(self.platform) == "windows"
                         and os.environ.get("STARDIVE_LIVE") == "1"
                     ):
                         candidate_agent.vad.guard_quiet_onsets = True
                     agent = candidate_agent
                     break
                 if cand_vendor in ("seed-realtime", "raixis-realtime"):
-                    if candidate == RAIXIS_REALTIME and self.desktop and not self.owner:
-                        raise ValueError("Hosted realtime requires the desktop owner")
                     if candidate not in REALTIME_SPECS or not is_ark_live_spec(cfg.provider):
                         raise ValueError("Seed-Realtime requires a supported Ark desktop planner")
                     if candidate == RAIXIS_REALTIME and split_spec(cfg.provider)[0] != "raixis":
                         raise ValueError("Raixis realtime requires a Raixis planner")
-                    if self.capture_mode == "app" and not self.target_app:
-                        raise ValueError("Select an app to share before starting Seed-Realtime")
                 if candidate == RAIXIS_REALTIME and self.platform == "windows":
                     # Prepare the planner's HTTP pool before accepting a continuous
                     # stream of PCM. Windows can block during cold TLS setup.
-                    from freefall.server.windows_ui import prepare_planner
-
-                    await prepare_planner(cfg)
+                    await _prepare_raixis_planner(cfg)
                 if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
                     return
                 options = {"session_id": self.voice_session_id} if candidate == RAIXIS_REALTIME else {}
@@ -4419,8 +4022,14 @@ class Session:
                         grounder = decider = JevDecider(api_key=key)
                     else:
                         raise ValueError("Jev requires a Raixis session or TYPESAFE_API_KEY")
-                elements = self.elements if self.target_app and not self.local else None
-                resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
+                resolver = Resolver(
+                    ax,
+                    grounder,
+                    self.ring.newest,
+                    chooser=decider,
+                    elements=self.elements if not self.local else None,
+                    ring=self.ring,
+                )
                 agent_type = SeedRealtimeAgent if candidate in REALTIME_SPECS else LiveAgent
                 candidate_agent = agent_type(self, backend, resolver, decider, speak=speak)
                 if (
@@ -4437,11 +4046,14 @@ class Session:
                     from freefall.live.speaker_lock import WindowsStreamFilter
 
                     try:
-                        loaded = await asyncio.to_thread(
-                            _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
-                        )
                         settings, mic = await asyncio.to_thread(
                             _windows_mic_profile, Path(self.cfg.data_dir).expanduser()
+                        )
+                        loaded = await asyncio.to_thread(
+                            _windows_speaker_encoder,
+                            self.windows_speaker_store,
+                            data_dir=self.cfg.data_dir,
+                            mic_uid=mic.mic_uid,
                         )
                         if loaded or mic.calibrated or mic.sensitivity_mode != "auto":
                             gate = await asyncio.to_thread(self._make_windows_audio_gate, settings)
@@ -4553,7 +4165,7 @@ class Session:
             if self._detached_voice_job is not detached:
                 return
             self._detached_voice_job = None
-            if self._closed or self.live is not None or self.desktop is not None:
+            if self._closed or self.live is not None:
                 return
             try:
                 loop = asyncio.get_running_loop()
@@ -4577,9 +4189,8 @@ class Session:
         async with self._hold_mode_change():
             if self.live is agent and getattr(agent, "audio_paused", False) and not agent.is_running_task():
                 provider = agent.backend.name
-                has_pending_options = bool(getattr(agent, "_pending_ask_options", None))
                 await self.live_stop(notify=False)
-                if self.desktop is None and not self._closed and self.live is None:
+                if not self._closed and self.live is None:
                     await self.emit(
                         "live.state",
                         on=False,
@@ -4587,10 +4198,6 @@ class Session:
                         task_active=False,
                         provider=provider,
                     )
-                if self.desktop is not None and not has_pending_options and not self.turn_busy():
-                    notify_idle = getattr(self.desktop, "notify_muted_idle", None)
-                    if callable(notify_idle):
-                        notify_idle(self)
 
     async def live_stop(self, notify=True, *, disconnected=False, keep_task=False, explicit=False, expected_agent=None):
         from freefall.live.qwen_direct import QwenDirectLiveAgent
@@ -4625,7 +4232,6 @@ class Session:
                     # subsequent typed turn must also supersede late live packets.
                     self._stardive_text_epoch = max(self._stardive_text_epoch, agent._interrupt_seq + 1)
                 self.click_history = None
-                self.private_table_span = None
                 starts = self.live_starts
                 detached = None
                 if agent is None and not keep_task and self._detached_voice_job is not None:
@@ -4829,8 +4435,6 @@ class Session:
                 action = current_action.get()
                 if action and not action.valid():
                     return ["denied: stale_view"]
-                from .windows_click import is_plain_left_click_line
-
                 windows_step = step is not None and self.platform == "windows"
                 if step and (
                     len(lines) != 1
@@ -4838,7 +4442,6 @@ class Session:
                     or not step.valid(
                         self,
                         windows_click=windows_step and lines[0].startswith("click "),
-                        private_click=windows_step and is_plain_left_click_line(lines[0]),
                         typing=windows_step and lines[0].startswith("type "),
                         windows_open=windows_step and lines[0].startswith("open "),
                         windows_drive_input=windows_step
@@ -4877,15 +4480,6 @@ class Session:
             raise ValueError("invalid answer")
         self.idle()
         self.validate_mode(self.mode)
-        # Private mode: Insert types only into the shared app. Background
-        # types into its process alone; Drive types into the frontmost app,
-        # so the client's last state must say the shared app is frontmost
-        # (the client checks again right before typing).
-        if self.target_app and self.mode == "drive" and self.state.get("frontmost_app") != self.target_app:
-            await self.emit(
-                "error", code="insert", message="Private mode inserts only into the shared app; switch to it first"
-            )
-            return None
 
         async def run():
             result = []
@@ -4922,9 +4516,6 @@ class Session:
             self.control_question = None
             self.stopping = True
             self._invalidate_observations()
-            self.private_table_span = None
-            if self.display_inbox:
-                self.display_inbox.clear()
             try:
                 cancelled = []
                 tools = []
@@ -4996,7 +4587,7 @@ class Session:
                 # cancelled while waiting.
                 self.stopping = False
             if notify:
-                if self.desktop is None and detached_provider is not None and not self._closed and self.live is None:
+                if detached_provider is not None and not self._closed and self.live is None:
                     with suppress(Exception):
                         await self.emit(
                             "live.state",
@@ -5175,7 +4766,9 @@ class Session:
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
                 await self.fresh()
-                f = self.ring.newest()
+                f = await self._verified_frame()
+                if f is None:
+                    raise ValueError("no screen frame")
                 out = dict(
                     jpeg=f.b64(),
                     seq=f.seq,
@@ -5183,37 +4776,6 @@ class Session:
                     mode=self.mode,
                     **self.observed_tasks(),
                 )
-                # The element table the planner would see: an MCP agent needs
-                # the #N ids to act in modes that take element commands only.
-                # Only when a table can exist at all — a local session or one
-                # with no target app reports no key, not an empty list an
-                # agent could read as "this app has no controls" (#1685).
-                if self.target_app and not self.local:
-                    # The client sends the JPEG before it reads the first table.
-                    # Use the existing timeout once if that table never arrives.
-                    scope = self.target_app, self.capture_mode, self._observe_epoch
-                    advertised = "ax.elements" in self.capabilities
-                    first = (
-                        self.elements.received == 0
-                        and not self._first_table_wait_used
-                        and self.private_capture
-                        and advertised
-                    )
-                    table = await self.elements.wait_for(f.seq, f.width, f.height, wait_first=first)
-                    if self.frame_hold(f) is not None:
-                        raise ValueError(self.held_message())
-                    # Stop can finish and another reader can clear fresh_after while we wait.
-                    if self._closed or scope != (self.target_app, self.capture_mode, self._observe_epoch):
-                        raise ValueError("capture changed during observation")
-                    if first:
-                        self._first_table_wait_used = True
-                    # Clients advertising per-frame tables can confirm an unchanged
-                    # table. Keep the legacy fallback only within this capture.
-                    if table is not None and (
-                        table.frame_seq <= self._observe_after or (advertised and table.frame_seq != f.seq)
-                    ):
-                        table = None
-                    out["elements"] = table.lines() if table else []
                 return out
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
@@ -5249,8 +4811,6 @@ class Session:
                         await self.live_stop()
                         self.idle()
                         self.validate_mode(mode)
-                    if mode != self.mode:
-                        self.private_table_span = None
                     self.mode = mode
                     return dict(mode=self.mode.value)
             case "stop":
@@ -5313,9 +4873,12 @@ class Session:
                     if thinking:
                         await self.label("Thinking")
                     await self.fresh()
+                    f = await self._verified_frame()
+                    if f is None:
+                        raise ValueError("no screen frame")
                     answers = await get_decider(self.cfg.decider, self.cfg).decide(
                         [Question(**q) for q in args["questions"]],
-                        images=self.ring.latest(),
+                        images=[f],
                     )
                 finally:
                     self.thinking_questions.discard(question)

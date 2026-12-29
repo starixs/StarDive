@@ -43,7 +43,14 @@ def instantiate(module: Any, suffix: str, rest: str, config: Config, **extra: An
     """Call module.create(rest, config) or fall back to a `*<suffix>` class."""
     create = getattr(module, "create", None)
     if callable(create):
-        return create(rest, config, **extra) if extra else create(rest, config)
+        if extra:
+            params = inspect.signature(create).parameters
+            if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                filtered = extra
+            else:
+                filtered = {k: v for k, v in extra.items() if k in params}
+            return create(rest, config, **filtered) if filtered else create(rest, config)
+        return create(rest, config)
     for _, cls in inspect.getmembers(module, inspect.isclass):
         if cls.__module__ == module.__name__ and cls.__name__.endswith(suffix):
             params = inspect.signature(cls).parameters
@@ -67,7 +74,7 @@ def parse_provider_spec(spec: str) -> tuple[str, str]:
     return vendor, model
 
 
-def get_provider(spec: str, config: Config | None = None) -> Provider:
+def get_provider(spec: str, config: Config | None = None, *, platform: str | None = None) -> Provider:
     config = config or Config()
     vendor, model = parse_provider_spec(spec)
     mod_name = VENDORS[vendor]
@@ -75,5 +82,7 @@ def get_provider(spec: str, config: Config | None = None) -> Provider:
         module = importlib.import_module(f"{__name__}.{mod_name}")
     except ModuleNotFoundError as exc:
         raise ConfigError(f"provider {vendor!r} is not available in this build ({exc.name})") from exc
-    extra = {"vendor": vendor} if mod_name == "openai_compatible" else {}
+    extra: dict[str, Any] = {"vendor": vendor} if mod_name == "openai_compatible" else {}
+    if platform is not None:
+        extra["platform"] = platform
     return instantiate(module, "Provider", model, config, **extra)

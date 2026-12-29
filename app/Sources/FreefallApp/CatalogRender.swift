@@ -105,17 +105,6 @@ enum CatalogRender {
                 state.permissionRepairs = [.accessibility: .manual, .screenRecording: .failed]
                 try save("sheet-permission-repair", PermissionRepairSheet(state: state, missing: [.accessibility, .screenRecording]))
                 state.permissionRepairs = [:]
-                if let sampleTopology = DisplayTopology([
-                    ScreenEndpoint(id: 1, rect: CGRect(x: 0, y: 0, width: 1512, height: 982), scale: 2),
-                    ScreenEndpoint(id: 2, rect: CGRect(x: 1512, y: 0, width: 1920, height: 1080), scale: 2),
-                ], main: 1) {
-                    try save("sheet-display-selection", DisplaySelectionView(state: state, layout: sampleTopology, done: {}))
-                }
-                state.captureMode = .app
-                state.privateApp = ""
-                try save("sharing-missing-app", DisclosureView(state: state))
-                try save("onboarding-share-missing-app", OnboardingView(state: state, flow: .walked(to: .share), previewGrants: [true, true, true]))
-                state.captureMode = .screen
                 // Official edition (Raixis-only) full retention states
                 let officialSuite = suite + ".official"
                 if let officialStore = UserDefaults(suiteName: officialSuite) {
@@ -218,18 +207,14 @@ enum CatalogRender {
                 #endif
                 try save("command", AgentIsland(state: state, preview: .ready))
                 try save("ready", AgentIsland(state: state, preview: .invitation))
-                state.captureMode = .app
-                state.privateApp = "Safari"
                 state.draft = tr("帮我找到上次会议的纪要", "Find the notes from our last meeting")
                 state.mode = .drive
                 try save("command-typing", AgentIsland(state: state, preview: .typing))
-                state.privateApp = tr("本机演示用的一个非常长的应用窗口名称", "An application with a very long window name")
                 state.live = true
                 state.arkFrameReady = true
                 state.liveReady = false
                 try save("command-long", AgentIsland(state: state, preview: .listening))
                 state.live = false
-                state.privateApp = "Safari"
                 state.arkFrameReady = false
                 state.status = .unreachable(tr("本机服务没有响应，请检查连接。", "The local service is unavailable. Check the connection."))
                 state.brainNote = tr("连接已断开。恢复后可继续输入。", "The connection dropped. Reconnect to continue.")
@@ -267,8 +252,6 @@ enum CatalogRender {
                 try save("command-reply", CornerAnswer(session: IslandSession(state: state, preview: .reply)))
                 try save("reply", CornerAnswer(session: IslandSession(state: state, preview: .reply)))
                 state.answer = nil
-                state.privateApp = ""
-                state.captureMode = .screen
                 _ = Shots.sample()
                 state.arkFrameReady = true
                 try save("command-active", AgentIsland(state: state, preview: .working))
@@ -301,8 +284,6 @@ enum CatalogRender {
                 try save("long-answer", CornerAnswer(session: IslandSession(state: state, preview: .reply)))
                 state.answer = nil
                 try save("stage", DemoStageView(card: DemoCard()).frame(width: 600, height: 360))
-                state.captureMode = .app
-                state.privateApp = tr("邮件", "Mail")
                 state.arkFrameReady = true
                 state.label = .waiting
                 state.overlay.model.requestConfirm(id: "app", summary: prompt, countdown: 10)
@@ -368,7 +349,7 @@ private struct PointingPoster: View {
                 Rectangle().fill(ink.opacity(0.3)).frame(height: 1)
                 HStack(spacing: 18) {
                     Text(tr("前台模式", "Drive mode")).fontWeight(.bold)
-                    Text(tr("唤起小岛说出需求，或切至后台仅操作共享应用。", "Summon the island and speak, or switch to Background for the shared app."))
+                    Text(tr("唤起小岛说出需求，或切至后台不移动鼠标操作。", "Summon the island and speak, or switch to Background to keep your pointer free."))
                     Spacer()
                     Text(tr("随时接管。", "Take over anytime.")).foregroundStyle(accent).fontWeight(.semibold)
                 }

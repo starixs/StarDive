@@ -45,7 +45,7 @@ extension AppState {
     func canReconnectCapture(_ grants: InputReadiness.Permissions) -> Bool {
         grants.screenRecording && grants.accessibility && !grants.screenFramesSeen
             && (status == .connected || (status == .off && needsScreenPermissionHelp))
-            && arkCaptureIssue != nil && !canStop && !needsTarget && !needsRaixisSignIn
+            && arkCaptureIssue != nil && !canStop && !needsRaixisSignIn
             && !resettingPermission && disclosureAccepted
     }
 

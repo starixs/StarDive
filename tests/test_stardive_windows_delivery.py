@@ -3,19 +3,18 @@
 import asyncio
 import json
 from functools import partial
-from unittest.mock import AsyncMock, Mock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from brain_host import as_brain_host
 
-from freefall.commands import Command
 from freefall.config import RAIXIS_STARDIVE
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.server import windows_click, windows_ui
-from freefall.server.dispatch import LiveStep, WireSink
+from freefall.server import windows_click
+from freefall.server.dispatch import LiveStep
 from freefall.server.session import NoModel
-from freefall.stardive.dsl import ActionCommand
 from freefall.types import Frame
 from test_qwen_live_control import Client
 from test_windows_click_history import jpeg
@@ -23,7 +22,7 @@ from test_windows_click_history import jpeg
 
 def desktop():
     s = Client("success").session
-    s.platform, s.owner, s.desktop = "windows", True, windows_ui
+    s.platform, s.owner, s.desktop = "windows", True, SimpleNamespace()
     s.brain = partial(s.brain, model=NoModel())
     s.cfg.provider = "raixis:test"
     s.voice_session_id = "offline"
@@ -32,38 +31,12 @@ def desktop():
     return s
 
 
-def test_windows_desktop_hold_blocks_new_ink_but_allows_clear(monkeypatch):
-    as_brain_host(monkeypatch, "windows")
-
-    async def run():
-        s = desktop()
-        sink = WireSink(s)
-        ask = AsyncMock(return_value=True)
-        monkeypatch.setattr(windows_ui, "ask_ui", ask)
-        frame = s.ring.push(Frame(jpeg(None), 640, 360, s.clock.now()))
-        point = Command("point_at", {"x": 0, "y": 0}, "point_at 0 0")
-        s.note_frames_held("paused")
-        assert (await sink.execute(point, frame)).error == s.held_message()
-        ask.assert_not_awaited()
-        assert (await sink.execute(Command("clear", {}, "clear"), frame)).error is None
-        assert ask.await_args.kwargs["shape"] == "clear"
-        s.note_frames_held(None)
-        assert (await sink.execute(point, frame)).error == s.held_message()
-        frame = s.ring.push(Frame(jpeg(None), 640, 360, s.clock.now(), meta={"hold_generation": s._frame_generation}))
-        assert (await sink.execute(point, frame)).error is None
-        assert ask.await_count == 2
-        s.ws.send.assert_not_awaited()
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize("case", ["blink", "evicted", "both", "focus", "covered"])
 def test_windows_live_click(monkeypatch, case):
     as_brain_host(monkeypatch, "windows")
 
     async def run():
         s = desktop()
-        monkeypatch.setattr(windows_ui, "send", Mock())
         monkeypatch.setattr(windows_click, "foreground", lambda point=None: 2 if point and case == "focus" else 1)
         s.request = AsyncMock(return_value={"ok": False, "error": "stale_target"})
         count = 2 if case == "blink" else 20
@@ -91,40 +64,6 @@ def test_windows_live_click(monkeypatch, case):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("verb", ["draw_box", "clear"])
-def test_windows_failed_overlay_has_no_success_receipt(monkeypatch, verb):
-    async def run():
-        s = desktop()
-        ask = AsyncMock(return_value=False)
-        monkeypatch.setattr(windows_ui, "ask_ui", ask)
-        f = s.ring.push(Frame(jpeg(None), 640, 360, s.clock.now(), meta={"region": [-1280, 0, 1280, 720]}))
-        cmd = ActionCommand(verb, {} if verb == "clear" else dict(x=500, y=250, w=100, h=100))
-        assert await s.live._dispatch_dsl(cmd, f, s.clock.now()) == ("draw_failed", "failed")
-        ask.assert_awaited_once()
-        assert s.live.stats["draws_emitted"] == 0
-        s.ws.send.assert_not_awaited()
-
-    asyncio.run(run())
-
-
-def test_windows_draw_uses_mapped_ui(monkeypatch):
-    async def run():
-        s = desktop()
-        ask = AsyncMock(return_value=True)
-        monkeypatch.setattr(windows_ui, "ask_ui", ask)
-        f = s.ring.push(Frame(jpeg(None), 640, 360, s.clock.now(), meta={"region": [-1280, 0, 1280, 720]}))
-        await s.live._draw_overlay(ActionCommand("draw_box", dict(x=500, y=250, w=100, h=100)), f)
-        await s.live._draw_overlay(ActionCommand("clear"), f)
-        box, clear = ask.await_args_list
-        assert box.args == (s, "draw", 3)
-        assert box.kwargs["region"] == [-1280, 0, 1280, 720]
-        assert box.kwargs["args"] == dict(x=320, y=90, w=64, h=36, label="")
-        assert box.kwargs["shape"] == "rect" and clear.kwargs["shape"] == "clear"
-        s.ws.send.assert_not_awaited()
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize(
     "line,fg_changes,expect_sent",
     [
@@ -146,7 +85,6 @@ def test_windows_live_open_and_drive_input_survive_pixel_blink(monkeypatch, line
             s.capabilities.add("input.open_app")
             if not fg_changes:
                 s.desktop = None
-        monkeypatch.setattr(windows_ui, "send", Mock())
         fg_state = [1]
         monkeypatch.setattr(windows_click, "foreground", lambda point=None: fg_state[0])
         s.request = AsyncMock(
@@ -320,7 +258,7 @@ def test_windows_direct_ws_drive_survives_pixel_blink_and_scaled_inspect(monkeyp
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["no_owner_proof", "background", "private_capture", "display_changed", "held"])
+@pytest.mark.parametrize("case", ["no_owner_proof", "background", "display_changed", "held"])
 def test_windows_direct_ws_drive_fails_closed_on_security_boundaries(monkeypatch, case):
     as_brain_host(monkeypatch, "windows")
 
@@ -329,15 +267,12 @@ def test_windows_direct_ws_drive_fails_closed_on_security_boundaries(monkeypatch
         s.platform, s.owner, s.desktop = "windows", True, None
         s.owner_proof = None if case == "no_owner_proof" else "a" * 64
         s.mode = "background" if case == "background" else "drive"
-        if case == "private_capture":
-            s.target_app = "Excel"
-            s.capture_mode = "app"
         s.cfg.provider = "raixis:test"
         s.brain = partial(s.brain, model=NoModel())
         s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
         s.request = AsyncMock(return_value={"ok": True, "observed": {"via": "hid-events"}})
 
-        if case in ("no_owner_proof", "background", "private_capture"):
+        if case in ("no_owner_proof", "background"):
             assert s.windows_direct_ws_drive_client is False
         else:
             assert s.windows_direct_ws_drive_client is True
@@ -447,3 +382,188 @@ def test_computer_input_nack_before_qwen_text_agent_advances_server_text_epoch(m
         assert s._stardive_text_epoch == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("line", ["press backspace", "press delete", "click 500 500"])
+def test_windows_direct_ws_drive_delegates_deletion_confirm_to_client_dialogue_consent(monkeypatch, line):
+    """Windows live Drive sessions hand ordinary delete/sensitive-click confirms to client Gate 4,
+    never triggering legacy WireGate.ask() or overwriting confirm_token retries with confirm_handoff."""
+    from freefall.server.dispatch import WireGate
+
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = Client("success").session
+        s.platform, s.owner, s.owner_proof, s.desktop = "windows", True, "a" * 64, None
+        s.mode = "drive"
+        s.capabilities = {"live", "input.local_confirm"}
+        s.cfg.provider = "raixis:test"
+        s.brain = partial(s.brain, model=NoModel())
+        s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
+
+        # Keep direct_live_client / WireGate.direct False on Windows while delegating confirm handoff.
+        assert s.direct_live_client is False
+        assert s.windows_direct_ws_drive_client is True
+        assert s.stream_audio_live_client is True
+
+        source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=1, display=1, scale=1.0))))
+
+        # 1. First attempt: confirm_handoff=True, sensitive_intent=True.
+        # Must NOT send confirm.request; must reach computer.commands and record step.confirm_pending.
+        wire_calls = []
+
+        async def fake_request(key, kind, timeout, **payload):
+            wire_calls.append((kind, payload))
+            assert kind == "computer.commands", f"unexpected legacy request: {kind}"
+            return {
+                "ok": False,
+                "error": "local_ax_guard_confirm",
+                "observed": {
+                    "via": "none",
+                    "posted": "0",
+                    "confirm_token": "cfm_test_tok_1",
+                    "confirm_summary": "即将执行删除操作，确认仅执行本次操作？",
+                },
+            }
+
+        s.request = fake_request
+        step1 = LiveStep(source, "drive", epoch=1, sensitive_intent=True, confirm_handoff=True)
+        b1 = s.brain(planning=False, live_step=step1)
+        assert isinstance(b1.gate, WireGate) and b1.gate.direct is False
+        await s.live_act([line], step=step1)
+
+        assert len(wire_calls) == 1
+        kind1, payload1 = wire_calls[0]
+        assert kind1 == "computer.commands"
+        cmd1 = payload1["cmds"][0]
+        assert cmd1["confirm_handoff"] is True
+        assert "confirm_token" not in cmd1
+        assert step1.sent is True
+        assert step1.not_executed is True
+        assert step1.error == "local_ax_guard_confirm"
+        assert step1.confirm_pending == ("cfm_test_tok_1", "即将执行删除操作，确认仅执行本次操作？")
+
+        # 2. Retry after spoken approval: confirm_token set, confirm_handoff=None.
+        # Must pass WireGate without legacy confirm.request AND must NOT inject confirm_handoff=True.
+        wire_calls.clear()
+
+        async def fake_retry(key, kind, timeout, **payload):
+            wire_calls.append((kind, payload))
+            assert kind == "computer.commands", f"unexpected legacy request on retry: {kind}"
+            return {"ok": True, "observed": {"via": "hid-events"}}
+
+        s.request = fake_retry
+        step2 = LiveStep(
+            source, "drive", epoch=2, sensitive_intent=True, confirm_handoff=None, confirm_token="cfm_test_tok_1"
+        )
+        await s.live_act([line], step=step2)
+
+        assert len(wire_calls) == 1
+        cmd2 = wire_calls[0][1]["cmds"][0]
+        assert cmd2["confirm_token"] == "cfm_test_tok_1"
+        assert "confirm_handoff" not in cmd2
+        assert step2.sent is True
+        assert step2.acknowledged_at is not None
+
+    asyncio.run(run())
+
+
+def test_windows_direct_ws_drive_still_enforces_hard_system_combos_and_deny(monkeypatch):
+    """Delegating ordinary delete/payment confirms to Windows Gate 4 must never weaken
+    hard deny rules or hard system-combo confirms (e.g. Win+R)."""
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = Client("success").session
+        s.platform, s.owner, s.owner_proof, s.desktop = "windows", True, "a" * 64, None
+        s.mode = "drive"
+        s.capabilities = {"live", "input.local_confirm"}
+        s.cfg.provider = "raixis:test"
+        s.brain = partial(s.brain, model=NoModel())
+        s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
+
+        source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=1, display=1, scale=1.0))))
+
+        seen_kinds = []
+
+        async def deny_confirm(key, kind, timeout, **payload):
+            seen_kinds.append(kind)
+            return False
+
+        s.request = deny_confirm
+        step = LiveStep(source, "drive", epoch=1, sensitive_intent=True, confirm_handoff=True)
+        await s.live_act(["press win+r"], step=step)
+
+        assert "computer.commands" not in seen_kinds
+        assert step.sent is False
+
+    asyncio.run(run())
+
+
+def test_windows_direct_ws_drive_without_local_confirm_keeps_server_confirm_request(monkeypatch):
+    """P0 regression: owner-proof Windows Drive clients lacking `input.local_confirm` MUST NOT
+    bypass server-side WireGate confirmation for deletion/payment actions."""
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = Client("success").session
+        s.platform, s.owner, s.owner_proof, s.desktop = "windows", True, "a" * 64, None
+        s.mode = "drive"
+        s.capabilities = {"live"}  # deliberately missing "input.local_confirm"
+        s.cfg.provider = "raixis:test"
+        s.brain = partial(s.brain, model=NoModel())
+        s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE)
+
+        assert s.windows_direct_ws_drive_client is True
+        assert s.windows_dialogue_confirm_client is False
+
+        source = s.ring.push(Frame(jpeg(None), 1920, 1080, s.clock.now()))
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(seq=1, display=1, scale=1.0))))
+
+        seen_kinds = []
+
+        async def deny_confirm(key, kind, timeout, **payload):
+            seen_kinds.append(kind)
+            return False
+
+        s.request = deny_confirm
+        step = LiveStep(source, "drive", epoch=1, sensitive_intent=True, confirm_handoff=True)
+        await s.live_act(["press delete"], step=step)
+
+        assert "confirm.request" in seen_kinds
+        assert "computer.commands" not in seen_kinds
+        assert step.sent is False
+
+    asyncio.run(run())
+
+
+def test_windows_dialogue_confirm_client_covers_oss_qwen_and_excludes_background(monkeypatch):
+    """Canonical `windows_dialogue_confirm_client` aligns OSS BYOK `qwen-direct` in Drive mode
+    (including `stream_audio_live_client` + `semantic_vad_ec` parity) and stays synchronized
+    with `dispatch._local_review_enabled`, while keeping Background sessions on single
+    server-side confirmation."""
+    from freefall.server.dispatch import _local_review_enabled
+
+    as_brain_host(monkeypatch, "windows")
+
+    s = Client("success").session
+    s.platform, s.owner, s.owner_proof, s.desktop = "windows", True, "a" * 64, None
+    s.cfg.provider = "bailian:qwen3.5-plus"
+    s.capabilities = {"live", "input.local_confirm"}
+    s.mode = "drive"
+    assert s.stream_audio_live_client is True
+    assert s.windows_dialogue_confirm_client is True
+    assert _local_review_enabled(s) is True
+
+    # Embedded desktop handle must never desynchronize WireGate and WireSink handoff.
+    s.desktop = object()
+    assert s.windows_dialogue_confirm_client is True
+    assert _local_review_enabled(s) is True
+
+    # Switching to Background keeps streaming audio but disables client Gate 4 dialogue handoff.
+    s.mode = "background"
+    assert s.stream_audio_live_client is True
+    assert s.windows_dialogue_confirm_client is False
+    assert _local_review_enabled(s) is False

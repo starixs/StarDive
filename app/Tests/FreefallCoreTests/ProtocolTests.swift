@@ -6,7 +6,7 @@ import Testing
     @Test func envelopeRoundTrip() throws {
         let create = SessionCreate(
             displays: [DisplayInfo(id: 1, widthPt: 1512, heightPt: 982, scale: 2, originX: 0, originY: 0)],
-            mode: .background, inputBackend: "ax+pid", targetApp: "FixtureApp")
+            mode: .background, inputBackend: "ax+pid")
         let env = Envelope(type: EventType.sessionCreate, session: nil, ts: 0.0, data: try JSONValue.from(create))
         let text = try env.encoded()
         #expect(text.contains("\"type\":\"session.create\""))

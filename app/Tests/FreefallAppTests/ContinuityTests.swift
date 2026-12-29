@@ -8,50 +8,6 @@ import Testing
 
 @MainActor
 struct ContinuityTests {
-    @Test func choosingTargetAppAutomaticallyResumesPendingRequest() {
-        let state = onboardingState()
-        state.quietSessions = true
-        state.captureMode = .app
-        state.privateApp = ""
-        state.draft = "把标题改成周报"
-        var openedPanes: [SettingsView.Pane] = []
-        state.showSettings = { openedPanes.append($0) }
-        state.ensureBrain = { _, _ in }  // hold connect in .connecting so pendingText stays inspectable
-
-        state.ask(state.draft)
-
-        #expect(openedPanes == [.privacy])
-        #expect(state.awaitingTargetRequest?.text == "把标题改成周报")
-        #expect(state.draft.isEmpty)
-        #expect(state.answerIsProblem && state.problemPane == .privacy)
-
-        // Picking the target app resumes the request into pendingText and clears the privacy banner.
-        state.privateApp = "Notes"
-
-        #expect(state.awaitingTargetRequest == nil)
-        #expect(state.pendingText.map(\.text) == ["把标题改成周报"])
-        #expect(!state.answerIsProblem)
-    }
-
-    @Test func switchingToFullScreenRestoresDraftInsteadOfAutoRunning() {
-        let state = onboardingState()
-        state.quietSessions = true
-        state.captureMode = .app
-        state.privateApp = ""
-        state.draft = "发给团队"
-        state.showSettings = { _ in }
-
-        state.ask(state.draft)
-        #expect(state.awaitingTargetRequest?.text == "发给团队")
-        #expect(state.draft.isEmpty)
-
-        // Widening scope to entire screen must restore draft safely instead of auto-sending.
-        state.captureMode = .screen
-        #expect(state.awaitingTargetRequest == nil)
-        #expect(state.pendingText.isEmpty)
-        #expect(state.draft == "发给团队")
-    }
-
     @Test func failedOrStoppedTaskSupportsOneClickRetryUntilCleared() {
         let state = onboardingState()
         state.quietSessions = true

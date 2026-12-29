@@ -78,9 +78,9 @@ pub fn ops(events: &[PlannedEvent]) -> Result<Vec<Op>, String> {
     Ok(out)
 }
 
-/// Private-mode Drive boundary check (aligned with Windows `keys::require_on_target`):
-/// pointer targets must hit the bound target window, and key/text input requires
-/// the bound target window to have keyboard focus. Standalone releases stay allowed.
+/// Single-screen Drive boundary check (aligned with Windows `keys::require_on_target`):
+/// pointer targets must lie on the shared display, and key/text input requires
+/// keyboard focus on the shared display. Standalone releases stay allowed.
 pub fn require_on_target(
     events: &[PlannedEvent],
     cursor: (f64, f64),
@@ -100,7 +100,7 @@ pub fn require_on_target(
                 return Err("off_target_window".into());
             }
             PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. } if !keys_on_target => {
-                return Err("off_target_window: the target app is not in front".into());
+                return Err("off_target_window: the foreground window is outside the shared screen".into());
             }
             _ => {}
         }

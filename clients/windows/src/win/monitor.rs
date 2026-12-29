@@ -386,12 +386,38 @@ mod channel_tests {
     #[test]
     fn restriction_ends_both_modes_including_late_commands_and_frames() {
         use freefall_client_core::{
-            Client, ClientConfig, fakes,
-            privacy::{CaptureScope, TargetBinding},
-            protocol::Mode,
-            transport::{Transport, mem_pair},
+            Client, ClientConfig, backend::Input, fakes, owner, plan::PlannedEvent, privacy::TargetBinding,
+            protocol::Mode, transport::{Incoming, Transport, mem_pair},
         };
         use serde_json::json;
+
+        struct BgInput(Box<dyn Input>);
+        impl Input for BgInput {
+            fn screen_background(&self) -> bool {
+                true
+            }
+            fn name(&self) -> &'static str {
+                self.0.name()
+            }
+            fn post(
+                &mut self,
+                events: &[PlannedEvent],
+                mode: Mode,
+                target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                self.0.post(events, mode, target)
+            }
+            fn held(&self) -> Vec<String> {
+                self.0.held()
+            }
+            fn release_all(&mut self) -> Result<Vec<String>, String> {
+                self.0.release_all()
+            }
+            fn let_go(&mut self) -> Result<Vec<String>, String> {
+                self.0.let_go()
+            }
+        }
+
         for mode in [Mode::Drive, Mode::Background] {
             for reason in [Reason::Desktop, Reason::Elevated, Reason::Unknown, Reason::Monitor] {
                 let (_tx, rx) = channel();
@@ -403,33 +429,47 @@ mod channel_tests {
                     guard: guard.clone(),
                     reported: Default::default(),
                 };
-                let (client, mut peer) = mem_pair();
-                let binding = TargetBinding {
-                    pid: 4242,
-                    start_time: 1,
-                };
-                let private = mode == Mode::Background;
-                let (backends, h) = fakes::backends(private.then_some(binding));
+                let (client_end, mut peer) = mem_pair();
+                let (mut backends, h) = fakes::backends();
                 let mut cfg = ClientConfig::new("guard-test/0.1");
                 cfg.mode = mode;
-                if private {
-                    cfg.scope = CaptureScope::Private {
-                        display: 1,
-                        binding,
-                        name: "FixtureApp".into(),
-                    };
+                let token = (mode == Mode::Background).then(|| "guard-owner-token".to_string());
+                if mode == Mode::Background {
+                    backends.input = Box::new(BgInput(backends.input));
+                    cfg.owner_token = token.clone();
                 }
-                let mut client = Client::new(cfg, client, backends);
+                let mut client = Client::new(cfg, client_end, backends);
                 client.set_user_monitor(Box::new(move || monitor.drain()));
+                let timeout = Duration::from_secs(1);
+                let peer_handle = std::thread::spawn(move || {
+                    let msg = loop {
+                        match peer.recv(timeout).unwrap() {
+                            Some(Incoming::Text(t)) => break serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+                            Some(Incoming::Binary(_)) => continue,
+                            Some(Incoming::Closed) | None => panic!("expected session.create"),
+                        }
+                    };
+                    let mut created = json!({"session":"s_1","brain":"freefall/0.2"});
+                    if let (Some(tok), Some(nonce)) = (token.as_deref(), msg["data"]["owner_nonce"].as_str()) {
+                        created["owner_proof"] = json!(owner::proof(tok, owner::Role::Brain, nonce));
+                    }
+                    peer.send_text(
+                        json!({"type":"session.created","id":"evt_b","session":"s_1","ts":1.0,"data":created})
+                            .to_string(),
+                    )
+                    .unwrap();
+                    peer
+                });
+                client.start(timeout).unwrap();
+                let mut peer = peer_handle.join().unwrap();
                 let mut say = |kind: &str, data: serde_json::Value| {
                     peer.send_text(json!({"type":kind,"id":"evt_b","session":"s_1","ts":1.0,"data":data}).to_string())
                         .unwrap()
                 };
-                say("session.created", json!({"session":"s_1","brain":"freefall/0.2"}));
-                let timeout = Duration::from_secs(1);
-                client.start(timeout).unwrap();
                 assert!(client.capture_once().unwrap());
-                let command = |id: &str| json!({"cmds":[{"cmd_id":id,"line": if private {"click 10 10"} else {"hold control"},"frame_seq":1,"mode":mode.as_str()}]});
+                let command = |id: &str| {
+                    json!({"cmds":[{"cmd_id":id,"line": if mode == Mode::Background {"click 10 10"} else {"hold control"},"frame_seq":1,"mode":mode.as_str()}]})
+                };
                 say("computer.commands", command("normal"));
                 client.pump(timeout).unwrap();
                 assert!(!h.posted.borrow().is_empty());

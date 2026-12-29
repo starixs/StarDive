@@ -35,7 +35,7 @@ stage = Path(sys.executable).parents[2]
 binary = stage / "bin/stardive-windows.exe"
 
 
-def locate(frame, side, success=False, *, private=False):
+def locate(frame, side, success=False):
     with Image.open(io.BytesIO(frame.jpeg)) as img:
         img = img.convert("RGB")
         rgb = (36, 202, 77) if success else [(237, 64, 48), (32, 96, 237)][side]
@@ -43,7 +43,7 @@ def locate(frame, side, success=False, *, private=False):
             (x, y)
             for y in range(5, img.height, 10)
             for x in range(5, img.width, 10)
-            if not success or private or (x < img.width // 2) == (side == 0)
+            if not success or (x < img.width // 2) == (side == 0)
             if max(abs(a - b) for a, b in zip(img.getpixel((x, y)), rgb)) < 18
         ]
         if len(coords) < 15:
@@ -60,9 +60,8 @@ async def exercise(home, case):
     screen = screens()[0]
     x, y, r, b = screen["bounds"]
     assert x == y == 0 and r >= 900 and b >= 480
-    private = case == "private"
     stop = case == "stop"
-    instruction = "在左侧红框输入 ALPHA7" + ("" if private else "，再在右侧蓝框输入 BETA9") + "，复查结果。"
+    instruction = "在左侧红框输入 ALPHA7，再在右侧蓝框输入 BETA9，复查结果。"
     checks = []
     processes = []
     targets = {}
@@ -81,16 +80,13 @@ async def exercise(home, case):
             await asyncio.sleep(2)
             yield 'done "should not finish"\n'
             return
-        # A private frame must contain no pixels from the blue window.
-        if private:
-            assert not locate(frame, 1)
         # A deterministic, offline substitute for visual planning. Parse the
         # actual user message and use the same normalized grid as DeepSeek.
         prompt = next(m.content for m in reversed(messages) if instruction in m.content)
         values = re.findall(r"输入 ([A-Z0-9]+)", prompt[prompt.index(instruction) :][: len(instruction)])
         print("instruction matched", len(values), "fields", flush=True)
-        assert values == (["ALPHA7"] if private else ["ALPHA7", "BETA9"])
-        for side in range(1 if private else 2):
+        assert values == ["ALPHA7", "BETA9"]
+        for side in range(2):
             point = locate(frame, side)
             assert point, "no patch"
             px, py = point
@@ -108,7 +104,7 @@ async def exercise(home, case):
             for _ in range(45):
                 await asyncio.sleep(0.06)
                 later = session.ring.newest()
-                if later.seq > frame.seq and locate(later, side, True, private=private):
+                if later.seq > frame.seq and locate(later, side, True):
                     print(
                         "verified",
                         side,
@@ -123,7 +119,7 @@ async def exercise(home, case):
                     break
             else:
                 raise AssertionError("no confirmed change")
-        assert all(locate(frame, i, True, private=private) for i in checks)
+        assert all(locate(frame, i, True) for i in checks)
         yield 'done "local verification"\n'
 
     class PatchDetector:
@@ -175,9 +171,6 @@ async def exercise(home, case):
                 STARDIVE_RESULT="1",
             )
             args = ["--desktop-background", "--mode", "drive"]
-            if private:
-                args = ["--private", "VisionSample0", "--mode", "background"]
-                env["STARDIVE_BOUND_INSTANCE"] = targets["VisionSample0"]
             assert all(p.poll() is None for p in processes)
             assert idle(), "desktop in use"
             child = await asyncio.create_subprocess_exec(
@@ -219,7 +212,7 @@ async def exercise(home, case):
             if stop:
                 assert status == "pipe"
             else:
-                assert checks == ([0] if private else [0, 1]) and status == "done" and "SD refused" not in result
+                assert checks == [0, 1] and status == "done" and "SD refused" not in result
     finally:
         if child and child.returncode is None:
             child.kill()
@@ -231,16 +224,14 @@ async def exercise(home, case):
             evidence = p.communicate()[0].decode().splitlines()
             print("fixture", i, evidence, flush=True)
             results.append(evidence)
-    assert results == (
-        [[], []] if stop else [["click True", "typed ALPHA7"], [] if private else ["click True", "typed BETA9"]]
-    )
+    assert results == ([[], []] if stop else [["click True", "typed ALPHA7"], ["click True", "typed BETA9"]])
 
 
 if __name__ == "__main__":
     if not __debug__ or os.getenv("STARDIVE_TEST_BACKGROUND") != "1":
         raise SystemExit("Requires explicit authorization for local background samples")
-    if sys.argv[1:] not in (["full"], ["private"], ["stop"]):
-        raise SystemExit("Expected full, private or stop")
+    if sys.argv[1:] not in (["full"], ["stop"]):
+        raise SystemExit("Expected full or stop")
     deadline = time.monotonic() + 35
     while not idle():
         if time.monotonic() >= deadline:

@@ -24,7 +24,8 @@ public enum AXSearch {
                 guard ProcessIdentity.stillBound(b, current: ProcessIdentity.of(b.pid)) else { return nil }
                 return NSRunningApplication(processIdentifier: b.pid)
             }
-            return ScreenCapturer.targetProcess(t)
+            if let pid = Int32(t) { return NSRunningApplication(processIdentifier: pid) }
+            return Apps.find(t)
         }
         let own = ProcessInfo.processInfo.processIdentifier
         if let f = Apps.frontmost, f.processIdentifier != own { return f }
@@ -63,7 +64,11 @@ public enum AXSearch {
             }
             return (dialog, row)
         }
-        let windows = root.allWindows
+        let sharedArea = CGRect(x: m.display.x, y: m.display.y, width: m.display.widthPt, height: m.display.heightPt)
+        let windows = root.allWindows.filter { win in
+            guard let f = win.frame, !f.isEmpty, !f.isNull, !f.isInfinite else { return true }
+            return f.intersects(sharedArea)
+        }
         let transient = transientRoots(root, windows: windows).map {
             let context = inheritedContext($0.node)
             return (node: $0.node, layer: $0.layer, dialog: context.dialog, row: context.row)

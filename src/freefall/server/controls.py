@@ -214,10 +214,8 @@ def scope(s):
     return (
         s.voice_context.owner,
         s.mode,
-        s.capture_mode,
-        s.target_app,
         s._frame_generation,
-        s.state.get("frontmost_bundle") if not s.target_app else None,
+        s.state.get("frontmost_bundle"),
     )
 
 

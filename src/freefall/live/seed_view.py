@@ -5,13 +5,12 @@ from functools import lru_cache
 from io import BytesIO
 from typing import cast
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image, ImageChops
 
 from ..capture.gate import draft
 from ..commands import GRID, Command, format_command, grid_to_frame, parse_line
 from ..types import Frame
 
-_BAR = 56
 _MAX_EDGE = 2560
 _UINT32 = 0xFFFFFFFF
 
@@ -69,12 +68,11 @@ class SeedView:
     image: str = field(repr=False)
     _source: _Geometry
     _jpeg: bytes = field(repr=False)
-    context_only: bool
 
     @classmethod
     def native_size(cls, frame: Frame) -> "SeedView":
         """A local read-only view in capture pixels, with no encoded upload."""
-        return cls(frame.seq, frame.width, frame.height, "", _Geometry.snapshot(frame), frame.jpeg, False)
+        return cls(frame.seq, frame.width, frame.height, "", _Geometry.snapshot(frame), frame.jpeg)
 
     @property
     def frame_id(self) -> str:
@@ -82,8 +80,6 @@ class SeedView:
 
     def grid_line(self, line: str) -> str | None:
         """Project the grid directly onto the capture, without rounding at the JPEG preview size."""
-        if self.context_only:
-            return None
         cmd = parse_line(line, width=GRID + 1, height=GRID + 1)
         if not isinstance(cmd, Command):
             return None
@@ -178,28 +174,6 @@ def same_scene(
     return changed <= max_changed_cells
 
 
-def _topology(draw: ImageDraw.ImageDraw, right: int, top: int, displays: dict, current: int) -> None:
-    # Quartz display origins are already in global coordinates.
-    try:
-        boxes = {key: _rect((*d["origin"], d["width_pt"], d["height_pt"])) for key, d in displays.items()}
-        left = min(x for x, _, _, _ in boxes.values())
-        upper = min(y for _, y, _, _ in boxes.values())
-        width = max(x + w for x, _, w, _ in boxes.values()) - left
-        height = max(y + h for _, y, _, h in boxes.values()) - upper
-        scale = min(132 / width, 42 / height)
-        rects = {}
-        for key, (x, y, w, h) in boxes.items():
-            x0 = round(right - 8 - width * scale + (x - left) * scale)
-            y0 = round(top + (_BAR - height * scale) / 2 + (y - upper) * scale)
-            rects[key] = (x0, y0, x0 + max(0, round(w * scale) - 2), y0 + max(0, round(h * scale) - 2))
-    except (KeyError, TypeError, ValueError, ArithmeticError):
-        return
-    active = rects.pop(current)
-    for rect in rects.values():
-        draw.rectangle(rect, outline="#bac6d4", width=2)
-    draw.rectangle(active, fill="#45e4bd")
-
-
 def _scaled_pixels(jpeg: bytes, source: _Geometry, size: tuple[int, int]) -> Image.Image:
     try:
         with Image.open(BytesIO(jpeg), formats=["JPEG"]) as image:
@@ -236,7 +210,7 @@ def majority_rgb(jpeg: bytes) -> list[int] | None:
 
 def visible_change(before: SeedView, after: SeedView) -> dict:
     """Describe only pixels in the transmitted views. Never infer task success."""
-    if before.context_only or after.context_only or before._source != after._source:
+    if before._source != after._source:
         return {}
     try:
         first = _preview(base64.b64decode(before.image, validate=True))
@@ -267,12 +241,11 @@ def encode_view(
     frame: Frame,
     displays: dict,
     *,
-    private: bool,
     cursor: tuple[int, int] | None = None,
-    context_only: bool = False,
     pixels=_scaled_pixels,
 ) -> SeedView:
-    """Encode one already privacy-filtered capture without covering any shared pixels."""
+    """Encode one shared-screen capture without covering any shared pixels."""
+    del displays, cursor
     seq, jpeg, stamp = frame.seq, frame.jpeg, frame.t
     if type(seq) is not int or not 0 <= seq <= _UINT32:
         raise ValueError("invalid frame sequence")
@@ -282,43 +255,12 @@ def encode_view(
     w, h = source.width, source.height
     if w * h > 16_000_000:
         raise ValueError("frame exceeds session limit")
-    bar = _BAR if context_only else 0
-    ratio = min(1, max(720 / w, (720 - bar) / h), _MAX_EDGE / w, (_MAX_EDGE - bar) / h)
+    ratio = min(1, max(720 / w, 720 / h), _MAX_EDGE / w, _MAX_EDGE / h)
     width, height = max(1, round(w * ratio)), max(1, round(h * ratio))
     image = pixels(jpeg, source, (width, height))
-    if context_only:
-        image = _reference_image(image, frame, source, displays, private, cursor)
     out = BytesIO()
     image.save(out, "JPEG", quality=75, subsampling=0)
-    return SeedView(seq, width, height, base64.b64encode(out.getvalue()).decode("ascii"), source, jpeg, context_only)
-
-
-def _reference_image(image, frame, source, displays, private, cursor):
-    width, height = image.size
-    w, h, stamp = source.width, source.height, frame.t
-    display = source.display
-    layout = not private and display is not None and len(displays) > 1 and display in displays
-    screen = "APP" if private else f"DISPLAY {display if display is not None else '?'}"
-    ordinal = frame.meta.get("ordinal")
-    if layout and type(ordinal) is int and 1 <= ordinal <= len(displays):
-        screen = f"SCREEN {ordinal}"
-    pointer = ""
-    if not private and cursor and 0 <= cursor[0] < w and 0 <= cursor[1] < h:
-        pointer = f"    CURSOR {cursor[0] * width // w},{cursor[1] * height // h}"
-    lines = (
-        f"{screen}    {round(stamp * 1000)} ms{pointer}",
-        "READ ONLY    NO INPUT",
-    )
-    font = ImageFont.load_default(size=17)
-    minimum = math.ceil(max(map(font.getlength, lines))) + 24 + (148 if layout else 0)
-    canvas = Image.new("RGB", (max(width, minimum), height + _BAR), "#131c2a")
-    canvas.paste(image, (0, 0))
-    draw = ImageDraw.Draw(canvas)
-    for i, line in enumerate(lines):
-        draw.text((10, height + 5 + 23 * i), line, font=font, fill="white")
-    if layout and display is not None:
-        _topology(draw, canvas.width, height, displays, display)
-    return canvas
+    return SeedView(seq, width, height, base64.b64encode(out.getvalue()).decode("ascii"), source, jpeg)
 
 
 def source_line(view: SeedView, cmd) -> str:

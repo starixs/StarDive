@@ -75,10 +75,17 @@ public enum Disclosure {
         return host == standard ? nil : host
     }
 
+    private static func vendor(for provider: String) -> String {
+        if provider.lowercased() == RaixisAccount.providerName.lowercased() {
+            return "raixis"
+        }
+        return BrainLaunch.provider(named: provider).vendor
+    }
+
     /// The planner's recipient as people read it: "OpenAI", "OpenRouter (Google model)",
     /// or with a custom cloud gateway, "OpenAI (gateway.example.com)".
     public static func plannerName(provider: String, model: String?, baseURL: String? = nil) -> String? {
-        let vendor = BrainLaunch.provider(named: provider).vendor
+        let vendor = vendor(for: provider)
         guard let company = company(vendor: vendor) else { return nil }
         let base: String
         if let model, let routed = modelCompany(model), routed != company {
@@ -160,7 +167,7 @@ public enum Disclosure {
                                   brainSpecs: [String] = [], baseURL: (String) -> String? = { _ in nil }) -> [String] {
         var out: [String] = []
         func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
-        let vendor = BrainLaunch.provider(named: provider).vendor
+        let vendor = vendor(for: provider)
         let plannerBaseURL = defaultHost(vendor: vendor) != nil ? baseURL(vendor) : nil
         add(plannerName(provider: provider, model: model, baseURL: plannerBaseURL))
         if vendor == "ollama" { add(localServer(baseURL: localBaseURL)) }
@@ -296,7 +303,7 @@ public enum Disclosure {
     /// not on this Mac. nil: they stay on this Mac.
     public static func notesRecipient(provider: String, model: String?, localBaseURL: String?,
                                       baseURL: (String) -> String? = { _ in nil }) -> String? {
-        let vendor = BrainLaunch.provider(named: provider).vendor
+        let vendor = vendor(for: provider)
         if vendor == "ollama" { return localServer(baseURL: localBaseURL) }
         if vendor == OpenAICompatible.vendor { return remoteServer(baseURL: baseURL(OpenAICompatible.vendor), label: "OpenAI-compatible") }
         let plannerBaseURL = defaultHost(vendor: vendor) != nil ? baseURL(vendor) : nil
@@ -376,40 +383,26 @@ public enum Disclosure {
         new.isEmpty ? nil : "New since you last agreed: \(list(new))."
     }
 
-    /// The line under it, next to the Private mode link.
-    public static let privateModeHint = "Private mode sends only the windows of one app you pick."
-
     /// The menu-bar line. While StarDive works on something (a task, push to
-    /// talk, Live): "Screen → OpenAI", "Safari → OpenAI, Google". While idle
-    /// frames stay with the brain on this Mac until you ask: "Shared with
-    /// OpenAI when you ask".
-    public static func menuBarTitle(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true) -> String {
-        let app = targetApp.flatMap { $0.isEmpty ? nil : $0 }
-        if capture == .app && app == nil { return "Private: no app picked" }
+    /// talk, Live): "Screen → OpenAI". While idle frames stay with the brain on
+    /// this Mac until you ask: "Shared with OpenAI when you ask".
+    public static func menuBarTitle(recipients: [String], active: Bool = true) -> String {
         if recipients.isEmpty { return "Stays on this Mac" }
         guard active else { return "Shared with \(list(recipients)) when you ask" }
-        return "\(capture == .screen ? "Screen" : app ?? "") → \(recipients.joined(separator: ", "))"
+        return "Screen → \(recipients.joined(separator: ", "))"
     }
 
     /// The indicator sentence (tooltip, popover, Settings): what is sent, and
     /// to whom; while idle, that it is shared only when you ask.
-    public static func indicator(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true,
+    public static func indicator(recipients: [String], active: Bool = true,
                                  voiceLocal: Bool = false) -> String {
         let stays = voiceLocal ? voiceStays : ""
-        switch capture {
-        case .screen:
-            if recipients.isEmpty { return "Your screen, voice and app text stay on this Mac" }
-            if voiceLocal {
-                return active ? "Sending your screen and app text to \(list(recipients))\(stays)"
-                    : "Shared with \(list(recipients)) when you ask: your screen and app text\(stays)"
-            }
-            return active ? "Sending your screen, voice and app text to \(list(recipients))"
-                : "Shared with \(list(recipients)) when you ask: your screen, voice and app text"
-        case .app:
-            guard let app = targetApp, !app.isEmpty else { return "Private mode: pick an app to share in Settings" }
-            if recipients.isEmpty { return "Private: only \(app), and it stays on this Mac" }
-            return active ? "Private: sending only \(app) to \(list(recipients))\(stays)"
-                : "Private: \(app) only, shared with \(list(recipients)) when you ask\(stays)"
+        if recipients.isEmpty { return "Your screen, voice and app text stay on this Mac" }
+        if voiceLocal {
+            return active ? "Sending your screen and app text to \(list(recipients))\(stays)"
+                : "Shared with \(list(recipients)) when you ask: your screen and app text\(stays)"
         }
+        return active ? "Sending your screen, voice and app text to \(list(recipients))"
+            : "Shared with \(list(recipients)) when you ask: your screen, voice and app text"
     }
 }

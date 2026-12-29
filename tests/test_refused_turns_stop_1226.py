@@ -32,7 +32,7 @@ def test_a_planner_that_only_writes_refused_lines_stops_early(monkeypatch):
     sent = []
 
     async def run():
-        async with client("background", platform="windows", target_app="Notepad", capture="app") as (ws, s):
+        async with client("background", platform="windows") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             s.cfg.max_turns = 12
             await send(ws, "input.text.append", text="open Notepad and type hello")
@@ -61,7 +61,7 @@ def test_a_turn_that_runs_a_line_resets_the_count(monkeypatch):
     planner(monkeypatch, [refused, refused, ["click 10 10"]] + [refused] * 9, seen)
 
     async def run():
-        async with client("background", platform="windows", target_app="Notepad", capture="app") as (ws, s):
+        async with client("background", platform="windows") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             s.cfg.max_turns = 12
             await send(ws, "input.text.append", text="write a note in Notepad")

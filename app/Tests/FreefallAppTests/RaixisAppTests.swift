@@ -7,13 +7,18 @@ import Testing
 @testable import FreefallApp
 
 @MainActor
-private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-tests") -> (AppState, UserDefaults) {
+private func raixisTestState(
+    suite: String = "com.starixs.StarDive.raixis-app-tests",
+    edition: AppEdition = .official
+) -> (AppState, UserDefaults) {
     KeychainStore.service = suite
     AppState.keyPresence.clear()
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
-    store.set(RaixisAccount.providerName, forKey: "provider")
-    let state = AppState(store: store)
+    if edition == .official {
+        store.set(RaixisAccount.providerName, forKey: "provider")
+    }
+    let state = AppState(store: store, edition: edition)
     state.keyIsSaved = { _ in false }
     state.applyBrainSettings = {}
     return (state, store)
@@ -463,26 +468,24 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(!officialSettingsLabels.contains { $0.contains(tr("自有密钥 / 本地模型", "API key / Local model")) })
     #expect(!officialSettingsLabels.contains(tr("管理方舟密钥", "Manage Ark keys")))
 
-    // 2. A source build exposes the connection switcher without a marker.
+    // 2. A source build exposes BYOK / local providers directly without any Raixis sign-in entry.
     let ossStore = UserDefaults(suiteName: suite + ".oss")!
     ossStore.removePersistentDomain(forName: suite + ".oss")
     defer { ossStore.removePersistentDomain(forName: suite + ".oss") }
     ossStore.set("OpenRouter", forKey: "provider")
     ossStore.set("anthropic/claude-haiku-5.5", forKey: "model")
-    let state = AppState(store: ossStore)
+    let state = AppState(store: ossStore, edition: .openSource)
     state.keyIsSaved = { _ in false }
     state.raixisStatus = .signedOut
     state.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
     #expect(state.provider == "OpenRouter")
 
     let openLabels = await spoken(.agent, state).map(\.label)
-    let customLabel = tr("接入方式，自有密钥或本地模型", "Connection: API key or local model")
-    let raixisLabel = tr("接入方式，锐识账号（可选）", "Connection: Raixis account (optional)")
-    #expect(openLabels.contains(customLabel))
-    #expect(openLabels.contains(raixisLabel))
-    #expect(openLabels.firstIndex(of: customLabel)! < openLabels.firstIndex(of: raixisLabel)!)
+    #expect(!openLabels.contains(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis")))
+    #expect(!openLabels.contains(tr("接入方式，锐识账号（可选）", "Connection: Raixis account (optional)")))
+    #expect(!openLabels.contains(tr("接入方式，自有密钥或本地模型", "Connection: API key or local model")))
     #expect(openLabels.contains(tr("其他模型", "Configure manually")))
-    #expect(RaixisAccount.visibleProviders(edition: .openSource).last?.name == RaixisAccount.providerName)
+    #expect(!RaixisAccount.visibleProviders(edition: .openSource).contains { $0.name == RaixisAccount.providerName })
 }
 
 @MainActor
@@ -498,7 +501,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     store.set(false, forKey: "doubaoLive")
     store.set("gemini-live:gemini-live-1", forKey: "liveProvider")
 
-    let state = AppState(store: store)
+    let state = AppState(store: store, edition: .official)
     state.keyIsSaved = { _ in false }
     #expect(!state.doubaoLive)
     #expect(state.usesRaixis)
@@ -509,7 +512,6 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(!liveRecipients.contains("Google"))
 
     // Privacy captureNote and voice speech note must name Raixis, never Volcengine Ark or Doubao Seed.
-    state.captureMode = .screen
     let settings = SettingsView(state: state)
     #expect(settings.captureNote.contains(tr("星图锐识", "Raixis")))
     #expect(!settings.captureNote.contains("Volcengine Ark"))
@@ -628,20 +630,30 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
 @MainActor
 @Test func raixisJevLoginPreservesRealtimeAndWithholdsVendorKey() {
     let suite = "com.starixs.StarDive.raixis-jev"
-    let (state, store) = raixisTestState(suite: suite)
+    let (state, store) = raixisTestState(suite: suite, edition: .openSource)
     defer { store.removePersistentDomain(forName: suite) }
     state.provider = Doubao.name
     state.model = Doubao.model
     state.doubaoLive = true
     state.seedRealtime = true
     state.keyIsSaved = { _ in true }
+    var cliCalls = 0
     state.runRaixisCLI = { args, _, done in
+        cliCalls += 1
         let json = args.first == "logout" ? #"{"ok":true,"logged_out":true}"#
             : #"{"ok":true,"authenticated":true,"jev_available":true}"#
         done(0, Data(json.utf8), Data(), false)
         return {}
     }
+    // Regular open-source builds have jevGatewayEnabled == false and never invoke Raixis sign-in.
+    #expect(!state.jevGatewayEnabled)
     state.signInRaixis(forJev: true)
+    #expect(cliCalls == 0 && !state.usesHostedJev)
+
+    // Explicit test-gateway builds still allow hosted JEV sign-in and withhold the local vendor key.
+    state.jevGatewayEnabled = true
+    state.signInRaixis(forJev: true)
+    #expect(cliCalls == 1)
     #expect(state.usesSeedRealtime && state.usesHostedJev)
     #expect(state.brainEnvironment["FREEFALL_JEV_GATEWAY"] == "raixis")
     #expect(!state.keyAccountsForBrain.contains(BrainLaunch.jevKey))
@@ -839,7 +851,7 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
     store.removePersistentDomain(forName: suite)
     store.set(RaixisAccount.providerName, forKey: "provider")
     let mem = MemoryStore(directory: scratch)
-    let state = AppState(store: store, memory: mem)
+    let state = AppState(store: store, memory: mem, edition: .official)
     state.keyIsSaved = { _ in false }
     state.applyBrainSettings = {}
     state.onboarded = true
@@ -1112,7 +1124,6 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
         realtimeAvailable: true,
         stardiveAvailable: false
     ))
-    state.privateApp = "Notes"
     state.mode = .background
     state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
 
