@@ -452,14 +452,8 @@ class Config:
                 return env.rstrip("/")
         if vendor == "bailian":
             return f"https://{self.qwen_host()}/compatible-mode/v1"
-        if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-            return DEFAULT_BASE_URLS["ark"]
-        if (
-            vendor == "deepseek"
-            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
-            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
-        ):
-            return DEFAULT_BASE_URLS["deepseek"]
+        if vendor in ("ark", "deepseek") and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+            return DEFAULT_BASE_URLS[vendor]
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
         url = env or self.base_urls.get(vendor) or ""
         # The compatible planner trims the path itself. A final slash can be part of a query value.

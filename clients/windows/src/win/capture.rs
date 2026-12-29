@@ -1609,8 +1609,12 @@ impl Capture for WinCapture {
             .roi_frames
             .iter()
             .find(|(s, _, _)| *s == seq)
-            .ok_or("no_frame_mapping")?;
+            .ok_or("stale_target")?;
         super::clipboard::copy(image, rect)
+    }
+
+    fn copy_image(&mut self, png_base64: &str) -> Result<(), String> {
+        super::clipboard::copy_png_base64(png_base64)
     }
 
     fn record_sent_frame(&mut self, seq: u32) {

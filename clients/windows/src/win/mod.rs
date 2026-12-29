@@ -13,7 +13,6 @@ mod explorer;
 pub mod input;
 pub mod interrupt;
 pub mod jpeg;
-mod landing;
 mod launch;
 pub mod monitor;
 pub mod overlay;

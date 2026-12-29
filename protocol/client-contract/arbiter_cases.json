@@ -1,0 +1,160 @@
+{
+  "schema": 1,
+  "description": "Cross-platform InputArbiter & KillSwitch contract cases (double-Esc 1s kill_all, single-Esc busy interrupt, self-tagged immunity, and PointerTolerance sensitive/standard/assistive).",
+  "cases": [
+    {
+      "id": "ARB-01/double-esc-within-1s-idle-kills-all",
+      "rule": "R-TAKE-04",
+      "tolerance": "standard",
+      "events": [
+        { "kind": "escape", "t": 1.0, "busy": false, "ours": false },
+        { "kind": "escape", "t": 1.8, "busy": false, "ours": false }
+      ],
+      "expect_decisions": ["ignore", "kill_all"],
+      "expect_stopped": true
+    },
+    {
+      "id": "ARB-02/double-esc-exact-1s-boundary-and-post-kill-reset",
+      "rule": "R-TAKE-04",
+      "tolerance": "standard",
+      "events": [
+        { "kind": "escape", "t": 1.0, "busy": true, "ours": false },
+        { "kind": "escape", "t": 2.0, "busy": false, "ours": false },
+        { "kind": "escape", "t": 2.2, "busy": true, "ours": false }
+      ],
+      "expect_decisions": ["interrupt", "kill_all", "interrupt"],
+      "expect_stopped": true
+    },
+    {
+      "id": "ARB-03/double-esc-outside-1s-restarts-window",
+      "rule": "R-TAKE-04",
+      "tolerance": "standard",
+      "events": [
+        { "kind": "escape", "t": 0.0, "busy": false, "ours": false },
+        { "kind": "escape", "t": 1.05, "busy": false, "ours": false },
+        { "kind": "escape", "t": 1.95, "busy": false, "ours": false }
+      ],
+      "expect_decisions": ["ignore", "ignore", "kill_all"],
+      "expect_stopped": true
+    },
+    {
+      "id": "ARB-04/single-esc-interrupts-only-when-busy",
+      "rule": "R-TAKE-04",
+      "tolerance": "standard",
+      "events": [
+        { "kind": "escape", "t": 0.5, "busy": false, "ours": false },
+        { "kind": "escape", "t": 2.0, "busy": true, "ours": false }
+      ],
+      "expect_decisions": ["ignore", "interrupt"],
+      "expect_stopped": false
+    },
+    {
+      "id": "ARB-05/agent-tagged-events-never-interrupt-or-arm-esc",
+      "rule": "R-TAKE-02",
+      "tolerance": "sensitive",
+      "events": [
+        { "kind": "escape", "t": 1.0, "busy": true, "ours": true },
+        { "kind": "escape", "t": 1.3, "busy": false, "ours": false },
+        { "kind": "mouse_down", "t": 1.4, "x": 100, "y": 100, "busy": true, "ours": true },
+        { "kind": "key_down", "t": 1.5, "busy": true, "ours": true },
+        { "kind": "mouse_move", "t": 1.6, "x": 10, "y": 10, "busy": true, "ours": true },
+        { "kind": "mouse_move", "t": 1.65, "x": 80, "y": 80, "busy": true, "ours": true }
+      ],
+      "expect_decisions": ["ignore", "ignore", "ignore", "ignore", "ignore", "ignore"],
+      "expect_stopped": false
+    },
+    {
+      "id": "ARB-06/user-clicks-keys-scroll-and-releases",
+      "rule": "R-TAKE-02",
+      "tolerance": "assistive",
+      "events": [
+        { "kind": "key_down", "t": 1.0, "busy": false, "ours": false },
+        { "kind": "key_down", "t": 2.0, "busy": true, "ours": false },
+        { "kind": "key_up", "t": 2.1, "busy": true, "ours": false },
+        { "kind": "mouse_down", "t": 3.0, "x": 50, "y": 50, "busy": true, "ours": false },
+        { "kind": "mouse_up", "t": 3.1, "x": 50, "y": 50, "busy": true, "ours": false },
+        { "kind": "scroll", "t": 4.0, "x": 50, "y": 50, "busy": true, "ours": false }
+      ],
+      "expect_decisions": ["ignore", "interrupt", "ignore", "interrupt", "ignore", "interrupt"],
+      "expect_stopped": false
+    },
+    {
+      "id": "ARB-07/standard-pointer-tolerance-3-moves-in-025s",
+      "rule": "R-TAKE-03",
+      "tolerance": "standard",
+      "events": [
+        { "kind": "mouse_move", "t": 0.0, "x": 500, "y": 300, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.13, "x": 500, "y": 300, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.26, "x": 500, "y": 300, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.35, "x": 500, "y": 300, "busy": true, "ours": false }
+      ],
+      "expect_decisions": ["ignore", "ignore", "ignore", "interrupt"],
+      "expect_stopped": false
+    },
+    {
+      "id": "ARB-08/sensitive-pointer-tolerance-2-moves-in-025s",
+      "rule": "R-TAKE-03",
+      "tolerance": "sensitive",
+      "events": [
+        { "kind": "mouse_move", "t": 1.0, "x": 200, "y": 200, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 1.30, "x": 200, "y": 200, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 1.50, "x": 200, "y": 200, "busy": true, "ours": false }
+      ],
+      "expect_decisions": ["ignore", "ignore", "interrupt"],
+      "expect_stopped": false
+    },
+    {
+      "id": "ARB-09/assistive-pointer-tolerance-ignores-jitter-below-48pt",
+      "rule": "R-TAKE-03",
+      "tolerance": "assistive",
+      "events": [
+        { "kind": "mouse_move", "t": 0.0, "x": 100, "y": 100, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.10, "x": 115, "y": 100, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.20, "x": 130, "y": 100, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.30, "x": 140, "y": 100, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.40, "x": 147, "y": 100, "busy": true, "ours": false }
+      ],
+      "expect_decisions": ["ignore", "ignore", "ignore", "ignore", "ignore"],
+      "expect_stopped": false
+    },
+    {
+      "id": "ARB-10/assistive-pointer-tolerance-diagonal-travel-reaches-48pt",
+      "rule": "R-TAKE-03",
+      "tolerance": "assistive",
+      "events": [
+        { "kind": "mouse_move", "t": 0.0, "x": 0, "y": 0, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.10, "x": 200, "y": 0, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 2.0, "x": 10, "y": 20, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 2.15, "x": 25, "y": 40, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 2.40, "x": 40, "y": 60, "busy": true, "ours": false }
+      ],
+      "expect_decisions": ["ignore", "ignore", "ignore", "ignore", "interrupt"],
+      "expect_stopped": false
+    },
+    {
+      "id": "ARB-11/assistive-pointer-tolerance-slow-drift-outside-050s-window",
+      "rule": "R-TAKE-03",
+      "tolerance": "assistive",
+      "events": [
+        { "kind": "mouse_move", "t": 0.0, "x": 0, "y": 0, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.30, "x": 25, "y": 0, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.60, "x": 55, "y": 0, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.70, "x": 65, "y": 0, "busy": true, "ours": false }
+      ],
+      "expect_decisions": ["ignore", "ignore", "ignore", "ignore"],
+      "expect_stopped": false
+    },
+    {
+      "id": "ARB-12/assistive-unpositioned-move-uses-050s-window",
+      "rule": "R-TAKE-03",
+      "tolerance": "assistive",
+      "events": [
+        { "kind": "mouse_move", "t": 0.0, "x": null, "y": null, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.20, "x": null, "y": null, "busy": true, "ours": false },
+        { "kind": "mouse_move", "t": 0.40, "x": null, "y": null, "busy": true, "ours": false }
+      ],
+      "expect_decisions": ["ignore", "ignore", "interrupt"],
+      "expect_stopped": false
+    }
+  ]
+}

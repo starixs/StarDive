@@ -88,7 +88,6 @@ pub fn main() -> i32 {
             return 2;
         }
     };
-    let island = args.first().is_some_and(|arg| arg == "--island-task");
     let request_background = args.first().is_some_and(|arg| arg == "--desktop-background");
     if args
         .first()
@@ -97,7 +96,7 @@ pub fn main() -> i32 {
         eprintln!("未授权命令行前台操作，请从小岛输入指令。");
         return 2;
     }
-    if island || request_background {
+    if request_background {
         args.remove(0);
     }
     if runner::local_help(&args, "stardive-windows", "Windows", None) {
@@ -111,18 +110,7 @@ pub fn main() -> i32 {
             return 2;
         }
     };
-    let structured = desktop_launch(&a)
-        && !a.fake
-        && (a.text.is_some() || island)
-        && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1");
-    if island {
-        let bound = std::env::var("STARDIVE_DISPLAY").is_ok_and(|v| !v.trim().is_empty());
-        let stream = std::io::stdin();
-        if !island_task(&mut a, structured, bound, stream.lock()) {
-            eprintln!("小岛任务无效或已停止。");
-            return 2;
-        }
-    } else if request_background {
+    if request_background {
         if !desktop_candidate(&a, desktop_launch(&a)) {
             eprintln!("未授权本次全屏后台操作。");
             return 2;
@@ -130,9 +118,7 @@ pub fn main() -> i32 {
         a.mode = freefall_client_core::protocol::Mode::Background;
     }
     let print = |line: String| {
-        if !structured {
-            println!("{line}");
-        }
+        println!("{line}");
     };
     let result = if a.fake {
         // --fake never starts a brain: it is the Start menu entry's check
@@ -142,16 +128,6 @@ pub fn main() -> i32 {
     } else {
         run_real(&a, print)
     };
-    if structured && let Err(e) = &result {
-        let reason = if e.starts_with("monitor:") {
-            "monitor"
-        } else if e.starts_with("capture:") || e.contains("(initial capture,") || e == "desktop capture refused" {
-            "capture"
-        } else {
-            "connection"
-        };
-        println!("SD error {reason}");
-    }
     runner::exit_code(result)
 }
 
@@ -161,30 +137,6 @@ fn desktop_candidate(a: &Args, owned: bool) -> bool {
 
 fn desktop_ready(a: &Args, owned: bool) -> bool {
     owned && !a.fake && a.yes && a.stay == 0
-}
-
-/// Read a single submission from the launcher's private pipe. Leave it open
-/// for emergency stop. No task text or mode upgrade via command-line flags.
-fn island_task(a: &mut Args, owned: bool, bound: bool, input: impl std::io::BufRead) -> bool {
-    use freefall_client_core::protocol::Mode;
-    use std::io::BufRead;
-    if !desktop_ready(a, owned) || a.text.is_some() || !bound || a.seconds != 150 {
-        return false;
-    }
-    let mut line = String::new();
-    if input.take(8192).read_line(&mut line).is_err() {
-        return false;
-    }
-    let Some((mode, text)) = line.strip_suffix('\n').and_then(|s| s.split_once('\t')) else {
-        return false;
-    };
-    let Some(mode) = Mode::parse(mode) else { return false };
-    if text.trim().is_empty() || text.chars().count() > 2000 || text.chars().any(char::is_control) {
-        return false;
-    }
-    a.mode = mode;
-    a.text = Some(text.trim().to_owned());
-    true
 }
 
 fn desktop_launch(a: &Args) -> bool {
@@ -288,18 +240,11 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
             let _ = tx.send(());
         });
     }
-    let structured = desktop_launch(a) && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1");
     let hooks = RunHooks {
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || {
-            let (mut events, lost) = monitor.drain_with_status();
-            if structured && lost {
-                println!("SD stop monitor");
-            }
+            let (mut events, _lost) = monitor.drain_with_status();
             if rx.try_recv().is_ok() {
-                if structured {
-                    println!("SD stop pipe");
-                }
                 events.extend(hooks::hooks_lost(0.0));
             }
             events
@@ -351,55 +296,6 @@ mod tests {
         let b = win::backends(true).unwrap();
         assert!(b.input.screen_background());
         assert!(!b.capture.displays().is_empty());
-    }
-
-    #[test]
-    fn island_only_accepts_one_bound_submission_from_an_owned_pipe() {
-        let args = ["--yes", "--seconds", "150"].map(str::to_string);
-        let a = runner::parse_args(&args).unwrap();
-        let input = "drive\t查看样例\n".as_bytes();
-        assert!(!island_task(&mut a.clone(), false, true, input));
-        assert!(!island_task(&mut a.clone(), true, false, input));
-        for mut invalid in [
-            Args {
-                text: Some("prefilled".into()),
-                ..a.clone()
-            },
-            Args { stay: 1, ..a.clone() },
-            Args {
-                fake: true,
-                ..a.clone()
-            },
-            Args {
-                yes: false,
-                ..a.clone()
-            },
-            Args {
-                seconds: 300,
-                ..a.clone()
-            },
-        ] {
-            assert!(!island_task(&mut invalid, true, true, input));
-        }
-        for bad in [
-            "",
-            "drive\t\n",
-            "drive\tincomplete",
-            "other\tcommand\n",
-            "drive\tx\0y\n",
-        ] {
-            assert!(!island_task(&mut a.clone(), true, true, bad.as_bytes()));
-        }
-        for mode in ["drive", "background"] {
-            let mut task = a.clone();
-            let line = format!("{mode}\t查看样例\n");
-            assert!(island_task(&mut task, true, true, line.as_bytes()));
-            assert_eq!(task.mode.as_str(), mode);
-            assert_eq!(task.text.as_deref(), Some("查看样例"));
-        }
-        for rejected in ["dry-run\t查看样例\n", "guide\t查看样例\n"] {
-            assert!(!island_task(&mut a.clone(), true, true, rejected.as_bytes()));
-        }
     }
 
     #[test]

@@ -5,14 +5,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from hashlib import sha256
-import os
 from typing import Any
 
 import httpx
 
 from ..commands import NORM1000
 from ..config import Config
-from ._http import WINDOWS_PLANNER_TIMEOUT, sse_json
+from ._http import PLANNER_TIMEOUT, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .openai_responses import inputs
 
@@ -149,11 +148,11 @@ class ArkProvider:
             for item in (payload.get("input") or [])
         )
         route = "asr" if transcript or audio_input else "assessment" if buffered is not None else "model"
-        windows_planner = vendor == "raixis" and route == "model" and os.getenv("STARDIVE_DESKTOP_UI") == "1"
+        raixis_planner = vendor == "raixis" and route == "model"
         stream_fn = sse or sse_json
         extra_kwargs: dict[str, Any] = {}
-        if windows_planner and getattr(stream_fn, "func", stream_fn) is sse_json:
-            extra_kwargs["timeout"] = WINDOWS_PLANNER_TIMEOUT
+        if raixis_planner and getattr(stream_fn, "func", stream_fn) is sse_json:
+            extra_kwargs["timeout"] = PLANNER_TIMEOUT
         events = stream_fn(
             f"{self.base_url}/responses",
             headers=headers,
@@ -247,7 +246,7 @@ class ArkProvider:
                         # Reuse the planner's existing one-retry budget only for
                         # explicit numerical server failures before any output.
                         # A stream code is not the gateway's HTTP status.
-                        if windows_planner:
+                        if raixis_planner:
                             source = event.get("response") if kind == "response.failed" else event
                             if isinstance(source, dict):
                                 detail = source.get("error", source)
@@ -262,7 +261,7 @@ class ArkProvider:
                 # EOF after only progress events is a dropped Responses stream.
                 # The normal planner may replan once. Explicit refusals,
                 # incomplete results and all partial output remain terminal.
-                if windows_planner and not first and only_progress:
+                if raixis_planner and not first and only_progress:
                     reason = "unexpected_eof"
         except (GeneratorExit, asyncio.CancelledError) as exc:
             reason = "closed" if isinstance(exc, GeneratorExit) else "cancelled"
@@ -275,7 +274,7 @@ class ArkProvider:
             raise ProviderError(f"{error_prefix} returned invalid text", vendor=vendor) from None
         except httpx.HTTPError as exc:
             reason = "timeout" if isinstance(exc, httpx.TimeoutException) else "transport"
-            if windows_planner and isinstance(exc, httpx.TimeoutException):
+            if raixis_planner and isinstance(exc, httpx.TimeoutException):
                 timed_out = True
             else:
                 raise ProviderError(f"{error_prefix} transport failed", vendor=vendor) from None

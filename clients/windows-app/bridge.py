@@ -472,13 +472,6 @@ def live_route(speech, profile):
     return "Raixis-Live"
 
 
-def text_live_provider(provider, mode, profile):
-    """Route typed commands through hosted Qwen Live when the verified account supports it."""
-    if provider == "raixis" and mode in ("drive", "background") and profile and profile.get("qwenRealtime") is True:
-        return RAIXIS_QWEN_LIVE
-    return None
-
-
 def key_path(provider):
     if provider not in DIRECT and provider != "seed":
         raise Failure("未知密钥类型。")
@@ -704,12 +697,6 @@ def key_settings(req):
         raise Failure("无法更新本机加密密钥，请检查 Windows 用户权限。") from None
 
 
-def task_base_url(provider, req):
-    if provider == "raixis" or is_official_build():
-        return None
-    return check_custom_base_url(provider, req.get("baseUrl"))
-
-
 def task_service(provider, req):
     """Select the disclosed task destination. No key comes from the task request."""
     if provider == "raixis":
@@ -803,117 +790,6 @@ def problem(message, provider="raixis"):
     if "402" in message or "积分" in message:
         return "请检查锐识积分余额。"
     return "模型请求未完成，请检查网络和服务状态。"
-
-
-REFUSAL_DETAILS = {
-    "hit": "点击位置在共享范围外，或被其他窗口遮挡。已停止，请核对目标。",
-    "landing": "实际光标偏离目标，已阻止按下。请核对已执行的步骤。",
-    "changed": "落点处的窗口已变化，已阻止按下。请核对已执行的步骤。",
-    "keys": "目标未取得前台焦点，按键未发送。",
-    "typing": "输入时窗口发生切换，已停止。请检查已输入的内容。",
-    "interrupted": "检测到接管或窗口变化，已停止操作。",
-    "element_disabled": "目标控件当前不可用，已停止操作。",
-}
-
-
-def live_problem(code, message, refusal=None):
-    """The desktop may refuse an action after a valid response from the gateway."""
-    if code == "audio" and message in ("本机处理积压，已停止通话。", "本地语音过滤异常，已停止通话。"):
-        return message
-    if refusal in REFUSAL_DETAILS:
-        return REFUSAL_DETAILS[refusal]
-    if refusal in ("no_frame_mapping", "stale_target", "frame_changed"):
-        return "画面已变化，未执行该步。请核对当前画面，已执行的步骤不会自动撤销。"
-    if refusal == "ambiguous_app":
-        return "找到多个目标窗口，未能确定应打开哪一个。"
-    if refusal == "open_not_found":
-        return "在已安装的应用中找不到指定名称，未打开目标。"
-    if refusal == "unsupported_app":
-        return "Windows 启动器不支持这个目标，未执行打开操作。"
-    if refusal == "open_failed":
-        return "Windows 未能启动目标应用。"
-    if refusal == "open_needs_location":
-        return "未能定位目标应用的窗口，没有发送输入。"
-    if refusal in (
-        "off_target_app",
-        "off_target_window",
-        "no_target_app",
-        "app_not_foreground_on_display",
-        "focus_unverified",
-    ):
-        return "目标窗口未在所选范围内或不在前台，该步已停止。"
-    if refusal:
-        return "本机未能执行这一步，请核对目标窗口及操作权限。"
-    if message.startswith("Model call failed"):
-        if "Raixis model stream failed" in message or "did not return a complete response" in message:
-            return "模型响应中断，请核对已执行的步骤。"
-        if "transport failed" in message:
-            return "模型连接中断，请核对网络和当前画面。"
-    if message.startswith("Waiting for a fresh screen"):
-        return "尚未收到新画面，请核对共享窗口后再说。"
-    if message.startswith("Doubao Live skipped a long recording"):
-        return "语音过长，请分成短句。"
-    if "Raixis HTTP" in message or "upstream HTTP" in message or "积分" in message:
-        status = re.search(r"Raixis HTTP (\d{3})", message)
-        if status and status[1] not in ("401", "402", "502"):
-            return f"锐识网关请求失败（HTTP {status[1]}）。"
-        return problem(message)
-    if code == "voice_task" and message in (
-        "当前任务还在进行，请说明要补充还是改做其他任务。",
-        "上一步的操作结果还不确定，请先确认画面。",
-        "当前任务已变化，请重新说明需求。",
-    ):
-        return message
-    if code == "max_turns":
-        return max_turns_notice(message)
-    return {
-        "voice_task": "本次语音指令未提交，请核对当前任务。",
-        "instant": "快捷操作未得到执行确认，请核对目标窗口。",
-        "stopped": "本轮操作已停止，请核对已执行的步骤。",
-        "unverified": "未能确认任务完成，请核对当前画面。",
-        "max_turns": "已达到操作步骤上限，请核对当前画面。",
-        "stuck": "未观察到任务进展，已停止。",
-        "timeout": "本轮等待超时，请核对当前结果。",
-        "audio": "本句语音处理未完成，请稍后重试。",
-        "provider": "模型服务未返回有效结果。",
-        "agent_acting": "另一个任务正在操作电脑，本次指令未执行。",
-        "acting_lock": "无法取得本机操作锁，本次指令未执行。",
-        "error": "任务执行出错，请核对已执行的步骤。",
-    }.get(code, "本句处理未完成，无法确定失败原因。")
-
-
-def first_key_refused(phases):
-    # Only a rejected *first* key batch is safe to re-plan. Never replay an
-    # accepted action, a click, an uncertain submission or a stopped session.
-    inputs = [
-        p
-        for p in phases
-        if p in ("press", "click", "type", "scroll", "move", "drag", "step") or p.startswith(("refused_", "ack_"))
-    ]
-    return (
-        inputs == ["press", "refused_off_target_window"]
-        and phases.count("refused") == 1
-        and phases[-1:] == ["task_stopped"]
-        and not set(phases).intersection({"accepted", "manual", "pipe", "escape", "monitor", "approved", "denied"})
-    )
-
-
-def task_args(mode, app, text, *, island=False):
-    if mode not in MODES or not text.strip() or len(text) > 2000 or "\0" in text:
-        raise Failure("请检查操作模式和指令。")
-    if app:
-        raise Failure("仅支持共享一个屏幕，请重新选择共享范围。")
-    if island and any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
-        raise Failure("请使用单行指令。")
-    if not island and mode == "drive":
-        raise Failure("请从小岛提交前台指令。")
-    args = []
-    if island:
-        args.append("--island-task")
-    elif mode == "background":
-        args.append("--desktop-background")
-    cli_mode = "drive" if (island or mode == "background") else mode
-    return args + ["--mode", cli_mode, "--seconds", "150", "--yes"] + ([] if island else ["--text", text])
 
 
 def scope(req):
@@ -1024,96 +900,6 @@ def verified(probe, provider="raixis", *, spec=None, base_url=None):
         and "connected, no screen sent" in probe
         and [line for line in probe.splitlines() if line.startswith("hosted services")] == [expected]
     )
-
-
-REASONS = {
-    "escape": "已连续按两次 Esc 停止。",
-    "monitor": "键鼠安全监控不可用，已停止控制。",
-    "pipe": "控制通道已断开，已停止控制。",
-    "timeout": "任务超时，操作结果待核对。",
-    "denied": "未授权本次共享，未发送画面。",
-    "declined": "本次操作选择了否，已停止。",
-    "approval_timeout": "操作确认已超时，该步未执行。请先核对当前结果。",
-    "approval_error": "无法读取确认结果，该步未执行。",
-    "approval_stale": "确认后无法核实原目标，已停止，不会自动重试。请核对已执行的步骤。",
-    "capture": "无法继续捕获所选范围，请检查窗口、显示器和权限。",
-    "target": "目标应用已变化，请重新选择。",
-    "connection": "本机执行连接中断，操作结果待核对。",
-    "task_stopped": "规划器停止了任务，操作结果待核对。",
-    "unverified": "未能从新画面确认结果，请先核对，避免重复执行。",
-    "stuck": "画面没有预期变化，已停止重试。",
-    "max_turns": "已达到操作步数上限，请核对结果。",
-    "refused": "操作被拒绝，未确认最终效果。",
-}
-
-MAX_TURNS_RE = re.compile(r"\bStopped after (\d+) turns?\b(?:\s*\(extended (\d+)\))?", re.I)
-
-
-def max_turns_notice(message):
-    match = MAX_TURNS_RE.search(message or "")
-    if not match:
-        return REASONS["max_turns"]
-    turns = int(match.group(1))
-    extended = int(match.group(2)) if match.group(2) else 0
-    if extended > 0:
-        return f"已执行 {turns} 步（已自动延长 {extended} 步），仍未完成，请核对当前画面。"
-    return f"已执行 {turns} 步，达到当前步数上限，请核对当前画面。"
-
-
-def terminal(output, code):
-    # Only the native client's machine channel is read. Never parse say/log/stderr.
-    lines = output.splitlines()
-    states = [s[12:] for s in lines if s.startswith("SD terminal ")]
-    if "SD stop monitor" in lines:
-        return "monitor"
-    if "SD stop pipe" in lines:
-        return "pipe"
-    if not states and code:
-        return next(
-            (s[9:] for s in lines if s in ("SD error capture", "SD error monitor", "SD error target")), "connection"
-        )
-    if len(states) != 1:
-        return "connection"
-    state = states[0]
-    if state != "done":
-        return state if state in REASONS else "connection"
-    if code or lines.count("SD verified") != 1:
-        return "connection"
-    results = [s for s in lines if s in ("SD accepted", "SD refused")]
-    return "refused" if results and results[-1] == "SD refused" else "done"
-
-
-def _clean_options(raw):
-    if not isinstance(raw, list):
-        return []
-    out = []
-    seen = set()
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        cleaned = " ".join(item.split()).strip()
-        if not cleaned or len(cleaned) > 64:
-            continue
-        key = cleaned.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(cleaned)
-        if len(out) >= 4:
-            break
-    return out
-
-
-def local_model(req):
-    from freefall.audio import windows_asr as asr
-
-    spec = req.get("asrModel", asr.DEFAULT)
-    if spec != asr.DEFAULT:
-        if spec not in (asr.SMALL, asr.LARGE):
-            raise Failure("请选择支持的本机语音模型。")
-        if not asr.installed(spec):
-            raise Failure("请先在「模型与语音 → 语音」下载所选千问模型。")
-    return spec
 
 
 def run(req, extra=b""):
@@ -1467,37 +1253,6 @@ def _history_transaction(action, new=None):
             if storage.read_existing(file) == raw:
                 file.unlink()
         return items
-
-
-def record_history_entry(req, *, status, result, started):
-    import uuid
-
-    from freefall.redact import redact
-
-    title = redact(str(req.get("text") or "").strip())[:200]
-    if not title:
-        return
-    entry = dict(
-        id=uuid.uuid4().hex,
-        title=title,
-        status=status,
-        mode=str(req.get("mode") or "drive"),
-        provider=str(req.get("provider") or "raixis"),
-        scope=str(req.get("label") or req.get("scope") or ""),
-        result=redact(str(result or "").strip())[:600],
-        startedAt=int(started * 1000),
-        durationMs=max(0, int((time.time() - started) * 1000)),
-    )
-    try:
-        _history_transaction("append", entry)
-    except (OSError, ValueError, RecursionError):
-        # This bridge exits after each task. Preserve only the delta for retry.
-        try:
-            _stage_history(entry)
-        except (OSError, ValueError):
-            emit("status", text="任务记录未保存，请检查存储权限。")
-        else:
-            emit("status", text="任务记录已暂存，恢复访问后请刷新任务记录。")
 
 
 def handle_history(req):
@@ -2190,28 +1945,6 @@ def _delete_voice_profile(*, mic_uid=None):
     _voice_profile_store(mic_uid=mic_uid).delete()
     cleanup_legacy_windows_profiles()
     return _voice_profile_status(mic_uid=mic_uid)
-
-
-def filter_voice_pcm(pcm: bytes, *, mic_uid=None) -> bytes:
-    """Filter single-shot 24 kHz PCM16 audio with strict FireRedVAD + optional ERes2NetV2 owner check."""
-    from freefall.audio import speaker_embedding as speaker
-    from freefall.audio.speaker_profile import SpeakerProfileError, WindowsVoiceFilter
-
-    store = _voice_profile_store(mic_uid=mic_uid)
-    try:
-        profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
-    except SpeakerProfileError:
-        raise Failure("本机声纹无法读取，请前往「设置 → 语音」删除并重新录制。") from None
-    encoder = None
-    if profile is not None and profile.enabled:
-        root = speaker.default_speaker_models_root()
-        if not speaker.models_ready(root):
-            raise Failure("本机个人声纹模型未就绪，请前往「设置 → 语音」修复或关闭个人声纹。")
-        encoder = speaker.SpeakerEncoder(root)
-    try:
-        return WindowsVoiceFilter(profile=profile, encoder=encoder).process(pcm)
-    except SpeakerProfileError as exc:
-        raise Failure(str(exc)) from None
 
 
 def speech_language(req):

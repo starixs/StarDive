@@ -42,11 +42,20 @@ summary digest used for matching.
 
 ## Scope
 
+- Speed reports declaring `--scenario all` must contain all five scenarios.
+  A named selection must contain exactly that scenario. Older speed reports
+  without a selection still use the groups present in the file. Endpoint
+  replay runs the full audio suite regardless of `--scenario`. Missing or
+  extra groups fail both export and matching before counts are combined.
 - For speed, success uses the fixture result. For endpoint-only runs it
   means a detected end without an early cut. Live uses the verified outcome.
   Click uses the final trial verdict. A recorded first-hit time must
   be finite and nonnegative, including in older click-v1 reports.
   Zero counts as a sample. A missing time does not.
+- For click-v1 reports with a declared run count, every provider must
+  cover the same cases once per repeat. Recounting the remaining rows
+  after losing a case from one provider cannot restore a complete report.
+  Older files without a run count still use the recorded trial totals.
 - Click-v1 timing is checked separately for each provider. A provider
   without a passed position check contributes no times. All its trials
   still count toward success and failure totals. Invalid or inconsistent

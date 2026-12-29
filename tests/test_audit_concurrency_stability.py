@@ -109,7 +109,7 @@ def test_p2_live_start_loads_audio_gate_off_event_loop(tmp_path, monkeypatch):
             gate.detector = SimpleNamespace(backend="firered")
             return gate
 
-        monkeypatch.setattr(s, "_make_macos_audio_gate", fake_make_gate)
+        monkeypatch.setattr(s, "_make_live_audio_gate", fake_make_gate)
         monkeypatch.setattr("freefall.server.session._mac_speaker_encoder", lambda _store, *, mic_uid=None: None)
 
         class _StubAgent:
@@ -436,30 +436,11 @@ def test_p7_duplex_reset_draining_disconnect_probe_and_bg_tasks():
     asyncio.run(run())
 
 
-def test_p8_desktop_memory_and_stardive_runtime_off_thread_and_flush_on_error():
-    """[P-8] _record_desktop_memory runs off-thread; StarDiveRuntime.run_episode offloads finish_turn and flushes on error."""
+def test_p8_stardive_runtime_off_thread_and_flush_on_error():
+    """[P-8] StarDiveRuntime.run_episode offloads finish_turn and flushes on error."""
 
     async def run():
         main_tid = threading.get_ident()
-        mem_threads: list[int] = []
-
-        class _FakeDesktopMemory:
-            def __init__(self):
-                self.items: list[str] = []
-
-            def record(self, title: str) -> None:
-                mem_threads.append(threading.get_ident())
-                self.items.append(title)
-
-            def context(self) -> str:
-                return "tasks: " + ",".join(self.items)
-
-        s = Session(Config(stt="none", provider="fake:scripted", decider="local"), _FakeWS())
-        s.desktop_memory = _FakeDesktopMemory()
-        await s._record_desktop_memory("打开日历")
-        assert mem_threads and mem_threads[0] != main_tid
-        assert s.memory == "tasks: 打开日历"
-        await s.close()
 
         # StarDiveRuntime: finish_turn off-thread + flush_writes guaranteed on exception.
         finish_threads: list[int] = []
