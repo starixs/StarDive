@@ -190,7 +190,7 @@ $Locked = @("--require-hashes", "--only-binary", ":all:", "--index-url", "https:
 & $Pip @Common @Locked
 if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels into the build venv" }
 # The venv holds the same locked set: every dependency's own requirements are met.
-& $Pip -I -m pip check
+& $Pip -I -m pip check --no-cache-dir
 if ($LASTEXITCODE -ne 0) { throw "the locked wheels do not satisfy each other's requirements" }
 $Report = Join-Path $Out "pip-report.json"
 & $Pip @Common @Locked --target $SitePackages --report $Report

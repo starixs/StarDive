@@ -79,12 +79,11 @@ impl Private {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut private, None)?;
             let security = Self(LocalAllocation(private.0));
             let name = HSTRING::from(dir.as_os_str());
-            if !exists(dir, true)? {
-                if let Err(e) = CreateDirectoryW(&name, Some(&security.attributes())) {
-                    if !exists(dir, true)? {
-                        return Err(e.into());
-                    }
-                }
+            if !exists(dir, true)?
+                && let Err(e) = CreateDirectoryW(&name, Some(&security.attributes()))
+                && !exists(dir, true)?
+            {
+                return Err(e.into());
             }
             let mut owner = PSID::default();
             let mut acl = std::ptr::null_mut();

@@ -39,6 +39,15 @@ def test_default_on_and_explicit_off_survives_empty_store(store):
     assert wm.Memory("ark").enabled
 
 
+def test_each_update_merges_intervening_writes(store):
+    other = wm.Memory("ark")
+    for color in ("red", "blue"):
+        other.update(dict(action="add", text=color))
+        result = store.update(dict(action="add", text="use " + color))
+        assert result["preferences"][:2] == ["use " + color, color]
+    assert wm.Memory("ark").preferences == ["use blue", "blue", "use red", "red"]
+
+
 def test_local_memory_policy(store):
     for title in ("记住我的密码是测试", "API key here", "请记住：sk-synthetic-only", "口令"):
         store.record(title)
