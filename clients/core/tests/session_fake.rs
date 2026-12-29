@@ -132,6 +132,30 @@ fn button(title: &str, rect: [i64; 4], enabled: bool) -> AxNode {
 }
 
 #[test]
+fn windows_click_receipt_uses_the_pixel_containing_the_mapped_point() {
+    for (line, point, planned) in [
+        ("click 10 20", ["10", "20"], "mouse_move 10.5 20.5"),
+        ("double 1279 799", ["1279", "799"], "mouse_move 1279.5 799.5"),
+    ] {
+        let (mut c, mut brain, h) = session(Mode::Drive);
+        c.cfg.platform = Some("windows".into());
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect(ev::FRAME_META);
+        let results = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": line, "frame_seq": 1}]),
+        );
+        assert_eq!(results[0]["ok"], true, "{results:?}");
+        assert_eq!(h.posted.borrow()[0].1.to_string(), planned);
+        let observed = &results[0]["observed"];
+        assert_eq!(observed["screen_x"], point[0]);
+        assert_eq!(observed["screen_y"], point[1]);
+    }
+}
+
+#[test]
 fn frames_say_they_were_captured_after_the_inputs_before_them() {
     // The brain's settle counts a frame captured after a command's `at` as
     // showing that command, even when the frame beats the acknowledgement.
@@ -183,7 +207,7 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
     assert_eq!(results[1]["error"], "no_frame_mapping");
 
     let results = send(json!({"cmds": [
-        {"cmd_id": "legacy", "line": "click 10 20", "seq": 1},
+        {"cmd_id": "legacy_2", "line": "click 10 20", "seq": 1},
         {"cmd_id": "missing", "line": "click 10 20"}
     ]}));
     assert_eq!(results[0]["ok"], true);
@@ -487,11 +511,7 @@ fn session_create_carries_the_platform() {
         let (client_end, brain_end) = mem_pair();
         let mut b = Brain(brain_end);
         b.say("session.created", json!({"session": "s_2", "brain": "freefall/0.2"}));
-        let mut c = Client::new(
-            ClientConfig::new("freefall-test/0.1"),
-            client_end,
-            fakes::backends().0,
-        );
+        let mut c = Client::new(ClientConfig::new("freefall-test/0.1"), client_end, fakes::backends().0);
         c.start(Duration::from_secs(1)).unwrap();
         (c, b)
     };
@@ -634,9 +654,12 @@ fn bare_mouse_release_without_a_report_needs_a_successful_hold_in_this_session()
     for generic in [false, true] {
         let (mut c, mut brain, h) = drive_session_with(|input| Box::new(NoNamedButtons(input, generic)));
         for button in ["left", "middle", "right"] {
-            let down = cmd("down", &format!("hold mouse {button}"));
+            let down = cmd(&format!("down_{button}"), &format!("hold mouse {button}"));
             command(&mut brain, &mut c, json!([down]));
-            let up = json!([cmd("up", "release mouse"), cmd("again", "release mouse")]);
+            let up = json!([
+                cmd(&format!("up_{button}"), "release mouse"),
+                cmd(&format!("again_{button}"), "release mouse")
+            ]);
             let r = command(&mut brain, &mut c, up);
             assert_eq!(r[0]["observed"]["via"], "hid-events");
             assert_eq!(r[1]["observed"]["via"], "noop");
@@ -1010,7 +1033,8 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     assert_eq!(refused[1]["error"], json!("bad_command: interrupted by the user"));
 
     // The brain ends the task: nothing is sent back, and Shift comes up.
-    brain.say("computer.commands", batch);
+    let batch2 = json!({"cmds": [cmd("c4", "hold shift"), cmd("c5", "wait 60"), cmd("c6", "press a")]});
+    brain.say("computer.commands", batch2);
     c.pump(T).unwrap();
     brain.expect("computer.command.results");
     brain.say("computer.label.updated", json!({"label": "Paused"}));
@@ -1614,4 +1638,157 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
     brain.0.send_text(fresh_ink.to_string()).unwrap();
     c.pump(std::time::Duration::from_millis(50)).unwrap();
     assert_eq!(*drawn.borrow(), vec!["rect".to_string()]);
+}
+
+#[test]
+fn fullscreen_drive_syncs_real_pointer_in_client_state_and_audio_end() {
+    let (mut c, mut brain, h) = session(Mode::Drive);
+    *h.pointer.borrow_mut() = Some(Point { x: 420.0, y: 315.0 });
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let st = brain.expect("client.state");
+    assert_eq!(st["pointer"], json!({"x": 420.0, "y": 315.0}));
+    assert_eq!(st["frontmost_app"], Value::Null);
+
+    // Unchanged pointer within 1 s does not spam duplicate client.state.
+    c.sync_state().unwrap();
+    assert!(brain.idle());
+
+    // Moving the pointer immediately publishes the updated coordinate.
+    *h.pointer.borrow_mut() = Some(Point { x: 640.0, y: 500.0 });
+    c.sync_state().unwrap();
+    let st2 = brain.expect("client.state");
+    assert_eq!(st2["pointer"], json!({"x": 640.0, "y": 500.0}));
+
+    // Standalone ASR (`transcribe_only`) must NEVER attach `pointer` (schema `maxProperties: 1`),
+    // while `send_text` (`input.text.append`) carries the shared-display-filtered `pointer`
+    // and suppresses off-display / negative-subpixel-rounded cursors.
+    c.request_transcript("sensevoice:small".into()).unwrap();
+    let audio_end = brain.expect("input.audio.end");
+    assert_eq!(audio_end, json!({"transcribe_only": "sensevoice:small"}));
+
+    c.send_text("click here").unwrap();
+    let text_in = brain.expect("input.text.append");
+    assert_eq!(text_in["pointer"], json!({"x": 640.0, "y": 500.0}));
+
+    // Sub-pixel negative coordinate on left-adjacent unshared display (-0.4 rounds to 0.0)
+    // must still be suppressed as off-display.
+    *h.pointer.borrow_mut() = Some(Point { x: -0.4, y: 200.0 });
+    c.send_text("off display").unwrap();
+    let text_off = brain.expect("input.text.append");
+    assert!(text_off.get("pointer").is_none());
+}
+
+#[test]
+fn draw_visible_capability_matches_overlay_visibility_and_scope() {
+    struct DrawCapOverlay;
+    impl freefall_client_core::backend::Overlay for DrawCapOverlay {
+        fn supports_draw(&self) -> bool {
+            true
+        }
+        fn supports_norm1000(&self) -> bool {
+            true
+        }
+        fn draw(&mut self, _ink: &InkDraw, _region: [f64; 4], _frame: Option<[u32; 2]>) {}
+        fn clear(&mut self) {}
+    }
+
+    let make = |draw_visible: bool| -> Vec<String> {
+        let (a, b) = mem_pair();
+        let (mut back, _) = fakes::backends();
+        back.overlay = Some(Box::new(DrawCapOverlay));
+        let mut cfg = ClientConfig::new("stardive-windows/0.2");
+        cfg.mode = Mode::Drive;
+        cfg.draw_visible = draw_visible;
+        cfg.scope = CaptureScope::FullScreen { display: 1 };
+        let mut c = Client::new(cfg, a, back);
+        let mut brain = Brain(b);
+        brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+        c.start(T).unwrap();
+        let created = brain.expect("session.create");
+        created["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+
+    assert!(make(true).iter().any(|c| c == "draw.visible"));
+    assert!(!make(false).iter().any(|c| c == "draw.visible"));
+}
+
+#[test]
+fn element_table_propagates_help_ancestor_and_layer() {
+    use freefall_client_core::privacy::{AxNode, element_table};
+
+    let btn = AxNode {
+        role: "button".into(),
+        title: Some("Save".into()),
+        help: Some("Save current file".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [40, 50, 80, 30],
+        ..Default::default()
+    };
+    let menu_item = AxNode {
+        role: "menuitem".into(),
+        title: Some("Export PDF".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [100, 120, 120, 24],
+        ..Default::default()
+    };
+    let menu = AxNode {
+        role: "group".into(),
+        title: Some("File Menu".into()),
+        layer: Some("menu".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [90, 100, 160, 80],
+        children: vec![menu_item],
+        ..Default::default()
+    };
+    let unnamed_btn = AxNode {
+        role: "button".into(),
+        enabled: true,
+        owner: Some(APP),
+        rect: [120, 20, 32, 32],
+        ..Default::default()
+    };
+    let toolbar = AxNode {
+        role: "group".into(),
+        title: Some("Main Toolbar".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [0, 0, 400, 80],
+        children: vec![btn, unnamed_btn],
+        ..Default::default()
+    };
+    let root = AxNode {
+        role: "window".into(),
+        title: Some("Editor".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [0, 0, 400, 300],
+        children: vec![toolbar, menu],
+        ..Default::default()
+    };
+
+    let (table, _) = element_table(&[root], APP, [400, 300]);
+    // Layer controls ("menu") sort before background controls so >150 truncation never drops them.
+    assert_eq!(table[0].title.as_deref(), Some("Export PDF"));
+    assert_eq!(table[0].layer.as_deref(), Some("menu"));
+    // Named controls omit redundant ancestor; unnamed controls inherit nearest named ancestor.
+    assert_eq!(table[0].ancestor, None);
+
+    let save = table.iter().find(|e| e.title.as_deref() == Some("Save")).unwrap();
+    assert_eq!(save.help.as_deref(), Some("Save current file"));
+    assert_eq!(save.ancestor, None);
+    assert_eq!(save.layer, None);
+
+    let unnamed = table.iter().find(|e| e.title.is_none() && e.role == "button").unwrap();
+    assert_eq!(unnamed.ancestor.as_deref(), Some("Main Toolbar"));
 }
