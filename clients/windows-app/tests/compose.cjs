@@ -428,10 +428,17 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream:liveStream,active:false}]));
     assert.equal(panelCalls.filter(x=>x?.action==="stop").length,stopsBeforeMute,"muting must not trigger panel stop");
     assert.equal(ids.voiceSignal.dataset.phase,"idle");
+    // A successful IPC send is not a pause acknowledgement. Do not reopen the mic early.
+    await ids.mic.onclick({isTrusted:true});
+    assert.equal(openedMics.length,1);
+    events.live({payload:{stream:liveStream,kind:"audio_paused",paused:true,taskActive:true}});
     // Unmuting re-acquires microphone and sends live_audio active=true.
     await ids.mic.onclick({isTrusted:true});
     assert.equal(openedMics.length,2,"unmuting opens fresh mic track");
     const beforeResume=pcmFrames.length;
+    await feed(new Float32Array(1024).fill(.25));
+    assert.equal(pcmFrames.length,beforeResume,"no PCM before resume acknowledgement");
+    events.live({payload:{stream:liveStream,kind:"state",on:true}});
     await feed(new Float32Array(1024));
     assert.equal(pcmFrames.length,beforeResume+2);
     assert.deepEqual(pcmFrames[beforeResume],Buffer.alloc(960),"no old samples after mute");
@@ -507,13 +514,21 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.ok(nativeCalls.some(([k,v])=>k==="stop"&&v===stream),"mute must stop native WASAPI mic");
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream,active:false}]));
     await ids.mic.onclick({isTrusted:true});
+    assert.equal(nativeCalls.filter(([k])=>k==="start").length,1,"wait for native pause state");
+    events.live({payload:{stream,kind:"audio_paused",paused:true,taskActive:true}});
+    await ids.mic.onclick({isTrusted:true});
     assert.equal(nativeCalls.filter(([k])=>k==="start").length,2,"unmute must restart native WASAPI mic");
+    assert.equal(nativeCalls.filter(([k,v])=>k==="gate"&&v).length,1);
+    events.live({payload:{stream,kind:"state",on:true}});
+    assert.equal(nativeCalls.filter(([k,v])=>k==="gate"&&v).length,2);
+    events.live({payload:{stream,kind:"status",label:"Listening"}});
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream,active:false},{stream,active:true}]));
     const idleTimers=[...timers].filter(([,ms])=>ms===5*60*1000);
     assert.equal(idleTimers.length,1,"resume must arm exactly one idle timer");
     idleTimers[0][0]();
     await new Promise(resolve=>setImmediate(resolve));
     assert.equal(liveAudio.at(-1).active,false,"idle timeout must mute the resident session");
+    assert.equal(liveAudio.at(-1).idle,true,"idle timeout must discard unfinished speech");
     assert.equal(nativeCalls.filter(([k])=>k==="stop").length,2);
     assert.equal(tasks.length,1,"idle pause must preserve the live session");
   }

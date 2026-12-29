@@ -659,3 +659,17 @@ def test_frame_inspect_region_request_and_crop_region_meta_validate():
         [0, 0, 100, 100, 1],
     ):
         assert errors(envelope("media.frame.meta", {"seq": 19, "crop_region": bad_crop})), bad_crop
+
+
+def test_inspect_id_is_a_positive_uint32_for_region_frames_only():
+    assert "frame.inspect.id" in SPEC["x-capabilities"]
+    for kind, required, region in (
+        ("frame.request", {"max_edge": 1280}, "region"),
+        ("media.frame.meta", {"seq": 7}, "crop_region"),
+    ):
+        assert errors(envelope(kind, {**required, "inspect_id": 42}))
+        fields = {**required, region: [100, 200, 300, 400]}
+        for valid in (1, 2**32 - 1):
+            assert not errors(envelope(kind, {**fields, "inspect_id": valid}))
+        for invalid in (0, -1, 2**32, True, "1", None, 1.5):
+            assert errors(envelope(kind, {**fields, "inspect_id": invalid}))

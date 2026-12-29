@@ -153,6 +153,20 @@ enum CatalogRender {
                     try save("official-settings-general-lowcredits", SettingsView(state: official))
                     official.settingsPane = .models
                     try save("official-settings-models-lowcredits", SettingsView(state: official))
+                    official.onboarded = true
+                    official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 30,
+                                                            stardiveAvailable: true, timedCredits: 30))
+                    official.consent = Disclosure.Consent(accepted: Set(official.recipients(includeLive: false)))
+                    official.needsDisclosure = true
+                    official.draft = tr("总结这段文字", "Summarize this text")
+                    try save("disclosure-draft", DisclosureView(state: official))
+                    official.draft = ""
+                    try save("disclosure-voice", DisclosureView(state: official))
+                    official.needsDisclosure = false
+                    for mode in [InputMode.drive, .background] {
+                        official.mode = mode
+                        try save("starter-\(mode.rawValue)", AgentIsland(state: official, preview: .listening))
+                    }
                 }
                 let sampleAppURL = URL(fileURLWithPath: "/Applications/StarDive.app")
                 let guideDrag = PermissionGuideViewModel(

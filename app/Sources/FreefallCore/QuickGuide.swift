@@ -300,8 +300,8 @@ public enum QuickGuide {
                     spokenShortcut: tr("连按两次 Esc", "press Esc twice"),
                     title: tr("结束本轮（停任务并关麦）", "End turn (stop task & mute)"),
                     detail: tr(
-                        "连按两次 Esc，同时停止当前任务并关闭麦克风；任何时候都能一键兜底。",
-                        "Press Esc twice anytime to stop the active task and mute the mic together."
+                        "连按两次 Esc，同时停止当前任务并关闭麦克风。",
+                        "Press Esc twice to stop the active task and mute the mic together."
                     )
                 ),
             ]
@@ -326,8 +326,8 @@ public enum QuickGuide {
             )
         } else {
             confirmTipText = tr(
-                "涉及付款、删除等敏感操作前，StarDive 会在右上角先向你确认，口头回答后才执行。",
-                "Before spending money or deleting files, StarDive asks in the top-right card for spoken confirmation."
+                "遇到付款、删除等确认请求时，请先核对右上角卡片中的操作和对象，再按提示回答。",
+                "Before confirming a payment or deletion, review the action and target on the card at the top right."
             )
         }
 

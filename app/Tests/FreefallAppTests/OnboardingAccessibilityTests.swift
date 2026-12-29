@@ -92,14 +92,14 @@ let expectedLabels: [OnboardingStep: [String]] = SeedLanguage.chinese ? [
     .agent: ["第 1 步，共 3 步，模型与接入方式", "接入方式，自有密钥或本地模型", "接入方式，锐识账号（可选）", "本机账号", "使用 ChatGPT", "重新检测", "其他模型", "使用离线演示模型", "继续"],
     .share: ["第 2 步，共 3 步，权限与共享范围", "StarDive 会把所选画面", "共享: 整个屏幕", "共享: 仅一个应用",
              "\(ControlPermission.chineseName())，已授权", "屏幕录制，未授权", "麦克风，未授权", "返回", "同意并继续"],
-    .practice: ["第 3 步，共 3 步，使用指南", "不说话或离开", "先别碰鼠标", "常用快捷键", "返回", "开始使用"],
+    .practice: ["第 3 步，共 3 步，使用指南", "不说话或离开", "先别碰鼠标", "常用快捷键", "返回检查权限", "稍后授权"],
 ] : [
     .agent: ["Step 1 of 3: Model & connection", "Connection: API key or local model", "Connection: Raixis account (optional)", "Signed in on this Mac", "Use ChatGPT", "Check again",
              "Configure manually", "Use offline demo model", "Continue"],
     .share: ["Step 2 of 3: Permissions & sharing", "StarDive sends your screen",
              "Share: Whole screen", "Share: Private mode: one app", "\(ControlPermission.name()): allowed",
              "Screen Recording: not allowed yet", "Microphone: not allowed yet", "Back", "Agree and continue"],
-    .practice: ["Step 3 of 3: Quick guide", "Mute", "Hands off the mouse", "Essential shortcuts", "Back", "Start using StarDive"],
+    .practice: ["Step 3 of 3: Quick guide", "Mute", "Hands off the mouse", "Essential shortcuts", "Back to permissions", "Set up later"],
 ]
 
 @MainActor

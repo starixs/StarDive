@@ -2118,18 +2118,35 @@ public final class Executor {
         }
     }
 
-    public func postRelease(_ plan: ReleasePlan) {
-        guard !plan.names.isEmpty else { return }
-        postLock.withLock {
+    /// A release plan clears the in-memory state before posting. Only successful
+    /// keyUp/mouseUp submissions belong in the receipt, in original press order.
+    private func postReleaseLocked(_ plan: ReleasePlan) -> [String] {
+        guard !plan.names.isEmpty else { return [] }
+        var posted = Set<String>()
+        for event in plan.events {
+            let target: PostTarget
             switch mode {
             case .drive:
-                // Private Drive posted keys to the shared app: release them there.
-                let keys: PostTarget = plan.keysPID.map { .process($0) } ?? .system
-                for e in plan.events { try? poster.post(e, to: Self.isKey(e) ? keys : .system) }
+                target = Self.isKey(event) ? plan.keysPID.map { .process($0) } ?? .system : .system
             case .background:
-                if let pid = plan.bgPID { for e in plan.events { try? poster.post(e, to: .process(pid)) } }
+                guard let pid = plan.bgPID else { return [] }
+                target = .process(pid)
+            }
+            do {
+                try poster.post(event, to: target)
+                if event.kind == .keyUp, let key = event.key { posted.insert(key) }
+                if event.kind == .mouseUp { posted.insert("mouse_\(event.button.rawValue)") }
+            } catch {
+                // Keep trying the other held inputs. Do not retry an ambiguous post.
+                continue
             }
         }
+        return plan.names.filter(posted.contains)
+    }
+
+    @discardableResult
+    public func postRelease(_ plan: ReleasePlan) -> [String] {
+        postLock.withLock { postReleaseLocked(plan) }
     }
 
     /// Release every held key and button. Returns the names released
@@ -2138,17 +2155,6 @@ public final class Executor {
     /// can be posted after release completes.
     @discardableResult
     public func releaseAll() -> [String] {
-        postLock.withLock {
-            let plan = takeHeldForRelease()
-            guard !plan.names.isEmpty else { return [] }
-            switch mode {
-            case .drive:
-                let keys: PostTarget = plan.keysPID.map { .process($0) } ?? .system
-                for e in plan.events { try? poster.post(e, to: Self.isKey(e) ? keys : .system) }
-            case .background:
-                if let pid = plan.bgPID { for e in plan.events { try? poster.post(e, to: .process(pid)) } }
-            }
-            return plan.names
-        }
+        postLock.withLock { postReleaseLocked(takeHeldForRelease()) }
     }
 }

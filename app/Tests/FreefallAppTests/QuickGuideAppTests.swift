@@ -7,6 +7,38 @@ import Testing
 
 @MainActor
 @Suite struct QuickGuideAppTests {
+    @Test func guideOffersPermissionRecoveryAndTypingWithoutMicrophone() {
+        let state = onboardingState(edition: .official)
+        state.raixisStatus = .signedIn(.init(email: "u@example.com", displayName: "User", credits: 100))
+        state.acceptDisclosure(connectIfNeeded: false)
+        let step = OnboardingFlow.walked(to: .practice)
+        let missing = OnboardingView(state: state, flow: step, previewGrants: [false, false, true])
+        #expect(missing.primaryTitle == tr("稍后授权", "Set up later"))
+        #expect(missing.footerNote?.contains(ControlPermission.displayName()) == true)
+        #expect(missing.footerNote?.contains(tr("屏幕录制", "Screen Recording")) == true)
+        #expect(missing.backTitle == tr("返回检查权限", "Back to permissions"))
+        #expect(missing.move { $0.back() }.step == .share)
+        let typed = OnboardingView(state: state, flow: step, previewGrants: [true, true, false])
+        #expect(typed.primaryEnabled && typed.missingDesktopPermissions.isEmpty)
+        #expect(typed.footerNote?.contains(tr("打字", "type")) == true)
+        #expect(typed.primaryTitle == tr("开始使用", "Start using StarDive"))
+    }
+
+    @Test func disclosureDoesNotPromiseAutomaticSubmissionOrPassiveWake() {
+        let state = onboardingState()
+        state.needsDisclosure = true
+        let view = DisclosureView(state: state)
+        #expect(view.nextStep?.contains(tr("开麦", "unmute")) == true)
+        state.draft = "fixture"
+        #expect(view.nextStep?.contains(tr("草稿", "draft")) == true)
+        state.wantsLive = true
+        #expect(view.nextStep == nil)
+        state.wantsLive = false
+        state.pendingText = ["fixture"]
+        #expect(view.nextStep == nil)
+        #expect(AppState.starterTasks.first { $0.id == "organize-todos" }?.title == tr("整理待办", "Extract to-dos"))
+    }
+
     @Test func onboardingStep2AdvancesWithoutPrematureConnectAndCompletesOnStep3() {
         let state = onboardingState(edition: .official)
         state.consent = Disclosure.Consent()
