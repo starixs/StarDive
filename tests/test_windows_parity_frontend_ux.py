@@ -615,7 +615,10 @@ const window = {{
   clearTimeout: () => {{}},
   setInterval: () => 1,
   clearInterval: () => {{}},
-  createIslandView: () => ({{ render(){{}}, status(){{}}, wake(){{}}, hideMenu(){{}}, volume(){{}}, markDone(){{}}, completed(){{}}, expand(){{}}, dismiss(){{}} }}),
+  createIslandView: (api) => {{
+    islandApi = api;
+    return {{ render(){{}}, status(){{}}, wake(){{}}, hideMenu(){{}}, volume(){{}}, markDone(){{}}, completed(){{}}, expand(){{}}, dismiss(){{}} }};
+  }},
 }};
 for (const [k, v] of Object.entries(window)) {{
   Object.defineProperty(globalThis, k, {{ value: v, configurable: true, writable: true }});
@@ -782,12 +785,21 @@ def test_windows_terminal_only_error_feedback_no_substring_guessing_and_failed_s
     assert "fn is_ollama_unreachable(" not in session_host_rs
     assert "fn format_brain_error(" in session_host_rs
     assert "fn classify_brain_error(" in session_host_rs
+    assert "fn should_abort_task_immediately(" in session_host_rs
+    assert "fn validate_for_run_code(" in session_host_rs
+    assert "fn ensure_connected_session_coded<" in session_host_rs
+    assert "fn take_live_state_terminal_error(" in session_host_rs
+    assert "fn emit_task_terminal_error(" in session_host_rs
+    assert "fn emit_live_terminal_error(" in session_host_rs
+    assert "e.speech_fallback == Some(true)" not in session_host_rs
+    assert '"done" | "stopped" | "failed"' in session_host_rs
     assert '"terminal":' in session_host_rs
     assert '"problemKind":' in session_host_rs
     assert '"settingsPane":' in session_host_rs
 
-    # 2) Rust TaskTrace records failed executed steps into task-history.json.
+    # 2) Rust TaskTrace records failed executed steps into task-history.json and syncs before early loop exits.
     assert "fn record_command_result(" in session_host_rs
+    assert "fn record_pump_commands_and_results" in session_host_rs
     assert "失败 · " in session_host_rs
     assert '"stepDetails"' in session_host_rs
 
@@ -795,6 +807,7 @@ def test_windows_terminal_only_error_feedback_no_substring_guessing_and_failed_s
     assert "function classifyProblem(" not in app_js
     assert "/权限|共享范围|录屏/.test(" not in app_js
     assert "function resolveProblemRouting(" in app_js
+    assert '["active","done","stopped","failed"].includes(m.state)' in app_js
 
     # 4) Execute real JS behavioral assertions (JSC + Node 24 compatible) against app.js.
     js_probe = f"""
@@ -836,7 +849,9 @@ const addEventListener = (name, fn) => {{
   if (!listeners.has(name)) listeners.set(name, []);
   listeners.get(name).push(fn);
 }};
-let resolveLiveReq = null;
+let resolveLiveReq = null, rejectLiveReq = null, activeLiveStream = "";
+let resolveTaskReq = null, rejectTaskReq = null, activeTaskJournalId = "";
+let islandApi = null;
 let cardSeq = 0;
 const __TAURI__ = {{
   core: {{
@@ -846,9 +861,14 @@ const __TAURI__ = {{
       if (name === "answer_available") return Promise.resolve(true);
       if (name === "answer_publish") {{ publishedCards.push(args.card); return Promise.resolve(); }}
       if (name === "native_mic_start") return Promise.resolve({{ ok: true, mode: "wasapi", deviceId: "mic-1" }});
-      if (name === "native_mic_stop" || name === "native_mic_gate" || name === "island_activity") return Promise.resolve();
+      if (name === "native_mic_stop" || name === "native_mic_gate" || name === "island_activity" || name === "island_focus") return Promise.resolve();
       if (name === "request" && args.req.op === "live") {{
-        return new Promise((res) => {{ resolveLiveReq = res; }});
+        activeLiveStream = args.req.stream;
+        return new Promise((res, rej) => {{ resolveLiveReq = res; rejectLiveReq = rej; }});
+      }}
+      if (name === "request" && args.req.op === "task") {{
+        activeTaskJournalId = args.req.journalId;
+        return new Promise((res, rej) => {{ resolveTaskReq = res; rejectTaskReq = rej; }});
       }}
       return Promise.resolve({{ text: "ok", completed: true }});
     }},
@@ -883,7 +903,10 @@ const window = {{
   clearTimeout: () => {{}},
   setInterval: () => 1,
   clearInterval: () => {{}},
-  createIslandView: () => ({{ render(){{}}, status(){{}}, wake(){{}}, hideMenu(){{}}, volume(){{}}, markDone(){{}}, completed(){{}}, expand(){{}}, dismiss(){{}} }}),
+  createIslandView: (api) => {{
+    islandApi = api;
+    return {{ render(){{}}, status(){{}}, wake(){{}}, hideMenu(){{}}, volume(){{}}, markDone(){{}}, completed(){{}}, expand(){{}}, dismiss(){{}} }};
+  }},
 }};
 for (const [k, v] of Object.entries(window)) {{
   Object.defineProperty(globalThis, k, {{ value: v, configurable: true, writable: true }});
@@ -904,7 +927,7 @@ Promise.resolve().then(async () => {{
   // A) Non-terminal progress error (terminal: false) must stay silent on Corner Answer.
   const progressRecv = tauriListeners.get("progress");
   const count0 = publishedCards.length;
-  progressRecv({{ payload: {{ idleUi: true, event: "error", terminal: false, code: "speech_fallback", text: "语音降级为文字" }} }});
+  progressRecv({{ payload: {{ idleUi: true, event: "error", terminal: false, code: "step_failed", text: "单步重试" }} }});
   assertEq(publishedCards.length, count0, "non-terminal progress error must not publish Corner Answer");
 
   // B) Terminal progress error drives problemKind & settingsPane strictly from structured metadata, NOT prose!
@@ -934,44 +957,87 @@ Promise.resolve().then(async () => {{
   tauriListeners.get("answer_action")({{ payload: {{ id: card2.id, action: "settings" }} }});
   assertEq(panelCalls[panelCalls.length - 1], "settings", "must NOT regex-redirect settings to privacy-settings");
 
-  // D) Active Live session: non-terminal turn_error (terminal: false) must NOT pop Corner Answer or wipe reply.
+  // D) Active Live session: non-terminal turn_error stays silent, task state="failed" clears working/planning,
+  //    and liveCall catch(e) NEVER clobbers an already-emitted structured turn_error (raixis_signin).
   const liveRun = tauriListeners.get("island-invoke")();
   await drain(16);
   const liveRecv = tauriListeners.get("live");
-  const liveStream = "card-3";
-  // Find active stream from the live request by inspecting live listener with dynamic probe:
-  // Re-trigger via direct stream matching: first check what randomUUID returned for liveCall.
-  // Note: card-1 and card-2 were cards, liveCall calls crypto.randomUUID() once for `id` (and once for journalId if needed).
-  // Use a fresh run with tracked stream id below by inspecting the captured live stream.
   const beforeLiveNonTerm = publishedCards.length;
-  liveRecv({{ payload: {{ stream: "card-" + cardSeq, kind: "state", on: true }} }});
-  // Find the exact live stream id by sending a state event for recent ids
-  for (let k = 1; k <= cardSeq; k++) {{
-    liveRecv({{ payload: {{ stream: "card-" + k, kind: "state", on: true }} }});
-  }}
-  for (let k = 1; k <= cardSeq; k++) {{
-    liveRecv({{ payload: {{ stream: "card-" + k, kind: "task", state: "active", taskId: "t-1" }} }});
-  }}
-  for (let k = 1; k <= cardSeq; k++) {{
-    liveRecv({{ payload: {{ stream: "card-" + k, kind: "turn_error", terminal: false, code: "task", text: "中间重试错误" }} }});
-  }}
+  liveRecv({{ payload: {{ stream: activeLiveStream, kind: "state", on: true }} }});
+  liveRecv({{ payload: {{ stream: activeLiveStream, kind: "task", state: "active", taskId: "t-1" }} }});
+  assertEq(islandApi.snapshot().live.working, true, "task active sets live.working=true");
+  liveRecv({{ payload: {{ stream: activeLiveStream, kind: "turn_error", terminal: false, code: "task", text: "中间重试错误" }} }});
   assertEq(publishedCards.length, beforeLiveNonTerm, "non-terminal live turn_error must stay silent");
 
-  // E) Terminal live turn_error with structured code='auth_expired' routes to raixis_signin without substring match.
-  for (let k = 1; k <= cardSeq; k++) {{
-    liveRecv({{ payload: {{
-      stream: "card-" + k, kind: "turn_error", terminal: true,
-      code: "auth_expired", problemKind: "raixis_signin", settingsPane: "account-settings",
-      text: "opaque auth error",
-    }} }});
-  }}
+  liveRecv({{ payload: {{
+    stream: activeLiveStream, kind: "turn_error", terminal: true,
+    code: "auth_expired", problemKind: "raixis_signin", settingsPane: "account-settings",
+    text: "opaque auth error",
+  }} }});
+  liveRecv({{ payload: {{ stream: activeLiveStream, kind: "task", state: "failed", taskId: "t-1" }} }});
+  assertEq(islandApi.snapshot().live.working, false, "task failed must clear live.working");
+  assertEq(islandApi.snapshot().live.planning, false, "task failed must clear live.planning");
+  assertEq(islandApi.snapshot().live.taskId, null, "task failed must clear live.taskId");
   const card3 = publishedCards[publishedCards.length - 1];
   assertEq(card3.kind, "problem", "terminal live turn_error publishes problem card");
   assertEq(card3.problemKind, "raixis_signin", "structured auth_expired maps to raixis_signin");
   assertEq(card3.text, "opaque auth error", "brain error copy passed through untouched");
 
-  resolveLiveReq({{ stopped: true }});
+  // Rejecting request("live") right after turn_error must NOT overwrite raixis_signin with live_error/reconnect!
+  rejectLiveReq("gateway closed 4401");
   await liveRun;
+  const cardAfterReject = publishedCards[publishedCards.length - 1];
+  assertEq(cardAfterReject.problemKind, "raixis_signin", "liveCall catch(e) must preserve raixis_signin");
+  assertEq(cardAfterReject.settingsPane, "account-settings", "liveCall catch(e) must preserve account-settings");
+
+  // E) Live IPC ordering race: request("live") rejects BEFORE late structured turn_error arrives.
+  const liveRun2 = tauriListeners.get("island-invoke")();
+  await drain(16);
+  const raceStream = activeLiveStream;
+  rejectLiveReq("请先登录锐识账号");
+  await liveRun2;
+  const liveFallback = publishedCards[publishedCards.length - 1];
+  assertEq(liveFallback.kind, "problem", "live reject shows initial fallback card");
+  liveRecv({{ payload: {{
+    stream: raceStream, kind: "turn_error", terminal: true,
+    code: "auth_expired", problemKind: "raixis_signin", settingsPane: "account-settings",
+    text: "请先登录锐识账号",
+  }} }});
+  const liveUpgraded = publishedCards[publishedCards.length - 1];
+  assertEq(liveUpgraded.problemKind, "raixis_signin", "late live turn_error upgrades fallback card to raixis_signin");
+  assertEq(liveUpgraded.settingsPane, "account-settings", "late live turn_error upgrades settingsPane");
+
+  // F) submitTask IPC ordering race (both directions):
+  // F1: progress error arrives BEFORE request("task") rejects.
+  const task1 = islandApi.submit("打开设置");
+  await drain(12);
+  progressRecv({{ payload: {{
+    journalId: activeTaskJournalId, event: "error", terminal: true,
+    code: "auth_expired", problemKind: "raixis_signin", settingsPane: "account-settings",
+    text: "登录已过期，请重新登录锐识账号。",
+  }} }});
+  rejectTaskReq("登录已过期，请重新登录锐识账号。");
+  await task1;
+  const taskCard1 = publishedCards[publishedCards.length - 1];
+  assertEq(taskCard1.problemKind, "raixis_signin", "submitTask preserves pre-reject raixis_signin");
+  assertEq(taskCard1.settingsPane, "account-settings", "submitTask preserves pre-reject account-settings");
+
+  // F2: request("task") rejects FIRST (busy flips to false), THEN late progress error arrives for journalId.
+  const task2 = islandApi.submit("截图当前屏幕");
+  await drain(12);
+  const raceJournalId = activeTaskJournalId;
+  rejectTaskReq("无法继续捕获所选范围：display unavailable");
+  await task2;
+  assertEq(islandApi.snapshot().busy, false, "busy is false after submitTask rejects");
+  progressRecv({{ payload: {{
+    journalId: raceJournalId, event: "error", terminal: true,
+    code: "capture_start", problemKind: "needs_target", settingsPane: "privacy-settings",
+    text: "无法继续捕获所选范围：display unavailable",
+  }} }});
+  const taskCard2 = publishedCards[publishedCards.length - 1];
+  assertEq(taskCard2.problemKind, "needs_target", "late progress error upgrades fallback task card after busy=false");
+  assertEq(taskCard2.settingsPane, "privacy-settings", "late progress error upgrades settingsPane to privacy-settings");
+
   if (typeof print === "function") print("JS_OK");
   else console.log("JS_OK");
 }}).catch((err) => {{
@@ -989,19 +1055,36 @@ def test_windows_island_drag_parity_anchor_clamp_snap_and_typing_disable(tmp_pat
     """CAP-UX-04.windows (#419): centerX+topInset by stable display ID, live clamp, 8pt snap-back, typing disables drag."""
     main_rs = _read(TAURI_SRC / "main.rs")
     island_rs = _read(TAURI_SRC / "island.rs")
+    monitor_rs = _read(ROOT / "clients" / "windows" / "src" / "win" / "monitor.rs")
     island_js = _read(UI_DIR / "island.js")
     i18n_js = _read(UI_DIR / "i18n.js")
 
-    # 1) Rust main.rs & island.rs implement full macOS IslandPlacement parity.
+    # 1) Rust main.rs, island.rs & monitor.rs implement full macOS IslandPlacement & symmetric Drive drag safety.
     assert "struct IslandOffset" in main_rs
     assert "centerX" in main_rs and "topInset" in main_rs
     assert "ISLAND_SNAP_THRESHOLD_PT" in main_rs
+    assert "DISPLAY_DEVICE_ACTIVE" in main_rs
+    assert "fn select_active_monitor_device_id(" in main_rs
     assert "fn normalize_display_key(" in main_rs
     assert "fn compute_island_offset(" in main_rs
     assert "fn island_frame_for_offset(" in main_rs
     assert "fn parse_island_positions(" in main_rs
+    assert "island::is_dragging()" in main_rs
+    assert "GetAsyncKeyState" not in main_rs
+    assert "schedule_save_island_positions" not in main_rs
+    assert "ISLAND_POS_SAVE_PENDING" not in main_rs
+
+    assert "WM_ENTERSIZEMOVE" in island_rs
     assert "WM_MOVING" in island_rs
+    assert "return LRESULT(1);" in island_rs
     assert "WM_EXITSIZEMOVE" in island_rs
+    assert "WM_SETTINGCHANGE" in island_rs
+    assert "SPI_SETWORKAREA" in island_rs
+    assert "freefall_windows::win::monitor::set_island_dragging" in island_rs
+
+    assert "static ISLAND_DRAGGING: AtomicBool" in monitor_rs
+    assert "pub fn set_island_dragging(" in monitor_rs
+    assert "fn should_exempt_own_mouse_event(" in monitor_rs
 
     # 2) JS probe verifies typing/draft phases disable data-tauri-drag-region and dblclick reset,
     #    and exiting typing cleanly re-enables both (JSC + Node 24 compatible).

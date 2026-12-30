@@ -3636,14 +3636,16 @@ function island(){
     listeningPaused=false;
     pausedByIdleSilence=false;
     liveConfirmationNote=false;
+    lastTaskJournalId="";
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
+    lastLiveStream=id;lastLiveGen=gen;
     startLog("session_start");
     const current=()=>gen===generation&&live===call;
     let submitted=false;
-    let reply="",receivedFinalAnswer=false;
+    let reply="",receivedFinalAnswer=false,liveTerminalError=null;
     const mut_native = { active: false, hasRealStream: false, unlisten: null, stopping: null };
     let micProfile;
-    let ctx, mic, signal, processor, connected=false, muted=false, idlePauseTimer=null, idleDeadlineAt=0, sustainedVoiceFrames=0, togglingMic=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
+    let ctx, mic, signal, processor, connected=false, muted=false, idlePauseTimer=null, idleDeadlineAt=0, sustainedVoiceFrames=0, togglingMic=false, cursor=0, queued=0, tail=Promise.resolve();
     let audioWatchdog=null, lastAudioAt=0, audioStallWarned=false;
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
     function stopAudioWatchdog(){
@@ -3926,7 +3928,8 @@ function island(){
     function close(finished=false){
       try{
         clearIdlePauseTimer();
-        connected=false;muted=false;unlisten?.();unlisten=null;
+        connected=false;muted=false;
+        if(activeLiveReceive===receive)activeLiveReceive=null;
         stopMicCapture();
         if(live!==call)return;
         call.closing=true;call.connected=false;call.working=false;call.planning=false;call.hearing=false;call.muted=false;call.pausedByIdleSilence=false;call.pendingAudio=null;
@@ -4008,20 +4011,26 @@ function island(){
           scheduleIdlePause(true);
         }
         syncMicButton();
-        if(m.error){bumpAnswerRevision();say("需要你处理",m.error,"failure_visible",false,{code:m.code||"audio",problemKind:m.problemKind,settingsPane:m.settingsPane||"voice-settings"});}
+        if(m.error){
+          const problemMeta={code:m.code||"audio",problemKind:m.problemKind,settingsPane:m.settingsPane||"voice-settings"};
+          liveTerminalError={text:m.error,...problemMeta};
+          bumpAnswerRevision();
+          say("需要你处理",m.error,"failure_visible",false,problemMeta);
+        }
         else view?.render();
       }else if(m.kind==="task"&&connected){
-        if(!["active","done","stopped"].includes(m.state))return;
+        if(!["active","done","stopped","failed"].includes(m.state))return;
         const active=m.state==="active";
         if(!active&&m.taskId!=null&&m.taskId!==live.taskId)return;
         live.taskId=active?m.taskId:null;
         live.planning=live.working=active;
         if(active){
+          liveTerminalError=null;
           clearIdlePauseTimer();liveConfirmationNote=false;live.problem=false;live.hasReply=false;
           view?.status("正在执行","","working");
         }else{
           scheduleIdlePause(true);
-          if(m.state==="stopped"){
+          if(m.state==="stopped"||m.state==="failed"){
             reply="";live.lastAnswer="";clearChoices();stopSpeech();
             if(live.problem)view?.render();
             else view?.status("正在聆听","","listening");
@@ -4062,12 +4071,14 @@ function island(){
       }else if(m.kind==="turn_error"){
         // Terminal-only frontend feedback (#884): non-terminal errors stay silent on Island & Corner Answer.
         if(m.terminal!==true)return;
+        const problemMeta={code:m.code,problemKind:m.problemKind,settingsPane:m.settingsPane};
+        liveTerminalError={text:m.text||"",...problemMeta};
         clearChoices();
         stopSpeech();reply="";
         live.hearing=false;live.problem=true;live.lastAnswer="";
         scheduleIdlePause(true);
         bumpAnswerRevision();
-        say("需要你处理",m.text,"failure_visible",false,{code:m.code,problemKind:m.problemKind,settingsPane:m.settingsPane});
+        say("需要你处理",m.text,"failure_visible",false,problemMeta);
       }else if(m.kind==="turn"&&gateway){
         finishGatewayTurn(m.state);
       }else if(m.kind==="interrupted"){
@@ -4077,6 +4088,7 @@ function island(){
         flush();
         view?.render();
       }else if(m.kind==="user_turn"){
+        liveTerminalError=null;
         clearOutput();
         clearChoices();
         liveConfirmationNote=false;
@@ -4088,6 +4100,7 @@ function island(){
           if(m.after_reply)return;
           scheduleIdlePause(true);
           if(m.final){
+            liveTerminalError=null;
             clearOutput();
             clearChoices();
             liveConfirmationNote=false;
@@ -4137,10 +4150,12 @@ function island(){
     voiceSignal("loading");view?.status("正在连接，麦克风未开","","waking");
     try{
       if(!await attachMicCapture())return;
-      unlisten=await listen("live",receive);
+      await liveListenerReady;
       if(!current())return;
+      activeLiveReceive=receive;
       submitted=true;
       const end=await request("live",{...p,micProfile,stream:id,journalId});
+      lastLiveStream="";
       if(current()){
         if(end?.stopped){
           listeningPaused=true;
@@ -4174,6 +4189,14 @@ function island(){
         // Clean user stop or double-Esc cancellation never pops a "Needs attention" card.
         if(msg==="已停止。"||msg==="已停止。已派发的操作结果待核对。"||msg==="已连续按两次 Esc 停止。"){
           listeningPaused=true;
+          view?.render();
+        }else if(liveTerminalError&&(
+          liveTerminalError.text===msg
+          || corner?.kind==="problem"
+          || ["auth_expired","insufficient_credits","missing_key","raixis_signin","unauthorized","forbidden","another_stardive","owner_mismatch"].includes(liveTerminalError.code)
+        )){
+          // Structured terminal `turn_error` (`raixis_signin`, `needs_target`, etc.) was already shown;
+          // never clobber it with a generic `live_error`/`reconnect` fallback when `request("live")` rejects.
           view?.render();
         }else{
           bumpAnswerRevision();
@@ -4308,13 +4331,15 @@ function island(){
     stopSpeech();input.blur?.();
     state(true);edit(false);say("正在理解","","thinking");panel("clear");
     let submitted=false;
-    taskProgressAnswer="";taskProgressRevision=0;taskTerminalError=null;
+    taskProgressAnswer="";taskProgressRevision=0;taskTerminalError=null;lastTaskJournalId="";lastLiveStream="";
     try{
       startLog("submitted",originDraftId||draftId);draftId="";
+      lastTaskJournalId=journalId;
       const model=effectiveModel(p), baseUrl=effectiveBaseUrl(p);
       const taskReq={...p,text:cleaned,journalId,...(model?{model}:{}),...(baseUrl?{baseUrl}:{})};
       submitted=true;
       const answer=await request("task",taskReq);
+      lastTaskJournalId="";
       if(gen!==generation)return true;
       lastFailedTask="";
       if(answer?.stopped){
@@ -4363,10 +4388,10 @@ function island(){
       }
       if(gen===generation){
         lastFailedTask=cleaned;
-        if(taskTerminalError&&taskTerminalError.text===note){
+        if(taskTerminalError&&(taskTerminalError.text===note||(taskTerminalError.journalId&&taskTerminalError.journalId===journalId))){
           // Structured terminal error card was already published for this task; refresh retry CTA if applicable.
-          if(taskTerminalError.problemKind==="retry"&&corner?.kind==="problem"&&corner.text===note){
-            showOutput("problem",note,false,"",answerRevision,null,taskTerminalError);
+          if(taskTerminalError.problemKind==="retry"&&corner?.kind==="problem"&&corner.text===taskTerminalError.text){
+            showOutput("problem",taskTerminalError.text,false,"",lastOutput?.revision??answerRevision,null,taskTerminalError);
           }
           return false;
         }
@@ -4431,10 +4456,24 @@ function island(){
     }
     await submitTask(text,p,{clearInput:true});
   }
-  let taskProgressAnswer="", taskReplyStreaming=false,taskProgressRevision=0,taskTerminalError=null;
+  let taskProgressAnswer="", taskReplyStreaming=false,taskProgressRevision=0,taskTerminalError=null,lastTaskJournalId="";
+  let activeLiveReceive=null,lastLiveStream="",lastLiveGen=0;
+  const liveListenerReady=listen("live",ev=>{
+    if(activeLiveReceive){activeLiveReceive(ev);return;}
+    const m=ev?.payload;
+    if(!m||m.kind!=="turn_error"||m.terminal!==true||!m.stream||m.stream!==lastLiveStream||generation!==lastLiveGen||generation===cancelledGeneration)return;
+    const problemMeta={code:m.code,problemKind:m.problemKind,settingsPane:m.settingsPane};
+    if(corner?.kind==="problem"){
+      showOutput("problem",m.text||corner.text,false,"",lastOutput?.revision??answerRevision,null,problemMeta);
+    }else if(!(dismissedOutput&&dismissedOutput.revision===answerRevision&&dismissedOutput.kind==="problem")){
+      bumpAnswerRevision();
+      say("需要你处理",m.text||"操作未完成","failure_visible",false,problemMeta);
+    }
+  });
   const currentEvent=m=>generation!==cancelledGeneration&&(!m?.journalId||m.journalId===journalId);
   listen("progress",({payload:m})=>{
-    if((!busy&&!m?.idleUi)||!currentEvent(m))return;
+    const lateTaskError=!busy&&!m?.idleUi&&m?.event==="error"&&m?.terminal===true&&Boolean(m?.journalId)&&m.journalId===lastTaskJournalId;
+    if((!busy&&!m?.idleUi&&!lateTaskError)||!currentEvent(m))return;
     const lang=prefs().uiLanguage;
     const tr=(zh,en)=>globalThis.StarDiveI18n?.t?globalThis.StarDiveI18n.t(zh,en,lang):zh;
     const verbs={
@@ -4470,7 +4509,16 @@ function island(){
       taskReplyStreaming=false;
       const problemMeta={code:m.code,problemKind:m.problemKind,settingsPane:m.settingsPane};
       if(!m.idleUi&&m.journalId&&m.journalId===journalId){
-        taskTerminalError={text:m.text||"操作未完成",...problemMeta};
+        taskTerminalError={journalId:m.journalId,text:m.text||"操作未完成",...problemMeta};
+      }
+      if(lateTaskError){
+        if(corner?.kind==="problem"){
+          showOutput("problem",m.text||corner.text,false,"",lastOutput?.revision??answerRevision,null,problemMeta);
+        }else if(!(dismissedOutput&&dismissedOutput.revision===answerRevision&&dismissedOutput.kind==="problem")){
+          bumpAnswerRevision();
+          say("需要你处理",m.text||"操作未完成","failure_visible",false,problemMeta);
+        }
+        return;
       }
       bumpAnswerRevision();
       say("需要你处理",m.text||"操作未完成","failure_visible",false,problemMeta);
@@ -4553,7 +4601,7 @@ function island(){
   listen("ui_surface_escape",()=>{dismissOutput();islandSurfaceStore?.handleEscapeStop();});
   listen("cancel",event=>{
     try{
-      resetEscape();cancelledGeneration=++generation;clearOutput();clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
+      resetEscape();cancelledGeneration=++generation;lastTaskJournalId="";lastLiveStream="";clearOutput();clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
       listeningPaused=continuous(prefs());pausedByIdleSilence=false;liveConfirmationNote=false;
       if(busy&&!live)cancellingTask=true;
       live?.close();

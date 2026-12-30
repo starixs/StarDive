@@ -27,11 +27,11 @@ const {chromium}=require("playwright");
         if(name==="answer_publish")window.card=args.card;
         if(name==="request"&&args.req.op==="task"){
           window.task=args.req;
-          return new Promise(r=>window.finish=r);
+          return new Promise((r,j)=>{window.finish=r;window.failTask=j;});
         }
         if(name==="request"&&args.req.op==="live"){
           window.stream=args.req.stream;
-          return new Promise(r=>window.finishLive=r);
+          return new Promise((r,j)=>{window.finishLive=r;window.failLive=j;});
         }
       }}};
     });
@@ -236,7 +236,7 @@ const {chromium}=require("playwright");
     assert.equal(await answer.locator("#reading a,#reading img").count(),0);
     assert.equal(await answer.locator("#reading").evaluate(e=>e.scrollHeight>e.clientHeight),true);
     // #884: Non-terminal error event stays completely silent and never overwrites active reply card.
-    await progress("error","非致命重试警告",{terminal:false,code:"speech_fallback"});
+    await progress("error","非致命重试警告",{terminal:false,code:"step_failed"});
     assert.equal(await island.evaluate(()=>card?.kind),"reply","non-terminal progress error must not replace reply");
     await progress("error","请先在设置中选择共享范围。",{terminal:true,code:"needs_target",problemKind:"needs_target",settingsPane:"privacy-settings"});
     const problem=await display("problem","problem");
@@ -491,8 +491,41 @@ const {chromium}=require("playwright");
     await voice({kind:"state",on:true});
     await voice({kind:"transcript",role:"agent",final:true,text:"第一步已完成"});
     await display("reply");
-    await voice({kind:"turn_error",terminal:false,code:"speech_fallback",text:"语音回退"});
+    await voice({kind:"turn_error",terminal:false,code:"step_failed",text:"单步重试"});
     assert.equal(await island.evaluate(()=>card?.kind),"reply","non-terminal turn_error must stay silent");
+    await voice({kind:"task",state:"active",taskId:"t-fail"});
+    assert.equal(await island.isDisabled("#keyboard"),true,"active live task disables keyboard");
+    await voice({kind:"turn_error",terminal:true,code:"auth_expired",problemKind:"raixis_signin",settingsPane:"account-settings",text:"登录已过期，请重新登录锐识账号。"});
+    await voice({kind:"task",state:"failed",taskId:"t-fail"});
+    assert.equal(await island.isDisabled("#keyboard"),false,"failed live task must clear working/planning and re-enable keyboard");
+    const authProblemBeforeReject=await display("problem");
+    assert.equal(authProblemBeforeReject.problemKind,"raixis_signin");
+    await island.evaluate(()=>failLive("gateway closed 4401"));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    const authProblemAfterReject=await island.evaluate(()=>card);
+    assert.equal(authProblemAfterReject?.kind,"problem");
+    assert.equal(authProblemAfterReject?.problemKind,"raixis_signin","liveCall catch(e) must not clobber structured raixis_signin");
+    assert.equal(authProblemAfterReject?.settingsPane,"account-settings");
+    // Late progress error arriving after submitTask rejects (busy=false) upgrades fallback card in place.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#keyboard");
+    await island.fill("#prompt","测试晚到结构化错误");
+    await island.press("#prompt","Enter");
+    await island.waitForFunction(()=>window.task?.text==="测试晚到结构化错误");
+    const raceJournalId=await island.evaluate(()=>task.journalId);
+    await island.evaluate(()=>failTask("无法继续捕获所选范围：display unavailable"));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    await send("progress",{journalId:raceJournalId,event:"error",terminal:true,code:"capture_start",problemKind:"needs_target",settingsPane:"privacy-settings",text:"无法继续捕获所选范围：display unavailable"});
+    const upgradedProblem=await display("problem");
+    assert.equal(upgradedProblem.problemKind,"needs_target","late structured progress error must upgrade fallback card");
+    assert.equal(upgradedProblem.settingsPane,"privacy-settings");
+    // P1-1: Muting after a terminal turn_error must not overwrite the newer problem card with an earlier reply.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"state",on:true});
+    await voice({kind:"transcript",role:"agent",final:true,text:"第一步已完成"});
+    await display("reply");
     await voice({kind:"turn_error",terminal:true,code:"task",problemKind:"generic",settingsPane:"settings",text:"目标窗口已关闭"});
     const problemBeforeMute=await display("problem");
     await voice({kind:"state",on:false});

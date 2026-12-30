@@ -544,15 +544,28 @@ pub(crate) fn show_main_window(window: &WebviewWindow) {
 
 static ISLAND_HIT_GEN: AtomicU32 = AtomicU32::new(0);
 static ISLAND_TYPING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ISLAND_DRAGGING: AtomicBool = AtomicBool::new(false);
 static ISLAND_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 // Distinct from wry's subclass IDs and MAIN_VISIBILITY_GUARD_SUBCLASS_ID (0x5354_4456).
 const ISLAND_DRAG_GUARD_SUBCLASS_ID: usize = 0x5354_4457;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const SPI_SETWORKAREA: usize = 0x002F;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_MOVING: u32 = 0x0216;
+const WM_ENTERSIZEMOVE: u32 = 0x0231;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
 
 pub(crate) fn is_typing_active() -> bool {
     ISLAND_TYPING_ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn is_dragging() -> bool {
+    ISLAND_DRAGGING.load(Ordering::Acquire)
+}
+
+fn set_island_dragging_state(active: bool) {
+    ISLAND_DRAGGING.store(active, Ordering::Release);
+    freefall_windows::win::monitor::set_island_dragging(active);
 }
 
 fn clamp_rect_bounds(rect: RECT, work: RECT) -> RECT {
@@ -581,11 +594,19 @@ unsafe extern "system" fn island_drag_subclass_proc(
     _ref_data: usize,
 ) -> LRESULT {
     if msg == WM_NCDESTROY {
+        set_island_dragging_state(false);
         // SAFETY: detaches our own subclass on island window teardown.
         unsafe {
             let _ = RemoveWindowSubclass(hwnd, Some(island_drag_subclass_proc), uid);
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
+    }
+    if msg == WM_ENTERSIZEMOVE {
+        if !ISLAND_TYPING_ACTIVE.load(Ordering::Acquire) {
+            set_island_dragging_state(true);
+        }
+        // SAFETY: chains `WM_ENTERSIZEMOVE` to default subclass proc.
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
     if msg == WM_MOVING && lparam.0 != 0 {
         // SAFETY: `lparam` points to Windows's mutable proposed drag `RECT` during `WM_MOVING`.
@@ -621,17 +642,23 @@ unsafe extern "system" fn island_drag_subclass_proc(
                 }
             }
         }
-    } else if msg == WM_EXITSIZEMOVE {
+        // Win32 `WM_MOVING` contract: return `TRUE` (1) when handling/mutating `*proposed`.
+        return LRESULT(1);
+    }
+    if msg == WM_EXITSIZEMOVE {
         // SAFETY: let default processing finish the sizing/moving modal loop first.
         let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-        if let Some(app) = ISLAND_APP_HANDLE.get() {
+        let was_dragging = ISLAND_DRAGGING.swap(false, Ordering::AcqRel);
+        freefall_windows::win::monitor::set_island_dragging(false);
+        if was_dragging && let Some(app) = ISLAND_APP_HANDLE.get() {
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
                 crate::finalize_island_drag(&handle);
             });
         }
         return res;
-    } else if msg == WM_DISPLAYCHANGE {
+    }
+    if msg == WM_DISPLAYCHANGE || (msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA) {
         let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
         if let Some(app) = ISLAND_APP_HANDLE.get() {
             let handle = app.clone();
@@ -686,6 +713,7 @@ pub(crate) fn show_no_activate(window: &WebviewWindow) -> Result<(), String> {
 pub(crate) fn hide_no_activate(window: &WebviewWindow) {
     if window.label() == "island" {
         ISLAND_TYPING_ACTIVE.store(false, Ordering::Release);
+        set_island_dragging_state(false);
         ISLAND_HIT_GEN.fetch_add(1, Ordering::AcqRel);
     }
     let _ = window.with_webview(|wv| {
@@ -713,6 +741,7 @@ pub(crate) fn island_focus(
     }
     ISLAND_TYPING_ACTIVE.store(focusable, Ordering::Release);
     if focusable {
+        set_island_dragging_state(false);
         tracker.observe_foreground();
         set_no_activate(&window, false);
         if let Ok(raw) = window.hwnd() {

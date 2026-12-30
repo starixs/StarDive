@@ -364,18 +364,25 @@ impl RaixisProfile {
         !self.signed || self.debt > 0.0 || self.credits <= 0.0 || self.is_stale(ttl)
     }
 
-    pub fn validate_for_run(&self) -> Result<(), String> {
+    pub fn validate_for_run_code(&self) -> Result<(), (&'static str, String)> {
         if !self.signed {
-            return Err(if self.expired {
-                "登录已过期，请重新登录锐识账号。".into()
-            } else {
-                "请先登录锐识账号".into()
-            });
+            return Err((
+                "auth_expired",
+                if self.expired {
+                    "登录已过期，请重新登录锐识账号。".into()
+                } else {
+                    "请先登录锐识账号".into()
+                },
+            ));
         }
         if self.debt > 0.0 || self.credits <= 0.0 {
-            return Err("锐识积分不足或存在欠费，请检查账号。".into());
+            return Err(("insufficient_credits", "锐识积分不足或存在欠费，请检查账号。".into()));
         }
         Ok(())
+    }
+
+    pub fn validate_for_run(&self) -> Result<(), String> {
+        self.validate_for_run_code().map_err(|(_, msg)| msg)
     }
 }
 
@@ -835,7 +842,10 @@ pub(crate) fn is_non_terminal_warning_code(code: &str) -> bool {
 }
 
 pub(crate) fn is_non_terminal_error_event(e: &ErrorEvent) -> bool {
-    e.speech_fallback == Some(true) || is_non_terminal_warning_code(&e.code)
+    // Windows has no local on-device speech fallback recognizer, so `audio` errors with
+    // `speech_fallback: true` MUST surface as terminal `voice-settings` errors rather than
+    // being swallowed silently (1:1 parity with macOS when `config.onDeviceSpeech == nil`).
+    is_non_terminal_warning_code(&e.code)
 }
 
 pub(crate) fn is_always_terminal_error_code(code: &str) -> bool {
@@ -844,6 +854,19 @@ pub(crate) fn is_always_terminal_error_code(code: &str) -> bool {
             code.trim(),
             "live_error" | "capture_start" | "accessibility" | "screen_unavailable" | "needs_target" | "no_target"
         )
+}
+
+pub(crate) fn should_abort_task_immediately(code: &str, task_state_known: bool, live_text: bool) -> bool {
+    is_always_terminal_error_code(code)
+        || (!task_state_known && live_text && matches!(code.trim(), "task" | "live_error"))
+}
+
+fn is_stop_notice_message(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    matches!(
+        trimmed,
+        "已停止。" | "已停止。已派发的操作结果待核对。" | "已连续按两次 Esc 停止。"
+    ) || trimmed.starts_with("已停止：")
 }
 
 /// Pure structured routing metadata for terminal frontend errors (zero prose substring guessing).
@@ -932,6 +955,67 @@ fn progress_error_event_payload(
         payload["journalId"] = jid.clone();
     }
     payload
+}
+
+fn emit_task_terminal_error(
+    app: &AppHandle,
+    journal_id: Option<&Value>,
+    code: &str,
+    message: &str,
+    provider: &str,
+) {
+    if is_stop_notice_message(message) {
+        return;
+    }
+    let dec = classify_brain_error(code, message, provider, false);
+    let _ = app.emit("progress", progress_error_event_payload(false, journal_id, &dec, true));
+}
+
+fn emit_live_terminal_error(app: &AppHandle, stream_id: &str, code: &str, message: &str, provider: &str) {
+    if is_stop_notice_message(message) {
+        return;
+    }
+    let dec = classify_brain_error(code, message, provider, false);
+    let _ = app.emit_to("island", "live", live_error_event_payload(stream_id, &dec, true));
+}
+
+fn take_live_state_terminal_error(
+    prev_task_active: bool,
+    state_task_active: Option<bool>,
+    ended: bool,
+    state_error: Option<&str>,
+    resuming: bool,
+    pending_turn_error: &mut Option<BrainErrorDecision>,
+    has_emitted_error: bool,
+) -> Option<BrainErrorDecision> {
+    if prev_task_active
+        && state_task_active == Some(false)
+        && let Some(dec) = pending_turn_error.take()
+    {
+        return Some(dec);
+    }
+    if !ended {
+        return None;
+    }
+    if let Some(dec) = pending_turn_error.take() {
+        return Some(dec);
+    }
+    if has_emitted_error {
+        return None;
+    }
+    if let Some(err) = state_error.filter(|e| !e.is_empty()) {
+        let formatted = format_brain_error(None, err, "raixis");
+        return Some(classify_brain_error("live_error", &formatted, "raixis", false));
+    }
+    if resuming {
+        return Some(classify_brain_error(
+            "live_error",
+            "任务已结束，请重新开启麦克风。",
+            "raixis",
+            false,
+        ));
+    }
+    None
 }
 
 pub(crate) fn is_non_retryable_live_error(err: &str) -> bool {
@@ -1692,7 +1776,7 @@ impl IdleTurnTracker {
                         self.busy_seen = true;
                         false
                     }
-                    "done" | "stopped" => {
+                    "done" | "stopped" | "failed" => {
                         self.task_active = false;
                         !self.busy_seen
                     }
@@ -1927,6 +2011,7 @@ fn execute_idle_ui_turn(
                         stop_err = Some(format!("本机执行连接中断：{err}"));
                         break;
                     }
+                    pending_idle_error = None;
                     tracker.reset_for_followup(Instant::now());
                 }
                 Ok(HostCmd::AnswerInsert { text: insert_text, .. }) => {
@@ -1935,6 +2020,7 @@ fn execute_idle_ui_turn(
                         stop_err = Some(format!("本机执行连接中断：{err}"));
                         break;
                     }
+                    pending_idle_error = None;
                     tracker.reset_for_followup(Instant::now());
                 }
                 Ok(HostCmd::Disconnect) => {
@@ -2066,7 +2152,7 @@ fn execute_idle_ui_turn(
                     );
                 }
                 BrainEvent::TaskUpdated(t) => match t.state.as_str() {
-                    "done" => {
+                    "active" | "done" => {
                         pending_idle_error = None;
                     }
                     "stopped" | "failed" => {
@@ -3116,6 +3202,23 @@ fn sync_trace_command_results<T: freefall_client_core::transport::Transport>(
     *recorded_total = total;
 }
 
+/// Register any `BrainEvent::Commands` entries before draining newly completed `CommandResult`s
+/// produced synchronously inside `Client::pump`, so early loop exits never leave failed steps
+/// recorded as false successes in `task-history.json`.
+fn record_pump_commands_and_results<T: freefall_client_core::transport::Transport>(
+    client: &Client<T>,
+    ev: Option<&BrainEvent>,
+    recorded_total: &mut usize,
+    trace: &mut TaskTrace,
+) {
+    if let Some(BrainEvent::Commands(cmds)) = ev {
+        for cmd in &cmds.cmds {
+            trace.push_command(&cmd.cmd_id, &cmd.line);
+        }
+    }
+    sync_trace_command_results(client, recorded_total, trace);
+}
+
 fn resolve_live_mic_uid(req_mic: Option<&str>) -> Result<String, String> {
     if let Some(uid) = req_mic.map(str::trim).filter(|s| !s.is_empty()) {
         let valid_hex = uid.len() == 64 && uid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
@@ -3159,18 +3262,48 @@ fn ensure_connected_session<'a>(
     voice_enabled: &Arc<AtomicBool>,
     seed_direct: bool,
 ) -> Result<(&'a mut PersistentSession, ResolvedScope), String> {
-    run.check()?;
+    ensure_connected_session_coded(
+        run,
+        slot,
+        official,
+        overlay,
+        app,
+        req,
+        service,
+        shutdown_flag,
+        voice_player,
+        voice_enabled,
+        seed_direct,
+    )
+    .map_err(|(_, msg)| msg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_connected_session_coded<'a>(
+    run: &Arc<Run>,
+    slot: &'a mut Option<PersistentSession>,
+    official: bool,
+    overlay: &NativeOverlayService,
+    app: &AppHandle,
+    req: &Value,
+    service: &ResolvedService,
+    shutdown_flag: &AtomicBool,
+    voice_player: &Arc<NativeVoicePlayer>,
+    voice_enabled: &Arc<AtomicBool>,
+    seed_direct: bool,
+) -> Result<(&'a mut PersistentSession, ResolvedScope), (&'static str, String)> {
+    run.check().map_err(|e| ("stopped", e))?;
     if shutdown_flag.load(Ordering::Acquire) {
-        return Err("已停止。".into());
+        return Err(("stopped", "已停止。".into()));
     }
     let mode_str = req["mode"].as_str().unwrap_or("drive");
-    let mode = Mode::parse(mode_str).ok_or_else(|| "请检查操作模式。".to_string())?;
+    let mode = Mode::parse(mode_str).ok_or_else(|| ("task", "请检查操作模式。".to_string()))?;
     let confirm_risky = confirmation::enabled(req);
     let tolerance_str = req["tolerance"].as_str().unwrap_or("standard").to_string();
     let pointer_visual = req["pointer"].as_bool().unwrap_or(true);
 
-    let scope = resolve_scope(req)?;
-    run.check()?;
+    let scope = resolve_scope(req).map_err(|e| ("needs_target", e))?;
+    run.check().map_err(|e| ("stopped", e))?;
     if mode == Mode::Drive {
         // Dispatch window style update onto the UI thread instead of calling
         // synchronous cross-thread `SetWindowPos` from the worker thread (avoids AB-BA deadlock).
@@ -3181,7 +3314,7 @@ fn ensure_connected_session<'a>(
             }
         });
         if let Some(required_pid) = island::restore_target_pid(req) {
-            run.check()?;
+            run.check().map_err(|e| ("stopped", e))?;
             app.state::<island::FocusTracker>().restore_external_focus(required_pid);
         }
     }
@@ -3193,7 +3326,7 @@ fn ensure_connected_session<'a>(
     // Populate mic env on both `live` and single-shot `voice` turns so per-mic calibration
     // and per-mic DPAPI speaker verification work in OSS/single-shot mode too, while typed
     // turns (`op == "task"`) omit them and `BrainFingerprint::can_serve()` reuses the Brain.
-    populate_turn_mic_env(&mut fp, req)?;
+    populate_turn_mic_env(&mut fp, req).map_err(|e| ("audio", e))?;
     populate_task_token_limit_env(&mut fp, req);
     if !official && let Some(lang) = allowed_speech_language(req["speechLanguage"].as_str()) {
         fp.extra_env.insert("STARDIVE_SPEECH_LANGUAGE".into(), lang.to_string());
@@ -3204,7 +3337,8 @@ fn ensure_connected_session<'a>(
     );
     let endpoint = app
         .state::<BrainManager>()
-        .ensure_running_with_keys(fp, &service.keys)?;
+        .ensure_running_with_keys(fp, &service.keys)
+        .map_err(|e| ("disconnected", e))?;
     crate::log_bridge_note(
         "INFO",
         "session_brain_ready",
@@ -3214,10 +3348,10 @@ fn ensure_connected_session<'a>(
     );
 
     if shutdown_flag.load(Ordering::Acquire) {
-        return Err("已停止。".into());
+        return Err(("stopped", "已停止。".into()));
     }
 
-    run.check()?;
+    run.check().map_err(|e| ("stopped", e))?;
     voice_enabled.store(false, Ordering::Release);
     voice_player.flush();
     let drawing_on = req["drawingOn"].as_bool().unwrap_or(true);
@@ -3263,7 +3397,8 @@ fn ensure_connected_session<'a>(
             mode == Mode::Background,
             drawing_on.then(|| overlay.clone()),
             display_key,
-        )?;
+        )
+        .map_err(|e| ("disconnected", e))?;
 
         if mode == Mode::Drive {
             backends.input = Box::new(freefall_windows::win::input::WinInput::desktop_with_display(
@@ -3272,16 +3407,19 @@ fn ensure_connected_session<'a>(
             freefall_windows::win::catalog::prewarm_async();
         }
 
-        run.check()?;
+        run.check().map_err(|e| ("stopped", e))?;
         let mut transport =
-            PrioritizedWsTransport::connect(&endpoint.ws_url, CONNECT_TIMEOUT, BackpressureConfig::default())?;
-        run.check()?;
+            PrioritizedWsTransport::connect(&endpoint.ws_url, CONNECT_TIMEOUT, BackpressureConfig::default())
+                .map_err(|e| ("disconnected", e))?;
+        run.check().map_err(|e| ("stopped", e))?;
         transport.set_media_guard_verdict(freefall_windows::win::desktop_guard::media_verdict);
         let sender = transport.sender();
 
         let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
         cfg.mode = mode;
-        cfg.scope = scope.capture_scope(backends.capture.selected_display())?;
+        cfg.scope = scope
+            .capture_scope(backends.capture.selected_display())
+            .map_err(|e| ("needs_target", e))?;
         confirmation::configure(&mut cfg, confirm_risky);
         cfg.advertise_live = true;
         cfg.advertise_seed_direct = seed_direct;
@@ -3308,10 +3446,10 @@ fn ensure_connected_session<'a>(
 
         // Bidirectional owner_nonce / owner_proof HMAC-SHA256 handshake (cancels probe EXE).
         crate::log_bridge_note("INFO", "session_ws_connected", None, None, None);
-        let created = client.start(CONNECT_TIMEOUT)?;
-        run.check()?;
+        let created = client.start(CONNECT_TIMEOUT).map_err(|e| ("disconnected", e))?;
+        run.check().map_err(|e| ("stopped", e))?;
         crate::log_bridge_note("INFO", "session_created", None, None, None);
-        verify_disclosure(&created, service)?;
+        verify_disclosure(&created, service).map_err(|e| ("disconnected", e))?;
 
         *slot = Some(PersistentSession {
             key: desired_key,
@@ -3327,7 +3465,7 @@ fn ensure_connected_session<'a>(
     {
         let session = slot.as_mut().expect("session just initialized");
         session.client.reset_stopped_for_new_run();
-        run.bind(session)?;
+        run.bind(session).map_err(|e| ("stopped", e))?;
     }
     // Bind the current run before queuing any post-handshake user data.
     if !reusable && let Ok(paths) = BrainRuntimePaths::discover_desktop() {
@@ -3336,7 +3474,7 @@ fn ensure_connected_session<'a>(
         if is_memory_provider(&service.provider)
             && let Ok(mem) = load_dpapi_memory(&paths.service_home, &service.provider)
         {
-            run.check()?;
+            run.check().map_err(|e| ("stopped", e))?;
             let ok = {
                 let session = slot.as_mut().expect("session just initialized");
                 sender_can_deliver_control(&session.sender) && {
@@ -3353,13 +3491,13 @@ fn ensure_connected_session<'a>(
             };
             if !ok {
                 *slot = None;
-                return Err("本机执行连接中断：记忆状态同步失败。".into());
+                return Err(("disconnected", "本机执行连接中断：记忆状态同步失败。".into()));
             }
             if pending_clear {
                 clear_pending_memory_clear(&paths.service_home);
             }
         } else if pending_clear {
-            run.check()?;
+            run.check().map_err(|e| ("stopped", e))?;
             let ok = {
                 let session = slot.as_mut().expect("session just initialized");
                 sender_can_deliver_control(&session.sender)
@@ -3368,7 +3506,7 @@ fn ensure_connected_session<'a>(
             };
             if !ok {
                 *slot = None;
-                return Err("本机执行连接中断：记忆状态同步失败。".into());
+                return Err(("disconnected", "本机执行连接中断：记忆状态同步失败。".into()));
             }
             clear_pending_memory_clear(&paths.service_home);
         }
@@ -3451,11 +3589,21 @@ fn execute_task(
     let journal_id = req["journalId"].as_str().unwrap_or("").to_string();
     journal::append(&journal_id, json!({"event": "embedded_task_start"}));
 
-    let service = resolve_service(req, official)?;
+    let req_provider = req["provider"].as_str().unwrap_or(if official { "raixis" } else { "" });
+    let service = match resolve_service_coded(req, official) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            emit_task_terminal_error(app, Some(&req["journalId"]), code, &msg, req_provider);
+            return Err(msg);
+        }
+    };
     let profile = if service.provider == "raixis" {
         let prof = raixis_profile.lock().ok().and_then(|g| g.clone());
-        if let Some(ref p) = prof {
-            p.validate_for_run()?;
+        if let Some(ref p) = prof
+            && let Err((code, msg)) = p.validate_for_run_code()
+        {
+            emit_task_terminal_error(app, Some(&req["journalId"]), code, &msg, &service.provider);
+            return Err(msg);
         }
         prof
     } else {
@@ -3463,7 +3611,7 @@ fn execute_task(
     };
 
     let seed_direct = seed_direct_for(&service.provider, profile.as_ref().is_some_and(|p| p.qwen_realtime));
-    let (session, scope) = ensure_connected_session(
+    let (session, scope) = match ensure_connected_session_coded(
         run,
         slot,
         official,
@@ -3475,7 +3623,13 @@ fn execute_task(
         voice_player,
         voice_enabled,
         seed_direct,
-    )?;
+    ) {
+        Ok(pair) => pair,
+        Err((code, msg)) => {
+            emit_task_terminal_error(app, Some(&req["journalId"]), code, &msg, &service.provider);
+            return Err(msg);
+        }
+    };
 
     let _ = app.emit(
         "progress",
@@ -3501,7 +3655,9 @@ fn execute_task(
         Ok(sent) => sent,
         Err(err) => {
             *slot = None;
-            return Err(format!("无法继续捕获所选范围：{err}"));
+            let msg = format!("无法继续捕获所选范围：{err}");
+            emit_task_terminal_error(app, Some(&req["journalId"]), "capture_start", &msg, &service.provider);
+            return Err(msg);
         }
     };
     on_frame(first_sent);
@@ -3519,7 +3675,9 @@ fn execute_task(
     run.check()?;
     if let Err(err) = session.client.send_text_with_live_provider(&text, live_provider) {
         *slot = None;
-        return Err(format!("本机执行连接中断：{err}"));
+        let msg = format!("本机执行连接中断：{err}");
+        emit_task_terminal_error(app, Some(&req["journalId"]), "disconnected", &msg, &service.provider);
+        return Err(msg);
     }
     report(crate::funnel::Stage::Command);
 
@@ -3602,7 +3760,15 @@ fn execute_task(
                         ) {
                             fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
                             drop_session = true;
-                            stop_err = Some("本机执行连接中断：记忆状态同步失败。".into());
+                            let msg = "本机执行连接中断：记忆状态同步失败。".to_string();
+                            emit_task_terminal_error(
+                                app,
+                                Some(&req["journalId"]),
+                                "disconnected",
+                                &msg,
+                                &service.provider,
+                            );
+                            stop_err = Some(msg);
                             break;
                         }
                     } else if should_mark_deferred_fastbrain_clear(&provider, Some(&resident_provider), clear)
@@ -3644,7 +3810,9 @@ fn execute_task(
         if let Err(err) = session.client.poll_user() {
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
             drop_session = true;
-            break Err(format!("键鼠安全监控异常：{err}"));
+            let msg = format!("键鼠安全监控异常：{err}");
+            emit_task_terminal_error(app, Some(&req["journalId"]), "disconnected", &msg, &service.provider);
+            break Err(msg);
         }
         if session.client.take_escape_pressed() && pending_confirm.is_some() {
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
@@ -3659,9 +3827,13 @@ fn execute_task(
         }
 
         // Process Stop and physical takeover before acting on a queued click.
-        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision, Some(trace)) {
+        let confirm_res = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision, Some(trace));
+        sync_trace_command_results(&session.client, &mut recorded_results_total, trace);
+        if let Err(err) = confirm_res {
             drop_session = true;
-            break Err(format!("确认回传失败：{err}"));
+            let msg = format!("确认回传失败：{err}");
+            emit_task_terminal_error(app, Some(&req["journalId"]), "disconnected", &msg, &service.provider);
+            break Err(msg);
         }
         let now = Instant::now();
         let mut wait = if session.client.has_pending_inspect() {
@@ -3682,10 +3854,14 @@ fn execute_task(
         let ev = match session.client.pump(wait) {
             Ok(ev) => ev,
             Err(err) => {
+                sync_trace_command_results(&session.client, &mut recorded_results_total, trace);
                 drop_session = true;
-                break Err(format!("本机执行连接中断：{err}"));
+                let msg = format!("本机执行连接中断：{err}");
+                emit_task_terminal_error(app, Some(&req["journalId"]), "disconnected", &msg, &service.provider);
+                break Err(msg);
             }
         };
+        record_pump_commands_and_results(&session.client, ev.as_ref(), &mut recorded_results_total, trace);
         if session.client.stopped() {
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
             let _ = app.emit_to("island", "ui_surface_escape", json!({}));
@@ -3777,10 +3953,6 @@ fn execute_task(
                     );
                 }
                 BrainEvent::Commands(cmds) => {
-                    for cmd in &cmds.cmds {
-                        trace.push_command(&cmd.cmd_id, &cmd.line);
-                    }
-                    sync_trace_command_results(&session.client, &mut recorded_results_total, trace);
                     if let Some(first) = cmds.cmds.first() {
                         let verb = first.line.split_whitespace().next().unwrap_or("do");
                         let _ = app.emit(
@@ -3805,15 +3977,7 @@ fn execute_task(
                         crate::log_bridge_note("INFO", "task_non_terminal_error", Some(&dec.code), None, None);
                     } else {
                         last_error = Some(dec.clone());
-                        if task_state.is_none()
-                            && (e.code == "missing_key"
-                                || is_always_terminal_error_code(&e.code)
-                                || (live_text
-                                    && matches!(
-                                        e.code.as_str(),
-                                        "task" | "insufficient_credits" | "auth_expired" | "live_error"
-                                    )))
-                        {
+                        if should_abort_task_immediately(&e.code, task_state.is_some(), live_text) {
                             let _ = app.emit(
                                 "progress",
                                 progress_error_event_payload(false, Some(&req["journalId"]), &dec, true),
@@ -3919,8 +4083,6 @@ fn execute_task(
                 _ => {}
             }
         }
-        sync_trace_command_results(&session.client, &mut recorded_results_total, trace);
-
         // Frame pacing refresh while task executes.
         match step_frame_pacer(
             &mut session.client,
@@ -3933,12 +4095,15 @@ fn execute_task(
             Ok(sent) => on_frame(sent),
             Err(err) => {
                 drop_session = true;
-                break Err(format!("画面捕获中断：{err}"));
+                let msg = format!("画面捕获中断：{err}");
+                emit_task_terminal_error(app, Some(&req["journalId"]), "capture_start", &msg, &service.provider);
+                break Err(msg);
             }
         }
     };
 
     if let Some(ref mut s) = *slot {
+        sync_trace_command_results(&s.client, &mut recorded_results_total, trace);
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm, Some(trace));
         let _ = s.client.release_input();
     } else if let Some(card) = pending_confirm.take() {
@@ -4028,14 +4193,26 @@ fn execute_live(
         Some(_) => "",
     };
     // Never reinterpret a stale on-device preference as permission for cloud audio.
-    validate_live_speech_mode(speech)?;
+    if let Err(msg) = validate_live_speech_mode(speech) {
+        emit_live_terminal_error(app, &stream_id, "audio", &msg, "raixis");
+        return Err(msg);
+    }
 
     let paths = BrainRuntimePaths::discover_desktop()?;
-    let _speaker = validate_speaker_mode(req, &paths.service_home)?;
+    let _speaker = match validate_speaker_mode(req, &paths.service_home) {
+        Ok(s) => s,
+        Err(msg) => {
+            emit_live_terminal_error(app, &stream_id, "audio", &msg, "raixis");
+            return Err(msg);
+        }
+    };
 
     let profile = raixis_profile.lock().ok().and_then(|g| g.clone());
-    if let Some(ref p) = profile {
-        p.validate_for_run()?;
+    if let Some(ref p) = profile
+        && let Err((code, msg)) = p.validate_for_run_code()
+    {
+        emit_live_terminal_error(app, &stream_id, code, &msg, "raixis");
+        return Err(msg);
     }
 
     let (live_provider, supports_voice, hosted) =
@@ -4060,10 +4237,16 @@ fn execute_live(
         json!({"stream": stream_id, "kind": "route", "hosted": hosted, "nativePlayback": speak_voice}),
     );
 
-    let service = resolve_service(req, official)?;
+    let service = match resolve_service_coded(req, official) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            emit_live_terminal_error(app, &stream_id, code, &msg, provider_name);
+            return Err(msg);
+        }
+    };
     let mut scope = {
         let seed_direct = seed_direct_for(&service.provider, profile.as_ref().is_some_and(|p| p.qwen_realtime));
-        let (session, initial_scope) = ensure_connected_session(
+        let (session, initial_scope) = match ensure_connected_session_coded(
             run,
             slot,
             official,
@@ -4075,9 +4258,17 @@ fn execute_live(
             voice_player,
             voice_enabled,
             seed_direct,
-        )?;
+        ) {
+            Ok(pair) => pair,
+            Err((code, msg)) => {
+                emit_live_terminal_error(app, &stream_id, code, &msg, &service.provider);
+                return Err(msg);
+            }
+        };
         if session.created.voice_local == Some(true) {
-            return Err("本机服务已启用本地转写，无法开启连续语音。".into());
+            let msg = "本机服务已启用本地转写，无法开启连续语音。".to_string();
+            emit_live_terminal_error(app, &stream_id, "audio", &msg, &service.provider);
+            return Err(msg);
         }
         initial_scope
     };
@@ -4104,7 +4295,9 @@ fn execute_live(
             Ok(sent) => sent,
             Err(err) => {
                 *slot = None;
-                return Err(format!("无法继续捕获所选范围：{err}"));
+                let msg = format!("无法继续捕获所选范围：{err}");
+                emit_live_terminal_error(app, &stream_id, "capture_start", &msg, &service.provider);
+                return Err(msg);
             }
         };
         on_frame(sent);
@@ -4133,7 +4326,9 @@ fn execute_live(
         // Drain any stray idle events before starting a new live turn.
         if !drain_live_backlog(&mut session.client) {
             *slot = None;
-            return Err("旧语音会话未清空，请重新提交。".into());
+            let msg = "旧语音会话未清空，请重新提交。".to_string();
+            emit_live_terminal_error(app, &stream_id, "live_error", &msg, &service.provider);
+            return Err(msg);
         }
         run.check()?;
         let _ = app.emit(
@@ -4142,7 +4337,9 @@ fn execute_live(
         );
         if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
             *slot = None;
-            return Err(format!("实时语音启动失败：{err}"));
+            let msg = format!("实时语音启动失败：{err}");
+            emit_live_terminal_error(app, &stream_id, "live_error", &msg, &service.provider);
+            return Err(msg);
         }
         crate::log_bridge_note("INFO", "live_start_sent", Some("live"), None, None);
         (sent, br, err_rx, session.client.last_frame_captured_at())
@@ -4182,6 +4379,7 @@ fn execute_live(
     let mut turn_answers: Vec<String> = Vec::new();
     let mut turn_error: Option<String> = None;
     let mut pending_turn_error: Option<BrainErrorDecision> = None;
+    let mut last_live_emitted_error: Option<BrainErrorDecision> = None;
     let mut recorded_results_total = slot.as_ref().map_or(0, |s| s.client.results_total());
 
     loop {
@@ -4216,7 +4414,11 @@ fn execute_live(
                 let _ = session.client.stop_live(false);
                 let _ = session.client.release_input();
                 *slot = None;
-                return Err("等待收音状态超时，通话已停止。请核对最后一步。".into());
+                let msg = "等待收音状态超时，通话已停止。请核对最后一步。".to_string();
+                if last_live_emitted_error.is_none() {
+                    emit_live_terminal_error(app, &stream_id, "live_error", &msg, &service.provider);
+                }
+                return Err(msg);
             }
             if !saw_live_state && live_state_started.elapsed() >= LIVE_START_TIMEOUT {
                 crate::log_bridge_note("WARNING", "live_start_timeout", Some("live"), None, None);
@@ -4226,7 +4428,11 @@ fn execute_live(
                 let _ = session.client.stop_live(false);
                 let _ = session.client.release_input();
                 *slot = None;
-                return Err("实时语音启动超时，请重试。".into());
+                let msg = "实时语音启动超时，请重试。".to_string();
+                if last_live_emitted_error.is_none() {
+                    emit_live_terminal_error(app, &stream_id, "live_error", &msg, &service.provider);
+                }
+                return Err(msg);
             }
             if live_max.is_some_and(|limit| started.elapsed() >= limit) {
                 hit_limit = true;
@@ -4275,7 +4481,11 @@ fn execute_live(
                             fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
                             let _ = session.client.release_input();
                             *slot = None;
-                            return Err(format!("实时语音控制失败：{err}"));
+                            let msg = format!("实时语音控制失败：{err}");
+                            if last_live_emitted_error.is_none() {
+                                emit_live_terminal_error(app, &stream_id, "live_error", &msg, &service.provider);
+                            }
+                            return Err(msg);
                         }
                     }
                     Ok(HostCmd::StopTask) => {
@@ -4286,6 +4496,7 @@ fn execute_live(
                         turn_answers.clear();
                         turn_error = None;
                         pending_turn_error = None;
+                        last_live_emitted_error = None;
                         if task_active || pending_confirm.is_some() || busy_label || handoff {
                             bridge.clear_decision_audio();
                             spoken_answer = None;
@@ -4310,7 +4521,11 @@ fn execute_live(
                         if let Err(err) = session.client.send_text_with_live_provider(&text, Some(live_provider)) {
                             let _ = session.client.release_input();
                             *slot = None;
-                            return Err(format!("实时文本发送失败：{err}"));
+                            let msg = format!("实时文本发送失败：{err}");
+                            if last_live_emitted_error.is_none() {
+                                emit_live_terminal_error(app, &stream_id, "live_error", &msg, &service.provider);
+                            }
+                            return Err(msg);
                         }
                         let now_inst = Instant::now();
                         if !task_active {
@@ -4318,6 +4533,7 @@ fn execute_live(
                             turn_answers.clear();
                             turn_error = None;
                             pending_turn_error = None;
+                            last_live_emitted_error = None;
                         }
                         turn_started_at = Some((SystemTime::now(), now_inst));
                         turn_starting_until = arm_live_turn_handoff(now_inst);
@@ -4418,7 +4634,11 @@ fn execute_live(
                 fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
                 let _ = session.client.release_input();
                 *slot = None;
-                return Err(format!("键鼠安全监控异常：{err}"));
+                let msg = format!("键鼠安全监控异常：{err}");
+                if last_live_emitted_error.is_none() {
+                    emit_live_terminal_error(app, &stream_id, "live_error", &msg, &service.provider);
+                }
+                return Err(msg);
             }
             if session.client.take_escape_pressed() && pending_confirm.is_some() {
                 bridge.clear_decision_audio();
@@ -4442,20 +4662,26 @@ fn execute_live(
 
             // Process Stop and physical takeover before acting on a queued click.
             let had_confirm = pending_confirm.is_some();
-            if let Err(err) = poll_confirmation(
+            let confirm_res = poll_confirmation(
                 app,
                 &mut session.client,
                 &mut pending_confirm,
                 decision,
                 Some(&mut turn_trace),
-            ) {
+            );
+            sync_trace_command_results(&session.client, &mut recorded_results_total, &mut turn_trace);
+            if let Err(err) = confirm_res {
                 if !sender_can_deliver_control(&session.sender) || is_ws_transport_error(&err) {
                     disconnect_failure = Some(("确认回传失败", err));
                 } else {
                     bridge.clear_decision_audio();
                     let _ = session.client.release_input();
                     *slot = None;
-                    return Err(format!("确认回传失败：{err}"));
+                    let msg = format!("确认回传失败：{err}");
+                    if last_live_emitted_error.is_none() {
+                        emit_live_terminal_error(app, &stream_id, "live_error", &msg, &service.provider);
+                    }
+                    return Err(msg);
                 }
             }
             if had_confirm && pending_confirm.is_none() {
@@ -4487,6 +4713,7 @@ fn execute_live(
                 match session.client.pump(wait) {
                     Ok(ev) => ev,
                     Err(err) => {
+                        sync_trace_command_results(&session.client, &mut recorded_results_total, &mut turn_trace);
                         disconnect_failure = Some(("实时连接已断开", err));
                         None
                     }
@@ -4494,6 +4721,12 @@ fn execute_live(
             };
 
             if disconnect_failure.is_none() {
+                record_pump_commands_and_results(
+                    &session.client,
+                    ev.as_ref(),
+                    &mut recorded_results_total,
+                    &mut turn_trace,
+                );
                 for (diag_ev, diag_op, diag_code) in session.client.drain_dialogue_diagnostics() {
                     let level = if diag_ev == "dialogue_retry_reject" {
                         "WARNING"
@@ -4535,6 +4768,7 @@ fn execute_live(
                         BrainEvent::LiveState(st) => {
                             saw_live_state = true;
                             let has_error = st.error.as_deref().is_some_and(|e| !e.is_empty());
+                            let prev_task_active = task_active;
                             crate::log_bridge_note(
                                 "INFO",
                                 if st.on { "live_state_on" } else { "live_state_off" },
@@ -4548,7 +4782,12 @@ fn execute_live(
                                     busy_label = false;
                                 }
                             }
-                            match audio.observe(st.on, st.task_active.filter(|_| !has_error)) {
+                            let mic_update = audio.observe(st.on, st.task_active.filter(|_| !has_error));
+                            let (ended, resuming_ended) = match mic_update {
+                                MicUpdate::Ended { resuming, .. } => (true, resuming),
+                                _ => (false, false),
+                            };
+                            match mic_update {
                                 MicUpdate::Ignored => {}
                                 MicUpdate::Paused => {
                                     task_active = true;
@@ -4599,6 +4838,18 @@ fn execute_live(
                                     }
                                     broke_live = true;
                                 }
+                            }
+                            if let Some(dec) = take_live_state_terminal_error(
+                                prev_task_active,
+                                st.task_active,
+                                ended,
+                                st.error.as_deref(),
+                                resuming_ended,
+                                &mut pending_turn_error,
+                                last_live_emitted_error.is_some(),
+                            ) {
+                                last_live_emitted_error = Some(dec.clone());
+                                let _ = app.emit_to("island", "live", live_error_event_payload(&stream_id, &dec, true));
                             }
                         }
                         BrainEvent::LiveTranscript(tr) if tr.confirm_id.is_some() => {
@@ -4686,6 +4937,7 @@ fn execute_live(
                                     turn_answers.clear();
                                     turn_error = None;
                                     pending_turn_error = None;
+                                    last_live_emitted_error = None;
                                 }
                                 turn_started_at = Some((SystemTime::now(), now_inst));
                             }
@@ -4718,9 +4970,11 @@ fn execute_live(
                             }
                             if t.state == "active" || t.state == "done" {
                                 pending_turn_error = None;
+                                last_live_emitted_error = None;
                             } else if matches!(t.state.as_str(), "failed" | "stopped")
                                 && let Some(dec) = pending_turn_error.take()
                             {
+                                last_live_emitted_error = Some(dec.clone());
                                 let _ = app.emit_to("island", "live", live_error_event_payload(&stream_id, &dec, true));
                             }
                             let fallback_res = if !turn_answers.is_empty() {
@@ -4826,10 +5080,6 @@ fn execute_live(
                             }
                         }
                         BrainEvent::Commands(cmds) => {
-                            for cmd in &cmds.cmds {
-                                turn_trace.push_command(&cmd.cmd_id, &cmd.line);
-                            }
-                            sync_trace_command_results(&session.client, &mut recorded_results_total, &mut turn_trace);
                             if let Some(first) = cmds.cmds.first() {
                                 let verb = first.line.split_whitespace().next().unwrap_or("do");
                                 let _ = app.emit(
@@ -4920,13 +5170,13 @@ fn execute_live(
                                 }
                                 turn_error = Some(dec.text.clone());
                                 pending_turn_error = None;
+                                last_live_emitted_error = Some(dec.clone());
                                 let _ = app.emit_to("island", "live", live_error_event_payload(&stream_id, &dec, true));
                             }
                         }
                         _ => {}
                     }
                 }
-                sync_trace_command_results(&session.client, &mut recorded_results_total, &mut turn_trace);
                 if broke_live {
                     break;
                 }
@@ -4959,7 +5209,17 @@ fn execute_live(
                                 );
                                 let _ = session.client.release_input();
                                 *slot = None;
-                                return Err(format!("画面捕获中断：{err}"));
+                                let msg = format!("画面捕获中断：{err}");
+                                if last_live_emitted_error.is_none() {
+                                    emit_live_terminal_error(
+                                        app,
+                                        &stream_id,
+                                        "capture_start",
+                                        &msg,
+                                        &service.provider,
+                                    );
+                                }
+                                return Err(msg);
                             }
                         }
                     }
@@ -4996,7 +5256,11 @@ fn execute_live(
             )
             .is_none()
             {
-                return Err(format!("{err_prefix}：{raw_err}"));
+                let msg = format!("{err_prefix}：{raw_err}");
+                if last_live_emitted_error.is_none() {
+                    emit_live_terminal_error(app, &stream_id, "live_error", &msg, &service.provider);
+                }
+                return Err(msg);
             }
 
             if task_active || busy_label {
@@ -5171,6 +5435,7 @@ fn execute_live(
                             }
                         }
                         queued_event = first_ev;
+                        last_live_emitted_error = None;
                         recorded_results_total = slot.as_ref().map_or(0, |s| s.client.results_total());
                         crate::log_bridge_note("INFO", "live_ws_reconnected", Some("live"), None, None);
                         break true;
@@ -5183,13 +5448,18 @@ fn execute_live(
             };
 
             if !reconnected {
-                return Err(format!("{err_prefix}：{last_reconnect_err}"));
+                let msg = format!("{err_prefix}：{last_reconnect_err}");
+                if last_live_emitted_error.is_none() {
+                    emit_live_terminal_error(app, &stream_id, "live_error", &msg, &service.provider);
+                }
+                return Err(msg);
             }
         }
     }
 
     bridge.active.store(false, Ordering::Release);
     if let Some(ref mut s) = *slot {
+        sync_trace_command_results(&s.client, &mut recorded_results_total, &mut turn_trace);
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm, Some(&mut turn_trace));
         let _ = s.client.release_input();
         if need_stop_drain && !drain_live_stop_ack(&mut s.client, LIVE_STOP_DRAIN_TIMEOUT) {
@@ -5339,13 +5609,20 @@ fn step_frame_pacer(
 // ---------------------------------------------------------------------------
 
 fn resolve_service(req: &Value, official: bool) -> Result<ResolvedService, String> {
+    resolve_service_coded(req, official).map_err(|(_, msg)| msg)
+}
+
+fn resolve_service_coded(req: &Value, official: bool) -> Result<ResolvedService, (&'static str, String)> {
     let provider = req["provider"]
         .as_str()
         .unwrap_or(if official { "raixis" } else { "" })
         .trim();
     if provider == "raixis" {
         if !official {
-            return Err("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号接入。".into());
+            return Err((
+                "missing_key",
+                "开源自编译版仅支持自有密钥或本地模型，不提供锐识账号接入。".into(),
+            ));
         }
         return Ok(ResolvedService {
             provider: "raixis".into(),
@@ -5355,10 +5632,10 @@ fn resolve_service(req: &Value, official: bool) -> Result<ResolvedService, Strin
         });
     }
     if official {
-        return Err("官方版仅支持锐识账号接入，请先登录锐识账号。".into());
+        return Err(("auth_expired", "官方版仅支持锐识账号接入，请先登录锐识账号。".into()));
     }
-    let paths = BrainRuntimePaths::discover_desktop()?;
-    resolve_oss_service(provider, req, &paths.service_home)
+    let paths = BrainRuntimePaths::discover_desktop().map_err(|e| ("disconnected", e))?;
+    resolve_oss_service(provider, req, &paths.service_home).map_err(|e| ("missing_key", e))
 }
 
 fn resolve_oss_service(provider: &str, req: &Value, service_home: &Path) -> Result<ResolvedService, String> {
@@ -7539,21 +7816,46 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         });
         assert!(task_tracker.on_event(&listening, t0 + Duration::from_secs(2)));
 
-        // Non-terminal warning never prematurely closes an idle turn; always-terminal error does.
-        let mut warn_tracker = IdleTurnTracker::new(t0);
-        let speech_fb = BrainEvent::Error(ErrorEvent {
-            code: "audio".into(),
-            message: "voice fallback".into(),
-            speech_fallback: Some(true),
-            audio_end_id: None,
+        // TaskUpdated("failed") also clears `task_active` so Listening settles instead of hanging.
+        let mut failed_tracker = IdleTurnTracker::new(t0);
+        assert!(!failed_tracker.on_event(&active, t0 + Duration::from_millis(50)));
+        let failed = BrainEvent::TaskUpdated(TaskUpdated {
+            task_id: json!(1),
+            title: "t".into(),
+            state: "failed".into(),
+            origin: Some("user".into()),
+            notes: None,
+            needs_input: None,
+            routine: None,
         });
-        assert!(is_non_terminal_error_event(&ErrorEvent {
+        assert!(!failed_tracker.on_event(&failed, t0 + Duration::from_secs(1)));
+        assert!(failed_tracker.on_event(&listening, t0 + Duration::from_secs(1)));
+
+        // Genuine non-terminal warning code never prematurely closes an idle turn.
+        let mut warn_tracker = IdleTurnTracker::new(t0);
+        let step_warn = ErrorEvent {
+            code: "step_failed".into(),
+            message: "retryable step failure".into(),
+            speech_fallback: None,
+            audio_end_id: None,
+        };
+        assert!(is_non_terminal_error_event(&step_warn));
+        assert!(!warn_tracker.on_event(&BrainEvent::Error(step_warn), t0 + Duration::from_millis(50)));
+
+        // Windows has no local on-device speech fallback consumer, so `audio` errors with
+        // `speech_fallback: Some(true)` MUST NOT be swallowed and must surface as terminal voice-settings errors.
+        let speech_fb = ErrorEvent {
             code: "audio".into(),
             message: "voice fallback".into(),
             speech_fallback: Some(true),
             audio_end_id: None,
-        }));
-        assert!(!warn_tracker.on_event(&speech_fb, t0 + Duration::from_millis(50)));
+        };
+        assert!(!is_non_terminal_error_event(&speech_fb));
+        let fb_dec = classify_brain_error(&speech_fb.code, &speech_fb.message, "raixis", false);
+        assert!(fb_dec.terminal);
+        assert_eq!(fb_dec.settings_pane, "voice-settings");
+        assert!(warn_tracker.on_event(&BrainEvent::Error(speech_fb), t0 + Duration::from_millis(55)));
+
         let auth_err = BrainEvent::Error(ErrorEvent {
             code: "auth_expired".into(),
             message: "session expired".into(),
@@ -7750,6 +8052,69 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         let voice = classify_brain_error("audio", "No speech heard", "raixis", false);
         assert!(voice.terminal);
         assert_eq!(voice.settings_pane, "voice-settings");
+
+        // Finding 8: always-terminal error codes abort execute_task immediately even while task_state is known/active.
+        for code in ["auth_expired", "insufficient_credits", "missing_key", "capture_start", "live_error"] {
+            assert!(should_abort_task_immediately(code, true, false), "{code} must abort when active");
+            assert!(should_abort_task_immediately(code, false, false), "{code} must abort when unknown");
+        }
+        assert!(!should_abort_task_immediately("task", true, false));
+        assert!(!should_abort_task_immediately("task", true, true));
+        assert!(should_abort_task_immediately("task", false, true));
+
+        // Finding 3: RaixisProfile::validate_for_run_code returns structured codes (never prose guessing).
+        let unsigned = RaixisProfile::from_bridge_value(&json!({"signed": false, "expired": true}));
+        assert_eq!(unsigned.validate_for_run_code().unwrap_err().0, "auth_expired");
+        let low_credit = RaixisProfile::from_bridge_value(&json!({"signed": true, "credits": 0, "debt": 0}));
+        assert_eq!(low_credit.validate_for_run_code().unwrap_err().0, "insufficient_credits");
+
+        // Finding 3: LiveState flushes pending_turn_error on task_active true->false and on live end,
+        // while preserving an already-emitted structured error (e.g. auth_expired) over generic live_error.
+        let mut pending = Some(classify_brain_error("task", "任务失败", "raixis", true));
+        let flushed_drop = take_live_state_terminal_error(true, Some(false), false, None, false, &mut pending, false);
+        assert_eq!(flushed_drop.as_ref().map(|d| d.text.as_str()), Some("任务失败"));
+        assert!(pending.is_none());
+
+        let mut pending2 = Some(classify_brain_error("task", "通话终止前失败", "raixis", true));
+        let flushed_end = take_live_state_terminal_error(false, None, true, None, false, &mut pending2, false);
+        assert_eq!(flushed_end.as_ref().map(|d| d.text.as_str()), Some("通话终止前失败"));
+        assert!(pending2.is_none());
+
+        let mut none_p = None;
+        let auth_msg = Some("登录已过期");
+        let suppressed = take_live_state_terminal_error(false, None, true, auth_msg, false, &mut none_p, true);
+        assert!(suppressed.is_none());
+        let gw_msg = Some("网关中断");
+        let fallback_live = take_live_state_terminal_error(false, None, true, gw_msg, false, &mut none_p, false)
+            .expect("expected live_error when no prior structured error");
+        assert_eq!(fallback_live.code, "live_error");
+        assert_eq!(fallback_live.problem_kind, "reconnect");
+    }
+
+    #[test]
+    fn record_pump_commands_and_results_captures_failed_final_step_before_early_exit() {
+        use freefall_client_core::fakes;
+        use freefall_client_core::transport::{Transport, mem_pair};
+
+        let (backends, handles) = fakes::backends();
+        *handles.fail_after.borrow_mut() = Some(0);
+        let (end, mut peer) = mem_pair();
+        let cfg = ClientConfig::new("stardive-windows/0.1");
+        let mut client = Client::new(cfg, end, backends);
+        peer.send_text(r#"{"type":"computer.commands","data":{"cmds":[{"cmd_id":"c-fail","line":"press a"}]}}"#.into())
+            .unwrap();
+
+        let mut recorded_total = client.results_total();
+        let mut trace = TaskTrace::default();
+        let ev = client.pump(Duration::ZERO).unwrap();
+        // Sync immediately after pump (before any early break on stopped()/TaskUpdated/Error).
+        record_pump_commands_and_results(&client, ev.as_ref(), &mut recorded_total, &mut trace);
+
+        assert_eq!(trace.steps, vec!["失败 · 按键"]);
+        assert_eq!(trace.step_records.len(), 1);
+        assert_eq!(trace.step_records[0].status, "failed");
+        assert!(!trace.step_records[0].ok);
+        assert_eq!(trace.step_records[0].error.as_deref(), Some("input"));
     }
 
     #[test]
