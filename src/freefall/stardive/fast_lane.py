@@ -84,7 +84,6 @@ def match_fast_lane(
     text: str,
     *,
     mode: str,
-    capture_mode: str,
     platform: str | None,
     app: str | None,
     last_scroll: tuple[float, int, int] | None,
@@ -101,7 +100,10 @@ def match_fast_lane(
     """
     t0 = time.perf_counter()
     cleaned = text.strip() if isinstance(text, str) else ""
-    norm_phrase = cleaned.rstrip(" .!。！").strip()
+    # Guards inspect the phrase instant.match will actually evaluate (polite
+    # lead-ins and trailing punctuation stripped) so `请你撤回` in 微信 or
+    # `请你下一页` in Keynote cannot bypass the bare-phrase guards below.
+    norm_phrase = instant.strip_polite_prefix(cleaned)
     if (
         not cleaned
         or readonly
@@ -124,7 +126,7 @@ def match_fast_lane(
         return None, (time.perf_counter() - t0) * 1000.0
 
     if intent.kind == "open":
-        if not allow_open or capture_mode != "screen":
+        if not allow_open:
             return None, (time.perf_counter() - t0) * 1000.0
         # Enforce fast-brain `open APP_NAME` contract: reject URLs, paths, and folders.
         target = intent.text.strip()

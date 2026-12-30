@@ -1,7 +1,10 @@
 # Freefall protocol
 
 `freefall-protocol.v1.json` is the client-brain wire contract as JSON Schema
-(draft 2020-12). One WebSocket per session at `ws://127.0.0.1:8765/v1/session`.
+(draft 2020-12). Behavioral, safety, planning, and bidirectional macOS ↔ Windows
+parity rules live in [`docs/design/client-contract.md`](../docs/design/client-contract.md)
+and executable fixtures in [`protocol/client-contract/`](client-contract/README.md)
+(including [`parity_matrix.json`](client-contract/parity_matrix.json)). One WebSocket per session at `ws://127.0.0.1:8765/v1/session`.
 Each text frame is one JSON envelope `{type, id, session, ts, data}` and
 validates against the schema; binary frames carry media with a 13-byte header
 (`x-media`).
@@ -27,77 +30,19 @@ For `task.activate`, `task.dismiss` and `task.finish`, send the `task_id` from
 The brain treats malformed or out-of-range IDs as unknown tasks and leaves
 the current task unchanged.
 
-On macOS, a single-app Background or Drive task asking to open a folder may
+On macOS, a single-screen Background or Drive task asking to open a folder may
 attach an optional `open_folder` row reference to a double-click line.
 The reference carries a table ID and row number. The client checks the
-hit against the named directory row. Drive requires the shared app to be
-already in front and dispatches a physical double-click. Background
-selects the row alone before invoking the application's Open menu item
+hit against the named directory row. Drive requires the target window on the
+shared display to be already in front and dispatches a physical double-click.
+Background selects the row alone before invoking the application's Open menu item
 once. The title and the plain Command-O binding must agree. Drive also
 binds an explicitly requested double-click without changing the gesture.
-Explicit gestures in Background, live actions and linked-display commands
-must omit this field. A client that recognizes the field must reject an unsupported or stale binding. Older clients can
-ignore the field and execute the original gesture. Deploy the updated
-client with the brain to use the new behavior. A receipt alone cannot
+Explicit gestures in Background and live actions must omit this field. A client
+that recognizes the field must reject an unsupported or stale binding. Older
+clients can ignore the field and execute the original gesture. Deploy the
+updated client with the brain to use the new behavior. A receipt alone cannot
 establish that the window entered the requested directory.
-
-A Windows client can advertise `input.private_click` in an owner-bound
-Background session sharing one app. For Qwen real-time voice via Raixis,
-a single left click that refers to an earlier frame needs proof even
-when the JPEGs match.
-A window that covered the target may be absent from an app-only capture.
-The brain checks the entire frame sequence, the scene, the 64×64 target
-area and the control table. It sends the original
-`seq` and `frame_seq` plus `private_click_seq`, the last frame checked.
-The client requires that exact latest sequence, the original mapping and
-continuous proof of the same window. It checks the receiver and user
-takeover immediately before input. A missing or invalid proof stops the
-click. Never retry it as an ordinary click. Older clients keep the full
-image check.
-
-Windows clients that also advertise `input.bound_type` can retain a
-one-use reference to a focused, writable, non-password edit field at
-the click point. The receipt includes `text_target: "bound"` and
-`text_caret`, the insertion point in pixels of the click frame. No field
-contents leave the device in the receipt. The click's `at` records OS
-dispatch. The first view of the bound field must be captured strictly
-after the result envelope's `ts`, once the client has confirmed focus
-and the collapsed selection. The next background `type`
-names the click command in `after_click`. The brain checks every frame
-from the model's view through the latest capture. Only a blink at that
-caret can differ. Both `seq` and `frame_seq` name the last frame checked.
-If the client has already captured another frame it refuses the write.
-A changed surface, a missing frame, a new input or user takeover also
-invalidates the proof.
-
-Before editing, the client rechecks the process instance, window,
-element, focus, selection and original value. It attempts one write
-through UI Automation and reports `ax_result: "insertion_verified"`
-only after reading the expected value back from the same field.
-Reject an invalid or expired reference without posting keystrokes.
-
-For a plain arrow key that requires a single window, the brain must first
-check for `input.single_window` in this session's capabilities. Only a Mac
-client capturing one app in Background mode advertises it. Set
-`single_window: true` on the command, include its `frame_seq`, and use
-`press left`, `press right`, `press up` or `press down`. No modifiers,
-element references or other targeting fields are allowed. Omit the field
-for ordinary commands. Never send a guarded command to an older client.
-
-Before key-down the client checks the same bound process, its sole visible
-standard window and keyboard focus. Text entry, a dialog, a changed target
-or an inconclusive check stops the action. A capture can include helper
-surfaces, so its window count alone cannot establish this condition.
-Clients without support reject the command. Never retry as a plain key
-press. A successful receipt only confirms dispatch.
-
-`strategy_frame_advanced` is a negative receipt for this guarded command
-only. It guarantees that **no key event was posted**. A newer frame arrived
-before key-down while the original frame was still timely and the process,
-window, focus, permissions, sharing scope, display mapping and user control
-checks all passed. The brain may inspect the new frame and decide again.
-A missing receipt, timeout, takeover or any other refusal does not establish
-that condition. Never replay a previous key on the strength of this code.
 
 ## Transcription before submission
 
@@ -157,18 +102,21 @@ releases held input. An unrelated stop must discard any new recording too.
 ## Rules every client keeps
 
 - Only two execution modes exist: `drive` (foreground, the default) and
-  `background` (acts on the bound target app without moving the user's pointer).
+  `background` (acts on the selected screen without moving the user's pointer).
   Read-only questions still carry `readonly_mode: true` on the wire so clients
   refuse mutating input while allowing screen annotations (`ink.draw` / `draw`).
 - `session.create.platform` (`macos`, `windows`, `linux`; absent: the brain
   assumes its own OS) tells the brain which keyboard to plan for: ctrl
   shortcuts on Windows and Linux, where `cmd` is the Windows or Super key.
-- Full-screen capture is the default; Private mode binds to one app instance
-  (pid plus start time) and fails closed (no window, no frame; a foreign frame
-  or a reused pid stops capture for good).
-- Accessibility reads only the bound target. Secure text fields and everything
-  under them are never read or listed. Another app's name never goes to the
-  brain (`client.state.frontmost_app` is the target's name or null).
+- Every session shares **exactly one screen** (`session.create.displays` has
+  `maxItems: 1`). On multi-monitor setups, unshared displays are strictly
+  isolated: off-display pointers are omitted/null in `client.state`, unshared
+  foreground app/AX focus context is suppressed, and no frames or input cross
+  onto unshared displays.
+- Accessibility reads only the shared screen's frontmost/target window. Secure
+  text fields and everything under them are never read or listed. Off-display
+  app names never go to the brain (`client.state.frontmost_app` is null when
+  the frontmost window is on an unshared display).
 - Esc twice stops everything (`computer.input.nack` with scope `escape`). A client
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
 - Drawings never post input and are never drawn over a password field.
@@ -177,28 +125,8 @@ releases held input. An unrelated stop must discard any new recording too.
 
 ## Saved routines
 
-A client that owns local routines advertises `routines` in `session.create`.
-Wait for `session.created.routines == true` before sending `routines.set`.
-That message replaces the named plans in this session only. An empty list
-clears them. Registration never starts a task or reads another client's files.
-
-In Private mode, the last `task.updated` for a successful, user-started
-planner task can include a `routine` candidate. Offer it for review before
-saving. A done status alone is insufficient. Each step names a role and
-label, or explicitly returns control to the planner. A search step references
-a one-based word in the original request. No element numbers, coordinates,
-field values or raw typing commands belong in a routine. A single left click
-can become a press on the named element under it. For other gestures the
-element, when known, is only a hint for the planner.
-
-The user can type or say `run <name>` in the same target app. An explicit Run
-button sets `input.text.append.routine_only` to reject a missing routine
-instead of treating the stale name as a new request. A unique,
-enabled target in the current table goes through normal safety checks,
-confirmation and client acknowledgment. An unresolved step passes the
-original request and progress to the configured planner. A denial, a stop
-or an uncertain acknowledgment ends the run. Clients
-without this capability keep the ordinary task flow.
+Saved routines are disabled in single-screen-only sessions (`session.created`
+does not advertise `routines: true` and `routines.set` is refused).
 
 ### Scoped directory lookup (macOS, ax.directory)
 
@@ -208,9 +136,8 @@ shortcut) or a previous directory_token for readback. No app override.
 Only with ax.directory.window, a lookup may narrow the existing scope by
 directory_side (left/right/top/bottom) and directory_app (local application
 name, 1–100 characters). Never drop constraints on unsupported clients.
-Neither field grants access, changes the capture binding or applies to readback.
-Screen capture searches only the input display. Private capture requires the
-live capture binding and checks its process instance before any AX read. Responses
+Neither field grants access, widens the shared display, or applies to readback.
+Screen capture searches only the shared input display. Responses
 contain directory_status and, on a unique match, an opaque dir_ token and one
 numbered rectangle. No URL or other window's text crosses the wire.
 A Mac advertising ax.directory.local may mint a dir_local-<UUID> token for a verified ordinary local
@@ -219,7 +146,7 @@ ax.directory. The client must revalidate that proof at action time and fail
 closed on changes. Other dir_ tokens retain normal risk assessment.
 Only for a user-started task, Drive may first activate the matched window.
 Background can open that local folder without activation for an open gesture.
-A newly opened window must be on the input display and in the bound process,
+A newly opened window must be on the shared display and in the matched process,
 with matching directory evidence. Explicit double-clicks stay double-clicks.
 Use open_folder {table: token, n: 1} on the corresponding point, double,
 or select then Command-O. The client checks the process instance, window, row,
@@ -228,8 +155,7 @@ advertise this capability and receive only ordinary queries.
 
 With the optional `ax.controls` capability an owner task can request
 `ax.query` with only `query_id` and `controls_frame`. The Mac answers with
-the current bound application or the frontmost application on the shared
-screen. Only hit-tested actionable controls are returned, without field values.
+the frontmost application on the shared screen. Only hit-tested actionable controls are returned, without field values.
 Their id joins a short-lived opaque reference and the AX identifier with
 a vertical bar. The local gate checks the identifier and all label aliases.
 Only the display name, role and position go into the planner's list. A complete result has `controls_table` for one
@@ -259,14 +185,26 @@ on the session or client clock), `epoch` (monotonic turn/arbitration epoch),
 `sensitive_intent` (when true, the active user request involves payment or
 deletion, letting clients require manual confirmation for icon-only or generic
 targets).
-Older clients ignore these optional fields. Strict guarded commands
-(`private_click_seq`, `single_window`, and Windows `after_click`) must omit
-them so their minimal wire proofs stay intact.
+Older clients ignore these optional fields. Strict guarded `after_click`
+commands must omit them so their minimal wire proofs stay intact.
 
 Windows desktop clients advertise `input.open_app` for native activation by
 exact installed display name in owner-authenticated, full-screen Drive sessions.
-After `open`, check the matching `windows-app` receipt and query `open_cmd_id`
-on a fresh frame to confirm foreground focus before continuing.
+After `open`, check the matching canonical `workspace` receipt (`open: "app"`
+and `opened_app`; legacy `windows-app` receipts remain accepted on read during
+transition) and query `open_cmd_id` on a fresh frame to confirm foreground focus
+before continuing. Every `CommandResult` requires `observed.via` from
+`x-observed-via` and forbids contradictory zero-delivery pairs (`via: "none"`
+with non-`"0"` `posted`).
+
+`error` events carry optional structured `terminal` (`true` when the error
+stopped or prevented the task/request and must be surfaced; `false` when the
+task continues/retries and must stay silent in UI), `task_id`, and `category`
+(`auth`, `credits`, `config`, `permission`, `voice`, `network`, `safety`,
+`task`). `live.state` carries optional structured `error_code` and
+`error_category` alongside `error` so clients route settings panes and display
+decisions without parsing localized error prose. Older brains may omit these
+optional fields.
 
 Clients that advertise `ink.norm1000` accept `ink.draw` payloads with
 `coord_space: "norm_1000"` (plus optional `frame_ts` and `epoch`), mapping the
@@ -331,12 +269,10 @@ entries of `[tile_idx, changed_px, max_delta, span_w, span_h]` sorted by
 same privacy-masked pixels against the client's previous committed baseline so
 localized small UI updates (e.g., single digits, checkboxes, 1px focus rings)
 can be confirmed without JPEG decoding. The client computes these values
-strictly from privacy-masked pixels (after secure-field redaction and
-Private-mode window masking) so no out-of-scope or password content leaves the
-device. The brain validates the payload at the wire boundary and consumes it
-without decoding the JPEG; clients without `vision.tile_grid` or `diff_tiles`
-keep the existing server-side fallback. Multi-display `screen.segments.v1`
-headers omit these fields to stay within their 2048-byte metadata limit.
+strictly from privacy-masked pixels (after secure-field redaction) so no
+password content leaves the device. The brain validates the payload at the wire
+boundary and consumes it without decoding the JPEG; clients without
+`vision.tile_grid` or `diff_tiles` keep the existing server-side fallback.
 
 ### Declarative micro-surfaces (`ui.surface.v1`, `ui.pinned.v1`)
 

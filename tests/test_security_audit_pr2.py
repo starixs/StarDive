@@ -23,8 +23,10 @@ import sys
 import tarfile
 import time
 import wave
+from contextlib import closing
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import brain_host
 import pytest
@@ -431,13 +433,6 @@ def test_qwen_direct_readonly_blocks_writable_ui_surfaces_but_allows_pure_displa
             )
             assert cmd_copy is not None
             assert await agent._dispatch_dsl(cmd_copy, frame, time.monotonic(), readonly=True) == ("ui_ok", "continue")
-
-            # 5. Read-only display topology returns read_only_display even if readonly=False.
-            agent._frame_is_readonly_display = lambda _f: True  # type: ignore[method-assign]
-            assert await agent._dispatch_dsl(cmd_choice, frame, time.monotonic(), readonly=False) == (
-                "read_only_display",
-                "blocked",
-            )
         finally:
             await agent.close()
 
@@ -926,6 +921,26 @@ def test_hotfix_extract_enforces_member_size_total_size_and_file_count_limits(tm
         hotfix.extract_brain_archive(t_cnt, tmp_path / "d3")
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_task_store_skips_compliant_db_and_repairs_loose_permissions(tmp_path):
+    db_path = tmp_path / "tasks.sqlite"
+    db_path.touch()
+    db_path.chmod(0o644)
+    with closing(TaskStore(db_path)) as store:
+        assert store.db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert db_path.stat().st_mode & 0o777 == 0o600
+        with patch("os.open", wraps=os.open) as opened, patch("os.fchmod", wraps=os.fchmod) as changed:
+            for _ in range(2):
+                store.log("event", "text")
+                store.note_for(None, "note")
+            changed.assert_not_called()
+            assert all(Path(call.args[0]) != db_path for call in opened.call_args_list)
+
+        db_path.chmod(0o644)
+        store.log("event", "text")
+        assert db_path.stat().st_mode & 0o777 == 0o600
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions/symlink test")
 def test_task_store_rejects_symlinks_and_tightens_db_and_wal_permissions(tmp_path):
     # 1. Tightens loose directory and DB/WAL/SHM permissions
@@ -935,14 +950,16 @@ def test_task_store_rejects_symlinks_and_tightens_db_and_wal_permissions(tmp_pat
     db_path = data_dir / "tasks.sqlite"
     store = TaskStore(db_path)
     try:
-        store.db.execute("PRAGMA journal_mode=WAL;")
+        assert store.db.execute("PRAGMA journal_mode=WAL;").fetchone() == ("wal",)
+        store.db.execute("CREATE TABLE force_wal_creation (id INTEGER)")
+        sidecars = [Path(f"{db_path}{suffix}") for suffix in ("-wal", "-shm")]
+        for sidecar in sidecars:
+            sidecar.chmod(0o644)
         store.add("task one")
         assert (os.lstat(data_dir).st_mode & 0o777) == 0o700
         assert (os.lstat(db_path).st_mode & 0o777) == 0o600
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(f"{db_path}{suffix}")
-            if sidecar.exists():
-                assert (os.lstat(sidecar).st_mode & 0o777) == 0o600
+        for sidecar in sidecars:
+            assert sidecar.stat().st_mode & 0o777 == 0o600
     finally:
         store.close()
 

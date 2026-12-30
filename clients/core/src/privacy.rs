@@ -1,17 +1,13 @@
 //! What a client may capture and read.
 //!
-//! Two capture scopes. Full screen is the default: the display the user picked.
-//! Private mode binds the session to one app instance (pid plus process start
-//! time) and fails closed: frames hold only that process's windows, a frame
-//! from anything else or after the process is gone stops capture for good, and
-//! no window means no frame (never a fallback to the full display).
+//! Single-screen capture only: the one display the user picked (default: the
+//! display under the pointer at start). All other displays are strictly ignored.
 //!
-//! Accessibility reads are always limited to the bound target: element tables
-//! never hold another process's elements, and secure (password) fields and
-//! everything under them are never listed. The OS crates normalize roles
-//! (UI Automation control types, AT-SPI roles) before calling in here.
+//! Accessibility reads never include secure (password) fields or anything under
+//! them. The OS crates normalize roles (UI Automation control types, AT-SPI
+//! roles) before calling in here.
 
-use crate::protocol::{AxElement, DisplayInfo};
+use crate::protocol::{AxElement, Point};
 
 /// One app instance. A pid alone can be reused; the start time pins it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,26 +19,13 @@ pub struct TargetBinding {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptureScope {
-    FullScreen {
-        display: u32,
-    },
-    Private {
-        display: u32,
-        binding: TargetBinding,
-        name: String,
-    },
+    FullScreen { display: u32 },
 }
 
 impl CaptureScope {
-    pub fn binding(&self) -> Option<TargetBinding> {
-        match self {
-            CaptureScope::Private { binding, .. } => Some(*binding),
-            CaptureScope::FullScreen { .. } => None,
-        }
-    }
     pub fn display(&self) -> u32 {
         match self {
-            CaptureScope::FullScreen { display } | CaptureScope::Private { display, .. } => *display,
+            CaptureScope::FullScreen { display } => *display,
         }
     }
 }
@@ -59,90 +42,23 @@ pub struct WindowInfo {
 pub struct CapturePlan {
     /// Area captured, `[x, y, w, h]` in global points.
     pub region: [f64; 4],
-    /// Private mode: everything outside these rects (global points) is blacked out.
-    pub keep: Option<Vec<[f64; 4]>>,
-    /// Private mode: number of the target's windows in the frame.
-    pub windows: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Refusal {
-    /// Private mode and the target has no on-screen window: capture nothing.
-    NoTargetWindow,
+/// True when `point` lies inside `[x, y, w, h]` display bounds.
+pub fn point_in_bounds(point: Point, bounds: [f64; 4]) -> bool {
+    point.x.is_finite()
+        && point.y.is_finite()
+        && bounds[2] > 0.0
+        && bounds[3] > 0.0
+        && point.x >= bounds[0]
+        && point.x < bounds[0] + bounds[2]
+        && point.y >= bounds[1]
+        && point.y < bounds[1] + bounds[3]
 }
 
-pub const CROP_PADDING_PT: f64 = 8.0;
-
-fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
-    let x1 = a[0].max(b[0]);
-    let y1 = a[1].max(b[1]);
-    let x2 = (a[0] + a[2]).min(b[0] + b[2]);
-    let y2 = (a[1] + a[3]).min(b[1] + b[3]);
-    (x2 > x1 && y2 > y1).then_some([x1, y1, x2 - x1, y2 - y1])
-}
-
-/// Windows lists windows topmost first. For the first visible window of
-/// this app instance, pick the display showing the largest part of it.
-/// On equal areas keep the earlier display (primary first).
-pub(crate) fn private_display(binding: TargetBinding, displays: &[DisplayInfo], windows: &[WindowInfo]) -> Option<u32> {
-    for window in windows.iter().filter(|w| w.owner == binding && w.on_screen) {
-        let mut best = None;
-        let mut area = 0.0;
-        for d in displays {
-            let [x, y] = d.origin;
-            if let Some([_, _, w, h]) = intersect(window.rect, [x, y, d.width_pt, d.height_pt])
-                && w * h > area
-            {
-                area = w * h;
-                best = Some(d.id);
-            }
-        }
-        if best.is_some() {
-            return best;
-        }
-    }
-    None
-}
-
-/// Decide what one frame may show.
-pub fn plan_capture(
-    scope: &CaptureScope,
-    display_bounds: [f64; 4],
-    windows: &[WindowInfo],
-) -> Result<CapturePlan, Refusal> {
-    let binding = match scope {
-        CaptureScope::FullScreen { .. } => {
-            return Ok(CapturePlan {
-                region: display_bounds,
-                keep: None,
-                windows: None,
-            });
-        }
-        CaptureScope::Private { binding, .. } => *binding,
-    };
-    let mine: Vec<[f64; 4]> = windows
-        .iter()
-        .filter(|w| w.owner == binding && w.on_screen && w.rect[2] > 0.0 && w.rect[3] > 0.0)
-        .filter_map(|w| intersect(w.rect, display_bounds))
-        .collect();
-    if mine.is_empty() {
-        return Err(Refusal::NoTargetWindow);
-    }
-    let (mut x1, mut y1, mut x2, mut y2) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    for r in &mine {
-        x1 = x1.min(r[0]);
-        y1 = y1.min(r[1]);
-        x2 = x2.max(r[0] + r[2]);
-        y2 = y2.max(r[1] + r[3]);
-    }
-    let p = CROP_PADDING_PT;
-    let region = intersect([x1 - p, y1 - p, x2 - x1 + 2.0 * p, y2 - y1 + 2.0 * p], display_bounds)
-        .ok_or(Refusal::NoTargetWindow)?;
-    Ok(CapturePlan {
-        region,
-        windows: Some(mine.len() as u32),
-        keep: Some(mine),
-    })
+/// Decide what one frame may show (always the single shared display).
+pub fn plan_capture(_scope: &CaptureScope, display_bounds: [f64; 4]) -> CapturePlan {
+    CapturePlan { region: display_bounds }
 }
 
 /// Answers whether a pid is still the same process, and optionally which
@@ -154,45 +70,20 @@ pub trait ProcessProbe {
     fn frontmost(&self) -> Option<Option<TargetBinding>> {
         None
     }
-}
-
-/// Checks every frame before it is sent. In Private mode the first frame from
-/// another process, or any frame after the target exited or its pid was
-/// reused, latches the guard: capture stops for the rest of the session.
-#[derive(Debug, Clone)]
-pub struct FrameGuard {
-    binding: Option<TargetBinding>,
-    tripped: Option<String>,
-}
-
-impl FrameGuard {
-    pub fn new(scope: &CaptureScope) -> Self {
-        FrameGuard {
-            binding: scope.binding(),
-            tripped: None,
-        }
+    /// Process instance owning the visible top-level window at global physical `(x, y)`.
+    /// `None` means unsupported; `Some(None)` means no readable owner at that point.
+    fn process_at(&self, _x: i32, _y: i32) -> Option<Option<TargetBinding>> {
+        None
     }
-    pub fn tripped(&self) -> Option<&str> {
-        self.tripped.as_deref()
+    /// Live OS cursor position in global display points/pixels, if readable.
+    /// `None` means unsupported (e.g. headless fakes).
+    fn pointer(&self) -> Option<Point> {
+        None
     }
-    /// `owner` is the process the capture backend says the frame came from.
-    pub fn allow(&mut self, owner: Option<TargetBinding>, probe: &dyn ProcessProbe) -> bool {
-        if self.tripped.is_some() {
-            return false;
-        }
-        let Some(binding) = self.binding else { return true };
-        let why = if owner != Some(binding) {
-            Some("frame not from the bound target")
-        } else if probe.start_time(binding.pid) != Some(binding.start_time) {
-            Some("target exited or its pid was reused")
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            self.tripped = Some(why.to_string());
-            return false;
-        }
-        true
+    /// Bundle/executable identifier for `binding` (only emitted on the wire
+    /// when `frontmost_for_wire` permits naming `binding`).
+    fn frontmost_bundle(&self, _binding: TargetBinding) -> Option<String> {
+        None
     }
 }
 
@@ -207,6 +98,8 @@ pub struct AxNode {
     pub placeholder: Option<String>,
     pub id: Option<String>,
     pub value: Option<String>,
+    pub help: Option<String>,
+    pub layer: Option<String>,
     pub enabled: bool,
     /// Whether the backend supports `type #N`, independently of press and focus.
     pub can_type: Option<bool>,
@@ -279,21 +172,37 @@ const CONTENT: [&str; 2] = ["text", "image"];
 /// 150 (`truncated` when more). Nodes of other processes, secure fields and
 /// their subtrees, and nodes whose centre is outside the frame are dropped.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
-    type Found<'a> = Vec<(u8, &'a AxNode, Option<String>, Option<&'a str>)>;
+    type Found<'a> = Vec<(
+        u8,
+        &'a AxNode,
+        Option<String>,
+        Option<&'a str>,
+        Option<String>,
+        Option<String>,
+    )>;
     let mut found: Found = Vec::new();
     /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
     /// no text keeps the one around it: the field is never dropped.
+    #[allow(clippy::too_many_arguments)]
     fn walk<'a>(
         n: &'a AxNode,
         binding: TargetBinding,
         frame: [u32; 2],
         dialog: Option<&str>,
         row_id: Option<&'a str>,
+        ancestor: Option<&str>,
+        layer: Option<&str>,
         out: &mut Found<'a>,
     ) {
         if n.secure || n.owner != Some(binding) {
             return; // the whole subtree
         }
+        let own_layer = n
+            .layer
+            .as_deref()
+            .filter(|l| matches!(*l, "menu" | "popover" | "sheet" | "dialog"))
+            .or_else(|| n.dialog.then_some("dialog"));
+        let active_layer = own_layer.or(layer);
         let (cx, cy) = (n.rect[0] + n.rect[2] / 2, n.rect[1] + n.rect[3] / 2);
         let inside = cx >= 0 && cy >= 0 && cx < frame[0] as i64 && cy < frame[1] as i64;
         let group = if CONTROLS.contains(&n.role.as_str()) {
@@ -304,7 +213,14 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             None
         };
         if let (Some(g), true) = (group, inside) {
-            out.push((g, n, dialog.map(str::to_string), row_id));
+            out.push((
+                g,
+                n,
+                dialog.map(str::to_string),
+                row_id,
+                ancestor.map(str::to_string),
+                active_layer.map(str::to_string),
+            ));
         }
         let own = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
         let inner = own.as_deref().or(dialog);
@@ -313,48 +229,79 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         } else {
             row_id
         };
+        let is_named_container = n.layer.is_some()
+            || n.dialog
+            || matches!(
+                n.role.as_str(),
+                "group" | "row" | "list" | "toolbar" | "panel" | "menu" | "section" | "region"
+            );
+        let own_ancestor = if is_named_container {
+            n.title
+                .as_deref()
+                .or(n.label.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        } else {
+            None
+        };
+        let next_ancestor = own_ancestor.or(ancestor);
         for c in &n.children {
-            walk(c, binding, frame, inner, row_id, out);
+            walk(c, binding, frame, inner, row_id, next_ancestor, active_layer, out);
         }
     }
     for r in roots {
-        walk(r, binding, frame, None, None, &mut found);
+        walk(r, binding, frame, None, None, None, None, &mut found);
     }
-    found.sort_by_key(|(g, n, ..)| (*g, n.rect[1], n.rect[0]));
+    found.sort_by_key(|(g, n, _, _, _, layer)| (layer.is_none(), *g, n.rect[1], n.rect[0]));
     let truncated = found.len() > MAX_ELEMENTS;
     let table = found
         .into_iter()
         .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n, dialog, row_id))| AxElement {
-            local_row: row_id.map(Into::into),
-            n: Some(i as u32 + 1),
-            role: n.role.clone(),
-            title: n.title.clone(),
-            label: n.label.clone(),
-            placeholder: n.placeholder.clone(),
-            id: n.id.clone(),
-            value: n.value.clone(),
-            enabled: (!n.enabled).then_some(false),
-            can_type: n.can_type,
-            dialog,
-            window: n.window,
-            x: n.rect[0],
-            y: n.rect[1],
-            w: n.rect[2],
-            h: n.rect[3],
+        .map(|(i, (_, n, dialog, row_id, ancestor, layer))| {
+            let has_own_name = [
+                n.title.as_deref(),
+                n.label.as_deref(),
+                n.placeholder.as_deref(),
+                n.help.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|s| !s.trim().is_empty());
+            let ancestor = (!has_own_name)
+                .then_some(ancestor)
+                .flatten()
+                .map(|a| a.chars().take(120).collect::<String>())
+                .filter(|a| !a.is_empty());
+            AxElement {
+                local_row: row_id.map(Into::into),
+                n: Some(i as u32 + 1),
+                role: n.role.clone(),
+                title: n.title.clone(),
+                label: n.label.clone(),
+                placeholder: n.placeholder.clone(),
+                id: n.id.clone(),
+                value: n.value.clone(),
+                enabled: (!n.enabled).then_some(false),
+                can_type: n.can_type,
+                help: n.help.clone(),
+                ancestor,
+                dialog,
+                layer,
+                window: n.window,
+                x: n.rect[0],
+                y: n.rect[1],
+                w: n.rect[2],
+                h: n.rect[3],
+            }
         })
         .collect();
     (table, truncated)
 }
 
-/// `client.state.frontmost_app`: the target's name when it is frontmost, else
-/// None. Another app's name never leaves the client.
-pub fn frontmost_for_wire(frontmost: Option<TargetBinding>, scope: &CaptureScope) -> Option<String> {
-    match scope {
-        CaptureScope::Private { binding, name, .. } if frontmost == Some(*binding) => Some(name.clone()),
-        _ => None,
-    }
+/// `client.state.frontmost_app`: always None on single-screen Rust clients.
+pub fn frontmost_for_wire(_frontmost: Option<TargetBinding>, _scope: &CaptureScope) -> Option<String> {
+    None
 }
 
 #[cfg(test)]
@@ -366,104 +313,27 @@ mod tests {
         start_time: 1000,
     };
     const OTHER: TargetBinding = TargetBinding { pid: 7, start_time: 5 };
-    const REUSED: TargetBinding = TargetBinding {
-        pid: 42,
-        start_time: 2000,
-    };
-
-    fn private() -> CaptureScope {
-        CaptureScope::Private {
-            display: 1,
-            binding: APP,
-            name: "FixtureApp".into(),
-        }
-    }
-
-    struct Probe(Option<u64>);
-    impl ProcessProbe for Probe {
-        fn start_time(&self, _pid: u32) -> Option<u64> {
-            self.0
-        }
-    }
 
     #[test]
-    fn full_screen_is_the_default_scope_and_captures_the_display() {
-        let plan = plan_capture(
-            &CaptureScope::FullScreen { display: 1 },
-            [0.0, 0.0, 1920.0, 1080.0],
-            &[],
-        )
-        .unwrap();
+    fn full_screen_is_the_only_scope_and_captures_the_display() {
+        let plan = plan_capture(&CaptureScope::FullScreen { display: 1 }, [0.0, 0.0, 1920.0, 1080.0]);
         assert_eq!(
             plan,
             CapturePlan {
                 region: [0.0, 0.0, 1920.0, 1080.0],
-                keep: None,
-                windows: None
             }
         );
     }
 
     #[test]
-    fn private_display_follows_the_top_window_of_the_bound_instance() {
-        let display = |id, origin| DisplayInfo {
-            id,
-            origin,
-            width_pt: 1280.0,
-            height_pt: 800.0,
-            scale: 1.0,
-        };
-        let displays = [display(1, [0.0, 0.0]), display(7, [-1280.0, -200.0])];
-        let win = |owner, rect, on_screen| WindowInfo { owner, rect, on_screen };
-        let primary = [50.0, 50.0, 800.0, 500.0];
-        let windows = [
-            win(OTHER, primary, true),
-            win(REUSED, primary, true),
-            win(APP, primary, false),
-            win(APP, [10.0, -150.0, 100.0, 50.0], true), // gap between displays
-            win(APP, [-320.0, 50.0, 400.0, 200.0], true),
-            win(APP, primary, true),
-        ];
-        assert_eq!(private_display(APP, &displays, &windows), Some(7));
-        assert_eq!(private_display(APP, &displays, &windows[..4]), None);
-        let tie = win(APP, [-100.0, 10.0, 200.0, 50.0], true);
-        assert_eq!(private_display(APP, &displays, &[tie]), Some(1));
-    }
-
-    #[test]
-    fn private_mode_crops_to_the_target_and_fails_closed() {
-        let win = |owner, rect, on_screen| WindowInfo { owner, rect, on_screen };
-        let windows = [
-            win(APP, [100.0, 100.0, 400.0, 300.0], true),
-            win(APP, [600.0, 120.0, 100.0, 100.0], true),
-            win(OTHER, [0.0, 0.0, 1920.0, 1080.0], true),
-            win(REUSED, [50.0, 50.0, 10.0, 10.0], true),
-            win(APP, [900.0, 900.0, 50.0, 50.0], false),
-        ];
-        let plan = plan_capture(&private(), [0.0, 0.0, 1920.0, 1080.0], &windows).unwrap();
-        assert_eq!(plan.region, [92.0, 92.0, 616.0, 316.0]);
-        assert_eq!(plan.windows, Some(2));
-        assert_eq!(plan.keep.unwrap().len(), 2);
-        // Only other apps' windows, or the target minimized: nothing at all.
-        assert_eq!(
-            plan_capture(&private(), [0.0, 0.0, 1920.0, 1080.0], &windows[2..]),
-            Err(Refusal::NoTargetWindow)
-        );
-    }
-
-    #[test]
-    fn frame_guard_latches_on_a_foreign_frame_or_pid_reuse() {
-        let alive = Probe(Some(1000));
-        let mut g = FrameGuard::new(&private());
-        assert!(g.allow(Some(APP), &alive));
-        assert!(!g.allow(Some(OTHER), &alive));
-        assert!(!g.allow(Some(APP), &alive), "stays stopped for good");
-        let mut g = FrameGuard::new(&private());
-        assert!(!g.allow(Some(APP), &Probe(Some(2000))), "pid reused");
-        let mut g = FrameGuard::new(&private());
-        assert!(!g.allow(None, &alive), "unknown owner");
-        let mut g = FrameGuard::new(&CaptureScope::FullScreen { display: 1 });
-        assert!(g.allow(None, &Probe(None)));
+    fn point_in_bounds_strictly_isolates_adjacent_displays() {
+        let a = [0.0, 0.0, 1920.0, 1080.0];
+        let b = [1920.0, 0.0, 1920.0, 1080.0];
+        assert!(point_in_bounds(Point { x: 0.0, y: 0.0 }, a));
+        assert!(point_in_bounds(Point { x: 1919.0, y: 1079.0 }, a));
+        assert!(!point_in_bounds(Point { x: 1920.0, y: 500.0 }, a));
+        assert!(point_in_bounds(Point { x: 1920.0, y: 500.0 }, b));
+        assert!(!point_in_bounds(Point { x: 500.0, y: 500.0 }, b));
     }
 
     fn node(role: &str, title: &str, owner: TargetBinding, rect: [i64; 4]) -> AxNode {
@@ -562,8 +432,6 @@ mod tests {
 
     #[test]
     fn other_apps_names_never_reach_the_wire() {
-        assert_eq!(frontmost_for_wire(Some(APP), &private()), Some("FixtureApp".into()));
-        assert_eq!(frontmost_for_wire(Some(OTHER), &private()), None);
         assert_eq!(
             frontmost_for_wire(Some(OTHER), &CaptureScope::FullScreen { display: 1 }),
             None

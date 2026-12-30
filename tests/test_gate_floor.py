@@ -76,7 +76,7 @@ async def replay(monkeypatch, elements, script, task, risk, platform="macos"):
     ran, asked = [], []
     as_brain_host(monkeypatch, platform)
     async with client(decider="fake", platform=platform) as (ws, s):
-        await send(ws, "ax.elements", **payload(*elements))
+        s.elements.receive(payload(*elements))
         await asyncio.sleep(0.05)
         await send(ws, "input.text.append", text=task)
         async with asyncio.timeout(5):

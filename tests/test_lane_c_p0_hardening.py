@@ -178,12 +178,14 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
     bx, by = int(w * 0.5), int(h * 0.5)
     ImageDraw.Draw(swapped).rectangle((bx - 20, by - 20, bx + 20, by + 20), fill=(230, 40, 40))
 
-    f1 = _frame_with_grid(base, seq=1, t=10.0, meta_received=True)
-    f2 = _frame_with_grid(swapped, seq=2, t=10.1, meta_received=True)
+    f1 = _frame_with_grid(base, seq=1, meta_received=True)
+    f2 = _frame_with_grid(swapped, seq=2, meta_received=True)
     # Newer binary frame 3 arrived without media.frame.meta yet!
-    f3_no_meta = _frame_with_grid(swapped, seq=3, t=10.2, meta_received=False)
+    f3_no_meta = _frame_with_grid(swapped, seq=3, meta_received=False)
 
     async def run():
+        # Grid construction can outlast the freshness window on a slow runner.
+        animation = (_frame_with_grid(base, seq=4), _frame_with_grid(swapped, seq=5))
         ws = _AckWS()
         s = ws.session = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
         s.mode = "drive"
@@ -191,9 +193,11 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
         s.platform = "macos"
         s.owner = True
         s.capabilities.add("seed.direct")
-        s.ring.push(f1)
-        s.ring.push(f2)
-        s.ring.push(f3_no_meta)
+        # Keep these pre-click frames on the same session clock as the later
+        # animation and ACK. A late wake must not turn frame 3 into post-click evidence.
+        for frame in (f1, f2, f3_no_meta):
+            frame.t = s.clock.now()
+            s.ring.push(frame)
         agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter(), heartbeat_s=0.04, db_path=":memory:")
 
         def _forbid_open(*args, **kwargs):
@@ -208,8 +212,8 @@ def test_qwen_direct_pre_click_roi_prefers_meta_received_frame_zero_decode(monke
             assert not any(m["type"] == "computer.commands" for m in ws.messages)
             # Continuing animation goes to the client's final review after one reobservation.
             source = f2
-            for seq, image in ((4, base), (5, swapped)):
-                newer = _frame_with_grid(image, seq=seq, t=s.clock.now())
+            for newer in animation:
+                newer.t = s.clock.now()
                 s.ring.push(newer)
                 receipt, control = await agent._dispatch_dsl(cmd, source, frame_ts=time.monotonic())
                 assert control == "observe" and receipt.startswith("dispatched_")
@@ -462,16 +466,37 @@ def test_fast_lane_rejects_url_open_ambiguous_recall_and_non_browser_next_page()
         ("下一页", "Keynote"),
         ("上一页", "Microsoft PowerPoint"),
     ]:
-        intent, _ = match_fast_lane(
-            text, mode="drive", capture_mode="screen", platform="macos", app=app, last_scroll=None, now=now
-        )
+        intent, _ = match_fast_lane(text, mode="drive", platform="macos", app=app, last_scroll=None, now=now)
         assert intent is None, f"should fall back to cloud model: {text!r} in {app!r}"
 
     # "下一页" inside a browser stays fast-lane!
-    intent_ok, _ = match_fast_lane(
-        "下一页", mode="drive", capture_mode="screen", platform="macos", app="Safari", last_scroll=None, now=now
-    )
+    intent_ok, _ = match_fast_lane("下一页", mode="drive", platform="macos", app="Safari", last_scroll=None, now=now)
     assert intent_ok is not None
+
+    # Polite lead-ins must not smuggle ambiguous recall / non-browser pagination
+    # past the guards: fast_lane checks the same phrase instant.match sees.
+    polite = ["请", "请你", "请您", "麻烦", "麻烦你", "麻烦您", "麻烦您，", "请你帮我", "豆包，"]
+    for prefix in polite:
+        for text, app in [
+            (f"{prefix}撤回", "微信"),
+            (f"{prefix}撤回", "飞书"),
+            (f"{prefix}下一页", "Keynote"),
+            (f"{prefix}上一页", "Microsoft PowerPoint"),
+        ]:
+            intent, _ = match_fast_lane(text, mode="drive", platform="macos", app=app, last_scroll=None, now=now)
+            assert intent is None, f"should fall back to cloud model: {text!r} in {app!r}"
+
+    # Explicit 撤销, polite undo requests, and browser pagination still run locally.
+    for text, app in [
+        ("撤销", "微信"),
+        ("请你撤销", "微信"),
+        ("麻烦您，撤销", "飞书"),
+        ("下一页", "Safari"),
+        ("请你下一页", "Safari"),
+        ("麻烦您，上一页", "Google Chrome"),
+    ]:
+        intent, _ = match_fast_lane(text, mode="drive", platform="macos", app=app, last_scroll=None, now=now)
+        assert intent is not None, f"should stay fast-lane: {text!r} in {app!r}"
 
 
 def test_fast_lane_denial_feedback_context_sync_roi_guard_and_zero_double_dial(monkeypatch):

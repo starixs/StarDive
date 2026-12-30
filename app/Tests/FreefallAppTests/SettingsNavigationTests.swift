@@ -21,13 +21,10 @@ import Testing
 @MainActor
 @Test func SettingsNavigationShowsOnlyTheSelectedSharingScope() {
     let state = onboardingState()
-    state.captureMode = .app
-    state.privateApp = "  "
-    #expect(state.sharingScope == tr("请选择要共享的应用", "Choose an app to share"))
-    state.privateApp = "Notes"
-    #expect(state.sharingScope == tr("仅共享「Notes」", "Share only Notes"))
-    state.captureMode = .screen
-    #expect(state.sharingScope == tr("整个屏幕", "Entire screen"))
+    state.sharedDisplayID = nil
+    #expect(state.sharingScope == tr("共享一个屏幕（开始共享时鼠标所在屏幕）", "Share one screen (pointer screen at start)"))
+    state.sharedDisplayID = 777_777
+    #expect(state.sharingScope == tr("共享一个屏幕（显示器 777777）", "Share one screen (Display 777777)"))
 }
 
 @MainActor
@@ -36,28 +33,30 @@ import Testing
 
     state.speechModel = "sensevoice:small"
     state.voiceLanguage = ""
-    let zhNotice = try #require(state.voiceErrorNotice(for: ErrorEvent(code: "audio", message: "No speech heard"), chineseUI: true))
-    #expect(zhNotice.short == "未识别到语音")
-    #expect(zhNotice.full.contains("未识别到语音"))
-    #expect(zhNotice.full.contains("设置 → 语音"))
+    let audioDecision = CompanionNotice.classify(
+        ErrorEvent(code: "audio", message: "No speech heard", terminal: true, category: "voice"),
+        taskActive: false
+    )
+    #expect(audioDecision.paneClass == .voice)
+    #expect(audioDecision.notice.short == "No speech heard")
+    #expect(audioDecision.notice.full == "No speech heard")
 
-    let enNotice = try #require(state.voiceErrorNotice(for: ErrorEvent(code: "audio", message: "No speech heard"), chineseUI: false))
-    #expect(enNotice.short == "No speech heard")
-    #expect(enNotice.full.contains("Settings > Voice"))
+    let bareAudio = CompanionNotice.error(code: "audio", message: "", category: "voice")
+    #expect(bareAudio.short == tr("未能识别语音", "I could not hear that"))
 
-    // Receiving the brain's "No speech heard" error routes Settings to Voice and updates overlay + card.
-    let session = ClientSession(config: SessionConfig())
+    // Receiving the brain's audio error routes Settings to Voice and updates overlay + card regardless of prose wording.
+    let session = ClientSession(config: SessionConfig(), overlay: state.overlay)
     state.session = session
     state.wire(session)
     session.handle(try Envelope(type: EventType.error, ts: 0,
-                                data: JSONValue.from(ErrorEvent(code: "audio", message: "No speech heard"))))
+                                data: JSONValue.from(ErrorEvent(code: "audio", message: "No speech heard", terminal: true, category: "voice"))))
     #expect(state.answerIsProblem)
     #expect(state.problemSettingsPane == .voice)
-    #expect(state.overlay.model.labelText == tr("未识别到语音", "No speech heard"))
+    #expect(state.overlay.model.labelText == "No speech heard")
 
     // Non-voice task error routes back to General; privacy/capture issues route to Privacy.
     session.handle(try Envelope(type: EventType.error, ts: 0,
-                                data: JSONValue.from(ErrorEvent(code: "task", message: "HTTP 429 rate limit"))))
+                                data: JSONValue.from(ErrorEvent(code: "task", message: "HTTP 429 rate limit", terminal: true, category: "network"))))
     #expect(state.problemSettingsPane == .general)
     state.arkCaptureIssue = "screen recording denied"
     #expect(state.problemSettingsPane == .privacy)
@@ -78,20 +77,4 @@ import Testing
     state.letModelSeeFreefall = false
     #expect(state.session == nil)
     #expect(state.needsDisclosure)
-}
-
-@MainActor
-@Test func modelVisibilityKeepsTheSingleAppSession() {
-    let state = onboardingState()
-    state.quietSessions = true
-    state.captureMode = .app
-    state.privateApp = "FixtureApp"
-    var config = SessionConfig()
-    config.captureMode = .app
-    config.targetApp = state.privateApp
-    let original = ClientSession(config: config)
-    state.session = original
-    state.letModelSeeFreefall = true
-    #expect(state.session === original)
-    #expect(!original.config.capture.includeOwnWindows)
 }

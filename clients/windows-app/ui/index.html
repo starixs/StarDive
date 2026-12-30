@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>StarDive</title>
-<link rel="stylesheet" href="style.css"><script defer src="app.js"></script></head>
+<link rel="stylesheet" href="style.css"><script defer src="i18n.js"></script><script defer src="guide.js"></script><script defer src="app.js"></script></head>
 <body id="settings">
 <aside>
 <h2><img src="mark.png" alt="">设置</h2>
@@ -28,63 +28,80 @@
 <button id="accountBannerAction" type="button"></button>
 </div>
 <div class="generalGroup">
-<button class="row" data-jump="2">当前模型<span id="modelSummary"></span></button>
+<button class="row" id="modelRow" data-jump="2"><span class="rowTitle" id="modelRowLabel">当前模型</span><span id="modelSummary"></span></button>
 <button class="row" data-jump="3">语音输入<span id="speechSummary"></span></button>
 <button class="row" data-jump="4">共享范围<span id="summary"></span></button>
 <button class="row" id="showPermissions">系统权限<span>查看使用说明　〉</span></button>
-<button class="row" data-jump="1">打开指令框<span>Ctrl + Shift + Space　〉</span></button>
-<button class="row" data-jump="1">连续语音开关<span id="voiceShortcutSummary">左 Shift + Z　〉</span></button>
+<button class="row" id="openRow" data-jump="1">打开指令框<span>Ctrl + Shift + Space　〉</span></button>
+<button class="row" id="voiceShortcutRow" data-jump="1">收音快捷键<span id="voiceShortcutSummary">左 Shift + Z　〉</span></button>
+<button class="row" id="taskShortcutRow" data-jump="1">停止当前任务<span id="taskShortcutSummary">左 Shift + X　〉</span></button>
 </div>
-<p id="memorySummary">开启本机记忆时，摘要会发给所选模型。可在「隐私与共享」中关闭。</p>
 <h3>操作模式</h3><div class="prefCard"><div class="segments" id="modes"></div><p id="hint"></p>
 <label>执行速度<span>稳妥　<input type="range" min="0" max="2" id="pace">　快速</span></label>
 <p>稳妥模式会在每一步后等待画面稳定。</p>
+<div id="taskTokenLimitSection">
+<label>单次任务上限<select id="taskTokenLimit"><option value="0">无限制（默认）</option><option value="1000000">100 万 Token</option><option value="2000000">200 万 Token</option><option value="5000000">500 万 Token</option></select></label>
+<p id="taskTokenLimitHint">默认无限制（不设固定步数、时长或总 Token 截断，仅在检测到重复死循环时自动暂停）；若需控制单次总消耗，可设累计 Token 上限，达到后保存进度并暂停，说「继续」即可接着执行。</p>
 </div>
-<div id="uiLanguageSection" hidden>
+</div>
+<div id="uiLanguageSection">
 <h3>界面语言</h3><div class="prefCard">
 <div class="segments" id="uiLanguage" aria-label="界面语言"><button data-lang="system">跟随系统</button><button data-lang="zh-Hans">简体中文</button><button data-lang="en">English</button></div>
-<p id="uiLanguageNote" hidden>下次打开 StarDive 时生效。</p>
+<p id="uiLanguageNote" hidden>语言切换已即时生效。</p>
 </div>
 </div>
 <h3>桌面指示器</h3><div class="prefCard"><label>操作时显示落点光标<input id="pointer" type="checkbox"></label>
+</div>
+<h3>屏幕标注</h3><div class="prefCard">
+<label>允许屏幕标注<input id="drawingOn" type="checkbox"></label>
+<p>按 Esc 清除，点击单个标注可关闭。</p>
 </div>
 <h3>启动与更新</h3><div class="prefCard">
 <label>登录时打开 StarDive<input id="launchAtLogin" type="checkbox"></label>
 <p id="launchNote" role="status"></p>
 <label>每天检查一次更新<input id="dailyUpdates" type="checkbox"></label>
 <p>仅检查新版本，下载前会先询问。</p>
+<div class="rowRow"><label>软件更新</label><div class="inlineActions" style="margin-top:0"><span class="mono" id="startupVersionBadge">v—</span><button class="regular" id="startupCheckUpdate" type="button">检查更新</button></div></div>
+<p id="startupUpdateNote" class="mutedNote" role="status"></p>
 </div>
 </section>
 <section hidden>
-<h3>唤起与输入</h3><div class="prefCard">
-<div class="shortcutCommand"><button id="open" type="button" class="regular">打开指令框</button><kbd>Ctrl + Shift + Space</kbd></div>
-<label>连续语音开关<button id="voiceShortcutCap" class="shortcutCapBtn" type="button" title="点击修改快捷键">左 Shift + Z</button></label>
+<h3 id="shortcutsPrimaryHeading">收音与任务开关</h3><div class="prefCard">
+<div class="rowRow"><label for="voiceShortcutCap">唤醒 / 暂停 / 恢复收音</label><div class="shortcutControls"><button id="voiceShortcutCap" class="shortcutCapBtn" type="button" title="点击修改快捷键">左 Shift + Z</button><button id="voiceShortcutClear" class="linkBtn" type="button">移除</button></div></div>
 <p id="voiceShortcutNote" class="shortcutNote" role="status" hidden></p>
+<div class="rowRow"><label for="taskShortcutCap">停止任务（不影响收音）</label><div class="shortcutControls"><button id="taskShortcutCap" class="shortcutCapBtn" type="button" title="点击修改快捷键">左 Shift + X</button><button id="taskShortcutClear" class="linkBtn" type="button">移除</button></div></div>
+<p id="taskShortcutNote" class="shortcutNote" role="status" hidden></p>
+<div id="shortcutsRestoreWrap" class="inlineActions" hidden><button id="shortcutsRestore" class="linkBtn" type="button">恢复默认</button></div>
+<div id="openShortcutRow" class="shortcutCommand"><button id="open" type="button" class="regular">打开指令框</button><kbd>Ctrl + Shift + Space</kbd></div>
 </div><h3>结束本轮</h3><div class="prefCard">
-<label>停止任务并关麦<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
+<label>结束本轮（停止任务并关麦）<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
 <label>提交指令 / 取消<span><kbd>Enter</kbd>　<kbd>Esc</kbd></span></label>
-</div><p>普通桌面也可点小岛或托盘的「停止」。管理员窗口、UAC 或锁屏时，双 Esc 可能无效。检测到受限状态会停止前台和后台操作，返回普通桌面后请重新提交。</p>
+</div><p>普通桌面也可点小岛或托盘的「停止任务」。管理员窗口、UAC 或锁屏时，双 Esc 可能无效。检测到受限状态会停止前台和后台操作，返回普通桌面后请重新提交。</p>
+<div class="inlineActions"><button class="linkBtn" id="openGuideFromShortcuts" type="button">查看使用指南…</button></div>
 </section>
 <section hidden>
-<h3>模型与服务</h3>
+<h3 id="modelsTabHeading">模型与服务</h3>
 <div id="modelHome"><div id="modelControls">
 <template id="sourceModels">
-<div class="segments" id="connectionMode" aria-label="选择接入方式">
-<button data-connection="custom">自有密钥 / 本地模型 / 自定义</button><button data-connection="raixis" data-provider="raixis">星图锐识（可选）</button></div>
 <div id="customProviderArea">
 <div class="segments providerGrid" id="providers" aria-label="选择模型服务">
 <button data-provider="ollama">本机 Ollama</button><button data-provider="openai-compatible">自定义（OpenAI 兼容）</button>
 <button data-provider="ark">火山方舟</button><button data-provider="deepseek">DeepSeek</button>
 <button data-provider="bailian">千问</button><button data-provider="openai">OpenAI</button>
 <button data-provider="anthropic">Anthropic</button><button data-provider="gemini">Gemini</button>
-<button data-provider="openrouter">OpenRouter</button></div>
+<button data-provider="openrouter">OpenRouter</button>
+<button data-provider="fake">本地演示</button></div>
 <p id="chooseProvider" role="status" hidden>已保存的模型服务不可用，请重新选择。</p>
+<p id="endpointIntegrityNotice" role="alert" hidden></p>
+<div id="keylessProviderPanel" hidden>
+<p id="keylessProviderInfo"></p>
+</div>
 <div id="ollamaPanel" hidden>
 <label for="ollamaModel">本机视觉模型<span>Ollama / 本地兼容服务</span></label>
 <input id="ollamaModel" type="text" maxlength="128" spellcheck="false" autocomplete="off" placeholder="qwen3-vl:4b-instruct">
 <label for="ollamaBaseUrl">服务地址（可选）<span>留空默认 localhost:11434</span></label>
 <input id="ollamaBaseUrl" type="text" maxlength="2048" spellcheck="false" autocomplete="off" placeholder="http://localhost:11434/v1">
-<p>启动 Ollama、LM Studio、llama-server 或 vLLM，填写已安装的视觉模型名称。留空地址默认使用本机 Ollama，无需密钥或锐识账号。</p>
+<p>启动 Ollama、LM Studio、llama-server 或 vLLM，填写已安装的视觉模型名称。留空地址默认使用本机 Ollama，无需 API 密钥。</p>
 </div>
 <div id="directPanel" hidden>
 <label id="modelTitle" for="providerModel">桌面模型 ID<span id="modelHint"></span></label>
@@ -98,7 +115,7 @@
 <p id="directInfo"></p>
 <p>密钥在当前 Windows 用户下加密保存。验证时经你确认后只查询模型列表，不发送画面和指令。</p>
 </div>
-<p id="directSpeech" hidden>可打字或使用本机单次语音转写。连续语音需要选择星图锐识（可选）并登录。</p>
+<p id="directSpeech" hidden>开源自编译版支持打字、本机离线语音或本机 Whisper 单次转写。</p>
 </div>
 </template>
 <div id="raixisPanel" class="accountCard">
@@ -110,12 +127,18 @@
 </div>
 <p id="accountDescription">在浏览器中注册或登录，使用锐识积分进行语音对话、看屏和桌面操作。无需填写密钥。</p>
 <div class="accountDetails"><strong id="profile" aria-live="polite"></strong><div id="accountEmail" hidden></div></div>
+<div id="onboardingCreditsCard" class="creditsCard" hidden></div>
+<div id="accountLowCreditsCard" class="bannerCard" hidden>
+<div role="status"><span id="accountLowCreditsText"></span></div>
+<button id="accountLowCreditsRefresh" type="button" class="regular">刷新余额</button>
+<button id="accountLowCreditsRecharge" type="button">立即充值</button>
+</div>
 <div class="actions">
 <button id="login" hidden>登录 / 注册锐识账号</button><button id="cancelLogin" hidden>取消登录</button><button id="whoami">刷新</button><button id="recharge" hidden>充值积分</button><button id="logout" hidden>退出登录</button></div>
 <p id="accountNote" role="status"></p>
 </div>
 </div></div>
-<button class="row" data-jump="3">语音设置<span>选择对话方式　〉</span></button>
+<button class="row" id="modelVoiceJumpRow" data-jump="3">语音设置<span>选择对话方式　〉</span></button>
 </section>
 <section id="voicePreferences" hidden>
 <div class="voiceGroup">
@@ -142,8 +165,10 @@
 <div class="actions">
 <button type="button" id="micCalibrate" class="regular" disabled>校准当前麦克风</button>
 <button type="button" id="micClear" class="regular" hidden>清除校准</button>
+<button type="button" id="micClearCancel" class="regular" hidden>取消</button>
 <button type="button" id="micCancel" class="regular" hidden>取消</button>
 </div>
+<progress id="micProgress" max="100" value="0" hidden></progress>
 <p id="micGuide">先保持环境原样 3 秒，再自然朗读 10 秒。</p>
 <p id="micResult" role="status"></p>
 </div>
@@ -164,7 +189,7 @@
 <div class="voiceGroup" id="speechService" hidden>
 <h3 data-symbol="wave">语音转文字</h3>
 <div class="voiceCard">
-<label id="languageRow">口语语言<select id="speechLanguage"><option value="">自动检测</option><option value="zh">普通话</option><option value="yue">粤语</option><option value="en">英语</option><option value="ja">日语</option><option value="ko">韩语</option></select></label>
+<label id="languageRow">口语语言<select id="speechLanguage"><option value="">自动检测</option><option value="zh">普通话</option><option value="yue">粤语</option><option value="en">英语</option><option value="ja">日语</option><option value="ko">韩语</option><option value="es">西班牙语</option><option value="fr">法语</option><option value="de">德语</option><option value="pt">葡萄牙语</option><option value="ar">阿拉伯语</option><option value="hi">印地语</option><option value="ru">俄语</option></select></label>
 <label><span>使用本机 Whisper 服务<small>音频仅留本机，同时关闭连续语音。</small></span><input type="checkbox" id="voiceLocal"></label>
 <p id="whisperHint"></p>
 </div>
@@ -173,12 +198,14 @@
 <h3 data-symbol="live">连续语音</h3>
 <div class="voiceCard">
 <label id="liveChoice">使用连续语音<input id="useLive" type="checkbox"></label>
-<div id="liveKindRow" class="micInfo"><span>实时语音模型</span><span id="liveKind" class="badge"></span></div>
+<div id="liveKindRow" class="micInfo"><span>唤起小岛自动开启</span><span id="liveKind" class="badge"></span></div>
 <p id="speechHint"></p>
 <div id="liveOptions" class="voiceStack">
+<div id="speakerRow" class="voiceStack">
 <label>说话人校验<select id="speaker"><option value="session">仅本次通话</option><option value="saved">使用个人声纹</option><option value="off">关闭校验</option></select></label>
 <p id="speakerHint"></p>
 <button id="sessionModel" type="button" class="regular" hidden>下载声纹模型（约 68 MB）</button>
+</div>
 <p id="liveDisclosure"></p>
 </div>
 </div>
@@ -211,20 +238,23 @@
 </div>
 </section>
 <section hidden>
-<h3>共享范围</h3><div class="prefCard"><div class="segments" id="scopes"><button>整个屏幕</button><button>单个应用</button></div>
-<label><span id="which"></span><select id="target"></select></label><div class="inlineActions"><button class="regular" id="refresh" type="button">刷新列表</button><button class="linkBtn" id="sharingDetailsBtn" type="button">数据说明…</button></div>
+<h3>系统权限</h3><div class="prefCard">
+<div class="permission"><strong>键鼠控制</strong><span>普通桌面可操作；管理员或 UAC 窗口会自动暂停。</span></div>
+<div class="permission"><strong>屏幕捕获</strong><span>只查看下方选择的屏幕，捕获时 Windows 会显示边框。</span></div>
+<div class="permission"><strong>麦克风</strong><span>使用语音时才需要。可在 Windows 隐私设置中允许桌面应用访问。</span></div>
+</div>
+<h3>共享一个屏幕</h3><div class="prefCard">
+<label><span id="which">选择显示器</span><select id="target"></select></label><div class="inlineActions"><button class="regular" id="refresh" type="button">刷新列表</button><button class="linkBtn" id="sharingDetailsBtn" type="button">数据说明…</button></div>
 <p id="scopeNote"></p>
 <div id="sharingDetails" class="infoBox" hidden>
 <strong>数据与共享说明</strong>
-<p>小岛显示当前共享范围和模型。提交后仅发送所选范围的画面、指令与单应用控件信息；后台与单应用模式严格绑定进程与启动时间，绝不读取密码框。</p>
+<p>小岛显示当前共享的屏幕和模型。仅查看和操作你选定的这一块屏幕，其他屏幕上的内容与操作会被完全忽略。</p>
 </div>
 <div id="overlayVisibleSection">
 <label>让模型看到 StarDive 浮层<input id="overlayVisible" type="checkbox"></label>
 <p>关闭后，系统截屏、录屏和模型抓屏均看不到小岛与标注浮层（设置页仍可截屏反馈）。</p>
 </div>
 </div>
-<h3>会话隐私</h3>
-<p>小岛显示共享范围和模型。提交后直接共享指令、画面和控件信息，可能计费。运行时 Windows 会显示捕获边框，停止后不再共享。</p>
 <div id="memoryPanel">
 <h3>本机记忆</h3><div class="prefCard">
 <label>记住最近的任务和偏好<input id="memoryOn" type="checkbox" disabled></label>
@@ -250,19 +280,22 @@
 <section hidden>
 <h3>操作确认</h3><div class="prefCard">
 <label>执行敏感操作前询问<input id="confirmRisky" type="checkbox"></label>
-<p>关闭后，发送消息、删除、购买、付款和输入密码等操作可能直接执行。退出应用、关闭窗口或标签页的快捷键仍会询问。</p>
-<label>等待确认倒计时<span class="stepper"><span id="countdownValue">5 秒</span><button type="button" class="regular" id="countdownMinus" aria-label="减少倒计时">−</button><button type="button" class="regular" id="countdownPlus" aria-label="增加倒计时">+</button></span></label>
-<p>超时自动拒绝（1–10 秒）。</p>
+<p>本机任务仅在付款、购买等消费操作和删除前询问。发送消息无需授权。</p>
+<label>确认等待时间<span class="stepper"><span id="countdownValue">3 秒</span><button type="button" class="regular" id="countdownMinus" aria-label="减少倒计时">−</button><button type="button" class="regular" id="countdownPlus" aria-label="增加倒计时">+</button></span></label>
+<p>请直接说出你的决定。超时未确认会自动拒绝。</p>
 </div>
 <h3>接管与停止</h3><div class="prefCard">
-<p>默认前台控制，回车或点击发送直接执行。移动鼠标可接管，已执行的操作不会自动撤销。</p>
-<label>鼠标接管灵敏度<select id="tolerance"><option value="sensitive">灵敏</option><option value="standard">标准</option><option value="assistive">宽松</option></select></label>
-<label>紧急停止<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
-<p>在普通桌面连按两次 Esc，或在任务栏菜单中选择「停止」。安全桌面无法操作小岛和托盘。</p>
+<label>暂停与紧急停止<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
+<div class="rowRow"><label for="tolerance">鼠标接管灵敏度</label><div class="segments" id="toleranceSegments" role="group" aria-label="鼠标接管灵敏度"><button type="button" data-tolerance="sensitive">灵敏</button><button type="button" data-tolerance="standard">标准</button><button type="button" data-tolerance="assistive">辅助</button></div><select id="tolerance" hidden aria-hidden="true"><option value="sensitive">灵敏</option><option value="standard">标准</option><option value="assistive">辅助</option></select></div>
+<p>在普通桌面连按两次 Esc，或在托盘菜单中选择「停止任务」。安全桌面无法操作小岛和托盘。</p>
+</div>
+<h3>外部工具接入（MCP）</h3><div class="prefCard">
+<label>允许本机外部 AI 工具接入<input id="externalControl" type="checkbox"></label>
+<p>默认关闭。开启后，本机运行的 Claude Code、Cursor、Codex 等工具可通过 MCP 连接当前桌面；外部进程首次调用时仍需在小岛对话确认。</p>
 </div>
 </section>
 <section hidden>
-<div class="brandCard"><img src="mark.png" alt=""><div class="brandMeta"><strong>StarDive</strong><div class="mono">版本 <span id="appVersion">—</span></div><p>用语音或文字，和模型一起操作桌面。</p></div><button class="wechatPill" id="openWeChatQr" type="button" hidden><svg class="wechatIcon" viewBox="0 0 24 24" aria-hidden="true"><path fill="#07C160" d="M8.5 2.5C4.36 2.5 1 5.34 1 8.85c0 1.98 1.07 3.74 2.74 4.91l-.74 2.49 2.66-1.36c.9.25 1.85.39 2.84.39.27 0 .53-.02.79-.04a5.6 5.6 0 0 1-.29-1.79c0-3.44 3.22-6.23 7.2-6.23.29 0 .58.02.86.05C16.32 4.52 12.78 2.5 8.5 2.5zm-2.6 5a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1zm5.2 0a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1z"/><path fill="#07C160" d="M16.2 8.7c-3.42 0-6.2 2.34-6.2 5.23s2.78 5.23 6.2 5.23c.73 0 1.44-.11 2.09-.31l2.14 1.09-.59-2c1.43-.96 2.36-2.4 2.36-4.01 0-2.89-2.78-5.23-6-5.23zm-2.05 4.25a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84zm4.1 0a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84z"/></svg><span>微信反馈群</span></button></div>
+<div class="brandCard"><img src="mark.png" alt=""><div class="brandMeta"><strong>StarDive</strong><div class="mono">版本 <span id="appVersion">—</span></div><p>用语音或文字，和模型一起操作桌面。</p></div><div class="brandActions"><button class="regular" id="brandCheckUpdate" type="button">检查更新</button><button class="wechatPill" id="openWeChatQr" type="button" hidden><svg class="wechatIcon" viewBox="0 0 24 24" aria-hidden="true"><path fill="#07C160" d="M8.5 2.5C4.36 2.5 1 5.34 1 8.85c0 1.98 1.07 3.74 2.74 4.91l-.74 2.49 2.66-1.36c.9.25 1.85.39 2.84.39.27 0 .53-.02.79-.04a5.6 5.6 0 0 1-.29-1.79c0-3.44 3.22-6.23 7.2-6.23.29 0 .58.02.86.05C16.32 4.52 12.78 2.5 8.5 2.5zm-2.6 5a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1zm5.2 0a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1z"/><path fill="#07C160" d="M16.2 8.7c-3.42 0-6.2 2.34-6.2 5.23s2.78 5.23 6.2 5.23c.73 0 1.44-.11 2.09-.31l2.14 1.09-.59-2c1.43-.96 2.36-2.4 2.36-4.01 0-2.89-2.78-5.23-6-5.23zm-2.05 4.25a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84zm4.1 0a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84z"/></svg><span>微信反馈群</span></button></div></div>
 <h3 id="updateSectionHeading">运行信息与更新</h3><div class="prefCard">
 <div id="runtimeStackInfo">
 <label>图形界面<span>Tauri 2 · WebView2</span></label>
@@ -289,10 +322,22 @@
 <p id="feedbackQrStatus" class="feedbackQrStatus" role="status"></p>
 </div>
 </div>
+<div id="officialFeedbackFormWrap" class="prefCard">
+<strong>应用内提交问题反馈</strong>
+<p id="fbAuthNote" class="mutedNote" hidden>请先登录锐识账号后再提交应用内反馈。</p>
+<label>问题分类<select id="fbCategory"><option value="functional">功能异常</option><option value="display">界面显示</option><option value="performance">性能与卡顿</option><option value="data">操作准确度</option><option value="account">账号与积分</option><option value="billing">账单与计费</option><option value="other">其他建议</option></select></label>
+<label>反馈标题<input id="fbTitle" type="text" maxlength="160" placeholder="简要描述遇到的问题"></label>
+<label>详细说明<textarea id="fbDescription" rows="3" maxlength="4000" placeholder="描述复现步骤、期望与实际结果"></textarea></label>
+<label>联系邮箱（可选）<input id="fbEmail" type="email" maxlength="254" placeholder="留空默认使用锐识账号邮箱"></label>
+<label id="fbIncludeDiagRow"><span>附带脱敏诊断报告<small>不含密钥、正文和截图</small></span><input id="fbIncludeDiag" type="checkbox"></label>
+<div class="actions"><button id="fbSubmit" type="button">提交反馈</button></div>
+<div id="fbReceipt" class="obSuccessBanner" hidden></div>
+<p id="fbStatus" role="status"></p>
+</div>
 <div id="ossFeedbackCard" class="infoBox" hidden>
 <strong>开源版问题反馈</strong>
 <p>开源自编译版请前往 GitHub 提交 Issue，可附带下方「复制诊断报告」中的脱敏环境信息。</p>
-<div class="inlineActions"><button class="regular" id="linkFeedbackIssue" type="button">前往 GitHub 反馈</button></div>
+<div class="inlineActions"><button class="regular" id="linkFeedbackIssue" type="button">前往 GitHub 反馈</button><button class="linkBtn" id="linkFeatureRequest" type="button">功能建议</button><button class="linkBtn" id="linkSecurityAdvisory" type="button">私密漏洞报告</button><button class="linkBtn" id="openOssPrivateFeedback" type="button" hidden>账号与计费私密反馈…</button></div>
 </div>
 <div id="officialLicenseSection" hidden>
 <h3>服务与法律信息</h3><div class="prefCard">
@@ -314,9 +359,10 @@
 </div>
 <p id="diagNote" role="status"></p>
 </div>
-<h3>首次设置</h3><div class="prefCard">
+<h3>使用与设置</h3><div class="prefCard">
+<label>使用指南<button class="regular" id="openGuideFromAbout" type="button">查看指南</button></label>
 <label>设置向导<button class="regular" id="openOnboarding" type="button">重新打开</button></label>
-<p>可重新查看登录、个人声纹和共享范围设置。</p></div>
+<p>可重新查看快捷键、静音提醒或重新配置登录与共享范围。</p></div>
 <button class="regular" data-jump="7" id="showHistory">任务记录</button>
 </section>
 <section hidden>
@@ -331,7 +377,7 @@
 <div class="historyGrid">
 <div id="historyList" class="historyList"></div>
 <div id="historyDetail" class="historyDetail">
-<p class="mutedNote">还没有任务记录。按 Ctrl + Shift + Space 唤起小岛开始任务。</p>
+<p class="mutedNote" id="historyEmptyNote">还没有任务记录。唤起 Agent Island 后即可开始任务。</p>
 </div>
 </div>
 </section>
@@ -339,7 +385,7 @@
 <dialog id="onboardingModal" aria-labelledby="obHeading">
 <div class="setupBar"><div class="setupWidth">
 <strong><img src="mark.png" alt="">StarDive</strong>
-<div id="obStepTag" class="stepTrail"><span><b>1</b><span id="obFirstLabel">登录</span></span><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg><span id="obVoiceStep"><b>2</b>声纹</span><svg id="obVoiceArrow" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg><span id="obPermissionStep"><b>3</b>权限</span></div>
+<div id="obStepTag" class="stepTrail"><span><b>1</b><span id="obFirstLabel">登录</span></span><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg><span id="obPermissionStep"><b>2</b>权限</span><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg><span id="obGuideStep"><b>3</b>使用指南</span></div>
 <button id="obClose" aria-label="稍后设置" title="稍后设置"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
 </div></div>
 <div class="setupWidth setupContent">
@@ -348,25 +394,26 @@
 <div id="obModel">
 <div id="obConnection"></div>
 <div id="obKeys" hidden>
-<div><span>打开指令框</span><kbd>Ctrl + Shift + Space</kbd></div>
-<div id="obVoiceKey"><span>连续语音开关</span><kbd id="obVoiceCap"></kbd></div>
-<div><span>停止任务并关麦</span><kbd>Esc</kbd> <kbd>Esc</kbd></div>
+<div id="obVoiceKey"><span>唤醒小岛 / 静音</span><kbd id="obVoiceCap"></kbd></div>
+<div><span>仅停止任务</span><kbd id="obTaskCap"></kbd></div>
+<div><span>结束本轮并关麦</span><kbd>Esc</kbd> <kbd>Esc</kbd></div>
 </div>
 </div>
 <div id="obSharing" hidden>
-<div class="setupCaption">系统权限</div>
+<div class="setupCaption"><span>系统权限</span><span class="badge ok">3/3</span></div>
 <div class="setupCard">
 <div class="permission"><svg viewBox="0 0 24 24"><path d="m5 3 15 10-7 1-4 6z"/></svg><strong>键鼠控制</strong><span id="obControl"></span></div>
 <div class="permission"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></svg><strong>屏幕捕获</strong><span>只查看下方选择的范围，捕获时 Windows 会显示边框。</span></div>
 <div class="permission"><svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4m-3 0h6"/></svg><strong>麦克风</strong><span>使用语音时才需要。可在 Windows 隐私设置中允许桌面应用访问。</span></div>
 </div>
 <div class="setupCard setupScope">
-<div><strong>共享范围</strong><div class="segments" id="obScopes" role="group" aria-label="共享范围"><button>整个屏幕</button><button>仅一个应用</button></div></div>
-<div><label id="obWhich" for="obTarget"></label><select id="obTarget"></select><button id="obRefresh" aria-label="刷新列表" title="刷新列表"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 7M20 5v6h-6"/></svg></button></div>
+<div><strong>共享一个屏幕</strong></div>
+<div><label id="obWhich" for="obTarget">选择显示器</label><select id="obTarget"></select><button id="obRefresh" aria-label="刷新列表" title="刷新列表"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 7M20 5v6h-6"/></svg></button></div>
 <p id="obScopeNote" role="status"></p>
 <p id="obDisclosure"></p>
 </div>
 </div>
+<div id="obGuide" hidden></div>
 </div>
 <div id="obFoot">
 <button id="obBack"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>返回</button>
@@ -375,15 +422,27 @@
 </div>
 </div>
 </dialog>
+<dialog id="quickGuideModal" aria-labelledby="qgHeading">
+<div class="setupBar"><div class="setupWidth">
+<div class="qgHeaderMeta">
+<img src="mark.png" alt="">
+<div><h2 id="qgHeading" tabindex="-1">使用指南</h2><p id="qgSub">核心习惯、快捷键与日常使用提醒</p></div>
+</div>
+<button id="qgCloseX" aria-label="关闭" title="关闭" data-i18n-en="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
+</div></div>
+<div class="setupWidth setupContent">
+<div id="qgBody"></div>
+<div id="qgFoot">
+<button id="qgShortcuts" type="button" class="linkBtn">自定义快捷键…</button>
+<button id="qgClose" type="button" class="btnPrimary">我知道了</button>
+</div>
+</div>
+</dialog>
 <dialog id="voiceWizardModal" aria-labelledby="vwHeading">
 <div class="setupBar"><div class="setupWidth">
 <strong><img src="mark.png" alt="">StarDive</strong>
-<div class="stepTrail" id="vwSteps">
-<span><b>1</b>登录</span><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
-<span aria-current="step"><b>2</b>声纹</span><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
-<span><b>3</b>权限</span>
-</div>
-<span id="vwContext">模型与语音　/　个人声纹</span>
+<div class="stepTrail" id="vwSteps" hidden></div>
+<span id="vwContext">账号与语音　/　个人声纹</span>
 </div></div>
 <div class="setupWidth setupContent">
 <div class="voiceHeading"><h2 id="vwHeading" tabindex="-1">录制个人声纹</h2><span id="vwStageTag" class="badge"></span></div>
@@ -406,7 +465,7 @@
 </dialog>
 <div id="feedbackQrModal" class="modalBackdrop" hidden>
 <div class="modalCard feedbackModalCard" role="dialog" aria-modal="true" aria-labelledby="fqHeading">
-<div class="modalTop"><span class="feedbackQrHead"><svg class="wechatIcon" viewBox="0 0 24 24" aria-hidden="true"><path fill="#07C160" d="M8.5 2.5C4.36 2.5 1 5.34 1 8.85c0 1.98 1.07 3.74 2.74 4.91l-.74 2.49 2.66-1.36c.9.25 1.85.39 2.84.39.27 0 .53-.02.79-.04a5.6 5.6 0 0 1-.29-1.79c0-3.44 3.22-6.23 7.2-6.23.29 0 .58.02.86.05C16.32 4.52 12.78 2.5 8.5 2.5zm-2.6 5a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1zm5.2 0a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1z"/><path fill="#07C160" d="M16.2 8.7c-3.42 0-6.2 2.34-6.2 5.23s2.78 5.23 6.2 5.23c.73 0 1.44-.11 2.09-.31l2.14 1.09-.59-2c1.43-.96 2.36-2.4 2.36-4.01 0-2.89-2.78-5.23-6-5.23zm-2.05 4.25a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84zm4.1 0a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84z"/></svg><strong id="fqHeading">StarDive 反馈群</strong></span><button class="regular feedbackModalClose" id="closeFeedbackQrModal" type="button" aria-label="关闭">关闭</button></div>
+<div class="modalTop"><span class="feedbackQrHead"><svg class="wechatIcon" viewBox="0 0 24 24" aria-hidden="true"><path fill="#07C160" d="M8.5 2.5C4.36 2.5 1 5.34 1 8.85c0 1.98 1.07 3.74 2.74 4.91l-.74 2.49 2.66-1.36c.9.25 1.85.39 2.84.39.27 0 .53-.02.79-.04a5.6 5.6 0 0 1-.29-1.79c0-3.44 3.22-6.23 7.2-6.23.29 0 .58.02.86.05C16.32 4.52 12.78 2.5 8.5 2.5zm-2.6 5a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1zm5.2 0a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1z"/><path fill="#07C160" d="M16.2 8.7c-3.42 0-6.2 2.34-6.2 5.23s2.78 5.23 6.2 5.23c.73 0 1.44-.11 2.09-.31l2.14 1.09-.59-2c1.43-.96 2.36-2.4 2.36-4.01 0-2.89-2.78-5.23-6-5.23zm-2.05 4.25a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84zm4.1 0a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84z"/></svg><strong id="fqHeading">StarDive 反馈群</strong></span><button class="regular feedbackModalClose" id="closeFeedbackQrModal" type="button" aria-label="关闭" data-i18n-en="Close">关闭</button></div>
 <div class="feedbackModalBody">
 <div class="feedbackModalQrBox"><img id="feedbackQrModalImg" src="wechat-feedback-qr.png" alt="StarDive 反馈群微信二维码"></div>
 <p class="feedbackModalCaption">使用微信扫码入群</p>

@@ -60,7 +60,9 @@ class Request:
 
     @classmethod
     def parse(cls, words):
-        words = re.sub(r"^(?:请|请你|帮我|麻烦你|你帮我|please\s+)*", "", words.strip(), flags=re.I)
+        # Longest polite prefix first: "请" also matches the start of "请你",
+        # so listing it first left "你点击设置" behind and rejected the request.
+        words = re.sub(r"^(?:请你|请|帮我|麻烦你|你帮我|please\s+)*", "", words.strip(), flags=re.I)
         if re.search(
             r"[\r\n？?]|然后|接着|[,，；;]再|再点|并且|并发送|不要|不了|不用|别点|或者|还是|能否|是否|吗[。！]?$", words
         ):
@@ -212,10 +214,8 @@ def scope(s):
     return (
         s.voice_context.owner,
         s.mode,
-        s.capture_mode,
-        s.target_app,
         s._frame_generation,
-        s.state.get("frontmost_bundle") if not s.target_app else None,
+        s.state.get("frontmost_bundle"),
     )
 
 

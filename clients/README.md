@@ -1,6 +1,7 @@
 # StarDive command-line clients for Windows and Linux
 
 For voice control on Windows, see the [desktop app on main](windows-app/README.md).
+For cross-platform behavioral rules and bidirectional macOS ↔ Windows parity, see [`docs/design/client-contract.md`](../docs/design/client-contract.md) and [`protocol/client-contract/parity_matrix.json`](../protocol/client-contract/parity_matrix.json) (run the contract suites in [`protocol/client-contract/README.md`](../protocol/client-contract/README.md)).
 
 Rust workspace: `core` (shared, OS-neutral), `windows`, `linux`. The macOS app is the Swift package in `app/`. Cargo package names keep the upstream prefix. Built executables use the StarDive name.
 
@@ -31,11 +32,7 @@ Try a client against a local brain, with the fakes:
 cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text "find the search button"
 ```
 
-Modes: `drive` (the default; foreground input) and `background` (needs `--private`: it acts only on the bound app). Use `--fake` for simulated capture/input without touching the real desktop.
-
-Both clients accept up to 256 Unicode characters for `--private`, the
-limit for `target_app` in `session.create`. A longer value fails before
-the client connects. The client never shortens the target name.
+Modes: `drive` (the default; foreground input on the shared screen) and `background` (non-stealing input where supported). Capture is strictly single-screen only. Use `--fake` for simulated capture/input in `drive` mode without touching the real desktop.
 
 With `--text`, the Windows and Linux clients wait up to 30 seconds for the
 task by default. A local vision model can take longer to read the first
@@ -45,20 +42,12 @@ does not tell you which actions already ran. Check before repeating a task.
 
 ## Linux client
 
-Linux Background mode acts on accessibility elements. If the first
-captured frame has no usable elements, the client says so. The capture
-succeeded, and controls can still appear in later frames.
-
-Background typing requires both AT-SPI EditableText and Text. The client marks
-fields missing either interface with (no type #N). Other supported actions
-remain available. The client sends the UTF-8 byte length to InsertText and
-checks the resulting character count and inserted range. If a field clips or
-reformats the text, or verification fails, check its contents before trying
-again. The client never retries the edit with global keystrokes.
+Linux runs in single-screen `drive` mode only (foreground input scoped to the
+shared monitor). `--mode background` is not supported on Linux.
 
 ```
 stardive-linux [--brain URL] [--text TEXT | --stay SECONDS]
-               [--mode drive|background] [--private NAME|pid:N] [--max-width N]
+               [--mode drive] [--max-width N]
 ```
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
@@ -76,11 +65,8 @@ client's README for details. Both binaries share the runner.
 
 | Part | X11 | Wayland |
 |---|---|---|
-| Full screen (default) | root window, RandR monitors | ScreenCast portal, monitor source, PipeWire (`pipewire` feature) |
-| Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | ScreenCast portal, window source (the compositor streams that one window) |
-| Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read; full-screen runs never touch AT-SPI | same |
-| Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
-| Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
+| Single screen (only capture mode) | root window cropped to selected RandR monitor | ScreenCast portal, single monitor source, PipeWire (`pipewire` feature) |
+| Drive mode | XTest scoped to shared monitor (refused while the user holds a modifier) | RemoteDesktop portal scoped to shared monitor |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound. [GNOME 46 option](#optional-stop-shortcut-on-gnome-shell-46) |
 
 Active sessions need a working stop monitor: without one (no XInput2, or a
@@ -105,66 +91,39 @@ CPU reads directly. Tiled DMA-BUF layouts are not offered. If the compositor
 and StarDive find no format in common, PipeWire's error ("no more input
 formats") stops capture at once instead of after the 5 seconds.
 
-`--private NAME` matches /proc comm, the executable name, X11 WM_CLASS or the
-AT-SPI application name; two running instances are refused (use `pid:N`).
 The client sends `platform: "linux"` in session.create (the core derives it
 from the client name).
 
 What has run where:
 
 - macOS: every pure part (pixels and JPEG, window ownership, paint tracking,
-  the AT-SPI walk over a scripted bus, key maps, XInput2 mapping, portal
-  parsing, target resolution, the stop-monitor rule) is unit-tested;
-  `make check-linux` type-checks and clippy-checks all Linux code except the
-  `pipewire` module.
+  key maps, XInput2 mapping, portal parsing, the stop-monitor rule) is
+  unit-tested; `make check-linux` type-checks and clippy-checks all Linux code
+  except the `pipewire` module.
 - Real Linux (Ubuntu 24.04, Xvfb, throwaway machine): `scripts/e2e.sh`
   passes, and `pw.rs` type-checks against libpipewire. The Wayland portals
   at runtime have not run; the AppImage script has run there (see the PR).
-- Wayland Private mode: the portal does not say which process owns the
-  window the user picked, so the binding is the user's pick in the dialog.
 
 ### Optional stop shortcut on GNOME Shell 46
 
 On GNOME 46 Wayland systems without a working GlobalShortcuts portal, the
-Linux client can use **Ctrl+Super+Escape** for Background mode. This requires
-the bundled local extension and an explicit choice for each invocation.
-The extension runs inside GNOME Shell. Review the files in
-`clients/linux/gnome/stop-stardive@local` before installing them.
-Use the extension from the same checkout as the client. An incompatible
-D-Bus interface prevents the client from starting Background mode.
+bundled extension `clients/linux/gnome/stop-stardive@local` provides a
+local **Ctrl+Super+Escape** check (`check_gnome_stop`). Active Linux sessions
+currently run in single-screen `drive` mode and use the Wayland GlobalShortcuts
+portal for emergency stop.
 
-From the repository root, run the following commands as your desktop user.
+From the repository root, you can inspect and test the extension with:
 
 ```sh
 extension_id=stop-stardive@local
 gnome-extensions pack "clients/linux/gnome/${extension_id}"
 gnome-extensions install "./${extension_id}.shell-extension.zip"
-```
-
-Sign out and back in to let Shell discover the extension. Enable it and
-test the key combination without starting a capture or a brain session.
-
-```sh
 gnome-extensions enable stop-stardive@local
 cargo run --locked --manifest-path clients/Cargo.toml -p freefall-linux --example check_gnome_stop
 ```
 
-Press **Ctrl+Super+Escape** within 15 seconds of the prompt. Only a key
-press passes this check. After the check succeeds, use a PipeWire build
-and replace `NAME` and `TASK` with your application and instruction.
-
-```sh
-STARDIVE_GNOME_STOP=1 stardive-linux --mode background --private NAME --text TASK
-```
-
-Screen sharing still requires the portal and the normal consent flow.
-The extension reserves the shortcut for one session at a time and releases
-it on exit. A failed binding prevents Background mode from starting.
-Pressing the shortcut, disabling the extension or losing the connection
-stops the session. The default portal path never switches to the extension
-after a cancellation or failure. To remove the extension, run
-`gnome-extensions disable stop-stardive@local` followed by
-`gnome-extensions uninstall stop-stardive@local`.
+To remove the extension, run `gnome-extensions disable stop-stardive@local`
+followed by `gnome-extensions uninstall stop-stardive@local`.
 
 ### Building a Linux AppImage
 
@@ -209,9 +168,9 @@ For a connection check, omit both `--text` and `--stay`. The client prints
 
 With `--text` or a positive `--stay` duration, a real run names the hosted
 services and any remote brain before sending the first frame. On Wayland,
-the screen or window picker and the stop shortcut dialog can appear before
-the terminal prompt. Remembering the recipients does not save a screen or
-window selection.
+the screen picker and the stop shortcut dialog can appear before
+the terminal prompt. Remembering the recipients does not save a screen
+selection.
 
 The client asks you to press Enter unless you already accepted these
 recipients or passed `--yes`. If it needs to ask and has no terminal, it
@@ -240,5 +199,6 @@ client says another StarDive is running and to close it first, and exits 3.
 
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
-Linux: `x11rb` 0.13.2, `zbus` 5.13.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
-Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).
+The Linux client requires Rust 1.87 or later for `zbus` 5.19.2. It uses
+`x11rb` 0.13.2 and optionally `pipewire` 0.9.2 (requires libpipewire-0.3
+and clang). The pure Rust `jpeg-encoder` 0.6.1 is shared across platforms.

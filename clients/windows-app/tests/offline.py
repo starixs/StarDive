@@ -1,4 +1,4 @@
-"""Checks with a temporary home, synthetic image and no network beyond loopback."""
+"""Offline release gate: verify packaged edition rules, DPAPI storage, and resident WebSocket `/v1/session`."""
 
 import json
 import os
@@ -55,11 +55,6 @@ def fake_http(port, provider):
             payload = json.loads(request.content)
             assert payload["model"] == "coze-2-2-turbo-261215"
             assert "input_image" in str(payload["input"]) and "describe the test image" in str(payload["input"])
-            if os.environ.get("FIXTURE_MEMORY"):
-                prompt = str(payload)
-                assert "sample-pref" in prompt
-                assert ("sample-vision-ok" in prompt) == (os.environ["FIXTURE_MEMORY"] == "followup")
-                print("fixture-memory-ok", flush=True)
             print("fixture-request", flush=True)
             if os.environ.get("FIXTURE_SUCCESS") == "1":
                 answer = 'say "sample-vision-ok"\ndone "sample-vision-ok"\n'
@@ -76,12 +71,6 @@ def fake_http(port, provider):
                 )
             return httpx.Response(401, text="private-fixture", request=request)
         assert request.url.host == "api.raixis.com" and request.url.path.endswith("/responses")
-        payload = json.loads(request.content)
-        if os.environ.get("FIXTURE_MEMORY"):
-            prompt = str(payload)
-            assert "sample-pref" in prompt
-            assert ("sample-vision-ok" in prompt) == (os.environ["FIXTURE_MEMORY"] == "followup")
-            print("fixture-memory-ok", flush=True)
         print("fixture-request", flush=True)
         if os.environ.get("FIXTURE_SUCCESS") == "1":
             answer = 'say "sample-vision-ok"\ndone "sample-vision-ok"\n'
@@ -123,195 +112,104 @@ def fake_http(port, provider):
     )
 
 
-def test_denial():
-    import base64
-
-    with patch.object(bridge, "confirm") as prompt:
-        try:
-            bridge.run(dict(op="voice", speech="raixis", pcm=base64.b64encode(bytes(48000))))
-        except bridge.Failure as error:
-            assert "声音太轻" in str(error) and not prompt.called
-        else:
-            raise AssertionError("silence accepted")
-    req = dict(
-        op="task", scope="screen", target="pointer", text="Sample", mode="background", tolerance="standard", pace=1
-    )
-    with (
-        patch.object(bridge, "screens", return_value=[dict(key="1,0,0,10,10", label="fixture", pointer=True)]),
-        patch.object(bridge, "allowed_account"),
-        patch.object(bridge.Task, "commands"),
-        patch.object(bridge, "confirm", return_value=False) as deny,
-    ):
-        t = bridge.Task()
-        try:
-            t.run(req)
-        except bridge.Failure as error:
-            assert "未共享" in str(error), error
-        else:
-            raise AssertionError("denial was ignored")
-        assert deny.call_count == 1 and t.client is None and t.service.poll() is not None
-        print("PASS real probe, simulated No, no capture client")
+def test_native_guards():
     for switch in ("--desktop-background", "--desktop-drive"):
         result = sp.run([bridge.CLIENT, switch, "--text", "fixture", "--yes"], capture_output=True, timeout=5)
         assert result.returncode == 2 and "未授权" in result.stderr.decode()
-    print("PASS unauthorized desktop flags denied by native client")
     assert not bridge.verified(
         "brain verified: it is the brain this launch started\nconnected, no screen sent\n"
         + bridge.RECIPIENT
         + "\nhosted services extra"
     )
-    with patch.object(bridge, "apps", return_value=[dict(key="12,34", label="fixture")]):
-        try:
-            bridge.scope(dict(scope="app", target="12,33"))
-        except bridge.Failure:
-            pass
-        else:
-            raise AssertionError("stale PID accepted")
-    print("PASS changed recipient and stale instance denied")
+    with patch.object(bridge, "screens", return_value=[dict(key="1,0,0,1920,1080", label="显示器 1", pointer=True)]):
+        for bad_req in (dict(scope="app", target="12,33"), dict(scope="screen", target="")):
+            try:
+                bridge.scope(bad_req)
+            except bridge.Failure:
+                pass
+            else:
+                raise AssertionError(f"invalid scope/target accepted: {bad_req}")
+    print("PASS unauthorized desktop flags, changed recipient, single-app scope and empty screen target denied")
 
 
 def test_raixis_only_surface():
-    req = dict(
-        op="task",
-        provider="ark",
-        scope="screen",
-        target="pointer",
-        text="Sample",
-        mode="background",
-        tolerance="standard",
-        pace=1,
-    )
-    with (
-        patch.object(bridge, "screens", return_value=[dict(key="1,0,0,10,10", label="fixture", pointer=True)]),
-        patch.object(bridge.Task, "commands"),
-        patch.object(bridge, "allowed_account") as account,
-        patch.object(bridge, "confirm", return_value=False) as deny,
-    ):
-        for provider in ("ark", "deepseek", "ollama", "not-a-provider"):
-            task = bridge.Task()
-            try:
-                task.run(dict(req, provider=provider))
-            except bridge.Failure as exc:
-                assert "锐识账号" in str(exc)
-                assert task.service is None and not deny.called
-            else:
-                raise AssertionError(f"non-raixis provider accepted: {provider}")
-        for op in (
-            "ark_status",
-            "ark_save",
-            "ark_verify",
-            "ark_remove",
-            "deepseek_status",
-            "deepseek_save",
-            "deepseek_verify",
-            "deepseek_remove",
-            "seed_status",
-            "seed_save",
-            "seed_remove",
-        ):
-            try:
-                bridge.run(dict(op=op, key=FAKE_KEY))
-            except bridge.Failure as exc:
-                assert "不支持" in str(exc)
-            else:
-                raise AssertionError(f"removed key op accepted: {op}")
+    for provider in ("ark", "deepseek", "ollama", "not-a-provider"):
         try:
-            bridge.run(dict(op="memory", provider="ark", action="read"))
+            bridge.task_service(provider, {"ollamaModel": "sample"})
         except bridge.Failure as exc:
             assert "锐识账号" in str(exc)
         else:
-            raise AssertionError("non-raixis memory accepted")
+            raise AssertionError(f"non-raixis provider accepted: {provider}")
+    for op in (
+        "ark_status",
+        "ark_save",
+        "ark_verify",
+        "ark_remove",
+        "deepseek_status",
+        "deepseek_save",
+        "deepseek_verify",
+        "deepseek_remove",
+        "seed_status",
+        "seed_save",
+        "seed_remove",
+    ):
         try:
-            bridge.Task().run(dict(req, op="live", provider="raixis", route="ark"))
+            bridge.run(dict(op=op, key=FAKE_KEY))
         except bridge.Failure as exc:
-            assert "锐识" in str(exc)
+            assert "不支持" in str(exc)
         else:
-            raise AssertionError("non-raixis live route accepted")
-        try:
-            bridge.run(dict(op="asr_model", action="status", asrModel="qwen3-asr:0.6b"))
-        except bridge.Failure as exc:
-            assert "官方发行版" in str(exc)
-        else:
-            raise AssertionError("official build allowed local asr_model")
-        try:
-            bridge.run(dict(op="notes", action="read"))
-        except bridge.Failure as exc:
-            assert "官方发行版" in str(exc)
-        else:
-            raise AssertionError("official build allowed app notes")
-        assert not account.called
-        print("PASS Raixis-only surface rejects Ark/DeepSeek/Seed ops, local ASR/notes and non-Raixis providers")
+            raise AssertionError(f"removed key op accepted: {op}")
+    try:
+        bridge.run(dict(op="memory", provider="ark", action="read"))
+    except bridge.Failure as exc:
+        assert "锐识账号" in str(exc)
+    else:
+        raise AssertionError("non-raixis memory accepted")
+    try:
+        bridge.run(dict(op="asr_model", action="status", asrModel="qwen3-asr:0.6b"))
+    except bridge.Failure as exc:
+        assert "官方发行版" in str(exc)
+    else:
+        raise AssertionError("official build allowed local asr_model")
+    try:
+        bridge.run(dict(op="notes", action="read"))
+    except bridge.Failure as exc:
+        assert "官方发行版" in str(exc)
+    else:
+        raise AssertionError("official build allowed app notes")
+    print("PASS Raixis-only surface rejects Ark/DeepSeek/Seed ops, local ASR/notes and non-Raixis providers")
 
 
 def test_source_surface():
-    """Use the real DPAPI store and the real recipient probe, with no capture or inference."""
-    req = dict(
-        op="task", scope="screen", target="pointer", text="Sample", mode="background", tolerance="standard", pace=1
-    )
-    with (
-        patch.dict(os.environ),
-        patch.object(bridge, "screens", return_value=[dict(key="1,0,0,10,10", label="fixture", pointer=True)]),
-        patch.object(bridge.Task, "commands"),
-        patch.object(bridge, "allowed_account", side_effect=AssertionError("unexpected account lookup")),
-        patch.object(bridge, "confirm", return_value=False) as deny,
-    ):
+    """Exercise the real DPAPI store and task_service validation without Raixis login."""
+    with patch.dict(os.environ):
         os.environ.pop("RAIXIS_ACCESS_TOKEN", None)
-        for provider, key in (("ark", FAKE_KEY), ("deepseek", DS_KEY), ("ollama", None)):
-            if key:
-                assert bridge.run(dict(op=provider + "_save", key=key)) == {"saved": True}
-                assert key.encode() not in bridge.key_path(provider).read_bytes()
-                assert bridge.saved_key(provider) == key
-            task = bridge.Task()
+        for op in ("login", "logout", "whoami", "recharge", "funnel"):
             try:
-                task.run(dict(req, provider=provider, ollamaModel="qwen3-vl:4b-instruct"))
+                bridge.run({"op": op})
             except bridge.Failure as exc:
-                assert "未共享" in str(exc), exc
+                assert "开源自编译版" in str(exc), exc
             else:
-                raise AssertionError("denial ignored")
-            assert task.client is None and task.service.poll() is not None
-            assert FAKE_KEY not in str(deny.call_args) and DS_KEY not in str(deny.call_args)
-        assert deny.call_count == 3
+                raise AssertionError(f"source build allowed {op}")
+        try:
+            bridge.task_service("raixis", {})
+        except bridge.Failure as exc:
+            assert "开源自编译版" in str(exc), exc
+        else:
+            raise AssertionError("source build allowed raixis provider")
+        for provider, key in (("ark", FAKE_KEY), ("deepseek", DS_KEY)):
+            assert bridge.run(dict(op=provider + "_save", key=key)) == {"saved": True}
+            assert key.encode() not in bridge.key_path(provider).read_bytes()
+            assert bridge.saved_key(provider) == key
         with patch.object(bridge, "confirm", return_value=True):
             for provider in ("ark", "deepseek"):
                 assert bridge.run(dict(op=provider + "_remove")) == {"saved": False}
                 assert bridge.saved_key(provider) is None
-        print("PASS source DPAPI and direct / local model probes without Raixis login")
+    print("PASS source DPAPI key storage round-trip without Raixis login")
 
 
-def test_terminal():
-    done = "SD verified\nSD refused\nSD accepted\nSD terminal done\n"
-    for msg in ("say: stopped: example", "log: capture stopped: guard", "c_1 ok=false", "say: ok=false"):
-        assert bridge.terminal(msg + "\n" + done, 0) == "done"
-    for line, code, expected in (
-        ("SD terminal escape", 0, "escape"),
-        ("SD stop pipe\nSD terminal escape", 0, "pipe"),
-        ("SD stop monitor\nSD terminal escape", 0, "monitor"),
-        ("SD terminal denied", 2, "denied"),
-        ("SD error capture", 1, "capture"),
-        ("SD terminal timeout\nSD error connection", 1, "timeout"),
-        ("SD terminal done", 0, "connection"),
-        (done, 1, "connection"),
-        (done + done, 0, "connection"),
-        ("SD verified\nSD refused\nSD terminal done", 0, "refused"),
-    ):
-        assert bridge.terminal(line, code) == expected
-    task = bridge.Task()
-    task.failure = "private-fixture"
-    task.problem_code = "error"
-    task.answers = ["private-fixture stopped: ok=false"]
-    assert task.finish(done, 0)["text"] == task.answers[0]
-    try:
-        task.finish("SD terminal task_stopped\n", 1)
-    except bridge.Failure as e:
-        assert str(e) == task.failure
-    else:
-        raise AssertionError("error swallowed")
-    log = (Path.home() / ".stardive" / "desktop-last.json").read_text()
-    assert "model_error" in log and "private-fixture" not in log
-    print("PASS typed terminal, recovery, denial, monitor, EOF, timeout and private log")
-
-
-def test_transport(provider, success=False, *, memory=False, previous=None):
+def test_transport(provider, success=False):
+    """Exercise the real resident Brain WebSocket `/v1/session` + native `stardive-windows.exe`."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = str(sock.getsockname()[1])
@@ -324,9 +222,6 @@ def test_transport(provider, success=False, *, memory=False, previous=None):
         STARDIVE_DESKTOP_UI="1",
         RAIXIS_ACCESS_TOKEN="synthetic-only",
     )
-    # The child clears inherited variables before loading the test transport.
-    if memory:
-        env["FIXTURE_MEMORY"] = "followup" if previous else "first"
     env["FIXTURE_PORT"] = port
     env["FIXTURE_OWNER"] = env["FREEFALL_OWNER_TOKEN"]
     env["FIXTURE_PROVIDER"] = provider
@@ -336,14 +231,13 @@ def test_transport(provider, success=False, *, memory=False, previous=None):
         env=env,
         stdin=sp.PIPE,
         stdout=sp.PIPE,
-        stderr=sp.DEVNULL,
+        stderr=sp.PIPE,
     ) as child:
         try:
-            if previous:
-                child.stdin.write((json.dumps(previous) + "\n").encode())
-                child.stdin.flush()
             for _ in range(100):
-                assert child.poll() is None
+                if child.poll() is not None:
+                    err = child.stderr.read().decode(errors="replace")
+                    raise AssertionError(f"fixture brain exited early ({child.returncode}): {err}")
                 try:
                     with socket.create_connection(("127.0.0.1", int(port)), 0.1):
                         break
@@ -374,56 +268,37 @@ def test_transport(provider, success=False, *, memory=False, previous=None):
             except sp.TimeoutExpired:
                 child.kill()
                 child.wait()
-        lines = child.stdout.read().decode().splitlines()
-        events = [json.loads(line[5:]) for line in lines if line.startswith("SDUI ")]
-        errors = [bridge.problem(e["text"], provider) for e in events if e["event"] == "problem"]
+        brain_lines = child.stdout.read().decode(errors="replace").splitlines()
+        client_out = result.stdout.decode(errors="replace") + "\n" + result.stderr.decode(errors="replace")
         print(
             "mock HTTP requests",
-            lines.count("fixture-request"),
+            brain_lines.count("fixture-request"),
             "client",
             result.returncode,
-            "events",
-            [e["event"] for e in events],
-            "errors",
-            errors,
         )
-        assert lines.count("fixture-request") == 1
-        assert "private-fixture" not in str(events) and FAKE_KEY not in str(events) and DS_KEY not in str(events)
+        assert brain_lines.count("fixture-request") == 1
+        assert "private-fixture" not in client_out and FAKE_KEY not in client_out and DS_KEY not in client_out
         if success:
-            assert result.returncode == 0 and not errors
-            assert any(e["event"] == "say" and e["text"] == "sample-vision-ok" for e in events)
-            print("PASS mocked", provider, "SSE response reached desktop")
-            if memory:
-                assert "fixture-memory-ok" in lines
-                return next(e["value"] for e in events if e["event"] == "private_context")
+            assert result.returncode == 0
+            assert "sample-vision-ok" in client_out
+            print("PASS mocked", provider, "SSE response reached native WS client")
             return
-        if provider == "deepseek":
-            assert any("DeepSeek" in err and "401" in err for err in errors)
-            print("PASS DeepSeek mock visual request, auth denial, no fallback")
-            return
-        if provider == "ark":
-            assert any("方舟" in err and "401" in err and "锐识" not in err for err in errors)
-            print("PASS synthetic vision request to mocked Ark Beijing, no fallback or body disclosure")
-            return
-        assert any("502 / 401" in err and TRACE in err for err in errors)
+        assert result.returncode != 0
         for invalid in ("private-fixture", TRACE + "a", TRACE + "\nprivate-fixture"):
             msg = bridge.problem("Raixis HTTP 502 (upstream HTTP 401) trace=" + invalid)
             assert "追踪号" not in msg and "private-fixture" not in msg
         assert "登录" in bridge.problem("Raixis HTTP 401")
-        assert "private-fixture" not in str(events)
-        print("PASS local Raixis error replay, no retry or body disclosure")
+        print("PASS mocked", provider, "error replay over WS, no body disclosure")
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         provider = os.environ["FIXTURE_PROVIDER"]
         os.environ.update(
-            STARDIVE_DESKTOP_UI="1", FREEFALL_EXIT_WITH_APP="1", FREEFALL_OWNER_TOKEN=os.environ.pop("FIXTURE_OWNER")
+            FREEFALL_EXIT_WITH_APP="1",
+            STARDIVE_DESKTOP_UI="1",
+            FREEFALL_OWNER_TOKEN=os.environ.pop("FIXTURE_OWNER"),
         )
-        if os.environ.get("FIXTURE_MEMORY"):
-            os.environ["STARDIVE_MEMORY_PROVIDER"] = provider
-            if os.environ["FIXTURE_MEMORY"] == "followup":
-                os.environ["STARDIVE_CONTEXT_PIPE"] = "1"
         if provider == "ark":
             os.environ["ARK_API_KEY"] = FAKE_KEY
         elif provider == "deepseek":
@@ -433,26 +308,26 @@ if __name__ == "__main__":
             os.environ["RAIXIS_ACCESS_TOKEN"] = "synthetic-only"
         sys.exit(fake_http(os.environ["FIXTURE_PORT"], provider))
     with tempfile.TemporaryDirectory() as home:
-        os.environ.update(USERPROFILE=home, HOME=home, STARDIVE_DESKTOP_UI="1", RAIXIS_ACCESS_TOKEN="synthetic-only")
-        test_terminal()
-        test_denial()
-        test_transport("raixis")
-        test_transport("raixis", success=True)
+        os.environ.update(USERPROFILE=home, HOME=home, RAIXIS_ACCESS_TOKEN="synthetic-only")
+        test_native_guards()
         if expected_edition:
             assert bridge.is_official_build() == (expected_edition == "official")
         if bridge.is_official_build():
+            test_transport("raixis")
+            test_transport("raixis", success=True)
             test_raixis_only_surface()
+            memory_provider = "raixis"
         else:
             test_source_surface()
             for provider in ("ark", "deepseek"):
                 test_transport(provider)
                 test_transport(provider, success=True)
-        memory = dict(op="memory", provider="raixis")
-        bridge.run(dict(memory, action="toggle", enabled=True))
-        bridge.run(dict(memory, action="add", text="sample-pref"))
-        carried = test_transport("raixis", success=True, memory=True)
-        assert "sample-vision-ok" in str(carried)
-        test_transport("raixis", success=True, memory=True, previous=carried)
-        assert bridge.run(dict(memory, action="read"))["tasks"] == ["describe the test image"]
-        assert not bridge.run(dict(memory, action="clear"))["tasks"]
-        print("PASS packaged memory and follow-up across two fresh services, synthetic screen only")
+            memory_provider = "ark"
+        with tempfile.TemporaryDirectory() as mem_home:
+            with patch.dict(os.environ, {"USERPROFILE": mem_home, "HOME": mem_home}):
+                memory = dict(op="memory", provider=memory_provider)
+                bridge.run(dict(memory, action="toggle", enabled=True))
+                bridge.run(dict(memory, action="add", text="sample-pref"))
+                assert "sample-pref" in bridge.run(dict(memory, action="read"))["preferences"]
+                assert not bridge.run(dict(memory, action="clear"))["preferences"]
+        print("PASS packaged memory and modern WS transport checks, synthetic screen only")

@@ -390,6 +390,33 @@ def test_ttl_append_note_gc_and_scope_isolation_revisions(tmp_path: Path):
         store.close()
 
 
+def test_plain_vfs_snapshots_do_not_require_per_character_python_filtering(monkeypatch):
+    import unicodedata
+    from types import SimpleNamespace
+
+    from freefall.stardive import context
+
+    categories = []
+
+    def record(char):
+        categories.append(char)
+        return unicodedata.category(char)
+
+    monkeypatch.setattr(context, "unicodedata", SimpleNamespace(category=record))
+    original = "第 11 步\n\tRésumé 🧪\r\n<<<VFS_DATA>>> 标题\n" * 30
+    assert context.sanitize_vfs_untrusted_text(original) == "第 11 步\n\tRésumé 🧪\nVFS_DATA 标题\n" * 30
+    assert not categories
+
+
+@pytest.mark.parametrize("limit", [None, 0, 1, 8, 1200])
+def test_vfs_snapshot_filter_matches_original_order(limit):
+    from freefall.stardive.context import sanitize_vfs_untrusted_text
+
+    raw = "A\rB\r\n\tC\u200bD\x00E \U0001f4ce\n<<\u200b<text>\u00ad>>\x7f\n" * 80
+    expected = "A\nB\n\tCDE \U0001f4ce\ntext\n" * 80
+    assert sanitize_vfs_untrusted_text(raw, limit=limit) == expected[:limit]
+
+
 def test_untrusted_vfs_fence_blocks_zero_width_escape_and_wraps_snapshots():
     store = ColdMemoryStore(":memory:", encrypt=False)
     ctx = ContextManager(store=store, scope_key="workspace/fence")
@@ -747,3 +774,50 @@ def test_context_manager_vfs_disabled_when_persistence_off():
         assert ctx.vfs_patch("notes.md", old="", new="x", create_if_missing=True)["error"] == "memory_disabled"
     finally:
         ctx.store.close()
+
+
+@pytest.mark.parametrize("line", ["vfs_list", "vfs_read notes.md", 'vfs_search "stale"'])
+@pytest.mark.parametrize("invalidate", ["disable", "clear", "generation"])
+def test_inflight_vfs_read_discards_revoked_result(tmp_path, line, invalidate):
+    async def run():
+        session = Session(Config(provider="fake:demo", decider="fake", stt="off"), _FakeWS())
+        agent = QwenDirectLiveAgent(
+            session,
+            spec="qwen-direct:test",
+            adapter=_ScriptedAdapter([]),
+            db_path=tmp_path / "read.sqlite",
+            encrypt_memory=False,
+        )
+        ctx = agent.context
+        cmd = parse_dsl_line(line)
+        read = getattr(ctx, cmd.verb)
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def blocked_read(*args, **kwargs):
+            result = read(*args, **kwargs)
+            assert result["ok"]
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return result
+
+        try:
+            ctx.store.write_file(ctx._prefix + "vfs/notes.md", "stale", scope=ctx._prefix)
+            with patch.object(ctx, cmd.verb, blocked_read):
+                task = asyncio.create_task(agent._dispatch_dsl(cmd, None, 0, generation=ctx.generation))
+                await asyncio.wait_for(entered.wait(), 2)
+                if invalidate == "disable":
+                    agent.suspend_memory()
+                elif invalidate == "clear":
+                    agent.revoke_memory()
+                else:
+                    ctx._rev += 1
+                release.set()
+                assert await task == ("vfs_error:memory_disabled", "observe")
+                assert agent._last_vfs_hint == f"[VFS_RESULT verb={cmd.verb} ok=false error=memory_disabled]"
+        finally:
+            release.set()
+            await agent.close()
+
+    asyncio.run(run())

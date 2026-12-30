@@ -29,8 +29,19 @@ function island(prefs,reply,official=true,media={}){
   });
   return {events,ids,tasks,focusCalls,panels};
 }
-const p={drive:true,mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"};
+const p={drive:true,mode:"drive",scope:"screen",label:"显示器 1",target:"screen-1",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
+// Legacy single-app preferences auto-migrate to single-screen pointer scope.
+{
+  const {ids,tasks}=island({mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"});
+  ids.keyboard.onclick();
+  ids.prompt.value="测试迁移";
+  ids.prompt.onkeydown(enter);
+  assert.equal(tasks.length,1);
+  assert.equal(tasks[0].scope,"screen");
+  assert.equal(tasks[0].target,"pointer");
+  assert.match(ids.destination.textContent,/单屏 鼠标所在屏/);
+}
 for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","openai","anthropic","gemini","openrouter","unavailable"]){
   const {ids,tasks}=island({...p,provider,providerModels:{[provider]:"custom-m"},providerBaseUrls:{[provider]:"https://proxy.example.test/v1"}});
   ids.keyboard.onclick();
@@ -65,7 +76,7 @@ for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","
       providerModels:customModel?{[provider]:customModel}:{},
       providerBaseUrls:customBaseUrl?{[provider]:customBaseUrl}:{}
     },
-    null,false
+    null,provider==="raixis"
   );
   ids.keyboard.onclick();
   ids.prompt.value="仅测试";
@@ -107,8 +118,9 @@ for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","
   assert.equal(tasks.length,0,"changing baseUrl while editing must cancel send");
   assert.equal(ids.caption.firstElementChild.textContent,"设置已变化");
 }
-for(const path of ["keyboard","caption","shortcut"]){
+for(const path of ["keyboard","shortcut"]){
   const {events,ids,tasks,focusCalls}=island(p);
+  assert.equal(ids.caption.onclick,undefined,"clicking status caption must not open text editor (Mac parity)");
   assert.equal(tasks.length,0);
   assert.deepEqual(focusCalls,[false]);
   if(path==="shortcut")events.input({});else ids[path].onclick();
@@ -116,7 +128,7 @@ for(const path of ["keyboard","caption","shortcut"]){
   assert.equal(tasks.length,0,"opening the editor must not launch a task or a permission dialog");
   assert.equal(ids.prompt.hidden,false);
   assert.equal(focusCalls.at(-1),true,"opening the editor must allow island focus");
-  assert.match(ids.destination.textContent,/锐识网关.*Sample/);
+  assert.match(ids.destination.textContent,/锐识网关.*显示器 1/);
   ids.prompt.onkeydown(enter);
   assert.equal(tasks.length,0);
   assert.equal(focusCalls.at(-1),true,"blank Enter keeps editor open");
@@ -288,9 +300,19 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(oss.tasks[1].text,"单次快捷键指令");
   }
   console.log("PASS local voice-toggle stays single-shot, including legacy local-live");
+  // P2-1: Task-only stop ({stopped: true}) must retain the user's typed draft in #prompt.
+  {
+    const {ids,tasks}=island({...p,scope:"screen",label:"显示器 1"},()=>Promise.resolve({stopped:true}));
+    ids.keyboard.onclick();
+    ids.prompt.value="保留未完成的草稿指令";
+    ids.prompt.onkeydown(enter);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(tasks.length,1);
+    assert.equal(ids.prompt.value,"保留未完成的草稿指令","stopped task must preserve typed draft");
+  }
   for(const [title,reply] of [
     ["回复",()=>Promise.resolve({text:"任务结束"})],
-    ["待核对",()=>Promise.reject("已尝试提交，未核实新增消息。")]
+    ["需要你处理",()=>Promise.reject("已尝试提交，未核实新增消息。")]
   ]){
     const {ids,tasks}=island({...p,scope:"screen",label:"显示器 1"},reply);
     ids.keyboard.onclick();
@@ -324,17 +346,21 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       };
       return el;
     };
-    const events={}, ids={}, tasks=[], liveTexts=[], liveAudio=[], panelCalls=[];
+    const events={}, ids={}, tasks=[], liveTexts=[], liveAudio=[], panelCalls=[], publishedCards=[];
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     let nextReply=()=>Promise.resolve({text:"要操作哪个页面？",needs_input:true,options:["微信","<img src=x onerror=1>"]});
     const openedMics=[], pcmFrames=[];
     let capture;
-    vm.runInNewContext(src,{
+    let liveUiLanguage="zh-Hans";
+    const i18nSrcForLive=readFileSync(require.resolve("../ui/i18n.js"),"utf8");
+    const liveVmCtx={
       crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
       window:{__TAURI__:{
         core:{invoke(name,payload){
           if(name==="official_build")return {then(fn){fn(true);}};
+          if(name==="answer_available")return true;
+          if(name==="answer_publish"){publishedCards.push(payload.card);return Promise.resolve();}
           if(name==="journal_ui")return Promise.resolve(true);
           if(name==="island_focus")return Promise.resolve();
           if(name==="live_text"){liveTexts.push(payload);return Promise.resolve();}
@@ -347,7 +373,10 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       }},
       document:{getElementById,createElement:()=>makeEl()},
       addEventListener(name,fn){events[name]=fn;},
-      localStorage:{getItem:key=>key==="prefs"?JSON.stringify({...p,speech:"raixis-live"}):null,setItem(){}},
+      localStorage:{
+        getItem:key=>key==="prefs"?JSON.stringify({...p,speech:"raixis-live",uiLanguage:liveUiLanguage}):null,
+        setItem(){},removeItem(){}
+      },
       AudioContext:class{
         constructor(){this.state="running";this.destination={};}
         async resume(){}
@@ -358,27 +387,29 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       },
       navigator:{mediaDevices:{getUserMedia:async()=>{const m=microphone();openedMics.push(m);return m;}}},
       btoa
-    });
+    };
+    liveVmCtx.globalThis=liveVmCtx;
+    vm.runInNewContext(i18nSrcForLive,liveVmCtx);
+    vm.runInNewContext(src,liveVmCtx);
 
-    // Non-live question with options renders buttons safely and runs once on trusted click.
+    // Non-live question with options routes to CornerAnswer (answer_publish) and runs once on answer_action choose.
     ids.keyboard.onclick();
     ids.prompt.value="帮我发消息";
     ids.prompt.onkeydown(enter);
     await new Promise(resolve=>setImmediate(resolve));
-    assert.equal(ids.choices.hidden,false);
-    assert.equal(pill.classList.contains("has-choices"),true);
-    assert.deepEqual(ids.choices.children.map(b=>b.textContent),["微信","<img src=x onerror=1>"]);
-    const firstBtn=ids.choices.children[0];
+    const qCard=publishedCards.at(-1);
+    assert.equal(qCard?.kind,"reply");
+    assert.equal(JSON.stringify(qCard?.options),JSON.stringify(["微信","<img src=x onerror=1>"]));
     nextReply=()=>Promise.resolve({text:"已在微信完成"});
-    await firstBtn.onclick({isTrusted:false});
-    assert.equal(tasks.length,1,"untrusted click must be ignored");
-    await firstBtn.onclick({isTrusted:true});
-    await firstBtn.onclick({isTrusted:true});
-    assert.equal(tasks.length,2,"duplicate click must submit only once");
+    await events.answer_action({payload:{id:"wrong-id",action:"choose",data:0}});
+    assert.equal(tasks.length,1,"mismatched card id must be ignored");
+    await events.answer_action({payload:{id:qCard.id,action:"choose",data:0}});
+    await events.answer_action({payload:{id:qCard.id,action:"choose",data:0}});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(tasks.length,2,"duplicate choice must submit only once");
     assert.equal(tasks[1].text,"微信");
-    assert.equal(ids.choices.hidden,true);
 
-    // Continuous live voice: question shows choices, trusted click calls live_text, voice understood clears choices.
+    // Continuous live voice: question publishes choices to CornerAnswer, choose calls live_text, user_turn / final user speech clears choices.
     nextReply=()=>new Promise(()=>{});
     ids.mic.onclick({isTrusted:true});
     await new Promise(resolve=>setImmediate(resolve));
@@ -399,29 +430,101 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.ok(pcmFrames.every(frame=>frame.length===960));
     assert.deepEqual(Buffer.concat(pcmFrames),expected);
     await feed(new Float32Array(1024).fill(.25)); // leaves 64 samples in the current capture
+    // Legacy clickable authorization options ["允许本次", "取消"] must be stripped (Mac Dialogue Consent parity).
+    events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"准备删除文件。确定要继续吗？\n可直接说「允许」或点击下方按钮确认。",question:true,options:["允许本次","取消"]}});
+    assert.equal(JSON.stringify(publishedCards.at(-1)?.options),"[]","legacy confirmation options must be stripped");
+    assert.equal(publishedCards.at(-1)?.text,"准备删除文件。确定要继续吗？");
+    // Ordinary disambiguation options remain selectable via answer_action.
     events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"要删哪个窗口的草稿？",question:true,options:["微信","浏览器"]}});
     events.live({payload:{stream:liveStream,kind:"turn",state:"asked"}});
-    assert.equal(ids.choices.hidden,false,"turn.asked must preserve visible choices");
-    assert.deepEqual(ids.choices.children.map(b=>b.textContent),["微信","浏览器"]);
-    await ids.choices.children[1].onclick({isTrusted:true});
+    const liveQCard=publishedCards.at(-1);
+    assert.equal(JSON.stringify(liveQCard?.options),JSON.stringify(["微信","浏览器"]),"turn.asked must preserve visible choices");
+    await events.answer_action({payload:{id:liveQCard.id,action:"choose",data:1}});
     assert.equal(JSON.stringify(liveTexts),JSON.stringify([{stream:liveStream,text:"浏览器"}]));
-    assert.equal(ids.choices.hidden,true);
+    assert.equal(publishedCards.at(-1),null);
 
-    // Voice-first reply immediately clears choices when user speech is understood or native user_turn starts.
+    // Voice-first reply immediately clears choices when user speaks or native user_turn starts.
     events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"选哪一项？",question:true,options:["第一项","第二项"]}});
-    assert.equal(ids.choices.hidden,false);
-    events.live({payload:{stream:liveStream,kind:"speech",stage:"understood",text:"第一项"}});
-    assert.equal(ids.choices.hidden,true);
-    assert.equal(pill.classList.contains("has-choices"),false);
+    const clearCard1=publishedCards.at(-1);
+    assert.equal(JSON.stringify(clearCard1?.options),JSON.stringify(["第一项","第二项"]));
+    events.live({payload:{stream:liveStream,kind:"transcript",role:"user",final:true,text:"第一项"}});
+    assert.equal(publishedCards.at(-1),null);
+    await events.answer_action({payload:{id:clearCard1.id,action:"choose",data:0}});
+    assert.equal(liveTexts.length,1,"cleared choice card must not submit after user speech");
 
     events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"再选哪一项？",question:true,options:["甲","乙"]}});
-    assert.equal(ids.choices.hidden,false);
+    const clearCard2=publishedCards.at(-1);
+    assert.equal(JSON.stringify(clearCard2?.options),JSON.stringify(["甲","乙"]));
     events.live({payload:{stream:liveStream,kind:"user_turn"}});
-    assert.equal(ids.choices.hidden,true);
-    assert.equal(pill.classList.contains("has-choices"),false);
+    assert.equal(publishedCards.at(-1),null);
+    await events.answer_action({payload:{id:clearCard2.id,action:"choose",data:0}});
+    assert.equal(liveTexts.length,1,"cleared choice card must not submit after user_turn");
 
     // Clicking mic during a connected live call mutes/unmutes hardware audio without calling panel("stop").
     assert.equal(ids.mic.disabled,false,"mic must stay clickable during connected live session to mute");
+    assert.equal(ids.keyboard.disabled,false,"keyboard must stay enabled during idle connected live session");
+    ids.keyboard.onclick();
+    ids.prompt.value="连续语音打字补充";
+    await ids.prompt.onkeydown(enter);
+    assert.equal(
+      JSON.stringify(liveTexts.at(-1)),
+      JSON.stringify({stream:liveStream,text:"连续语音打字补充"}),
+      "keyboard send during live must invoke live_text"
+    );
+    // R-PROD-09: live_text supports up to 2000 chars (matching brain MAX_TYPE_CHARS = 2000) and blocks >2000 chars.
+    let validityMsg="";
+    ids.prompt.setCustomValidity=msg=>{validityMsg=msg;};
+    ids.prompt.reportValidity=()=>{};
+    const longValid="长".repeat(2000);
+    ids.keyboard.onclick();
+    ids.prompt.value=longValid;
+    await ids.prompt.onkeydown(enter);
+    assert.equal(liveTexts.at(-1)?.text,longValid,"2000-char live_text must succeed");
+    const countBeforeTooLong=liveTexts.length;
+    ids.keyboard.onclick();
+    ids.prompt.value="超".repeat(2001);
+    await ids.prompt.onkeydown(enter);
+    assert.equal(liveTexts.length,countBeforeTooLong,"2001-char live_text must be rejected");
+    assert.equal(validityMsg,"连续语音中每条指令最多 2000 字");
+    // P2-3: English uiLanguage localizes the 2000-char live_text validity message.
+    liveUiLanguage="en";
+    validityMsg="";
+    ids.keyboard.onclick();
+    ids.prompt.value="x".repeat(2001);
+    await ids.prompt.onkeydown(enter);
+    assert.equal(liveTexts.length,countBeforeTooLong,"2001-char English live_text must be rejected");
+    assert.equal(validityMsg,"Each live voice message is limited to 2000 characters");
+    liveUiLanguage="zh-Hans";
+
+    // R-PROD-16: CornerAnswer raixis_signin problemState lifecycle (signing_in -> signin_failed -> cancel -> signed_in).
+    events.live({payload:{stream:liveStream,kind:"turn_error",terminal:true,code:"auth_expired",problemKind:"raixis_signin",settingsPane:"account-settings",text:"锐识账号未登录或登录已过期，请重新登录锐识账号。"}});
+    const signinCard0=publishedCards.at(-1);
+    assert.equal(signinCard0?.kind,"problem");
+    assert.equal(signinCard0?.problemKind,"raixis_signin");
+    assert.equal(signinCard0?.problemState,undefined);
+    await events.answer_action({payload:{id:signinCard0.id,action:"login"}});
+    assert.equal(panelCalls.at(-1)?.action,"login-account");
+    const signinCard1=publishedCards.at(-1);
+    assert.equal(signinCard1?.id,signinCard0.id,"login must update raixis_signin card in-place instead of dismissing");
+    assert.equal(signinCard1?.problemState,"signing_in");
+    assert.equal(signinCard1?.seq,(signinCard0.seq||1)+1);
+    events.storage?.({key:"raixis-auth-state",newValue:"signin_failed"});
+    const signinCard2=publishedCards.at(-1);
+    assert.equal(signinCard2?.id,signinCard0.id);
+    assert.equal(signinCard2?.problemState,"signin_failed");
+    await events.answer_action({payload:{id:signinCard0.id,action:"refresh-account"}});
+    assert.equal(panelCalls.at(-1)?.action,"refresh-account");
+    await events.answer_action({payload:{id:signinCard0.id,action:"login"}});
+    assert.equal(publishedCards.at(-1)?.problemState,"signing_in");
+    await events.answer_action({payload:{id:signinCard0.id,action:"cancel-login"}});
+    assert.equal(panelCalls.at(-1)?.action,"cancel-login");
+    assert.equal(publishedCards.at(-1)?.problemState,undefined);
+    events.storage?.({key:"raixis-auth-state",newValue:"signed_in"});
+    assert.equal(publishedCards.at(-1),null,"completing sign-in dismisses active raixis_signin problem card");
+    // Decoupled task-stop shortcut stops task state without closing connected live session.
+    events["task-stop"]?.({});
+    assert.equal(ids.mic.disabled,false,"task-stop must keep live session and mic intact");
+    assert.equal(ids.keyboard.disabled,false,"task-stop must re-enable inline keyboard");
     const stopsBeforeMute=panelCalls.filter(x=>x?.action==="stop").length;
     await ids.mic.onclick({isTrusted:true});
     assert.equal(openedMics[0].track.readyState,"ended","hardware mic track stopped on mute");
@@ -447,10 +550,10 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     events.live({payload:{stream:liveStream,kind:"audio_paused",paused:true,error:"恢复收音失败，当前任务继续执行。"}});
     assert.equal(openedMics[1].track.readyState,"ended","backend audio_paused(true) must stop hardware mic track");
     assert.equal(ids.voiceSignal.dataset.phase,"idle");
-    // Step progress while muted displays muted status instead of barge-in hint.
+    // Step progress shows clean Mac copy ("正在执行" + step verb), never legacy "执行中 · 麦克风已关".
     events.progress({payload:{event:"step",verb:"click"}});
-    assert.equal(ids.caption.firstElementChild.textContent,"执行中");
-    assert.equal(ids.caption.firstElementChild.children?.[0]?.textContent || " · 麦克风已关"," · 麦克风已关");
+    assert.equal(ids.caption.firstElementChild.textContent,"正在执行");
+    assert.equal(ids.caption.lastElementChild.textContent,"点击");
   }
   // Native WASAPI path: mute calls native_mic_stop without panel("stop"), unmute re-starts native mic & gate.
   {
@@ -579,82 +682,304 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       btoa
     });
 
-    // 1. Show confirm, reject untrusted click, accept single trusted allow.
+    // 1. Show confirm: Dialogue Consent removes #confirmBar completely (never touches or populates it),
+    // shows "等待确认" on the black island, and allows Escape decline (approved: false) only.
     events.confirm_request({payload:{confirmId:"c-1",summary:"点击删除按钮",scope:"仅 Notepad",...timing(3000)}});
-    assert.equal(ids.confirmBar.hidden,false);
-    assert.equal(pill.classList.contains("has-confirm"),true);
-    const [textEl, actionsEl] = ids.confirmBar.children;
-    assert.match(textEl.textContent,/点击删除按钮/);
-    const [timer, allowBtn, denyBtn] = actionsEl.children;
-    assert.equal(timer.textContent,"3 秒后拒绝");
-    await allowBtn.onclick({isTrusted:true});
-    assert.equal(replies.length,0);
-    now+=500;
-    intervals.at(-1).fn();
-    await allowBtn.onclick({isTrusted:false});
-    assert.equal(replies.length,0,"untrusted confirm click must be ignored");
-    await allowBtn.onclick({isTrusted:true});
-    await denyBtn.onclick({isTrusted:true});
-    assert.equal(JSON.stringify(replies),JSON.stringify([{confirmId:"c-1",approved:true}]));
-    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(ids.confirmBar,undefined,"Dialogue Consent must not reference #confirmBar at all");
     assert.equal(pill.classList.contains("has-confirm"),false);
+    assert.equal(intervals.length,0,"Dialogue Consent must not run a visible countdown timer");
+    assert.equal(ids.caption.firstElementChild.textContent,"等待确认");
+    // Pressing Escape on the island declines once with approved: false.
+    await events.keydown({key:"Escape",repeat:false});
+    await events.keydown({key:"Escape",repeat:false});
+    assert.equal(JSON.stringify(replies),JSON.stringify([{confirmId:"c-1",approved:false}]));
 
-    // 2. Countdown timeout fails closed with approved=false.
-    events.confirm_request({payload:{confirmId:"c-2",summary:"发送邮件",...timing(2000)}});
-    assert.equal(ids.confirmBar.hidden,false);
-    const tick=intervals.at(-1);
-    now+=1000;
-    tick.fn();
-    assert.equal(replies.length,1);
-    now+=1000;
-    tick.fn();
-    assert.equal(JSON.stringify(replies.at(-1)),JSON.stringify({confirmId:"c-2",approved:false}));
-    assert.equal(ids.confirmBar.hidden,true);
-
-    for(const seconds of [1,3,5,10,30]){
-      const id="late-"+seconds;
-      events.confirm_request({payload:{confirmId:id,summary:"发送",...timing(seconds*1000)}});
-      const [timer,allow]=ids.confirmBar.children[1].children;
-      assert.equal(timer.textContent,seconds+" 秒后拒绝");
-      now+=seconds*1000;
-      await allow.onclick({isTrusted:true});
-      assert.equal(replies.at(-1).approved,false);
-      assert.equal(replies.at(-1).confirmId,id);
-    }
+    // 2. Already-expired request fails closed immediately with approved=false.
     const delayed=timing(1000);
     now+=1100;
     events.confirm_request({payload:{confirmId:"delayed",summary:"发送",...delayed}});
-    assert.equal(ids.confirmBar.hidden,true);
-    assert.equal(replies.at(-1).approved,false);
-    events.confirm_request({payload:{confirmId:"replaced",summary:"发送",...timing(3000)}});
-    const stale=ids.confirmBar.children[1].children[1];
-    const before=replies.length;
+    assert.equal(ids.confirmBar,undefined);
+    assert.equal(JSON.stringify(replies.at(-1)),JSON.stringify({confirmId:"delayed",approved:false}));
 
-    // 3. Backend dismiss and Stop/cancel immediately hide confirm bar without sending stale replies.
+    // 3. Backend dismiss, mismatched dismiss id, local-card Esc decline, and Stop/cancel.
     events.confirm_request({payload:{confirmId:"c-3",summary:"高风险命令",...timing(10000)}});
-    now+=600;
-    await stale.onclick({isTrusted:true});
-    assert.equal(replies.length,before);
     events.confirm_dismiss({payload:{confirmId:"other"}});
-    assert.equal(ids.confirmBar.hidden,false,"mismatched dismiss id must not clear active prompt");
-    events.confirm_dismiss({payload:{confirmId:"c-3",expired:true}});
-    assert.equal(ids.caption.firstElementChild.textContent,"确认已超时");
-    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(ids.caption.firstElementChild.textContent,"等待确认","mismatched dismiss id must not clear active prompt");
+    events.confirm_dismiss({payload:{confirmId:"c-3",expired:true,approved:false}});
+    const countAfterDismiss=replies.length;
+    await events.keydown({key:"Escape",repeat:false});
+    assert.equal(replies.length,countAfterDismiss,"dismissed confirmation must not respond to subsequent Escape");
+    assert.equal(ids.confirmBar,undefined);
+
     events.confirm_request({payload:{confirmId:"local-c5",summary:"高风险按键",...timing(30000)}});
-    const [,allow,cancel]=ids.confirmBar.children[1].children;
-    assert.equal(allow.textContent,"确认");
-    assert.equal(cancel.textContent,"取消");
-    await cancel.onclick({isTrusted:true});
-    assert.equal(replies.at(-1).approved,false);
-    assert.equal(replies.at(-1).confirmId,"local-c5");
+    assert.equal(ids.confirmBar,undefined);
+    await events.answer_escape({});
+    assert.equal(JSON.stringify(replies.at(-1)),JSON.stringify({confirmId:"local-c5",approved:false}));
+
     events.confirm_request({payload:{confirmId:"c-4",summary:"另一高风险命令",...timing(10000)}});
     events.cancel();
-    assert.equal(ids.confirmBar.hidden,true);
-    assert.equal(pill.classList.contains("has-confirm"),false);
+    assert.equal(ids.confirmBar,undefined);
     const countAfterStop=replies.length;
     events.confirm_request({payload:{confirmId:"local-stale",summary:"已停止的任务",...timing(30000)}});
-    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(ids.confirmBar,undefined);
     assert.equal(replies.length,countAfterStop);
   }
-  console.log("PASS island confirm_request, isTrusted guard, fail-closed timeout, dismiss and cancel");
+  console.log("PASS island dialogue consent, no click buttons, Esc decline, fail-closed expiry, dismiss and cancel");
+
+  // R-PROD-11: Non-unified voiceShortcut ready caption uses tap-to-toggle copy ("开始说话" / "Press "), never "按住说话" / "Hold ".
+  {
+    const i18nSrc=readFileSync(require.resolve("../ui/i18n.js"),"utf8");
+    const islandSrc=readFileSync(require.resolve("../ui/island.js"),"utf8");
+    const makeDomEl=(tag="div")=>{
+      const classes=new Set(), attrs=new Map(), props=new Map(), children=[];
+      let text="";
+      const el={
+        tagName:tag.toUpperCase(),nodeType:1,hidden:false,disabled:false,value:"",title:"",innerHTML:"",
+        dataset:{},
+        style:{setProperty(k,v){props.set(k,v);},removeProperty(k){props.delete(k);},getPropertyValue(k){return props.get(k)||"";}},
+        classList:{
+          add(c){classes.add(c);},remove(c){classes.delete(c);},
+          toggle(c,force){const on=force===undefined?!classes.has(c):Boolean(force);if(on)classes.add(c);else classes.delete(c);return on;},
+          contains(c){return classes.has(c);}
+        },
+        setAttribute(k,v){attrs.set(k,String(v));},getAttribute(k){return attrs.get(k)||null;},hasAttribute(k){return attrs.has(k);},
+        addEventListener(){},removeEventListener(){},matches:()=>false,contains:()=>false,
+        getBoundingClientRect:()=>({width:56,height:24,left:0,top:0,right:56,bottom:24}),
+        replaceChildren(...nodes){children.length=0;text="";el.append(...nodes);},
+        append(...nodes){
+          for(const n of nodes){
+            if(typeof n==="string"){children.push({nodeType:3,nodeValue:n,textContent:n});}
+            else{children.push(n);}
+          }
+        },
+        get childNodes(){return children;},
+        get children(){return children.filter(c=>c.nodeType===1);},
+        get firstElementChild(){return children.find(c=>c.nodeType===1)||null;},
+        get lastElementChild(){for(let i=children.length-1;i>=0;i--)if(children[i].nodeType===1)return children[i];return null;},
+        get textContent(){return children.length?children.map(c=>c.nodeType===3?c.nodeValue:c.textContent).join(""):text;},
+        set textContent(v){children.length=0;text=String(v??"");},
+        querySelector(sel){if(sel==="strong")return el._strong||null;if(sel==="span")return el._span||null;return null;},
+        querySelectorAll(){return [];}
+      };
+      return el;
+    };
+    const pill=makeDomEl("div"), voiceSig=makeDomEl("span"), canvas=makeDomEl("canvas");
+    canvas.getContext=()=>new Proxy({},{get:()=>()=>{}});
+    voiceSig.append(canvas);voiceSig.parentElement=pill;
+    const caption=makeDomEl("div"), strong=makeDomEl("strong"), small=makeDomEl("small");
+    caption._strong=strong;caption.append(strong,small);
+    const starters=makeDomEl("div");starters.hidden=true;
+    const byId={
+      voiceSignal:voiceSig,islandStage:pill,islandMenu:makeDomEl("div"),wave:makeDomEl("span"),
+      mic:makeDomEl("button"),keyboard:makeDomEl("button"),more:makeDomEl("button"),
+      prompt:makeDomEl("input"),sendCommand:makeDomEl("button"),stop:makeDomEl("button"),
+      starters,caption,foldIsland:makeDomEl("button")
+    };
+    byId.islandMenu.hidden=true;
+    let curLang="zh-Hans";
+    const ctx={
+      globalThis:null,window:null,
+      Path2D:class{},
+      $:id=>byId[id]||(byId[id]=makeDomEl()),
+      svg:p=>`<svg>${p}</svg>`,
+      prefKey:()=>"prefs-oss",
+      continuous:p=>p.provider==="raixis"&&p.speech==="raixis-live",
+      SHORTCUT_KEY_NAMES:{Z:"Z"},
+      invoke:()=>Promise.resolve(),
+      panel:()=>Promise.resolve(),
+      listen:()=>Promise.resolve(()=>{}),
+      matchMedia:()=>({matches:true}),
+      localStorage:{getItem:()=>null,setItem(){}},
+      addEventListener(){},
+      requestAnimationFrame(){},cancelAnimationFrame(){},
+      setTimeout(){return 1;},clearTimeout(){},
+      performance:{now:()=>0},
+      document:{createElement:t=>makeDomEl(t),addEventListener(){},documentElement:{lang:"zh-CN"},body:null}
+    };
+    ctx.globalThis=ctx;ctx.window=ctx;
+    vm.runInNewContext(i18nSrc,ctx);
+    vm.runInNewContext(islandSrc,ctx);
+    assert.equal(ctx.StarDiveI18n.translateText("开始说话","en"),"Press to talk");
+    const view=ctx.createIslandView({
+      snapshot:()=>({
+        p:{provider:"ollama",speech:"local",mode:"drive",voiceShortcut:"LeftShift+Z",taskShortcut:"LeftShift+X",uiLanguage:curLang},
+        live:null,editing:null,busy:false,cancelling:false,recording:null,approval:"",card:null,
+        pausedByIdleSilence:false,listeningPaused:false,liveConfirmationNote:false
+      }),
+      edit(){},send(){},submit(){},pause(){},stopTask(){},changeMode(){},close(){}
+    });
+    view.render();
+    assert.equal(strong.textContent,"左⇧Z 开始说话");
+    assert.doesNotMatch(strong.textContent,/按住说话/);
+    curLang="en";
+    view.render();
+    assert.equal(strong.textContent,"Press L⇧Z");
+    assert.doesNotMatch(strong.textContent,/Hold/i);
+  }
+  console.log("PASS tap-to-toggle voiceShortcut ready copy and 2000-char live_text + problemState");
+
+  // P1-1: settings() clears stale persisted "signing_in" on startup and lets "login" preempt an in-flight "whoami".
+  {
+    const store=new Map([
+      ["prefs",JSON.stringify({...p,speech:"raixis-live"})],
+      ["prefs-setup-seen","1"],
+      ["raixis-auth-state","signing_in"]
+    ]);
+    const events={}, ids={}, reqOps=[], pendingWhoami=[], pendingLogin=[], pendingLogout=[];
+    const makeSettingsEl=(id="")=>{
+      const classes=new Set(), children=[], options=[];
+      const el={
+        id,tagName:"DIV",nodeType:1,hidden:false,disabled:false,checked:false,open:false,
+        value:"",textContent:"",title:"",placeholder:"",innerHTML:"",type:"button",
+        dataset:{},style:{setProperty(){},removeProperty(){}},
+        options,selectedOptions:[{text:""}],
+        content:{cloneNode:()=>makeSettingsEl()},
+        classList:{
+          add(c){classes.add(c);},remove(c){classes.delete(c);},
+          toggle(c,force){const on=force===undefined?!classes.has(c):Boolean(force);if(on)classes.add(c);else classes.delete(c);return on;},
+          contains(c){return classes.has(c);}
+        },
+        add(opt){options.push(opt);},
+        append(...nodes){children.push(...nodes);},
+        replaceChildren(...nodes){children.length=0;children.push(...nodes);},
+        replaceWith(){},remove(){},cloneNode:()=>makeSettingsEl(),
+        showModal(){el.open=true;},close(){el.open=false;},
+        focus(){},blur(){},click(){el.onclick?.({isTrusted:true,preventDefault(){}});},
+        scrollIntoView(){},insertAdjacentHTML(){},
+        setAttribute(){},getAttribute(){return null;},hasAttribute(){return false;},removeAttribute(){},
+        setCustomValidity(){},reportValidity(){},
+        addEventListener(){},removeEventListener(){},
+        closest:()=>makeSettingsEl(),
+        querySelector:()=>makeSettingsEl(),
+        querySelectorAll:()=>[],
+        get children(){return children;},
+        get childNodes(){return children;},
+        get firstElementChild(){return children[0]||makeSettingsEl();},
+        get lastElementChild(){return children.at(-1)||makeSettingsEl();}
+      };
+      return el;
+    };
+    const getElementById=id=>(ids[id]??=makeSettingsEl(id));
+    const navBtns=["通用","账号与语音","隐私与安全","关于"].map(t=>{const b=makeSettingsEl("nav");b.textContent=t;return b;});
+    const settingsCtx={
+      crypto:require("node:crypto"),
+      Option:class{constructor(text,value){this.text=text;this.value=value;}},
+      EventTarget,
+      SpeechSynthesisUtterance:class{constructor(t){this.text=t;}},
+      speechSynthesis:Object.assign(new EventTarget(),{getVoices:()=>[],speak(){},cancel(){}}),
+      requestAnimationFrame(){},setTimeout(){return 1;},clearTimeout(){},setInterval(){return 1;},clearInterval(){},
+      navigator:{
+        language:"zh-CN",
+        mediaDevices:{enumerateDevices:async()=>[],getUserMedia:async()=>{throw new Error("offline");}},
+        clipboard:{writeText:async()=>{}}
+      },
+      localStorage:{
+        getItem:k=>store.has(k)?store.get(k):null,
+        setItem:(k,v)=>store.set(k,String(v)),
+        removeItem:k=>store.delete(k)
+      },
+      addEventListener(name,fn){events[name]=fn;},
+      document:{
+        hidden:false,
+        documentElement:{lang:"zh-CN",dataset:{}},
+        body:makeSettingsEl("body"),
+        getElementById,
+        createElement:tag=>makeSettingsEl(tag),
+        querySelector:()=>makeSettingsEl(),
+        querySelectorAll:sel=>sel==="nav button"?navBtns:[],
+        addEventListener(){}
+      },
+      window:null,globalThis:null
+    };
+    settingsCtx.window={
+      addEventListener(name,fn){events["win:"+name]=fn;},
+      __TAURI__:{
+        core:{invoke(name,payload={}){
+          if(name==="official_build")return {then(fn){fn(true);}};
+          if(name==="panel"||name==="set_overlay_visible"||name==="set_voice_shortcut"||name==="set_task_shortcut"||name==="set_voice_shortcut_suspended"||name==="launch_at_login"||name==="native_mic_devices")
+            return Promise.resolve(true);
+          if(name==="island_activity")return Promise.resolve(false);
+          if(name==="request"){
+            const op=payload.req?.op;
+            reqOps.push(op);
+            if(op==="whoami")return new Promise((resolve,reject)=>pendingWhoami.push({resolve,reject}));
+            if(op==="login")return new Promise((resolve,reject)=>pendingLogin.push({resolve,reject}));
+            if(op==="logout")return new Promise((resolve,reject)=>pendingLogout.push({resolve,reject}));
+            if(op==="screens")return Promise.resolve([{key:"one",label:"显示器 1",pointer:true}]);
+            if(op==="apps")return Promise.resolve([]);
+            if(op==="version_info")return Promise.resolve({version:"0.0.30",bundled_version:"0.0.30"});
+            if(op==="voice_profile")return Promise.resolve({enrolled:false,enabled:false,broken:false,migrated:false,modelReady:false});
+            if(op==="mic_profile")return Promise.resolve({sensitivity_mode:"auto",calibrated:false});
+            if(op==="memory")return Promise.resolve({enabled:true,preferences:[],tasks:[]});
+            return Promise.resolve({});
+          }
+          return Promise.resolve(null);
+        }},
+        event:{listen(name,fn){events[name]=fn;return Promise.resolve(()=>{});}}
+      }
+    };
+    settingsCtx.globalThis=settingsCtx;
+    vm.runInNewContext(src,settingsCtx);
+    await new Promise(resolve=>setImmediate(resolve));
+
+    // 1. Stale persisted "signing_in" must be cleared at settings() startup before whoami finishes.
+    assert.equal(store.get("raixis-auth-state"),undefined,"startup must clear stale signing_in state");
+    assert.equal(pendingWhoami.length,1,"startup launches initial whoami");
+
+    // 2. CornerAnswer "login-account" arriving while initial whoami is still in-flight must preempt whoami immediately.
+    events["login-account"]();
+    assert.equal(pendingLogin.length,1,"login must preempt in-flight whoami immediately");
+    assert.equal(store.get("raixis-auth-state"),"signing_in");
+    assert.equal(ids.cancelLogin.hidden,false,"cancelLogin button must stay visible during preempting login");
+
+    // Stale whoami finishing while login is in flight must be ignored completely.
+    pendingWhoami[0].resolve({signed:false,expired:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(store.get("raixis-auth-state"),"signing_in","stale whoami must not clobber active login state");
+    assert.equal(ids.cancelLogin.hidden,false,"stale whoami finally must not hide cancelLogin");
+    assert.equal(ids.accountNote.textContent,"请在浏览器中完成登录授权…");
+
+    // Completing login transitions state cleanly to "signed_in".
+    pendingLogin[0].resolve({signed:true,name:"测试用户",credits:88,debt:0,realtime:true,qwenRealtime:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(store.get("raixis-auth-state"),"signed_in");
+    assert.equal(ids.cancelLogin.hidden,true);
+    assert.equal(ids.profile.textContent,"测试用户 · 88 积分");
+
+    // 3. If login cannot start because logout is in flight, pre-set "signing_in" is cleared so CornerAnswer never wedges.
+    ids.logout.onclick();
+    assert.equal(pendingLogout.length,1);
+    store.set("raixis-auth-state","signing_in");
+    events["login-account"]();
+    assert.equal(pendingLogin.length,1,"login must not start during active logout");
+    assert.equal(store.get("raixis-auth-state"),undefined,"blocked login must clear signing_in state");
+    pendingLogout[0].resolve({signed:false});
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  console.log("PASS settings startup stale signing_in cleanup and login preempting whoami");
+
+  // External MCP control toggle defaults off (omitted), rejects non-bool, and passes true when explicitly enabled.
+  {
+    const def=island(p);
+    def.ids.keyboard.onclick();
+    def.ids.prompt.value="检查默认 MCP 关闭";
+    def.ids.prompt.onkeydown(enter);
+    assert.equal(def.tasks.length,1);
+    assert.equal(def.tasks[0].externalControl,undefined);
+
+    const nonBool=island({...p,externalControl:"true"});
+    nonBool.ids.keyboard.onclick();
+    nonBool.ids.prompt.value="检查非布尔值";
+    nonBool.ids.prompt.onkeydown(enter);
+    assert.equal(nonBool.tasks.length,1);
+    assert.equal(nonBool.tasks[0].externalControl,undefined);
+
+    const enabled=island({...p,externalControl:true});
+    enabled.ids.keyboard.onclick();
+    enabled.ids.prompt.value="检查显式开启 MCP";
+    enabled.ids.prompt.onkeydown(enter);
+    assert.equal(enabled.tasks.length,1);
+    assert.equal(enabled.tasks[0].externalControl,true);
+  }
+  console.log("PASS external MCP control preference normalization");
 })().catch(error=>{console.error(error);process.exitCode=1});

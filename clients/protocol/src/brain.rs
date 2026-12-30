@@ -22,13 +22,6 @@ pub enum Platform {
     Linux,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Capture {
-    Screen,
-    App,
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Display {
@@ -51,11 +44,7 @@ pub struct SessionCreate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_app: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture: Option<Capture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmations: Option<bool>,
     /// Absent: the brain assumes its own OS.
@@ -111,6 +100,24 @@ pub struct LiveStop {
     pub keep_task: Option<bool>,
 }
 
+/// Canonical `CommandResult.observed.via` channels (aligned 1:1 with `x-observed-via`).
+pub const OBSERVED_VIA: &[&str] = &[
+    "ax-press",
+    "ax-focus",
+    "ax-insert",
+    "ax-read",
+    "ax-select-all",
+    "ax-value",
+    "ax-confirm",
+    "clipboard",
+    "pid-events",
+    "hid-events",
+    "none",
+    "noop",
+    "overlay",
+    "workspace",
+];
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CommandResult {
@@ -119,8 +126,7 @@ pub struct CommandResult {
     pub at: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observed: Option<Map<String, Value>>,
+    pub observed: Map<String, Value>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -187,7 +193,8 @@ pub struct ClientState {
     /// The bundle id of the app `frontmost_app` names (macOS), same rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontmost_bundle: Option<String>,
-    pub pointer: Point,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<Point>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ax_focus: Option<AxFocus>,
     /// While the client holds frames (a password field it cannot hide, or
@@ -214,8 +221,6 @@ pub struct FrameMeta {
     pub changed_rect: Option<Vec<i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<[f64; 4]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub windows: Option<u32>,
     /// When the pixels were captured, on the client clock of `ts` and a
     /// command result's `at` (never later than `ts`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -286,20 +291,6 @@ pub struct AxElement {
     pub y: i64,
     pub w: i64,
     pub h: i64,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct AxElements {
-    pub table: String,
-    pub frame_seq: u64,
-    pub frame: [u32; 2],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub elements: Option<Vec<AxElement>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unchanged: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -440,7 +431,6 @@ pub enum ClientEvent {
     LiveStart(LiveStart),
     LiveStop(LiveStop),
     AxResult(AxResult),
-    AxElements(AxElements),
     MemorySet(MemorySet),
     RoutinesSet(RoutinesSet),
     AnswerInsert(AnswerInsert),
@@ -469,10 +459,63 @@ impl ClientEvent {
             serde_json::from_value(data).map_err(|e| format!("bad {kind} data: {e}"))
         }
         Ok(match kind {
-            ev::SESSION_CREATE => ClientEvent::SessionCreate(d(kind, data)?),
+            ev::SESSION_CREATE => {
+                let sc: SessionCreate = d(kind, data)?;
+                if sc.displays.as_ref().is_some_and(|ds| ds.len() > 1) {
+                    return Err("bad session.create data: at most one display is allowed".into());
+                }
+                const FORBIDDEN_CAPS: &[&str] = &[
+                    "live.shared-displays",
+                    "screen.segments.v1",
+                    "ax.elements",
+                    "input.single_window",
+                    "input.private_click",
+                    "input.bound_type",
+                ];
+                if let Some(cap) = sc
+                    .capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.iter().find(|c| FORBIDDEN_CAPS.contains(&c.as_str())))
+                {
+                    return Err(format!("bad session.create data: unsupported capability {cap}"));
+                }
+                ClientEvent::SessionCreate(sc)
+            }
             ev::INPUT_TEXT_APPEND => ClientEvent::InputTextAppend(d(kind, data)?),
-            ev::INPUT_AUDIO_END => ClientEvent::InputAudioEnd(d(kind, data)?),
-            ev::COMMAND_RESULTS => ClientEvent::CommandResults(d(kind, data)?),
+            ev::INPUT_AUDIO_END => {
+                let extra_with_transcribe = data
+                    .as_object()
+                    .is_some_and(|m| m.contains_key("transcribe_only") && m.len() > 1);
+                let end: InputAudioEnd = d(kind, data)?;
+                if extra_with_transcribe
+                    || (end.transcribe_only.is_some() && (end.pointer.is_some() || end.discard.is_some()))
+                {
+                    return Err("bad input.audio.end data: transcribe_only allows no other properties".into());
+                }
+                ClientEvent::InputAudioEnd(end)
+            }
+            ev::COMMAND_RESULTS => {
+                let results: CommandResults = d(kind, data)?;
+                for r in &results.results {
+                    let via = r.observed.get("via").and_then(Value::as_str).ok_or_else(|| {
+                        "bad computer.command.results data: observed.via must be a string".to_string()
+                    })?;
+                    if !OBSERVED_VIA.contains(&via) {
+                        return Err(format!(
+                            "bad computer.command.results data: unknown observed.via {via:?}"
+                        ));
+                    }
+                    if via == "none"
+                        && let Some(posted) = r.observed.get("posted")
+                        && posted.as_str() != Some("0")
+                    {
+                        return Err(
+                            "bad computer.command.results data: observed.via \"none\" forbids non-\"0\" posted".into(),
+                        );
+                    }
+                }
+                ClientEvent::CommandResults(results)
+            }
             ev::INPUT_NACK => ClientEvent::InputNack(d(kind, data)?),
             ev::TASK_ACTIVATE => ClientEvent::TaskActivate(d(kind, data)?),
             ev::TASK_DISMISS => ClientEvent::TaskDismiss(d(kind, data)?),
@@ -490,7 +533,6 @@ impl ClientEvent {
             ev::LIVE_START => ClientEvent::LiveStart(d(kind, data)?),
             ev::LIVE_STOP => ClientEvent::LiveStop(d(kind, data)?),
             ev::AX_RESULT => ClientEvent::AxResult(d(kind, data)?),
-            ev::AX_ELEMENTS => ClientEvent::AxElements(d(kind, data)?),
             ev::MEMORY_SET => ClientEvent::MemorySet(d(kind, data)?),
             ev::ROUTINES_SET => ClientEvent::RoutinesSet(d(kind, data)?),
             ev::ANSWER_INSERT => ClientEvent::AnswerInsert(d(kind, data)?),
@@ -518,7 +560,6 @@ impl ClientEvent {
             ClientEvent::LiveStart(_) => ev::LIVE_START,
             ClientEvent::LiveStop(_) => ev::LIVE_STOP,
             ClientEvent::AxResult(_) => ev::AX_RESULT,
-            ClientEvent::AxElements(_) => ev::AX_ELEMENTS,
             ClientEvent::MemorySet(_) => ev::MEMORY_SET,
             ClientEvent::RoutinesSet(_) => ev::ROUTINES_SET,
             ClientEvent::AnswerInsert(_) => ev::ANSWER_INSERT,
@@ -664,6 +705,10 @@ pub struct LiveState {
     pub replay_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -708,6 +753,8 @@ pub struct LiveActivity {
     pub cancel_actions: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

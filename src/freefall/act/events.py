@@ -1,8 +1,10 @@
+# @contract: docs/design/client-contract.md (§3.3 R-PLAN) & protocol/client-contract/plan_cases.json,platform_params.json — keep Brain/macOS/Windows symmetric
 """Command -> list of OS input events. Pure, so offline recorders and tests see exactly
 what live mode would post."""
 
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import dataclass, field
 
@@ -79,7 +81,7 @@ SCROLL_PX_PER_LINE = 40
 TYPE_CHUNK = 20  # CGEventKeyboardSetUnicodeString handles up to 20 UTF-16 units
 
 
-def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[OSEvent]:
+def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState, *, background: bool = False) -> list[OSEvent]:
     """Translate one command. Mutates `held` for hold/release."""
     a = cmd.args
     f = held.flags
@@ -104,13 +106,39 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
         return evs
 
     if v == "drag":
+        settle_ms = 17 if background else 50
+        pts = a.get("points")
+        if isinstance(pts, list) and len(pts) > 2:
+            gpts = [mapping.to_global(p[0], p[1]) for p in pts]
+            x0, y0 = gpts[0]
+            evs = [
+                OSEvent("mouse_move", x0, y0, flags=f),
+                OSEvent("mouse_down", x0, y0, flags=f),
+                OSEvent("sleep", ms=settle_ms),
+            ]
+            substeps = 2
+            for idx in range(len(gpts) - 1):
+                ax, ay = gpts[idx]
+                bx, by = gpts[idx + 1]
+                for i in range(1, substeps + 1):
+                    evs.append(
+                        OSEvent("mouse_drag", ax + (bx - ax) * i / substeps, ay + (by - ay) * i / substeps, flags=f)
+                    )
+                    evs.append(OSEvent("sleep", ms=8))
+            evs.append(OSEvent("mouse_up", gpts[-1][0], gpts[-1][1], flags=f))
+            return evs
         x1, y1 = mapping.to_global(a["x1"], a["y1"])
         x2, y2 = mapping.to_global(a["x2"], a["y2"])
-        evs = [OSEvent("mouse_move", x1, y1, flags=f), OSEvent("mouse_down", x1, y1, flags=f), OSEvent("sleep", ms=50)]
-        steps = 8
+        evs = [
+            OSEvent("mouse_move", x1, y1, flags=f),
+            OSEvent("mouse_down", x1, y1, flags=f),
+            OSEvent("sleep", ms=settle_ms),
+        ]
+        steps = max(8, min(32, int(math.hypot(x2 - x1, y2 - y1) / 24.0)))
+        step_ms = 8 if (background or steps > 8) else 12
         for i in range(1, steps + 1):
             evs.append(OSEvent("mouse_drag", x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, flags=f))
-            evs.append(OSEvent("sleep", ms=12))
+            evs.append(OSEvent("sleep", ms=step_ms))
         evs.append(OSEvent("mouse_up", x2, y2, flags=f))
         return evs
 
@@ -127,10 +155,26 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
         return [OSEvent("mouse_move", x, y, flags=f), OSEvent("scroll", x, y, dx=lines_x, dy=lines_y, flags=f)]
 
     if v == "type":
+        # Count UTF-16 units, not code points: an emoji is one Python
+        # character but two units, and CGEventKeyboardSetUnicodeString takes
+        # at most TYPE_CHUNK units per event (same as the Swift planner).
+        # Keep a CRLF pair in one event: Windows normalizes CRLF per event, so
+        # splitting the pair would turn one Return into two.
         text = a["text"]
         evs = []
-        for i in range(0, len(text), TYPE_CHUNK):
-            evs.append(OSEvent("unicode", text=text[i : i + TYPE_CHUNK], flags=f))
+        chunk = ""
+        units = 0
+        for i, ch in enumerate(text):
+            u = len(ch.encode("utf-16-le", "surrogatepass")) // 2
+            crlf_pair = ch == "\r" and i + 1 < len(text) and text[i + 1] == "\n"
+            if units + u > TYPE_CHUNK or (crlf_pair and chunk and units + u + 1 > TYPE_CHUNK):
+                evs.append(OSEvent("unicode", text=chunk, flags=f))
+                chunk = ""
+                units = 0
+            chunk += ch
+            units += u
+        if chunk:
+            evs.append(OSEvent("unicode", text=chunk, flags=f))
         return evs
 
     if v == "press":

@@ -389,115 +389,6 @@ import Testing
         }
     }
 
-    // MARK: - Private masking, password hold, and display move safety
-
-    @Test func privateMaskingAndPasswordHoldApplyToPendingTrailingFrameWithout30HzAXPolling() throws {
-        let box = TraceBox()
-        var now = 0.0
-        var opts = CaptureOptions()
-        opts.mode = .app
-        opts.targetApp = String(getpid())
-        opts.cropToTarget = false
-        opts.maxFPS = 10
-        opts.heartbeat = 1.0
-        let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
-        c.updateStreamConfiguration = { _, done in done(nil) }
-        defer { c.stop() }
-        c.now = { now }
-        c.bound = ProcessIdentity.of(getpid())
-        c.display = SecureFieldMaskTests.area
-        c.fullDisplay = SecureFieldMaskTests.area
-        c.appWindows = { _ in [(-230, 50, 40, 30)] }
-        var verdict: SecureFieldMask.Verdict = .mask([])
-        var maskChecks = 0
-        c.secureFields = { _ in
-            maskChecks += 1
-            return verdict
-        }
-        let changedScreen = try Self.buffer(fill: Self.grayBGRA(180))
-        var snapshotCalls = 0
-        c.snapshot = { _, done in
-            snapshotCalls += 1
-            done(changedScreen)
-        }
-        c.setStarDiveSampling(true)
-        c.queue.sync {}
-
-        // Initial frame sent and masked to the target app window.
-        c.queue.sync {
-            c.process(try! Self.buffer(fill: Self.grayBGRA(60)), status: .complete, displayTime: nil, captured: 0.0)
-        }
-        #expect(c.framesSent == 1 && box.frames.first?.windows == 1 && box.frames.first?.lumaGrid != nil)
-
-        // Frame #1 changes inside cooldown, then password hold activates before trailing recapture fires.
-        c.queue.sync {
-            now = 0.02
-            c.process(changedScreen, status: .complete, displayTime: nil, captured: 0.02)
-            #expect(c.hasPending)
-            // Advance the synthetic clock and fire the pending flush on the
-            // capture queue. The real timer is covered by the burst test.
-            verdict = .hold(.noBounds)
-            now = 0.12
-            c.flushPending()
-        }
-        c.queue.sync {
-            #expect(snapshotCalls == 1)
-            #expect(c.framesSent == 1)
-            #expect(!c.hasPending)
-        }
-
-        // While held, 30 fps samples must NOT hammer SecureFieldMask at 30 Hz and must retain no pending buffer.
-        let checksBeforeHoldBurst = maskChecks
-        c.queue.sync {
-            for i in 1...15 {
-                now = 0.12 + Double(i) / 30.0  // 0.5s window at 10 fps cap -> at most ~5 checks, never 15.
-                c.process(try! Self.buffer(fill: Self.grayBGRA(UInt8(100 + i * 5))), status: .complete, displayTime: nil, captured: now)
-                #expect(!c.hasPending)
-            }
-        }
-        let burstChecks = maskChecks - checksBeforeHoldBurst
-        #expect(burstChecks <= 6 && burstChecks >= 4)
-        #expect(c.framesSent == 1)
-    }
-
-    @Test func displayMoveCancelsPendingFrameFromOldDisplay() async throws {
-        let box = TraceBox()
-        var now = 0.0
-        var opts = CaptureOptions()
-        opts.mode = .app
-        opts.targetApp = String(getpid())
-        opts.cropToTarget = false
-        opts.maxFPS = 10
-        let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
-        c.updateStreamConfiguration = { _, done in done(nil) }
-        defer { c.stop() }
-        c.now = { now }
-        c.bound = ProcessIdentity.of(getpid())
-        c.display = DisplayMoveTests.first
-        c.fullDisplay = DisplayMoveTests.first
-        c.secureFields = { _ in .mask([]) }
-        var windows = [DisplayMoveTests.onFirst]
-        c.appWindows = { _ in windows }
-        c.displays = { [DisplayMoveTests.first, DisplayMoveTests.second] }
-        c.retarget = { _, _, _ in }  // move stays in flight
-        c.setStarDiveSampling(true)
-        c.queue.sync {}
-
-        c.queue.sync {
-            c.process(try! Self.buffer(fill: Self.grayBGRA(50)), status: .complete, displayTime: nil, captured: 0.0)
-            now = 0.03
-            c.process(try! Self.buffer(fill: Self.grayBGRA(180)), status: .complete, displayTime: nil, captured: 0.03)
-            #expect(c.hasPending)
-            // App moves to display 2: pending old-display frame must be cancelled immediately.
-            windows = [DisplayMoveTests.onSecond]
-            now = 1.1
-            c.refreshRegionIfDue()
-            #expect(!c.hasPending)
-        }
-        try await Task.sleep(nanoseconds: 140_000_000)
-        #expect(c.framesSent == 1)
-    }
-
     // MARK: - Both StarDive voice entrypoints + action/voice boundaries + non-StarDive isolation
 
     @MainActor
@@ -699,28 +590,7 @@ import Testing
             #expect(capturer.configuration(for: SecureFieldMaskTests.area).minimumFrameInterval == CMTime(value: 1, timescale: 4))
         }
 
-        // 2) Multi-display linked session never enables 30 fps StarDive sampling.
-        do {
-            var config = SessionConfig()
-            config.captureEnabled = false
-            config.inputTap = false
-            config.sharedDisplayID = LinkedDisplayTests.selection.foreground
-            config.linkedDisplays = LinkedDisplayTests.selection
-            let session = ClientSession(config: config)
-            defer { session.close() }
-            let capturer = ScreenCapturer(options: CaptureOptions(), clock: session.clock) { _ in }
-            session.capturer = capturer
-            session.startLive(provider: LiveProviders.qwenDirect)
-            session.handle(Envelope(type: EventType.liveState, ts: 0, data: [
-                "on": true, "provider": .string(LiveProviders.qwenDirect),
-            ]))
-            capturer.queue.sync {}
-            #expect(!capturer.stardiveSampling)
-            #expect(capturer.configuration(for: SecureFieldMaskTests.area).minimumFrameInterval == CMTime(value: 1, timescale: 4))
-            capturer.stop()
-        }
-
-        // 3) Standalone ScreenCapturer (e.g. LocalTestCapture / probe) defaults to 4 fps.
+        // 2) Standalone ScreenCapturer (e.g. LocalTestCapture / probe) defaults to 4 fps.
         let standalone = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { _ in }
         defer { standalone.stop() }
         #expect(!standalone.stardiveSampling)
@@ -918,40 +788,18 @@ import Testing
     }
 
     @Test func staleQuietSnapshotDoesNotCancelNewerPendingIntentOrRegressTime() async throws {
-        // CE4: quietTick snapshot asked at 1.00 is superseded by a newer complete frame at 1.02
+        // CE4: quietTick snapshot asked at 1.00 is superseded by newer complete frames at 1.01/1.02
         // even when 1.02 was deferred; trailing recapture subsequently delivers fresh shade 220.
         let box = TraceBox()
         var now = 0.0
-        var opts = CaptureOptions()
-        opts.mode = .app
-        opts.targetApp = String(getpid())
-        opts.cropToTarget = false
-        opts.maxFPS = 4
-        opts.heartbeat = 1.0
-        let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
-        c.updateStreamConfiguration = { _, done in done(nil) }
+        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: true, clockNow: { now }, box: box)
         defer { c.stop() }
-        c.now = { now }
-        c.bound = ProcessIdentity.of(getpid())
-        c.display = SecureFieldMaskTests.area
-        c.fullDisplay = SecureFieldMaskTests.area
         c.secureFields = { _ in .mask([]) }
-        var windows: [(x: Double, y: Double, w: Double, h: Double)] = [(-230, 50, 40, 30)]
-        // At 1.02 the display poll must see the same geometry as the synthetic windows.
-        c.displays = { [SecureFieldMaskTests.area] }
-        c.appWindows = { _ in windows }
         var snapCallbacks: [(CVPixelBuffer?) -> Void] = []
         c.snapshot = { _, done in snapCallbacks.append(done) }
-        c.setStarDiveSampling(true)
-        c.queue.sync {}
 
         c.queue.sync {
             c.process(try! Self.buffer(fill: Self.grayBGRA(40)), status: .complete, displayTime: nil, captured: 0.00)
-        }
-        windows = []
-        c.queue.sync {
-            now = 0.90
-            c.process(try! Self.buffer(fill: Self.grayBGRA(100)), status: .complete, displayTime: nil, captured: 0.90)
         }
         c.queue.sync {
             now = 1.00
@@ -959,12 +807,14 @@ import Testing
         }
         try #require(snapCallbacks.count == 1)
 
-        // Newer complete frame arrives at 1.02 -> deferred recapture intent.
-        windows = [(-230, 50, 40, 30)]
+        // Newer complete frame arrives at 1.01 (sends), then 1.02 arrives inside cooldown -> deferred recapture intent.
         c.queue.sync {
+            now = 1.01
+            c.process(try! Self.buffer(fill: Self.grayBGRA(100)), status: .complete, displayTime: nil, captured: 1.01)
             now = 1.02
             c.process(try! Self.buffer(fill: Self.grayBGRA(220)), status: .complete, displayTime: nil, captured: 1.02)
         }
+        #expect(box.frames.count == 2)
         #expect(c.queue.sync { c.hasPending })
 
         // Older snapshot (1.00, shade 40) finishes -> dropped, pending intent preserved.
@@ -972,7 +822,7 @@ import Testing
         snapCallbacks[0](try Self.buffer(fill: Self.grayBGRA(40)))
         c.queue.sync {}
         #expect(c.queue.sync { c.hasPending })
-        #expect(box.frames.count == 1)
+        #expect(box.frames.count == 2)
 
         // Boundary flush requests fresh snapshot #2 -> delivers fresh shade 220 without time regression.
         now = 1.05
@@ -980,7 +830,7 @@ import Testing
         c.queue.sync {}
         try #require(snapCallbacks.count == 2)
         snapCallbacks[1](try Self.buffer(fill: Self.grayBGRA(220)))
-        await box.waitForCount(2)
+        await box.waitForCount(3)
         let last = try #require(box.frames.last)
         #expect(try #require(last.captured) == 1.05)
         let luma = MaskTests.luma(last.jpeg)
@@ -1106,64 +956,7 @@ import Testing
         }
     }
 
-    @Test func streamRateUpdatesSerializeWithAckAndReconcileAfterDisplayMoveAndStop() {
-        // CE6a: followDisplay TOCTOU — StarDive toggles ON during retarget then OFF before completion.
-        do {
-            var now = 0.0
-            var opts = CaptureOptions()
-            opts.mode = .app
-            opts.targetApp = String(getpid())
-            opts.cropToTarget = false
-            opts.maxFPS = 4
-            let c = ScreenCapturer(options: opts, clock: SessionClock()) { _ in }
-            defer { c.stop() }
-            c.now = { now }
-            c.bound = ProcessIdentity.of(getpid())
-            let d1 = DisplayMoveTests.first
-            let d2 = DisplayMoveTests.second
-            c.display = d1
-            c.fullDisplay = d1
-            c.displays = { [d1, d2] }
-            c.appWindows = { _ in [DisplayMoveTests.onSecond] }
-            var applied: [CMTime] = []
-            c.updateStreamConfiguration = { cfg, done in
-                applied.append(cfg.minimumFrameInterval)
-                done(nil)
-            }
-            var retargetDone: ((ScreenCapturer.DisplayMove?) -> Void)?
-            c.retarget = { _, _, done in retargetDone = done }
-
-            c.queue.sync {
-                now = 1.5
-                c.refreshRegionIfDue()
-            }
-            c.setStarDiveSampling(true)
-            let retargetApplied = c.configuration(for: d2, full: d2).minimumFrameInterval
-            #expect(retargetApplied == CMTime(value: 1, timescale: 30))
-            c.setStarDiveSampling(false)
-            c.queue.sync {}
-            applied.removeAll()
-
-            // Retarget completes with unknown sampling mode (nil, as in CE6) -> must reconcile to 4 fps.
-            retargetDone?(ScreenCapturer.DisplayMove(full: d2, area: d2, filter: nil))
-            c.queue.sync {}
-            c.queue.sync {}
-            #expect(!c.stardiveSampling)
-            #expect(applied == [CMTime(value: 1, timescale: 4)])
-
-            // Retarget completes with StarDive active while stardiveSampling == false -> must reconcile to 4 fps.
-            applied.removeAll()
-            c.appWindows = { _ in [DisplayMoveTests.onFirst] }
-            c.queue.sync {
-                now = 3.0
-                c.refreshRegionIfDue()
-            }
-            retargetDone?(ScreenCapturer.DisplayMove(full: d1, area: d1, filter: nil, appliedStarDive: true))
-            c.queue.sync {}
-            c.queue.sync {}
-            #expect(applied == [CMTime(value: 1, timescale: 4)])
-        }
-
+    @Test func streamRateUpdatesSerializeWithAckAndReconcileOnStop() {
         // CE6b: real ack serialization, error truthfulness, and stop() race safety.
         do {
             let c = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { _ in }
@@ -1422,48 +1215,7 @@ import Testing
             #expect(box.frames.count == 1)
         }
 
-        // 3) Display move cancels armed fallback and drops in-flight old-display action snapshot.
-        do {
-            let box = TraceBox()
-            var snaps: [(CVPixelBuffer?) -> Void] = []
-            var now = 0.0
-            var opts = CaptureOptions()
-            opts.mode = .app
-            opts.targetApp = String(getpid())
-            opts.cropToTarget = false
-            opts.maxFPS = 4
-            let c = ScreenCapturer(options: opts, clock: SessionClock()) { box.append($0) }
-            c.updateStreamConfiguration = { _, done in done(nil) }
-            defer { c.stop() }
-            c.now = { now }
-            c.bound = ProcessIdentity.of(getpid())
-            c.display = DisplayMoveTests.first
-            c.fullDisplay = DisplayMoveTests.first
-            c.secureFields = { _ in .mask([]) }
-            var windows = [DisplayMoveTests.onFirst]
-            c.appWindows = { _ in windows }
-            c.displays = { [DisplayMoveTests.first, DisplayMoveTests.second] }
-            c.retarget = { _, _, _ in }
-            c.actionQuietDelay = 10
-            c.snapshot = { _, done in snaps.append(done) }
-            c.setStarDiveSampling(true)
-            c.queue.sync { c.process(basePB, status: .complete, displayTime: nil, captured: 0.0) }
-            c.noteStarDiveBoundary(after: 0.10, allowUnchanged: true)
-            c.queue.sync {
-                now = 0.20
-                c.flushActionBoundary()
-                #expect(snaps.count == 1)
-                windows = [DisplayMoveTests.onSecond]
-                now = 1.20
-                c.refreshRegionIfDue()
-                #expect(!c.hasActionFallback)
-            }
-            snaps[0](postPB)
-            c.queue.sync {}
-            #expect(box.frames.count == 1)
-        }
-
-        // 4) Privacy: password mask redacts fresh post-action snapshot; hold blocks emission and cancels fallback.
+        // 3) Privacy: password mask redacts fresh post-action snapshot; hold blocks emission and cancels fallback.
         do {
             let box = TraceBox()
             var now = 1.60
@@ -2140,7 +1892,6 @@ import Testing
     @Test func clientSessionAdvertisesFrameInspectRegionAndKeepsInputMappingUntouchedOnROIFrames() throws {
         var config = SessionConfig()
         config.captureEnabled = true
-        config.linkedDisplays = nil
         config.inputTap = false
         let session = ClientSession(config: config)
         defer { session.close() }
@@ -2168,31 +1919,18 @@ import Testing
         // and lookup using history.latest.seq (1) succeeds whereas raw lastFrameSeq (2) would fail.
         let recentAfterROI = session.permissionFrames.recent(
             now: 1.2, date: Date(), connected: true, capturing: true, stopped: false,
-            held: false, bound: true, frame: session.history.latest,
+            held: false, frame: session.history.latest,
             seq: session.history.latest?.seq ?? session.lastFrameSeq,
-            display: session.latest?.display.id, foreground: nil, linkedReady: false
+            display: session.latest?.display.id
         )
         #expect(recentAfterROI != nil)
         let mismatchWithRawLastSeq = session.permissionFrames.recent(
             now: 1.2, date: Date(), connected: true, capturing: true, stopped: false,
-            held: false, bound: true, frame: session.history.latest,
+            held: false, frame: session.history.latest,
             seq: session.lastFrameSeq,
-            display: session.latest?.display.id, foreground: nil, linkedReady: false
+            display: session.latest?.display.id
         )
         #expect(mismatchWithRawLastSeq == nil)
-
-        // Linked multi-display sessions must NOT advertise frame.inspect.region.
-        let ep1 = ScreenEndpoint(id: 1, rect: CGRect(x: 0, y: 0, width: 1512, height: 982), scale: 2)
-        let ep2 = ScreenEndpoint(id: 2, rect: CGRect(x: 1512, y: 0, width: 1920, height: 1080), scale: 2)
-        let layout = try #require(DisplayTopology([ep1, ep2], main: 1))
-        var linkedConfig = SessionConfig()
-        linkedConfig.captureEnabled = true
-        linkedConfig.linkedDisplays = LinkedDisplays(layout: layout, foreground: 1, references: [2])
-        linkedConfig.inputTap = false
-        let linkedSession = ClientSession(config: linkedConfig)
-        defer { linkedSession.close() }
-        #expect(!linkedSession.capabilities.contains("frame.inspect.region"))
-        #expect(!linkedSession.capabilities.contains("frame.inspect.id"))
     }
 
     @Test func queuedROIInspectPreservesDisplacedTrailingAndSamplingDisableKeepsInspect() throws {

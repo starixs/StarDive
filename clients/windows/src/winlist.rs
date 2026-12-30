@@ -186,6 +186,173 @@ pub fn is_shell_window(class: &str) -> bool {
 /// Window classes of a File Explorer folder window.
 pub const FOLDER_CLASSES: [&str; 2] = ["CabinetWClass", "ExploreWClass"];
 
+/// True when two `[x, y, w, h]` rectangles have a non-empty intersection.
+pub fn rect_intersects_region(rect: [f64; 4], region: [f64; 4]) -> bool {
+    let [x, y, w, h] = rect;
+    let [rx, ry, rw, rh] = region;
+    x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && rx.is_finite()
+        && ry.is_finite()
+        && rw.is_finite()
+        && rh.is_finite()
+        && w > 0.0
+        && h > 0.0
+        && rw > 0.0
+        && rh > 0.0
+        && x < rx + rw
+        && x + w > rx
+        && y < ry + rh
+        && y + h > ry
+}
+
+/// True when `pid` owns at least one visible, non-cloaked, non-iconic, non-shell,
+/// non-IME-overlay window (`>= 16x16`) intersecting `region` (1:1 with macOS
+/// `SecureFieldMask.pidHasWindowOnDisplay`).
+pub fn pid_has_window_on_region(raws: &[RawWindow], self_pid: u32, pid: u32, region: [f64; 4]) -> bool {
+    if pid == 0 || pid == self_pid {
+        return false;
+    }
+    raws.iter().any(|w| {
+        if !w.on_screen() || is_ime_tool_overlay(w) || is_shell_window(&w.class) {
+            return false;
+        }
+        let (owner_pid, _) = owner(w);
+        if owner_pid != pid {
+            return false;
+        }
+        let r = w.rect();
+        r[2] >= 16.0 && r[3] >= 16.0 && rect_intersects_region(r, region)
+    })
+}
+
+/// Topmost visible normal app window owner PID intersecting `region` in front-to-back
+/// Z-order, excluding `self_pid`, shell/taskbar chrome, floating tool overlays, and
+/// tiny fragments (`< 64x64`), matching macOS `SecureFieldMask.topWindowOnDisplay`.
+pub fn top_window_pid_on_region(raws: &[RawWindow], self_pid: u32, region: [f64; 4]) -> u32 {
+    raws.iter()
+        .filter(|w| w.on_screen() && !w.tool && !is_ime_tool_overlay(w) && !is_shell_window(&w.class))
+        .find_map(|w| {
+            let (pid, _) = owner(w);
+            if pid == 0 || pid == self_pid {
+                return None;
+            }
+            let r = w.rect();
+            (r[2] >= 64.0 && r[3] >= 64.0 && rect_intersects_region(r, region)).then_some(pid)
+        })
+        .unwrap_or(0)
+}
+
+/// Maximum distinct visible window owners scanned per shared display for
+/// capture-time password masking (1:1 with macOS `SecureFieldMask.maxVisibleScanPIDs`).
+pub const MAX_VISIBLE_SECURE_SCAN_PIDS: usize = 6;
+
+/// Visible window owner PIDs intersecting `region` in front-to-back Z-order
+/// (up to `max_count`), excluding `self_pid`, IME tool overlays, shell/taskbar
+/// chrome, and tiny fragments (`< 64x64`), matching macOS `SecureFieldMask.visibleWindowsOnDisplay`.
+pub fn visible_secure_scan_pids(raws: &[RawWindow], self_pid: u32, region: [f64; 4], max_count: usize) -> Vec<u32> {
+    if max_count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(max_count.min(MAX_VISIBLE_SECURE_SCAN_PIDS));
+    for w in raws {
+        if !w.on_screen() || is_ime_tool_overlay(w) || is_shell_window(&w.class) {
+            continue;
+        }
+        let (pid, _) = owner(w);
+        if pid == 0 || pid == self_pid || out.contains(&pid) {
+            continue;
+        }
+        let r = w.rect();
+        if r[2] < 64.0 || r[3] < 64.0 || !rect_intersects_region(r, region) {
+            continue;
+        }
+        out.push(pid);
+        if out.len() >= max_count {
+            break;
+        }
+    }
+    out
+}
+
+/// Resolve all visible window owner PIDs on `region` to scan for password fields
+/// (up to `max_count`, default `MAX_VISIBLE_SECURE_SCAN_PIDS = 6`), matching macOS
+/// `SecureFieldMask.verdict`:
+/// - When `target` is bound, returns `[target.pid]` only if it has a window on `region`.
+/// - Otherwise starts with `front_pid` (if it has any `>= 16x16` window on `region`),
+///   then appends unique visible window owner PIDs in front-to-back Z-order up to `max_count`.
+pub fn resolve_secure_scan_pids(
+    raws: &[RawWindow],
+    self_pid: u32,
+    front_pid: u32,
+    target: Option<TargetBinding>,
+    region: [f64; 4],
+    max_count: usize,
+) -> Vec<u32> {
+    if max_count == 0 {
+        return Vec::new();
+    }
+    if let Some(t) = target {
+        return if pid_has_window_on_region(raws, self_pid, t.pid, region) {
+            vec![t.pid]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut out = Vec::with_capacity(max_count.min(MAX_VISIBLE_SECURE_SCAN_PIDS));
+    if pid_has_window_on_region(raws, self_pid, front_pid, region) {
+        out.push(front_pid);
+    }
+    if out.len() < max_count {
+        for pid in visible_secure_scan_pids(raws, self_pid, region, max_count) {
+            if !out.contains(&pid) {
+                out.push(pid);
+                if out.len() >= max_count {
+                    break;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        let top = top_window_pid_on_region(raws, self_pid, region);
+        if top != 0 {
+            out.push(top);
+        }
+    }
+    out
+}
+
+/// Resolve the topmost PID whose windows on `region` must be scanned for visible password fields.
+pub fn resolve_secure_scan_pid(
+    raws: &[RawWindow],
+    self_pid: u32,
+    front_pid: u32,
+    target: Option<TargetBinding>,
+    region: [f64; 4],
+) -> u32 {
+    resolve_secure_scan_pids(raws, self_pid, front_pid, target, region, 1)
+        .into_iter()
+        .next()
+        .unwrap_or(0)
+}
+
+/// Visible window roots of `scan_pid` whose bounds intersect `region` for UIA password
+/// subtree scanning (Store/UWP apps resolved via [`owner`], off-screen windows skipped).
+pub fn secure_scan_window_roots(raws: &[RawWindow], self_pid: u32, scan_pid: u32, region: [f64; 4]) -> Vec<isize> {
+    if scan_pid == 0 || scan_pid == self_pid {
+        return Vec::new();
+    }
+    raws.iter()
+        .filter(|w| w.on_screen() && !is_ime_tool_overlay(w) && !is_shell_window(&w.class))
+        .filter_map(|w| {
+            let (owner_pid, root_hwnd) = owner(w);
+            (owner_pid == scan_pid && rect_intersects_region(w.rect(), region)).then_some(root_hwnd)
+        })
+        .collect()
+}
+
 /// Visible normal top-level windows across processes in front-to-back Z-order
 /// for Funnel L1/L2 ROI window framing, excluding StarDive itself, shell/desktop
 /// chrome, floating tool windows, and tiny fragments (`< 64 DIP`).
@@ -376,34 +543,6 @@ pub fn window_infos(raws: &[RawWindow], start_time: &dyn Fn(u32) -> Option<u64>)
             ))
         })
         .collect()
-}
-
-/// Count the windows selected for this frame, in paint order. A window
-/// can contribute several clips where the target's windows overlap.
-#[cfg(any(windows, test))]
-pub(crate) fn window_item_error(
-    live: &[isize],
-    failed: isize,
-    foreground: isize,
-    error: impl std::fmt::Display,
-) -> String {
-    let mut seen = std::collections::HashSet::new();
-    let mut position = None;
-    for &window in live {
-        if seen.insert(window) && window == failed {
-            position = Some(seen.len());
-        }
-    }
-    let foreground = match foreground {
-        0 => "unknown",
-        h if h == failed => "yes",
-        _ => "no",
-    };
-    let window = match position {
-        Some(i) => format!("target window {i} of {} for this frame, back to front", seen.len()),
-        None => "target window".into(),
-    };
-    format!("capture: window item: {error} ({window}, foreground just after failure={foreground})")
 }
 
 /// The target's windows to capture in Private mode, bottom first (paint
@@ -968,27 +1107,6 @@ mod tests {
     }
 
     #[test]
-    fn window_item_failure_counts_windows_and_checks_the_exact_foreground_window() {
-        let clips = [301, 301, 514, 514, 818];
-        let error = "参数错误。 (0x80070057)";
-        // A different window of the same target still means "no".
-        for (foreground, status) in [(514, "yes"), (301, "no"), (0, "unknown")] {
-            assert_eq!(
-                window_item_error(&clips, 514, foreground, error),
-                format!(
-                    "capture: window item: {error} (target window 2 of 3 for this frame, back to front, \
-                     foreground just after failure={status})"
-                )
-            );
-        }
-        assert!(window_item_error(&[301, 301], 301, 0, error).contains("target window 1 of 1"));
-        assert_eq!(
-            window_item_error(&clips, 999, 0, error),
-            format!("capture: window item: {error} (target window, foreground just after failure=unknown)")
-        );
-    }
-
-    #[test]
     fn keys_go_to_the_focus_then_caret_then_active_window() {
         assert_eq!(first_window(&[7, 8, 9], 1), 7);
         assert_eq!(
@@ -1436,21 +1554,6 @@ pub fn private_proof_window(
     Some((hwnd, raw.bounds))
 }
 
-/// A detached IME status tool can appear when an edit gains focus. It must
-/// not expand the crop of a proven single business window. This narrows only
-/// the capture plan. Painting, occlusion and hit testing still see every HWND.
-#[cfg(any(windows, test))]
-pub(crate) fn bound_capture_windows(
-    mut raws: Vec<RawWindow>,
-    binding: TargetBinding,
-    start_time: &dyn Fn(u32) -> Option<u64>,
-) -> Vec<WindowInfo> {
-    if let Some((_, root)) = private_proof_window(&raws, binding, start_time) {
-        raws.retain(|w| w.pid != binding.pid || !is_ime_tool_overlay(w) || rects_overlap(w.bounds, root));
-    }
-    window_infos(&raws, start_time).into_iter().map(|(_, w)| w).collect()
-}
-
 /// The indicator explicitly identified by the desktop process launching this session.
 #[derive(Clone, Copy)]
 pub struct BoundInk {
@@ -1615,62 +1718,6 @@ mod ime_overlay_tests {
         let mut wrong_case = ime_only[0].clone();
         wrong_case.class = "sopy_status".into();
         assert!(!is_ime_tool_overlay(&wrong_case));
-    }
-
-    #[test]
-    fn bound_capture_keeps_the_root_stable_only_for_a_detached_ime_tool() {
-        let target = TargetBinding {
-            pid: 42,
-            start_time: 4200,
-        };
-        let start = |pid| Some(u64::from(pid) * 100);
-        let main = fixture_win(100, 42, "Editor", false, [4, 732, 1268, 1376]);
-        let ime = fixture_win(200, 42, "SoPY_Status", true, [2363, 1312, 2561, 1393]);
-        let plan = |raws| bound_capture_windows(raws, target, &start);
-        let root = plan(vec![main.clone()]);
-        assert_eq!(root.len(), 1);
-        for class in IME_TOOL_OVERLAY_CLASSES {
-            let aux = RawWindow {
-                class: class.into(),
-                ..ime.clone()
-            };
-            assert_eq!(plan(vec![aux, main.clone()]), root);
-        }
-        let overlapping = RawWindow {
-            bounds: [1267, 740, 1300, 880],
-            ..ime.clone()
-        };
-        let pair = vec![overlapping, main.clone()];
-        assert_eq!(
-            occluder_rects(&pair, main.hwnd, main.bounds),
-            Some(vec![[1267, 740, 1268, 880]])
-        );
-        let mut mixed = pair.clone();
-        mixed.push(fixture_win(300, 42, "MSCTFIME UI", true, ime.bounds));
-        let both = plan(pair);
-        assert_eq!(both.len(), 2);
-        assert_eq!(plan(mixed), both);
-        for other in [
-            RawWindow {
-                tool: false,
-                ..ime.clone()
-            },
-            RawWindow {
-                class: "Palette".into(),
-                ..ime.clone()
-            },
-            RawWindow { pid: 24, ..ime.clone() },
-        ] {
-            assert_eq!(plan(vec![other, main.clone()]).len(), 2);
-        }
-        let popup = fixture_win(300, 42, "Dialog", false, [300, 800, 500, 900]);
-        assert_eq!(plan(vec![ime.clone(), popup, main.clone()]).len(), 3);
-        assert_eq!(plan(vec![ime.clone()]).len(), 1);
-        let stale = TargetBinding {
-            start_time: 1,
-            ..target
-        };
-        assert_eq!(bound_capture_windows(vec![ime, main], stale, &start).len(), 2);
     }
 
     #[test]
@@ -2306,5 +2353,61 @@ mod placement_tests {
             list,
             vec![(88, [600.0, 200.0, 360.0, 540.0]), (77, [0.0, 0.0, 1920.0, 1080.0]),]
         );
+    }
+
+    #[test]
+    fn secure_scan_pid_falls_back_to_shared_display_top_window_and_handles_straddling_windows() {
+        let shared = [0.0, 0.0, 1920.0, 1080.0];
+        let mut taskbar = raw(1, 50, [0, 1040, 1920, 1080]);
+        taskbar.class = "Shell_TrayWnd".into();
+        let mut ime = raw(2, 100, [10, 10, 100, 40]);
+        ime.tool = true;
+        ime.class = "MSCTFIME UI".into();
+        // Browser on shared display (PID 100) + a second browser window on unshared display 2.
+        let browser_shared = raw(10, 100, [100, 100, 1400, 900]);
+        let browser_unshared = raw(11, 100, [2000, 100, 3200, 900]);
+        // Notepad on unshared display 2 (PID 200).
+        let notepad_unshared = raw(20, 200, [2100, 150, 2900, 800]);
+        // Window straddling 55% on unshared display 2 and 45% on shared display 1 (PID 300).
+        let straddling = raw(30, 300, [1470, 200, 2470, 800]); // 450px on shared, 550px on unshared
+
+        let raws = [
+            taskbar,
+            ime,
+            notepad_unshared,
+            browser_shared,
+            browser_unshared,
+            straddling.clone(),
+        ];
+
+        // 1. Clicking Notepad (PID 200) on unshared Display 2 must NOT unmask Browser (PID 100)
+        //    on shared Display 1, and must ignore topmost Shell_TrayWnd / IME overlays!
+        assert_eq!(resolve_secure_scan_pid(&raws, 999, 200, None, shared), 100);
+        // 2. Only Browser's window intersecting the shared display is scanned (hwnd 10, NOT 11).
+        assert_eq!(secure_scan_window_roots(&raws, 999, 100, shared), vec![10]);
+        // 3. Straddling window (>50% on Display 2) still intersects Display 1 and is scanned when frontmost!
+        assert!(pid_has_window_on_region(&raws, 999, 300, shared));
+        assert_eq!(resolve_secure_scan_pid(&raws, 999, 300, None, shared), 300);
+        assert_eq!(secure_scan_window_roots(&raws, 999, 300, shared), vec![30]);
+    }
+
+    #[test]
+    fn resolve_secure_scan_pids_returns_up_to_six_visible_pids_with_front_first() {
+        let shared = [0.0, 0.0, 1920.0, 1080.0];
+        let mut raws = vec![
+            raw(1, 999, [0, 0, 500, 500]),    // self -> excluded
+            raw(2, 10, [0, 0, 40, 40]),       // tiny < 64x64 -> excluded unless front
+            raw(3, 11, [2000, 0, 2600, 600]), // unshared monitor -> excluded
+        ];
+        // 8 visible background windows on the shared display; front PID is 107 (7th in Z-order).
+        for i in 0..8u32 {
+            raws.push(raw(100 + i as isize, 101 + i, [50 + (i as i32) * 20, 50, 500, 400]));
+        }
+        // Duplicate window for PID 102 should not take an extra slot.
+        raws.insert(4, raw(200, 102, [100, 100, 400, 400]));
+
+        let pids = resolve_secure_scan_pids(&raws, 999, 107, None, shared, MAX_VISIBLE_SECURE_SCAN_PIDS);
+        assert_eq!(pids, vec![107, 101, 102, 103, 104, 105]);
+        assert_eq!(pids.len(), 6);
     }
 }

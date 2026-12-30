@@ -491,6 +491,9 @@ impl CpuTileDiffer {
         if summary.changed || self.baseline_rgb.is_none() {
             self.pending_bgra = Some((width, height, bgra.to_vec()));
             self.pending_summary = Some(summary.clone());
+        } else {
+            self.pending_bgra = None;
+            self.pending_summary = None;
         }
         summary
     }
@@ -570,7 +573,11 @@ pub fn roi_patch_mutated(
             let o = row + px * 4;
             let l1 = rgb_to_bt601_luma(source_bgra[o + 2], source_bgra[o + 1], source_bgra[o]);
             let l2 = rgb_to_bt601_luma(latest_bgra[o + 2], latest_bgra[o + 1], latest_bgra[o]);
-            let d = l1.abs_diff(l2) as u64;
+            let db = source_bgra[o].abs_diff(latest_bgra[o]);
+            let dg = source_bgra[o + 1].abs_diff(latest_bgra[o + 1]);
+            let dr = source_bgra[o + 2].abs_diff(latest_bgra[o + 2]);
+            let dl = l1.abs_diff(l2);
+            let d = u64::from(dl.max(dr).max(dg).max(db));
             sum_delta += d;
             if d >= 16 {
                 changed += 1;
@@ -773,6 +780,61 @@ pub fn roi_patch_mutated_scaled(
     changed == 1
 }
 
+/// Rescale `changed_rect` and `diff_tiles` pixel spans/counts from pre-fit
+/// capture coordinates `(src_w, src_h)` to post-fit wire frame coordinates
+/// `(dst_w, dst_h)` after `frame::fit()`.
+pub fn scale_tile_diff_coords(summary: &mut TileDiffSummary, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || (src_w == dst_w && src_h == dst_h) {
+        return;
+    }
+    let sx = f64::from(dst_w) / f64::from(src_w);
+    let sy = f64::from(dst_h) / f64::from(src_h);
+    let area_scale = sx * sy;
+    if let Some([x, y, w, h]) = summary.changed_rect {
+        let nx0 = ((x as f64) * sx).floor().clamp(0.0, f64::from(dst_w.saturating_sub(1))) as i64;
+        let ny0 = ((y as f64) * sy).floor().clamp(0.0, f64::from(dst_h.saturating_sub(1))) as i64;
+        let nx1 = (((x + w) as f64) * sx).ceil().clamp(1.0, f64::from(dst_w)) as i64;
+        let ny1 = (((y + h) as f64) * sy).ceil().clamp(1.0, f64::from(dst_h)) as i64;
+        summary.changed_rect = Some([nx0, ny0, (nx1 - nx0).max(1), (ny1 - ny0).max(1)]);
+    }
+    for tile in &mut summary.diff_tiles {
+        let scaled_px = ((f64::from(tile[1]) * area_scale).round() as u32).max(1);
+        let scaled_w = ((f64::from(tile[3]) * sx).round() as u32).clamp(1, MAX_DIFF_TILE_SPAN);
+        let scaled_h = ((f64::from(tile[4]) * sy).round() as u32).clamp(1, MAX_DIFF_TILE_SPAN);
+        tile[1] = scaled_px;
+        tile[3] = scaled_w;
+        tile[4] = scaled_h;
+    }
+}
+
+fn smooth_roi_grid_3x3(grid: &[u8], cols: usize, rows: usize) -> Vec<u8> {
+    let cells = cols * rows;
+    let mut out = vec![0u8; cells * 3];
+    for plane in 0..3 {
+        let src = &grid[plane * cells..(plane + 1) * cells];
+        let dst = &mut out[plane * cells..(plane + 1) * cells];
+        for r in 0..rows {
+            let r_prev = r.saturating_sub(1);
+            let r_next = (r + 1).min(rows - 1);
+            for c in 0..cols {
+                let c_prev = c.saturating_sub(1);
+                let c_next = (c + 1).min(cols - 1);
+                let sum = u32::from(src[r_prev * cols + c_prev])
+                    + u32::from(src[r_prev * cols + c])
+                    + u32::from(src[r_prev * cols + c_next])
+                    + u32::from(src[r * cols + c_prev])
+                    + u32::from(src[r * cols + c])
+                    + u32::from(src[r * cols + c_next])
+                    + u32::from(src[r_next * cols + c_prev])
+                    + u32::from(src[r_next * cols + c])
+                    + u32::from(src[r_next * cols + c_next]);
+                dst[r * cols + c] = ((sum + 4) / 9) as u8;
+            }
+        }
+    }
+    out
+}
+
 /// Gate 3 fallback on `256x160` 3-plane color grids (aligned 1:1 with macOS
 /// `Safety.swift::FrameLumaGrid.targetChanged`), enabling long-window ROI
 /// checks across `KEEP_FRAMES = 128` after full-resolution BGRA frames rotate
@@ -806,7 +868,8 @@ pub fn roi_grid_mutated(
     {
         return true;
     }
-    if source_w != latest_w || source_h != latest_h {
+    let cross_scale = source_w != latest_w || source_h != latest_h;
+    if cross_scale {
         let cross_diff =
             (u64::from(source_w) * u64::from(latest_h)).abs_diff(u64::from(latest_w) * u64::from(source_h));
         let max_dim = u64::from(source_w.max(latest_w).max(source_h).max(latest_h));
@@ -814,6 +877,16 @@ pub fn roi_grid_mutated(
             return true;
         }
     }
+    // Match macOS `Capture.swift::filteredGrid`: a 1-px edge rounding shift across
+    // cruise vs inspect scales can perturb single cells; 3x3 box-average across scales.
+    let (src_smoothed, lat_smoothed);
+    let (src_cmp, lat_cmp): (&[u8], &[u8]) = if cross_scale {
+        src_smoothed = smooth_roi_grid_3x3(source_grid, cols, rows);
+        lat_smoothed = smooth_roi_grid_3x3(latest_grid, cols, rows);
+        (&src_smoothed, &lat_smoothed)
+    } else {
+        (source_grid, latest_grid)
+    };
     let r = i64::from(radius.max(1));
     let sw = i64::from(source_w);
     let sh = i64::from(source_h);
@@ -834,10 +907,10 @@ pub fn roi_grid_mutated(
         let row_offset = row * cols;
         for col in c0..=c1 {
             let idx = row_offset + col;
-            let d = source_grid[idx]
-                .abs_diff(latest_grid[idx])
-                .max(source_grid[cells + idx].abs_diff(latest_grid[cells + idx]))
-                .max(source_grid[2 * cells + idx].abs_diff(latest_grid[2 * cells + idx]));
+            let d = src_cmp[idx]
+                .abs_diff(lat_cmp[idx])
+                .max(src_cmp[cells + idx].abs_diff(lat_cmp[cells + idx]))
+                .max(src_cmp[2 * cells + idx].abs_diff(lat_cmp[2 * cells + idx]));
             if d > 16 {
                 let contiguous_caret = total >= 16
                     && changed < 4
@@ -1276,5 +1349,53 @@ mod tests {
         assert!(roi_grid_mutated(
             &base, 1280, 720, &edge, 1280, 720, cols, rows, -31, 0, 32
         ));
+    }
+
+    #[test]
+    fn scale_tile_diff_coords_rescales_changed_rect_and_diff_tiles_to_wire_frame() {
+        let mut summary = TileDiffSummary {
+            backend: TileDiffBackendKind::Cpu,
+            changed: true,
+            luma_change_ratio: 0.1,
+            rgb_change_ratio: 0.1,
+            max_delta: 200,
+            fine_changed_tiles: 1,
+            changed_rect: Some([200, 100, 400, 200]),
+            diff_tiles: vec![[35, 1600, 200, 60, 40]],
+            diff_tile_overflow: false,
+            rgb: vec![0; TILE_GRID_RGB_BYTES],
+            luma: vec![0; TILE_GRID_LUMA_BYTES],
+            tile_max_delta: vec![0; TILE_GRID_LUMA_BYTES],
+        };
+        scale_tile_diff_coords(&mut summary, 2560, 1440, 1280, 720);
+        assert_eq!(summary.changed_rect, Some([100, 50, 200, 100]));
+        assert_eq!(summary.diff_tiles, vec![[35, 400, 200, 30, 20]]);
+    }
+
+    #[test]
+    fn roi_patch_mutated_detects_isoluminant_red_green_flip_and_preserves_caret_immunity() {
+        let (w, h) = (128u32, 128u32);
+        let mut red = vec![0u8; (w * h * 4) as usize];
+        let mut green = vec![0u8; (w * h * 4) as usize];
+        // RGB(255, 0, 0) and RGB(0, 130, 0) share identical BT.601 luma (~76).
+        for px in red.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 0, 255, 255]);
+        }
+        for px in green.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 130, 0, 255]);
+        }
+        assert_eq!(rgb_to_bt601_luma(255, 0, 0), rgb_to_bt601_luma(0, 130, 0));
+        assert!(roi_patch_mutated(&red, &green, w, h, 64, 64, 32));
+        assert!(roi_patch_mutated_scaled(&red, w, h, &green, w, h, 64, 64, 32));
+
+        // A narrow 2x20 blinking caret inside the 64x64 ROI stays exempt.
+        let mut caret = red.clone();
+        for py in 54..74 {
+            for px in 63..65 {
+                let o = ((py * w + px) * 4) as usize;
+                caret[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        assert!(!roi_patch_mutated(&red, &caret, w, h, 64, 64, 32));
     }
 }

@@ -272,8 +272,6 @@ def test_folder_request_runs_once_through_receipt_and_fresh_evidence(monkeypatch
     async def run():
         async with hosted(monkeypatch, mode) as (s, peer, events):
             s.platform = "macos"
-            s.capture_mode = "app"
-            s.target_app = "Finder"
             s.voice_context.restore("test-account", False)
             model = FakeProvider(script=["double 170 118\nclick 300 200\n", "double 170 118\n"])
             monkeypatch.setattr("freefall.server.session.get_provider", lambda *args: model)

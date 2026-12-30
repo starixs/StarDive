@@ -5,18 +5,26 @@ The StarDive server exposes 11 tools. The executable is `stardive`. Existing too
 | Tool | Use |
 |---|---|
 | `freefall_status` | Check the session, mode and selected service without asking for a frame. |
-| `freefall_observe` | Request a frame and the available element references. Requires access to the screen. |
+| `freefall_observe` | Request a frame of the shared screen. Requires access to the screen. |
 | `freefall_run_task` | Submit one request and retain its task ID. |
 | `freefall_task_status` | Read the state and outcome of that task. |
 | `freefall_wait_task` | Wait for one task with a bounded timeout. Query status before retrying. |
 | `freefall_tasks` | List tasks. The result can contain private titles. |
 | `freefall_act` | Submit command lines to the current client and its permission gates. |
-| `freefall_point` | Locate a target for an instruction. |
+| `freefall_point` | Legacy pointer-lane tool (disabled in single-screen mode; use `freefall_act` coordinates instead). |
 | `freefall_decide` | Submit structured decision questions. |
 | `freefall_stop` | Request a stop. Already executed actions cannot be undone. |
 | `freefall_set_mode` | Choose a supported mode. Real foreground input still requires app consent. |
 
 Start with `freefall_status`. Source builds can use a local model or a provider key without a Raixis account. For example, start Ollama, load a vision model, and launch `FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp`. For a hosted model, set the provider and its key in the server environment. Keep credentials out of shared configuration files.
+
+## Enabling external MCP access
+
+For security, the desktop service managed by the macOS and Windows StarDive apps keeps the local external control channel **off by default** so unrelated local processes cannot inspect or control your desktop.
+
+- **Desktop apps (macOS & Windows)**: Open **Settings → Privacy & Safety → Safety → External tools (MCP)** (`设置 → 隐私与安全 → 安全 → 外部工具接入（MCP）`) and turn on **Allow local external AI tools** (`允许本机外部 AI 工具接入`). Toggling this setting restarts or resets the managed desktop service with `--external-control` (off again as soon as you turn the switch off).
+- **Standalone CLI (`stardive serve`)**: Starting `stardive serve` manually without an app owner token keeps external control on by default. You can also pass `--external-control` / `--no-external-control` explicitly or set `external_control = true` in `~/.config/stardive/config.toml` (a repository-local `stardive.toml` cannot enable it).
+- **First-access peer approval**: When an external local process connects to the running desktop app for the first time, StarDive pauses and prompts for one-time dialogue approval in Agent Island (reply via text or voice with an explicit approval such as `同意` / `允许` / `approve`, or decline with `取消` / `拒绝` / `cancel`). Unresolved local peer identities always fail closed.
 
 Official builds require a Raixis account. While signed out, only `freefall_status` is available. Sign in with `stardive login` or through the app to use Raixis. Before observing or acting, verify the app, mode and recipient. A stopped desktop service and a second standalone MCP session do not share task history. An empty task list alone cannot identify a session. Never resubmit an action simply because a wait timed out.
 
@@ -146,7 +154,7 @@ Run `opencode --version` and edit [`~/.config/opencode/opencode.json`](https://o
 
 Run `opencode mcp list` and look for Freefall to show `connected`. On 2.6.0 the first check could show an empty list while the server was starting. Check again on the same running server. On 1.19.6 a wrong token returned HTTP 401 even though the command exited successfully.
 
-**Windows CLI, source install.** In PowerShell with the Python environment active, run `(Get-Command stardive.exe).Source`. Use that path as the first item in `command`, doubling each backslash in JSON. The MSI launcher [`stardive-brain.cmd`](clients/windows/packaging/stardive-brain.cmd) starts `serve`, so it cannot replace the CLI here. The [Windows command-line client](clients/windows/README.md) defaults to dry-run, which plans without clicking or typing. Background mode needs a named private app. The headless client cannot grant Drive consent.
+**Windows CLI, source install.** In PowerShell with the Python environment active, run `(Get-Command stardive.exe).Source`. Use that path as the first item in `command`, doubling each backslash in JSON. The MSI launcher [`stardive-brain.cmd`](clients/windows/packaging/stardive-brain.cmd) starts `serve`, so it cannot replace the CLI here. The [Windows command-line client](clients/windows/README.md) shares a single screen in Drive or Background mode. The headless client cannot grant Drive consent.
 
 ```json
 {

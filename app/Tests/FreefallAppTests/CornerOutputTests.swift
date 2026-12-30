@@ -53,6 +53,10 @@ import Testing
     state.questionOptions = []
     island.refresh()
     #expect(island.cornerSize == plain)
+    // A surface can replace an ordinary answer even with the same text.
+    state.showAnswer(surface.fallback_text)
+    island.refresh()
+    #expect(island.cornerSize == plain)
     state.surfaceStore.apply(surface)
     island.refresh()
     #expect(island.cornerSize.width == IslandPhase.reply.size.width)

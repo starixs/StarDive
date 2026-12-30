@@ -12,9 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from freefall.config import RAIXIS_STARDIVE, Config
+from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.server import windows_ui
 from freefall.server.session import HEADER, Session
 from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
 from freefall.stardive.context import ColdMemoryStore
@@ -277,6 +276,65 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("backlog", [0, 2])
+def test_ready_memory_disable_precedes_disk_turn_dispatch(tmp_path, monkeypatch, backlog):
+    """A ready disable can revoke the next frame even while earlier writes drain."""
+    from freefall.stardive.vision import scale_frame
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        holder: list[Session | None] = [None]
+        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", data_dir=str(tmp_path)), _FakeWS(holder))
+        s.owner = True
+        s.set_memory("", enabled=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), idle_disconnect_s=None)
+        await agent.start()
+        try:
+            context = agent.context
+            assert context.store.path != ":memory:"
+            await asyncio.wait_for(context.writes.join(), timeout=5.0)
+            generation = context.generation
+            events = []
+            submit = loop.run_in_executor
+
+            def disable():
+                events.append("disable")
+                s.set_memory("", enabled=False)
+
+            def observe_submit(*args):
+                if asyncio.current_task() is not agent._write_worker:
+                    return submit(*args)
+                events.append("submit")
+                future = submit(*args)
+                if len(events) == backlog:
+                    # Queue the action immediately after the writer's wakeup.
+                    future.add_done_callback(lambda _: loop.call_soon(disable))
+                return future
+
+            with monkeypatch.context() as patch:
+                patch.setattr(loop, "run_in_executor", observe_submit)
+                for i in range(backlog):
+                    context.queue_note(f"earlier {i}")
+                frame = scale_frame(_jpeg(320, 200), frame_ts=1.0, seq=1, tier="cruise")
+                record = context.start_turn(user_text="last turn", frame=frame)
+                context.queue_turn(record, "click 200 300", "click->ok")
+                if not backlog:
+                    loop.call_soon(disable)
+                await asyncio.wait_for(context.writes.join(), timeout=5.0)
+
+            assert events == ["submit"] * backlog + ["disable"]
+            assert context.generation > generation
+            assert not context._pending
+            assert context.store.table_counts()["history_items"] == 0
+            assert agent.stats["write_failures"] == 0
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_recall_handles_sqlite_lock_gracefully_and_disk_store_sets_busy_timeout(tmp_path, monkeypatch):
     """P1 #7: Disk store configures busy_timeout, and recall() degrades cleanly under EXCLUSIVE lock."""
     monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: b"B" * 32)
@@ -376,69 +434,6 @@ def test_revoke_memory_cancels_active_turn_and_never_closes_replacement_socket(t
     asyncio.run(run())
 
 
-def test_windows_ui_ignores_pcm_when_audio_paused_and_serializes_live_text(monkeypatch):
-    """P1 #4: Audio pause drops PCM packets cleanly; live_text serializes with live_audio."""
-
-    async def run():
-        # Part A: windows_ui._receive drops incoming PCM packets while agent.audio_paused is True.
-        import base64
-
-        s = Session(Config(stt="none", provider="fake:scripted", decider="local"))
-        s.owner = True
-        s.platform = "windows"
-        fed: list[bytes] = []
-        agent = SimpleNamespace(audio_paused=True, feed_audio=fed.append)
-        s.live = agent
-        monkeypatch.setenv("STARDIVE_LIVE", "1")
-        monkeypatch.setattr(windows_ui, "_session", s)
-        windows_ui._receive({"pcm": base64.b64encode(b"\x00" * 2048).decode()})
-        assert fed == [], f"paused audio packet must not feed live agent: {fed}"
-        agent.audio_paused = False
-        windows_ui._receive({"pcm": base64.b64encode(b"\x00" * 2048).decode()})
-        assert len(fed) == 1
-
-        # Part B: live_audio(true) followed immediately by live_text runs strictly in order.
-        order: list[str] = []
-        s2 = Session(Config(stt="none", provider="fake:scripted", decider="local"))
-        s2.owner = True
-        s2.platform = "windows"
-        monkeypatch.setenv("STARDIVE_LIVE", "1")
-        monkeypatch.setattr(windows_ui, "_enabled", True)
-        windows_ui.attach(s2)
-        monkeypatch.setattr(windows_ui, "send", lambda *a, **k: None)
-        windows_ui._paused_live_spec = RAIXIS_STARDIVE
-        windows_ui._windows_muted_with_task = True
-
-        resume_started = asyncio.Event()
-        release_resume = asyncio.Event()
-
-        async def slow_live_start(spec, speak=False):
-            order.append("live_start_begin")
-            resume_started.set()
-            await release_resume.wait()
-            s2.live = SimpleNamespace(submit_text=lambda txt: (order.append(f"submit:{txt}"), True)[1])
-            order.append("live_start_end")
-
-        async def fail_qwen_text(*args, **kwargs):
-            order.append("raced_start_qwen_text")
-            raise AssertionError("live_text raced live_start instead of serializing behind it")
-
-        s2.live_start = slow_live_start
-        s2.start_qwen_text = fail_qwen_text
-
-        windows_ui._receive({"live_audio": True})
-        await asyncio.wait_for(resume_started.wait(), timeout=1.0)
-        windows_ui._receive({"live_text": "选项一"})
-        await asyncio.sleep(0.02)
-        release_resume.set()
-        worker = windows_ui._live_audio_worker
-        if worker is not None:
-            await asyncio.wait_for(worker, timeout=2.0)
-        assert order == ["live_start_begin", "live_start_end", "submit:选项一"]
-
-    asyncio.run(run())
-
-
 def test_discard_queued_turns_keeps_shutdown_in_order():
     """P2 #5: _discard_queued_turns must not move items queued after shutdown ahead of it."""
     holder: list[Session | None] = [None]
@@ -480,14 +475,26 @@ def test_windows_bridge_history_concurrent_writes_never_collide(tmp_path, monkey
     errors: list[Exception] = []
 
     def worker(idx: int) -> None:
+        import uuid
+
         try:
             for n in range(10):
-                bridge.record_history_entry(
-                    {"text": f"task-{idx}-{n}", "mode": "drive", "provider": "raixis"},
+                started = time.time()
+                entry = dict(
+                    id=uuid.uuid4().hex,
+                    title=f"task-{idx}-{n}",
                     status="done",
+                    mode="drive",
+                    provider="raixis",
+                    scope="",
                     result="ok",
-                    started=time.time(),
+                    startedAt=int(started * 1000),
+                    durationMs=0,
                 )
+                try:
+                    bridge._history_transaction("append", entry)
+                except (OSError, ValueError, RecursionError):
+                    bridge._stage_history(entry)
         except Exception as exc:
             errors.append(exc)
 
@@ -585,16 +592,16 @@ def test_qwen_set_mode_dynamically_enables_open_and_refreshes_system_prompt(monk
     """Scheme A: QwenDirectLiveAgent computes open capability dynamically on mode changes."""
     import brain_host
 
-    brain_host.as_brain_host(monkeypatch, "macos")
+    brain_host.as_brain_host(monkeypatch, "windows")
 
     async def run():
         holder: list[Session | None] = [None]
         ws = _FakeWS(holder)
         s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local"), ws)
         s.owner = True
-        s.platform = "macos"
-        s.capture_mode = "app"
-        s.target_app = "Notes"
+        s.owner_proof = "verified"
+        s.platform = "windows"
+        s.capabilities.add("input.open_app")
         s.modes.update({"drive", "background"})
         s.mode = "background"
         prompts: list[str] = []
@@ -607,101 +614,24 @@ def test_qwen_set_mode_dynamically_enables_open_and_refreshes_system_prompt(monk
             async def update_system_prompt(self, system_prompt: str):
                 prompts.append(system_prompt)
 
-        adapter = PromptTrackingAdapter(['open "Safari"\n', "done ok\n"])
+        adapter = PromptTrackingAdapter(['open "Notepad"\n', "done ok\n"])
         agent = s.live = QwenDirectLiveAgent(
             s, adapter=adapter, max_steps=2, heartbeat_s=0.1, idle_disconnect_s=None, db_path=":memory:"
         )
         await agent.start()
         try:
             assert agent._can_open() is False
-            s.capture_mode = "screen"
-            s.target_app = None
             await s.call("set_mode", mode="drive")
             assert s.mode == "drive"
             assert agent._can_open() is True
             s.media(HEADER.pack(1, 0.1, 1) + _jpeg(320, 200))
-            await agent._run_utterance(None, "打开 Safari", text_input=True)
+            await agent._run_utterance(None, "打开 Notepad", text_input=True)
             assert agent.stats["last_error"] != "open_unavailable"
             assert agent.stats["commands_dispatched"] >= 1
             assert len(prompts) >= 2 and prompts[-1] != prompts[0]
             assert "- open APP_NAME" in prompts[-1]
         finally:
             await agent.close()
-
-    asyncio.run(run())
-
-
-def test_qwen_blocks_actions_for_readonly_reference_display_text_and_voice(monkeypatch):
-    """Scheme A: QwenDirectLiveAgent respects DisplayInbox read-only screen routing for text and provider ASR."""
-    import brain_host
-    from freefall.server.display_stream import DisplayInbox
-    from freefall.types import Frame
-
-    brain_host.as_brain_host(monkeypatch, "macos")
-
-    async def run():
-        holder: list[Session | None] = [None]
-        ws = _FakeWS(holder)
-        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local"), ws)
-        s.owner = True
-        s.platform = "macos"
-        s.modes.update({"drive"})
-        s.mode = "drive"
-        s.display_inbox = DisplayInbox(
-            [
-                {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 1.0, "origin": [0, 0]},
-                {"id": 2, "width_pt": 1440, "height_pt": 900, "scale": 1.0, "origin": [1440, 0]},
-            ]
-        )
-
-        # Case 1: Text instruction targeting read-only Screen 2.
-        agent = s.live = QwenDirectLiveAgent(
-            s,
-            adapter=_StubAdapter(["click 500 500\n"]),
-            max_steps=1,
-            heartbeat_s=0.1,
-            idle_disconnect_s=None,
-            db_path=":memory:",
-        )
-        await agent.start()
-        try:
-            s.ring.push(
-                Frame(_jpeg(320, 200), 320, 200, 0.1, changed=True, meta={"display": 1, "meta_received": True}),
-                seq=1,
-            )
-            await agent._run_utterance(None, "点2号屏上的按钮", text_input=True)
-            assert [m for m in ws.messages if m["type"] == "computer.commands"] == []
-            assert any(
-                "只读参考屏" in m["data"].get("text", "")
-                for m in ws.messages
-                if m["type"] in ("say", "live.transcript")
-            )
-        finally:
-            await agent.close()
-
-        # Case 2: Voice utterance with local fastbrain transcript targeting read-only Screen 2.
-        ws.messages.clear()
-
-        agent2 = s.live = QwenDirectLiveAgent(
-            s,
-            adapter=_StubAdapter(["click 500 500\n"]),
-            max_steps=1,
-            heartbeat_s=0.1,
-            idle_disconnect_s=None,
-            db_path=":memory:",
-        )
-        await agent2.start()
-        try:
-            await agent2._run_utterance(bytes(640), "", text_input=False, local_transcript="帮我点一下2号屏的确定")
-            assert [m for m in ws.messages if m["type"] == "computer.commands"] == []
-            assert not [m for m in ws.messages if m["type"] == "live.transcript" and m["data"].get("role") == "user"]
-            assert any(
-                "只读参考屏" in m["data"].get("text", "")
-                for m in ws.messages
-                if m["type"] in ("say", "live.transcript")
-            )
-        finally:
-            await agent2.close()
 
     asyncio.run(run())
 
@@ -773,62 +703,73 @@ def test_ark_detached_voice_job_emits_explicit_states_and_cancels_on_hard_live_s
     asyncio.run(run())
 
 
-def test_windows_bridge_state_on_false_task_active_true_does_not_close_stdin(monkeypatch):
-    """Scheme A: bridge.py treats live state(on=False, task_active=True) as audio pause without closing client.stdin."""
-    import importlib.util
-    import io
-    import sys
-    from pathlib import Path
+def test_active_turn_scans_its_full_prompt_once_on_enqueue(monkeypatch):
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.stardive import context as memory
 
-    fake_native = SimpleNamespace(
-        apps=lambda: [],
-        dismissible_dialog=lambda *a, **k: None,
-        focus_bound_app=lambda *a, **k: "target_ready",
-        prepare_bound_app=lambda *a, **k: "target_restored",
-        screens=lambda: [],
-        u=SimpleNamespace(),
-    )
-    monkeypatch.setitem(sys.modules, "native", fake_native)
-    bridge_path = Path(__file__).resolve().parents[1] / "clients" / "windows-app" / "bridge.py"
-    spec = importlib.util.spec_from_file_location("stardive_test_bridge_state", bridge_path)
-    bridge = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(bridge)
+    store = ColdMemoryStore()
+    ctx = _LiveContext(store=store)
+    try:
+        turn = ctx.start_turn(user_text="步骤 27", frame=None, cursor_norm=(500, 500))
+        searches = []
+        pattern = memory._SENSITIVE_INTENT_RE
 
-    emitted: list[dict] = []
-    monkeypatch.setattr(bridge, "emit", lambda event_name, **kw: emitted.append({"event": event_name, **kw}))
+        class Capture:
+            def search(self, text):
+                searches.append(text)
+                return pattern.search(text)
 
-    fake_stdin = io.BytesIO()
-    stream = io.BytesIO(
-        b"SDUI "
-        + json.dumps(
-            {
-                "event": "live",
-                "kind": "state",
-                "on": False,
-                "audio_on": False,
-                "task_active": True,
-                "provider": RAIXIS_STARDIVE,
-            }
-        ).encode("utf-8")
-        + b"\n"
-    )
-    task_obj = bridge.Task.__new__(bridge.Task)
-    task_obj.live_id = 7
-    task_obj.provider = "raixis"
-    task_obj.live_ready = True
-    task_obj.awaiting_live = False
-    task_obj.live_error = ""
-    task_obj.startup_lock = threading.Lock()
-    task_obj.cancelled = threading.Event()
-    task_obj.timeline = None
-    task_obj.service = SimpleNamespace(stdout=stream)
-    task_obj.client = SimpleNamespace(stdin=fake_stdin)
-    task_obj.records = []
-    task_obj.record = lambda name: task_obj.records.append(name)
+        with monkeypatch.context() as m:
+            m.setattr(memory, "_SENSITIVE_INTENT_RE", Capture())
+            ctx.queue_turn(turn, "click 11 12", "ok")
+        assert searches.count(turn.user_text) == 1
+        assert "步骤 27" in searches
+    finally:
+        store.close()
 
-    task_obj.read_events()
-    assert fake_stdin.closed is False, "task_active=True must not close client.stdin"
-    assert task_obj.live_ready is True
-    assert "live_audio_paused" in task_obj.records
-    assert any(e.get("kind") == "audio_paused" and e.get("paused") is True for e in emitted)
+
+def test_updated_transcript_on_same_turn_is_rechecked(monkeypatch):
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.stardive import context as memory
+
+    store = ColdMemoryStore()
+    ctx = _LiveContext(store=store)
+    try:
+        turn = ctx.start_turn(user_text="继续", frame=None)
+        original = turn.user_text
+        pattern = memory._SENSITIVE_INTENT_RE
+
+        class LateTranscript:
+            def search(self, text):
+                if text is original:
+                    turn.user_text = original + "\n输入密码"
+                return pattern.search(text)
+
+        monkeypatch.setattr(memory, "_SENSITIVE_INTENT_RE", LateTranscript())
+        ctx.queue_turn(turn, "type fixture-input", "ok")
+        assert turn.user_text != original
+        assert "fixture-input" not in turn.assistant_text
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("sensitive", ["queued", "latest", "goal", "none"])
+@pytest.mark.parametrize("live", [True, False])
+def test_delayed_turn_still_checks_queued_prompt_latest_prompt_and_goal(sensitive, live):
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.stardive.context import ContextManager
+
+    store = ColdMemoryStore()
+    ctx = _LiveContext(store=store) if live else ContextManager(store=store)
+    try:
+        first = ctx.start_turn(user_text="输入密码" if sensitive == "queued" else "先打开", frame=None)
+        ctx.start_turn(user_text="确认 PIN" if sensitive == "latest" else "稍后", frame=None)
+        # Vary the goal independently from the visible latest prompt.
+        ctx._record_goal(3, user_text="verification code" if sensitive == "goal" else "继续")
+        if live:
+            ctx.queue_turn(first, "type fixture-input", "ok")
+        else:
+            ctx.finish_turn(first, "type fixture-input", "ok")
+        assert ("fixture-input" in first.assistant_text) == (sensitive == "none")
+    finally:
+        store.close()

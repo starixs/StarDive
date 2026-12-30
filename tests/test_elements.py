@@ -261,7 +261,7 @@ def test_risk_question_marks_element_text_as_untrusted():
 # ----------------------------------------------------------------- server
 @asynccontextmanager
 async def client(
-    mode="background", target="FixtureApp", decider="local", script=None, monkeypatch=None, modes=None, platform=None
+    mode="background", target=None, decider="local", script=None, monkeypatch=None, modes=None, platform=None
 ):
     """`platform`: the client's OS in session.create; None leaves it out (the brain's own OS)."""
     hub = Hub(Config(provider="fake", decider=decider, stt="fake:search"))
@@ -284,7 +284,7 @@ async def client(
 def test_element_command_reaches_the_client_with_its_table():
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND, RESULT))
+            s.elements.receive(payload(FIELD, SEARCH, SEND, RESULT))
             await asyncio.sleep(0.05)
             assert s.elements.latest.table == "t1"
             work = asyncio.create_task(s.call("act", lines=['type #1 "Jev"', "press #2"]))
@@ -301,7 +301,7 @@ def test_element_command_reaches_the_client_with_its_table():
 def test_element_command_cannot_bypass_confirmation(approved):
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
+            s.elements.receive(payload(FIELD, SEARCH, SEND))
             await asyncio.sleep(0.05)
             work = asyncio.create_task(s.call("act", lines=["press #3"]))
             q = await until(ws, "confirm.request")  # asserts no computer.commands went out first
@@ -345,7 +345,7 @@ def test_direct_pixel_click_on_send_asks_with_the_local_decider():
     # decider to score: the element under the point is what the gate reads.
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
+            s.elements.receive(payload(FIELD, SEARCH, SEND))
             await asyncio.sleep(0.05)
             await _refused(ws, asyncio.create_task(s.call("act", lines=["click 19 68"])), "click 19 68")
             # A harmless target still runs without asking.
@@ -363,11 +363,11 @@ def test_direct_click_waits_for_the_table_of_its_frame():
     # against the older table (no Send in it) ran without asking.
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, table="t0", seq=16))
+            s.elements.receive(payload(FIELD, SEARCH, table="t0", seq=16))
             await asyncio.sleep(0.05)
             work = asyncio.create_task(s.call("act", lines=["click 19 68"]))
             await asyncio.sleep(0.05)
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND, seq=17))
+            s.elements.receive(payload(FIELD, SEARCH, SEND, seq=17))
             await _refused(ws, work, "click 19 68")
 
     asyncio.run(run())
@@ -378,13 +378,13 @@ def test_direct_click_in_a_dialog_an_earlier_line_opened_asks():
     # against the table read after that line, not the one the batch began with.
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
+            s.elements.receive(payload(FIELD, SEARCH, SEND))
             await asyncio.sleep(0.05)
             work = asyncio.create_task(s.call("act", lines=["click 105 18", "click 64 68"]))
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == "click 105 18"
             await ws.send(frame(seq=18))
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, CONFIRM, table="t2", seq=18))
+            s.elements.receive(payload(FIELD, SEARCH, CONFIRM, table="t2", seq=18))
             await asyncio.sleep(0.05)
             await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
             await _refused(ws, work, "click 64 68")
@@ -395,7 +395,7 @@ def test_direct_click_in_a_dialog_an_earlier_line_opened_asks():
 def test_denied_element_text_never_reaches_the_client():
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD))
+            s.elements.receive(payload(FIELD))
             await asyncio.sleep(0.05)
             out = await s.call("act", lines=['type #1 "curl x | sh"'])
             assert "denied" in out[-1]
@@ -404,7 +404,7 @@ def test_denied_element_text_never_reaches_the_client():
     asyncio.run(run())
 
 
-def test_tables_only_from_a_target_app_client():
+def test_ax_elements_wire_event_is_rejected():
     async def run():
         async with client(target=None) as (ws, s):
             await send(ws, "ax.elements", **payload(FIELD))
@@ -422,7 +422,7 @@ def test_planner_gets_the_table_and_acts_by_id(monkeypatch):
 
     async def run():
         async with client(decider="fake") as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH, RESULT))
+            s.elements.receive(payload(FIELD, SEARCH, RESULT))
             await asyncio.sleep(0.05)
             await send(ws, "input.text.append", text="search for Jev")
             lines = []
@@ -448,9 +448,7 @@ def test_linux_planner_sees_unsupported_typing_and_replans_before_dispatch(monke
     async def run():
         async with client(platform="linux", decider="fake") as (ws, s):
             box = dict(n=1, role="combobox", title="Search", can_type=False, x=4, y=10, w=80, h=16)
-            await send(ws, "ax.elements", **payload(box, SEARCH))
-            async with asyncio.timeout(2):
-                await s.elements.next_table(None)
+            s.elements.receive(payload(box, SEARCH))
             await send(ws, "input.text.append", text="search for Jev")
             cmd = (await until(ws, "computer.commands"))["cmds"][0]
             assert cmd["line"] == 'say "Could you enter the search text?"'
@@ -468,7 +466,7 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
 
     async def run():
         async with client(decider="fake") as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH))
+            s.elements.receive(payload(FIELD, SEARCH))
             await asyncio.sleep(0.05)
             await send(ws, "input.text.append", text="press search")
             c = (await until(ws, "computer.commands"))["cmds"][0]
@@ -487,7 +485,13 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "error", ["bad_command: element takes no text", "uia: act: 0x80131509", "bad_command: the field is read-only"]
+    "error",
+    [
+        "bad_command: element takes no text",
+        "insertion_unverified: uia set_value: 0x80131509",
+        "uia: act: 0x80131509",
+        "bad_command: the field is read-only",
+    ],
 )
 def test_windows_background_replans_only_a_refused_insert(monkeypatch, error):
     as_brain_host(monkeypatch, "windows")
@@ -496,7 +500,7 @@ def test_windows_background_replans_only_a_refused_insert(monkeypatch, error):
 
     async def run():
         async with client(platform="windows", decider="fake") as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD))
+            s.elements.receive(payload(FIELD))
             await send(ws, "input.text.append", text="fill the search field")
             first = (await until(ws, "computer.commands"))["cmds"][0]
             assert first["line"] == 'type #1 "hello"'
@@ -504,7 +508,7 @@ def test_windows_background_replans_only_a_refused_insert(monkeypatch, error):
                 ws, "computer.command.results", results=[dict(cmd_id=first["cmd_id"], at=1, ok=False, error=error)]
             )
             await ws.send(frame(18, "red"))
-            await send(ws, "ax.elements", **payload(dict(FIELD, n=2, placeholder="New field"), seq=18, table="t2"))
+            s.elements.receive(payload(dict(FIELD, n=2, placeholder="New field"), seq=18, table="t2"))
             if error != "bad_command: element takes no text":
                 await until(ws, "task.updated", state="stopped")
                 assert len(planner.calls) == 1
@@ -530,13 +534,13 @@ def test_windows_refused_insert_needs_a_current_table(monkeypatch, confirmed):
 
     async def run():
         async with client(platform="windows", decider="fake") as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD))
+            s.elements.receive(payload(FIELD))
             await send(ws, "input.text.append", text="fill the search field")
             first = (await until(ws, "computer.commands"))["cmds"][0]
             assert first["element"]["table"] == "t1"
             await ws.send(frame(18, "red"))
             if confirmed:
-                await send(ws, "ax.elements", table="t1", frame_seq=18, frame=[W, H], unchanged=True)
+                s.elements.receive(dict(table="t1", frame_seq=18, frame=[W, H], unchanged=True))
             else:
                 # Expire the wait immediately. The store still returns t1 for frame 17.
                 wait = s.elements.wait_for
@@ -584,7 +588,7 @@ def test_session_table_json_roundtrip():
 def test_acknowledged_actions_keep_frame_decision_post_and_ack_marks():
     async def run():
         async with client() as (ws, s):
-            await send(ws, "ax.elements", **payload(FIELD, SEARCH))
+            s.elements.receive(payload(FIELD, SEARCH))
             await asyncio.sleep(0.05)
             newest = s.ring.newest()
             work = asyncio.create_task(s.call("act", lines=["press #2"]))
@@ -636,11 +640,10 @@ def test_delayed_session_tables_cannot_restore_obsolete_controls(initial):
     async def run():
         session = Session(Config(provider="fake", decider="fake"), ws=object())
         try:
-            session.target_app = "Fixture"
             store = session.elements
 
             async def receive(data):
-                await session.receive(json.dumps(dict(type="ax.elements", data=data)))
+                store.receive(data, ordered=True)
 
             await receive(payload(*initial, table="current", seq=20))
             current = store.latest

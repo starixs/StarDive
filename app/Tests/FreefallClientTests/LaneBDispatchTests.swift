@@ -321,6 +321,105 @@ import Testing
         #expect(poster.sent == [.mouseMove])
     }
 
+    @Test("Moderate post-move hover highlight passes standard clicks while high-risk and popup hijacks still veto")
+    func moderateHoverHighlightAllowsStandardClickButHighRiskRemainsStrict() async throws {
+        final class HoverPoster: EventPoster {
+            var sent: [OSEvent.Kind] = []
+            var onMove: () -> Void = {}
+            func post(_ event: OSEvent, to target: PostTarget) {
+                sent.append(event.kind)
+                if event.kind == .mouseMove { onMove() }
+            }
+        }
+        func runHover(line: String, hoveredLuma: UInt8, sensitive: Bool,
+                      postMoveTitle: String = "保存") async throws -> (ExecOutcome, [OSEvent.Kind]) {
+            let poster = HoverPoster()
+            let s = session(poster)
+            var currentTitle = "保存"
+            s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: currentTitle)) }
+            let next = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: 1280, height: 800,
+                                     samples: grid(640).samples.map { $0 == 240 ? hoveredLuma : $0 })
+            let area = display
+            poster.onMove = { [weak s] in
+                guard let s else { return }
+                currentTitle = postMoveTitle
+                s.history.record(seq: 2, ts: s.clock.now(), changedRect: [640, 400, 15, 5], grid: next, display: area)
+            }
+            let out = try await send(line, to: s, sensitive: sensitive)
+            return (out, poster.sent)
+        }
+
+        // Standard click with realistic UI hover tint (40 -> 76, delta 36 <= 48) and unchanged AX target succeeds.
+        let (standardHover, standardEvents) = try await runHover(line: "click 640 400", hoveredLuma: 76, sensitive: false)
+        #expect(standardHover.ok)
+        #expect(standardEvents == [.mouseMove, .mouseDown, .mouseUp])
+
+        // Same-process low-contrast target swap (delta 36 <= 48, AX title "保存" -> "取消") vetoes before mouseDown.
+        let (swappedHover, swappedEvents) = try await runHover(
+            line: "click 640 400", hoveredLuma: 76, sensitive: false, postMoveTitle: "取消"
+        )
+        #expect(swappedHover.error == "stale_target")
+        #expect(swappedEvents == [.mouseMove])
+
+        // Sensitive click stays strict (delta 36 > 16) and vetoes before mouseDown.
+        let (sensitiveHover, sensitiveEvents) = try await runHover(line: "click 640 400", hoveredLuma: 76, sensitive: true)
+        #expect(sensitiveHover.error == "stale_target")
+        #expect(sensitiveEvents == [.mouseMove])
+
+        // High-contrast hover hijack (40 -> 140, delta 100 > 48) still vetoes standard clicks.
+        let (hijackHover, hijackEvents) = try await runHover(line: "click 640 400", hoveredLuma: 140, sensitive: false)
+        #expect(hijackHover.error == "stale_target")
+        #expect(hijackEvents == [.mouseMove])
+
+        // Non-hovered drag destination (changed at 640,400 while cursor moved to 900,400) stays strict.
+        let (dropChanged, dropEvents) = try await runHover(line: "drag 900 400 640 400", hoveredLuma: 76, sensitive: false)
+        #expect(dropChanged.error == "stale_target")
+        #expect(dropEvents == [.mouseMove])
+
+        // Closed-curve polyline drag (start == end at 640,400) must NOT relax the drop endpoint.
+        let (closedCurve, closedEvents) = try await runHover(
+            line: "drag 640 400 900 400 640 400", hoveredLuma: 76, sensitive: false
+        )
+        #expect(closedCurve.error == "stale_target")
+        #expect(closedEvents == [.mouseMove])
+
+        // Empty AX snapshots before and after move provide no control identity evidence -> fail closed.
+        let emptyPoster = HoverPoster()
+        let emptySession = session(emptyPoster)
+        emptySession.readClickOutcome = { _ in .empty }
+        let modGrid = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: 1280, height: 800,
+                                    samples: grid(640).samples.map { $0 == 240 ? 76 : $0 })
+        let area = display
+        emptyPoster.onMove = { [weak emptySession] in
+            guard let emptySession else { return }
+            emptySession.history.record(seq: 2, ts: emptySession.clock.now(), changedRect: [640, 400, 15, 5], grid: modGrid, display: area)
+        }
+        let emptyOut = try await send("click 640 400", to: emptySession)
+        #expect(emptyOut.error == "stale_target")
+        #expect(emptyPoster.sent == [.mouseMove])
+
+        // Frame 3 high-contrast hijack arriving DURING the post-hover AX recheck must still veto before mouseDown.
+        let racePoster = HoverPoster()
+        let raceSession = session(racePoster)
+        let hijackGrid = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: 1280, height: 800,
+                                       samples: grid(640).samples.map { $0 == 240 ? 140 : $0 })
+        var axReadCount = 0
+        raceSession.readClickOutcome = { [weak raceSession] _ in
+            axReadCount += 1
+            if axReadCount == 2, let raceSession {
+                raceSession.history.record(seq: 3, ts: raceSession.clock.now(), changedRect: [640, 400, 15, 5], grid: hijackGrid, display: area)
+            }
+            return .resolved(AXTargetSnapshot(role: "AXButton", title: "保存"))
+        }
+        racePoster.onMove = { [weak raceSession] in
+            guard let raceSession else { return }
+            raceSession.history.record(seq: 2, ts: raceSession.clock.now(), changedRect: [640, 400, 15, 5], grid: modGrid, display: area)
+        }
+        let raceOut = try await send("click 640 400", to: raceSession)
+        #expect(raceOut.error == "stale_target")
+        #expect(racePoster.sent == [.mouseMove])
+    }
+
     @Test func sensitiveReturnWithGenericDefaultAndCancelFocusRequiresReview() async throws {
         let poster = RecordingPoster()
         let s = session(poster)
@@ -451,7 +550,6 @@ extension Executor {
     func directoryVetoBeforeEachNativeWrite(_ phase: String) {
         let ex = Executor(mode: .background, poster: RecordingPoster())
         let target = ProcessIdentity(pid: 2111111111, startSec: 2, startUsec: 3)
-        ex.boundTarget = { target }
         ex.targetAlive = { $0 == target }
         ex.frontmostPID = { nil }
         var selected = 0, pressed = 0

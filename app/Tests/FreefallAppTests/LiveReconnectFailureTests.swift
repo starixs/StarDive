@@ -149,7 +149,6 @@ private func doubaoLiveState(enabled: Bool = true) -> AppState {
 @Test func doubaoLocalSpeechNoteFollowsTheLiveChoice() {
     let state = doubaoLiveState(enabled: false)
     state.speechModel = "sensevoice:small"
-    state.captureMode = .screen
     let section = SpeechRecognitionSection(state: state)
     let settings = SettingsView(state: state)
     #expect(section.note.contains(tr("传输音频", "stream")) && settings.captureNote.contains(tr("共享时", "streams")))
@@ -157,9 +156,6 @@ private func doubaoLiveState(enabled: Bool = true) -> AppState {
     #expect(section.note.contains(tr("录音片段", "voice clip")) && !section.note.contains(tr("传输音频", "stream")))
     #expect(settings.captureNote.contains(tr("录音片段", "voice clip")) && !settings.captureNote.contains(tr("共享时", "streams")))
     #expect(settings.cloudSpeechNote.contains(tr("豆包连续语音", "Doubao Live")) && settings.cloudSpeechNote.contains(tr("本机朗读", "On this Mac")))
-    state.captureMode = .app
-    #expect(settings.captureNote.contains(tr("只发送所选应用", "Only that app")))
-    state.captureMode = .screen
     state.model = "ep-other"
     #expect(state.usesDoubaoLive)
     state.model = "doubao-pro-32k"
@@ -212,7 +208,7 @@ private func doubaoLiveState(enabled: Bool = true) -> AppState {
     stopped(reason)
     #expect(!state.live && !state.liveReady && state.liveDetail == nil)
     #expect(state.overlay.model.state == .error)
-    #expect(state.answerIsProblem && state.answer == AppState.localizeLiveError(reason) && state.problemSettingsPane == .models)
+    #expect(state.answerIsProblem && state.answer == reason && state.problemSettingsPane == .models)
 
     state.showAnswer("Keep this reply")
     state.live = true

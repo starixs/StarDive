@@ -75,7 +75,6 @@ struct SettingsView: View {
     @ViewState var keyDraft = KeychainDraft()
     @ViewState var keyAccount = Doubao.key
     @ViewState var keyCheckPhase: KeyCheckPhase = .idle
-    @ViewState var lastOpenSourceProvider: String?
     @ViewState var microphoneList: [AudioInputDevice] = []
     @ViewState var microphonesLoaded = false
     @ViewState var launchAtLogin = false
@@ -92,7 +91,6 @@ struct SettingsView: View {
     @ViewState var updateSpeaker = false
     @ViewState var showSpeakerProfile = false
     @ViewState var hover: Pane?
-    @ViewState var apps: [String] = []
     var selected: Pane { state.settingsPane ?? .general }
 
     var body: some View {
@@ -153,11 +151,9 @@ struct SettingsView: View {
         .tint(P.brand).buttonStyle(SeedSecondaryButton()).toggleStyle(SeedSwitch())
         .ignoresSafeArea()
         .onAppear {
-            if !state.usesRaixis { lastOpenSourceProvider = state.provider }
             syncKeyAccount()
         }
-        .onChange(of: state.provider) { _, newValue in
-            if newValue != RaixisAccount.providerName { lastOpenSourceProvider = newValue }
+        .onChange(of: state.provider) { _, _ in
             syncKeyAccount()
         }
     }
@@ -289,7 +285,6 @@ struct SettingsView: View {
     }
 
     private func providerPickerLabel(_ item: BrainLaunch.Provider) -> String {
-        if item.vendor == "raixis" { return tr("星图锐识（可选）", "Raixis (optional)") }
         if item.vendor == "ark" { return tr("火山方舟", "Volcengine Ark") }
         if item.name == Bailian.name { return tr("千问", "Qwen (China)") }
         if item.name == OpenAICompatible.name { return tr("自定义（OpenAI 兼容）", "Custom (OpenAI-compatible)") }
@@ -354,8 +349,7 @@ struct SettingsView: View {
                     destination(tr("连续语音", "Live voice"), detail, .voice)
                     SeedInsetDivider(leading: 16)
                 }
-                destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy,
-                            dot: state.needsTarget ? P.hold : nil)
+                destination(tr("共享范围", "Sharing scope"), state.sharingScope, .privacy)
                 SeedInsetDivider(leading: 16)
                 destination(tr("系统权限", "Permissions"), tr("查看授权", "Review permissions"), .privacy)
                 SeedInsetDivider(leading: 16)
@@ -375,6 +369,19 @@ struct SettingsView: View {
                 SeedRange(value: $state.speed, ticks: 3).frame(width: 142, height: 28)
                     .accessibilityLabel(tr("执行速度", "Speed"))
                 Text(tr("快速", "Fast")).font(T.caption).foregroundStyle(P.ink3)
+            }
+            if state.showsTaskTokenLimitSetting {
+                PreferenceRow(tr("单次任务上限", "Task token limit")) {
+                    SeedSelect(
+                        tr("单次任务上限", "Task token limit"),
+                        selection: $state.taskTokenLimit,
+                        options: AppState.taskTokenLimitOptions.map { SeedSelectOption($0.tokens, title: $0.title) }
+                    )
+                    .frame(width: 212)
+                    .disabled(!state.canApplyTaskTokenLimitNow)
+                }
+                PreferenceHint(tr("默认无限制（不设固定步数、时长或总 Token 截断，仅在检测到重复死循环时自动暂停）；若需控制单次总消耗，可设累计 Token 上限，达到后保存进度并暂停，说「继续」即可接着执行。",
+                                  "Unlimited by default (no fixed step, time, or total token cap; halts only on stuck loops). Set a total token budget to save progress and pause when reached—say “Continue” to resume."))
             }
         }
         PreferenceGroup(tr("界面语言", "Interface language"), icon: "globe") {
@@ -396,7 +403,7 @@ struct SettingsView: View {
                              tr("按 Esc 清除，点击单个标注可关闭。", "Esc clears all. Click a mark to dismiss."), $state.drawingOn)
             if !RaixisAccount.isRaixisOnly(edition: state.edition) {
                 PreferenceSwitch(tr("让模型看到自己的标注", "Include annotations in captures"),
-                                 tr("单应用共享时自动排除标注。", "Automatically excluded in one-app sharing."),
+                                 tr("开启后标注会随共享屏幕画面发送给模型。", "When enabled, annotations appear in shared screen captures."),
                                  $state.drawingsVisible)
             }
         }
@@ -446,6 +453,16 @@ struct SettingsView: View {
                         .frame(width: 275)
                 }
             }
+            PreferenceGroup(tr("外部工具接入（MCP）", "External tools (MCP)"), icon: "cable.connector") {
+                PreferenceSwitch(
+                    tr("允许本机外部 AI 工具接入", "Allow local external AI tools"),
+                    tr(
+                        "默认关闭。开启后，本机运行的 Claude Code、Cursor、Codex 等工具可通过 MCP 连接当前桌面；外部进程首次调用时仍需在小岛对话确认。",
+                        "Off by default. Lets local tools such as Claude Code, Cursor, or Codex connect via MCP; each external process still asks for dialogue approval on first access."
+                    ),
+                    $state.externalControlEnabled
+                )
+            }
         }
     }
 
@@ -454,7 +471,7 @@ struct SettingsView: View {
             if case .unreachable = state.status { return true }
             return false
         }()
-        if state.edition == .openSource || isUnreachable || state.brainNote != nil {
+        if state.edition == .openSource || isUnreachable || state.brainNote != nil || state.endpointIntegrityNote != nil {
             PreferenceGroup(tr("运行服务", "Desktop service"), icon: "network") {
                 PreferenceRow(tr("连接地址", "Service address")) {
                     if state.edition == .openSource {
@@ -475,6 +492,9 @@ struct SettingsView: View {
                         Button(tr("重试", "Retry")) { state.connect() }
                             .buttonStyle(SeedPrimaryButton())
                     }
+                }
+                if let integrityNote = state.endpointIntegrityNote {
+                    PreferenceHint(integrityNote).textSelection(.enabled)
                 }
                 if let note = state.brainNote { PreferenceHint(note).textSelection(.enabled) }
                 if state.edition == .openSource {
@@ -567,20 +587,6 @@ struct SettingsView: View {
         state.startingLocalService ? nil : state.keyIsSaved(keyAccount)
     }
 
-    private func selectOpenSourceMode() {
-        guard state.usesRaixis else { return }
-        if let saved = lastOpenSourceProvider, saved != RaixisAccount.providerName {
-            selectProvider(saved)
-            return
-        }
-        if let keyed = RaixisAccount.openSourceProviders(edition: state.edition)
-            .first(where: { !$0.keyOptional && ($0.keyAccount.map(state.keyIsSaved) ?? false) }) {
-            selectProvider(keyed.name)
-            return
-        }
-        selectProvider(Doubao.name)
-    }
-
     @ViewBuilder var models: some View {
         if RaixisAccount.isRaixisOnly(edition: state.edition) {
             VStack(alignment: .leading, spacing: 8) {
@@ -588,39 +594,8 @@ struct SettingsView: View {
                 RaixisSignInCard(state: state)
             }
         } else {
-            SeedCard(padding: 12) {
-                PreferenceRow(tr("接入方式", "Connection")) {
-                    SetupSegments(
-                        label: tr("接入方式", "Connection"),
-                        options: [
-                            (false, tr("自有密钥 / 本地模型", "API key / Local model")),
-                            (true, tr("锐识账号（可选）", "Raixis account (optional)")),
-                        ],
-                        selection: Binding(
-                            get: { state.usesRaixis },
-                            set: { useRaixis in
-                                if useRaixis {
-                                    selectProvider(RaixisAccount.providerName)
-                                } else {
-                                    selectOpenSourceMode()
-                                }
-                            }
-                        )
-                    )
-                    .frame(width: 332)
-                    .disabled(state.testRun != nil)
-                    .help(state.testRun == nil ? tr("选择接入方式", "Choose a connection")
-                          : tr("请先停止本机录制，再切换接入方式。", "Stop local recording before switching connections."))
-                }
-            }
-            if state.usesRaixis {
-                VStack(alignment: .leading, spacing: 8) {
-                    PreferenceSectionHeader(title: tr("锐识账号与积分", "Raixis account & credits"), icon: "person.crop.circle")
-                    RaixisSignInCard(state: state)
-                }
-            } else {
-                PreferenceGroup(qwenVoiceModel == nil ? tr("桌面模型", "Desktop model")
-                                                      : tr("桌面与语音模型", "Desktop and voice models"), icon: "square.stack.3d.up") {
+            PreferenceGroup(qwenVoiceModel == nil ? tr("桌面模型", "Desktop model")
+                                                  : tr("桌面与语音模型", "Desktop and voice models"), icon: "square.stack.3d.up") {
                     HStack(spacing: 12) {
                         SeedMark(size: 32)
                         VStack(alignment: .leading, spacing: 4) {
@@ -748,7 +723,6 @@ struct SettingsView: View {
                 if state.edition.supportsChatGPTPlan {
                     PreferenceGroup(tr("订阅账号", "Account"), icon: "person.crop.circle") { ChatGPTPlanRow(state: state) }
                 }
-            }
         }
     }
 

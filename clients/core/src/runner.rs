@@ -3,7 +3,7 @@
 //! ```text
 //! stardive-windows [--fake] [--brain ws://127.0.0.1:8765/v1/session]
 //!                  [--text "..." | --stay SECONDS]
-//!                  [--mode drive|background] [--private NAME] [--seconds N]
+//!                  [--mode drive|background] [--seconds N]
 //! ```
 //!
 //! Drive (foreground) is the default. `--fake` uses the fake backends (fixture
@@ -19,7 +19,7 @@ use crate::disclosure;
 use crate::fakes;
 use crate::owner;
 use crate::pacing::{Decision as PaceDecision, FramePacer, LOCAL_SAMPLE_INTERVAL};
-use crate::privacy::{CaptureScope, TargetBinding, private_display};
+use crate::privacy::CaptureScope;
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
@@ -29,7 +29,6 @@ pub struct Args {
     pub brain: String,
     pub text: Option<String>,
     pub mode: Mode,
-    pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
     /// Accept the recipients the run names without being asked (real runs
@@ -37,7 +36,7 @@ pub struct Args {
     pub yes: bool,
     /// Seconds to hold the session open with no task of its own, so an MCP
     /// `freefall_observe`/`freefall_act` driver (or the app) can use this
-    /// client's captures, element table and input. 0 is the same as omitting --stay.
+    /// client's captures and input. 0 is the same as omitting --stay.
     pub stay: u64,
 }
 
@@ -57,13 +56,17 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 
 /// Only a flag in option position requests help. Values such as `--text -h` stay literal.
 fn parse_options(args: &[String]) -> Result<Option<Args>, String> {
+    parse_options_for(args, true)
+}
+
+fn parse_options_for(args: &[String], supports_background: bool) -> Result<Option<Args>, String> {
+    let usage = if supports_background { USAGE } else { LINUX_USAGE };
     let mut help = false;
     let mut a = Args {
+        fake: false,
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
         mode: Mode::Drive,
-        private: None,
-        fake: false,
         seconds: 30,
         yes: false,
         stay: 0,
@@ -76,28 +79,29 @@ fn parse_options(args: &[String]) -> Result<Option<Args>, String> {
             arg if matches!(arg.split('=').next(), Some("--provider" | "--model")) => {
                 return Err(format!(
                     "Sign in with a Raixis account and select a model on the brain with --provider raixis:MODEL.\n\
-                     Use --brain URL to connect this client to a running brain.\n{USAGE}"
+                     Use --brain URL to connect this client to a running brain.\n{usage}"
                 ));
             }
             "--text" => a.text = Some(value()?),
-            "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is drive or background")?,
-            "--private" => a.private = Some(value()?),
+            "--mode" => {
+                let raw = value()?;
+                let mode = Mode::parse(&raw).ok_or(if supports_background {
+                    "mode is drive or background"
+                } else {
+                    "mode is drive"
+                })?;
+                if !supports_background && mode == Mode::Background {
+                    return Err(LINUX_BACKGROUND_UNSUPPORTED.into());
+                }
+                a.mode = mode;
+            }
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--stay" => a.stay = value()?.parse().map_err(|_| "stay must be a number of seconds")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--help" | "-h" => help = true,
-            other => return Err(format!("unknown argument {other}\n{USAGE}")),
+            other => return Err(format!("unknown argument {other}\n{usage}")),
         }
-    }
-    // session.create limits target_app to 256 Unicode characters.
-    if a.private.as_ref().is_some_and(|name| name.chars().count() > 256) {
-        return Err("--private needs an app name or path of at most 256 characters".into());
-    }
-    // Background acts only on a bound app, and only --private binds one: a full
-    // screen session would answer every acting line with no_target_app (#1155).
-    if a.mode == Mode::Background && a.private.is_none() {
-        return Err("background mode acts on one app: add --private APP, for example --private notepad".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
@@ -110,7 +114,12 @@ fn parse_options(args: &[String]) -> Result<Option<Args>, String> {
     Ok((!help).then_some(a))
 }
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --stay SECONDS] [--mode drive|background] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str =
+    "usage: [--fake] [--brain URL] [--text TEXT | --stay SECONDS] [--mode drive|background] [--seconds N] [--yes]";
+pub const LINUX_USAGE: &str =
+    "usage: [--fake] [--brain URL] [--text TEXT | --stay SECONDS] [--mode drive] [--seconds N] [--yes]";
+pub const LINUX_BACKGROUND_UNSUPPORTED: &str =
+    "background mode is not supported on Linux in single-screen mode; use --mode drive";
 
 /// Print a local help page without starting a service, opening a capture
 /// portal or requesting input permissions. Keep machine-readable runs quiet.
@@ -121,45 +130,56 @@ pub fn local_help(args: &[String], name: &str, platform: &str, extra: Option<&st
 
 /// A help request prints the same local page, after all options have passed validation.
 pub fn parse_cli(args: &[String], name: &str, platform: &str, extra: Option<&str>) -> Result<Option<Args>, String> {
-    let command = parse_options(args)?;
+    let command = parse_options_for(args, platform != "Linux")?;
     if command.is_none() {
         print_local("--help", name, platform, extra);
     }
     Ok(command)
 }
 
+fn format_local_help(name: &str, platform: &str, extra: Option<&str>) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let supports_background = platform != "Linux";
+    let mut out = format!(
+        "StarDive {version}   /   {platform} preview\n\n\
+usage: {name} [--text TEXT | --stay SECONDS] [--brain URL]\n"
+    );
+    if supports_background {
+        out.push_str("       [--mode drive|background]\n");
+    } else {
+        out.push_str("       [--mode drive]\n");
+    }
+    out.push_str("       [--fake] [--seconds N] [--yes]\n");
+    if let Some(line) = extra {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(
+        "\n  drive        Operate the desktop with real input (default). Move the mouse or press Esc twice to stop.\n",
+    );
+    if supports_background {
+        out.push_str("  background   Send input to windows on the selected screen. Press Esc twice to stop.\n");
+    }
+    out.push_str("\n--text runs one task. A positive --stay keeps the session open for MCP.\n");
+    out.push_str("Both share the selected screen only.\n");
+    out.push_str("--fake uses a synthetic desktop. --yes accepts the data recipients.\n");
+    out.push_str("For a connection check, omit --text and --stay (--stay 0 is the default).\n");
+    out.push_str(&format!(
+        "\nTry  {name} --fake --mode drive --text \"find the search field\""
+    ));
+    out
+}
+
 fn print_local(arg: &str, name: &str, platform: &str, extra: Option<&str>) -> bool {
     let version = env!("CARGO_PKG_VERSION");
     match arg {
         "--version" => println!("StarDive {version} ({platform})"),
-        "-h" | "--help" => {
-            println!("StarDive {version}   /   {platform} preview\n");
-            println!("usage: {name} [--text TEXT | --stay SECONDS] [--brain URL]");
-            println!("       [--mode drive|background] [--private NAME]");
-            println!("       [--fake] [--seconds N] [--yes]");
-            if let Some(line) = extra {
-                println!("{line}");
-            }
-            println!(
-                "\n  drive        Operate the desktop with real input (default). Move the mouse or press Esc twice to stop."
-            );
-            println!("  background   Send input to the selected app. Press Esc twice to stop.");
-            println!("\n--text runs one task. A positive --stay keeps the session open for MCP.");
-            println!("Both share the full display by default. Use --private for one app.");
-            println!("--fake uses a synthetic desktop. --yes accepts the data recipients.");
-            println!("For a connection check, omit --text and --stay (--stay 0 is the default).");
-            println!("\nTry  {name} --fake --mode drive --text \"find the search field\"");
-        }
+        "-h" | "--help" => println!("{}", format_local_help(name, platform, extra)),
         _ => return false,
     }
     true
 }
 
-/// The fake app instance `--private` binds to in fake runs.
-pub const FAKE_TARGET: TargetBinding = TargetBinding {
-    pid: 4242,
-    start_time: 1,
-};
 /// Brain errors that refuse the request itself (e.g. missing API key).
 const REFUSED_REQUEST: [&str; 1] = ["missing_key"];
 /// What a connection check prints when there is no task or positive stay.
@@ -218,7 +238,7 @@ pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
         }
     };
     let backends = if a.fake {
-        fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0
+        fakes::backends().0
     } else {
         match real() {
             Ok(b) => b,
@@ -237,11 +257,9 @@ pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
     }))
 }
 
-/// What an OS binary adds to [`run`]: the real Private-mode target and the
-/// user-input monitor (low-level hooks on Windows).
+/// What an OS binary adds to [`run`]: the user-input monitor (low-level hooks
+/// on Windows), consent gate, and owner token.
 pub struct RunHooks {
-    /// The app instance `--private NAME` binds to.
-    pub target: TargetBinding,
     /// User input from the OS monitor. The session owns it and polls it
     /// between brain messages and before every command (Esc twice stops
     /// everything, other input takes over).
@@ -256,11 +274,9 @@ pub struct RunHooks {
 }
 
 impl RunHooks {
-    /// The hooks of a `--fake` run: the fake target, no user input, no
-    /// consent step.
+    /// The hooks of a `--fake` run: no user input, no consent step.
     pub fn fake() -> Self {
         RunHooks {
-            target: FAKE_TARGET,
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
@@ -312,36 +328,22 @@ pub fn run_with_output(
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
-    let desktop = verified
-        && !a.fake
-        && a.text.is_some()
-        && client_name.starts_with("stardive-windows/")
-        && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1");
     cfg.mode = a.mode;
-    if a.mode == Mode::Background
-        && a.private.is_none()
-        && (!verified || a.fake || cfg.platform.as_deref() != Some("windows") || !a.yes || a.text.is_none())
-    {
-        return Err("control requires an authorized desktop session".into());
+    if a.mode == Mode::Background && !a.connection_check() {
+        if a.fake {
+            return Err("background mode is not supported with --fake; use --mode drive".into());
+        }
+        if cfg.platform.as_deref() != Some("windows") {
+            return Err("background mode is only supported on Windows".into());
+        }
+        if !verified {
+            return Err(
+                "background mode requires an owner-verified brain (let stardive-windows launch the bundled brain, or set both FREEFALL_OWNER_TOKEN and FREEFALL_OWNER_BRAIN)"
+                    .into(),
+            );
+        }
     }
-    if let Some(name) = &a.private {
-        // Select once. Capture still checks the bound instance on every frame.
-        let display = if cfg.platform.as_deref() == Some("windows") {
-            match backends.capture.displays().as_slice() {
-                [] => return Err("no display".into()),
-                [only] => only.id,
-                displays => private_display(hooks.target, displays, &backends.capture.windows())
-                    .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
-            }
-        } else {
-            1
-        };
-        cfg.scope = CaptureScope::Private {
-            display,
-            binding: hooks.target,
-            name: name.clone(),
-        };
-    } else if let Some(display) = backends.capture.selected_display() {
+    if let Some(display) = backends.capture.selected_display() {
         cfg.scope = CaptureScope::FullScreen { display };
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
@@ -373,9 +375,6 @@ pub fn run_with_output(
         return Ok(());
     }
     let ready = ready_to_share(&mut c, hooks.consent.as_mut(), &created, &a.brain, &mut output)?;
-    if desktop {
-        println!("SD verified");
-    }
     let sent = ready
         && c.capture_once().map_err(|e| {
             if a.text.is_some() {
@@ -385,9 +384,6 @@ pub fn run_with_output(
             }
         })?;
     if !ready || c.sharing_stopped()? {
-        if desktop {
-            println!("SD terminal escape");
-        }
         output("stopped: Esc pressed twice".into());
         return Ok(());
     }
@@ -395,9 +391,6 @@ pub fn run_with_output(
         output(line);
     }
     if !sent {
-        if desktop {
-            return Err("desktop capture refused".into());
-        }
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
@@ -411,216 +404,16 @@ pub fn run_with_output(
             let start = Instant::now();
             stay_connected(&mut c, Duration::from_secs(a.stay), || start.elapsed())
         }
-        Some(text) if desktop && std::env::var("STARDIVE_LIVE").as_deref() == Ok("1") => {
-            c.start_seed_live(text)?;
-            let start = Instant::now();
-            let live_max = live_max_duration();
-            let mut last = start;
-            let mut pacer = FramePacer::default();
-            pacer.note_sent(start, c.last_frame_captured_at());
-            let mut action_armed_at: Option<Instant> = None;
-            let mut last_sample = start;
-            while live_max.is_none_or(|limit| start.elapsed() < limit) {
-                c.poll_user()?;
-                if c.stopped() {
-                    break;
-                }
-                let now = Instant::now();
-                let mut timeout = if c.has_pending_inspect() {
-                    Duration::ZERO
-                } else {
-                    LOCAL_SAMPLE_INTERVAL
-                        .saturating_sub(now.saturating_duration_since(last_sample))
-                        .min(Duration::from_millis(33))
-                };
-                if let Some(due) = pacer.next_due_in(now) {
-                    timeout = timeout.min(due);
-                }
-                let count = c.results_total();
-                let ev = c.pump(timeout)?;
-                if c.stopped() {
-                    break;
-                }
-                let now = Instant::now();
-                let mut flush_now = false;
-                if let Some(posted) = c.take_action_posted_at() {
-                    action_armed_at = Some(posted);
-                    if pacer.note_boundary(Some(posted), true) {
-                        flush_now = true;
-                    }
-                } else if count != c.results_total() {
-                    // Non-mutating result or fallback boundary
-                    let posted = now;
-                    action_armed_at = Some(posted);
-                    if pacer.note_boundary(Some(posted), true) {
-                        flush_now = true;
-                    }
-                }
-                if is_user_turn_boundary(ev.as_ref()) && pacer.note_boundary(None, false) {
-                    flush_now = true;
-                }
-
-                if let Some(max_edge) = c.take_pending_inspect() {
-                    pacer.note_attempt(now);
-                    let sent = c.capture_inspect(max_edge)?;
-                    if c.stopped() {
-                        break;
-                    }
-                    if c.capture_blocked() {
-                        return Err("desktop capture refused".into());
-                    }
-                    if sent {
-                        if !c.last_inspect_was_roi() {
-                            let done = Instant::now();
-                            pacer.note_sent(done, c.last_frame_captured_at());
-                            if !pacer.has_action_boundary() {
-                                action_armed_at = None;
-                            }
-                            last = done;
-                            last_sample = done;
-                        }
-                        continue;
-                    }
-                }
-
-                if flush_now {
-                    pacer.note_attempt(now);
-                    let sent = c.capture_once()?;
-                    if c.stopped() {
-                        break;
-                    }
-                    if !sent {
-                        return Err("desktop capture refused".into());
-                    }
-                    let done = Instant::now();
-                    pacer.note_sent(done, c.last_frame_captured_at());
-                    if !pacer.has_action_boundary() {
-                        action_armed_at = None;
-                    }
-                    last = done;
-                    last_sample = done;
-                    continue;
-                }
-
-                if now.saturating_duration_since(last_sample) >= LOCAL_SAMPLE_INTERVAL
-                    || pacer.next_due_in(now).is_some_and(|d| d.is_zero())
-                    || action_armed_at.is_some()
-                {
-                    last_sample = now;
-                    match c
-                        .sample_for_pacing()
-                        .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?
-                    {
-                        SampleResult::Unsupported => {
-                            if count != c.results_total() || last.elapsed() >= Duration::from_millis(300) {
-                                let sent = c.capture_once()?;
-                                if c.stopped() {
-                                    break;
-                                }
-                                if !sent {
-                                    return Err("desktop capture refused".into());
-                                }
-                                last = Instant::now();
-                            }
-                        }
-                        SampleResult::Sampled {
-                            changed, captured_at, ..
-                        } => {
-                            if pacer.on_sample(changed, now, captured_at, false) == PaceDecision::SendNow {
-                                pacer.note_attempt(now);
-                                let sent = c.capture_once()?;
-                                if c.stopped() {
-                                    break;
-                                }
-                                if !sent {
-                                    return Err("desktop capture refused".into());
-                                }
-                                let done = Instant::now();
-                                pacer.note_sent(done, c.last_frame_captured_at());
-                                if !pacer.has_action_boundary() {
-                                    action_armed_at = None;
-                                }
-                                last = done;
-                            }
-                        }
-                        SampleResult::Idle { captured_at } => {
-                            // If a real action posted >= 80 ms ago and WGC saw
-                            // zero new frames, treat the screen as confirmed
-                            // unchanged and flush one post-action frame now.
-                            let confirmed_idle = action_armed_at
-                                .filter(|&posted| now.saturating_duration_since(posted) >= ACTION_IDLE_CONFIRM)
-                                .map(|_| now);
-                            let decision = pacer.on_idle(now, confirmed_idle.or(captured_at));
-                            if decision == PaceDecision::SendNow {
-                                pacer.note_attempt(now);
-                                let prev_cap = c.last_frame_captured_at();
-                                let sent = if confirmed_idle.is_some() {
-                                    c.capture_idle_confirm()?
-                                } else {
-                                    c.capture_once()?
-                                };
-                                if c.stopped() {
-                                    break;
-                                }
-                                if !sent {
-                                    return Err("desktop capture refused".into());
-                                }
-                                let done = Instant::now();
-                                let sent_cap = c.last_frame_captured_at();
-                                pacer.note_sent(done, sent_cap);
-                                if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
-                                    action_armed_at = None;
-                                }
-                                last = done;
-                            }
-                        }
-                    }
-                }
-            }
-            if !c.stopped() && live_max.is_some_and(|limit| start.elapsed() >= limit) {
-                println!("SD live_limit");
-            }
-            c.stop_seed_live()
-        }
         Some(text) => {
-            let live_provider = if desktop {
-                std::env::var("STARDIVE_TEXT_LIVE_PROVIDER")
-                    .ok()
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-            } else {
-                None
-            };
-            c.send_text_with_live_provider(text, live_provider.as_deref())?;
+            c.send_text_with_live_provider(text, None)?;
             let start = Instant::now();
             let budget = Duration::from_secs(a.seconds);
-            let live_text = live_provider.is_some();
-            wait_for_task_with_live(&mut c, text, live_text, budget, || start.elapsed())
+            wait_for_task_with_live(&mut c, text, false, budget, || start.elapsed())
         }
     };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
-    if desktop {
-        // Separate from all free-form diagnostic, model and service strings.
-        for result in &c.results {
-            println!("SD {}", if result.ok { "accepted" } else { "refused" });
-        }
-        let state = if c.stopped() {
-            "escape"
-        } else if c.capture_blocked() {
-            "capture"
-        } else {
-            match outcome.as_ref() {
-                Ok(()) => "done",
-                Err(e) if e.starts_with("timed out before") => "timeout",
-                Err(e) if e.ends_with("(capture refresh, task text already sent)") => "capture",
-                Err(e) if e == "task stopped" => "task_stopped",
-                Err(_) => "connection",
-            }
-        };
-        println!("SD terminal {state}");
-    }
     for r in &c.results {
         output(format!(
             "{} ok={} {}",
@@ -696,6 +489,22 @@ const ACTION_IDLE_CONFIRM: Duration = Duration::from_millis(80);
 /// cooled-down frame change should flush immediately.
 fn is_user_turn_boundary(event: Option<&BrainEvent>) -> bool {
     matches!(event, Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Listening" | "Thinking"))
+}
+
+fn is_verification_end_event(event: Option<&BrainEvent>) -> bool {
+    matches!(
+        event,
+        Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Idle" | "Paused")
+    ) || matches!(
+        event,
+        Some(BrainEvent::TaskUpdated(t))
+            if matches!(t.state.as_str(), "done" | "stopped" | "failed" | "cancelled")
+    ) || matches!(event, Some(BrainEvent::Error(_)))
+        || matches!(
+            event,
+            Some(BrainEvent::LiveTranscript(t))
+                if t.role == crate::protocol::brain::Speaker::Agent && t.is_final == Some(true)
+        )
 }
 
 // Let the window paint after posted input, then check again for delayed UI.
@@ -909,7 +718,7 @@ fn wait_for_task_with_live<T: Transport>(
         let mut flush_now = false;
         if let Some(posted) = c.take_action_posted_at() {
             action_armed_at = Some(posted);
-            if pacing_supported == Some(true) && pacer.note_boundary(Some(posted), true) {
+            if pacing_supported == Some(true) && pacer.note_boundary_with_verification(Some(posted), true, true) {
                 flush_now = true;
             }
         }
@@ -917,12 +726,7 @@ fn wait_for_task_with_live<T: Transport>(
         let recent_start = c.results.len() - added_results;
         if observe_input
             && c.results[recent_start..].iter().any(|result| {
-                (result.ok
-                    && result
-                        .observed
-                        .as_ref()
-                        .and_then(|v| v["via"].as_str())
-                        .is_some_and(|via| via != "noop"))
+                (result.ok && result.observed["via"].as_str().is_some_and(|via| via != "noop"))
                     || (!result.ok
                         && result
                             .error
@@ -941,6 +745,9 @@ fn wait_for_task_with_live<T: Transport>(
         if pacing_supported == Some(true) && is_user_turn_boundary(event.as_ref()) && pacer.note_boundary(None, false) {
             flush_now = true;
         }
+        if is_verification_end_event(event.as_ref()) {
+            pacer.end_verification();
+        }
 
         if let Some(max_edge) = c.take_pending_inspect() {
             pacer.note_attempt(wall_now);
@@ -949,9 +756,6 @@ fn wait_for_task_with_live<T: Transport>(
                 .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
             if c.stopped() {
                 return Ok(());
-            }
-            if c.capture_blocked() {
-                return Err("desktop capture refused".into());
             }
             if sent {
                 if !c.last_inspect_was_roi() {
@@ -977,20 +781,20 @@ fn wait_for_task_with_live<T: Transport>(
             last_sample = wall_now;
             if flush_now {
                 pacer.note_attempt(wall_now);
-                c.capture_once()
+                let sent = c
+                    .capture_once()
                     .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
                 if c.stopped() {
                     return Ok(());
                 }
-                if c.capture_blocked() {
-                    return Err("desktop capture refused".into());
+                if sent {
+                    let done = Instant::now();
+                    pacer.note_sent(done, c.last_frame_captured_at());
+                    if !pacer.has_action_boundary() {
+                        action_armed_at = None;
+                    }
+                    last_frame = elapsed();
                 }
-                let done = Instant::now();
-                pacer.note_sent(done, c.last_frame_captured_at());
-                if !pacer.has_action_boundary() {
-                    action_armed_at = None;
-                }
-                last_frame = elapsed();
                 continue;
             }
             match c
@@ -1006,20 +810,20 @@ fn wait_for_task_with_live<T: Transport>(
                     pacing_supported = Some(true);
                     if pacer.on_sample(changed, wall_now, captured_at, false) == PaceDecision::SendNow {
                         pacer.note_attempt(wall_now);
-                        c.capture_once()
+                        let sent = c
+                            .capture_once()
                             .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
                         if c.stopped() {
                             return Ok(());
                         }
-                        if c.capture_blocked() {
-                            return Err("desktop capture refused".into());
+                        if sent {
+                            let done = Instant::now();
+                            pacer.note_sent_changed(done, c.last_frame_captured_at(), changed.then_some(done));
+                            if !pacer.has_action_boundary() {
+                                action_armed_at = None;
+                            }
+                            last_frame = elapsed();
                         }
-                        let done = Instant::now();
-                        pacer.note_sent(done, c.last_frame_captured_at());
-                        if !pacer.has_action_boundary() {
-                            action_armed_at = None;
-                        }
-                        last_frame = elapsed();
                     }
                     continue;
                 }
@@ -1036,20 +840,19 @@ fn wait_for_task_with_live<T: Transport>(
                         } else {
                             c.capture_once()
                         };
-                        res.map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
+                        let sent = res.map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
                         if c.stopped() {
                             return Ok(());
                         }
-                        if c.capture_blocked() {
-                            return Err("desktop capture refused".into());
+                        if sent {
+                            let done = Instant::now();
+                            let sent_cap = c.last_frame_captured_at();
+                            pacer.note_sent(done, sent_cap);
+                            if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
+                                action_armed_at = None;
+                            }
+                            last_frame = elapsed();
                         }
-                        let done = Instant::now();
-                        let sent_cap = c.last_frame_captured_at();
-                        pacer.note_sent(done, sent_cap);
-                        if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
-                            action_armed_at = None;
-                        }
-                        last_frame = elapsed();
                     }
                     continue;
                 }
@@ -1064,9 +867,6 @@ fn wait_for_task_with_live<T: Transport>(
                 .map_err(|e| format!("{e} (capture refresh, task text already sent)"))?;
             if c.stopped() {
                 return Ok(());
-            }
-            if c.capture_blocked() {
-                return Err("desktop capture refused".into());
             }
             last_frame = elapsed();
         }
@@ -1145,7 +945,7 @@ mod tests {
         let created = serde_json::from_value(serde_json::json!({"session":"s", "brain":"fixture"})).unwrap();
         for (prompt, yes) in [(true, false), (false, true), (false, false)] {
             let (wire, mut peer) = mem_pair();
-            let (backends, handles) = fakes::backends(Some(FAKE_TARGET));
+            let (backends, handles) = fakes::backends();
             let mut client = Client::new(ClientConfig::new("fixture"), wire, backends);
             let mut gate = (prompt || yes).then(|| consent::Gate::new(None, yes, Box::new(|_| Some("yes".into()))));
             let mut events = vec![];
@@ -1227,7 +1027,7 @@ mod tests {
             });
             let mut cfg = ClientConfig::new("test");
             cfg.owner_token = Some(token.clone());
-            let mut c = Client::new(cfg, transport, fakes::backends(None).0);
+            let mut c = Client::new(cfg, transport, fakes::backends().0);
             let result = c.start(Duration::from_secs(5)).map(|_| ());
             brain_side.join().unwrap();
             result
@@ -1280,10 +1080,10 @@ mod tests {
             }
             sent
         });
-        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let (backends, h) = fakes::backends();
         let mut cfg = ClientConfig::new("test");
         cfg.owner_token = Some(token);
-        cfg.mode = Mode::Background;
+        cfg.mode = Mode::Drive;
         cfg.confirm = crate::safety::ConfirmPolicy::Approve;
         let mut c = Client::new(cfg, transport, backends);
         let created = c.start(Duration::from_secs(5)).unwrap();
@@ -1395,41 +1195,6 @@ mod tests {
     }
 
     #[test]
-    fn linux_background_reports_an_empty_first_table_after_filtering() {
-        // Freefall #2418: a GTK 4 button at (0, 0) mapped into a frame starting at
-        // (47, 19). The tree contains a button, but its centre is off frame.
-        let outside = [-47, -19, 65, 44];
-        let linux = "stardive-linux/0.0.2";
-        for (client, mode, rect, warn) in [
-            (linux, "background", outside, true),
-            (linux, "background", [16, 401, 65, 44], false),
-            (linux, "drive", outside, false),
-            ("stardive-windows/0.0.2", "background", outside, false),
-        ] {
-            let (url, brain) = stub_brain(anthropic_brain());
-            let mut args = parse_args(&s(&["--mode", mode, "--private", "Fixture"])).unwrap();
-            args.brain = url;
-            args.text = Some("test".into());
-            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
-            h.tree.borrow_mut().push(crate::privacy::AxNode {
-                owner: Some(FAKE_TARGET),
-                role: "button".into(),
-                enabled: true,
-                rect,
-                ..Default::default()
-            });
-            let lines = run(client, &args, backends).unwrap();
-            let got = brain.join().unwrap();
-            assert!(got.frames > 0);
-            assert!(got.kinds.iter().any(|k| k == "ax.elements"));
-            assert!(got.kinds.iter().any(|k| k == "input.text.append"));
-            let warning = "capture: first frame has no usable accessibility elements";
-            assert_eq!(lines.iter().any(|l| l.starts_with(warning)), warn, "{lines:?}");
-            assert!(!lines.iter().any(|l| l.contains("sent no frame")));
-        }
-    }
-
-    #[test]
     fn a_bare_launch_connects_and_sends_no_frame() {
         // The Linux menu entry runs `freefall` with no arguments: it used to
         // send one full-screen frame before looking at --text.
@@ -1438,7 +1203,7 @@ mod tests {
         let path = consent_file("bare");
         let (hooks, asked) = real_hooks(&path, &[]);
         let mut out = Vec::new();
-        run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l)).unwrap();
+        run_with_output("test", &a, fakes::backends().0, hooks, |l| out.push(l)).unwrap();
         let got = brain.join().unwrap();
         assert_eq!(got.frames, 0, "{out:?}");
         assert_eq!(got.kinds, [crate::protocol::ev::SESSION_CREATE]);
@@ -1457,7 +1222,7 @@ mod tests {
         // No one answers (no terminal): no frame, no request.
         let (url, brain) = stub_brain(anthropic_brain());
         let (hooks, asked) = real_hooks(&path, &[None]);
-        let err = run_with_output("test", &args(&url), fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+        let err = run_with_output("test", &args(&url), fakes::backends().0, hooks, |_| {}).unwrap_err();
         let got = brain.join().unwrap();
         assert!(err.starts_with("no screen sent"), "{err}");
         assert_eq!(got.frames, 0);
@@ -1469,7 +1234,7 @@ mod tests {
         let (url, brain) = stub_brain(anthropic_brain());
         let (hooks, _) = real_hooks(&path, &[Some("\n")]);
         let mut out = Vec::new();
-        run_with_output("test", &args(&url), fakes::backends(None).0, hooks, |l| out.push(l)).unwrap();
+        run_with_output("test", &args(&url), fakes::backends().0, hooks, |l| out.push(l)).unwrap();
         let got = brain.join().unwrap();
         assert!(got.frames >= 1, "{out:?}");
         assert!(out.contains(&"consent: accepted for Anthropic".to_string()), "{out:?}");
@@ -1477,7 +1242,7 @@ mod tests {
         // The same recipients on the next run: no question.
         let (url, brain) = stub_brain(anthropic_brain());
         let (hooks, asked) = real_hooks(&path, &[]);
-        run_with_output("test", &args(&url), fakes::backends(None).0, hooks, |_| {}).unwrap();
+        run_with_output("test", &args(&url), fakes::backends().0, hooks, |_| {}).unwrap();
         assert!(brain.join().unwrap().frames >= 1);
         assert!(asked.borrow().is_empty());
 
@@ -1486,26 +1251,11 @@ mod tests {
         more["decider"] = "openai:gpt-6-luna".into();
         let (url, brain) = stub_brain(more);
         let (hooks, asked) = real_hooks(&path, &[Some("n\n")]);
-        let err = run_with_output("test", &args(&url), fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+        let err = run_with_output("test", &args(&url), fakes::backends().0, hooks, |_| {}).unwrap_err();
         assert_eq!(err, "no screen sent: you did not accept");
         assert_eq!(brain.join().unwrap().frames, 0);
         assert!(asked.borrow()[0].contains("OpenAI is new"), "{:?}", asked.borrow());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn private_target_must_fit_the_session_create_limit() {
-        let path = |n| format!(r"C:\{}\App.exe", "界".repeat(n));
-        let (limit, over) = (path(245), path(246));
-        assert_eq!(limit.chars().count(), 256);
-        for mode in ["background", "drive"] {
-            let parse = |name| parse_args(&s(&["--mode", mode, "--private", name]));
-            assert_eq!(parse(&limit).unwrap().private, Some(limit.clone()));
-            assert_eq!(
-                parse(&over).unwrap_err(),
-                "--private needs an app name or path of at most 256 characters"
-            );
-        }
     }
 
     #[test]
@@ -1519,9 +1269,8 @@ mod tests {
                 assert!(err.contains("--brain URL"));
                 assert!(err.contains(USAGE));
                 assert!(!err.contains("sample-value"));
-                let a = parse_args(&s(&["--text", &arg, "--private", &arg])).unwrap();
+                let a = parse_args(&s(&["--text", &arg])).unwrap();
                 assert_eq!(a.text.as_deref(), Some(arg.as_str()));
-                assert_eq!(a.private.as_deref(), Some(arg.as_str()));
             }
         }
     }
@@ -1552,7 +1301,7 @@ mod tests {
         ];
         for (client, code, message) in cases {
             let (transport, mut brain) = mem_pair();
-            let mut c = Client::new(ClientConfig::new(client), transport, fakes::backends(None).0);
+            let mut c = Client::new(ClientConfig::new(client), transport, fakes::backends().0);
             let created = json!({"session": "s_1", "brain": "test"});
             brain
                 .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
@@ -1577,7 +1326,7 @@ mod tests {
         ] {
             let (url, brain) = stub_brain(anthropic_brain());
             let args = parse_args(&s(&["--brain", &url, option, value])).unwrap();
-            let mut backends = fakes::backends(None).0;
+            let mut backends = fakes::backends().0;
             let mut capture = fakes::FakeCapture::new();
             capture.display.id = 2; // Display 1 is unavailable.
             backends.capture = Box::new(capture);
@@ -1595,7 +1344,7 @@ mod tests {
 
         for stay in [false, true] {
             let (transport, mut brain) = mem_pair();
-            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends().0);
             assert!(c.capture_once().unwrap());
             c.cfg.scope = CaptureScope::FullScreen { display: 2 };
             brain.send_binary(Vec::new()).unwrap(); // Let the first read reach the refresh check.
@@ -1658,7 +1407,7 @@ mod tests {
         ] {
             let now = Rc::new(Cell::new(Duration::ZERO));
             let frames = RefCell::new(Vec::new());
-            let input = json!({"cmds": [{"cmd_id":"c1", "frame_seq":1, "line":"click 10 10", "mode":"background"}]});
+            let input = json!({"cmds": [{"cmd_id":"c1", "frame_seq":1, "line":"click 10 10", "mode":"drive"}]});
             let mut events = VecDeque::from([(ms(0), encode(ev::COMMANDS, None, 0.0, 1, &input))]);
             for &at in reports {
                 events.push_back((
@@ -1675,13 +1424,9 @@ mod tests {
             };
             let mut cfg = ClientConfig::new("stardive-windows/fixture");
             cfg.owner_token = Some("fixture".into());
-            cfg.mode = Mode::Background;
-            cfg.scope = CaptureScope::Private {
-                display: 1,
-                binding: FAKE_TARGET,
-                name: "Fixture".into(),
-            };
-            let mut c = Client::new(cfg, wire, fakes::backends(Some(FAKE_TARGET)).0);
+            cfg.mode = Mode::Drive;
+            cfg.scope = CaptureScope::FullScreen { display: 1 };
+            let mut c = Client::new(cfg, wire, fakes::backends().0);
             assert!(c.capture_once().unwrap());
             if stop {
                 let clock = Rc::clone(&now);
@@ -1733,7 +1478,7 @@ mod tests {
         use serde_json::json;
 
         let (client_t, mut brain_t) = mem_pair();
-        let (backends, h) = fakes::backends(None);
+        let (backends, h) = fakes::backends();
         let cfg = ClientConfig::new("stardive-windows/0.2");
         let mut c = Client::new(cfg, client_t, backends);
         let created = json!({"session": "s_1", "brain": "test/0.1"});
@@ -1844,7 +1589,7 @@ mod tests {
         use serde_json::json;
 
         let (transport, mut brain) = mem_pair();
-        let (backends, _) = fakes::backends(Some(FAKE_TARGET));
+        let (backends, _) = fakes::backends();
         let mut cfg = ClientConfig::new("test");
         cfg.mode = Mode::Drive;
         let mut c = Client::new(cfg, transport, backends);
@@ -1887,13 +1632,8 @@ mod tests {
 
         let check = |states: &[&str], seconds, expected, frames| {
             let (transport, mut brain) = mem_pair();
-            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
-            let mut cfg = ClientConfig::new("test");
-            cfg.scope = CaptureScope::Private {
-                display: 1,
-                binding: FAKE_TARGET,
-                name: "Fixture".into(),
-            };
+            let (backends, h) = fakes::backends();
+            let cfg = ClientConfig::new("test");
             let mut c = Client::new(cfg, transport, backends);
             let created = json!({"session": "s_1", "brain": "test"});
             brain
@@ -1913,7 +1653,6 @@ mod tests {
             let outcome = wait_for_task(&mut c, "test", budget, || clock.next().unwrap_or(budget));
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
-            assert_eq!(h.ax_reads.borrow().len(), frames as usize);
         };
         check(&["done"], u64::MAX, Ok(()), 1);
         check(&["stopped"], 2, Err("task stopped".into()), 1);
@@ -1930,7 +1669,7 @@ mod tests {
     }
 
     #[test]
-    fn stay_checks_the_budget_again_before_refreshing_a_private_frame() {
+    fn stay_checks_the_budget_again_before_refreshing_a_frame() {
         use crate::transport::{Incoming, mem_pair};
 
         // A single read advances the synthetic clock through the refresh boundary.
@@ -1939,13 +1678,8 @@ mod tests {
             [(2000, 900, 1000, 2), (1000, 900, 1000, 1), (1000, 901, 1001, 1)]
         {
             let (transport, mut brain) = mem_pair();
-            let (backends, h) = fakes::backends(Some(FAKE_TARGET));
-            let mut cfg = ClientConfig::new("test");
-            cfg.scope = CaptureScope::Private {
-                display: 1,
-                binding: FAKE_TARGET,
-                name: "Fixture".into(),
-            };
+            let (backends, h) = fakes::backends();
+            let cfg = ClientConfig::new("test");
             let mut c = Client::new(cfg, transport, backends);
             assert!(c.capture_once().unwrap());
             brain.send_binary(Vec::new()).unwrap();
@@ -1960,7 +1694,6 @@ mod tests {
                 }
             }
             assert_eq!(*h.grabs.borrow(), expected, "after {after_ms} ms of {budget_ms} ms");
-            assert_eq!(h.ax_reads.borrow().len(), expected as usize);
             assert_eq!(frames, expected);
         }
     }
@@ -1972,13 +1705,8 @@ mod tests {
         use serde_json::json;
 
         let (transport, mut brain) = mem_pair();
-        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
-        let mut cfg = ClientConfig::new("test");
-        cfg.scope = CaptureScope::Private {
-            display: 1,
-            binding: FAKE_TARGET,
-            name: "Fixture".into(),
-        };
+        let (backends, h) = fakes::backends();
+        let cfg = ClientConfig::new("test");
         let mut c = Client::new(cfg, transport, backends);
         let created = json!({"session": "s_1", "brain": "test"});
         brain
@@ -2039,11 +1767,10 @@ mod tests {
         for help in ["-h", "--help"] {
             assert_eq!(parse_cli(&s(&["--fake", help]), "test", "Windows", None), Ok(None));
             assert_eq!(parse_options(&s(&[help, "--stay", "60"])), Ok(None));
-            let a = parse_args(&s(&["--text", help, "--private", help])).unwrap();
+            let a = parse_args(&s(&["--text", help])).unwrap();
             assert_eq!(a.text.as_deref(), Some(help));
-            assert_eq!(a.private.as_deref(), Some(help));
             assert!(parse_options(&s(&[help, "--bogus"])).is_err());
-            assert!(parse_options(&s(&[help, "--mode", "background"])).is_err());
+            assert!(parse_options(&s(&[help, "--mode", "bogus"])).is_err());
         }
         assert!(parse_options(&s(&["--fake", "--version"])).is_err());
     }
@@ -2057,24 +1784,99 @@ mod tests {
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
         assert_eq!(parse_args(&s(&["--mode", "drive"])).unwrap().mode, Mode::Drive);
-        assert!(
-            parse_args(&s(&["--mode", "background"]))
-                .unwrap_err()
-                .contains("--private"),
-            "full screen binds no app, so background could never act"
+        assert_eq!(
+            parse_args(&s(&["--mode", "background"])).unwrap().mode,
+            Mode::Background
         );
+        assert!(parse_args(&s(&["--private", "FixtureApp"])).is_err());
         for mode in ["dry-run", "guide"] {
             assert!(parse_args(&s(&["--mode", mode])).is_err(), "{mode} was removed");
         }
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn linux_help_omits_background_mode_while_windows_keeps_it() {
+        let linux_help = format_local_help("stardive-linux", "Linux", None);
+        assert!(linux_help.contains("[--mode drive]"));
+        assert!(!linux_help.contains("drive|background"));
+        assert!(!linux_help.contains("  background"));
+
+        let win_help = format_local_help("stardive-windows", "Windows", None);
+        assert!(win_help.contains("[--mode drive|background]"));
+        assert!(win_help.contains("  background"));
+
+        // Linux parse_cli rejects unknown modes without advertising background,
+        // uses LINUX_USAGE on unknown flags, and rejects `--mode background --help`.
         assert_eq!(
-            parse_args(&s(&["--mode", "background", "--private", "FixtureApp"]))
-                .unwrap()
-                .private
+            parse_cli(&s(&["--mode", "foo"]), "stardive-linux", "Linux", None)
+                .err()
                 .as_deref(),
-            Some("FixtureApp")
+            Some("mode is drive")
         );
+        let bad_flag = parse_cli(&s(&["--bogus"]), "stardive-linux", "Linux", None).unwrap_err();
+        assert!(bad_flag.contains(LINUX_USAGE) && !bad_flag.contains("drive|background"));
+        assert_eq!(
+            parse_cli(&s(&["--mode", "background", "--help"]), "stardive-linux", "Linux", None)
+                .err()
+                .as_deref(),
+            Some(LINUX_BACKGROUND_UNSUPPORTED)
+        );
+        // Unverified non-fake Windows background run fails cleanly with both owner env vars named.
+        let unverified = parse_args(&s(&[
+            "--mode",
+            "background",
+            "--text",
+            "click ok",
+            "--brain",
+            "ws://127.0.0.1:1/v1/session",
+        ]))
+        .unwrap();
+        let err = run_with_output(
+            "stardive-windows/0.0.29",
+            &unverified,
+            crate::fakes::backends().0,
+            RunHooks::fake(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("FREEFALL_OWNER_TOKEN") && err.contains("FREEFALL_OWNER_BRAIN"),
+            "unexpected error: {err}"
+        );
+        // Non-Windows real background run is refused up front.
+        let non_win_err = run_with_output(
+            "stardive-linux/0.0.29",
+            &unverified,
+            crate::fakes::backends().0,
+            RunHooks::fake(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            non_win_err.contains("only supported on Windows"),
+            "unexpected error: {non_win_err}"
+        );
+        // --fake --mode background with --text or --stay fails fast before opening a session.
+        for args in [
+            &["--fake", "--mode", "background", "--text", "click ok"][..],
+            &["--fake", "--mode", "background", "--stay", "60"][..],
+        ] {
+            let fake_bg = parse_args(&s(args)).unwrap();
+            let fake_err = run_with_output(
+                "stardive-windows/0.0.29",
+                &fake_bg,
+                crate::fakes::backends().0,
+                RunHooks::fake(),
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                fake_err.contains("not supported with --fake"),
+                "unexpected error for {args:?}: {fake_err}"
+            );
+        }
     }
 
     #[test]

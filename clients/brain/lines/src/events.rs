@@ -250,6 +250,33 @@ pub fn plan_events(
         }
         "drag" => {
             let m = m.unwrap();
+            if let Some(pts) = a.get("points").and_then(Value::as_array).filter(|p| p.len() > 2) {
+                let mut gpts: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+                for p in pts {
+                    let arr = p.as_array().ok_or(PlanError::Invalid)?;
+                    let x = arr.first().and_then(Value::as_f64).ok_or(PlanError::Invalid)?;
+                    let y = arr.get(1).and_then(Value::as_f64).ok_or(PlanError::Invalid)?;
+                    gpts.push(m.to_global(x, y));
+                }
+                let p0 = gpts[0];
+                let mut evs = vec![
+                    OsEvent::at("mouse_move", p0, f),
+                    OsEvent::at("mouse_down", p0, f),
+                    OsEvent::sleep(50),
+                ];
+                let substeps = 2;
+                for seg in gpts.windows(2) {
+                    let (ax, ay) = seg[0];
+                    let (bx, by) = seg[1];
+                    for i in 1..=substeps {
+                        let t = i as f64 / substeps as f64;
+                        evs.push(OsEvent::at("mouse_drag", (ax + (bx - ax) * t, ay + (by - ay) * t), f));
+                        evs.push(OsEvent::sleep(8));
+                    }
+                }
+                evs.push(OsEvent::at("mouse_up", *gpts.last().unwrap(), f));
+                return Ok(evs);
+            }
             let (x1, y1) = m.to_global(num(a, "x1")?, num(a, "y1")?);
             let (x2, y2) = m.to_global(num(a, "x2")?, num(a, "y2")?);
             let mut evs = vec![
@@ -257,12 +284,13 @@ pub fn plan_events(
                 OsEvent::at("mouse_down", (x1, y1), f),
                 OsEvent::sleep(50),
             ];
-            let steps = 8;
+            let steps = (((x2 - x1).hypot(y2 - y1) / 24.0) as usize).clamp(8, 32);
+            let step_ms = if steps > 8 { 8 } else { 12 };
             for i in 1..=steps {
                 let t = i as f64;
                 let p = (x1 + (x2 - x1) * t / steps as f64, y1 + (y2 - y1) * t / steps as f64);
                 evs.push(OsEvent::at("mouse_drag", p, f));
-                evs.push(OsEvent::sleep(12));
+                evs.push(OsEvent::sleep(step_ms));
             }
             evs.push(OsEvent::at("mouse_up", (x2, y2), f));
             Ok(evs)
@@ -283,15 +311,36 @@ pub fn plan_events(
         }
         "type" => {
             let text = a.get("text").and_then(Value::as_str).ok_or(PlanError::Invalid)?;
-            let chars: Vec<char> = text.chars().collect();
-            Ok(chars
-                .chunks(TYPE_CHUNK)
-                .map(|c| OsEvent {
-                    text: Some(c.iter().collect()),
+            // Count UTF-16 units, not code points: an emoji is one char but two
+            // units, and Quartz takes at most TYPE_CHUNK units per event.
+            // Keep a CRLF pair in one event: Windows normalizes CRLF per event,
+            // so splitting the pair would turn one Return into two.
+            let mut evs = vec![];
+            let mut chunk = String::new();
+            let mut units = 0usize;
+            let mut it = text.chars().peekable();
+            while let Some(ch) = it.next() {
+                let u = ch.len_utf16();
+                let crlf_pair = ch == '\r' && it.peek() == Some(&'\n');
+                if units + u > TYPE_CHUNK || (crlf_pair && !chunk.is_empty() && units + u + 1 > TYPE_CHUNK) {
+                    evs.push(OsEvent {
+                        text: Some(std::mem::take(&mut chunk)),
+                        flags: f,
+                        ..OsEvent::new("unicode")
+                    });
+                    units = 0;
+                }
+                chunk.push(ch);
+                units += u;
+            }
+            if !chunk.is_empty() {
+                evs.push(OsEvent {
+                    text: Some(chunk),
                     flags: f,
                     ..OsEvent::new("unicode")
-                })
-                .collect())
+                });
+            }
+            Ok(evs)
         }
         "press" => {
             let keys: Vec<&str> = a

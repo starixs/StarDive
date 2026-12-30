@@ -15,8 +15,7 @@
 
 use std::time::Instant;
 
-use freefall_client_core::backend::{Accessibility, AxAction, BoundText, Inspection};
-use freefall_client_core::plan::Mapping;
+use freefall_client_core::backend::{Accessibility, AxAction, Inspection};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -56,8 +55,12 @@ const _: () = {
 const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 40;
 
-fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
-    move |e| format!("uia: {what}: {e}")
+fn uia_init_err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
+    move |e| format!("mode_unavailable: uia {what}: {e}")
+}
+
+fn uia_act_err(code: &'static str, what: &'static str) -> impl Fn(windows::core::Error) -> String {
+    move |e| format!("{code}: {what}: {e}")
 }
 
 /// A cached boolean property; false when it is not cached, not supported or
@@ -85,6 +88,10 @@ pub struct WinAx {
 
 impl WinAx {
     pub fn new(background: bool) -> Result<WinAx, String> {
+        Self::with_display(background, None)
+    }
+
+    pub fn with_display(background: bool, display_spec: Option<String>) -> Result<WinAx, String> {
         // SAFETY: COM is initialized (MTA) by win::init.
         unsafe {
             // UIA normally focuses the element before actions such as SetValue and Invoke.
@@ -94,26 +101,36 @@ impl WinAx {
             } else {
                 (&CUIAutomation, "CUIAutomation")
             };
-            let uia: IUIAutomation = CoCreateInstance(class, None, CLSCTX_INPROC_SERVER).map_err(err(name))?;
+            let uia: IUIAutomation = CoCreateInstance(class, None, CLSCTX_INPROC_SERVER).map_err(uia_init_err(name))?;
             if background {
-                let options = uia.cast::<IUIAutomation2>().map_err(err("IUIAutomation2"))?;
-                options.SetAutoSetFocus(false).map_err(err("disable UIA auto-focus"))?;
-                if options.AutoSetFocus().map_err(err("read UIA auto-focus"))?.as_bool() {
-                    return Err("uia: automatic focus is still enabled in background mode".into());
+                let options = uia.cast::<IUIAutomation2>().map_err(uia_init_err("IUIAutomation2"))?;
+                options
+                    .SetAutoSetFocus(false)
+                    .map_err(uia_init_err("disable UIA auto-focus"))?;
+                if options
+                    .AutoSetFocus()
+                    .map_err(uia_init_err("read UIA auto-focus"))?
+                    .as_bool()
+                {
+                    return Err("background_focus: automatic focus is still enabled in background mode".into());
                 }
             }
-            let cache = uia.CreateCacheRequest().map_err(err("cache request"))?;
+            let cache = uia.CreateCacheRequest().map_err(uia_init_err("cache request"))?;
             for id in property::CACHED {
-                cache.AddProperty(UIA_PROPERTY_ID(id)).map_err(err("cache property"))?;
+                cache
+                    .AddProperty(UIA_PROPERTY_ID(id))
+                    .map_err(uia_init_err("cache property"))?;
             }
             for id in property::DIALOG {
                 // An older system refuses IsDialog: the others still tell a dialog.
                 let _ = cache.AddProperty(UIA_PROPERTY_ID(id));
             }
-            cache.SetTreeScope(TreeScope_Subtree).map_err(err("tree scope"))?;
             cache
-                .SetTreeFilter(&uia.ControlViewCondition().map_err(err("control view"))?)
-                .map_err(err("tree filter"))?;
+                .SetTreeScope(TreeScope_Subtree)
+                .map_err(uia_init_err("tree scope"))?;
+            cache
+                .SetTreeFilter(&uia.ControlViewCondition().map_err(uia_init_err("control view"))?)
+                .map_err(uia_init_err("tree filter"))?;
             Ok(WinAx {
                 background,
                 uia,
@@ -122,7 +139,7 @@ impl WinAx {
                 last: Vec::new(),
                 explorer: false,
                 posted_at: None,
-                risk_probe: super::ax_guard::WinRiskProbe::default(),
+                risk_probe: super::ax_guard::WinRiskProbe::with_display(display_spec),
             })
         }
     }
@@ -238,7 +255,7 @@ impl WinAx {
         self.last.clear();
         self.explorer = false;
         if probe::start_time(target.pid) != Some(target.start_time) {
-            return Err("uia: the target app exited".into());
+            return Err("stale_target: target app exited".into());
         }
         // Only the target's own top-level business roots: no other process is
         // read, provable IME tool overlays are skipped, and File Explorer's
@@ -275,22 +292,6 @@ impl WinAx {
     }
 }
 impl Accessibility for WinAx {
-    fn supports_bound_type(&self) -> bool {
-        self.background
-    }
-
-    fn bind_text(
-        &mut self,
-        target: TargetBinding,
-        mapping: Mapping,
-        point: [f64; 2],
-    ) -> Result<Option<Box<dyn BoundText>>, String> {
-        if !self.background {
-            return Err("stale_target".into());
-        }
-        super::bound_text::bind(&self.uia, target, mapping, point)
-    }
-
     fn inspect(
         &mut self,
         binding: Option<TargetBinding>,
@@ -339,6 +340,9 @@ impl Accessibility for WinAx {
                 e.dialog = None;
                 e.id = None;
                 e.label = None;
+                e.help = None;
+                e.ancestor = None;
+                e.layer = None;
                 // Full-screen hints are read-only. Omit obscured controls and edit contents.
                 if matches!(e.role.as_str(), "field" | "combobox") {
                     e.title = None;
@@ -397,12 +401,12 @@ impl Accessibility for WinAx {
             return Err("stale_target".into());
         }
         let live = self.store.get(found.handle).ok_or("stale_target")?;
-        let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
+        let epoch = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
         // SAFETY: the re-read row belongs to this bound Explorer instance.
         unsafe {
             let invoke = live
                 .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                .map_err(|_| "folder_unsupported")?;
+                .map_err(|_| "stale_target")?;
             if live.CurrentName().map_err(|_| "stale_target")? != found.name
                 || live.CurrentProcessId().map_err(|_| "stale_target")? as u32 != target.pid
                 || monitor::motion_epoch() != Some(epoch)
@@ -411,7 +415,7 @@ impl Accessibility for WinAx {
             }
             super::interrupt::check()?;
             let posted_at = Instant::now();
-            invoke.Invoke().map_err(|_| "folder_unverified")?;
+            invoke.Invoke().map_err(|_| "press_unverified")?;
             super::interrupt::check()?;
             self.posted_at = Some(posted_at);
         }
@@ -446,7 +450,7 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
-        let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
+        let epoch = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
         super::desktop_guard::require_dispatch()?;
         // SAFETY: pattern calls on a live element of the bound target.
         let posted_at = unsafe {
@@ -454,62 +458,64 @@ impl Accessibility for WinAx {
                 UiaAct::Invoke => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                        .map_err(err("act"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     super::interrupt::check()?;
                     let at = Instant::now();
-                    p.Invoke().map_err(err("act"))?;
+                    p.Invoke().map_err(uia_act_err("press_unverified", "uia act"))?;
                     at
                 }
                 UiaAct::Toggle => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                        .map_err(err("act"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     super::interrupt::check()?;
                     let at = Instant::now();
-                    p.Toggle().map_err(err("act"))?;
+                    p.Toggle().map_err(uia_act_err("press_unverified", "uia act"))?;
                     at
                 }
                 UiaAct::Select => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                        .map_err(err("act"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     super::interrupt::check()?;
                     let at = Instant::now();
-                    p.Select().map_err(err("act"))?;
+                    p.Select().map_err(uia_act_err("press_unverified", "uia act"))?;
                     at
                 }
                 UiaAct::Expand => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                        .map_err(err("act"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     super::interrupt::check()?;
                     let at = Instant::now();
-                    p.Expand().map_err(err("act"))?;
+                    p.Expand().map_err(uia_act_err("press_unverified", "uia act"))?;
                     at
                 }
                 UiaAct::DefaultAction => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
-                        .map_err(err("act"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     super::interrupt::check()?;
                     let at = Instant::now();
-                    p.DoDefaultAction().map_err(err("act"))?;
+                    p.DoDefaultAction()
+                        .map_err(uia_act_err("press_unverified", "uia act"))?;
                     at
                 }
                 UiaAct::Focus => {
                     super::interrupt::check()?;
                     let at = Instant::now();
-                    live.SetFocus().map_err(err("act"))?;
+                    live.SetFocus().map_err(uia_act_err("ax_focus_failed", "uia focus"))?;
                     at
                 }
                 UiaAct::SetValue(v) => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                        .map_err(err("act"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     let value = BSTR::from(v.as_str());
                     super::interrupt::check()?;
                     let at = Instant::now();
-                    p.SetValue(&value).map_err(err("act"))?;
+                    p.SetValue(&value)
+                        .map_err(uia_act_err("insertion_unverified", "uia set_value"))?;
                     at
                 }
             }
@@ -519,9 +525,9 @@ impl Accessibility for WinAx {
         // this element only, never the desktop, and never post a second time.
         if matches!(act, UiaAct::Focus | UiaAct::SetValue(_)) {
             wait_for_field(|| {
-                super::desktop_guard::check_active_session().map_err(|_| "input: stopped")?;
+                super::desktop_guard::check_active_session().map_err(|_| "screen_unavailable")?;
                 if !field_readback_allowed(epoch, monitor::motion_epoch(), matches!(act, UiaAct::SetValue(_))) {
-                    return Err("input: stopped");
+                    return Err("stale_context");
                 }
                 // SAFETY: read only the bound process's existing UIA element.
                 unsafe {
@@ -564,8 +570,26 @@ impl Accessibility for WinAx {
         self.risk_probe.review_point(x, y, target)
     }
 
+    fn review_point_with_budget(
+        &mut self,
+        x: f64,
+        y: f64,
+        target: Option<TargetBinding>,
+        budget_ms: u64,
+    ) -> freefall_client_core::ax_guard::AxReadOutcome {
+        self.risk_probe.review_point_with_budget(x, y, target, budget_ms)
+    }
+
     fn review_focused(&mut self, target: Option<TargetBinding>) -> freefall_client_core::ax_guard::AxReadOutcome {
         self.risk_probe.review_focused(target)
+    }
+
+    fn review_focused_with_budget(
+        &mut self,
+        target: Option<TargetBinding>,
+        budget_ms: u64,
+    ) -> freefall_client_core::ax_guard::AxReadOutcome {
+        self.risk_probe.review_focused_with_budget(target, budget_ms)
     }
 }
 
@@ -574,8 +598,10 @@ pub(super) fn background_press(
     point: windows::Win32::Foundation::POINT,
     target: TargetBinding,
     still_hit: impl Fn() -> bool,
+    posted_at_out: &mut Option<Instant>,
+    posted_via_out: &mut Option<&'static str>,
 ) -> Result<Option<(&'static str, Instant)>, String> {
-    let epoch = monitor::motion_epoch().ok_or("input: stopped")?;
+    let epoch = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
     // SAFETY: initialized on the input thread. The element and walker never leave this apartment.
     unsafe {
         let Ok(client): Result<IUIAutomation, _> = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) else {
@@ -635,6 +661,8 @@ pub(super) fn background_press(
                     verify()?;
                     super::interrupt::check()?;
                     let at = Instant::now();
+                    *posted_at_out = Some(at);
+                    *posted_via_out = Some("ax-press");
                     (at, p.Toggle())
                 }
                 "radio" | "tab" => {
@@ -645,6 +673,8 @@ pub(super) fn background_press(
                     verify()?;
                     super::interrupt::check()?;
                     let at = Instant::now();
+                    *posted_at_out = Some(at);
+                    *posted_via_out = Some("ax-press");
                     (at, p.Select())
                 }
                 _ => {
@@ -654,6 +684,8 @@ pub(super) fn background_press(
                     verify()?;
                     super::interrupt::check()?;
                     let at = Instant::now();
+                    *posted_at_out = Some(at);
+                    *posted_via_out = Some("ax-press");
                     (at, p.Invoke())
                 }
             };
@@ -691,7 +723,7 @@ fn wait_for_field(mut read: impl FnMut() -> Result<bool, &'static str>) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{Accessibility, IUIAutomation2, Interface, WinAx, wait_for_field};
+    use super::{IUIAutomation2, Interface, WinAx, wait_for_field};
 
     #[test]
     fn stop_during_uia_read_prevents_another_call() {
@@ -751,28 +783,10 @@ mod tests {
     fn background_disables_automatic_focus_before_pattern_actions() {
         let _apartment = crate::win::initialize_com().unwrap();
         let ax = WinAx::new(true).unwrap();
-        assert!(ax.supports_bound_type());
         let client = ax.uia.cast::<IUIAutomation2>().unwrap();
         // SAFETY: the COM apartment outlives both interfaces. No elements are queried.
         let automatic = unsafe { client.AutoSetFocus() }.unwrap();
         assert!(!automatic.as_bool());
-
-        let mut drive = WinAx::new(false).unwrap();
-        assert!(!drive.supports_bound_type());
-        assert_eq!(
-            drive
-                .bind_text(
-                    freefall_client_core::privacy::TargetBinding { pid: 1, start_time: 1 },
-                    freefall_client_core::plan::Mapping {
-                        region: [0.0, 0.0, 100.0, 100.0],
-                        frame: [100, 100],
-                    },
-                    [10.0, 10.0],
-                )
-                .err()
-                .as_deref(),
-            Some("stale_target")
-        );
     }
 }
 

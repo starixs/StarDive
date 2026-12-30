@@ -84,8 +84,24 @@ final class IslandSession: ObservableObject {
     @Published private(set) var completion = ""
     private(set) var completionSignal: IslandSignal = .idle
     @Published private(set) var heldToTalk = false
+    @Published private(set) var hasCustomPosition = false
+    @Published private(set) var isPanelDragging = false
+    var dragBegin: (() -> Void)?
+    var dragMove: ((CGPoint) -> Void)?
+    var dragEnd: (() -> Void)?
+    var resetPosition: (() -> Void)?
     var overIsland: (CGPoint) -> Bool = { _ in false }
     var pointer: () -> CGPoint = { Displays.pointer }
+
+    func setPanelDragging(_ active: Bool) {
+        guard isPanelDragging != active else { return }
+        isPanelDragging = active
+        armTimeout()
+    }
+
+    func updateCustomPosition(_ custom: Bool) {
+        if hasCustomPosition != custom { hasCustomPosition = custom }
+    }
 
     private var observations = Set<AnyCancellable>()
     private var timeoutSuppressed = false
@@ -124,7 +140,10 @@ final class IslandSession: ObservableObject {
 
     var pillPhase: IslandPhase {
         switch phase {
-        case .approval, .reply, .problem:
+        case .approval:
+            if editing { return .typing }
+            return state.live || state.usesUnifiedIsland ? .listening : .ready
+        case .reply, .problem:
             return state.live || state.usesUnifiedIsland ? .listening : .ready
         default: return phase
         }
@@ -223,7 +242,7 @@ final class IslandSession: ObservableObject {
             with: NSSize(width: result.width - 46, height: result.height),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: font, .paragraphStyle: style])
-        let optionRow: CGFloat = phase == .reply && hasOptions ? 40 : 0
+        let optionRow: CGFloat = phase == .reply && !state.questionOptions.isEmpty ? 40 : 0
         if phase == .reply && state.surfaceStore.ephemeralSurface != nil {
             result.height = min(340, max(172, ceil(measured.height) + 124))
             return result
@@ -253,6 +272,8 @@ final class IslandSession: ObservableObject {
     private var refreshQueued = false
     private var hovering = false
     private var editing = false
+    private var confirmEditing = false
+    private var editingBeforeConfirm = false
     private var presented = false
     private var invitation = false
     private var awaitingSpeech = false
@@ -321,6 +342,12 @@ final class IslandSession: ObservableObject {
         }
         guard state.onboarded else { return }
         if state.pendingDecision != nil && input != .stop {
+            if input == .edit {
+                presented = true
+                invitation = false
+                editing = true
+                confirmEditing = true
+            }
             refresh()
             return
         }
@@ -387,6 +414,8 @@ final class IslandSession: ObservableObject {
             state.stop()
             cancelWait()
             editing = false
+            confirmEditing = false
+            editingBeforeConfirm = false
             finishEditing()
             invitation = false
             let keepVisible = state.live || (state.listeningPaused && state.usesUnifiedIsland)
@@ -414,6 +443,7 @@ final class IslandSession: ObservableObject {
     func toggleEditing() {
         if editing {
             editing = false
+            confirmEditing = false
             finishEditing()
             refresh()
         } else {
@@ -447,9 +477,23 @@ final class IslandSession: ObservableObject {
     }
 
     func submit() {
+        if state.pendingDecision != nil {
+            let reply = state.confirmDraft
+            guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let outcome = state.submitConfirmReply(reply)
+            if outcome == .approved || outcome == .declined {
+                editing = false
+                confirmEditing = false
+                finishEditing()
+            } else {
+                editing = true
+                confirmEditing = true
+            }
+            refresh()
+            return
+        }
         let request = state.draft
-        guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              state.pendingDecision == nil else { return }
+        guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         prepareRequest()
         state.ask(request)
         if state.draft.isEmpty { waitForSpeech() }
@@ -507,6 +551,7 @@ final class IslandSession: ObservableObject {
     }
 
     private var shouldSuppressTimeout: Bool {
+        if isPanelDragging { return true }
         if phase == .reply {
             return state.turnProgress == .question || state.surfaceStore.ephemeralSurface != nil
         }
@@ -561,16 +606,20 @@ final class IslandSession: ObservableObject {
         let changed = phase != next
         let replaced = content != payload
         let priorCorner = corner
+        let priorPill = pillPhase
         updateCorner(next, payload)
         if replaced { content = payload }
         if changed {
             phase = next
-            state.setIslandTyping(next == .typing)
             if next == .hidden { hovering = false }
+        }
+        let nextPill = pillPhase
+        if changed || priorPill != nextPill {
+            state.setIslandTyping(nextPill == .typing)
         }
         let outputSize = cornerSize
         let pillSize = size
-        if changed || panelSize != pillSize || lastCornerSize != outputSize || priorCorner?.phase != corner?.phase {
+        if changed || priorPill != nextPill || panelSize != pillSize || lastCornerSize != outputSize || priorCorner?.phase != corner?.phase {
             panelSize = pillSize
             lastCornerSize = outputSize
             didChange(next)
@@ -585,12 +634,29 @@ final class IslandSession: ObservableObject {
     func refresh() {
         guard state.onboarded, !state.firstLook else { set(.hidden); return }
         if let decision = state.pendingDecision {
-            if lastDecision != decision.start { finishEditing(); lastDecision = decision.start }
+            if lastDecision != decision.start {
+                if !confirmEditing { editingBeforeConfirm = editing }
+                lastDecision = decision.start
+                if !decision.voice {
+                    editing = true
+                    confirmEditing = true
+                } else {
+                    editing = false
+                    confirmEditing = false
+                    finishEditing()
+                }
+            }
             presented = true
             invitation = false
             cancelWait()
             set(.approval, .approval(decision))
             return
+        }
+        if confirmEditing {
+            confirmEditing = false
+            editing = editingBeforeConfirm
+            editingBeforeConfirm = false
+            if !editing { finishEditing() }
         }
         let activity = state.menuBarActivity.displayLabel
         let current = state.current
@@ -665,7 +731,7 @@ final class IslandSession: ObservableObject {
         if running || thinking {
             if state.turnProgress == .thinking && !state.waitingForDecision {
                 set(.processing)
-            } else if let step = current?.steps.last(where: { $0.status != .todo }) {
+            } else if let step = current?.steps.last(where: { $0.status != .todo && $0.status != .failed }) {
                 set(.working, .text(step.displayText))
             } else if !annotations.isEmpty {
                 set(.working, .annotations(annotations))

@@ -47,8 +47,13 @@ def _resolve_windows_data_dir(data_dir: Path | str | None = None) -> Path:
     return Path(Config().data_dir).expanduser()
 
 
-def default_windows_profile_path(data_dir: Path | str | None = None) -> Path:
-    return _resolve_windows_data_dir(data_dir) / WINDOWS_PROFILE_NAME
+def default_windows_profile_path(data_dir: Path | str | None = None, *, mic_uid: str | None = None) -> Path:
+    base = _resolve_windows_data_dir(data_dir)
+    cleaned = normalize_speaker_mic_uid(mic_uid)
+    if not cleaned:
+        return base / WINDOWS_PROFILE_NAME
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:24]
+    return base / f"speaker-eres2netv2-v1-{digest}.bin"
 
 
 def has_legacy_windows_profile(data_dir: Path | str | None = None) -> bool:
@@ -211,6 +216,8 @@ class KeychainProfileBackend:
         self._sec.SecKeychainItemDelete.restype = ct.c_int32
         self._sec.SecKeychainItemFreeContent.argtypes = [ct.c_void_p, ct.c_void_p]
         self._sec.SecKeychainItemFreeContent.restype = ct.c_int32
+        self._sec.SecKeychainCopyDefault.argtypes = [ct.POINTER(ct.c_void_p)]
+        self._sec.SecKeychainCopyDefault.restype = ct.c_int32
         self._cf.CFRelease.argtypes = [ct.c_void_p]
         self._cf.CFRelease.restype = None
 
@@ -230,7 +237,25 @@ class KeychainProfileBackend:
         )
         if code == -25300:  # errSecItemNotFound
             if data is not None:
-                self._check(sec.SecKeychainAddGenericPassword(*key, len(data), data, None))
+                default_kc = ct.c_void_p()
+                default_status = sec.SecKeychainCopyDefault(ct.byref(default_kc))
+                if default_status != 0 or not default_kc.value:
+                    self._check(default_status if default_status != 0 else -25307)
+                try:
+                    self._check(
+                        sec.SecKeychainAddGenericPassword(
+                            default_kc,
+                            len(service),
+                            service,
+                            len(account),
+                            account,
+                            len(data),
+                            data,
+                            None,
+                        )
+                    )
+                finally:
+                    self._cf.CFRelease(default_kc)
             return None
         self._check(code)
         try:
@@ -258,8 +283,17 @@ class KeychainProfileBackend:
 class DpapiProfileBackend:
     """Current-user Windows DPAPI encrypted local speaker template."""
 
-    def __init__(self, path: Path | str | None = None, *, protect_fn=None):
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        fallback_path: Path | str | None = None,
+        protect_fn=None,
+    ):
         self.path = default_windows_profile_path() if path is None else Path(path).expanduser()
+        self.fallback_path = None if fallback_path is None else Path(fallback_path).expanduser()
+        if self.fallback_path == self.path:
+            self.fallback_path = None
         self._protect_fn = protect_fn
 
     def _transform(self, data: bytes, *, protect: bool) -> bytes:
@@ -288,22 +322,22 @@ class DpapiProfileBackend:
         if _is_reparse_or_symlink(cur, st) or not stat.S_ISDIR(st.st_mode):
             raise SpeakerProfileError("Refusing symlink or non-directory speaker template parent")
 
-    def read(self) -> bytes | None:
+    def _read_path(self, target: Path) -> bytes | None:
         from freefall.raixis_auth import _while_shared
 
         try:
-            st = os.lstat(self.path)
+            st = os.lstat(target)
         except FileNotFoundError:
             return None
         except OSError as exc:
             raise SpeakerProfileError("Cannot stat speaker template") from exc
-        if _is_reparse_or_symlink(self.path, st) or not stat.S_ISREG(st.st_mode):
+        if _is_reparse_or_symlink(target, st) or not stat.S_ISREG(st.st_mode):
             raise SpeakerProfileError("Refusing non-regular speaker template")
         if st.st_size > MAX_DPAPI_PROFILE_BYTES:
             raise SpeakerProfileError("Speaker template exceeds size limit")
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = _while_shared(lambda: os.open(self.path, flags))
+            fd = _while_shared(lambda: os.open(target, flags))
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -332,6 +366,12 @@ class DpapiProfileBackend:
             raise
         except Exception as exc:
             raise SpeakerProfileError("Cannot decrypt speaker template") from exc
+
+    def read(self) -> bytes | None:
+        data = self._read_path(self.path)
+        if data is not None or self.fallback_path is None:
+            return data
+        return self._read_path(self.fallback_path)
 
     def write(self, data: bytes) -> None:
         from freefall.raixis_auth import _while_shared
@@ -370,21 +410,37 @@ class DpapiProfileBackend:
             if tmp_name is not None:
                 Path(tmp_name).unlink(missing_ok=True)
 
-    def delete(self) -> None:
-        from freefall.raixis_auth import _while_shared
-
+    def _inspect_delete_target(self, target: Path) -> bool:
+        """Validate target before any unlink; return True iff it exists as a regular file."""
         try:
-            st = os.lstat(self.path)
+            st = os.lstat(target)
         except FileNotFoundError:
-            return
+            return False
         except OSError as exc:
             raise SpeakerProfileError("Cannot inspect speaker template path") from exc
-        if _is_reparse_or_symlink(self.path, st):
-            raise SpeakerProfileError("Refusing to delete symlink speaker template")
+        if _is_reparse_or_symlink(target, st) or not stat.S_ISREG(st.st_mode):
+            raise SpeakerProfileError("Refusing to delete symlink or non-regular speaker template")
+        return True
+
+    def _delete_path(self, target: Path) -> bool:
+        from freefall.raixis_auth import _while_shared
+
+        if not self._inspect_delete_target(target):
+            return False
         try:
-            _while_shared(lambda: self.path.unlink(missing_ok=True))
+            _while_shared(lambda: target.unlink(missing_ok=True))
+            return True
         except OSError as exc:
             raise SpeakerProfileError("Cannot delete speaker template") from exc
+
+    def delete(self) -> None:
+        # Pre-validate both targets before unlinking anything, and remove the legacy
+        # fallback BEFORE the primary per-mic file so a mid-delete failure can never
+        # silently resurrect the legacy voiceprint on the next read().
+        targets = [self.fallback_path, self.path] if self.fallback_path is not None else [self.path]
+        existing = [target for target in targets if self._inspect_delete_target(target)]
+        for target in existing:
+            self._delete_path(target)
 
 
 class SpeakerProfileStore:

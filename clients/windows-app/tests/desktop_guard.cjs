@@ -6,17 +6,17 @@ const path=require("node:path");
   const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
   try{
     for(const via of ["reply","cancel"])for(const mode of ["drive","background"]){
-      const page=await browser.newPage({viewport:{width:540,height:82}});
+      const page=await browser.newPage({viewport:{width:540,height:82},locale:"zh-CN"});
       page.setDefaultTimeout(5000);
       const errors=[];
       page.on("pageerror",e=>errors.push(e.message));
       await page.route("**/*",route=>{
         const u=new URL(route.request().url());
-        if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+        if(u.hostname!=="island.invalid"||!["/island.html","/i18n.js","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
         return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
       });
       await page.addInitScript(({mode,via})=>{
-        localStorage.prefs=JSON.stringify({mode,provider:"raixis",speech:"raixis-live",scope:"app",target:"123,456",label:"Fixture"});
+        localStorage.prefs=JSON.stringify({mode,provider:"raixis",speech:"raixis-live",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕"});
         window.calls=[];window.released=0;
         const listeners=new Map();
         const listen=(name,fn)=>{listeners.set(name,fn);return ()=>listeners.delete(name);};

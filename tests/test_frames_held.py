@@ -79,7 +79,7 @@ def test_the_run_stops_and_names_the_cause_when_frames_stay_held():
 
 def test_live_acts_on_nothing_while_frames_are_held():
     async def run():
-        async with client("background", target_app="FixtureApp") as (ws, s):
+        async with client("background") as (ws, s):
             await state(ws, frames_held=HELD, frames_held_since=1.0)
             out = await s.live_act(["click 10 10"])
             assert len(out) == 1 and out[0].startswith("held: the app is not sending the screen")
@@ -93,7 +93,7 @@ def test_live_acts_on_nothing_while_frames_are_held():
 )
 def test_mcp_shows_judges_and_acts_on_nothing_while_frames_are_held(op, args):
     async def run():
-        async with client("background", target_app="FixtureApp") as (ws, s):
+        async with client("background") as (ws, s):
             await state(ws, frames_held=HELD, frames_held_since=1.0)
             with pytest.raises(ValueError, match="held: the app is not sending the screen"):
                 await s.call(op, **args)

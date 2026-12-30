@@ -593,11 +593,9 @@ fn real_app_background_benchmark_suite() {
     // Backspace -> Escape (never sends any message, never restarts Feishu).
     // =========================================================================
     println!("\n=== CASE 0: Real Running Feishu (Background, Non-Destructive) ===");
-    let feishu_binding_opt = freefall_windows::win::prepare_target("Feishu", None, true).ok();
-    let feishu_target = feishu_binding_opt.and_then(|binding| {
-        probe::windows()
-            .into_iter()
-            .find(|(_, info)| info.on_screen && info.owner == binding)
+    let feishu_target = probe::windows().into_iter().find(|(_, info)| {
+        info.on_screen
+            && probe::image_path(info.owner.pid).is_some_and(|p| freefall_windows::winlist::exe_matches(&p, "Feishu"))
     });
     if let Some((fs_hwnd, fs_info)) = feishu_target {
         let fs_binding = fs_info.owner;

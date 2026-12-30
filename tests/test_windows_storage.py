@@ -5,8 +5,10 @@ import json
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -38,8 +40,23 @@ def bridge(tmp_path, monkeypatch):
     return mod
 
 
-def append(bridge, text="new"):
-    bridge.record_history_entry({"text": text}, status="done", result="ok", started=time.time())
+def append(bridge, text="new", *, status="done", result="ok", started=None):
+    started_ts = time.time() if started is None else started
+    entry = dict(
+        id=uuid.uuid4().hex,
+        title=text,
+        status=status,
+        mode="drive",
+        provider="raixis",
+        scope="",
+        result=result,
+        startedAt=int(started_ts * 1000),
+        durationMs=max(0, int((time.time() - started_ts) * 1000)),
+    )
+    try:
+        bridge._history_transaction("append", entry)
+    except (OSError, ValueError, RecursionError):
+        bridge._stage_history(entry)
 
 
 def seed(bridge, n=50):
@@ -81,6 +98,33 @@ def test_bad_history_is_not_empty(bridge, bad):
     assert path.read_bytes() == bad
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(action="add", text="use blue"),
+        dict(action="edit", old_text="use red", text="use blue"),
+        dict(action="remove", kind="preferences", text="use red"),
+        dict(action="toggle", enabled=False),
+        dict(action="clear"),
+    ],
+)
+def test_bridge_memory_write_uses_one_locked_snapshot(bridge, monkeypatch, change):
+    monkeypatch.setattr(bridge, "is_official_build", lambda: False)
+    store = wm.Memory("ark")
+    store.update(dict(action="add", text="use red"))
+    before = store.path.read_bytes()
+    with (
+        patch.object(wm.storage, "locked", wraps=wm.storage.locked) as locked,
+        patch.object(wm, "_windows_session_bytes", wraps=wm._windows_session_bytes) as crypt,
+        patch.object(wm.storage, "replace", wraps=wm.storage.replace) as replace,
+    ):
+        result = bridge.run(dict(op="memory", provider="ark", **change))
+        locked.assert_called_once_with(store.path)
+        assert [call.kwargs["protect"] for call in crypt.call_args_list] == [False, True]
+        replace.assert_called_once_with(store.path, store.path.read_bytes(), before)
+    assert result == wm.Memory("ark").snapshot()
+
+
 def test_stale_memory_cannot_lose_preferences_or_override_opt_out(bridge):
     session = wm.Memory("ark")
     settings = wm.Memory("ark")
@@ -117,6 +161,9 @@ def test_failed_replace_and_decrypt_keep_memory(bridge, monkeypatch):
     store.path.write_bytes(b"invalid")
     with pytest.raises((ValueError, OSError)):
         store.record("second")
+    monkeypatch.setattr(bridge, "is_official_build", lambda: False)
+    with pytest.raises(bridge.Failure, match="读取或解密失败"):
+        bridge.run(dict(op="memory", provider="ark", action="clear"))
     assert store.path.read_bytes() == b"invalid"
 
 
@@ -236,7 +283,7 @@ def test_rewind_and_conflicting_pending_id(bridge):
     path.write_text(json.dumps(old), encoding="utf-8")
     pending = path.with_name(".task-pending-" + "a" * 32 + ".json")
     pending.write_text(json.dumps(dict(old[0], title="different", startedAt=0)), encoding="utf-8")
-    bridge.record_history_entry({"text": "after rollback"}, status="done", result="", started=0)
+    append(bridge, "after rollback", status="done", result="", started=0)
     for _ in range(2):
         items = bridge.handle_history({})["items"]
         assert [x["title"] for x in items[:2]] == ["after rollback", "different"]
@@ -245,7 +292,7 @@ def test_rewind_and_conflicting_pending_id(bridge):
     assert not pending.exists()
 
 
-@pytest.mark.parametrize("action", ["recover", "clear", "disable"])
+@pytest.mark.parametrize("action", ["recover", "read", "clear", "disable"])
 def test_encrypted_retry_respects_privacy_and_unknown_fields(bridge, monkeypatch, action):
     store = wm.Memory("ark")
     data = dict(store.snapshot(), future={"value": [1, "test"]})
@@ -262,15 +309,20 @@ def test_encrypted_retry_respects_privacy_and_unknown_fields(bridge, monkeypatch
         with pytest.raises(OSError):
             store.record("remember that I prefer tea")
         assert all(b"I prefer tea" not in p.read_bytes() for p in store.path.parent.glob("*.bin"))
-    if action == "clear":
-        store.update(dict(action="clear"))
+    monkeypatch.setattr(bridge, "is_official_build", lambda: False)
+    if action == "read":
+        result = bridge.run(dict(op="memory", provider="ark", action="read"))
+        assert result["preferences"] == ["I prefer tea"]
+        assert not store.pending.exists()
+    elif action == "clear":
+        bridge.run(dict(op="memory", provider="ark", action="clear"))
     elif action == "disable":
-        store.update(dict(action="toggle", enabled=False))
+        bridge.run(dict(op="memory", provider="ark", action="toggle", enabled=False))
         store.update(dict(action="toggle", enabled=True))
     store.record("next")
     saved = wm.Memory("ark")
-    assert saved.preferences == (["I prefer tea"] if action == "recover" else [])
-    assert saved.tasks == (["next", "remember that I prefer tea"] if action == "recover" else ["next"])
+    assert saved.preferences == (["I prefer tea"] if action in ("read", "recover") else [])
+    assert saved.tasks == (["next", "remember that I prefer tea"] if action in ("read", "recover") else ["next"])
     raw = wm._windows_session_bytes(store.path.read_bytes(), protect=False)
     assert json.loads(raw[len(store.tag) :])["future"] == data["future"]
 

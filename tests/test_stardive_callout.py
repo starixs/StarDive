@@ -6,21 +6,17 @@ import asyncio
 import json
 from functools import partial
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import jsonschema
 import pytest
 
 from freefall.config import Config, RAIXIS_STARDIVE
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.server import windows_ui
 from freefall.server.session import HEADER, NoModel, Session
 from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
 from freefall.stardive.dsl import ActionCommand, DSLStreamParser, parse_dsl_line, parse_dsl_text
 from freefall.stardive.runtime import StarDiveRuntime
-from freefall.types import Frame
 from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
-from test_qwen_live_control import Client
 from test_stardive_core import _FakeAdapter, _FakeEnv
 
 VALIDATOR = jsonschema.Draft202012Validator(
@@ -28,22 +24,6 @@ VALIDATOR = jsonschema.Draft202012Validator(
         (Path(__file__).resolve().parents[1] / "protocol" / "freefall-protocol.v1.json").read_text(encoding="utf-8")
     )
 )
-# Shapes accepted by the legacy Windows desktop ink handler (pre-DComp WS ink.norm1000).
-WINDOWS_INK_SHAPES = {
-    "clear",
-    "erase",
-    "highlight",
-    "box",
-    "rect",
-    "ellipse",
-    "line",
-    "arrow",
-    "point",
-    "circle",
-    "ring",
-    "text",
-    "label",
-}
 
 
 class _ChunkedAdapter(ModelSessionAdapter):
@@ -78,16 +58,13 @@ def _mac_session(mode: str = "drive"):
     return s, ws
 
 
-def _windows_session(monkeypatch, mode: str = "drive"):
-    s = Client("success").session
-    s.platform, s.owner, s.desktop, s.mode = "windows", True, windows_ui, mode
-    s.modes.add(mode)
+def _windows_session(mode: str = "drive"):
+    s, ws = _mac_session(mode)
+    s.platform, s.owner, s.desktop = "windows", True, None
+    s.capabilities.update({"draw", "ink.norm1000"})
     s.brain = partial(s.brain, model=NoModel())
     s.cfg.provider, s.voice_session_id = "raixis:test", "offline"
-    ask = AsyncMock(return_value=True)
-    monkeypatch.setattr(windows_ui, "ask_ui", ask)
-    s.ws.send = AsyncMock()
-    return s, ask
+    return s, ws
 
 
 def _valid_inks(messages: list[dict]) -> list[dict]:
@@ -276,18 +253,17 @@ def test_streamed_callout_tones_and_escapes_mac_and_windows(monkeypatch):
 
     async def run():
         s_mac, ws = _mac_session("drive")
-        s_win, ask = _windows_session(monkeypatch, "drive")
+        s_win, ws_win = _windows_session("drive")
         a_mac = s_mac.live = QwenDirectLiveAgent(s_mac, adapter=_ChunkedAdapter(chunks), stream_dsl_deltas=True)
         a_win = s_win.live = QwenDirectLiveAgent(s_win, RAIXIS_STARDIVE, stream_dsl_deltas=True)
         a_win.adapter = _ChunkedAdapter(chunks)
-        assert "callout" in a_mac.context.system_prompt
+        # Default prompt stays slim (callout omitted unless needed), while parser & runtime still support streamed callout.
+        assert "callout" not in a_mac.context.system_prompt
         await a_mac.start()
         await a_win.start()
         try:
             s_mac.media(HEADER.pack(1, 0.1, 1) + _jpeg(1000, 500))
-            f = s_win.ring.push(
-                Frame(_jpeg(640, 360), 640, 360, s_win.clock.now(), meta={"region": [-1280, 0, 1280, 720]})
-            )
+            s_win.media(HEADER.pack(1, 0.1, 1) + _jpeg(640, 360))
             await a_mac._run_utterance(bytes(640))
             await a_win._run_utterance(bytes(640))
 
@@ -308,20 +284,19 @@ def test_streamed_callout_tones_and_escapes_mac_and_windows(monkeypatch):
             ]
             assert not any(m.get("type") == "computer.commands" for m in ws.messages)
 
-            calls = [c.kwargs for c in ask.await_args_list]
-            assert all(c["shape"] in WINDOWS_INK_SHAPES for c in calls)
-            win_texts = [c for c in calls if c["shape"] == "text"]
-            win_rects = [c for c in calls if c["shape"] == "rect"]
-            assert [(c["args"]["color"], c["args"]["text"]) for c in win_texts] == expected_texts
+            win_inks = _valid_inks(ws_win.messages)
+            win_texts = [m["data"] for m in win_inks if m["data"]["shape"] == "text"]
+            win_rects = [m["data"] for m in win_inks if m["data"]["shape"] == "rect"]
+            assert [(d["color"], d["params"]["text"]) for d in win_texts] == expected_texts
             # Each partial word replaces the previous one. Distinct lines at
             # the same coordinates must still have independent lifetimes.
-            names = [c["args"].get("id") for c in win_texts]
+            names = [d["params"].get("id") for d in win_texts]
             assert names[0] and names[:6] == [names[0]] * 6
             assert names[-1] and names[-2] == names[-1] != names[0]
-            assert win_texts[0]["region"] == [-1280, 0, 1280, 720] and win_texts[0]["seq"] == f.seq
-            assert win_rects[0]["args"] == {"x": 64, "y": 72, "w": 192, "h": 36, "label": "目标", "color": "#16a34a"}
-            ws_types = [json.loads(c.args[0])["type"] for c in s_win.ws.send.await_args_list]
-            assert "ink.draw" not in ws_types and "computer.commands" not in ws_types
+            assert all(m["data"]["coord_space"] == "norm_1000" and m["data"]["frame_seq"] == 1 for m in win_inks)
+            assert win_rects[0]["params"] == {"x": 100, "y": 200, "w": 300, "h": 100, "label": "目标"}
+            assert win_rects[0]["color"] == "#16a34a"
+            assert not any(m.get("type") == "computer.commands" for m in ws_win.messages)
         finally:
             await a_mac.close()
             await a_win.close()
@@ -329,68 +304,10 @@ def test_streamed_callout_tones_and_escapes_mac_and_windows(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("visible", [False, True])
-def test_windows_ink_skips_segments_that_round_to_one_pixel(monkeypatch, streaming, visible):
-    def show(*_, shape, args, **geometry):
-        # RawDrawEvent rejects a line that has no extent on the capture.
-        return shape != "line" or (args["x1"], args["y1"]) != (args["x2"], args["y2"])
-
-    async def run():
-        s, ask = _windows_session(monkeypatch)
-        ask.side_effect = show
-        chunks = ["draw_ink 100 101 100 102 "]
-        if visible:
-            chunks += ["200 201 200 202 ", "300 301 300 302 "]
-        chunks.append("\ndone ok\n")
-        agent = s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE, stream_dsl_deltas=streaming)
-        agent.adapter = _ChunkedAdapter(chunks)
-        await agent.start()
-        try:
-            s.ring.push(Frame(_jpeg(1280, 720), 1280, 720, s.clock.now(), meta={"region": [-1280, 0, 1280, 720]}))
-            await agent._run_utterance(bytes(640))
-            expected = [dict(x1=128, y1=73, x2=256, y2=145), dict(x1=256, y1=145, x2=384, y2=217)] if visible else []
-            assert [(c.kwargs["shape"], c.kwargs["args"]) for c in ask.await_args_list] == [
-                ("line", segment) for segment in expected
-            ]
-            assert agent.stats["draws_emitted"] == len(expected)
-            assert agent.stats["last_error"] == ("" if visible else "draw_failed")
-            assert not agent._streaming_ink_active
-        finally:
-            await agent.close()
-
-    asyncio.run(run())
-
-
-def test_failed_windows_ink_segment_never_replays_the_line(monkeypatch):
-    async def run():
-        s, ask = _windows_session(monkeypatch)
-        chunks = ["draw_ink 100 100 200 200 300 300 ", "400 400 ", "500 500\ndone ok\n"]
-        agent = s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE, stream_dsl_deltas=True)
-        agent.adapter = _ChunkedAdapter(chunks)
-        ask.side_effect = lambda *a, **kw: kw["shape"] != "line" or kw["args"]["x1"] != 128
-        await agent.start()
-        try:
-            s.ring.push(Frame(_jpeg(640, 360), 640, 360, s.clock.now(), meta={"region": [0, 0, 640, 360]}))
-            await agent._run_utterance(bytes(640))
-            sent = [c.kwargs for c in ask.await_args_list]
-            assert [msg["shape"] for msg in sent] == ["line", "line", "clear"]
-            assert [msg["args"]["x1"] for msg in sent[:2]] == [64, 128]
-            assert agent.stats["last_error"] == "draw_failed"
-            assert not agent._streaming_ink_active
-        finally:
-            await agent.close()
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize("reason", ["takeover", "model_error", "unclosed_quote"])
-def test_streamed_callout_cancel_clears_mac_and_windows(monkeypatch, reason):
+def test_streamed_callout_cancel_clears_mac_and_windows(reason):
     async def run(platform: str):
-        s, ws = _mac_session("drive") if platform == "mac" else (None, None)
-        ask = None
-        if platform == "windows":
-            s, ask = _windows_session(monkeypatch, "drive")
+        s, ws = _mac_session("drive") if platform == "mac" else _windows_session("drive")
 
         async def do_cancel():
             agent._cancel_event.set()
@@ -408,17 +325,10 @@ def test_streamed_callout_cancel_clears_mac_and_windows(monkeypatch, reason):
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, stream_dsl_deltas=True)
         await agent.start()
         try:
-            if platform == "mac":
-                s.media(HEADER.pack(1, 0.1, 1) + _jpeg(1000, 500))
-            else:
-                s.ring.push(Frame(_jpeg(640, 360), 640, 360, s.clock.now(), meta={"region": [0, 0, 640, 360]}))
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg(1000, 500))
             await agent._run_utterance(bytes(640))
-            if platform == "mac":
-                inks = _valid_inks(ws.messages)
-                assert inks[0]["data"]["shape"] == "text" and inks[-1]["data"] == {"shape": "clear", "params": {}}
-            else:
-                shapes = [c.kwargs["shape"] for c in ask.await_args_list]
-                assert shapes[0] == "text" and shapes[-1] == "clear" and ask.await_args_list[-1].kwargs["args"] == {}
+            inks = _valid_inks(ws.messages)
+            assert inks[0]["data"]["shape"] == "text" and inks[-1]["data"] == {"shape": "clear", "params": {}}
             assert agent.stats["stream_cancels_emitted"] >= 1
         finally:
             await agent.close()
@@ -468,19 +378,17 @@ def test_callout_and_malformed_lines_never_dispatch_input_in_drive_or_guide(monk
             await agent.close()
 
     async def run_readonly():
-        s, ask = _windows_session(monkeypatch, "drive")
+        s, ws = _windows_session("drive")
         reply = 'click 500 500\ntype 误输入\ncallout 420 280 tone=warn "请用户自行确认"\narrow 100 100 420 280 tone=error "指向这里"\ndone 仅提示\n'
         agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([reply]), stream_dsl_deltas=True)
         await agent.start()
         try:
-            s.ring.push(Frame(_jpeg(640, 360), 640, 360, s.clock.now(), meta={"region": [0, 0, 640, 360]}))
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg(640, 360))
             await agent._run_utterance(None, "别点只标注", text_input=True)
             assert agent.stats["commands_dispatched"] == 0
-            assert {"text", "arrow"} <= {c.kwargs["shape"] for c in ask.await_args_list}
-            assert (
-                next(c.kwargs for c in ask.await_args_list if c.kwargs["shape"] == "arrow")["args"]["color"]
-                == "#dc2626"
-            )
+            inks = _valid_inks(ws.messages)
+            assert {"text", "arrow"} <= {m["data"]["shape"] for m in inks}
+            assert next(m["data"] for m in inks if m["data"]["shape"] == "arrow")["color"] == "#dc2626"
         finally:
             await agent.close()
 
@@ -534,7 +442,7 @@ def test_streamed_unclosed_quote_variants_never_dispatch_click(chunks, expect_pr
 
 
 @pytest.mark.parametrize("case", ["option_split", "followup_model_error"])
-def test_option_split_and_followup_error_preserve_committed_overlay(monkeypatch, case):
+def test_option_split_and_followup_error_preserve_committed_overlay(case):
     chunks = (
         ['callout 420 280 tone=info "已确认提示"\n', "callout 420 280 color", '=#ff6600 "误绘"\n', "done ok\n"]
         if case == "option_split"
@@ -544,24 +452,15 @@ def test_option_split_and_followup_error_preserve_committed_overlay(monkeypatch,
     expected = [("text", "已确认提示")] if case == "option_split" else [("text", "已确认"), ("text", "已确认提示")]
 
     async def run(platform: str):
-        s, ws = _mac_session("drive") if platform == "mac" else (None, None)
-        ask = None
-        if platform == "windows":
-            s, ask = _windows_session(monkeypatch, "drive")
+        s, ws = _mac_session("drive") if platform == "mac" else _windows_session("drive")
         agent = s.live = QwenDirectLiveAgent(
             s, adapter=_ChunkedAdapter(chunks, error=error), stream_dsl_deltas=True, max_steps=1
         )
         await agent.start()
         try:
-            if platform == "mac":
-                s.media(HEADER.pack(1, 0.1, 1) + _jpeg(1000, 500))
-            else:
-                s.ring.push(Frame(_jpeg(640, 360), 640, 360, s.clock.now(), meta={"region": [0, 0, 640, 360]}))
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg(1000, 500))
             await agent._run_utterance(bytes(640))
-            if platform == "mac":
-                got = [(m["data"]["shape"], m["data"]["params"].get("text")) for m in _valid_inks(ws.messages)]
-            else:
-                got = [(c.kwargs["shape"], c.kwargs["args"].get("text")) for c in ask.await_args_list]
+            got = [(m["data"]["shape"], m["data"]["params"].get("text")) for m in _valid_inks(ws.messages)]
             assert got == expected
         finally:
             await agent.close()
@@ -574,12 +473,9 @@ def test_option_split_and_followup_error_preserve_committed_overlay(monkeypatch,
     "case",
     ["held_blocks_new_allows_clear", "held_mid_preview_clears", "cleared_stale_frame", "held_without_clear", "between"],
 )
-def test_frame_hold_rejects_new_overlay_but_keeps_clear(monkeypatch, case):
+def test_frame_hold_rejects_new_overlay_but_keeps_clear(case):
     async def run(platform: str):
-        s, ws = _mac_session("drive") if platform == "mac" else (None, None)
-        ask = None
-        if platform == "windows":
-            s, ask = _windows_session(monkeypatch, "drive")
+        s, ws = _mac_session("drive") if platform == "mac" else _windows_session("drive")
 
         async def trigger_hold():
             s.note_frames_held("secure")
@@ -603,17 +499,11 @@ def test_frame_hold_rejects_new_overlay_but_keeps_clear(monkeypatch, case):
         )
         await agent.start()
         try:
-            if platform == "mac":
-                s.media(HEADER.pack(1, 0.1, 1) + _jpeg(1000, 500))
-            else:
-                s.ring.push(Frame(_jpeg(640, 360), 640, 360, s.clock.now(), meta={"region": [0, 0, 640, 360]}))
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg(1000, 500))
             await agent._run_utterance(bytes(640))
-            if platform == "mac":
-                got = [(m["data"]["shape"], m["data"]["params"].get("text")) for m in _valid_inks(ws.messages)]
-                transcripts = [m["data"]["text"] for m in ws.messages if m.get("type") == "live.transcript"]
-                assert "ok" not in transcripts
-            else:
-                got = [(c.kwargs["shape"], c.kwargs["args"].get("text")) for c in ask.await_args_list]
+            got = [(m["data"]["shape"], m["data"]["params"].get("text")) for m in _valid_inks(ws.messages)]
+            transcripts = [m["data"]["text"] for m in ws.messages if m.get("type") == "live.transcript"]
+            assert "ok" not in transcripts
             if case == "held_mid_preview_clears":
                 assert got == [("text", "⚠ 正在"), ("clear", None)]
             elif case == "between":
@@ -621,27 +511,11 @@ def test_frame_hold_rejects_new_overlay_but_keeps_clear(monkeypatch, case):
             else:
                 assert got == [("clear", None)]
             if case == "cleared_stale_frame":
-                if platform == "mac":
-                    ws.messages.clear()
-                    s.media(HEADER.pack(1, 0.2, 2) + _jpeg(1000, 500))
-                else:
-                    ask.reset_mock()
-                    s.ring.push(
-                        Frame(
-                            _jpeg(640, 360),
-                            640,
-                            360,
-                            s.clock.now(),
-                            meta={"region": [0, 0, 640, 360], "hold_generation": s._frame_generation},
-                        )
-                    )
+                ws.messages.clear()
+                s.media(HEADER.pack(1, 0.2, 2) + _jpeg(1000, 500))
                 agent.adapter = _ChunkedAdapter(['callout 420 280 tone=ok "恢复后标注"\n', "done ok\n"])
                 await agent._run_utterance(bytes(640))
-                resumed = (
-                    [(m["data"]["shape"], m["data"]["params"].get("text")) for m in _valid_inks(ws.messages)]
-                    if platform == "mac"
-                    else [(c.kwargs["shape"], c.kwargs["args"].get("text")) for c in ask.await_args_list]
-                )
+                resumed = [(m["data"]["shape"], m["data"]["params"].get("text")) for m in _valid_inks(ws.messages)]
                 assert resumed == [("text", "✓ 恢复后标注")]
         finally:
             await agent.close()

@@ -827,7 +827,7 @@ def test_linux_background_instant_commands_go_to_the_planner(monkeypatch):
         # stop stays an app, and a host keeps its https link.
         ("Open Notes.", 'open "Notes"', "open_not_found", "no app or folder"),
         ("Open Amazon.com.", 'open "https://Amazon.com"', "open_not_found", "no app or folder"),
-        ("open YouTube", 'open "YouTube"', "off_target_app", "only acts in its target app"),
+        ("open YouTube", 'open "YouTube"', "off_target_app", "only acts on the shared screen"),
     ],
 )
 def test_open_refusals_stay_instant_and_never_call_planner(
@@ -858,3 +858,37 @@ def test_mandarin_shortcuts_respect_platform_and_browser_scope():
     assert instant.match("刷新页面。", platform="windows", app="msedge.exe").keys == ("control", "r")
     assert instant.match("刷新页面", platform="windows", app="notepad") is None
     assert instant.match("向下滚动然后点击确认", platform="windows") is None
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["", "请", "请你", "请您", "麻烦", "麻烦你", "麻烦您", "帮我", "请帮我", "请你帮我", "麻烦你帮我", "你帮我"],
+)
+@pytest.mark.parametrize(
+    "base, kind, extra",
+    [
+        ("刷新页面", "press", dict(keys=("cmd", "r"))),
+        ("点击这里", "click", {}),
+        ("向下滚动", "scroll", dict(dy=360)),
+        ("向上翻一页", "scroll", dict(pages=-1.0)),
+        ("放大", "press", dict(keys=("cmd", "="))),
+        ("缩小", "press", dict(keys=("cmd", "-"))),
+        ("新建标签页", "press", dict(keys=("cmd", "t"))),
+        ("后退", "press", dict(keys=("cmd", "["))),
+        ("撤销", "press", dict(keys=("cmd", "z"))),
+        ("打开系统设置", "open", dict(text="系统设置")),
+    ],
+)
+def test_mandarin_polite_prefixes_keep_the_instant_command(prefix, base, kind, extra):
+    # "请你..." left a leading 你 behind, so the command fell through to the model.
+    assert instant.match(prefix + base, platform="macos", app="Safari") == instant.Intent(kind, **extra)
+
+
+def test_mandarin_polite_prefix_guards():
+    assert instant.match("请你把页面刷新一下然后点击确认", platform="macos", app="Safari") is None
+    assert instant.match("请你刷新页面", platform="macos", app="notepad") is None  # browser scope stays
+    assert instant.match("请", platform="macos") is None
+    assert instant.match("请你", platform="macos") is None
+    assert instant.match("你刷新页面", platform="macos", app="Safari") is None  # bare 你 is not a prefix
+    assert instant.match("请你放大", platform="windows").keys == ("control", "=")
+    assert instant.match("请你放大", platform="macos").keys == ("cmd", "=")

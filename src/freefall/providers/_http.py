@@ -103,10 +103,11 @@ def is_unrecoverable_ws_close_code(code: int | None) -> bool:
 
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
-# Bounded first-byte/chunk read timeout for Windows hosted planner turns so a
-# stalled gateway socket fails over into the planner's single retry instead of
-# blocking voice interaction for a full minute.
-WINDOWS_PLANNER_TIMEOUT = httpx.Timeout(connect=10.0, read=15.0, write=30.0, pool=10.0)
+# Bounded first-byte/chunk read timeout for hosted planner turns so a stalled
+# gateway socket fails over into the planner's single retry instead of blocking
+# voice interaction for a full minute.
+PLANNER_TIMEOUT = httpx.Timeout(connect=10.0, read=15.0, write=30.0, pool=10.0)
+WINDOWS_PLANNER_TIMEOUT = PLANNER_TIMEOUT
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
 # over a minute before its first token on a modest GPU or the CPU, most of it
 # reading a large screenshot (public #1225). Nothing is billed and nothing
@@ -530,7 +531,6 @@ async def sse_json(
     read_responses_tail: bool = False,
     status_only_refusals: bool = False,
     map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
-    journal_request: tuple[str, int] | None = None,
     finish: Literal["finish_reason", "finishReason"] | None = None,
     timeout: httpx.Timeout | float | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
@@ -540,26 +540,8 @@ async def sse_json(
     extra: dict[str, Any] = {}
     if timeout is not None:
         extra["timeout"] = timeout
-    if journal_request:
-        from ..windows_timing import mark
-
-        route, number = journal_request
-        posting = False
-
-        async def progress(name, info):
-            nonlocal posting
-            # A proxy tunnel has its own CONNECT body. Only time the actual POST.
-            if name.endswith("send_request_body.started"):
-                posting = getattr(info.get("request"), "method", None) == b"POST"
-            elif posting and name.endswith("send_request_body.complete"):
-                posting = False
-                mark(route + "_upload_complete", request=number)
-
-        extra["extensions"] = {"trace": progress}
     async with AsyncExitStack() as reply:
         resp = await reply.enter_async_context(c.stream("POST", url, headers=headers, json=payload, **extra))
-        if journal_request:
-            mark(route + "_headers", request=number)
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:

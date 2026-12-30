@@ -121,9 +121,9 @@ import FreefallCore
 
     @Test func liveTextContinuationIsOneShotAndNeverFallsBackToKeyboard() {
         let poster = RecordingPoster()
-        let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)
+        let ex = Executor(mode: .background, poster: poster)
         let target = ProcessIdentity(pid: 2147483647, startSec: 1, startUsec: 0)
-        ex.boundTarget = { target }
+        ex.screenClickProcess = { _ in target }
         var alive = true
         ex.targetAlive = { $0 == target && alive }
         var focused = true
@@ -182,7 +182,7 @@ import FreefallCore
             if verified {
                 #expect(out.observedJSON == .object(["via": .string("ax-insert"), "ax_result": .string("insertion_verified")]))
             } else {
-                #expect(out.error == "insertion_unverified" && out.observed.isEmpty)
+                #expect(out.error == "insertion_unverified" && out.observed == ["posted": "1"])
             }
         }
     }
@@ -222,9 +222,9 @@ import FreefallCore
 
     @Test func liveSingleClickUsesOnlyTheExactButtonAndNeverReplaysAnUncertainPress() {
         let poster = RecordingPoster()
-        let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)
+        let ex = Executor(mode: .background, poster: poster)
         let target = ProcessIdentity(pid: 2147483647, startSec: 1, startUsec: 0)
-        ex.boundTarget = { target }
+        ex.screenClickProcess = { _ in target }
         var alive = true
         ex.targetAlive = { $0 == target && alive }
         let map = Mapping(shotW: 1512, shotH: 982, display: PointerDispatchTests.display)
@@ -313,9 +313,9 @@ import FreefallCore
 
     @Test func gesturesKeepTheirWindowEventsEvenOverAButton() {
         let poster = RecordingPoster()
-        let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)
+        let ex = Executor(mode: .background, poster: poster)
         let target = ProcessIdentity(pid: 2147483647, startSec: 1, startUsec: 0)
-        ex.boundTarget = { target }
+        ex.screenClickProcess = { _ in target }
         ex.targetAlive = { $0 == target }
         ex.pixelHit = { _, _ in Issue.record("Gesture was collapsed to a press"); return nil }
         let map = Mapping(shotW: 1512, shotH: 982, display: PointerDispatchTests.display)
@@ -346,8 +346,8 @@ import FreefallCore
             }
         }
         let poster = TimingPoster()
-        let ex = Executor(mode: mode, targetApp: mode == .background ? "Canvas" : nil, poster: poster, clock: poster.clock)
-        ex.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
+        let ex = Executor(mode: mode, poster: poster, clock: poster.clock)
+        ex.screenClickProcess = { _ in ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
         ex.targetAlive = { _ in true }
         let map = Mapping(shotW: 1512, shotH: 982, display: PointerDispatchTests.display)
         let out = ex.execute(.drag(x1: 30, y1: 45, x2: 80, y2: 90), mapping: map, directPixels: true)
@@ -369,9 +369,9 @@ import FreefallCore
             }
         }
         let poster = InterruptingPoster()
-        let ex = Executor(mode: .background, targetApp: "Canvas", poster: poster)
+        let ex = Executor(mode: .background, poster: poster)
         poster.executor = ex
-        ex.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
+        ex.screenClickProcess = { _ in ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
         ex.targetAlive = { _ in true }
         let map = Mapping(shotW: 1512, shotH: 982, display: PointerDispatchTests.display)
         let out = ex.execute(.drag(x1: 30, y1: 45, x2: 80, y2: 90), mapping: map, directPixels: true)
@@ -388,7 +388,7 @@ import FreefallCore
         // Source click from test_retina_crop_marker_maps_from_full_canvas_to_capture.
         let crop = DisplayGeometry(id: 7, x: -750, y: 50, widthPt: 800, heightPt: 500, scale: 2)
         let frame = CapturedFrame(jpeg: Data(), seq: 17, ts: 1, width: 1280, height: 800,
-                                  display: crop, cropped: true, windows: 1)
+                                  display: crop, cropped: true)
         var held = HeldState()
         let events = try EventPlanner.plan(.click(x: 320, y: 434, button: .left, count: 1),
                                            mapping: frame.mapping, held: &held, backgroundPixels: true)

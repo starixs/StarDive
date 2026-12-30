@@ -12,7 +12,7 @@ Answer in the user's language. Use the [Starixs source repository](https://githu
 
 For an explanation, describe the relevant feature and point to its source. Avoid changing settings, starting the app or calling a model in response to an information request. For a setup or test, use the scope the user authorized. This guide supplies no credentials or permissions.
 
-- [安装与权限](https://github.com/starixs/StarDive/blob/main/DOUBAO.zh-CN.md) · [Install on macOS](https://github.com/starixs/StarDive/blob/main/README.en.md)
+- [安装与权限](https://github.com/starixs/StarDive/blob/main/DOUBAO.zh-CN.md) · [Install on macOS](https://github.com/starixs/StarDive/blob/main/README.md)
 - [分句、打断和数据去向](https://starixs.github.io/StarDive/how-it-works/) · [How it works](https://starixs.github.io/StarDive/en/how-it-works/)
 - [Current release](https://github.com/starixs/StarDive/releases/latest) · [License boundaries](https://github.com/starixs/StarDive/blob/main/NOTICE.md)
 

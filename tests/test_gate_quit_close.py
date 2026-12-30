@@ -153,7 +153,7 @@ def test_a_reported_close_still_asks_with_confirmations_off(monkeypatch, platfor
         ("macos", ["press cmd+delete+q"]),
         ("macos", ["press cmd+q+delete"]),
         ("windows", ["hold ctrl", 'type "q\\n"']),
-        ("windows", ["press shift+delete+alt+f4"]),
+        ("windows", ["press shift+del+alt+f4"]),
         ("linux", ["hold ctrl", "hold delete", "press w"]),
     ],
 )

@@ -75,25 +75,58 @@ def test_verified_insertion_receipt_is_ax_only_and_contains_no_field_data():
         assert errors(msg)
 
 
-def test_windows_caret_receipt_is_bounded_and_cannot_carry_a_value():
-    observed = {"via": "pid-events", "text_target": "bound", "text_caret": [0, 0, 1, 29]}
-    result = {"cmd_id": "c_4", "ok": True, "at": 1.0, "observed": observed}
-    msg = envelope("computer.command.results", {"results": [result]})
-    assert not errors(msg)
-    for caret in (
-        [False, 0, 1, 29],
-        [-1, 0, 1, 29],
-        [0, 0, 5, 1],
-        [0, 0, 1, 0],
-        [0, 0, 1, 129],
-        [0, 0, 1],
-        [0, 0, 1, 1, 1],
+def test_single_screen_only_protocol_constraints():
+    assert "4" not in SPEC["x-media"]["kinds"]
+    assert "x-display-segments" not in SPEC
+    assert "x-shared-displays" not in SPEC
+    for forbidden_cap in (
+        "live.shared-displays",
+        "screen.segments.v1",
+        "ax.elements",
+        "input.single_window",
+        "input.private_click",
+        "input.bound_type",
     ):
-        result["observed"] = observed | {"text_caret": caret}
-        assert errors(msg)
-    for invalid in ({"via": "ax-value"}, {"text_target": "other"}, {"value": "draft"}):
-        result["observed"] = observed | invalid
-        assert errors(msg)
+        assert forbidden_cap not in SPEC["x-capabilities"]
+    assert "AXElements" not in DEFS
+    assert "ax.elements" not in DEFS["Envelope"]["properties"]["type"]["enum"]
+    # SessionCreate accepts at most 1 display and rejects capture / target_app / removed capabilities.
+    d1 = {"id": 1, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [0, 0]}
+    d2 = {"id": 2, "width_pt": 1920, "height_pt": 1080, "scale": 1, "origin": [1920, 0]}
+    assert not errors(envelope("session.create", {"mode": "drive", "modes": ["drive"], "displays": [d1]}))
+    assert errors(envelope("session.create", {"mode": "drive", "modes": ["drive"], "displays": [d1, d2]}))
+    assert errors(envelope("session.create", {"mode": "drive", "modes": ["drive"], "capture": "app"}))
+    assert errors(envelope("session.create", {"mode": "drive", "modes": ["drive"], "target_app": "Safari"}))
+    for forbidden_cap in (
+        "live.shared-displays",
+        "screen.segments.v1",
+        "ax.elements",
+        "input.single_window",
+        "input.private_click",
+        "input.bound_type",
+    ):
+        assert errors(
+            envelope("session.create", {"mode": "drive", "modes": ["drive"], "capabilities": [forbidden_cap]})
+        ), forbidden_cap
+    # ClientState allows omitted or null pointer and null ax_focus.
+    assert not errors(envelope("client.state", {"held": [], "frontmost_app": None}))
+    assert not errors(envelope("client.state", {"held": [], "frontmost_app": None, "pointer": None, "ax_focus": None}))
+    # SessionCreated rejects display_segments; FrameMeta rejects windows.
+    assert errors(envelope("session.created", {"session": "s_1", "brain": "freefall/0.2", "display_segments": True}))
+    assert errors(envelope("media.frame.meta", {"seq": 1, "windows": 1}))
+    # WireCommand rejects removed single_window and private_click_seq fields.
+    assert errors(
+        envelope(
+            "computer.commands",
+            {"cmds": [{"cmd_id": "c", "line": "click 10 20", "seq": 1, "frame_seq": 1, "private_click_seq": 2}]},
+        )
+    )
+    assert errors(
+        envelope(
+            "computer.commands",
+            {"cmds": [{"cmd_id": "c", "line": "press left", "frame_seq": 1, "single_window": True}]},
+        )
+    )
 
 
 def test_schema_is_valid_and_examples_validate():
@@ -127,33 +160,6 @@ def test_envelope_enum_and_dispatch_cover_every_event_once():
     assert routed == {**c2b, **b2c}
 
 
-def test_guarded_private_click_is_only_a_plain_background_click():
-    cmd = dict(cmd_id="c", line="click 12 8", seq=21, frame_seq=21, private_click_seq=23, mode="background")
-    assert not errors(envelope("computer.commands", {"cmds": [cmd]}))
-    for key in ("seq", "frame_seq", "mode"):
-        assert errors(envelope("computer.commands", {"cmds": [{k: v for k, v in cmd.items() if k != key}]}))
-    for invalid in [
-        {"mode": "drive"},
-        {"line": "double 12 8"},
-        {"line": "click 12 8 right"},
-        {"line": "click 12 8\ntype x"},
-        {"private_click_seq": None},
-        {"private_click_seq": False},
-        {"private_click_seq": 0},
-        {"private_click_seq": 2**32},
-        {"target": {"x": 12, "y": 8}},
-        {"single_window": True},
-        {"after_click": "previous"},
-        {"ax_only": True},
-        {"frame_ts": 12.5},
-        {"epoch": 1},
-        {"elapsed_credit_ms": 50.0},
-        {"readonly_mode": True},
-        {"sensitive_intent": True},
-    ]:
-        assert errors(envelope("computer.commands", {"cmds": [cmd | invalid]})), invalid
-
-
 def test_fastbrain_command_and_ink_control_fields_validate():
     cmd = dict(
         cmd_id="c_fb",
@@ -177,15 +183,6 @@ def test_fastbrain_command_and_ink_control_fields_validate():
         {"sensitive_intent": "yes"},
     ):
         assert errors(envelope("computer.commands", {"cmds": [cmd | bad]})), bad
-    guarded = dict(cmd_id="c_sw", line="press left", frame_seq=12, mode="background", single_window=True)
-    for forbidden in (
-        {"frame_ts": 1.0},
-        {"epoch": 1},
-        {"elapsed_credit_ms": 10},
-        {"readonly_mode": True},
-        {"sensitive_intent": True},
-    ):
-        assert errors(envelope("computer.commands", {"cmds": [guarded | forbidden]})), forbidden
     ink = dict(
         shape="rect",
         params={"x": 100, "y": 200, "w": 300, "h": 150},
@@ -247,17 +244,7 @@ def test_bad_frames_are_rejected():
     assert errors(envelope("session.create", {"mode": "turbo", "modes": []}))
     assert errors(envelope("computer.commands", {"cmds": [{"line": "click 1 2"}]}))  # no cmd_id
     assert errors({"type": "say", "data": {"text": "hi"}})  # brain frames carry id, session, ts
-    assert errors(
-        envelope(
-            "ax.elements",
-            {
-                "table": "t",
-                "frame_seq": 1,
-                "frame": [1, 1],
-                "elements": [{"role": "button", "x": 0, "y": 0, "w": 1, "h": 1}] * 151,
-            },
-        )
-    )
+    assert errors(envelope("ax.elements", {"table": "t", "frame_seq": 1, "frame": [1, 1]}))
     assert errors({"type": "unknown.event", "data": {}})
 
 
@@ -375,10 +362,12 @@ async def drive(s: Session, ws: FakeWS, sent: list, done) -> None:
                 return
 
 
-# A deleting combo the session's own gate confirms: cmd+delete (Move to
-# Trash) under the macOS key names; on a Windows brain `delete` is forward
-# delete, and Shift+Delete (permanent delete) is the one that asks.
-DELETING_COMBOS = ("press cmd+delete", "press shift+del")
+# A deleting combo the session's own gate confirms: under R-CMD-09 both OSes
+# normalize `delete` -> Backspace (`delete`) and `del` -> Forward Delete
+# (`forwarddelete`). Check `shift+del` first so Windows/Linux sessions select
+# Windows permanent delete (`WINDOWS_CONFIRM_COMBOS`), while macOS sessions
+# skip it and select `cmd+delete` (Move to Trash, `CONFIRM_COMBOS`).
+DELETING_COMBOS = ("press shift+del", "press cmd+delete")
 
 
 def confirmed_combo(session) -> str:
@@ -412,7 +401,8 @@ def test_every_frame_of_a_fake_session_validates(brain_os, monkeypatch):
         ws = FakeWS()
         s = Session(Config(provider="fake:demo", decider="fake", stt="fake:search"), ws)
         sent: list = []
-        create = DEFS["SessionCreate"]["examples"][0]
+        create = dict(DEFS["SessionCreate"]["examples"][0])
+        create["capabilities"] = [c for c in create.get("capabilities", []) if c != "ax.elements"]
         assert not errors(envelope("session.create", create))
         await s.create(create)
         s.media(HEADER.pack(1, 0.5, 17) + jpeg())
@@ -422,26 +412,16 @@ def test_every_frame_of_a_fake_session_validates(brain_os, monkeypatch):
         await client_says(s, "client.state", sent, held=[], frontmost_app=None, pointer={"x": 10, "y": 10})
         await client_says(s, "input.text.append", sent, text="find the search button")
         await drive(s, ws, sent, lambda ev: ev["type"] == "task.updated" and ev["data"]["state"] in ("done", "stopped"))
-        # A gated action in background mode for a target-bound client: confirm.request, then denial.
+        # A gated action in background mode: confirm.request, then denial.
         # (Deleting asks; holding keys no longer does.)
-        s.mode, s.modes, s.target_app = (
+        s.mode, s.modes = (
             ExecutionMode.BACKGROUND,
             {ExecutionMode.DRIVE, ExecutionMode.BACKGROUND},
-            "FixtureApp",
         )
         used.append(confirmed_combo(s))
         work = asyncio.create_task(s.call("act", lines=[used[-1]]))
         await drive(s, ws, sent, lambda ev: ev["type"] == "confirm.request")
         await asyncio.wait_for(work, 15)
-        await client_says(
-            s,
-            "ax.elements",
-            sent,
-            table="t1",
-            frame_seq=17,
-            frame=[128, 96],
-            elements=[{"n": 1, "role": "button", "title": "Search", "x": 10, "y": 10, "w": 20, "h": 10}],
-        )
         await client_says(s, "computer.input.nack", sent, scope="escape", cmd_ids=[], released=[])
         await s.close()
         return ws.text
@@ -536,7 +516,12 @@ SWIFT_JSON = {
 
 def spec_types(prop: dict) -> set[str] | None:
     while "$ref" in prop:
-        prop = DEFS[prop["$ref"].rsplit("/", 1)[-1]]
+        ref = prop["$ref"]
+        assert ref.startswith("#/"), ref
+        node: dict = SPEC
+        for part in ref[2:].split("/"):
+            node = node[part]
+        prop = node
     if "enum" in prop:
         return {"string" if isinstance(v, str) else "null" for v in prop["enum"]}
     t = prop.get("type")
@@ -673,3 +658,57 @@ def test_inspect_id_is_a_positive_uint32_for_region_frames_only():
             assert not errors(envelope(kind, {**fields, "inspect_id": valid}))
         for invalid in (0, -1, 2**32, True, "1", None, 1.5):
             assert errors(envelope(kind, {**fields, "inspect_id": invalid}))
+
+
+def test_command_result_schema_requires_canonical_via_and_forbids_zero_delivery_contradiction():
+    # Valid canonical receipts (including Windows workspace open-app and zero-delivery refusals)
+    for valid in (
+        {"cmd_id": "c1", "ok": True, "at": 1.0, "observed": {"via": "workspace", "open": "app", "opened_app": "Notepad"}},
+        {"cmd_id": "c2", "ok": False, "at": 1.0, "error": "stale_target", "observed": {"via": "none", "posted": "0"}},
+        {"cmd_id": "c3", "ok": False, "at": 1.0, "error": "screen_unavailable", "observed": {"via": "none"}},
+        {"cmd_id": "c4", "ok": False, "at": 1.0, "error": "effect_unknown", "observed": {"via": "hid-events", "posted": "unknown"}},
+    ):
+        assert not errors(envelope("computer.command.results", {"results": [valid]})), valid
+
+    # Invalid receipts: missing observed, empty observed, unknown/legacy channel, via=none with non-zero posted.
+    for invalid in (
+        {"cmd_id": "b1", "ok": False, "at": 1.0, "error": "stale_target"},
+        {"cmd_id": "b2", "ok": True, "at": 1.0, "observed": {}},
+        {"cmd_id": "b3", "ok": True, "at": 1.0, "observed": {"via": "windows-app", "open": "app", "opened_app": "Notepad"}},
+        {"cmd_id": "b4", "ok": True, "at": 1.0, "observed": {"via": "unknown-channel"}},
+        {"cmd_id": "b5", "ok": False, "at": 1.0, "error": "stale_target", "observed": {"via": "none", "posted": "1"}},
+        {"cmd_id": "b6", "ok": False, "at": 1.0, "error": "effect_unknown", "observed": {"via": "none", "posted": "unknown"}},
+    ):
+        assert errors(envelope("computer.command.results", {"results": [invalid]})), invalid
+
+
+def test_structured_error_and_live_state_fields_validate_against_spec():
+    for payload in (
+        {"code": "task", "message": "failed", "terminal": True, "task_id": 7, "category": "network"},
+        {"code": "step_failed", "message": "retrying", "terminal": False, "task_id": "7", "category": "task"},
+        {"code": "insufficient_credits", "message": "out of credits", "terminal": True, "category": "credits"},
+    ):
+        assert not errors(envelope("error", payload)), payload
+
+    for bad in (
+        {"code": "task", "message": "x", "terminal": "yes"},
+        {"code": "task", "message": "x", "category": "made_up"},
+        {"code": "task", "message": "x", "task_id": {"nested": 1}},
+    ):
+        assert errors(envelope("error", bad)), bad
+
+    assert not errors(
+        envelope(
+            "live.state",
+            {
+                "on": False,
+                "provider": "raixis-realtime:qwen3.8-omni-flash-realtime",
+                "error": "锐识积分不足，请充值后恢复监听。",
+                "error_code": "insufficient_credits",
+                "error_category": "credits",
+            },
+        )
+    )
+    assert errors(
+        envelope("live.state", {"on": False, "error": "x", "error_category": "unknown_category"})
+    )

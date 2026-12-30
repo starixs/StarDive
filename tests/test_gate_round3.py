@@ -73,7 +73,7 @@ async def replay(
     as_brain_host(monkeypatch, platform)
     async with client(decider="fake", platform=platform) as (ws, s):
         if elements:
-            await send(ws, "ax.elements", **payload(*elements))
+            s.elements.receive(payload(*elements))
         if focus is not None:
             await send(ws, "client.state", **STATE, ax_focus=focus)
         await asyncio.sleep(0.05)

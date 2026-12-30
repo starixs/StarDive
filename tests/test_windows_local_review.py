@@ -1,7 +1,6 @@
-"""Windows resident WS. Exercise the real session request/resolve and command sink."""
+"""Windows resident WS: verify retired legacy `local-` retry and intact Live Dialogue Consent."""
 
 import asyncio
-import json
 
 import pytest
 
@@ -10,8 +9,9 @@ from freefall.server.session import HEADER, Session
 from test_protocol_spec import DEFS, FakeWS, client_says, errors, jpeg
 
 
-@pytest.mark.parametrize("decision", ["approve", "cancel", "timeout", "scope", "invalid"])
-def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
+def test_windows_non_live_act_never_emits_legacy_local_confirm_card_or_retries_same_cmd_id(monkeypatch):
+    """Legacy `local-` card / same-cmd_id retry is retired (A3): non-Live `act` without
+    `step.confirm_handoff` must not set `confirm_handoff`, emit `confirm.request`, or reuse `cmd_id`."""
     from brain_host import as_brain_host
 
     as_brain_host(monkeypatch, "windows")
@@ -36,8 +36,6 @@ def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
         await client_says(
             s, "media.frame.meta", sent, seq=17, width=128, height=96, display=1, scale=2.0, changed_rect=[]
         )
-        token = "a" * 64
-        summary = "高风险操作，请确认"
         commands = []
         cards = []
 
@@ -59,37 +57,26 @@ def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
                         assert not errors(ev)
                         (item,) = data["cmds"]
                         commands.append(item)
-                        result = dict(cmd_id=item["cmd_id"], at=0.51, ok=True, observed={"via": "hid-events"})
-                        if len(commands) == 1:
-                            assert item["confirm_handoff"] and "confirm_token" not in item
-                            obs = {"via": "none", "posted": "0", "confirm_token": token, "confirm_summary": summary}
-                            if decision == "invalid":
-                                obs["posted"] = "1"
-                            result.update(ok=False, error="local_ax_guard_confirm", observed=obs)
-                        else:
-                            assert len(commands) == 2 and decision == "approve"
-                            assert item["confirm_token"] == token and "confirm_handoff" not in item
-                            assert item["line"] == commands[0]["line"]
+                        result = dict(
+                            cmd_id=item["cmd_id"],
+                            at=0.51,
+                            ok=False,
+                            error="local_ax_guard_confirm",
+                            observed={
+                                "via": "none",
+                                "posted": "0",
+                                "confirm_token": "a" * 64,
+                                "confirm_summary": "高风险操作，请确认",
+                            },
+                        )
                         await client_says(s, "computer.command.results", sent, results=[result])
                     elif ev["type"] == "confirm.request":
-                        assert not errors(ev)
                         cards.append(data)
-                        assert s.status == "Waiting for you" and not work.done()
-                        assert token not in json.dumps(data) and data["summary"] == summary
-                        key = data["confirm_id"]
-                        assert key == "local-" + commands[0]["cmd_id"]
-                        await client_says(s, "confirm.reply", sent, confirm_id="unrelated", approved=True)
-                        assert not s.pending[key].done()
-                        if decision == "scope":
-                            s.target_app = "changed"
-                        if decision == "timeout":
-                            s.resolve(key, None)
-                        else:
-                            await client_says(s, "confirm.reply", sent, confirm_id=key, approved=decision != "cancel")
-                        await client_says(s, "confirm.reply", sent, confirm_id=key, approved=True)
+                        await client_says(s, "confirm.reply", sent, confirm_id=data["confirm_id"], approved=True)
                 await work
-            assert len(cards) == int(decision != "invalid")
-            assert len(commands) == (2 if decision == "approve" else 1)
+            assert len(commands) == 1
+            assert "confirm_handoff" not in commands[0]
+            assert cards == []
         finally:
             work.cancel()
             await s.close()
@@ -98,15 +85,26 @@ def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
 
 
 @pytest.mark.parametrize("phrase", ["确认", "取消", "不确认"])
-def test_local_voice_never_approves_on_server(phrase):
-    from freefall.stardive.adapters import qwen_realtime
+def test_local_voice_never_approves_retired_local_prefix_on_server(phrase):
     from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.stardive.adapters import qwen_realtime
     from test_qwen_direct_session import _pcm24k_tone
     from test_qwen_live_control import Client, speech_gate
 
     async def run():
+        import json as _json
+
         client = Client("success")
+        emitted = []
+        orig_send = client.send
+
+        async def _capture_send(raw):
+            emitted.append(_json.loads(raw))
+            await orig_send(raw)
+
+        client.send = _capture_send
         s = client.session
+        s.ws = client
         agent = s.live = QwenDirectLiveAgent(
             s, adapter=qwen_realtime.QwenRealtimeAdapter("offline"), stream_audio_live=True
         )
@@ -127,8 +125,11 @@ def test_local_voice_never_approves_on_server(phrase):
             agent.flush_audio()
             await agent.duplex.events.join()
             assert not s.pending[key].done()
-            assert client.answers == ([] if phrase == "不确认" else [phrase])
-            assert not client.commands
+            # Retired legacy `local-` cards must NOT hijack live audio into `confirm_id="local-..."` transcripts.
+            assert not any(
+                ev.get("type") == "live.transcript" and (ev.get("data") or {}).get("confirm_id") == key
+                for ev in emitted
+            )
         finally:
             s.pending.pop(key, None)
             await agent.close()

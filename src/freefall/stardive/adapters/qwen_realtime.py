@@ -981,6 +981,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._system_prompt = system_prompt
             if ws is None or self._acked_system_prompt == system_prompt:
                 return
+            if not callable(getattr(ws, "send", None)):
+                self._acked_system_prompt = system_prompt
+                return
             if self._prestreamed:
                 return
             await self._sync_system_prompt_locked(ws, preserve_goal=False)
@@ -1596,11 +1599,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     raise TimeoutError
                 if speech_stopped or response_started:
                     remaining -= time.monotonic() - started
-                if recv_task in done:
-                    return recv_task.result()
-                if cancel_task is not None and cancel_task in done:
+                if cancel_task is not None and (
+                    cancel_task in done or (cancel_event is not None and cancel_event.is_set())
+                ):
+                    if recv_task in done and not recv_task.cancelled():
+                        with suppress(Exception):
+                            recv_task.exception()
                     tel.cancelled = True
                     return None
+                if recv_task in done:
+                    return recv_task.result()
                 if idle_task is not None and idle_task in done:
                     idle_aborted = True
                     return None

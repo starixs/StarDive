@@ -13,9 +13,10 @@ import asyncio
 import re
 import sys
 import time
+import uuid
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from typing import Awaitable, Callable, TextIO, Protocol
+from typing import Any, Callable, Protocol, TextIO
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -46,6 +47,8 @@ from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
+from freefall.act.keys import normalize_key
+from freefall.providers.raixis import step_request_context
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -272,12 +275,6 @@ class BrainConfig:
     # cannot hide a password field, or Accessibility is off) before it stops
     # and names the cause.
     frames_held_max_s: float = 30.0
-    # Drive in Private mode (one shared app): keys go to that app's pid, so
-    # system shortcuts and screenshot chords would do nothing or, posted to
-    # the system, reach another app or copy the whole screen. Refused here
-    # like Background's, with the rest of that turn.
-    private_drive: bool = False
-    private_capture: bool = False
 
     def __post_init__(self) -> None:
         self.mode = parse_mode(self.mode)
@@ -356,17 +353,6 @@ def opens_by_double_click(cmd: Command) -> bool:
     return cmd.verb == "double" or (
         cmd.verb == "click" and cmd.args.get("button") == "left" and cmd.args.get("count") == 2
     )
-
-
-def private_drive_shortcut(cmd: Command, platform: str | None = None) -> bool:
-    """True for a `press` Private Drive refuses: a system-wide shortcut, or
-    on macOS a screenshot chord."""
-    if global_shortcut(cmd, platform):
-        return True
-    if cmd.verb != "press" or resolve_platform(platform) != "macos":
-        return False
-    keys = chord_keys(cmd.args["keys"])
-    return keys in SCREENSHOT_COMBOS
 
 
 def global_shortcut(cmd: Command, platform: str | None = None) -> bool:
@@ -472,6 +458,7 @@ class Brain:
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
+        wait_frame_meta: Callable[[Frame], Any] | None = None,
     ):
         self.completion_trace: Callable[[str], None] | None = None
         self._trace_start = 0.0
@@ -494,6 +481,7 @@ class Brain:
         self.frames_held = frames_held
         self._verify_held: str | None = None  # why the last done check was not judged
         self.frame_ready = frame_ready
+        self.wait_frame_meta = wait_frame_meta
         # Reads and activates the frontmost app (act/focus.py); the CLI sets
         # it in live mode. None: keyboard lines are never refocused.
         self.front_app = front_app
@@ -565,7 +553,6 @@ class Brain:
         self._turn_zooms: dict[tuple, Frame] | None = None
         self.agent_trace_sink: Callable[[str], None] | None = None
         self._trace_task_id: str = ""
-        self.display_context: Callable[[], Awaitable[list[Frame]]] | None = None
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
         # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
@@ -792,12 +779,6 @@ class Brain:
             and (self._refused_turn or global_shortcut(cmd, self.cfg.platform))
         ):
             return True
-        if (
-            self.cfg.private_drive
-            and not self._releasing
-            and (self._refused_turn or private_drive_shortcut(cmd, self.cfg.platform))
-        ):
-            return True
         if not self._releasing and (self._refused_turn or self._type_too_long(cmd)):
             return True  # a type line too long for this backend, and the rest of its turn
         return False
@@ -840,22 +821,6 @@ class Brain:
                 self.feedback.append(f"{why} The rest of that turn was skipped.")
                 self.print(f"  REFUSED type of {n} characters: too long for one type line")
                 self._log("type_too_long", chars=n)
-                self._finish_timing(timing)
-                return
-            if self.cfg.private_drive:
-                self.confirmed.append(f"{cmd.as_written} (refused: private mode)")
-                if resolve_platform(self.cfg.platform) == "macos":
-                    why = (
-                        "in Private mode keys go only to the shared app, so system shortcuts (app search, "
-                        "the app switcher) and screenshots do nothing"
-                    )
-                else:
-                    why = "in Private mode system shortcuts and screenshots are not sent"
-                self.feedback.append(
-                    f"{cmd.as_written} refused: {why}. Work inside the shared app. The rest of that turn was skipped."
-                )
-                self.print(f"  REFUSED {cmd.raw}: private mode")
-                self._log("private_refused", line=cmd.raw)
                 self._finish_timing(timing)
                 return
             self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
@@ -1033,6 +998,9 @@ class Brain:
         app, focus_before = self._plan_app, self._focus
         out: list[dict | None] = []
         focus_key = (v == "press" and bool(set(a["keys"]) & FOCUS_KEYS)) or (v == "hold" and a.get("key") in FOCUS_KEYS)
+        delete_key = (
+            v == "press" and bool({normalize_key(k) or k for k in a["keys"]} & {"delete", "forwarddelete"})
+        ) or (v == "hold" and (normalize_key(str(a.get("key") or "")) or a.get("key")) in {"delete", "forwarddelete"})
         if v in ("click", "double") and "x" in a:
             out.append(self._hit(a["x"], a["y"]))
         elif v == "drag":
@@ -1043,7 +1011,7 @@ class Brain:
             and self._pointer_at is not None
         ):
             out.append(self._hit(*self._pointer_at))
-        elif focus_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
+        elif focus_key or delete_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
             out += self._focused()
         targets = [e for e in out if e]
         # Planned state after this line.
@@ -1071,9 +1039,17 @@ class Brain:
                 self._focus = a.get("element")
             elif v == "type":
                 pass  # typing stays in the focused element
-            elif v in ("el_press", "click", "double") or focus_key:
-                # A text field keeps focus once clicked; a button may open a
-                # dialog whose default button takes it.
+            elif (
+                v in ("el_press", "click", "double")
+                or focus_key
+                or (
+                    delete_key
+                    and "cmd" not in held
+                    and not (v == "press" and "cmd" in {normalize_key(k) or k for k in a["keys"]})
+                )
+            ):
+                # A text field keeps focus once clicked or edited with Backspace/Delete;
+                # a button may open a dialog whose default button takes it.
                 el = a.get("element") if v == "el_press" else (targets[0] if targets else None)
                 self._focus = el if el and el.get("role") in TEXT_ROLES else None
             else:
@@ -1232,7 +1208,6 @@ class Brain:
             return True
         if err in {
             "approval_stale",
-            "read_only_display",
             "readonly_mode",
             "skipped:readonly_mode",
             "stale_context",
@@ -1240,8 +1215,6 @@ class Brain:
             "local_ax_guard_timeout",
             "no_frame_mapping",
             "no element table",
-            "strategy_frame_advanced",
-            "display_answer_changed",
             "selection_unverified",
             "folder_target_changed",
             "folder_target_mismatch",
@@ -1772,8 +1745,7 @@ class Brain:
             timing.extra["error"] = "no_pointer"
             self.confirmed.append(f"{cmd.raw} (error: no pointer lane)")
             self.feedback.append(
-                "point is unavailable here: it needs FREEFALL_POINTER and a client with a target app. "
-                "Use click/move/scroll lines instead."
+                "point is unavailable here: it is disabled in single-screen mode. Use click/move/scroll lines instead."
             )
             self._finish_timing(timing)
             return
@@ -2001,7 +1973,27 @@ class Brain:
         self.draw_budget.new_turn()
         while True:
             frames = self.ring.latest(self.cfg.frames_per_turn)
+            if not frames:
+                if (why := await self._wait_frames()) is not None:
+                    if not self._stopping():
+                        self.killswitch.trigger(f"the app stopped sending the screen: {why}")
+                    return 0, True
+                deadline = self.clock.now() + self.cfg.frames_held_max_s
+                while not self.ring.newest():
+                    if self._stopping():
+                        return 0, True
+                    if self.frames_held and self.frames_held() is not None:
+                        break
+                    rem = deadline - self.clock.now()
+                    if rem <= 0:
+                        if not self._stopping():
+                            self.killswitch.trigger("the app stopped sending the screen: no screen frame")
+                        return 0, True
+                    await self.ring.wait_first(timeout=min(0.1, rem))
+                continue
             frame = frames[-1]
+            if self.wait_frame_meta is not None:
+                await self.wait_frame_meta(frame)
             self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
             # A new turn: lines that move focus have run, and client_focus() reads
             # their time against the client's reports instead.
@@ -2037,13 +2029,6 @@ class Brain:
                 and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq
             ):
                 t.feedback_t = request_t
-        references = await self.display_context() if self.display_context else []
-        if self.display_context and (self.killswitch.stopped or (self.frame_ready and not self.frame_ready(frame))):
-            return 0, False
-        # Transport priority determines which views arrive. Stable screen
-        # numbers determine presentation. Do not turn the fastest reference
-        # into the first screen when a model counts attachments in order.
-        references.sort(key=lambda f: f.meta.get("ordinal", 65))
         coordinate_image = len(frames)
         if self.extra_images:
             if len(self.extra_images) > 1:
@@ -2053,32 +2038,11 @@ class Brain:
                 self.extra_images = [self.extra_images[i] for i in sorted(last.values())]
             # The number of full screenshots is only known on this turn.
             zooms = ". ".join(
-                f"Image {i} shows {crop.label}"
-                for i, crop in enumerate(self.extra_images, coordinate_image + len(references) + 1)
+                f"Image {i} shows {crop.label}" for i, crop in enumerate(self.extra_images, coordinate_image + 1)
             )
             self.feedback.append(
                 f"Use image {coordinate_image} for screen coordinates. "
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
-            )
-        if references:
-            labels = ", ".join(
-                f"image {i} = thumbnail index for screens {f.meta['overview']}. Ask for the screen number if details are too small"
-                if "overview" in f.meta
-                else f"image {i} = screen {f.meta['ordinal']} (display {f.meta['display']}, origin {f.meta['origin']})"
-                for i, f in enumerate(references, coordinate_image + 1)
-            )
-            history = (
-                f"The first {coordinate_image - 1} images show earlier states of screen 1. "
-                if coordinate_image > 1
-                else ""
-            )
-            self.feedback.append(
-                history
-                + f"Use only image {coordinate_image} (screen 1, display {frame.meta['display']}, origin {frame.meta['origin']}) for input and coordinates. "
-                f"Other shared screens are read-only context ({labels}). Never click or type into them. "
-                "When comparing screens, report each requested screen with its own number and visible contents. "
-                "If the target is on another screen, ask the user to select it for input. "
-                "If more than one screen matches, ask which. Screens may have different capture times."
             )
         landmarks = [] if local_lines else await self._frame_hints(frame)
         if landmarks and (self.killswitch.stopped or (self.frame_ready and not self.frame_ready(frame))):
@@ -2113,9 +2077,7 @@ class Brain:
             and not self._actions_run
         ):
             goal, issue = FolderGoal.resolve(self.task, table)
-            if issue and self.cfg.private_capture and unresolved_folder(self.task, table, issue):
-                # Do not turn an ambiguous folder request into unbound pixels
-                # or let a completion score substitute for a unique source row.
+            if issue and unresolved_folder(self.task, table, issue):
                 self._folder_issue = issue
                 self._progress(check="folder_unconfirmed", reason=issue)
                 return 0, True
@@ -2133,7 +2095,7 @@ class Brain:
         )
         self.feedback = []
         zoom_count = len(self.extra_images)
-        images = list(frames) + references + self.extra_images
+        images = list(frames) + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
             self.space,
@@ -2148,11 +2110,6 @@ class Brain:
         )
         if note := getattr(self.provider, "planner_note", ""):
             prompt += "\n" + note
-        if self.display_context and not self.cfg.draw:
-            prompt += (
-                '\nFor a screen-reading question, put the complete answer in one done "answer" line. '
-                'Use say "question" if you need clarification. Do not act to answer a read-only question.'
-            )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
@@ -2784,6 +2741,8 @@ class Brain:
                 hit = self.table.at(x, y)
                 if isinstance(hit, dict):
                     elements = [hit]
+        elif {normalize_key(k) or k for k in keys} & {"delete", "forwarddelete"}:
+            elements = self._focused()
         under = ""
         context = f"Task: {self.task}\nRecent: "
         if needs_approval(cmd, context, under, elements, keys):
@@ -3655,9 +3614,7 @@ class Brain:
             and requested_target.endswith("文件夹")
             and requested_target != "文件夹"
         )
-        self._navigation = self._folder_request and (
-            self.cfg.mode.is_background or self.cfg.private_drive or self._named_folder
-        )
+        self._navigation = self._folder_request and (self.cfg.mode.is_background or self._named_folder)
         if self.tasks.active() is None:
             if self.note_task_id is None:
                 self.tasks.add(task, activate=True)
@@ -3698,6 +3655,8 @@ class Brain:
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
+        step_request_id: str | None = None
+        step_attempt = 0
         while turn < self._turn_budget:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -3765,7 +3724,11 @@ class Brain:
             # _turn hands these to the model and clears them; a turn planned
             # again after a model blip gets them back.
             feedback_before, images_before = list(self.feedback), list(self.extra_images)
-            turn_task = asyncio.create_task(self._turn(turn))
+            if step_request_id is None:
+                step_request_id = uuid.uuid4().hex
+                step_attempt = 0
+            with step_request_context(step_request_id, step_attempt):
+                turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
                     p = await early
@@ -3814,6 +3777,8 @@ class Brain:
                         "Your last reply could not be read by the model server. Answer in plain command "
                         "lines only, one per line, with no XML or tool-call markup."
                     )
+                    step_request_id = None
+                    step_attempt = 0
                     turn -= 1  # the same turn again
                     continue
                 wait = blip_delay(exc) if self._model_failed else None
@@ -3823,6 +3788,7 @@ class Brain:
                     # nothing ran, so planning the turn once more is safe.
                     # Once per turn; a second failure ends the run below.
                     blip_retried = True
+                    step_attempt += 1
                     self.print(
                         f"model call failed ({error_text(exc, limit=200)}); trying this turn once more in {wait:g} s"
                     )
@@ -3850,6 +3816,8 @@ class Brain:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
             reread = blip_retried = False
+            step_request_id = None
+            step_attempt = 0
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"

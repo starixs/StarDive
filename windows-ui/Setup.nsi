@@ -1,38 +1,24 @@
 Unicode True
 RequestExecutionLevel user
 ManifestDPIAware true
-!ifdef CAPTION_STAGE
- SetCompressor /SOLID zlib
-!else
- SetCompressor /SOLID lzma
-!endif
+SetCompressor /SOLID zlib
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "x64.nsh"
 !include "nsDialogs.nsh"
 !include "WordFunc.nsh"
-!ifdef CAPTION_STAGE
- !define APP "StarDive"
- !define APP_DIR "StarDiveDesktop"
- !ifndef CAPTION_VERSION
-  !define CAPTION_VERSION "0.0.29.0"
- !endif
- !define APP_VERSION "${CAPTION_VERSION}"
- !define APP_STAGE "${CAPTION_STAGE}"
- !define MANIFESTS "${CAPTION_MANIFESTS}"
- !define INSTALL_NOTE "为当前用户安装，需要 Windows x64 和 WebView2 运行时。"
- !define FINISH_NOTE "启动前请从托盘退出其他版本的 StarDive。登录和偏好设置沿用当前 Windows 用户的配置。"
- OutFile "${CAPTION_OUTPUT}"
-!else
- !define APP "StarDive 智能助手"
- !define APP_DIR "StarDiveIsland"
- !define APP_VERSION "0.0.6.0"
- !define APP_STAGE "..\clients\windows\packaging\out\stage"
- !define MANIFESTS "..\clients\windows\packaging\out\ui-temp"
- !define INSTALL_NOTE "为当前用户安装，无需单独安装运行环境。"
- !define FINISH_NOTE "点击“完成”进入首次设置。设置完成后，屏幕顶部会出现深色小岛。"
- OutFile "..\dist\StarDive-windows-x64.exe"
+!include "FileFunc.nsh"
+!define APP "StarDive"
+!define APP_DIR "StarDiveDesktop"
+!ifndef CAPTION_VERSION
+ !define CAPTION_VERSION "0.0.29.0"
 !endif
+!define APP_VERSION "${CAPTION_VERSION}"
+!define APP_STAGE "${CAPTION_STAGE}"
+!define MANIFESTS "${CAPTION_MANIFESTS}"
+!define INSTALL_NOTE "为当前用户安装，需要 Windows x64 和 WebView2 运行时。"
+!define FINISH_NOTE "启动前请从托盘退出其他版本的 StarDive。登录和偏好设置沿用当前 Windows 用户的配置。"
+OutFile "${CAPTION_OUTPUT}"
 !define REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_DIR}Local"
 !define ICON "..\clients\windows\packaging\StarDive.ico"
 !define MUI_ICON "${ICON}"
@@ -63,12 +49,65 @@ Var LaunchApp
 Var ShowFolder
 Var FinishPage
 Var Previous
+Function WaitForUpdaterParent
+ Push $0
+ Push $1
+ Push $2
+ ${GetParameters} $0
+ ClearErrors
+ ${GetOptions} $0 "/WAITPID=" $1
+ IfErrors wait_done
+ StrCmp $1 "" wait_done
+ IntCmp $1 0 wait_done wait_done 0
+ System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i r1) p .r2'
+ ${If} $2 != 0
+  System::Call 'kernel32::WaitForSingleObject(p r2, i 15000) i .r0'
+  System::Call 'kernel32::CloseHandle(p r2)'
+ ${EndIf}
+ wait_done:
+ ClearErrors
+ Pop $2
+ Pop $1
+ Pop $0
+FunctionEnd
+
+Function ProbeFileUnlocked
+ Exch $0
+ Push $1
+ Push $2
+ IfFileExists "$0" 0 probe_ok
+ StrCpy $2 10
+ probe_loop:
+ ; DELETE (0x00010000), dwShareMode=0 (exclusive), OPEN_EXISTING (3)
+ System::Call 'kernel32::CreateFileW(w r0, i 0x00010000, i 0, p 0, i 3, i 0, p 0) p .r1'
+ ${If} $1 != -1
+ ${AndIf} $1 != 0
+  System::Call 'kernel32::CloseHandle(p r1)'
+  Goto probe_ok
+ ${EndIf}
+ IntOp $2 $2 - 1
+ IntCmp $2 0 probe_locked probe_locked 0
+ Sleep 300
+ Goto probe_loop
+ probe_locked:
+ StrCpy $0 "1"
+ Goto probe_done
+ probe_ok:
+ StrCpy $0 "0"
+ probe_done:
+ ClearErrors
+ Pop $2
+ Pop $1
+ Exch $0
+FunctionEnd
+
 Function .onInit
  SetShellVarContext current
  ${IfNot} ${RunningX64}
   MessageBox MB_ICONSTOP "此安装包需要 64 位 Windows 系统。" /SD IDOK
   Abort
  ${EndIf}
+ Call WaitForUpdaterParent
  ReadRegStr $0 HKCU "${REG}" "InstallLocation"
  StrCmp $0 "" done
  IfFileExists "$0\Uninstall.exe" 0 done
@@ -88,7 +127,10 @@ Function CheckFolder
  MessageBox MB_ICONEXCLAMATION "更新时请保留原安装目录 $Previous。如需更换目录，请先卸载已有版本。" /SD IDOK
  Abort
  reuse:
- ; Safely remove an empty leftover rollback directory so it never blocks future upgrades.
+ ; Safely remove an empty or previously-discarded leftover rollback directory so it never blocks future upgrades.
+ IfFileExists "$INSTDIR\.stardive-rollback\.discarded" 0 check_rollback
+ RMDir /r "$INSTDIR\.stardive-rollback"
+ check_rollback:
  RMDir "$INSTDIR\.stardive-rollback"
  IfFileExists "$INSTDIR\.stardive-rollback\*.*" 0 done
  MessageBox MB_ICONSTOP "此目录中有上次中断的安装备份（$INSTDIR\.stardive-rollback）。请先退出 StarDive，对照备份目录中的 manifest.txt 核对并恢复文件，或将备份目录移走后再重试。" /SD IDOK
@@ -150,6 +192,19 @@ Section
  Call CheckFolder
  SetOutPath "$INSTDIR"
  StrCmp $Previous "" extract
+ Call WaitForUpdaterParent
+ Push "$INSTDIR\StarDiveDesktop.exe"
+ Call ProbeFileUnlocked
+ Pop $0
+ StrCmp $0 "0" 0 files_in_use
+ Push "$INSTDIR\bin\stardive-windows.exe"
+ Call ProbeFileUnlocked
+ Pop $0
+ StrCmp $0 "0" 0 files_in_use
+ Push "$INSTDIR\brain\python\python.exe"
+ Call ProbeFileUnlocked
+ Pop $0
+ StrCmp $0 "0" 0 files_in_use
  ClearErrors
  CreateDirectory "$INSTDIR\.stardive-rollback"
  IfErrors report
@@ -176,10 +231,28 @@ Section
  WriteRegStr HKCU "${REG}" "Publisher" "Beijing Starixs Technology Co., Ltd"
  IfErrors failed
  StrCmp $Previous "" done
+ FileOpen $0 "$INSTDIR\.stardive-rollback\.discarded" w
+ ${If} $0 != ""
+  FileWrite $0 "discarded$\r$\n"
+  FileClose $0
+ ${EndIf}
  !include "${MANIFESTS}\discard.nsh"
- Delete "$INSTDIR\.stardive-rollback\manifest.txt"
+ Delete /REBOOTOK "$INSTDIR\.stardive-rollback\manifest.txt"
+ Delete "$INSTDIR\.stardive-rollback\.discarded"
  RMDir "$INSTDIR\.stardive-rollback"
+ IfFileExists "$INSTDIR\.stardive-rollback\*.*" 0 done
+ ; Keep the discarded marker when a locked leftover remains so future upgrades
+ ; and app startup recognize the backup as obsolete rather than interrupted.
+ FileOpen $0 "$INSTDIR\.stardive-rollback\.discarded" w
+ ${If} $0 != ""
+  FileWrite $0 "discarded$\r$\n"
+  FileClose $0
+ ${EndIf}
+ RMDir /REBOOTOK "$INSTDIR\.stardive-rollback"
  Goto done
+ files_in_use:
+ MessageBox MB_ICONSTOP "StarDive 或其后台服务仍在运行，相关文件被占用。请先从系统托盘完全退出 StarDive 后再重试安装。" /SD IDOK
+ Abort
  failed:
  StrCmp $Previous "" report
  restore:
@@ -217,6 +290,9 @@ Section "Uninstall"
  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDiveIslandTest007"
  StrCmp $1 '"$INSTDIR\StarDiveDesktop.exe"' 0 +2
  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDiveIslandTest007"
+ ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDive"
+ StrCmp $1 '"$INSTDIR\StarDiveDesktop.exe"' 0 +2
+ DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDive"
  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_DIR}"
  StrCmp $1 '"$INSTDIR\StarDiveDesktop.exe"' 0 +2
  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_DIR}"

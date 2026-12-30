@@ -92,11 +92,10 @@ fn client_payloads_fit_the_spec() {
             modes: vec![Mode::Background],
             mode: Mode::Background,
             input_backend: "uia".into(),
-            target_app: Some("FixtureApp".into()),
-            capture: Some(brain::Capture::App),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
             confirmations: Some(true),
             platform: Some("windows".into()),
+            app_notes: None,
             owner_nonce: Some("0123456789abcdef".repeat(4)),
             owner_proof: Some("414478ee5e3b3849c5c20943ae231d5df63f434a806eda17eb925f534425b349".into()),
         },
@@ -119,7 +118,6 @@ fn client_payloads_fit_the_spec() {
             scale: 1.0,
             changed_rect: Some(vec![]),
             region: Some([0.0; 4]),
-            windows: Some(1),
             captured: Some(0.5),
             mapping_floor: Some(1),
             tile_grid: Some("AAAA".into()),
@@ -140,7 +138,7 @@ fn client_payloads_fit_the_spec() {
             ok: false,
             at: 1.0,
             error: Some("stale_target".into()),
-            observed: Some(json!({})),
+            observed: json!({"via": "none", "posted": "0"}),
         },
     );
     keys_fit(
@@ -166,7 +164,24 @@ fn client_payloads_fit_the_spec() {
         &ClientState {
             held: vec![],
             frontmost_app: None,
-            pointer: Point { x: 1.0, y: 2.0 },
+            frontmost_bundle: None,
+            pointer: Some(Point { x: 1.0, y: 2.0 }),
+            ax_focus: None,
+            frames_held: None,
+            frames_held_since: None,
+        },
+    );
+    keys_fit(
+        &s,
+        "ClientState",
+        &ClientState {
+            held: vec![],
+            frontmost_app: None,
+            frontmost_bundle: None,
+            pointer: None,
+            ax_focus: None,
+            frames_held: None,
+            frames_held_since: None,
         },
     );
     keys_fit(
@@ -195,18 +210,6 @@ fn client_payloads_fit_the_spec() {
     for e in &els {
         keys_fit(&s, "AXElement", e);
     }
-    keys_fit(
-        &s,
-        "AXElements",
-        &AxElements {
-            table: "t1".into(),
-            frame_seq: 1,
-            frame: [10, 10],
-            elements: Some(els.clone()),
-            truncated: Some(true),
-            unchanged: None,
-        },
-    );
     keys_fit(
         &s,
         "AXResult",

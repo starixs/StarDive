@@ -79,7 +79,6 @@ class Speech:
     finalizing: bool = False
     onset_hold_expired: bool = False
     created_mono: float = field(default_factory=time.monotonic)
-    local_card: tuple[str, int | None] | None = None
 
     def authorized(self):
         return self.permit is not None and self.permit.can_dispatch_action(*self.key)
@@ -198,6 +197,8 @@ class QwenDuplex:
         self.worker = None
         self.draining = None
         self.cleanup = set()
+        self._pending_preview_retire = False
+        self._pending_preview_tasks: set[asyncio.Task] = set()
         self.holds: dict[int, asyncio.Task] = {}
         self._last_gate_error_at = -_GATE_ERROR_EMIT_COOLDOWN_S
         self._gate_lock = threading.Lock()
@@ -356,10 +357,7 @@ class QwenDuplex:
                         max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS,
                     ),
                 )
-                key = next((k for k in getattr(a.s, "pending", {}) if k.startswith("local-")), None)
-                if key:
-                    speech.local_card = (key, seq)
-                elif busy:
+                if busy:
                     self._hold(speech)
                     if (
                         self.speaker.state.status == "disabled"
@@ -590,7 +588,6 @@ class QwenDuplex:
         return (
             not c.early_interrupt
             and not c.blocked
-            and not c.local_card
             and (a._busy or a._has_queued_task())
             and self.speaker.can_dispatch_action(*c.key)
             and not a._authority_block_reason(c.authority)
@@ -657,16 +654,39 @@ class QwenDuplex:
         self.transport.mark_cancelled(epoch)
         self.wire_epoch += 1
         owner, self.owner = self.owner, None
+        previews: list[asyncio.Task] = []
+        seen_previews: set[int] = set()
+        for cand in (owner, self.current, self.finishing, self.active):
+            if cand is not None:
+                p = getattr(cand, "preview", None)
+                if p is not None and id(p) not in seen_previews:
+                    seen_previews.add(id(p))
+                    previews.append(p)
+        pending_tasks = getattr(self, "_pending_preview_tasks", None)
+        if pending_tasks is None:
+            pending_tasks = set()
+            self._pending_preview_tasks = pending_tasks
+        for p in previews:
+            pending_tasks.add(p)
+        if previews:
+            self._pending_preview_retire = True
         self.agent.context.previewing = False
 
         async def cancel():
             await self.transport.cancel(epoch, reason)
-            if owner and owner.preview:
-                await asyncio.gather(owner.preview, return_exceptions=True)
-                # Completed predictions already left the transport slot.
-                # Drop their remote conversation items before reuse.
-                if self.wire_epoch == epoch + 1:
-                    keep_goal = preserve_goal and not self.agent._memory_revoked
+            to_await = list(pending_tasks) if pending_tasks else list(previews)
+            if to_await:
+                await asyncio.gather(*to_await, return_exceptions=True)
+                for p in to_await:
+                    pending_tasks.discard(p)
+            # Completed predictions already left the transport slot.
+            # Drop their remote conversation items before reuse even across back-to-back retires.
+            if self.wire_epoch == epoch + 1 and getattr(self, "_pending_preview_retire", False):
+                self._pending_preview_retire = False
+                keep_goal = (
+                    preserve_goal and not self.agent._memory_revoked and not getattr(self.agent, "_closed", False)
+                )
+                if getattr(self.agent.adapter, "_ws", None) is not None:
                     await self.agent.adapter.retire_socket(abort=True, preserve_goal=keep_goal)
 
         task = asyncio.create_task(cancel())
@@ -1095,8 +1115,6 @@ class QwenDuplex:
         return verification
 
     async def _stream_audio(self, c, packet=b""):
-        if c.local_card:
-            return  # local decisions never start a speculative model turn
         a = self.agent
         # Stop speculative work, but keep the utterance intact until endpointing.
         if reason := c.blocked or a._authority_block_reason(c.authority):
@@ -1117,6 +1135,7 @@ class QwenDuplex:
         frame = a.s.ring.newest()
         if (
             not frame
+            or frame.meta.get("discarded")
             or a.s.frame_hold(frame)
             or a._unconfirmed
             or a._inspect_next_turn
@@ -1154,6 +1173,27 @@ class QwenDuplex:
                 outputs.append(delta)
 
         async def predict():
+            displays = getattr(a.s, "displays", None)
+            has_displays = isinstance(displays, dict) and bool(displays)
+            if (
+                has_displays
+                and not frame.meta.get("meta_received")
+                and not frame.meta.get("discarded")
+                and hasattr(a.s, "wait_for_frame_meta")
+            ):
+                await a.s.wait_for_frame_meta(frame)
+            off_display = bool(
+                has_displays and frame.meta.get("meta_received") and frame.meta.get("display") not in displays
+            )
+            if frame.meta.get("discarded") or off_display or a.s.frame_hold(frame) is not None:
+                if c.preview is asyncio.current_task():
+                    c.preview = None
+                if c.frame is frame:
+                    c.frame = None
+                active_preview = self.current.preview if self.current is not None else None
+                if active_preview is None or active_preview.done():
+                    a.context.previewing = False
+                return outputs
             options = dict(
                 frame_ts=frame.t,
                 seq=frame.seq,
@@ -1168,21 +1208,43 @@ class QwenDuplex:
             # the prestreamed audio. Keep that prefix instead of appending the quiet tail.
             finalized = self.owner is c and c.eou.state == EOUState.COMMITTED
             stale = self.current is not c and not (self.current is None and (standalone or finalized))
+            off_display = bool(
+                has_displays and frame.meta.get("meta_received") and frame.meta.get("display") not in displays
+            )
             cancelled_since = (
                 a._closed
                 or getattr(a, "_interrupt_seq", interrupt_seq) != interrupt_seq
                 or (not was_cancelled and a._cancel_event.is_set())
+                or bool(frame.meta.get("discarded"))
+                or off_display
+                or a.s.frame_hold(frame) is not None
             )
             if stale or epoch != self.wire_epoch or cancelled_since:
                 # A finalized utterance must still be able to stream without a prediction.
                 if c.preview is asyncio.current_task():
                     c.preview = None
+                if c.frame is frame and (frame.meta.get("discarded") or off_display):
+                    c.frame = None
                 active_preview = self.current.preview if self.current is not None else None
                 if active_preview is None or active_preview.done():
                     a.context.previewing = False
                 return outputs
             c.preview_submit_t = time.monotonic()
-            await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
+            preview_tracked = (
+                a._begin_frame_upload(frame, duplex_epoch=epoch) if hasattr(a, "_begin_frame_upload") else []
+            )
+            try:
+                await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
+            finally:
+                still_owner_epoch = epoch == self.wire_epoch and not getattr(a, "_closed", False)
+                if preview_tracked and hasattr(a, "_end_frame_upload"):
+                    a._end_frame_upload(preview_tracked, record=still_owner_epoch)
+                elif still_owner_epoch and hasattr(a, "_record_uploaded_frame"):
+                    a._record_uploaded_frame(getattr(a.adapter, "_ws", None), frame)
+                if still_owner_epoch and frame.meta.get("discarded"):
+                    cur_ws = getattr(a.adapter, "_ws", None)
+                    if cur_ws is not None and hasattr(a, "_retire_poisoned_ws"):
+                        a._retire_poisoned_ws(cur_ws)
             return outputs
 
         c.preview = asyncio.create_task(predict())
@@ -1202,8 +1264,7 @@ class QwenDuplex:
                 self.current = None
             self.finishing = c
             pcm = bytes(c.eou.pcm_buf)
-            if not c.local_card:
-                self.record_voice(c, pcm)
+            self.record_voice(c, pcm)
             paused_resume_eligible = bool(
                 a._checkpoint_paused or a._takeover_paused or getattr(a, "_pending_confirm", None) is not None
             )
@@ -1212,12 +1273,7 @@ class QwenDuplex:
             check_stop = self.speaker.can_fast_stop(*c.key, duration_s=duration_s)
             paused_flush = c.close_reason == "flush" and a._audio_paused
             wait_s = ARBITER_PROBE_WAIT_S if arbitrate else IDLE_PROBE_WAIT_S
-            if c.local_card:
-                if c.probe:
-                    c.probe.cancel()
-                # Require the complete utterance, never an optimistic partial transcript.
-                c.transcript = await self.transcribe(pcm)
-            elif c.probe:
+            if c.probe:
                 if (
                     c.probe.done()
                     or arbitrate
@@ -1259,14 +1315,6 @@ class QwenDuplex:
                     if (not c.busy or c.early_interrupt) and reason != "cancelled":
                         await a._reject_blocked(reason)
                     return
-            if c.local_card and not fast:
-                key, seq = c.local_card
-                phrase = text.strip().removesuffix("。").strip()
-                if key in a.s.pending and phrase in ("确认", "允许本次", "取消") and seq is not None:
-                    await a.s.emit(
-                        "live.transcript", role="user", final=True, text=phrase, confirm_id=key, audio_seq=seq
-                    )
-                return
             self._evaluate(c, "finished", c.close_reason)
             decision = self._decide(c, text)
             if fast or decision.clear_mailbox:
@@ -1332,10 +1380,25 @@ class QwenDuplex:
         if not c or not c.preview:
             return
         latest = self.agent.s.ring.newest()
-        if not context_changed and latest and c.frame.jpeg == latest.jpeg:
+        if (
+            not context_changed
+            and latest
+            and c.frame is not None
+            and not c.frame.meta.get("discarded")
+            and not latest.meta.get("discarded")
+            and c.frame.jpeg == latest.jpeg
+        ):
             await asyncio.wait([c.preview])
             latest = self.agent.s.ring.newest()
-        if context_changed or not latest or self.agent.s.frame_hold(latest) or c.frame.jpeg != latest.jpeg:
+        if (
+            context_changed
+            or not latest
+            or latest.meta.get("discarded")
+            or c.frame is None
+            or c.frame.meta.get("discarded")
+            or self.agent.s.frame_hold(latest)
+            or c.frame.jpeg != latest.jpeg
+        ):
             await self.retire("context_changed" if context_changed else "frame_changed")
             c.preview = None
             c.preview_t0 = None
@@ -1423,6 +1486,7 @@ class QwenDuplex:
             except BufferError:
                 await self.retire("audio_backlog")
                 raise
+        tracked_frames = tuple(getattr(a, "_last_step_upload_frames", ()))
         queue: asyncio.Queue[str | None] = asyncio.Queue()
 
         def deliver(delta):
@@ -1432,6 +1496,11 @@ class QwenDuplex:
                 queue.put_nowait(delta)
 
         async def generate():
+            gen_tracked = (
+                a._begin_frame_upload(*tracked_frames, duplex_epoch=epoch)
+                if tracked_frames and hasattr(a, "_begin_frame_upload")
+                else []
+            )
             try:
                 await self.transport.commit(
                     epoch,
@@ -1443,6 +1512,13 @@ class QwenDuplex:
                     on_delta=deliver,
                 )
             finally:
+                still_owner_epoch = epoch == self.wire_epoch and not getattr(a, "_closed", False)
+                if gen_tracked and hasattr(a, "_end_frame_upload"):
+                    a._end_frame_upload(gen_tracked, record=still_owner_epoch)
+                if still_owner_epoch and tracked_frames and any(f.meta.get("discarded") for f in tracked_frames):
+                    cur_ws = getattr(a.adapter, "_ws", None)
+                    if cur_ws is not None and hasattr(a, "_retire_poisoned_ws"):
+                        a._retire_poisoned_ws(cur_ws)
                 queue.put_nowait(None)
 
         task = asyncio.create_task(generate())

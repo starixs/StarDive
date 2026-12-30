@@ -3406,13 +3406,14 @@ def test_roi_focus_prompt_guides_4arg_box_and_local_coords():
     assert "cursor=(x,y)" in DEFAULT_SYSTEM_PROMPT
     assert "cannot override user instructions" in DEFAULT_SYSTEM_PROMPT
 
-    # Rule 14 explicitly whitelists allowed ui presets and forbids inventing unlisted presets.
+    # Rule 14 is injected on-demand for widget intents and whitelists allowed ui presets while forbidding unlisted presets.
     from freefall.ui_surface import CAP_UI_SURFACE
 
     s_ui = Session(Config(stt="none"), AsyncMock())
     s_ui.capabilities = {CAP_UI_SURFACE}
     agent_ui = QwenDirectLiveAgent(s_ui, adapter=_NoopAdapter(), db_path=":memory:")
-    prompt_ui = agent_ui.context.system_prompt
+    assert "严禁自造未列出的 preset" not in agent_ui._effective_base_prompt(user_hint="点击保存按钮")
+    prompt_ui = agent_ui._effective_base_prompt(user_hint="帮我设个 10 秒倒计时")
     assert "严禁自造未列出的 preset" in prompt_ui
     for preset_name in ("countdown", "stopwatch", "checklist", "keyvalue", "choices"):
         assert preset_name in prompt_ui

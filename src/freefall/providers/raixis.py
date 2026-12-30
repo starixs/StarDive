@@ -3,24 +3,39 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from functools import partial
 from typing import Any, NoReturn
 
 import httpx
 
-from .. import raixis_auth
-from ..config import Config
-from ._http import sse_json
-from .ark import ArkProvider, _UpstreamProviderError
-from .base import ProviderError, StreamTiming, UpstreamAuthError
+from freefall import raixis_auth
+from freefall.config import Config
+from freefall.providers._http import sse_json
+from freefall.providers.ark import ArkProvider, _UpstreamProviderError
+from freefall.providers.base import ProviderError, StreamTiming, UpstreamAuthError
 
 _LOGIN_REQUIRED_MSG = "尚未登录锐识账号，请先执行 stardive login 登录。"
 _AUTH_EXPIRED_MSG = "锐识登录已失效，请重新登录（stardive login）。"
+_STEP_REQUEST_CTX: ContextVar[tuple[str, int] | None] = ContextVar("raixis_step_request_ctx", default=None)
+_MAX_TRACKED_REQUEST_IDS = 64
+
+
+@contextmanager
+def step_request_context(request_id: str, attempt: int = 0) -> Iterator[None]:
+    """Bind a stable per-step idempotency key and retry attempt for Raixis requests."""
+    token = _STEP_REQUEST_CTX.set((request_id, max(0, int(attempt))))
+    try:
+        yield
+    finally:
+        _STEP_REQUEST_CTX.reset(token)
 
 
 def _clean_token(raw: object, *, missing_msg: str) -> str:
@@ -72,6 +87,7 @@ class RaixisProvider(ArkProvider):
         self.timing = StreamTiming()
         self._session_id = f"sd-{uuid.uuid4().hex[:20]}"
         self._turn = 0
+        self._request_state: OrderedDict[str, tuple[int, int | None]] = OrderedDict()
 
     @property
     def key_missing(self) -> bool:
@@ -110,8 +126,24 @@ class RaixisProvider(ArkProvider):
             token = _clean_token(raw_token, missing_msg=_LOGIN_REQUIRED_MSG)
             can_retry = True
 
-        turn = self._turn
-        self._turn += 1
+        ctx = _STEP_REQUEST_CTX.get()
+        if ctx is not None:
+            request_id, retry_attempt = ctx
+            state = self._request_state.get(request_id)
+            if state is not None:
+                turn = state[0]
+                self._request_state.move_to_end(request_id)
+            else:
+                turn = self._turn
+                self._turn += 1
+                self._request_state[request_id] = (turn, None)
+                while len(self._request_state) > _MAX_TRACKED_REQUEST_IDS:
+                    self._request_state.popitem(last=False)
+        else:
+            request_id = uuid.uuid4().hex
+            retry_attempt = 0
+            turn = self._turn
+            self._turn += 1
         payload: dict[str, Any] = {
             "model": self.model,
             "input": items,
@@ -125,6 +157,7 @@ class RaixisProvider(ArkProvider):
         if strategy is not None:
             payload["stardive_strategy"] = strategy
 
+        last_sent_attempt: int | None = None
         for attempt in range(2):
             # The structured decider can have several risk checks in flight.
             timing = self.timing = StreamTiming()
@@ -132,11 +165,33 @@ class RaixisProvider(ArkProvider):
             # last command, so check any final text before the brain flushes it.
             buffered: list[str] | None = [] if transcript or json_object else None
             yielded = False
+            if ctx is not None:
+                state = self._request_state.get(request_id)
+                if state is not None:
+                    turn, last_attempt = state
+                    wire_attempt = retry_attempt if last_attempt is None else max(retry_attempt, last_attempt + 1)
+                else:
+                    # Evicted while awaiting 401 refresh: preserve bound `turn` and advance monotonically.
+                    wire_attempt = (
+                        max(retry_attempt, attempt)
+                        if last_sent_attempt is None
+                        else max(retry_attempt, last_sent_attempt + 1)
+                    )
+                self._request_state[request_id] = (turn, wire_attempt)
+                self._request_state.move_to_end(request_id)
+                while len(self._request_state) > _MAX_TRACKED_REQUEST_IDS:
+                    self._request_state.popitem(last=False)
+                last_sent_attempt = wire_attempt
+            else:
+                wire_attempt = attempt
             headers = {
                 **raixis_auth.client_headers(),
                 "Authorization": f"Bearer {token}",
                 "X-SeedDive-Session-Id": self._session_id,
                 "X-SeedDive-Turn": str(turn),
+                "X-SeedDive-Request-Id": request_id,
+                "Idempotency-Key": request_id,
+                "X-SeedDive-Attempt": str(wire_attempt),
             }
             stream = self._stream_responses_once(
                 headers=headers,

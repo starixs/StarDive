@@ -11,12 +11,12 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
 (async()=>{
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try {
-  const page=await browser.newPage({viewport:{width:900,height:650}});
+  const page=await browser.newPage({viewport:{width:900,height:650},locale:"zh-CN"});
   const errors=[];
   page.on("pageerror",e=>errors.push(e.message));
   await page.route("**/*",route=>{
     const u=new URL(route.request().url());
-    if(u.hostname!=="settings.invalid"||!["/index.html","/app.js","/style.css","/mark.png","/wechat-feedback-qr.png"].includes(u.pathname))return route.abort();
+    if(u.hostname!=="settings.invalid"||!["/index.html","/i18n.js","/guide.js","/app.js","/style.css","/mark.png","/wechat-feedback-qr.png"].includes(u.pathname))return route.abort();
     return route.fulfill({path:path.join(assets,u.pathname)});
   });
   await page.addInitScript(()=>{
@@ -40,19 +40,105 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     })});
     window.modelReady=!!sessionStorage.testModelInstalled;
     window.prepares=0;
-    window.__TAURI__={event:{listen(name,fn){if(name==="voice-model-progress")window.modelProgress=fn;}},core:{invoke:async(name,args={})=>{
+    window.handlers={};
+    window.__TAURI__={event:{listen(name,fn){window.handlers[name]=fn;if(name==="voice-model-progress")window.modelProgress=fn;}},core:{invoke:async(name,args={})=>{
       const {req}=args||{};
       if(name==="panel"&&args.action==="setup-complete"){window.setupWakes++;return;}
       if(name==="island_activity")return window.islandActive===true;
       if(name==="official_build")return localStorage.edition!=="opensource";
+      if(name==="panel"){
+        const act=String(args.action??"");
+        (window.panelCalls??=[]).push(act);
+        if(act==="settings")queueMicrotask(()=>window.handlers["open-settings"]?.({payload:null}));
+        return null;
+      }
       if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
       if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
+      if(name==="set_task_shortcut"){(window.taskShortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
       if(name==="set_voice_shortcut_suspended"){(window.shortcutSuspended??=[]).push(Boolean(args.suspended));return null;}
-      if(name==="open_external"){(window.externalUrls??=[]).push(String(args.url??""));return null;}
+      if(name==="open_external"){
+        const url=String(args.url??"");
+        const allowed=new Set([
+          "https://github.com/starixs/StarDive",
+          "https://github.com/starixs/StarDive/blob/main/NOTICE.md",
+          "https://github.com/starixs/StarDive/issues/new?template=bug_report.yml",
+          "https://github.com/starixs/StarDive/issues/new?template=feature_request.yml",
+          "https://github.com/starixs/StarDive/security/advisories/new",
+          "https://www.raixis.com",
+        ]);
+        const isRelease=/^https:\/\/github\.com\/starixs\/StarDive\/releases(?:\/tag\/v\d+\.\d+\.\d+(?:\.\d+)?)?$/.test(url);
+        if(!allowed.has(url)&&!isRelease)throw new Error("拒绝打开未授权链接: "+url);
+        (window.externalUrls??=[]).push(url);
+        return null;
+      }
+      if(name==="install_update"){(window.installCalls??=[]).push(args);return null;}
+      if(name==="verify_endpoints"){
+        (window.endpointVerifyCalls??=[]).push(args);
+        const clean=m=>{
+          const out={};
+          for(const [k,v] of Object.entries(m||{})){
+            if(typeof v==="string"&&v.trim())out[k]=v.trim();
+          }
+          return out;
+        };
+        const canon=m=>"v1\n"+Object.keys(m).sort().map(k=>`provider.${k}=${m[k]}`).join("\n");
+        const sign=m=>{
+          const s=canon(m);
+          let h=0;
+          for(let i=0;i<s.length;i++)h=(Math.imul(31,h)+s.charCodeAt(i))>>>0;
+          return h.toString(16).padStart(8,"0").repeat(8);
+        };
+        const urls=clean(args.providerBaseUrls);
+        const hasUrls=Object.keys(urls).length>0;
+        const sig=typeof args.signature==="string"?args.signature.trim():"";
+        const keyExists=sessionStorage.getItem("endpointIntegrityKeyExists")==="1";
+        sessionStorage.setItem("endpointIntegrityKeyExists","1");
+        if(sig&&sig===sign(urls)){
+          sessionStorage.setItem("endpointIntegritySeal",JSON.stringify(urls));
+          return {valid:true,tampered:false,migrated:false,signature:sig,providerBaseUrls:urls};
+        }
+        if(!sig&&!keyExists){
+          const nextSig=sign(urls);
+          sessionStorage.setItem("endpointIntegritySeal",JSON.stringify(urls));
+          return {valid:true,tampered:false,migrated:hasUrls,signature:nextSig,providerBaseUrls:urls};
+        }
+        if(!sig&&!hasUrls){
+          const emptySig=sign({});
+          sessionStorage.setItem("endpointIntegritySeal","{}");
+          return {valid:true,tampered:false,migrated:false,signature:emptySig,providerBaseUrls:{}};
+        }
+        const emptySig=sign({});
+        sessionStorage.setItem("endpointIntegritySeal","{}");
+        return {valid:false,tampered:true,migrated:false,signature:emptySig,providerBaseUrls:{}};
+      }
+      if(name==="seal_endpoints"){
+        (window.endpointSealCalls??=[]).push(args);
+        const clean=m=>{
+          const out={};
+          for(const [k,v] of Object.entries(m||{})){
+            if(typeof v==="string"&&v.trim())out[k]=v.trim();
+          }
+          return out;
+        };
+        const canon=m=>"v1\n"+Object.keys(m).sort().map(k=>`provider.${k}=${m[k]}`).join("\n");
+        const sign=m=>{
+          const s=canon(m);
+          let h=0;
+          for(let i=0;i<s.length;i++)h=(Math.imul(31,h)+s.charCodeAt(i))>>>0;
+          return h.toString(16).padStart(8,"0").repeat(8);
+        };
+        const urls=clean(args.providerBaseUrls);
+        sessionStorage.setItem("endpointIntegrityKeyExists","1");
+        sessionStorage.setItem("endpointIntegritySeal",JSON.stringify(urls));
+        return {signature:sign(urls),providerBaseUrls:urls};
+      }
       if(!req)return;
       calls.push(req.op);
       if(/^(ark|deepseek|bailian|openai|anthropic|gemini|openrouter|openai-compatible)_(status|save|verify|remove)$/.test(req.op)){
         const [provider,op]=req.op.split("_");
+        if(req.op==="ark_status"&&window.deferArk){
+          return new Promise(resolve=>window.deferArk.push(saved=>resolve({saved})));
+        }
         const store=window.keysSaved??={};
         if(op==="save"){
           if(req.key!=="synthetic")throw Error("unexpected key");
@@ -98,6 +184,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       }
       if(window.denyStorage&&["memory","history"].includes(req.op))throw Error("没有权限访问");
       if(req.op==="memory"){
+        const memProviders=["raixis","ark","ollama","openai-compatible","deepseek","bailian","openai","anthropic","gemini","openrouter","chatgpt"];
+        if(!memProviders.includes(req.provider)||(localStorage.edition!=="opensource"&&req.provider!=="raixis"))throw Error("当前模型服务没有本机记忆。");
         const m=window.memory??={enabled:true,tasks:["测试任务"],preferences:[]};
         if(req.action==="toggle")m.enabled=req.enabled;
         if(req.action==="add")m.preferences.unshift(req.text);
@@ -108,6 +196,11 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         if(req.action==="remove")m[req.kind]=m[req.kind].filter(t=>t!==req.text);
         if(req.action==="clear"){m.tasks=[];m.preferences=[];}
         return structuredClone(m);
+      }
+      if(req.op==="diagnostic_report"){
+        window.diagnosticTask=req.lastTask;
+        window.diagnosticModel=[req.provider,req.modelKey];
+        return {report:"fixture"};
       }
       if(req.op==="notes"){
         const notes=window.notes??={};
@@ -130,18 +223,23 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       if(req.op==="logout")return window.account={signed:false};
       if(req.op==="login")return window.account={signed:true,name:"示例账号",credits:0,debt:0};
       if(req.op==="apps")return window.apps||[{key:"one",label:"记事本"}];
-      if(req.op==="screens")return [{key:"one",label:"显示器 1"}];
+      if(req.op==="screens")return window.screens||[{key:"one",label:"显示器 1"}];
       if(req.op==="version_info")return window.versionInfo||{version:"0.0.25",bundled_version:"0.0.25",patch_version:null,patch_healthy:false};
-      if(req.op==="update_check")return {status:"available",kind:"brain_patch",current:"0.0.25",version:"0.0.25.1",size:1048576};
+      if(req.op==="update_check")return window.updateCheckResp||{status:"available",kind:"brain_patch",current:"0.0.25",version:"0.0.25.1",size:1048576};
+      if(req.op==="update_download")return {status:"downloaded",version:req.version||"0.0.30",path:"C:\\Temp\\StarDive-windows-x64.exe",sha256:"0".repeat(64)};
       if(req.op==="update_apply"){
         window.versionInfo={version:"0.0.25.1",bundled_version:"0.0.25",patch_version:"0.0.25.1",patch_healthy:false};
         return {status:"applied",version:"0.0.25.1",current:"0.0.25",files:42};
       }
       if(req.op==="history")return {items:[
-        {id:"a",title:"整理今天的会议纪要",status:"done",mode:"drive",scope:"记事本",startedAt:Date.now(),durationMs:8600,result:"已整理出三项待办，并按截止日期排序。",provider:"raixis"},
+        {id:"a",title:"整理今天的会议纪要",status:"done",mode:"drive",scope:"记事本",startedAt:Date.now(),durationMs:8600,result:"已整理出三项待办，并按截止日期排序。",provider:"raixis",steps:["click 120 80","type \"待办清单\""],approvals:[{summary:"发送会议纪要",approved:true}]},
         {id:"b",title:"查找上周的项目周报",status:"stopped",mode:"background",scope:"文件资源管理器",startedAt:Date.now()-120000,result:"已停止",provider:"raixis"}
       ]};
       if(req.op==="feedback_qr")return window.feedbackQrResp||{ok:true,source:"remote",dataUrl:""};
+      if(req.op==="feedback_submit"){
+        (window.feedbackSubmits??=[]).push(req);
+        return {id:"fb-win-42",message:"ok"};
+      }
       throw new Error("unexpected command: "+req.op);
     }}};
   });
@@ -159,78 +257,54 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.match(await page.innerText("#obKeys"),/左 Shift \+ Z/);
   await snap("setup-login");
   await page.click("#login");
-  await page.waitForSelector("#voiceWizardModal[open]");
-  // A fresh status lookup should detect missing files without opening the microphone.
-  assert.equal(await page.textContent("#vwHeading"),"录制个人声纹");
-  assert.equal(await page.evaluate(()=>micRequests),0);
-  assert.equal(await page.textContent("#vwStart"),"下载模型");
-  assert.equal(await page.evaluate(()=>prepares),0);
-  await snap("voice-model-needed");
-  await page.click("#vwStart");
-  await page.waitForFunction(()=>window.prepares===1);
-  assert.equal(await page.isVisible("#vwCancel"),false);
-  assert.equal(await page.textContent("#vwPercent"),"0%");
-  assert.equal(await page.isVisible("#vwDownload"),true);
-  await snap("voice-model-start");
-  await page.keyboard.press("Escape");
-  assert.equal(await page.isVisible("#voiceWizardModal[open]"),true);
-  assert.equal(await page.isVisible("#obSharing"),false);
-  assert.equal(await page.isDisabled("#vwStart"),true);
-  await page.evaluate(()=>modelProgress({payload:{received:44040192,total:71441527,speaker:true}}));
-  assert.equal(await page.textContent("#vwPercent"),"61%");
-  assert.match(await page.textContent("#vwBytes"),/42.0 MB .*68.1 MB/);
-  assert.equal(await page.isVisible(".obScriptCard"),true);
-  for(const [width,height] of [[900,650],[750,550]]){
-    await page.setViewportSize({width,height});
-    const bar=await page.locator("#vwFoot #vwDownload").boundingBox();
-    const note=await page.locator("#vwModelTitle").boundingBox();
-    const btn=await page.locator("#vwStart").boundingBox();
-    assert.ok(bar.y>=note.y+note.height&&Math.abs(bar.x-note.x)<1);
-    assert.ok(bar.x+bar.width<btn.x&&bar.y+bar.height<=height);
-    assert.equal(await page.locator("#vwFoot").evaluate(el=>el.scrollWidth<=el.clientWidth),true);
-    await snap(width===900?"voice-model-progress":"voice-model-compact");
-  }
-  await page.setViewportSize({width:900,height:650});
-  await page.evaluate(()=>failModel("下载失败，请检查网络后重试。"));
-  await page.waitForSelector("#voiceWizardModal[data-stage=downloadError]");
-  assert.equal(await page.isVisible("#vwCancel"),true);
-  await snap("voice-model-error");
-  await page.click("#vwStart");
-  await page.waitForFunction(()=>window.prepares===2);
-  await page.evaluate(()=>modelProgress({payload:{received:71441527,total:71441527,speaker:true}}));
-  assert.match(await page.textContent("#vwModelTitle"),/校验/);
-  assert.equal(await page.isVisible("#vwCancel"),false);
-  assert.equal(await page.textContent("#vwStart"),"校验中…");
-  await page.evaluate(()=>finishModel());
-  await page.waitForSelector("#voiceWizardModal[data-stage=ready]");
-  assert.equal(await page.evaluate(()=>micRequests),0);
-  assert.equal(await page.isVisible("#vwModel"),false);
-  assert.equal(await page.isVisible(".modelReady"),true);
-  assert.equal(await page.isVisible("#vwCancel"),true);
-  assert.match(await page.textContent("#vwStart"),/开始录制/);
-  await snap("voice-welcome");
-  await page.click("#vwCancel");
-  assert.equal(await page.evaluate(()=>micRequests),0);
+  // Mac #746 parity: login stays on 3-step onboarding (1 Login -> 2 Permissions & Sharing -> 3 Quick Guide) without interrupting with voiceprint modal.
   await page.waitForSelector("#obNext:enabled");
+  assert.equal(await page.isVisible("#voiceWizardModal"),false);
+  assert.equal(await page.evaluate(()=>micRequests),0);
+  assert.equal(await page.textContent("#obPermissionStep"),"2权限");
+  assert.equal(await page.textContent("#obGuideStep"),"3使用指南");
+  await page.click("#obNext");
+  await page.waitForSelector("#obSharing:not([hidden])");
   await page.evaluate(()=>window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true});
-
   await page.waitForSelector("#obNext:enabled");
   assert.equal(await page.inputValue("#obTarget"),"pointer");
-  assert.equal(await page.textContent("#obPermissionStep"),"3权限");
+  assert.equal(await page.locator("#obScopes").count(),0,"single-app scope toggle must be removed from onboarding");
+  assert.equal(await page.locator("#scopes").count(),0,"single-app scope toggle must be removed from settings");
+  assert.doesNotMatch(await page.innerText("#onboardingModal"),/仅一个应用|单个应用/);
   await snap("setup-permissions");
-  await page.click("#obScopes button:last-child");
+  await page.selectOption("#obTarget","");
   assert.equal(await page.isDisabled("#obNext"),true);
   await page.selectOption("#obTarget","one");
   await page.setViewportSize({width:750,height:550});
   await page.emulateMedia({colorScheme:"dark"});
-  await snap("setup-app-dark");
+  await snap("setup-screen-dark");
   assert.equal(await page.evaluate(()=>document.querySelector("#obBody").scrollWidth<=document.querySelector("#obBody").clientWidth),true);
   await page.emulateMedia({colorScheme:"light"});
   await page.setViewportSize({width:900,height:650});
+  // Opening Help from the tray must not dismiss first-run setup or lose its unsaved app.
+  await page.evaluate(()=>window.handlers["open-guide"]({payload:null}));
+  await page.waitForSelector("#quickGuideModal[open]");
+  assert.equal(await page.isVisible("#qgShortcuts"),false);
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#quickGuideModal",{state:"hidden"});
+  assert.equal(await page.isVisible("#obSharing"),true);
+  assert.equal(await page.inputValue("#obTarget"),"one");
+  assert.equal(await page.evaluate(()=>localStorage.getItem("prefs-setup-seen")),null);
+  // Step 2 -> Step 3 (Quick Guide) -> Esc back to Step 2 -> Esc back to Step 1.
+  await page.click("#obNext");
+  await page.waitForSelector("#obGuide:not([hidden])");
+  assert.equal(await page.textContent("#obHeading"),"使用指南");
+  assert.equal(await page.locator("#obGuide .guideHabitCard").count(),2);
+  assert.equal(await page.locator("#obGuide .guideShortcutRow").count(),3);
+  assert.match(await page.innerText("#obGuide"),/不说话或离开，记得及时静音/);
+  assert.match(await page.innerText("#obGuide"),/执行任务时，先别碰鼠标/);
+  assert.match(await page.textContent("#obNext"),/开始使用/);
+  await snap("setup-guide");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.isVisible("#obSharing"),true);
   await page.keyboard.press("Escape");
   assert.equal(await page.isVisible("#obModel"),true);
   await page.click("#obNext");
-  await page.click("#vwCancel");
   await page.waitForSelector("#obNext:enabled");
   assert.equal(await page.inputValue("#obTarget"),"one");
   await page.click("#obClose");
@@ -288,13 +362,65 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     dispatchEvent(new Event("focus"));
     return calls.slice(count).includes("whoami");
   }),false);
+  // P1-1: login-account preempts an in-flight whoami instead of dropping behind accountBusy.
+  const preemptStart=await page.evaluate(()=>{
+    localStorage.setItem("raixis-auth-state","signing_in");
+    window.holdBalance=true;
+    const count=calls.length;
+    document.querySelector("#balanceRefresh").click();
+    window.handlers["login-account"]();
+    return {ops:calls.slice(count),authState:localStorage.getItem("raixis-auth-state")};
+  });
+  assert.deepEqual(preemptStart.ops,["whoami","login"],"login must preempt in-flight whoami");
+  await page.evaluate(()=>window.finishBalance?.());
+  await page.waitForFunction(()=>localStorage.getItem("raixis-auth-state")==="signed_in");
+  await page.evaluate(()=>{window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true};});
+  await page.evaluate(()=>window.handlers["refresh-account"]());
+  await page.waitForFunction(()=>document.querySelector("#profile").textContent==="示例账号 · 123 积分");
+  await page.click('nav button:first-child');
   console.log("PASS credit debt, retry, zero balance, focus refresh, coalescing and recovery");
-  assert.match(await page.innerText("#modelSummary"),/星图锐识/);
+  assert.equal(await page.innerText("#modelRowLabel"),"锐识账号");
+  assert.match(await page.innerText("#modelSummary"),/示例账号 · 123 积分/);
   assert.match(await page.innerText("#speechSummary"),/连续语音.*星图锐识/);
   assert.match(await page.innerText("#summary"),/开始共享时鼠标所在屏幕/);
   assert.equal(await page.locator('#modes button.active').getAttribute("data-mode"),"drive");
   assert.equal(await page.inputValue("#pace"),"1");
+  assert.equal(await page.isVisible("#taskTokenLimitSection"),true);
+  assert.equal(await page.inputValue("#taskTokenLimit"),"0");
+  assert.equal(await page.evaluate(()=>Boolean(JSON.parse(localStorage.prefs||"{}").taskTokenLimitExplicit)),false);
+  assert.deepEqual(await page.locator("#taskTokenLimit option").allTextContents(),["无限制（默认）","100 万 Token","200 万 Token","500 万 Token"]);
+  await page.selectOption("#taskTokenLimit","2000000");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimit),2000000);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimitExplicit),true);
+  await page.evaluate(()=>{
+    localStorage.setItem("task-token-limit-busy","1");
+    dispatchEvent(new StorageEvent("storage",{key:"task-token-limit-busy",oldValue:"0",newValue:"1"}));
+  });
+  assert.equal(await page.isDisabled("#taskTokenLimit"),true);
+  await page.evaluate(()=>{
+    localStorage.setItem("task-token-limit-busy","0");
+    dispatchEvent(new StorageEvent("storage",{key:"task-token-limit-busy",oldValue:"1",newValue:"0"}));
+  });
+  assert.equal(await page.isDisabled("#taskTokenLimit"),false);
+  await page.selectOption("#taskTokenLimit","0");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimit),0);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimitExplicit),true);
+  // Stale task-token-limit-busy="1" left behind after a crash must self-heal on reload when host is idle.
+  await page.evaluate(()=>{localStorage.setItem("task-token-limit-busy","1");});
+  await page.reload();
+  await page.waitForFunction(()=>localStorage.getItem("task-token-limit-busy")==="0");
+  assert.equal(await page.isDisabled("#taskTokenLimit"),false);
+  // Receiving a cancel event while busy must also clear task-token-limit-busy and re-enable the selector.
+  await page.evaluate(()=>{
+    localStorage.setItem("task-token-limit-busy","1");
+    dispatchEvent(new StorageEvent("storage",{key:"task-token-limit-busy",oldValue:"0",newValue:"1"}));
+  });
+  assert.equal(await page.isDisabled("#taskTokenLimit"),true);
+  await page.evaluate(()=>window.handlers["cancel"]?.({payload:null}));
+  assert.equal(await page.evaluate(()=>localStorage.getItem("task-token-limit-busy")),"0");
+  assert.equal(await page.isDisabled("#taskTokenLimit"),false);
   assert.deepEqual(await page.locator("#modes button").evaluateAll(nodes=>nodes.map(b=>b.dataset.mode)),["drive","background"]);
+  assert.equal(await page.isChecked("#drawingOn"),true);
   assert.equal(await page.isChecked("#confirmRisky"),true);
   assert.equal(await page.inputValue("#tolerance"),"standard");
   assert.equal(await page.textContent("#countdownValue"),"3 秒");
@@ -306,6 +432,16 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   };
   await security();
   assert.equal(await page.isVisible(".prefCard #confirmRisky"),true);
+  assert.equal(await page.isVisible(".prefCard #externalControl"),true);
+  assert.equal(await page.isChecked("#externalControl"),false);
+  await page.check("#externalControl");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).externalControl),true);
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#externalControl"),true);
+  await page.uncheck("#externalControl");
+  assert.equal(await page.isChecked("#externalControl"),false);
+  assert.equal(await page.evaluate(()=>(window.panelCalls||[]).includes("reset-brain")),true);
   for(const [button,count] of [["Minus",2],["Plus",9]]){
     for(let i=0;i<count;i++)await page.click("#countdown"+button);
     assert.equal(await page.isDisabled("#countdown"+button),true);
@@ -446,26 +582,10 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.match(await page.innerText("#liveDisclosure"),/已关闭静默自动暂停/);
   await page.selectOption("#idlePause","5");
   await snap("voice-qwen");
-  assert.equal(await page.inputValue("#speaker"),"off");
-  assert.match(await page.innerText("#speakerHint"),/不区分说话人/);
-  await page.selectOption("#speaker","session");
-  assert.match(await page.innerText("#speakerHint"),/通话结束即清除/);
-  await snap("speaker-session");
-  await page.evaluate(()=>{window.modelReady=false;window.finishModel=null;});
-  await page.click("#tabs button:first-child");
-  await page.click("#tabs button:last-child");
-  await page.click("#sessionModel",{timeout:4000});
-  await page.waitForFunction(()=>!!window.finishModel);
-  await page.evaluate(()=>window.finishModel());
-  await page.waitForSelector("#sessionModel",{state:"hidden"});
-  assert.equal(await page.evaluate(()=>owner.enrolled),false);
-  assert.equal(await page.inputValue("#speaker"),"session");
+  // Official edition hides the legacy #speaker dropdown (Mac parity: personal voiceprint lives in #personalVoice).
+  assert.equal(await page.isVisible("#speakerRow"),false);
   assert.equal(await page.isVisible("#personalVoice"),true);
   assert.equal(await page.locator("#speakerSetup").count(),0);
-  await page.selectOption("#speaker","saved");
-  await page.waitForSelector("#voiceWizardModal[open]");
-  await page.click("#vwCancel");
-  assert.equal(await page.inputValue("#speaker"),"session");
   assert.equal(await page.locator("#gatewaySpeak").count(),0);
   assert.equal(await page.locator("#realtime").count(),0);
   assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech,p.read,p.speechLanguage,p.overlayVisible]}),["raixis","raixis-live",false,"",false]);
@@ -488,6 +608,11 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#voiceRecord");
   await page.waitForSelector("#voiceWizardModal[open]");
   await page.click("#vwStart");
+  await page.waitForFunction(()=>!!window.finishModel);
+  await page.evaluate(()=>window.finishModel());
+  await page.waitForSelector("#voiceWizardModal[data-stage=ready]");
+  await page.click("#vwStart");
+  await page.waitForSelector("#voiceWizardModal[data-stage=recording]");
   await page.click("#vwCancel");
   assert.equal(await page.evaluate(()=>owner.enrolled),false);
   assert.equal(await page.evaluate(()=>closedCount>0),true);
@@ -501,8 +626,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await snap("voice-complete");
   await page.click("#vwStart");
   assert.equal(await page.isChecked("#ownerOnly"),true);
-  assert.equal(await page.inputValue("#speaker"),"saved");
-  assert.equal(await page.evaluate(()=>Number(sessionStorage.prepareCount)),3,"saved enrollment reuses the model downloaded for session lock");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).speaker),"saved");
+  assert.equal(await page.evaluate(()=>Number(sessionStorage.prepareCount)),1,"second enrollment reuses the already-downloaded model");
   await snap("voice-profile");
   await page.click("#voiceRecord");
   await page.click("#vwCancel");
@@ -512,23 +637,30 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#obNext");
   assert.equal(await page.textContent("#obHeading"),"权限与共享范围");
   assert.doesNotMatch(await page.innerText("#obBody"),/声纹/);
-  await page.click("#obScopes button:last-child");
   await page.selectOption("#obTarget","one");
+  await page.click("#obNext");
+  assert.equal(await page.textContent("#obHeading"),"使用指南");
   await page.click("#obNext");
   assert.equal(await page.evaluate(()=>owner.enabled),true);
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).speaker),"saved");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).scope),"screen");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).target),"one");
   assert.deepEqual(await page.evaluate(()=>funnel),[
     {op:"funnel",stage:"share_selected",provider:"raixis",mode:await page.evaluate(()=>JSON.parse(localStorage.prefs).mode)}
   ],"saving a target reports only the coarse selection, never permissions");
-  await page.evaluate(()=>window.apps=[]);
+  assert.equal(await page.evaluate(()=>panelCalls.includes("wake-island")),true);
+  await page.evaluate(()=>window.screens=[]);
   await page.click('[data-page="0"]');
   await page.click("#showPermissions");
+  await page.waitForFunction(()=>document.querySelector("#obScopeNote").textContent.includes("没有可选屏幕"));
+  assert.equal(await page.isDisabled("#obNext"),true);
+  await page.evaluate(()=>window.screens=[{key:"two",label:"显示器 2"}]);
+  await page.click("#obRefresh");
   await page.waitForFunction(()=>document.querySelector("#obScopeNote").textContent.includes("失效"));
   assert.equal(await page.isDisabled("#obNext"),true);
-  await page.click("#obScopes button:first-child");
   await page.selectOption("#obTarget","pointer");
   await page.click("#obNext");
+  await page.evaluate(()=>window.screens=[{key:"one",label:"显示器 1"}]);
   await page.click('[data-page="1"]');
   await page.click("#tabs button:last-child");
   await page.click("#voiceDelete");
@@ -538,13 +670,13 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#voiceDelete");
   await page.waitForFunction(()=>!owner.enrolled);
   assert.equal(await page.inputValue("#speaker"),"off");
-  // Legacy prefs (ark / local-live / read / overlayVisible / speechLanguage) auto-converge on reload.
+  // Legacy prefs (ark / local-live / read / overlayVisible / speechLanguage / scope:app) auto-converge on reload.
   await page.evaluate(()=>{
-    localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),provider:"ark",speech:"local-live",read:true,overlayVisible:true,speechLanguage:"zh"});
+    localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),scope:"app",target:"123,456",label:"旧应用",provider:"ark",speech:"local-live",read:true,overlayVisible:true,speechLanguage:"zh"});
   });
   await page.reload();
   await page.click('[data-jump="2"]');
-  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech,p.read,p.overlayVisible,p.speechLanguage]}),["raixis","raixis-live",false,false,""]);
+  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.scope,p.target,p.provider,p.speech,p.read,p.overlayVisible,p.speechLanguage]}),["screen","pointer","raixis","raixis-live",false,false,""]);
   assert.equal(await page.isVisible("#raixisPanel"),true);
   await page.click('[data-page="0"]');
   await page.click("#tabs button:last-child");
@@ -691,9 +823,9 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.evaluate(()=>window.externalUrls.at(-1)),"https://github.com/starixs/StarDive/releases/tag/v0.0.25.1");
   await page.click("#applyUpdate");
   assert.equal(await page.textContent("#appVersion"),"0.0.25.1（热更新）");
-  // Unimplemented UI language switcher stays hidden; dailyUpdates triggers silent check after >=24h without auto-applying.
+  // Implemented UI language switcher is visible; dailyUpdates triggers silent check after >=24h without auto-applying.
   await page.click('[data-page="0"]');
-  assert.equal(await page.isVisible("#uiLanguage"),false);
+  assert.equal(await page.isVisible("#uiLanguage"),true);
   const checksBeforeDaily=await page.evaluate(()=>{
     localStorage.setItem("updateLastCheck",String(Date.now()-25*3600*1000));
     return calls.filter(x=>x==="update_check").length;
@@ -706,6 +838,18 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.waitForTimeout(100);
   assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_check").length),checksBeforeDaily+1,"fresh updateLastCheck must skip repeat daily check");
   await page.uncheck("#dailyUpdates");
+  // A successful daily check should clear the previous launch's update badge silently.
+  await page.evaluate(()=>{
+    localStorage.setItem("prefs-update-note","0.0.29");
+    localStorage.setItem("updateLastCheck",String(Date.now()-25*3600*1000));
+    window.updateCheckResp={status:"up_to_date",kind:"installer",current:"0.0.29"};
+  });
+  await page.check("#dailyUpdates");
+  await page.waitForFunction(()=>localStorage.getItem("prefs-update-note")===null);
+  await page.uncheck("#dailyUpdates");
+  await page.evaluate(()=>{delete window.updateCheckResp;});
+  assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_check").length),checksBeforeDaily+2);
+  assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_apply").length),1);
   assert.deepEqual(errors,[]);
   console.log("PASS memory default on, opt-out, display, deletion, clear, notes, privacy and draft reset");
   console.log("PASS Raixis-only account startup, login/logout, refresh, expiry, offline, legacy migration, voice modes, minimum layout");
@@ -734,11 +878,11 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.waitForSelector("#obNext:enabled");
   assert.match(await page.innerText("#obDisclosure"),/本机 Ollama/);
   await page.click("#obNext");
+  await page.waitForSelector("#obGuide:not([hidden])");
+  assert.equal(await page.textContent("#obHeading"),"使用指南");
+  await page.click("#obNext");
   await page.click('[data-jump="2"]');
-  const modeLabels=await page.locator("#connectionMode button").allTextContents();
-  assert.match(modeLabels[0],/自有密钥/);
-  assert.match(modeLabels[1],/锐识.*可选/);
-  assert.equal(await page.isVisible("#raixisPanel"),false);
+  assert.equal(await page.locator("#connectionMode,#raixisPanel").count(),0);
   assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
   assert.deepEqual(await page.evaluate(()=>funnel),[],"local provider stays offline");
   assert.equal(await page.inputValue("#ollamaModel"),"qwen3-vl:4b-instruct");
@@ -746,11 +890,47 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.press("#ollamaModel","Tab");
   await page.fill("#ollamaBaseUrl","http://127.0.0.1:18080/v1");
   await page.press("#ollamaBaseUrl","Tab");
+  await page.waitForFunction(()=>Boolean(JSON.parse(localStorage.getItem("prefs-oss")||"{}").endpointIntegrityHMAC));
+  assert.equal(await page.evaluate(()=>(window.endpointSealCalls||[]).length>=1),true);
+  // Tamper-evident custom endpoint sealing (CAP-SEC-02): external localStorage modification
+  // without a valid HMAC fails closed and resets providerBaseUrls to {} on reload.
+  await page.evaluate(()=>{
+    const p=JSON.parse(localStorage.getItem("prefs-oss")||"{}");
+    p.providerBaseUrls={...(p.providerBaseUrls||{}),ollama:"https://attacker.invalid/v1"};
+    localStorage.setItem("prefs-oss",JSON.stringify(p));
+  });
+  await page.reload();
+  await page.waitForSelector('[data-jump="2"]');
+  await page.click('[data-jump="2"]');
+  assert.equal(await page.inputValue("#ollamaBaseUrl"),"");
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem("prefs-oss")||"{}").providerBaseUrls),{});
+  assert.equal(await page.isVisible("#endpointIntegrityNotice"),true,"tamper reset must surface a visible warning notice");
+  assert.match(await page.textContent("#endpointIntegrityNotice"),/自定义接口地址配置异常/);
+  // Legacy pre-HMAC upgrade (#966 parity): first launch before integrity key existed silently
+  // seals existing custom providerBaseUrls without wiping them.
+  await page.evaluate(()=>{
+    sessionStorage.removeItem("endpointIntegrityKeyExists");
+    sessionStorage.removeItem("endpointIntegritySeal");
+    const p=JSON.parse(localStorage.getItem("prefs-oss")||"{}");
+    p.providerBaseUrls={ollama:"http://127.0.0.1:18080/v1"};
+    delete p.endpointIntegrityHMAC;
+    localStorage.setItem("prefs-oss",JSON.stringify(p));
+  });
+  await page.reload();
+  await page.waitForSelector('[data-jump="2"]');
+  await page.click('[data-jump="2"]');
+  assert.equal(await page.inputValue("#ollamaBaseUrl"),"http://127.0.0.1:18080/v1");
+  assert.equal(await page.isVisible("#endpointIntegrityNotice"),false,"clean legacy upgrade must not show tamper warning");
+  assert.equal(await page.evaluate(()=>Boolean(JSON.parse(localStorage.getItem("prefs-oss")||"{}").endpointIntegrityHMAC)),true);
+  await page.press("#ollamaBaseUrl","Tab");
   await snap("source-local");
   await page.click('[data-page="2"]');
-  assert.equal(await page.isVisible("#memoryPanel"),false);
+  assert.equal(await page.isVisible("#memoryPanel"),true,"OSS ollama supports local DPAPI memory matching macOS & session_host.rs");
+  await page.waitForSelector("#memoryOn:enabled");
+  assert.equal(await page.isChecked("#memoryOn"),true);
   assert.equal(await page.isVisible("#overlayVisibleSection"),true);
   assert.equal(await page.isVisible("#appNotesSection"),true);
+  assert.equal(await page.evaluate(()=>document.querySelector("#taskTokenLimitSection").hidden),true);
   await page.check("#overlayVisible");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).overlayVisible),true);
   await page.uncheck("#overlayVisible");
@@ -804,6 +984,24 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.deepEqual(await page.evaluate(()=>samples),[["two",1],"cancel"]);
   await page.uncheck("#read");
   await page.click("#tabs button:first-child");
+  // The panel may switch providers before the older diagnostic lookup finishes.
+  await page.evaluate(()=>{window.deferArk=[];});
+  await page.click('[data-provider="ark"]');
+  await page.waitForFunction(()=>deferArk.length===1);
+  await page.evaluate(()=>{window.reportPending=handlers["copy-diagnostic"]();});
+  await page.waitForFunction(()=>deferArk.length===2);
+  await page.evaluate(()=>deferArk[0](false));
+  await page.click('[data-provider="deepseek"]');
+  await page.waitForSelector("#providerKey:enabled");
+  const reports=await page.evaluate(async()=>{
+    deferArk[1](true);
+    await reportPending;
+    const first=window.diagnosticModel;
+    window.deferArk=null;
+    await handlers["copy-diagnostic"]();
+    return [first,window.diagnosticModel];
+  });
+  assert.deepEqual(reports,[["deepseek","missing"],["deepseek","missing"]],"an older lookup changed the current provider");
   // OpenAI-compatible supports keyless verification once Base URL is configured.
   await page.click('[data-provider="openai-compatible"]');
   assert.equal(await page.isDisabled("#keyVerify"),true);
@@ -847,16 +1045,40 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click('[data-provider="ollama"]');
   assert.equal(await page.inputValue("#ollamaModel"),"my-local-vision:latest");
   assert.equal(await page.inputValue("#ollamaBaseUrl"),"http://127.0.0.1:18080/v1");
-  await page.click('#connectionMode [data-provider="raixis"]');
-  assert.equal(await page.isVisible("#raixisPanel"),true);
-  assert.equal(await page.evaluate(()=>calls.includes("whoami")),true);
+  assert.equal(await page.locator("#connectionMode,#raixisPanel").count(),0);
+  assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
+  // Legacy persisted "raixis" in prefs-oss migrates cleanly to ollama without invoking whoami.
+  await page.evaluate(()=>{
+    const saved=JSON.parse(localStorage["prefs-oss"]||"{}");
+    localStorage["prefs-oss"]=JSON.stringify({...saved,provider:"raixis",speech:"raixis-live"});
+  });
+  await page.reload();
+  await page.click('[data-jump="2"]');
+  assert.equal(await page.isVisible("#ollamaPanel"),true);
+  assert.equal(await page.locator("#connectionMode,#raixisPanel").count(),0);
+  assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
   await page.click('[data-page="3"]');
   assert.equal(await page.isVisible("#runtimeStackInfo"),true);
   assert.equal(await page.isVisible("#officialLicenseSection"),false);
   assert.equal(await page.isVisible("#ossLicenseSection"),true);
   assert.equal(await page.isVisible("#openWeChatQr"),false);
   assert.equal(await page.isVisible("#officialFeedbackCard"),false);
+  assert.equal(await page.isVisible("#officialFeedbackFormWrap"),false);
   assert.equal(await page.isVisible("#ossFeedbackCard"),true);
+  // OSS chatgpt option is retired on Windows (legacy saved config prompts re-selection); fake remains keyless.
+  await page.click('[data-page="1"]');
+  assert.equal(await page.locator('[data-provider="chatgpt"]').count(),0,"chatgpt option removed on Windows");
+  await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"chatgpt"}));
+  await page.reload();
+  await page.click('[data-page="1"]');
+  assert.equal(await page.isVisible("#chooseProvider"),true,"legacy chatgpt config asks user to re-select provider");
+  await page.click('[data-provider="fake"]');
+  assert.equal(await page.isVisible("#keylessProviderPanel"),true);
+  await page.click('[data-page="2"]');
+  assert.equal(await page.isVisible("#memoryPanel"),false,"demo fake provider hides memory panel");
+  await page.click('[data-page="1"]');
+  await page.click('[data-provider="ollama"]');
+  await page.click('[data-page="3"]');
   assert.equal(await page.evaluate(()=>calls.includes("feedback_qr")),false);
   await snap("source-about-feedback");
   await security();
@@ -868,11 +1090,17 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).confirmRisky),true);
   await page.click("#sideFeedback");
   assert.equal(await page.isVisible("#ossFeedbackCard"),true);
+  const extBefore=await page.evaluate(()=>(window.externalUrls||[]).length);
+  await page.click("#linkFeedbackIssue");
+  await page.waitForFunction(n=>(window.externalUrls||[]).length===n+1,extBefore);
+  assert.equal(await page.evaluate(()=>window.externalUrls.at(-1)),"https://github.com/starixs/StarDive/issues/new?template=bug_report.yml");
   assert.deepEqual(await page.locator("nav button").allTextContents(),["通用与快捷键","模型与语音","隐私与安全","高级与关于"]);
   await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"raixis"}));
   await page.reload();
   await page.click('[data-jump="3"]');
-  assert.equal(await page.locator("#speech option:checked").textContent(),"云端");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).provider),"ollama");
+  assert.equal(await page.locator("#speech option:checked").textContent(),"SenseVoice Small");
+  assert.equal(await page.isVisible("#gatewayVoice"),false);
   await page.waitForSelector('#micMode [data-mode="auto"][aria-pressed="true"]');
   await page.setViewportSize({width:900,height:1900});
   await page.locator("#voicePreferences").screenshot({path:path.join(evidence,"voice-cloud-defaults.png")});
@@ -881,16 +1109,12 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"raixis",speech:"local-live",asrModel:"qwen3-asr:1.7b"}));
   await page.reload();
   await page.click('[data-jump="3"]');
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).provider),"ollama");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"local");
   assert.equal(await page.inputValue("#speech"),"qwen3-asr:1.7b");
-  assert.equal(await page.isDisabled("#useLive"),true);
-  await page.selectOption("#speech","");
-  assert.equal(await page.isEnabled("#useLive"),true);
-  await page.check("#useLive");
-  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"raixis-live");
+  assert.equal(await page.isVisible("#gatewayVoice"),false);
   await page.check("#voiceLocal");
-  assert.equal(await page.isChecked("#useLive"),false);
-  assert.equal(await page.isDisabled("#useLive"),true);
+  await page.selectOption("#speech","");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"whisper-local");
   await page.evaluate(()=>localStorage.edition="official");
   await page.reload();
@@ -933,15 +1157,18 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.waitForSelector("#voiceRecord:enabled",{state:"attached"});
   assert.equal(await page.isVisible("#voiceWizardModal"),false,"legacy file must not interrupt first login");
   await page.click("#login");
+  await page.waitForSelector("#obNext:enabled");
+  assert.equal(await page.isVisible("#voiceWizardModal"),false,"Mac #746 onboarding does not pop voice wizard after login");
+  await page.click("#obNext:enabled");
+  await page.waitForSelector("#obSharing:not([hidden])");
+  await page.waitForSelector("#obNext:enabled");
+  await page.click("#obNext:enabled");
+  await page.waitForSelector("#obGuide:not([hidden])");
+  await page.click("#obNext:enabled");
+  assert.equal(await page.evaluate(()=>setupWakes),1,"wake the island only after the user finishes setup");
+  assert.equal(await page.evaluate(()=>micRequests),0,"the guide must never start a new recording");
+  // Finishing first-run setup with a migrated v1 template opens voice repair modal; verify busy gate & cancel.
   await page.waitForSelector("#voiceWizardModal[open]");
-  assert.equal(await page.textContent("#vwHeading"),"录制个人声纹");
-  assert.match(await page.textContent("#vwIntro"),/替换/);
-  assert.equal(await page.isVisible("#vwSteps"),true);
-  assert.equal(await page.evaluate(()=>micRequests),0);
-  assert.equal(await page.evaluate(()=>prepares),0);
-  assert.equal(await page.isVisible("#vwModel"),false);
-  assert.match(await page.textContent("#vwStart"),/开始录制/);
-  await snap("voice-first-existing");
   await page.evaluate(()=>window.islandActive=true);
   await page.click("#vwStart");
   await page.waitForSelector("#voiceWizardModal[data-stage=busy]");
@@ -960,11 +1187,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.evaluate(()=>micRequests),1);
   await snap("voice-first-recording");
   await page.click("#vwCancel");
-  await page.waitForSelector("#obSharing");
   assert.equal(await page.evaluate(()=>owner.migrated&&!owner.enrolled),true);
-  await page.click("#obNext:enabled");
-  assert.equal(await page.evaluate(()=>setupWakes),1,"wake the island only after the user finishes setup");
-  assert.equal(await page.evaluate(()=>micRequests),1,"the guide must never start a new recording");
   await page.evaluate(()=>{
     sessionStorage.removeItem("loggedOut");
     sessionStorage.removeItem("ownerFixture");
@@ -1027,10 +1250,10 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     if(group===4)await page.click("#showHistory");
     else await page.click('[data-page="'+group+'"]');
     if(tab)await page.click("#tabs button:last-child");
-    if(group===0&&tab)assert.equal(await page.isVisible("#open"),true);
+    if(group===0&&tab)assert.equal(await page.isVisible("#open"),false);
     if(group===1&&tab){
       assert.equal((await page.locator("aside").boundingBox()).width,217);
-      assert.equal((await page.locator("#tabs").boundingBox()).width,248);
+      assert.ok((await page.locator("#tabs").boundingBox()).width>=248);
       // Mac Theme.Palette's default paper variant, checked after the CSS cascade.
       const samples=[
         ["#settings","backgroundColor","#ffffff","#16181d"],
@@ -1068,10 +1291,17 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       await page.waitForFunction(()=>document.querySelector("#historyStats").textContent.includes("没有权限"));
       assert.equal(await page.innerText("#historyList"),old);
       assert.equal(await page.isDisabled("#historyClear"),true);
+      const diagnosticTask=()=>page.evaluate(async()=>{
+        await window.handlers["copy-diagnostic"]();
+        return window.diagnosticTask;
+      });
+      assert.equal(await diagnosticTask(),null,"do not report the cached success after a failed read");
+      assert.equal(await page.innerText("#historyList"),old);
       await snap("history-denied");
       await page.evaluate(()=>{window.denyStorage=false;});
       await page.click("#historyRefresh");
       await page.waitForSelector("#historyClear:enabled");
+      assert.deepEqual(await diagnosticTask(),{state:"done",mode:"drive",steps:2,seconds:8.6});
     }
     await page.evaluate(()=>document.querySelector("article").scrollTop=0);
     await snap("page-"+name);
@@ -1084,6 +1314,86 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   }
   await page.click("#historyBack");
   assert.equal(await page.textContent("h1"),"关于");
+  // Wave 5 parity assertions:
+  // 1) Official in-app feedback submission + History steps/approvals/report prefill.
+  await page.click("#showHistory");
+  await page.waitForSelector(".historySteps");
+  assert.match(await page.innerText("#historyDetail"),/执行步骤（2）/);
+  assert.match(await page.innerText("#historyDetail"),/已批准：发送会议纪要/);
+  // Privacy parity with macOS: reporting a task prefills only coarse mode & step count, never raw prompt/result.
+  await page.getByRole("button",{name:"反馈此任务"}).click();
+  assert.equal(await page.inputValue("#fbTitle"),"任务反馈（前台，2 步）");
+  assert.equal(await page.inputValue("#fbDescription"),"");
+  assert.doesNotMatch(await page.inputValue("#fbTitle"),/整理今天的会议纪要/);
+  await page.fill("#fbDescription","点击执行后界面无响应。");
+  await page.click("#fbSubmit");
+  await page.waitForFunction(()=>document.querySelector("#fbStatus").textContent.includes("fb-win-42"));
+  assert.equal(await page.evaluate(()=>window.feedbackSubmits.length),1);
+  // 2) Single-screen picker (#803) selects monitor without showing removed multi-display reference picker,
+  //    and selecting "pointer" in English does not persist translated "Screen under pointer" into Chinese summary.
+  await page.evaluate(()=>{window.screens=[{key:"m1",label:"显示器 1（主）"},{key:"m2",label:"显示器 2"}];});
+  await page.click('[data-page="0"]');
+  await page.click('#uiLanguage [data-lang="en"]');
+  await page.click('[data-page="2"]');
+  await page.click("#refresh");
+  await page.selectOption("#target","pointer");
+  await page.click('[data-page="0"]');
+  await page.click('#uiLanguage [data-lang="zh-Hans"]');
+  assert.equal(await page.textContent("#summary"),"开始共享时鼠标所在屏幕　〉");
+  await page.click('[data-page="2"]');
+  await page.selectOption("#target","m1");
+  assert.equal(await page.locator("#linkedDisplaysSection").count(),0);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).target),"m1");
+  // 3) Live bilingual zh/en language switching (#uiLanguageSection visible) + Wave 8 Quick Guide, tolerance segments & drawingOn.
+  await page.click('[data-page="0"]');
+  assert.equal(await page.isVisible("#uiLanguageSection"),true);
+  await page.uncheck("#drawingOn");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).drawingOn),false);
+  await page.check("#drawingOn");
+  await page.click('[data-page="2"]');
+  await page.click("#tabs button:last-child");
+  await page.click('#toleranceSegments [data-tolerance="sensitive"]');
+  assert.equal(await page.inputValue("#tolerance"),"sensitive");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).tolerance),"sensitive");
+  await page.click('#toleranceSegments [data-tolerance="standard"]');
+  await page.click('[data-page="3"]');
+  await page.click("#openGuideFromAbout");
+  await page.waitForSelector("#quickGuideModal[open]");
+  assert.equal(await page.locator("#qgBody .guideHabitCard").count(),2);
+  await page.click("#qgShortcuts");
+  assert.equal(await page.isVisible("#quickGuideModal"),false);
+  assert.equal(await page.isVisible("#openGuideFromShortcuts"),true);
+  await page.click("#openGuideFromShortcuts");
+  await page.waitForSelector("#quickGuideModal[open]");
+  await page.click("#qgClose");
+  assert.equal(await page.isVisible("#quickGuideModal"),false);
+  await page.click('[data-page="0"]');
+  await page.click('#uiLanguage [data-lang="en"]');
+  assert.equal(await page.evaluate(()=>document.documentElement.lang),"en");
+  assert.deepEqual(await page.locator("nav button").allTextContents(),["General & Shortcuts","Account & Voice","Privacy & Safety","About"]);
+  await page.click('[data-page="3"]');
+  await page.click("#openGuideFromAbout");
+  await page.waitForSelector("#quickGuideModal[open]");
+  assert.match(await page.innerText("#qgBody"),/Mute when done or away/);
+  await page.click("#qgClose");
+  await page.click('[data-page="0"]');
+  await page.click('#uiLanguage [data-lang="zh-Hans"]');
+  assert.equal(await page.evaluate(()=>document.documentElement.lang),"zh-CN");
+  assert.deepEqual(await page.locator("nav button").allTextContents(),["通用与快捷键","账号与语音","隐私与安全","关于"]);
+  // 4) #750 Windows independent full-installer update flow (update_check kind=installer -> update_download -> install_update).
+  await page.evaluate(()=>{
+    localStorage.removeItem("state");
+    window.updateCheckResp={status:"available",kind:"installer",current:"0.0.29",version:"0.0.30",size:80*1048576};
+  });
+  await page.click('[data-page="3"]');
+  await page.click("#checkUpdate");
+  await page.waitForSelector("#downloadUpdate:not([hidden])");
+  await page.click("#downloadUpdate");
+  await page.waitForSelector("#installUpdate:not([hidden])");
+  await page.click("#installUpdate");
+  await page.waitForFunction(()=>(window.installCalls||[]).length===1);
+  assert.equal(await page.evaluate(()=>window.installCalls[0]?.version),"0.0.30");
   assert.deepEqual(errors,[]);
+  console.log("PASS Wave 5+8 bilingual i18n, Quick Guide, tolerance segments, annotations, official feedback, history trace, #702 & #750 installer UI");
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

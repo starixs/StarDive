@@ -163,11 +163,6 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
         sendTextFrame(text, event: env, onSent: onSent)
     }
 
-    func send(elements: AXElements, session: String?, ts: Double) {
-        guard let text = try? Envelope.encodedElements(elements, session: session, ts: ts) else { return }
-        sendTextFrame(text)
-    }
-
     private func sendTextFrame(_ text: String, event: Envelope? = nil, onSent: (() -> Void)? = nil) {
         let (t, tap): (URLSessionWebSocketTask?, ((Envelope) -> Void)?) = lock.withLock {
             _sentEvents += 1
@@ -196,7 +191,7 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     /// connected or when the in-flight backpressure cap is reached.
     @discardableResult
     public func send(media: MediaFrame, completion: ((Bool) -> Void)? = nil) -> Bool {
-        let isVideo = media.kind == .jpeg || media.kind == .displaySegment
+        let isVideo = media.kind == .jpeg
         enum DispatchPlan {
             case rejected
             case live(URLSessionWebSocketTask, ((MediaFrame) -> Void)?)

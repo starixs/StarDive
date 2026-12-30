@@ -1,27 +1,33 @@
-//! One client session with the brain: send frames and element tables, run the
+//! @contract: docs/design/client-contract.md (§2,§4-§6) & protocol/client-contract/error_codes.json,parity_matrix.json — keep Windows/macOS symmetric
+//! One client session with the brain: send single-screen frames, run the
 //! brain's commands through the mode gate, answer confirmations and queries.
 //!
-//! Defaults: drive (foreground) mode, full-screen capture unless the user picks
-//! Private mode, confirmations denied by a client without UI, Esc twice stops everything.
+//! Defaults: drive (foreground) mode, single selected screen capture,
+//! confirmations denied by a client without UI, Esc twice stops everything.
 
 mod annotations;
 #[cfg(test)]
 mod feature_tests;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// High-risk dialog hint lifetime used to fail closed on Gate 4 AX timeouts
+/// (aligned 1:1 with macOS `ClientSession.focusHintLifetime = 0.75`).
+pub const DIALOG_HINT_TTL: Duration = Duration::from_millis(750);
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::ax_guard::{self, LocalRiskDecision};
-use crate::backend::{AxAction, Backends, BoundText, ElementSource, FrameCaptureTime, SampleResult};
+use crate::backend::{Backends, FrameCaptureTime, SampleResult};
 use crate::final_gate::{ActionReviewContext, FinalReviewGate, FinalReviewVetoGate};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
-use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
+use crate::privacy::{self, CaptureScope, TargetBinding};
 use crate::protocol::*;
 use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
 use crate::transport::{Incoming, Transport};
@@ -41,12 +47,20 @@ pub struct ClientConfig {
     pub confirmations: Option<bool>,
     /// Advertise `"live"` and `"voice.out"` capabilities in `session.create`.
     pub advertise_live: bool,
+    /// Advertise `"seed.jev"` (TypeSafe Jev grounding). Only when the user opted
+    /// in and saw the Jev disclosure, matching macOS `SessionConfig.seedJev`.
+    pub advertise_jev: bool,
+    /// Advertise `"seed.direct"`. The host sets it with the macOS rule
+    /// (`!usesRaixis || hostedStarDive`): off for routes not validated as direct.
+    pub advertise_seed_direct: bool,
     /// Advertise `"ui.surface.v1"` (ephemeral island micro-surfaces) in `session.create`.
     pub advertise_ui_surface: bool,
     /// Advertise `"ui.pinned.v1"` (top-right pinned desktop widgets) in `session.create`.
     pub advertise_ui_pinned: bool,
     /// Render native overlay pointer/glass-cursor/ripple feedback for pointer actions.
     pub pointer_visual: bool,
+    /// Advertise `"draw.visible"` in full-screen scope when drawings are visible to the model.
+    pub draw_visible: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -70,9 +84,12 @@ impl ClientConfig {
             confirm_risky: true,
             confirmations: None,
             advertise_live: false,
+            advertise_jev: false,
+            advertise_seed_direct: false,
             advertise_ui_surface: false,
             advertise_ui_pinned: false,
             pointer_visual: false,
+            draw_visible: false,
             platform: platform_of(client_name).map(str::to_string),
             takeover_cooldown_secs: 0.0,
             owner_token: None,
@@ -126,7 +143,6 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 // HTTP planner turns (10-30 s) and multi-click batches without evicting the
 // source frame's coordinate mapping mid-turn.
 const KEEP_FRAMES: usize = 128;
-const KEEP_TABLES: usize = 8;
 /// Upper bound on retained client diagnostic/session histories (`log`, `said`,
 /// `labels`, `results`, `refusals`) so long-lived sessions never grow unbounded.
 pub const MAX_HISTORY: usize = 512;
@@ -170,53 +186,7 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
-fn parse_private_click_seq(value: &Value) -> Option<u32> {
-    value.as_u64().and_then(|v| u32::try_from(v).ok()).filter(|&s| s >= 1)
-}
-
-fn is_canonical_left_click(raw: &str, line: &Line) -> bool {
-    matches!(
-        line,
-        Line::Click {
-            x,
-            y,
-            button: lines::Button::Left,
-            count: 1,
-        } if *x >= 0 && *y >= 0 && raw == format!("click {x} {y}")
-    )
-}
-
-fn valid_text_caret(caret: [u32; 4], frame: [u32; 2]) -> bool {
-    let [x, y, w, h] = caret;
-    let [fw, fh] = frame;
-    (1..=4).contains(&w)
-        && (1..=128).contains(&h)
-        && x.checked_add(w).is_some_and(|r| r <= fw)
-        && y.checked_add(h).is_some_and(|b| b <= fh)
-}
-
-struct BoundField {
-    cmd_id: String,
-    click_seq: u32,
-    target: TargetBinding,
-    display: u32,
-    mapping: Mapping,
-    keep: [f64; 4],
-    post_chain_started: bool,
-    text: Box<dyn BoundText>,
-}
-
-enum BoundTextSlot {
-    Active(BoundField),
-    Lost,
-}
-
-fn single_window_captured_at(
-    started: Instant,
-    grab_started: Instant,
-    post_grab: Instant,
-    reported: FrameCaptureTime,
-) -> f64 {
+fn frame_captured_at(started: Instant, grab_started: Instant, post_grab: Instant, reported: FrameCaptureTime) -> f64 {
     let pre_grab = grab_started.saturating_duration_since(started).as_secs_f64();
     match reported {
         FrameCaptureTime::Unsupported => pre_grab,
@@ -226,59 +196,233 @@ fn single_window_captured_at(
     }
 }
 
-fn command_ack_at(
-    started: Instant,
-    pre_run: Instant,
-    post_run: Instant,
-    input_posted: Option<Instant>,
-    ax_posted: Option<Instant>,
-) -> f64 {
-    let at = match (input_posted, ax_posted) {
-        (Some(t), None) | (None, Some(t)) if t >= pre_run && t <= post_run => t,
-        _ => post_run,
-    };
-    at.saturating_duration_since(started).as_secs_f64()
+type StateWireKey = (
+    Vec<String>,
+    Option<String>,
+    Option<(i64, i64)>,
+    Option<String>,
+    Option<(String, String, Option<String>, Option<String>)>,
+);
+
+struct CapturedPost {
+    at: Option<Instant>,
+    via: Option<&'static str>,
 }
 
-#[derive(Clone, Copy)]
-struct PrivateChain {
-    first_seq: u32,
-    last_seq: u32,
-    target: TargetBinding,
-    display: u32,
-    mapping: Mapping,
-    keep: [f64; 4],
-    table_serial: u32,
+/// Per-session `cmd_id` deduplicator (symmetric with macOS `SeenCommands.swift`).
+///
+/// Canonical brain IDs (`c_{:012}` for `n >= 1`, exact round-trip equality so
+/// `"c_1"` and `"c_000000000001"` never collide) are stored in sorted disjoint
+/// inclusive intervals `[(lo, hi)]` and never evicted during a session.
+/// Non-canonical / arbitrary string IDs are stored in a `HashSet` with a
+/// generous defensive FIFO cap (`65_536`).
+#[derive(Debug)]
+pub(crate) struct SeenCommands {
+    intervals: Vec<(u64, u64)>,
+    other_ids: HashSet<String>,
+    other_order: VecDeque<String>,
+    other_capacity: usize,
 }
 
-struct SentTable {
-    name: String,
-    rows: Vec<AxElement>,
-    size: [u32; 2],
-    truncated: bool,
-    sources: Vec<ElementSource>,
+impl SeenCommands {
+    pub(crate) const DEFAULT_OTHER_CAPACITY: usize = 65_536;
+
+    pub(crate) fn new() -> Self {
+        Self::with_other_capacity(Self::DEFAULT_OTHER_CAPACITY)
+    }
+
+    pub(crate) fn with_other_capacity(other_capacity: usize) -> Self {
+        Self {
+            intervals: Vec::new(),
+            other_ids: HashSet::new(),
+            other_order: VecDeque::new(),
+            other_capacity: other_capacity.max(1),
+        }
+    }
+
+    pub(crate) fn parse_canonical(id: &str) -> Option<u64> {
+        let rest = id.strip_prefix("c_")?;
+        if rest.len() < 12 {
+            return None;
+        }
+        let bytes = rest.as_bytes();
+        if bytes.len() > 12 && bytes[0] == b'0' {
+            return None;
+        }
+        let mut value: u64 = 0;
+        for &b in bytes {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        }
+        (value >= 1).then_some(value)
+    }
+
+    /// Returns `true` the first time `id` is seen in this session, `false` on replay.
+    pub(crate) fn take(&mut self, id: &str) -> bool {
+        if let Some(n) = Self::parse_canonical(id) {
+            return self.take_canonical(n);
+        }
+        if self.other_ids.contains(id) {
+            return false;
+        }
+        let owned = id.to_string();
+        self.other_ids.insert(owned.clone());
+        self.other_order.push_back(owned);
+        if self.other_order.len() > self.other_capacity
+            && let Some(evicted) = self.other_order.pop_front()
+        {
+            self.other_ids.remove(&evicted);
+        }
+        true
+    }
+
+    fn take_canonical(&mut self, n: u64) -> bool {
+        if let Some(last) = self.intervals.last_mut() {
+            if n >= last.0 && n <= last.1 {
+                return false;
+            }
+            if last.1 < u64::MAX && n == last.1 + 1 {
+                last.1 = n;
+                return true;
+            }
+            if n > last.1 {
+                self.intervals.push((n, n));
+                return true;
+            }
+        }
+        let idx = self.intervals.partition_point(|&(lo, _)| lo <= n);
+        let merge_left = if idx > 0 {
+            let (_, l_hi) = self.intervals[idx - 1];
+            if n <= l_hi {
+                return false;
+            }
+            l_hi < u64::MAX && n == l_hi + 1
+        } else {
+            false
+        };
+        let merge_right = if idx < self.intervals.len() {
+            let (r_lo, _) = self.intervals[idx];
+            n < u64::MAX && n + 1 == r_lo
+        } else {
+            false
+        };
+        match (merge_left, merge_right) {
+            (true, true) => {
+                self.intervals[idx - 1].1 = self.intervals[idx].1;
+                self.intervals.remove(idx);
+            }
+            (true, false) => {
+                self.intervals[idx - 1].1 = n;
+            }
+            (false, true) => {
+                self.intervals[idx].0 = n;
+            }
+            (false, false) => {
+                self.intervals.insert(idx, (n, n));
+            }
+        }
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.intervals.clear();
+        self.other_ids.clear();
+        self.other_order.clear();
+    }
 }
 
-// One outstanding authorization per connection. No UIA text or draft leaves the device.
-struct LocalReview {
-    id: String,
+/// One outstanding Qwen Live Dialogue Consent challenge (1:1 with macOS
+/// `ClientSession.PendingConfirmApproval`). Validated on retry by single-use
+/// token, 300 s TTL, physical command match (<= 2.5 px for pointer actions),
+/// target process identity `(pid, start_time)`, and local AX snapshot without
+/// hashing blinking-caret pixels across the spoken wait.
+struct PendingDialogueConfirm {
     token: String,
-    summary: &'static str,
+    summary: String,
+    verb: &'static str,
     line: String,
-    epoch: Option<u64>,
-    held: Vec<String>,
-    mapping: Mapping,
-    point: Option<(i32, i32)>,
-    stamp: Vec<u8>,
-    last_interrupt: f64,
+    mode: Mode,
+    display: u32,
+    point: Option<(f64, f64)>,
+    drop_point: Option<(f64, f64)>,
+    waypoints: Vec<(f64, f64)>,
+    is_click: bool,
+    is_focus_key: bool,
+    is_return_submit: bool,
+    is_send_chord: bool,
+    recipient: Option<TargetBinding>,
+    recipient_supported: bool,
+    snapshot: Option<ax_guard::AxTargetSnapshot>,
+    min_epoch: Option<u64>,
+    physical_takeover_ts: Option<f64>,
     deadline: Instant,
-    checked: Instant,
-    shown: bool,
-    approved: bool,
+}
+
+fn dialogue_verb_tag(line: &Line) -> &'static str {
+    match line {
+        Line::Click { .. } => "click",
+        Line::Double { .. } => "double",
+        Line::Drag { .. } => "drag",
+        Line::Press { .. } => "press",
+        Line::Hold { .. } => "hold",
+        Line::Type { .. } => "type",
+        _ => "other",
+    }
+}
+
+/// True for non-acting commands (`wait`, `say`/`done`/`note`/`task`/`inspect`/`point`,
+/// `release <key>`/`release all`, and overlay draw/clear/copy annotations) that must NOT wipe
+/// an issued Dialogue Consent token (`dialogue_confirm`), matching macOS `ClientSession.pump()`.
+fn preserves_dialogue_confirm(line: &str) -> bool {
+    if matches!(
+        lines::parse(line),
+        Ok(Line::Wait { .. } | Line::NoInput { .. } | Line::Release { .. })
+    ) {
+        return true;
+    }
+    let trimmed = line.trim();
+    if trimmed.eq_ignore_ascii_case("clear") {
+        return true;
+    }
+    let verb = trimmed
+        .split(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    verb == "copy" || freefall_lines::draw::is_draw_verb(&freefall_lines::draw::alias(&verb))
+}
+
+fn normalize_focus_role(role: &str) -> String {
+    match role.trim() {
+        "Edit" => "field".into(),
+        "Document" => "document".into(),
+        "ComboBox" => "combobox".into(),
+        "Button" => "button".into(),
+        "Window" => "window".into(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn points_within_px(a: Option<(f64, f64)>, b: Option<(f64, f64)>, max_px: f64) -> bool {
+    match (a, b) {
+        (Some((ax, ay)), Some((bx, by))) => (ax - bx).hypot(ay - by) <= max_px,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn waypoints_within_px(a: &[(f64, f64)], b: &[(f64, f64)], max_px: f64) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&(ax, ay), &(bx, by))| (ax - bx).hypot(ay - by) <= max_px)
 }
 
 pub struct Client<T: Transport> {
-    review: Option<LocalReview>,
+    dialogue_confirm: Option<PendingDialogueConfirm>,
+    dialogue_diagnostics: Vec<(&'static str, Option<&'static str>, Option<i64>)>,
     pub cfg: ClientConfig,
     t: T,
     /// Brain messages read for keepalive, in wire order, until consent is granted.
@@ -293,13 +437,9 @@ pub struct Client<T: Transport> {
     frames: VecDeque<(u32, Mapping)>,
     frame_times: VecDeque<(u32, f64)>,
     final_gate: Arc<FinalReviewGate>,
-    private_chain: Option<PrivateChain>,
-    bound_text: Option<BoundTextSlot>,
-    guard: FrameGuard,
-    tables: VecDeque<SentTable>,
-    table_serial: u32,
     last_open_id: Option<String>,
-    last_frontmost_wire: Option<Option<String>>,
+    last_state_wire: Option<StateWireKey>,
+    last_state_sent_at: Option<Instant>,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
@@ -311,8 +451,6 @@ pub struct Client<T: Transport> {
     interrupted: bool,
     seed_live: bool,
     hosted_qwen_text: bool,
-    raixis_qwen_live: bool,
-    private_click_owner: Option<String>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -348,11 +486,41 @@ pub struct Client<T: Transport> {
     /// True when the most recent `capture_inspect` call emitted a cropped native ROI frame
     /// (read-only evidence that must not clear full-surface pacer pending state).
     last_inspect_was_roi: bool,
+    /// Active frame-hold reason and session-clock start time (reported after 2.0 s sustained hold).
+    frames_held: Option<(String, f64)>,
+    /// Session-clock timestamp when uninterrupted `CAPTURE_FRAME_HELD` began (0 ms pixel suppression,
+    /// 2.0 s wire report debounce matching macOS `Capture.swift:holdReportAfter`).
+    frames_held_pending_since: Option<f64>,
+    /// Set on single physical Esc keydown so the host can fail-close any active confirmation card.
+    escape_pressed: bool,
+    /// Session-clock timestamp of the most recent `halt()` boundary.
+    last_halt_at: Option<f64>,
+    /// True when `session.created` confirmed `discard_audio == true`.
+    brain_discard_audio: bool,
+    /// Unlimited per-session canonical monotonic `cmd_id` deduplicator with
+    /// compressed interval storage (matching macOS `SeenCommands.swift`).
+    seen_cmd_ids: SeenCommands,
+    /// Most recent finished command ID (updated only after a command finishes).
+    last_finished_cmd_id: Option<String>,
+    /// `last_finished_cmd_id` at the time `last_ax_focus` was refreshed.
+    last_ax_focus_cmd_id: Option<String>,
+    /// Most recent non-password keyboard focus metadata, the probe frontmost state
+    /// observed when it was read, and its timestamp (5 s TTL, never password).
+    last_ax_focus: Option<(crate::protocol::AxFocus, Option<Option<TargetBinding>>, Instant)>,
+    /// Most recent `(owner, timestamp)` a high-risk dialog was observed (`DIALOG_HINT_TTL` = 750 ms)
+    /// so Gate 4 AX timeouts fail closed on that process even on non-sensitive turns.
+    last_high_risk_dialog: Option<(Option<TargetBinding>, Instant)>,
+    /// Displays asleep, screen locked, or user session inactive (`CAP-LIFE-01`, symmetric
+    /// with macOS `ClientSession.displayAsleep`/`screenLocked`/`sessionInactive`).
+    display_asleep: bool,
+    screen_locked: bool,
+    session_inactive: bool,
+    /// Optional cross-thread host signal (e.g. Windows `session_lock.rs`) OR'd into `screens_asleep()`.
+    external_screen_unavailable: Option<Arc<AtomicBool>>,
 }
 
 impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, mut b: Backends) -> Self {
-        let guard = FrameGuard::new(&cfg.scope);
         let started = Instant::now();
         let final_gate = Arc::new(FinalReviewGate::with_takeover_cooldown(cfg.takeover_cooldown_secs));
         if let Some(overlay) = b.overlay.as_mut() {
@@ -369,16 +537,13 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
-            review: None,
+            dialogue_confirm: None,
+            dialogue_diagnostics: Vec::new(),
             frame_times: VecDeque::new(),
             final_gate,
-            private_chain: None,
-            bound_text: None,
-            guard,
-            tables: VecDeque::new(),
-            table_serial: 0,
             last_open_id: None,
-            last_frontmost_wire: None,
+            last_state_wire: None,
+            last_state_sent_at: None,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
             wake: None,
@@ -387,8 +552,6 @@ impl<T: Transport> Client<T> {
             interrupted: false,
             seed_live: false,
             hosted_qwen_text: false,
-            raixis_qwen_live: false,
-            private_click_owner: None,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
@@ -405,6 +568,20 @@ impl<T: Transport> Client<T> {
             pending_inspect: None,
             active_inspect: None,
             last_inspect_was_roi: false,
+            frames_held: None,
+            frames_held_pending_since: None,
+            escape_pressed: false,
+            last_halt_at: None,
+            brain_discard_audio: false,
+            seen_cmd_ids: SeenCommands::new(),
+            last_finished_cmd_id: None,
+            last_ax_focus_cmd_id: None,
+            last_ax_focus: None,
+            last_high_risk_dialog: None,
+            display_asleep: false,
+            screen_locked: false,
+            session_inactive: false,
+            external_screen_unavailable: None,
         }
     }
 
@@ -454,30 +631,265 @@ impl<T: Transport> Client<T> {
         self.interrupted
     }
 
-    pub(crate) fn capture_blocked(&self) -> bool {
-        self.guard.tripped().is_some()
+    /// Attach a shared cross-thread flag driven by OS power/lock listeners so late
+    /// commands are rejected immediately with canonical zero-delivery `screen_unavailable`.
+    pub fn bind_screen_unavailable(&mut self, flag: Arc<AtomicBool>) {
+        self.external_screen_unavailable = Some(flag);
+    }
+
+    /// True when the display is asleep, the screen is locked, or the OS user session is inactive
+    /// (symmetric with macOS `ClientSession.screensAsleep`).
+    pub fn screens_asleep(&self) -> bool {
+        self.display_asleep
+            || self.screen_locked
+            || self.session_inactive
+            || self
+                .external_screen_unavailable
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn on_screen_unavailable_transition(&mut self) {
+        self.wake = None;
+        self.clear_pending_inspect();
+        self.dialogue_confirm = None;
+        self.last_ax_focus = None;
+        self.last_high_risk_dialog = None;
+        if !self.queue.is_empty() {
+            let at = self.now();
+            while let Some(skipped) = self.queue.pop_front() {
+                self.finished.push(CommandResult {
+                    cmd_id: skipped.cmd_id,
+                    ok: false,
+                    at,
+                    error: Some("screen_unavailable".into()),
+                    observed: json!({ "via": "none", "posted": "0" }),
+                });
+            }
+        }
+        if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+            self.release_input();
+        }
+        self.sync_agent_busy(false);
+        if let Some(overlay) = self.b.overlay.as_mut() {
+            overlay.clear();
+        }
+    }
+
+    fn reject_commands_screen_unavailable(&mut self, cmds: &[WireCommand]) -> Result<(), String> {
+        self.on_screen_unavailable_transition();
+        let at = self.now();
+        for cmd in cmds {
+            if !cmd.cmd_id.is_empty() && !self.seen_cmd_ids.take(&cmd.cmd_id) {
+                continue;
+            }
+            self.finished.push(CommandResult {
+                cmd_id: cmd.cmd_id.clone(),
+                ok: false,
+                at,
+                error: Some("screen_unavailable".into()),
+                observed: json!({ "via": "none", "posted": "0" }),
+            });
+        }
+        self.send_results()
+    }
+
+    /// Convenience setter matching macOS `ClientSession.screensAsleep`: setting `true` marks
+    /// the display asleep; setting `false` clears all local screen-availability gates.
+    pub fn set_screens_asleep(&mut self, asleep: bool) {
+        let was_asleep = self.screens_asleep();
+        if asleep {
+            self.display_asleep = true;
+        } else {
+            self.display_asleep = false;
+            self.screen_locked = false;
+            self.session_inactive = false;
+        }
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_display_asleep(&mut self, asleep: bool) {
+        let was_asleep = self.screens_asleep();
+        self.display_asleep = asleep;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_screen_locked(&mut self, locked: bool) {
+        let was_asleep = self.screens_asleep();
+        self.screen_locked = locked;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_session_inactive(&mut self, inactive: bool) {
+        let was_asleep = self.screens_asleep();
+        self.session_inactive = inactive;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn brain_discard_audio(&self) -> bool {
+        self.brain_discard_audio
+    }
+
+    pub fn take_escape_pressed(&mut self) -> bool {
+        std::mem::take(&mut self.escape_pressed)
+    }
+
+    pub fn take_post_interrupt_boundary(&mut self) -> Option<f64> {
+        self.last_halt_at.take()
     }
 
     pub fn has_pending_frame(&mut self) -> bool {
         self.b.capture.has_pending_frame()
     }
 
-    fn sync_frontmost(&mut self) -> Result<(), String> {
-        if self.binding().is_none() {
-            return Ok(());
-        }
-        let Some(frontmost) = self.b.probe.frontmost() else {
-            return Ok(());
+    fn shared_display_pointer(&mut self) -> Option<Point> {
+        let ptr = self.b.probe.pointer()?;
+        let rounded = Point {
+            x: ptr.x.round(),
+            y: ptr.y.round(),
         };
-        let wire = privacy::frontmost_for_wire(frontmost, &self.cfg.scope);
-        if self.last_frontmost_wire.as_ref() == Some(&wire) {
-            return Ok(());
-        }
-        self.last_frontmost_wire = Some(wire);
-        let held = self.b.input.held();
-        self.send_state(held, Point { x: 0.0, y: 0.0 }, frontmost)
+        let inside = self.b.capture.verify_display().is_ok()
+            && self
+                .b
+                .capture
+                .display_bounds(self.cfg.scope.display())
+                .is_some_and(|bounds| {
+                    privacy::point_in_bounds(ptr, bounds) && privacy::point_in_bounds(rounded, bounds)
+                });
+        inside.then_some(rounded)
     }
 
+    fn active_ax_focus(&self, probe_front: Option<Option<TargetBinding>>) -> Option<crate::protocol::AxFocus> {
+        if self.frames_held.is_some() || self.stopped || probe_front == Some(None) {
+            return None;
+        }
+        self.last_ax_focus
+            .as_ref()
+            .filter(|(_, recorded_front, at)| *recorded_front == probe_front && at.elapsed() < Duration::from_secs(5))
+            .map(|(f, _, _)| f.clone())
+    }
+
+    /// Publish `client.state` with live cursor position, held keys, and scoped
+    /// frontmost app on the single shared display (matching macOS `ClientSession.publishState`).
+    pub fn sync_state(&mut self) -> Result<(), String> {
+        if self.screens_asleep() {
+            self.last_ax_focus = None;
+            return Ok(());
+        }
+        let held = self.b.input.held();
+        let held_reason = self.frames_held.as_ref().map(|(why, _)| why.clone());
+        let prev_had_state = self
+            .last_state_wire
+            .as_ref()
+            .is_some_and(|k| k.1.is_some() || k.2.is_some() || k.3.is_some() || k.4.is_some());
+        let probe_front = self.b.probe.frontmost();
+        let frontmost = probe_front.flatten();
+        // Refresh live keyboard focus once after each finished command (never before
+        // dispatch and never spamming UIA on mouse moves). When the frontmost window
+        // is on an unshared display (`Some(None)`), never query UIA focus and drop any
+        // cached focus immediately.
+        if probe_front == Some(None) {
+            self.last_ax_focus = None;
+            if self.last_finished_cmd_id != self.last_ax_focus_cmd_id {
+                self.last_ax_focus_cmd_id = self.last_finished_cmd_id.clone();
+            }
+        } else if self.frames_held.is_none()
+            && !self.stopped
+            && self.last_finished_cmd_id.is_some()
+            && self.last_finished_cmd_id != self.last_ax_focus_cmd_id
+        {
+            self.last_ax_focus_cmd_id = self.last_finished_cmd_id.clone();
+            let focus_out = self.b.ax.review_focused(None);
+            if let Some(snap) = focus_out.snapshot() {
+                if ax_guard::is_high_risk_dialog_text(&snap.dialog) {
+                    self.last_high_risk_dialog = Some((frontmost, Instant::now()));
+                } else if (snap.dialog.is_empty() || ax_guard::is_backs_out(snap))
+                    && self
+                        .last_high_risk_dialog
+                        .as_ref()
+                        .is_some_and(|(o, _)| *o == frontmost)
+                {
+                    self.last_high_risk_dialog = None;
+                }
+                let focus_title = if !snap.title.is_empty() {
+                    snap.title.clone()
+                } else if !snap.label.is_empty() {
+                    snap.label.clone()
+                } else {
+                    snap.help.clone()
+                };
+                let role = normalize_focus_role(&snap.role);
+                if !role.is_empty() && (!focus_title.is_empty() || !snap.dialog.is_empty() || role != "control") {
+                    self.last_ax_focus = Some((
+                        crate::protocol::AxFocus {
+                            role,
+                            title: focus_title,
+                            context: (!snap.dialog.is_empty()).then(|| snap.dialog.clone()),
+                            after_cmd: self.last_finished_cmd_id.clone(),
+                        },
+                        probe_front,
+                        Instant::now(),
+                    ));
+                } else {
+                    self.last_ax_focus = None;
+                }
+            } else {
+                self.last_ax_focus = None;
+            }
+        }
+        let ax_focus_key = self
+            .active_ax_focus(probe_front)
+            .map(|f| (f.role, f.title, f.context, f.after_cmd));
+        let wire_bundle = self.resolve_frontmost_bundle(frontmost);
+        let inside_ptr = self.shared_display_pointer();
+
+        let Some(rounded) = inside_ptr else {
+            if !prev_had_state && held_reason.is_none() && wire_bundle.is_none() && ax_focus_key.is_none() {
+                return Ok(());
+            }
+            let key = (held.clone(), wire_bundle, None, held_reason, ax_focus_key);
+            if self.last_state_wire.as_ref() == Some(&key) {
+                return Ok(());
+            }
+            self.last_state_wire = Some(key);
+            self.last_state_sent_at = Some(Instant::now());
+            return self.send_state_wire(held, None, probe_front);
+        };
+        let key = (
+            held.clone(),
+            wire_bundle,
+            Some((rounded.x as i64, rounded.y as i64)),
+            held_reason,
+            ax_focus_key,
+        );
+        let stale = self
+            .last_state_sent_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+        if !stale && self.last_state_wire.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        self.last_state_wire = Some(key);
+        self.last_state_sent_at = Some(Instant::now());
+        self.send_state_wire(held, Some(rounded), probe_front)
+    }
+
+    fn resolve_frontmost_bundle(&self, frontmost: Option<TargetBinding>) -> Option<String> {
+        if self.cfg.mode != Mode::Drive || self.frames_held.is_some() || self.stopped {
+            return None;
+        }
+        frontmost
+            .and_then(|b| self.b.probe.frontmost_bundle(b))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 255)
+    }
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
@@ -518,11 +930,26 @@ impl<T: Transport> Client<T> {
         self.results_total
     }
 
+    /// Drain closed-vocabulary zero-PII Dialogue Consent diagnostic events
+    /// (`(event, op, code)`) recorded since the previous call.
+    pub fn drain_dialogue_diagnostics(&mut self) -> Vec<(&'static str, Option<&'static str>, Option<i64>)> {
+        std::mem::take(&mut self.dialogue_diagnostics)
+    }
+
+    fn push_dialogue_diag(&mut self, event: &'static str, op: Option<&'static str>, code: Option<i64>) {
+        if self.dialogue_diagnostics.len() >= 32 {
+            self.dialogue_diagnostics.remove(0);
+        }
+        self.dialogue_diagnostics.push((event, op, code));
+    }
+
     /// Clear stopped/interrupted state before starting a fresh task or live call
     /// on a persistent WebSocket session.
     pub fn reset_stopped_for_new_run(&mut self) {
         self.stopped = false;
         self.interrupted = false;
+        self.last_state_wire = None;
+        self.last_state_sent_at = None;
         self.clear_observations();
         self.arbiter.reset();
         self.queue.clear();
@@ -558,152 +985,23 @@ impl<T: Transport> Client<T> {
         self.arbiter.set_tolerance(value);
     }
 
-    fn binding(&self) -> Option<TargetBinding> {
-        self.cfg.scope.binding()
-    }
-
-    fn private_click_eligible(&self) -> bool {
-        self.cfg.platform.as_deref() == Some("windows")
-            && self
-                .cfg
-                .owner_token
-                .as_deref()
-                .is_some_and(|token| !token.trim().is_empty())
-            && self.binding().is_some()
-            && self.cfg.mode == Mode::Background
-            && self.b.input.supports_private_click()
-    }
-
-    fn private_click_active(&self) -> bool {
-        self.seed_live
-            && self.raixis_qwen_live
-            && self.private_click_eligible()
-            && self.private_click_owner == self.cfg.owner_token
-            && self.session.is_some()
-    }
-
-    fn bound_type_active(&self) -> bool {
-        self.private_click_active() && self.b.ax.supports_bound_type()
-    }
-
-    fn reset_private_state(&mut self) {
-        self.private_chain = None;
-        self.bound_text = None;
-        self.b.input.reset_private_frames();
-    }
-
-    fn lose_bound_text(&mut self) {
-        self.bound_text = match self.bound_text.take() {
-            Some(BoundTextSlot::Active(_) | BoundTextSlot::Lost) if self.bound_type_active() => {
-                Some(BoundTextSlot::Lost)
-            }
-            _ => None,
-        };
-    }
-
-    fn fail_bound_text(&mut self) {
-        self.bound_text = self.bound_type_active().then_some(BoundTextSlot::Lost);
-    }
-
-    fn invalidate_private_frames(&mut self) {
-        self.private_chain = None;
-        self.lose_bound_text();
-        self.b.input.reset_private_frames();
-    }
-
-    fn validate_bound_text(&mut self, extended_chain: bool) {
-        let active = self.bound_type_active();
-        let no_held = self.b.input.held().is_empty() && self.unreported_buttons.is_empty();
-        let chain = self.private_chain;
-        let seq = self.seq;
-        let table_serial = self.table_serial;
-        let Some(BoundTextSlot::Active(bound)) = &mut self.bound_text else {
-            if !active {
-                self.bound_text = None;
-            }
-            return;
-        };
-        let keep = active
-            && no_held
-            && chain.is_some_and(|chain| {
-                (!bound.post_chain_started || extended_chain)
-                    && chain.first_seq > bound.click_seq
-                    && chain.last_seq == seq
-                    && chain.target == bound.target
-                    && chain.display == bound.display
-                    && chain.mapping == bound.mapping
-                    && chain.keep == bound.keep
-                    && chain.table_serial == table_serial
-            })
-            && bound.text.valid();
-        if keep {
-            bound.post_chain_started = true;
-        } else {
-            self.lose_bound_text();
-        }
-    }
-
-    fn capture_plan(&self, bounds: [f64; 4]) -> Result<privacy::CapturePlan, privacy::Refusal> {
-        let windows = if self.bound_type_active() {
-            self.b.capture.bound_capture_windows()
-        } else {
-            self.b.capture.windows()
-        };
-        privacy::plan_capture(&self.cfg.scope, bounds, &windows)
-    }
-
-    fn live_single_window(&mut self, display: u32, mapping: Mapping) -> Option<[f64; 4]> {
-        self.b.capture.refresh();
-        let live_plan = self
-            .b
-            .capture
-            .verify_display()
-            .ok()
-            .and_then(|()| self.b.capture.display_bounds(display))
-            .and_then(|bounds| self.capture_plan(bounds).ok())?;
-        if live_plan.windows != Some(1) || live_plan.region != mapping.region {
-            return None;
-        }
-        match live_plan.keep.as_deref() {
-            Some([keep]) => Some(*keep),
-            _ => None,
-        }
-    }
-
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
-        self.review = None;
-        self.private_click_owner = None;
-        self.raixis_qwen_live = false;
+        self.dialogue_confirm = None;
+        self.frames_held = None;
+        self.frames_held_pending_since = None;
+        self.seen_cmd_ids.clear();
+        self.last_finished_cmd_id = None;
+        self.last_ax_focus_cmd_id = None;
+        self.last_ax_focus = None;
+        self.last_high_risk_dialog = None;
         self.interrupted = false;
-        self.reset_private_state();
         let modes = vec![self.cfg.mode];
-        let target_app = match &self.cfg.scope {
-            CaptureScope::Private { name, .. } => Some(name.clone()),
-            CaptureScope::FullScreen { .. } => None,
-        };
-        let advertise_private_click = self.private_click_eligible();
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
-            if self.cfg.mode == Mode::Background && self.b.input.supports_guarded_keys() {
-                capabilities.push("input.single_window".into());
-            }
-            if advertise_private_click {
-                capabilities.push("input.private_click".into());
-                if self.b.ax.supports_bound_type() {
-                    capabilities.push("input.bound_type".into());
-                }
-            }
-        }
         if self.b.capture.supports_tile_grid() {
             capabilities.push("vision.tile_grid".into());
         }
-        // Windows Private Background `input.private_click` / `input.bound_type`
-        // requires pixel-identical frame dimensions across the proof chain on
-        // both client and brain (`windows_click.py`), so keep it mutually
-        // exclusive with resolution-changing `frame.inspect`.
-        if self.b.capture.supports_frame_inspect() && !advertise_private_click {
+        if self.b.capture.supports_frame_inspect() {
             capabilities.push("frame.inspect".into());
             if self.b.capture.supports_frame_inspect_region() {
                 capabilities.push("frame.inspect.region".into());
@@ -712,7 +1010,6 @@ impl<T: Transport> Client<T> {
         }
         if self.cfg.platform.as_deref() == Some("windows")
             && self.cfg.mode == Mode::Drive
-            && target_app.is_none()
             && self.cfg.owner_token.is_some()
             && self.b.input.supports_open_app()
         {
@@ -728,9 +1025,18 @@ impl<T: Transport> Client<T> {
         {
             capabilities.push("draw".into());
         }
+        if self.cfg.draw_visible && self.b.overlay.as_ref().is_some_and(|o| o.supports_draw()) {
+            capabilities.push("draw.visible".into());
+        }
         if self.cfg.advertise_live {
-            capabilities.push(CAPABILITIES[2].to_string()); // "live"
-            capabilities.push(CAPABILITIES[3].to_string()); // "voice.out"
+            capabilities.push(CAPABILITIES[1].to_string()); // "live"
+            capabilities.push(CAPABILITIES[2].to_string()); // "voice.out"
+            if self.cfg.advertise_seed_direct && self.cfg.owner_token.is_some() && self.cfg.mode == Mode::Drive {
+                capabilities.push("seed.direct".into());
+                if self.cfg.advertise_jev {
+                    capabilities.push("seed.jev".into());
+                }
+            }
         }
         if self.cfg.advertise_ui_surface {
             capabilities.push("ui.surface.v1".into());
@@ -738,25 +1044,24 @@ impl<T: Transport> Client<T> {
                 capabilities.push("ui.pinned.v1".into());
             }
         }
-        // The brain uses the first display until the frame metadata arrives.
-        let mut displays = self.b.capture.displays();
-        if self.cfg.platform.as_deref() == Some("windows")
-            && let Some(index) = displays.iter().position(|d| d.id == self.cfg.scope.display())
-        {
-            displays[..=index].rotate_right(1);
-        }
+        // Strict single-screen isolation: announce ONLY the selected display.
+        // Never fall back to another (unshared) display if the selected one is missing.
+        let selected = self.cfg.scope.display();
+        let all_displays = self.b.capture.displays();
+        let displays = match all_displays.iter().find(|d| d.id == selected).cloned() {
+            Some(d) => vec![d],
+            None => Vec::new(),
+        };
         let mut create = SessionCreate {
             client: self.cfg.client_name.clone(),
             displays,
             modes,
             mode: self.cfg.mode,
             input_backend: self.b.input.name().into(),
-            target_app,
-            // The brain requires an explicit shared scope to negotiate private clicks.
-            capture: advertise_private_click.then_some(brain::Capture::App),
             capabilities,
             confirmations: self.cfg.confirmations,
             platform: self.cfg.platform.clone(),
+            app_notes: None,
             owner_nonce: None,
             owner_proof: None,
         };
@@ -781,11 +1086,11 @@ impl<T: Transport> Client<T> {
         // Until the brain proves the token, nothing it sends is acted on:
         // only session.created is read and every other event is dropped (no
         // command runs, no element table or confirmation reply goes out), as
-        // in the Mac app. A brain started with a token closes a session that
+        // in the Mac app. A brain started with token closes a session that
         // does not prove it; one that does not answer is no more ours.
         while Instant::now() < deadline {
             if self.final_gate.stopped() {
-                return Err("input: stopped".into());
+                return Err("mode_unavailable: stopped".into());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let wait = if self.final_gate.run().is_some() {
@@ -809,9 +1114,6 @@ impl<T: Transport> Client<T> {
                 return Err(NOT_OURS.into());
             }
             self.handle(&BrainEvent::SessionCreated(c.clone()))?;
-            if advertise_private_click {
-                self.private_click_owner = self.cfg.owner_token.clone();
-            }
             return Ok(c);
         }
         Err(format!("{NOT_OURS} (no session.created from the brain)"))
@@ -823,6 +1125,9 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text_with_live_provider(&mut self, text: &str, live_provider: Option<&str>) -> Result<(), String> {
         let mut payload = json!({ "text": text });
+        if let Some(ptr) = self.shared_display_pointer() {
+            payload["pointer"] = json!(brain::Point { x: ptr.x, y: ptr.y });
+        }
         let provider = live_provider.map(str::trim).filter(|p| !p.is_empty());
         if let Some(provider) = provider {
             payload["live_provider"] = json!(provider);
@@ -838,7 +1143,25 @@ impl<T: Transport> Client<T> {
             .send_binary(media::encode(MediaKind::AudioIn, self.now(), seq, pcm))
     }
 
-    /// Finish a recording without authorizing a task. The user can change scope during ASR.
+    /// Finish a task-dispatching recording (`input.audio.end`), attaching the
+    /// shared-display-filtered live pointer unless `discard` is true.
+    pub fn end_audio(&mut self, discard: bool) -> Result<(), String> {
+        let pointer = if discard {
+            None
+        } else {
+            self.shared_display_pointer().map(|p| brain::Point { x: p.x, y: p.y })
+        };
+        self.send(
+            ev::INPUT_AUDIO_END,
+            &brain::InputAudioEnd {
+                pointer,
+                discard: discard.then_some(true),
+                transcribe_only: None,
+            },
+        )
+    }
+
+    /// Finish a recording without authorizing a task (`maxProperties: 1` when `transcribe_only` is set).
     pub fn request_transcript(&mut self, model: String) -> Result<(), String> {
         self.send(
             ev::INPUT_AUDIO_END,
@@ -873,58 +1196,12 @@ impl<T: Transport> Client<T> {
             && self.cfg.confirm == ConfirmPolicy::Defer
             && self.cfg.confirm_risky
             && self.cfg.mode == Mode::Drive
-            && self.binding().is_none()
-    }
-
-    fn unchanged(&mut self, r: &LocalReview) -> bool {
-        self.local_review_enabled()
-            && !self.stopped
-            && r.held == self.b.input.held()
-            && self.final_gate.last_interrupt_ts() == r.last_interrupt
-            && self.frames.back().is_some_and(|(_, m)| *m == r.mapping)
-            && Instant::now() < r.deadline
-            && self.b.capture.review_stamp(self.cfg.scope.display(), r.point).as_ref() == Some(&r.stamp)
-            && self.final_gate.last_interrupt_ts() == r.last_interrupt
-            && Instant::now() < r.deadline
-    }
-
-    pub fn review_active(&self, id: &str) -> bool {
-        !self.stopped()
-            && self
-                .review
-                .as_ref()
-                .is_some_and(|r| r.id == id && r.shown && Instant::now() < r.deadline)
-    }
-
-    fn check_waiting_review(&mut self) {
-        if let Some(mut r) = self.review.take() {
-            if r.checked.elapsed() >= Duration::from_millis(80) {
-                if !self.unchanged(&r) {
-                    return;
-                }
-                r.checked = Instant::now();
-            }
-            self.review = Some(r);
-        }
     }
 
     /// Answer a pending `confirm.request` (used when `ConfirmPolicy::Defer` is active).
     pub fn send_confirm_reply(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
         if approved && self.stopped() {
-            return Err("input: stopped".into());
-        }
-        let mut approved = approved;
-        if confirm_id.starts_with("local-") {
-            approved &= self.review_active(confirm_id);
-            if self.review.as_ref().is_some_and(|r| r.id == confirm_id) {
-                if approved {
-                    if let Some(r) = &mut self.review {
-                        r.approved = true;
-                    }
-                } else {
-                    self.review = None;
-                }
-            }
+            return Err("mode_unavailable: stopped".into());
         }
         self.send(
             ev::CONFIRM_REPLY,
@@ -951,37 +1228,39 @@ impl<T: Transport> Client<T> {
 
     /// Start live voice mode over the persistent WebSocket connection.
     pub fn start_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
-        self.reset_private_state();
-        self.final_gate.reset_epoch_for_new_live_run();
-        let is_qwen = provider
-            .is_some_and(|p| p == "raixis-realtime:qwen3.8-omni-flash-realtime" || p.starts_with("qwen-direct:"));
-        self.hosted_qwen_text = false;
-        self.raixis_qwen_live = false;
-        if let Err(err) = self.send_live_start(provider, speak) {
-            self.seed_live = false;
-            return Err(err);
-        }
-        self.seed_live = true;
-        self.raixis_qwen_live = is_qwen;
-        Ok(())
+        self.start_live_inner(provider, speak, true)
     }
 
-    fn send_live_start(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+    /// Resume live voice listening during an active task without resetting
+    /// the epoch floor.
+    pub fn resume_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        self.start_live_inner(provider, speak, false)
+    }
+
+    fn start_live_inner(&mut self, provider: Option<&str>, speak: bool, reset_epoch: bool) -> Result<(), String> {
         let payload = brain::LiveStart {
             provider: provider.map(str::to_string),
             speak: Some(speak),
             record_replay: None,
         };
-        self.send(ev::LIVE_START, &payload)
+        if reset_epoch {
+            self.final_gate.reset_epoch_for_new_live_run();
+        }
+        self.hosted_qwen_text = false;
+        if let Err(err) = self.send(ev::LIVE_START, &payload) {
+            self.seed_live = false;
+            return Err(err);
+        }
+        self.seed_live = true;
+        Ok(())
     }
 
-    /// Restore audio on a draining live turn without resetting its input epoch or target.
-    pub fn resume_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
-        self.send_live_start(provider, speak)
-    }
-
-    /// Retire a partial utterance before an automatic idle pause.
+    /// Discard any partial audio buffered in the brain on mute/idle-silence
+    /// when `session.created.discard_audio == true` (1:1 macOS `discardAudio`).
     pub fn discard_live_audio(&mut self) -> Result<(), String> {
+        if !self.brain_discard_audio {
+            return Ok(());
+        }
         self.send(
             ev::INPUT_AUDIO_END,
             &brain::InputAudioEnd {
@@ -999,9 +1278,7 @@ impl<T: Transport> Client<T> {
         if !keep_task {
             self.seed_live = false;
             self.hosted_qwen_text = false;
-            self.raixis_qwen_live = false;
             self.clear_pending_inspect();
-            self.reset_private_state();
         }
         let payload = brain::LiveStop {
             keep_task: keep_task.then_some(true),
@@ -1031,7 +1308,7 @@ impl<T: Transport> Client<T> {
 
     /// Trigger an immediate user-initiated hard stop (same wire path as Esc twice):
     /// releases held input, flushes downlink audio, clears queued commands, and
-    /// sends `computer.input.nack(escape)` + cancelled command results.
+    /// sends `computer.input.nack(escape)`.
     pub fn send_user_stop(&mut self) -> Result<(), String> {
         if self.stopped {
             return Ok(());
@@ -1043,28 +1320,34 @@ impl<T: Transport> Client<T> {
         self.halt(NackScope::Escape)
     }
 
-    /// A deliberate task-only interruption keeps the microphone state intact.
+    /// A deliberate task-only interruption keeps the microphone state and frame ring intact.
     pub fn stop_live_task(&mut self) -> Result<(), String> {
         if self.stopped() {
             return Ok(());
         }
         self.interrupted = true;
-        self.clear_observations();
+        self.clear_transient_observations();
         self.halt(NackScope::UserInput)
     }
 
-    fn clear_observations(&mut self) {
-        self.review = None;
+    fn clear_transient_observations(&mut self) {
+        self.dialogue_confirm = None;
+        self.last_ax_focus = None;
+        self.last_ax_focus_cmd_id = None;
+        self.last_high_risk_dialog = None;
         self.clear_pending_inspect();
+        self.last_open_id = None;
+        self.last_action_posted_at = None;
+    }
+
+    fn clear_observations(&mut self) {
+        self.clear_transient_observations();
         self.frames.clear();
         self.frame_times.clear();
-        self.tables.clear();
-        self.last_open_id = None;
         self.last_capture_plan = None;
         self.last_frame_captured_at = None;
-        self.last_action_posted_at = None;
-        self.last_frontmost_wire = None;
-        self.reset_private_state();
+        self.last_state_wire = None;
+        self.last_state_sent_at = None;
     }
 
     fn halt(&mut self, scope: NackScope) -> Result<(), String> {
@@ -1074,28 +1357,25 @@ impl<T: Transport> Client<T> {
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         self.sync_agent_busy(false);
         let at = self.now();
+        self.last_halt_at = Some(at);
         let is_physical = matches!(scope, NackScope::UserInput | NackScope::Escape);
         self.final_gate.record_interrupt_with_takeover(at, false, is_physical);
         if let Some(overlay) = self.b.overlay.as_mut() {
             overlay.clear();
         }
-        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
-            cmd_id: id.clone(),
-            ok: false,
-            at,
-            error: Some("bad_command: interrupted by the user".into()),
-            observed: None,
-        }));
+        // Unexecuted `cmd_ids` report exclusively via `computer.input.nack` (R-RCPT-01, 1:1 with macOS);
+        // flush any already-completed command receipts right after the NACK.
         let nack = InputNack {
             scope,
             cmd_ids,
             released,
         };
         self.send(ev::INPUT_NACK, &nack)?;
+        self.send_results()?;
         if self.seed_live || self.final_gate.has_observed_epoch() {
             self.final_gate.advance_epoch_floor();
         }
-        self.send_results()
+        Ok(())
     }
 
     pub fn start_seed_live(&mut self, route: &str) -> Result<(), String> {
@@ -1107,24 +1387,19 @@ impl<T: Transport> Client<T> {
             "Seed-Realtime" => json!({"provider":"seed-realtime:1.3.0.0","speak":true}),
             _ => return Err("invalid desktop voice route".into()),
         };
-        self.reset_private_state();
         self.final_gate.reset_epoch_for_new_live_run();
         self.hosted_qwen_text = false;
-        self.raixis_qwen_live = false;
         if let Err(err) = self.send(ev::LIVE_START, &payload) {
             self.seed_live = false;
             return Err(err);
         }
         self.seed_live = true;
-        self.raixis_qwen_live = route == "Raixis-Qwen";
         Ok(())
     }
 
-    pub(crate) fn stop_seed_live(&mut self) -> Result<(), String> {
+    pub fn stop_seed_live(&mut self) -> Result<(), String> {
         self.seed_live = false;
         self.hosted_qwen_text = false;
-        self.raixis_qwen_live = false;
-        self.reset_private_state();
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
@@ -1149,12 +1424,12 @@ impl<T: Transport> Client<T> {
         if !self.b.capture.supports_local_sampling() {
             return Ok(SampleResult::Unsupported);
         }
-        if self.guard.tripped().is_some() || self.sharing_stopped()? {
+        if self.screens_asleep() || self.sharing_stopped()? {
             return Ok(SampleResult::Idle { captured_at: None });
         }
         // Reuse the last validated plan so 30 FPS local sampling does not
-        // re-enumerate every desktop window 30 times/sec; `capture_once()`
-        // always refreshes layout, windows, and FrameGuard before sending.
+        // re-query display layout 30 times/sec; `capture_once()` always
+        // refreshes layout before sending.
         let Some((display, plan)) = self.last_capture_plan.as_ref() else {
             return Ok(SampleResult::Sampled {
                 changed: true,
@@ -1165,8 +1440,7 @@ impl<T: Transport> Client<T> {
         self.b.capture.sample_change(*display, plan)
     }
 
-    /// Capture and send one frame if the scope allows it, then the target's
-    /// element table (Private mode). Returns whether a frame was sent.
+    /// Capture and send one frame of the selected display. Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
         self.capture_once_with(None, false)
     }
@@ -1207,17 +1481,13 @@ impl<T: Transport> Client<T> {
         let inspect_max_edge = inspect.map(|req| req.max_edge.clamp(1280, 4096));
         let inspect_region = inspect.and_then(|req| req.region);
         self.last_inspect_was_roi = false;
-        if self.guard.tripped().is_some() || self.sharing_stopped()? {
-            self.invalidate_private_frames();
+        if self.screens_asleep() || self.sharing_stopped()? {
             return Ok(false);
         }
-        // Live layout first (#748): bounds, windows and input must agree
+        // Live layout first (#748): bounds and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
-        if let Err(err) = self.b.capture.verify_display() {
-            self.invalidate_private_frames();
-            return Err(err);
-        }
+        self.b.capture.verify_display()?;
         let display = self.cfg.scope.display();
         let display_scale = self
             .b
@@ -1229,61 +1499,21 @@ impl<T: Transport> Client<T> {
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(1.0);
         let Some(bounds) = self.b.capture.display_bounds(display) else {
-            self.invalidate_private_frames();
             return Err("unknown display".into());
         };
-        let plan = match self.capture_plan(bounds) {
-            Ok(p) => p,
-            Err(why) => {
-                self.invalidate_private_frames();
-                push_bounded(&mut self.log, format!("no frame: {why:?}"));
-                return Ok(false);
-            }
-        };
+        let plan = privacy::plan_capture(&self.cfg.scope, bounds);
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let grab_started = Instant::now();
-        if self.cfg.mode == Mode::Background
-            && let Some(target) = self.binding()
-        {
-            self.b.input.observe_receiver(target, plan.region);
-        }
-        let next_seq = self.seq.checked_add(1).ok_or_else(|| {
-            self.invalidate_private_frames();
-            "frame sequence overflow".to_string()
-        })?;
-        let observed_private = if self.private_click_active()
-            && inspect_region.is_none()
-            && plan.windows == Some(1)
-            && let Some(target) = self.binding()
-            && let Some([keep]) = plan.keep.as_deref()
-        {
-            if self.private_chain.is_some_and(|c| {
-                c.target != target
-                    || c.display != display
-                    || c.mapping.region != plan.region
-                    || c.keep != *keep
-                    || c.last_seq + 1 != next_seq
-            }) {
-                self.invalidate_private_frames();
-            }
-            self.b.input.observe_private_frame(target, plan.region, next_seq);
-            Some((target, display, *keep, plan.region, next_seq))
-        } else {
-            if self.private_chain.is_some()
-                || self.bound_text.is_some()
-                || (self.private_click_active() && plan.windows != Some(1))
-            {
-                self.invalidate_private_frames();
-            }
-            None
-        };
-        let timed = self.private_click_active() && plan.windows == Some(1) && inspect_region.is_none();
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| "frame sequence overflow".to_string())?;
         let result = self.b.capture.grab_with_options(
             display,
             &plan,
             crate::backend::GrabOptions {
-                timed,
+                timed: false,
                 inspect_max_edge,
                 inspect_region,
                 idle_confirm,
@@ -1291,42 +1521,42 @@ impl<T: Transport> Client<T> {
         );
         let crop_region = self.b.capture.take_last_crop_region();
         let (frame, reported) = match result {
-            Ok(frame) => frame,
+            Ok(frame) => {
+                self.frames_held_pending_since = None;
+                if self.frames_held.take().is_some() {
+                    let _ = self.sync_state();
+                }
+                frame
+            }
             Err(err) if err == crate::backend::CAPTURE_FRAME_HELD => {
-                self.invalidate_private_frames();
+                // Suppress pixels immediately at 0 ms, but debounce reporting `frames_held`
+                // and clearing pending Dialogue Consent for 2.0 s (1:1 with macOS `holdReportAfter`).
+                self.clear_pending_inspect();
+                let now = self.now();
+                let since = *self.frames_held_pending_since.get_or_insert(now);
+                if now - since >= 2.0 {
+                    self.dialogue_confirm = None;
+                    self.last_ax_focus = None;
+                    if self.frames_held.is_none() {
+                        self.frames_held = Some(("password".into(), since));
+                    }
+                    let _ = self.sync_state();
+                }
                 push_bounded(&mut self.log, "no frame: held".into());
                 return Ok(false);
             }
-            Err(err) => {
-                self.invalidate_private_frames();
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         };
         let post_grab = Instant::now();
-        let captured = single_window_captured_at(self.started, grab_started, post_grab, reported);
-        if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
-            self.invalidate_private_frames();
-            push_bounded(
-                &mut self.log,
-                format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")),
-            );
-            return Ok(false);
-        }
+        let captured = frame_captured_at(self.started, grab_started, post_grab, reported);
         if self.sharing_stopped()? {
-            self.invalidate_private_frames();
             return Ok(false);
         }
         self.seq = next_seq;
         let seq = self.seq;
         let size = [frame.width, frame.height];
-        if let Err(err) = self
-            .t
-            .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))
-        {
-            self.invalidate_private_frames();
-            return Err(err);
-        }
-        let private = plan.keep.is_some();
+        self.t
+            .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))?;
         if crop_region.is_some() {
             self.last_inspect_was_roi = true;
             // On-demand native ROI capture is read-only visual evidence: emit
@@ -1339,8 +1569,7 @@ impl<T: Transport> Client<T> {
                 display,
                 scale: display_scale,
                 changed_rect: None,
-                region: private.then_some(plan.region),
-                windows: plan.windows,
+                region: None,
                 captured: Some(captured),
                 mapping_floor: None,
                 tile_grid: None,
@@ -1351,10 +1580,7 @@ impl<T: Transport> Client<T> {
                 crop_region,
                 inspect_id: inspect.and_then(|req| req.inspect_id),
             };
-            if let Err(err) = self.send_frame_meta(&meta) {
-                self.invalidate_private_frames();
-                return Err(err);
-            }
+            self.send_frame_meta(&meta)?;
             return Ok(true);
         }
         self.b.capture.record_sent_frame(seq);
@@ -1369,10 +1595,9 @@ impl<T: Transport> Client<T> {
             // `same_surface_geometry` and `_inspect_at_limit` stay accurate.
             scale: display_scale,
             changed_rect: tile.as_ref().and_then(|t| t.changed_rect.map(|r| r.to_vec())),
-            region: private.then_some(plan.region),
-            windows: plan.windows,
+            region: None,
             captured: Some(captured),
-            mapping_floor: ((self.seed_live || self.hosted_qwen_text) && !private)
+            mapping_floor: (self.seed_live || self.hosted_qwen_text)
                 .then(|| seq.saturating_sub(KEEP_FRAMES as u32 - 1)),
             tile_grid: tile.as_ref().map(|t| t.base64_rgb()),
             tile_diff_ratio: tile.as_ref().map(|t| t.luma_change_ratio),
@@ -1382,10 +1607,7 @@ impl<T: Transport> Client<T> {
             crop_region: None,
             inspect_id: None,
         };
-        if let Err(err) = self.send_frame_meta(&meta) {
-            self.invalidate_private_frames();
-            return Err(err);
-        }
+        self.send_frame_meta(&meta)?;
         self.b.capture.commit_sent_frame();
         self.last_capture_plan = Some((display, plan.clone()));
         self.last_frame_captured_at = match reported {
@@ -1407,137 +1629,11 @@ impl<T: Transport> Client<T> {
         while self.frame_times.len() > KEEP_FRAMES {
             self.frame_times.pop_front();
         }
-        // Once the JPEG has gone out, finish its metadata before checking
-        // again. A stop here still prevents a private control read.
-        if !self.sharing_stopped()?
-            && let Some(target) = self.binding()
-        {
-            if let Err(err) = self.send_table(target, seq, plan.region, size) {
-                self.invalidate_private_frames();
-                return Err(err);
-            }
-            if let Err(err) = self.sync_frontmost() {
-                self.invalidate_private_frames();
-                return Err(err);
-            }
-            if let Some((obs_target, obs_display, keep, region, obs_seq)) = observed_private {
-                let mapping = Mapping { region, frame: size };
-                if !self.stopped
-                    && obs_target == target
-                    && obs_seq == seq
-                    && self.tables.back().is_some_and(|t| !t.truncated && t.size == size)
-                {
-                    let serial = self.table_serial;
-                    let extended = self.private_chain.is_some_and(|c| {
-                        c.last_seq + 1 == seq
-                            && c.target == target
-                            && c.display == obs_display
-                            && c.mapping == mapping
-                            && c.keep == keep
-                            && c.table_serial == serial
-                    });
-                    self.private_chain = Some(match self.private_chain {
-                        Some(c) if extended => PrivateChain { last_seq: seq, ..c },
-                        _ => PrivateChain {
-                            first_seq: seq,
-                            last_seq: seq,
-                            target,
-                            display: obs_display,
-                            mapping,
-                            keep,
-                            table_serial: serial,
-                        },
-                    });
-                    self.validate_bound_text(extended);
-                } else {
-                    self.invalidate_private_frames();
-                }
-            }
-        } else if observed_private.is_some() {
-            self.invalidate_private_frames();
+        if !self.sharing_stopped()? {
+            self.sync_state()?;
         }
         Ok(true)
     }
-
-    fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
-        if self.sharing_stopped()? {
-            return Ok(());
-        }
-        if self.cfg.owner_token.is_some() && std::env::var("STARDIVE_DESKTOP_UI").as_deref() == Ok("1") {
-            fn masks(nodes: &[privacy::AxNode], out: &mut Vec<[i64; 4]>) {
-                for node in nodes {
-                    if node.secure {
-                        out.push(node.rect);
-                    } else {
-                        masks(&node.children, out);
-                    }
-                }
-            }
-            let mut secure = Vec::new();
-            masks(&tree, &mut secure);
-            eprintln!("SDMASK {}", json!({"seq":seq,"masks":secure,"pid":target.pid}));
-        }
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
-        let sources: Vec<_> = elements.iter().map(|e| self.b.ax.element_source(e)).collect();
-        if self.sharing_stopped()? {
-            return Ok(());
-        }
-        if let Some(last) = self.tables.back()
-            && last.rows == elements
-            && last.size == size
-            && last.truncated == truncated
-            && last.sources == sources
-        {
-            let table = last.name.clone();
-            return self.send(
-                ev::AX_ELEMENTS,
-                &AxElements {
-                    table,
-                    frame_seq: seq,
-                    frame: size,
-                    elements: None,
-                    truncated: None,
-                    unchanged: Some(true),
-                },
-            );
-        }
-        // Linux Background can act only on elements. A later frame may have them.
-        if self.tables.is_empty()
-            && elements.is_empty()
-            && self.cfg.mode == Mode::Background
-            && self.cfg.platform.as_deref() == Some("linux")
-        {
-            push_bounded(
-                &mut self.log,
-                "first frame has no usable accessibility elements for Linux Background mode".into(),
-            );
-        }
-        self.table_serial += 1;
-        let table = format!("t{}", self.table_serial);
-        self.tables.push_back(SentTable {
-            name: table.clone(),
-            rows: elements.clone(),
-            size,
-            truncated,
-            sources,
-        });
-        while self.tables.len() > KEEP_TABLES {
-            self.tables.pop_front();
-        }
-        self.send(
-            ev::AX_ELEMENTS,
-            &AxElements {
-                table,
-                frame_seq: seq,
-                frame: size,
-                elements: Some(elements),
-                truncated: truncated.then_some(true),
-                unchanged: None,
-            },
-        )
-    }
-
     /// Reading the WebSocket answers pings. Borrow just the transport while
     /// the terminal blocks, never the OS backends or the command dispatcher.
     pub(crate) fn during_consent(&mut self, ask: impl FnOnce(&dyn Fn()) -> Result<(), String>) -> Result<(), String>
@@ -1617,6 +1713,22 @@ impl<T: Transport> Client<T> {
             Some(text) => Some(Incoming::Text(text)),
             None => self.t.recv(timeout)?,
         };
+        if self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+            if let Some(Incoming::Text(ref t)) = incoming
+                && let Ok(BrainEvent::Commands(ref c)) = BrainEvent::parse(t)
+            {
+                let event = BrainEvent::Commands(c.clone());
+                self.reject_commands_screen_unavailable(&c.cmds)?;
+                if self.final_gate.stopped() {
+                    self.send_user_stop()?;
+                }
+                return Ok(Some(event));
+            }
+        }
+        if !self.finished.is_empty() {
+            self.send_results()?;
+        }
         if self.final_gate.stopped() {
             self.send_user_stop()?;
             return Ok(None);
@@ -1628,6 +1740,7 @@ impl<T: Transport> Client<T> {
                 if let Ok((MediaKind::VoiceOut, ts, seq, payload)) = media::decode(&bytes)
                     && !payload.is_empty()
                     && !self.stopped()
+                    && !self.screens_asleep()
                 {
                     self.voice_frames_received = self.voice_frames_received.saturating_add(1);
                     if let Some(voice) = self.voice_output.as_mut() {
@@ -1646,21 +1759,23 @@ impl<T: Transport> Client<T> {
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
-            BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
+            BrainEvent::SessionCreated(c) => {
+                self.session = Some(c.session.clone());
+                self.brain_discard_audio = c.discard_audio == Some(true);
+                self.seen_cmd_ids.clear();
+            }
             BrainEvent::Label(l) => {
-                if l.label == "Working" && self.review.as_ref().is_some_and(|r| r.shown && !r.approved) {
-                    self.review = None;
-                }
                 if l.label == "Paused" {
                     self.flush_voice();
                 }
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
-                    // The task ended. As on macOS, what is left never runs and
-                    // nothing stays held; the brain forgets its holds here too.
+                    // The task ended. As on macOS (`halt(nack: nil, preservePendingConfirm: l.label == "Listening")`),
+                    // what is left never runs and nothing stays held, while returning to "Listening"
+                    // keeps an issued Dialogue Consent token alive for the user's spoken confirmation.
                     self.queue.clear();
                     self.wake = None;
                     self.clear_pending_inspect();
-                    self.release_input();
+                    self.release_input_inner(l.label == "Listening");
                     self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
                         overlay.clear();
@@ -1669,13 +1784,16 @@ impl<T: Transport> Client<T> {
                 push_bounded(&mut self.labels, l.label.clone());
             }
             BrainEvent::InkDraw(ink) => {
-                if self.stopped() {
+                if self.stopped() || self.screens_asleep() {
                     return Ok(());
                 }
                 if ink.shape == "clear" {
                     if let Some(overlay) = self.b.overlay.as_mut() {
                         overlay.clear();
                     }
+                    return Ok(());
+                }
+                if self.frames_held.is_some() {
                     return Ok(());
                 }
                 let captured_ts = self.captured_ts_for(ink.frame_seq);
@@ -1691,13 +1809,20 @@ impl<T: Transport> Client<T> {
                     self.preempt_stale_queue_for_epoch(ep, prior_epoch);
                     self.send_results()?;
                 }
+                if self.b.capture.verify_display().is_err() {
+                    return Ok(());
+                }
+                let selected_bounds = self.b.capture.display_bounds(self.cfg.scope.display());
                 let mapped = ink
                     .frame_seq
                     .and_then(|s| self.frames.iter().rev().find(|(seq, _)| *seq == s).map(|(_, m)| *m))
                     .or_else(|| self.frames.back().map(|(_, m)| *m));
-                let region = mapped
-                    .map(|m| m.region)
-                    .or_else(|| self.b.capture.display_bounds(self.cfg.scope.display()));
+                if let Some(m) = mapped
+                    && selected_bounds != Some(m.region)
+                {
+                    return Ok(());
+                }
+                let region = mapped.map(|m| m.region).or(selected_bounds);
                 if let (Some(overlay), Some(region)) = (self.b.overlay.as_mut(), region) {
                     overlay.draw(ink, region, mapped.map(|m| m.frame));
                 }
@@ -1705,26 +1830,31 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone()),
             BrainEvent::Error(e) => push_bounded(&mut self.log, format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
-                if let Some(incoming_epoch) = c.cmds.iter().filter_map(|cmd| cmd.epoch).max() {
+                if self.screens_asleep() {
+                    return self.reject_commands_screen_unavailable(&c.cmds);
+                }
+                let mut fresh: Vec<WireCommand> = Vec::with_capacity(c.cmds.len());
+                for cmd in &c.cmds {
+                    if !cmd.cmd_id.is_empty() && !self.seen_cmd_ids.take(&cmd.cmd_id) {
+                        continue;
+                    }
+                    fresh.push(cmd.clone());
+                }
+                if fresh.is_empty() {
+                    return Ok(());
+                }
+                if let Some(incoming_epoch) = fresh.iter().filter_map(|cmd| cmd.epoch).max() {
                     let prior_epoch = self.final_gate.min_accepted_epoch();
                     self.preempt_stale_queue_for_epoch(incoming_epoch, prior_epoch);
                 }
-                self.queue.extend(c.cmds.iter().cloned());
+                self.queue.extend(fresh);
                 self.sync_agent_busy(false);
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                if let Some(local) = &mut self.review {
-                    if !local.shown
-                        && r.confirm_id == local.id
-                        && r.summary == local.summary
-                        && r.cmd_id.as_deref() == local.id.strip_prefix("local-")
-                    {
-                        local.shown = true;
-                    } else {
-                        self.review = None;
-                    }
-                }
+                // Match macOS ClientSession.confirm(_:): a new explicit confirmation request
+                // supersedes any previously issued Dialogue Consent token.
+                self.dialogue_confirm = None;
                 if self.cfg.confirm == ConfirmPolicy::Defer {
                     push_bounded(&mut self.log, format!("confirm deferred: {}", r.summary));
                 } else {
@@ -1739,7 +1869,7 @@ impl<T: Transport> Client<T> {
                     )?;
                 }
             }
-            BrainEvent::AxQuery(_) if self.sharing_stopped()? => return Ok(()),
+            BrainEvent::AxQuery(_) if self.screens_asleep() || self.sharing_stopped()? => return Ok(()),
             BrainEvent::AxQuery(q) => {
                 // A directory query cannot be satisfied by a general AX tree.
                 let directory = q.directory_frame.is_some()
@@ -1779,7 +1909,6 @@ impl<T: Transport> Client<T> {
                         },
                     );
                 }
-                let binding = self.binding();
                 let mapping = if directory {
                     None
                 } else {
@@ -1787,20 +1916,23 @@ impl<T: Transport> Client<T> {
                 };
                 let frame = mapping.map(|m| m.frame);
                 let inspection = if let Some(m) = mapping
-                    && (binding.is_some()
-                        || (self.cfg.platform.as_deref() == Some("windows")
-                            && self.cfg.owner_token.is_some()
-                            && self.cfg.mode == Mode::Drive))
+                    && self.cfg.platform.as_deref() == Some("windows")
+                    && self.cfg.owner_token.is_some()
+                    && self.cfg.mode == Mode::Drive
                 {
                     self.b.capture.verify_display()?;
-                    self.b.ax.inspect(binding, m.region, m.frame).unwrap_or_default()
+                    self.b.ax.inspect(None, m.region, m.frame).unwrap_or_default()
                 } else {
                     Default::default()
                 };
-                let app = match &self.cfg.scope {
-                    CaptureScope::Private { name, .. } => Some(name.clone()),
-                    CaptureScope::FullScreen { .. } => None,
-                };
+                if inspection
+                    .elements
+                    .iter()
+                    .any(|e| e.dialog.as_deref().is_some_and(ax_guard::is_high_risk_dialog_text))
+                {
+                    let owner = self.b.probe.frontmost().flatten();
+                    self.last_high_risk_dialog = Some((owner, Instant::now()));
+                }
                 if self.sharing_stopped()? {
                     return Ok(());
                 }
@@ -1813,7 +1945,7 @@ impl<T: Transport> Client<T> {
                         directory_token: None,
                         open_state: None,
                         query_id: q.query_id.clone(),
-                        app,
+                        app: None,
                         elements: inspection.elements,
                         windows: inspection.windows,
                         frame,
@@ -1822,8 +1954,8 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::FrameRequest(req) => {
                 if !self.stopped
-                    && self.guard.tripped().is_none()
-                    && !self.private_click_active()
+                    && !self.screens_asleep()
+                    && self.frames_held.is_none()
                     && self.b.capture.supports_frame_inspect()
                     && (1280..=4096).contains(&req.max_edge)
                 {
@@ -1866,11 +1998,12 @@ impl<T: Transport> Client<T> {
                     || (activity.interrupted == Some(true) && activity.cancel_actions != Some(false));
                 if cancels_actions {
                     let at = self.now();
+                    self.dialogue_confirm = None;
                     self.final_gate.record_interrupt(at, false);
                     if let Some(ep) = activity.epoch.filter(|&e| e < u64::MAX) {
                         let _ = self.final_gate.check_temporal_and_epoch(None, None, Some(ep), true);
                     }
-                    self.queue.clear();
+                    let _ = self.queue.drain(..);
                     self.wake = None;
                     self.clear_pending_inspect();
                     self.release_input();
@@ -1883,10 +2016,22 @@ impl<T: Transport> Client<T> {
             BrainEvent::LiveState(st) => {
                 if !st.on && st.task_active != Some(true) {
                     self.flush_voice();
+                    self.seed_live = false;
+                    self.queue.clear();
+                    self.wake = None;
+                    self.clear_pending_inspect();
+                    self.release_input();
+                    self.sync_agent_busy(false);
+                    if let Some(overlay) = self.b.overlay.as_mut() {
+                        overlay.clear();
+                    }
                 }
             }
             BrainEvent::LiveTranscript(_)
             | BrainEvent::TaskUpdated(_)
+            | BrainEvent::SafetyStarted(_)
+            | BrainEvent::SafetyFinished(_)
+            | BrainEvent::ClockReport(_)
             | BrainEvent::UiSurface(_)
             | BrainEvent::UiSurfaceClose(_)
             | BrainEvent::Other(_) => {}
@@ -1897,15 +2042,19 @@ impl<T: Transport> Client<T> {
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
+        let mut had_finished = !self.finished.is_empty();
         while let Some(c) = self.queue.front().cloned() {
+            if self.screens_asleep() {
+                self.on_screen_unavailable_transition();
+                had_finished = !self.finished.is_empty();
+                break;
+            }
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
             if self.poll_user()? != Decision::Ignore {
                 break;
             }
-            if c.single_window.is_none()
-                && c.private_click_seq.is_none()
-                && c.after_click.is_none()
+            if c.after_click.is_none()
                 && let Ok(Line::Wait { ms }) = lines::parse(&c.line)
                 && !self.stopped
             {
@@ -1927,21 +2076,51 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
+            let is_close_cmd = lines::parse(&c.line)
+                .ok()
+                .and_then(|l| lines::close_chord(&l, &self.b.input.held(), self.cfg.platform.as_deref()))
+                .is_some();
+            let is_direct_review = (self.seed_live
+                || c.epoch.is_some()
+                || c.sensitive_intent == Some(true)
+                || c.confirm_handoff == Some(true))
+                && c.after_click.is_none();
             let result = self.execute(&c);
             if self.final_gate.stopped() {
                 return self.send_user_stop();
             }
+            if !c.cmd_id.is_empty() {
+                self.last_finished_cmd_id = Some(c.cmd_id.clone());
+            }
+            let failed_flush =
+                !result.ok && (is_direct_review || result.error.as_deref() == Some("effect_unknown") || is_close_cmd);
             if !self.queue.is_empty() {
                 self.finished.push(result);
                 self.queue.pop_front();
+                had_finished = true;
+            }
+            // A failed close or unresolved `effect_unknown` invalidates every
+            // queued action that assumes the next window is now active (#632).
+            if failed_flush && !self.queue.is_empty() {
+                self.wake = None;
+                let at = self.now();
+                while let Some(skipped) = self.queue.pop_front() {
+                    self.finished.push(CommandResult {
+                        cmd_id: skipped.cmd_id,
+                        ok: false,
+                        at,
+                        error: Some("stale_target".into()),
+                        observed: json!({ "via": "none", "posted": "0" }),
+                    });
+                    had_finished = true;
+                }
             }
             self.sync_agent_busy(false);
         }
         self.sync_agent_busy(false);
-        let had_finished = !self.finished.is_empty();
         self.send_results()?;
         if had_finished && !self.sharing_stopped()? {
-            self.sync_frontmost()?;
+            self.sync_state()?;
         }
         Ok(())
     }
@@ -1966,7 +2145,9 @@ impl<T: Transport> Client<T> {
             self.wake = None;
         }
         if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
-            self.release_input();
+            // Preserve Dialogue Consent across an epoch bump into the approved retry command;
+            // any non-token command still consumes and clears `dialogue_confirm` in `execute()`.
+            self.release_input_inner(true);
         }
         if !has_stale_queued {
             return;
@@ -1976,13 +2157,12 @@ impl<T: Transport> Client<T> {
         while let Some(cmd) = self.queue.pop_front() {
             if cmd.epoch.is_some_and(|e| e < incoming_epoch) {
                 self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
-                self.lose_bound_text();
                 self.finished.push(CommandResult {
                     cmd_id: cmd.cmd_id,
                     ok: false,
                     at,
                     error: Some("stale_context".into()),
-                    observed: Some(json!({ "via": "none", "posted": "0" })),
+                    observed: json!({ "via": "none", "posted": "0" }),
                 });
             } else {
                 kept.push_back(cmd);
@@ -1999,7 +2179,7 @@ impl<T: Transport> Client<T> {
         let results = std::mem::take(&mut self.finished);
         // Keep the single-use proof out of the resident client's result history.
         for mut result in results.iter().cloned() {
-            if let Some(Value::Object(fields)) = &mut result.observed {
+            if let Value::Object(fields) = &mut result.observed {
                 fields.remove("confirm_token");
             }
             push_bounded(&mut self.results, result);
@@ -2009,44 +2189,67 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
-        #[cfg(windows)]
-        let trace = crate::timing::begin(&c.cmd_id);
         self.sync_agent_busy(true);
         let _ = self.b.input.take_posted_at();
+        let _ = self.b.input.take_posted_via();
+        let _ = self.b.input.take_drive_type_verified();
         let _ = self.b.ax.take_posted_at();
-        let track_posted = self.private_click_active();
-        let pointer_anim = if c.readonly_mode == Some(true) {
-            None
-        } else {
-            self.begin_pointer_overlay(c)
-        };
+        let mut pointer_anim: Option<(u64, &'static str)> = None;
+        let mut captured_post: Option<CapturedPost> = None;
         let pre_run = Instant::now();
-        let pending = self.review.take();
-        // Take the challenge before validation, including failed and tokenless retries.
-        let (outcome, bound_at) = if (c.confirm_token.is_some() || (pending.is_some() && c.line != "release all"))
-            && !pending.as_ref().is_some_and(|r| {
-                r.approved
-                    && Some(&r.token) == c.confirm_token.as_ref()
-                    && r.id.strip_prefix("local-") == Some(&c.cmd_id)
-                    && c.line == r.line
-                    && c.epoch == r.epoch
-                    && c.mode == Some(Mode::Drive)
-                    && c.confirm_handoff.is_none()
-                    && c.after_click.is_none()
-                    && c.private_click_seq.is_none()
-                    && c.element.is_none()
-                    && c.single_window.is_none()
-                    && c.open_folder.is_none()
-            }) {
-            (Err("stale_target".into()), None)
-        } else if c.after_click.is_some()
-            && c.private_click_seq.is_none()
-            && c.open_folder.is_none()
-            && c.single_window.is_none()
-        {
-            self.run_bound_type(c)
+        let dialogue_pending = if c.confirm_token.is_some() || !preserves_dialogue_confirm(&c.line) {
+            self.dialogue_confirm.take()
         } else {
-            (self.run(c, pending.filter(|_| c.confirm_token.is_some())), None)
+            None
+        };
+        // Take any pending challenge before validation so failed, mismatched, and tokenless retries
+        // cannot reuse an earlier single-use token.
+        let outcome = if self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+            Err("screen_unavailable".into())
+        } else if let Some(incoming_token) = c.confirm_token.as_ref() {
+            if let Some(d) = dialogue_pending {
+                if d.token != *incoming_token {
+                    self.push_dialogue_diag("dialogue_retry_reject", Some("token_mismatch"), None);
+                    self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                    Err("stale_target".into())
+                } else {
+                    let pre_reject: Option<&'static str> = if self.stopped || self.final_gate.stopped() {
+                        Some("pre_stopped")
+                    } else if Instant::now() > d.deadline {
+                        Some("pre_deadline")
+                    } else if c.readonly_mode == Some(true) {
+                        Some("pre_readonly")
+                    } else if c.after_click.is_some() || c.element.is_some() || c.open_folder.is_some() {
+                        Some("pre_extra_field")
+                    } else if c.mode.unwrap_or(self.cfg.mode) != d.mode {
+                        Some("pre_mode")
+                    } else if self.cfg.scope.display() != d.display {
+                        Some("pre_display")
+                    } else if !d.min_epoch.is_none_or(|min| c.epoch.is_some_and(|e| e >= min)) {
+                        Some("pre_epoch")
+                    } else if self.final_gate.last_physical_takeover_ts() != d.physical_takeover_ts {
+                        Some("pre_takeover")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = pre_reject {
+                        self.push_dialogue_diag("dialogue_retry_reject", Some(reason), None);
+                        self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                        Err("stale_target".into())
+                    } else {
+                        self.run(c, Some(d), &mut pointer_anim, &mut captured_post)
+                    }
+                }
+            } else {
+                if incoming_token.starts_with("cfm_") {
+                    self.push_dialogue_diag("dialogue_retry_reject", Some("no_pending"), None);
+                }
+                self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                Err("stale_target".into())
+            }
+        } else {
+            self.run(c, None, &mut pointer_anim, &mut captured_post)
         };
         let post_run = Instant::now();
         self.sync_agent_busy(false);
@@ -2055,21 +2258,21 @@ impl<T: Transport> Client<T> {
                 overlay.finish_pointer(serial, outcome.is_ok(), verb);
             }
         }
-        let input_posted = self.b.input.take_posted_at();
-        let ax_posted = self.b.ax.take_posted_at();
-        let at = if outcome.is_ok()
-            && track_posted
-            && self.private_click_active()
-            && !(bound_at.is_some() && ax_posted.is_some())
-        {
-            command_ack_at(self.started, pre_run, post_run, input_posted, ax_posted.or(bound_at))
-        } else {
-            post_run.saturating_duration_since(self.started).as_secs_f64()
+        let (input_posted, input_via) = match captured_post {
+            Some(captured) => {
+                // Drain any residual fields in case let_go() touched them.
+                let _ = self.b.input.take_posted_at();
+                let _ = self.b.input.take_posted_via();
+                (captured.at, captured.via)
+            }
+            None => (self.b.input.take_posted_at(), self.b.input.take_posted_via()),
         };
-        #[cfg(windows)]
-        if let Some(start) = trace {
-            crate::timing::finish(&c.cmd_id, start, outcome.is_ok());
-        }
+        let ax_posted = self.b.ax.take_posted_at();
+        let at_instant = input_posted
+            .or(ax_posted)
+            .filter(|&t| t >= self.started && t <= post_run)
+            .unwrap_or(post_run);
+        let at = at_instant.saturating_duration_since(self.started).as_secs_f64();
         match outcome {
             Ok(observed) => {
                 let real_action = observed
@@ -2088,35 +2291,54 @@ impl<T: Transport> Client<T> {
                     ok: true,
                     at,
                     error: None,
-                    observed: Some(observed),
+                    observed,
                 }
             }
             Err(error) => {
-                // Report explicit zero-delivery receipt on pre-dispatch FinalReviewGate vetoes
-                // (including Gate 3 `stale_target`) so the brain distinguishes guaranteed
-                // non-delivery from unknown outcomes and can replan on a fresh frame.
-                let zero_delivery = input_posted.is_none()
-                    && ax_posted.is_none()
-                    && matches!(
-                        error.as_str(),
-                        "stale_target"
-                            | "readonly_mode"
-                            | "stale_context"
-                            | "local_ax_guard_confirm"
-                            | "local_ax_guard_cancelled"
-                            | "local_ax_guard_timeout"
-                    );
+                // Even when a posted command fails (e.g. `effect_unknown` after
+                // Alt+F4 left a Save dialog open), arm post-action verification
+                // so the brain immediately sees the resulting screen state.
+                if let Some(posted) = match (input_posted, ax_posted) {
+                    (Some(t), None) | (None, Some(t)) if t >= pre_run && t <= post_run => Some(t),
+                    (Some(_), _) | (_, Some(_)) => Some(post_run),
+                    (None, None) => None,
+                } {
+                    self.last_action_posted_at = Some(posted);
+                }
+                // Report explicit zero-delivery receipt on ALL pre-dispatch refusals
+                // (`input_posted.is_none() && ax_posted.is_none()`) so the brain never mistakes
+                // a client-side zero-delivery veto for an executed action in the replay lock.
+                let zero_delivery = input_posted.is_none() && ax_posted.is_none();
+                let observed = if zero_delivery {
+                    if error == "local_ax_guard_confirm" {
+                        if let Some(d) = &self.dialogue_confirm {
+                            json!({"via":"none","posted":"0","confirm_token":d.token,"confirm_summary":d.summary})
+                        } else {
+                            json!({"via":"none","posted":"0"})
+                        }
+                    } else {
+                        json!({"via":"none","posted":"0"})
+                    }
+                } else if error == "effect_unknown" {
+                    let via = input_via.unwrap_or("hid-events");
+                    json!({ "via": via, "posted": "unknown", "quit": "unverified" })
+                } else {
+                    let mode = c.mode.unwrap_or(self.cfg.mode);
+                    let via = input_via.unwrap_or(if ax_posted.is_some() {
+                        "ax-press"
+                    } else if mode == Mode::Background {
+                        "pid-events"
+                    } else {
+                        "hid-events"
+                    });
+                    json!({ "via": via, "posted": "unknown" })
+                };
                 CommandResult {
                     cmd_id: c.cmd_id.clone(),
                     ok: false,
                     at,
                     error: Some(error),
-                    observed: zero_delivery.then(|| match &self.review {
-                        Some(r) => {
-                            json!({"via":"none","posted":"0","confirm_token":r.token,"confirm_summary":r.summary})
-                        }
-                        None => json!({"via":"none","posted":"0"}),
-                    }),
+                    observed,
                 }
             }
         }
@@ -2144,10 +2366,21 @@ impl<T: Transport> Client<T> {
             Line::Scroll { x, y, .. } => (x as f64, y as f64, "scroll"),
             _ => return None,
         };
+        if c.target
+            .as_ref()
+            .and_then(|t| t.display)
+            .is_some_and(|d| d != self.cfg.scope.display())
+        {
+            return None;
+        }
+        self.b.capture.verify_display().ok()?;
         let mapping = c
             .frame_seq
             .and_then(|s| self.frames.iter().rev().find(|(seq, _)| *seq == s).map(|(_, m)| *m))
             .or_else(|| self.frames.back().map(|(_, m)| *m))?;
+        if self.b.capture.display_bounds(self.cfg.scope.display()) != Some(mapping.region) {
+            return None;
+        }
         self.pointer_serial = self.pointer_serial.saturating_add(1);
         let serial = self.pointer_serial;
         let live = mode == Mode::Drive;
@@ -2157,333 +2390,19 @@ impl<T: Transport> Client<T> {
         Some((serial, verb))
     }
 
-    fn live_ax_matches_last_table(&mut self, target: TargetBinding, mapping: Mapping) -> bool {
-        let Ok(live_tree) = self.b.ax.tree(target, mapping.region, mapping.frame) else {
-            return false;
-        };
-        let (rows, truncated) = privacy::element_table(&live_tree, target, mapping.frame);
-        let sources: Vec<_> = rows.iter().map(|e| self.b.ax.element_source(e)).collect();
-        !truncated
-            && self.tables.back().is_some_and(|last| {
-                !last.truncated && last.size == mapping.frame && last.rows == rows && last.sources == sources
-            })
-    }
-
-    fn maybe_bind_text(
-        &mut self,
-        c: &WireCommand,
-        receipt: Value,
-        target: TargetBinding,
-        mapping: Mapping,
-        point: [f64; 2],
-        no_held_before: bool,
-    ) -> Result<Value, String> {
-        if receipt.get("via").and_then(Value::as_str) != Some("pid-events")
-            || !self.bound_type_active()
-            || c.cmd_id.is_empty()
-        {
-            return Ok(receipt);
-        }
-        if self.stopped || self.poll_user()? != Decision::Ignore {
-            return Err("bad_command: interrupted by the user".into());
-        }
-        let display = self.cfg.scope.display();
-        if !no_held_before
-            || !self.b.input.held().is_empty()
-            || !self.unreported_buttons.is_empty()
-            || self.guard.tripped().is_some()
-            || self.b.probe.start_time(target.pid) != Some(target.start_time)
-        {
-            return Ok(receipt);
-        }
-        let Some(keep) = self.live_single_window(display, mapping) else {
-            return Ok(receipt);
-        };
-        if point[0] < keep[0] || point[0] >= keep[0] + keep[2] || point[1] < keep[1] || point[1] >= keep[1] + keep[3] {
-            return Ok(receipt);
-        }
-        let bound = match self.b.ax.bind_text(target, mapping, point) {
-            Ok(Some(bound)) => bound,
-            Ok(None) => {
-                self.bound_text = None;
-                return Ok(receipt);
-            }
-            Err(err) => {
-                self.fail_bound_text();
-                return Err(err);
-            }
-        };
-        let caret = bound.caret();
-        if !valid_text_caret(caret, mapping.frame) {
-            self.fail_bound_text();
-            return Err("focus_unverified".into());
-        }
-        match self.poll_user() {
-            Ok(Decision::Ignore) if !self.stopped => {}
-            Ok(_) => {
-                self.fail_bound_text();
-                return Err("bad_command: interrupted by the user".into());
-            }
-            Err(err) => {
-                self.fail_bound_text();
-                return Err(err);
-            }
-        }
-        self.bound_text = Some(BoundTextSlot::Active(BoundField {
-            cmd_id: c.cmd_id.clone(),
-            click_seq: self.seq,
-            target,
-            display,
-            mapping,
-            keep,
-            post_chain_started: false,
-            text: bound,
-        }));
-        Ok(json!({
-            "via": "pid-events",
-            "text_target": "bound",
-            "text_caret": caret,
-        }))
-    }
-
-    fn run_bound_type(&mut self, c: &WireCommand) -> (Result<Value, String>, Option<Instant>) {
-        let prior = self.bound_text.take();
-        if prior.is_some() && self.bound_type_active() {
-            self.bound_text = Some(BoundTextSlot::Lost);
-        }
-        if !self.bound_type_active()
-            || c.mode != Some(Mode::Background)
-            || c.single_window.is_some()
-            || c.private_click_seq.is_some()
-            || c.element.is_some()
-            || c.target.is_some()
-            || c.open_folder.is_some()
-            || c.confirm_handoff.is_some()
-            || c.confirm_token.is_some()
-            || self.guard.tripped().is_some()
-            || !self.b.input.held().is_empty()
-            || !self.unreported_buttons.is_empty()
-        {
-            return (Err("focus_unverified".into()), None);
-        }
-        if self.final_gate.in_takeover_cooldown(self.now()) {
-            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
-            self.lose_bound_text();
-            return (Err("stale_context".into()), None);
-        }
-        if c.readonly_mode == Some(true) {
-            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
-            self.lose_bound_text();
-            return (Err("readonly_mode".into()), None);
-        }
-        if self.stopped {
-            return (Err("bad_command: stopped by the user".into()), None);
-        }
-        let Some(BoundTextSlot::Active(bound)) = prior else {
-            return (Err("focus_unverified".into()), None);
-        };
-        let Some(after_click) = c.after_click.as_deref() else {
-            return (Err("focus_unverified".into()), None);
-        };
-        if after_click.is_empty() || after_click != bound.cmd_id {
-            return (Err("focus_unverified".into()), None);
-        }
-        let Ok(Line::Type { text }) = lines::parse(&c.line) else {
-            return (Err("focus_unverified".into()), None);
-        };
-        let (Some(seq), Some(frame_seq)) = (c.seq, c.frame_seq) else {
-            return (Err("focus_unverified".into()), None);
-        };
-        if seq == 0 || seq != frame_seq || seq != self.seq || seq <= bound.click_seq {
-            return (Err("focus_unverified".into()), None);
-        }
-        let Some(chain) = self.private_chain else {
-            return (Err("focus_unverified".into()), None);
-        };
-        let Some(target) = self.binding().filter(|&t| t == bound.target) else {
-            return (Err("focus_unverified".into()), None);
-        };
-        let display = self.cfg.scope.display();
-        if chain.first_seq <= bound.click_seq
-            || seq < chain.first_seq
-            || chain.last_seq != self.seq
-            || chain.target != target
-            || chain.display != display
-            || chain.display != bound.display
-            || chain.mapping != bound.mapping
-            || chain.keep != bound.keep
-            || chain.table_serial != self.table_serial
-            || !self
-                .frames
-                .back()
-                .is_some_and(|(s, m)| *s == self.seq && *m == chain.mapping)
-        {
-            return (Err("focus_unverified".into()), None);
-        }
-        if self.b.probe.start_time(target.pid) != Some(target.start_time) {
-            self.invalidate_private_frames();
-            return (Err("focus_unverified".into()), None);
-        }
-        if safety::check_mode(self.cfg.mode, c.mode, true).is_err() {
-            return (Err("focus_unverified".into()), None);
-        }
-        if self.live_single_window(display, chain.mapping) != Some(chain.keep)
-            || !self.live_ax_matches_last_table(target, chain.mapping)
-        {
-            self.invalidate_private_frames();
-            return (Err("focus_unverified".into()), None);
-        }
-        match self.poll_user() {
-            Ok(Decision::Ignore) if !self.stopped => {}
-            Ok(_) => {
-                self.invalidate_private_frames();
-                return (Err("bad_command: interrupted by the user".into()), None);
-            }
-            Err(err) => {
-                self.invalidate_private_frames();
-                return (Err(err), None);
-            }
-        }
-        if !self.b.input.held().is_empty()
-            || !self.unreported_buttons.is_empty()
-            || self.b.probe.start_time(target.pid) != Some(target.start_time)
-            || !bound.text.valid()
-        {
-            self.invalidate_private_frames();
-            return (Err("focus_unverified".into()), None);
-        }
-        self.invalidate_private_frames();
-        match bound.text.insert(&text) {
-            Ok(written_at) => (
-                Ok(json!({
-                    "via": "ax-value",
-                    "ax_result": "insertion_verified",
-                })),
-                Some(written_at),
-            ),
-            Err(err) => (Err(err), None),
-        }
-    }
-
-    fn run_private_click(&mut self, c: &WireCommand, raw_latest: &Value) -> Result<Value, String> {
-        let latest = parse_private_click_seq(raw_latest).ok_or("stale_target")?;
-        if c.single_window.is_some()
-            || c.element.is_some()
-            || c.target.is_some()
-            || c.open_folder.is_some()
-            || c.after_click.is_some()
-            || c.confirm_handoff.is_some()
-            || c.confirm_token.is_some()
-            || !self.private_click_active()
-            || c.mode != Some(Mode::Background)
-            || self.guard.tripped().is_some()
-            || !self.b.input.held().is_empty()
-            || !self.unreported_buttons.is_empty()
-        {
-            return Err("stale_target".into());
-        }
-        if self.final_gate.in_takeover_cooldown(self.now()) {
-            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
-            self.lose_bound_text();
-            return Err("stale_context".into());
-        }
-        if c.readonly_mode == Some(true) {
-            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
-            self.lose_bound_text();
-            return Err("readonly_mode".into());
-        }
-        if self.stopped {
-            return Err("bad_command: stopped by the user".into());
-        }
-        let line = lines::parse(&c.line).map_err(|_| "stale_target")?;
-        if !is_canonical_left_click(&c.line, &line) {
-            return Err("stale_target".into());
-        }
-        let (Some(source), Some(frame_seq)) = (c.seq, c.frame_seq) else {
-            return Err("stale_target".into());
-        };
-        if source == 0 || source != frame_seq || latest != self.seq || latest <= source {
-            return Err("stale_target".into());
-        }
-        let target = self.binding().ok_or("stale_target")?;
-        if self.b.probe.start_time(target.pid) != Some(target.start_time) {
-            self.invalidate_private_frames();
-            return Err("stale_target".into());
-        }
-        safety::check_mode(self.cfg.mode, c.mode, true)?;
-        let display = self.cfg.scope.display();
-        let Some(chain) = self.private_chain else {
-            return Err("stale_target".into());
-        };
-        if source < chain.first_seq
-            || latest != chain.last_seq
-            || chain.target != target
-            || chain.display != display
-            || chain.table_serial != self.table_serial
-            || !self.frames.iter().any(|(s, m)| *s == source && *m == chain.mapping)
-            || !self
-                .frames
-                .back()
-                .is_some_and(|(s, m)| *s == latest && *m == chain.mapping)
-        {
-            return Err("stale_target".into());
-        }
-
-        if self.live_single_window(display, chain.mapping) != Some(chain.keep) {
-            self.invalidate_private_frames();
-            return Err("stale_target".into());
-        }
-
-        let events = plan::plan(&line, &chain.mapping).map_err(|_| "stale_target")?;
-        let [
-            plan::PlannedEvent::MouseMove { x: gx, y: gy },
-            plan::PlannedEvent::MouseDown {
-                button: lines::Button::Left,
-            },
-            plan::PlannedEvent::MouseUp {
-                button: lines::Button::Left,
-            },
-        ] = events.as_slice()
-        else {
-            return Err("stale_target".into());
-        };
-        if *gx < chain.keep[0]
-            || *gx >= chain.keep[0] + chain.keep[2]
-            || *gy < chain.keep[1]
-            || *gy >= chain.keep[1] + chain.keep[3]
-        {
-            return Err("stale_target".into());
-        }
-
-        if !self.live_ax_matches_last_table(target, chain.mapping) {
-            self.invalidate_private_frames();
-            return Err("stale_target".into());
-        }
-        if self.stopped || self.poll_user()? != Decision::Ignore {
-            self.invalidate_private_frames();
-            return Err("bad_command: interrupted by the user".into());
-        }
-        if !self.b.input.held().is_empty()
-            || !self.unreported_buttons.is_empty()
-            || self.b.probe.start_time(target.pid) != Some(target.start_time)
-        {
-            self.invalidate_private_frames();
-            return Err("stale_target".into());
-        }
-
-        self.show_pointer(*gx, *gy);
-        let outcome = self.b.input.guarded_click(&events, target, source, latest);
-        self.invalidate_private_frames();
-        let receipt = self.finish_post(c, &events, outcome)?;
-        self.maybe_bind_text(c, receipt, target, chain.mapping, [*gx, *gy], true)
-    }
-
     fn finish_post(
         &mut self,
         c: &WireCommand,
         events: &[plan::PlannedEvent],
         outcome: Result<&'static str, String>,
+        captured_post: &mut Option<CapturedPost>,
     ) -> Result<Value, String> {
+        // Capture delivery timestamps BEFORE `release_input()` -> `let_go()` runs,
+        // so no backend `let_go()` can wipe or overwrite a failed command's receipt.
+        *captured_post = Some(CapturedPost {
+            at: self.b.input.take_posted_at(),
+            via: self.b.input.take_posted_via(),
+        });
         match outcome {
             Ok(via) => Ok(json!({ "via": via })),
             Err(e) => {
@@ -2511,44 +2430,71 @@ impl<T: Transport> Client<T> {
         }
     }
 
-    fn run(&mut self, c: &WireCommand, approved: Option<LocalReview>) -> Result<Value, String> {
-        if let Some(raw_latest) = c.private_click_seq.as_ref() {
-            let res = self.run_private_click(c, raw_latest);
-            if res.is_err() {
-                self.lose_bound_text();
+    fn resolve_review_recipient(&self, point: Option<(f64, f64)>) -> (bool, Option<TargetBinding>) {
+        if let Some((x, y)) = point {
+            match self.b.probe.process_at(x.round() as i32, y.round() as i32) {
+                Some(binding) => (true, binding),
+                None => (false, None),
             }
-            return res;
+        } else {
+            match self.b.probe.frontmost() {
+                Some(binding) => (true, binding),
+                None => (false, None),
+            }
         }
-        if (c.open_folder.is_some()
-            && (self.cfg.platform.as_deref() != Some("windows")
-                || self.binding().is_none()
-                || c.element.is_some()
-                || c.single_window.is_some()
-                || c.after_click.is_some()
-                || !self.b.input.held().is_empty()))
-            || (c.single_window.is_some()
-                && (!self.b.input.supports_guarded_keys()
-                    || c.single_window != Some(Value::Bool(true))
-                    || c.mode != Some(Mode::Background)
-                    || self.cfg.mode != Mode::Background
-                    || self.binding().is_none()
-                    || c.frame_seq != Some(self.seq)
-                    || c.seq.is_some_and(|s| s != self.seq)
-                    || c.target.is_some()
-                    || c.element.is_some()
-                    || c.after_click.is_some()
-                    || c.confirm_handoff.is_some()
-                    || c.confirm_token.is_some()
-                    || !self.b.input.held().is_empty()))
-        {
-            self.lose_bound_text();
+    }
+
+    fn inspect_pointer_outcome(
+        &mut self,
+        point: (f64, f64),
+        drop_point: Option<(f64, f64)>,
+        waypoints: &[(f64, f64)],
+        budget_ms: u64,
+    ) -> ax_guard::AxReadOutcome {
+        let is_risky = |out: &ax_guard::AxReadOutcome| {
+            out.is_failure()
+                || out
+                    .snapshot()
+                    .is_some_and(|s| ax_guard::match_risk_keyword(s, false).is_some())
+        };
+        let primary = self.b.ax.review_point_with_budget(point.0, point.1, None, budget_ms);
+        if is_risky(&primary) {
+            return primary;
+        }
+        let mut extras: Vec<(f64, f64)> = Vec::new();
+        if let Some(dp) = drop_point {
+            extras.push(dp);
+        }
+        if waypoints.len() <= 8 {
+            extras.extend_from_slice(waypoints);
+        } else {
+            let n = waypoints.len();
+            for i in 0..8 {
+                let idx = (i * (n - 1)) / 7;
+                extras.push(waypoints[idx]);
+            }
+        }
+        for (wx, wy) in extras {
+            let extra_out = self.b.ax.review_point_with_budget(wx, wy, None, budget_ms);
+            if is_risky(&extra_out) {
+                return extra_out;
+            }
+        }
+        primary
+    }
+
+    fn run(
+        &mut self,
+        c: &WireCommand,
+        approved: Option<PendingDialogueConfirm>,
+        pointer_anim: &mut Option<(u64, &'static str)>,
+        captured_post: &mut Option<CapturedPost>,
+    ) -> Result<Value, String> {
+        if c.after_click.is_some() || c.open_folder.is_some() {
             return Err("stale_target".into());
         }
-        if c.after_click.is_some() {
-            return self.run_bound_type(c).0;
-        }
         if self.stopped {
-            return Err("bad_command: stopped by the user".into());
+            return Err("mode_unavailable".into());
         }
         // Gate 1: temporal & epoch fence (<0.1 ms, blocks stale commands from interrupted/superseded turns).
         let captured_ts = (c.frame_ts.is_some() || c.epoch.is_some() || self.seed_live)
@@ -2559,7 +2505,6 @@ impl<T: Transport> Client<T> {
             .check_temporal_and_epoch(c.frame_ts, captured_ts, c.epoch, true);
         if let Some(err) = gate1.error_code() {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
-            self.lose_bound_text();
             // Never leave a held modifier or mouse button stuck if a stale release
             // or superseded turn command is vetoed by Gate 1.
             if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
@@ -2569,11 +2514,32 @@ impl<T: Transport> Client<T> {
         }
         let line = match lines::parse(&c.line) {
             Ok(line) => line,
-            Err(e) => return self.annotation(c, format!("bad_command: {e}")),
+            Err(e) => {
+                if approved.is_some() {
+                    self.push_dialogue_diag("dialogue_retry_reject", Some("cmd_mismatch"), None);
+                    self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                    return Err("stale_target".into());
+                }
+                return self.annotation(c, format!("bad_command: {e}"));
+            }
         };
+        // Validate Dialogue Consent command binding BEFORE any early return
+        // (`wait`/`say`/`release all`/`open`) so a token minted for `click` can
+        // never execute an unrelated `open "App"` or noop command (Mac parity).
+        if let Some(ref d) = approved {
+            let matches_line = if d.is_click {
+                ax_guard::needs_pointer_review(&line) && dialogue_verb_tag(&line) == d.verb
+            } else {
+                c.line == d.line
+            };
+            if !matches_line {
+                self.push_dialogue_diag("dialogue_retry_reject", Some("cmd_mismatch"), None);
+                self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                return Err("stale_target".into());
+            }
+        }
         if line.posts_input() && self.final_gate.in_takeover_cooldown(self.now()) {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
-            self.lose_bound_text();
             if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
                 self.release_input();
             }
@@ -2583,50 +2549,7 @@ impl<T: Transport> Client<T> {
             && (line.posts_input() || matches!(line, Line::Move { .. } | Line::Release { .. }))
         {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
-            self.lose_bound_text();
             return Err("readonly_mode".into());
-        }
-        if matches!(line, Line::Type { .. }) && self.bound_text.is_some() {
-            if self.bound_type_active() {
-                self.bound_text = Some(BoundTextSlot::Lost);
-                return Err("focus_unverified".into());
-            }
-            self.bound_text = None;
-        }
-        // A frame can arrive on this client before its metadata reaches the
-        // brain. An unguarded click may only refer to the still-current image.
-        if matches!(
-            line,
-            Line::Click {
-                button: lines::Button::Left,
-                count: 1,
-                ..
-            }
-        ) && self.private_click_active()
-            && (c.frame_seq != Some(self.seq) || c.seq != Some(self.seq))
-        {
-            self.lose_bound_text();
-            return Err("stale_target".into());
-        }
-        if c.single_window.is_some()
-            && !matches!(&line, Line::Press{keys} if keys.len()==1 && matches!(keys[0].as_str(),"left"|"right"|"up"|"down"))
-        {
-            self.lose_bound_text();
-            return Err("stale_target".into());
-        }
-        if c.open_folder.is_some()
-            && !matches!(
-                &line,
-                Line::Double { .. }
-                    | Line::Click {
-                        button: lines::Button::Left,
-                        count: 2,
-                        ..
-                    }
-            )
-        {
-            self.lose_bound_text();
-            return Err("stale_target".into());
         }
         if !line.posts_input() {
             if let Line::Wait { ms } = line {
@@ -2639,63 +2562,183 @@ impl<T: Transport> Client<T> {
             }
             return Ok(json!({ "via": "noop" }));
         }
-        // Only run_private_click and run_bound_type may consume the chain/binding.
-        // Any other input can change focus, including earlier commands in this batch.
-        if self.private_chain.is_some() || self.bound_text.is_some() {
-            self.invalidate_private_frames();
-        }
-        let target = self.binding();
         self.b.capture.verify_display()?;
-        let can_bind = target.is_some() || (self.cfg.owner_token.is_some() && self.b.input.screen_background());
+        let can_bind = self.cfg.owner_token.is_some() && self.b.input.screen_background();
         safety::check_mode(self.cfg.mode, c.mode, can_bind)?;
-        if line.is_element() || c.open_folder.is_some() {
-            return self.run_element(c, &line);
+        if line.is_element() || c.element.is_some() {
+            return Err("no_target_app".into());
         }
         if matches!(&line, Line::Release { key } if key == "all") {
             // The brain's own `release all` ends a drag where the pointer is.
             let released = self.release(false);
             return Ok(json!({ "via": "hid-events", "released": released }));
         }
+        if self.frames_held.is_some() {
+            return Err("stale_target".into());
+        }
         if let Line::Open { target } = &line {
             self.last_open_id = None;
             let receipt = self.open(target)?;
-            if receipt.get("via").and_then(Value::as_str) == Some("windows-app") {
+            if receipt.get("via").and_then(Value::as_str) == Some("workspace")
+                && receipt.get("open").and_then(Value::as_str) == Some("app")
+            {
                 self.last_open_id = Some(c.cmd_id.clone());
             }
             return Ok(receipt);
         }
-        let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
-        let mapping = self
-            .frames
-            .iter()
-            .find(|(s, _)| *s == seq)
-            .map(|(_, m)| *m)
-            .ok_or("no_frame_mapping")?;
-        let events = plan::plan(&line, &mapping)?;
-        // Gate 3 (<0.5 ms): 64x64 local ROI mutation check before pointer actions
-        // (ADR 0001: check both start and drop target for drags, plus scroll and move).
-        let (roi_first, roi_second) = match &line {
-            Line::Click { x, y, .. } | Line::Double { x, y } | Line::Scroll { x, y, .. } | Line::Move { x, y } => {
-                (Some((*x, *y)), None)
+        if c.target
+            .as_ref()
+            .and_then(|t| t.display)
+            .is_some_and(|d| d != self.cfg.scope.display())
+        {
+            return Err("stale_target".into());
+        }
+        // Windows OS-critical chord refusals and held-modifier type guard.
+        // Note: `lines::parse` canonicalizes `backspace`/`bksp` -> `delete` and `del` ->
+        // `forwarddelete` before commands reach here; defensively block both `ctrl+alt+del`
+        // (`forwarddelete`) and `ctrl+alt+delete` (`delete`), matching `background.rs`.
+        if self.cfg.platform.as_deref() == Some("windows") {
+            let held_now = self.b.input.held();
+            let norm_mod = |k: &str| -> String {
+                let lower = k.trim().to_lowercase();
+                match plan::canonical_plan_key(&lower).as_str() {
+                    "cmd" | "rightcmd" => "cmd".into(),
+                    "control" | "rightcontrol" => "control".into(),
+                    "option" | "rightoption" => "option".into(),
+                    "shift" | "rightshift" => "shift".into(),
+                    "delete" | "forwarddelete" => "delete".into(),
+                    "escape" => "escape".into(),
+                    other => other.to_string(),
+                }
+            };
+            if matches!(line, Line::Type { .. })
+                && held_now
+                    .iter()
+                    .any(|h| matches!(norm_mod(h).as_str(), "control" | "option" | "cmd"))
+            {
+                return Err("bad_command: cannot type while a shortcut modifier is held".into());
             }
-            Line::Drag { x1, y1, x2, y2 } => (Some((*x1, *y1)), Some((*x2, *y2))),
-            _ => (None, None),
+            if matches!(line, Line::Press { .. } | Line::Hold { .. }) {
+                let slice: Vec<&str> = match &line {
+                    Line::Press { keys } => keys.iter().map(String::as_str).collect(),
+                    Line::Hold { key } => vec![key.as_str()],
+                    _ => Vec::new(),
+                };
+                let all: Vec<String> = slice
+                    .iter()
+                    .copied()
+                    .chain(held_now.iter().map(String::as_str))
+                    .map(norm_mod)
+                    .collect();
+                let has = |k: &str| all.iter().any(|x| x == k);
+                if (has("control") && has("option") && has("delete"))
+                    || (has("cmd") && has("l"))
+                    || (has("control") && has("shift") && has("escape"))
+                {
+                    return Err("bad_command: system shortcut refused".into());
+                }
+            }
+        }
+        let is_pure_keyboard = matches!(&line, Line::Type { .. } | Line::Press { .. })
+            || matches!(&line, Line::Hold { key } | Line::Release { key } if plan::mouse_button(key).is_none());
+        let fallback_keyboard_mapping = || {
+            let region = self
+                .b
+                .capture
+                .display_bounds(self.cfg.scope.display())
+                .unwrap_or([0.0, 0.0, 1280.0, 800.0]);
+            Mapping {
+                region,
+                frame: [region[2].max(1.0) as u32, region[3].max(1.0) as u32],
+            }
         };
-        for (fx, fy) in [roi_first, roi_second].into_iter().flatten() {
-            if self.b.capture.check_roi_mutated(
-                seq,
-                fx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                fy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
-            ) {
-                self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
-                return Err("stale_target".into());
+        let (seq_opt, mapping, has_real_mapping) = match c.frame_seq.or(c.seq) {
+            Some(req_seq) => match self.frames.iter().find(|(s, _)| *s == req_seq) {
+                Some((_, m)) => (Some(req_seq), *m, true),
+                None => return Err("stale_target".into()),
+            },
+            None if is_pure_keyboard => match self.frames.back() {
+                Some((s, m)) => (Some(*s), *m, true),
+                None => (None, fallback_keyboard_mapping(), false),
+            },
+            None => return Err("no_frame_mapping".into()),
+        };
+        if has_real_mapping && self.b.capture.display_bounds(self.cfg.scope.display()) != Some(mapping.region) {
+            return Err("stale_target".into());
+        }
+        let display_scale = self.b.capture.display_scale_factor(self.cfg.scope.display());
+        let events = plan::plan_with(
+            &line,
+            &mapping,
+            None,
+            plan::PlanOptions {
+                background: self.cfg.mode == Mode::Background,
+                scale: display_scale,
+            },
+        )?;
+        let mut cursor = self.b.probe.pointer();
+        for ev in &events {
+            match ev {
+                plan::PlannedEvent::MouseMove { x, y } => {
+                    let pt = Point { x: *x, y: *y };
+                    if !privacy::point_in_bounds(pt, mapping.region) {
+                        return Err("off_target_window".into());
+                    }
+                    cursor = Some(pt);
+                }
+                plan::PlannedEvent::MouseDown { .. } | plan::PlannedEvent::Scroll { .. } => {
+                    if let Some(pt) = cursor
+                        && !privacy::point_in_bounds(pt, mapping.region)
+                    {
+                        return Err("off_target_window".into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let direct_review =
+            self.seed_live || c.epoch.is_some() || c.sensitive_intent == Some(true) || c.confirm_handoff == Some(true);
+        // Gate 3 (<0.5 ms): 64x64 local ROI mutation check before pointer actions
+        // (ADR 0001: check start, all polyline waypoints, and drop target for drags,
+        // plus scroll and move; gated on `direct_review`, matching macOS).
+        if direct_review {
+            let mut roi_points: Vec<(i64, i64)> = Vec::new();
+            match &line {
+                Line::Click { x, y, .. } | Line::Double { x, y } | Line::Scroll { x, y, .. } | Line::Move { x, y } => {
+                    roi_points.push((*x, *y));
+                }
+                Line::Drag {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    waypoints,
+                } => {
+                    roi_points.push((*x1, *y1));
+                    roi_points.extend(waypoints.iter().copied());
+                    roi_points.push((*x2, *y2));
+                }
+                _ => {}
+            }
+            if let Some(seq) = seq_opt {
+                for (fx, fy) in roi_points {
+                    if self.b.capture.check_roi_mutated(
+                        seq,
+                        fx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                        fy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                        FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
+                    ) {
+                        if approved.is_some() {
+                            self.push_dialogue_diag("dialogue_retry_reject", Some("gate3_roi"), None);
+                        }
+                        self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
+                        return Err("stale_target".into());
+                    }
+                }
             }
         }
         // Gate 4 (50 ms local single-point UIA/AX high-risk review, strictly aligned
         // with macOS `reviewAct = acting && config.confirmations`).
-        let direct_review =
-            self.seed_live || c.epoch.is_some() || c.sensitive_intent == Some(true) || c.confirm_handoff == Some(true);
         if self.cfg.confirm_risky && direct_review || approved.is_some() {
             let held = self.b.input.held();
             let chord = match &line {
@@ -2703,71 +2746,210 @@ impl<T: Transport> Client<T> {
                 Line::Hold { key } => ax_guard::match_risk_key_chord(std::slice::from_ref(key), &held),
                 _ => None,
             };
-            let click = matches!(line, Line::Click { .. } | Line::Double { .. });
-            let point = events.iter().find_map(|e| match e {
-                plan::PlannedEvent::MouseMove { x, y } if click => Some((x.round() as i32, y.round() as i32)),
+            let send_chord = match &line {
+                Line::Press { keys } => ax_guard::match_send_key_chord(keys, &held),
+                Line::Hold { key } => ax_guard::match_send_key_chord(std::slice::from_ref(key), &held),
                 _ => None,
-            });
-            if let Some(r) = approved {
-                if point != r.point || mapping != r.mapping || !self.unchanged(&r) {
+            };
+            let pointer_review = ax_guard::needs_pointer_review(&line);
+            let point_f = if pointer_review {
+                events
+                    .iter()
+                    .find_map(|e| match e {
+                        plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        self.b
+                            .probe
+                            .pointer()
+                            .filter(|p| privacy::point_in_bounds(*p, mapping.region))
+                            .map(|p| (p.x, p.y))
+                    })
+            } else {
+                None
+            };
+            let drop_point_f = if matches!(&line, Line::Drag { .. }) {
+                events.iter().rev().find_map(|e| match e {
+                    plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            let drag_waypoints_f: Vec<(f64, f64)> = match &line {
+                Line::Drag { waypoints, .. } => waypoints
+                    .iter()
+                    .filter_map(|&(wx, wy)| mapping.to_global(wx, wy).ok())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if let Some(d) = approved {
+                let cmd_matches = if d.is_click {
+                    dialogue_verb_tag(&line) == d.verb
+                        && points_within_px(point_f, d.point, 2.5)
+                        && points_within_px(drop_point_f, d.drop_point, 2.5)
+                        && waypoints_within_px(&drag_waypoints_f, &d.waypoints, 2.5)
+                } else {
+                    c.line == d.line
+                };
+                if !cmd_matches {
+                    self.push_dialogue_diag("dialogue_retry_reject", Some("cmd_mismatch"), None);
+                    self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
                     return Err("stale_target".into());
                 }
+                let (rec_supported, current_recipient) = self.resolve_review_recipient(point_f);
+                if d.recipient_supported {
+                    if d.recipient.is_none() || !rec_supported || current_recipient.is_none() {
+                        self.push_dialogue_diag("dialogue_retry_reject", Some("recipient_none"), None);
+                        self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                        return Err("stale_target".into());
+                    }
+                    if current_recipient != d.recipient {
+                        self.push_dialogue_diag("dialogue_retry_reject", Some("recipient_changed"), None);
+                        self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                        return Err("stale_target".into());
+                    }
+                }
+                if d.is_click || d.is_focus_key {
+                    let budget = ax_guard::APPROVED_QUERY_BUDGET_MS;
+                    let current_ax = if let Some(pt) = point_f {
+                        self.inspect_pointer_outcome(pt, drop_point_f, &drag_waypoints_f, budget)
+                    } else {
+                        self.b.ax.review_focused_with_budget(None, budget)
+                    };
+                    let ax_reject: Option<&'static str> = if let Some(ref orig) = d.snapshot {
+                        match &current_ax {
+                            ax_guard::AxReadOutcome::Resolved(snap) if snap == orig => None,
+                            ax_guard::AxReadOutcome::Resolved(_) => Some("ax_changed"),
+                            ax_guard::AxReadOutcome::TimedOut => Some("ax_timeout"),
+                            ax_guard::AxReadOutcome::Empty => Some("ax_empty"),
+                            ax_guard::AxReadOutcome::Unavailable(_) => Some("ax_unavail"),
+                        }
+                    } else if !d.is_send_chord
+                        && current_ax
+                            .snapshot()
+                            .is_some_and(|s| ax_guard::match_risk_keyword(s, d.is_return_submit).is_some())
+                    {
+                        Some("ax_unseen_risk")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = ax_reject {
+                        self.push_dialogue_diag("dialogue_retry_reject", Some(reason), None);
+                        self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                        return Err("stale_target".into());
+                    }
+                }
+                self.push_dialogue_diag(
+                    "dialogue_retry_ok",
+                    Some(if d.is_click { "click" } else { "key" }),
+                    None,
+                );
             } else {
                 let sensitive = c.sensitive_intent == Some(true);
-                let outcome = if let Some((x, y)) = point {
-                    Some(self.b.ax.review_point(x as f64, y as f64, target))
-                } else if chord.is_none() && ax_guard::needs_focus_review(&line, &held) {
-                    Some(self.b.ax.review_focused(target))
+                let is_return_submit = ax_guard::is_return_submit(&line, &held);
+                let is_focus_key =
+                    chord.is_none() && (send_chord.is_some() || ax_guard::needs_focus_review(&line, &held));
+                let ax_budget = if sensitive {
+                    ax_guard::APPROVED_QUERY_BUDGET_MS
+                } else {
+                    ax_guard::QUERY_BUDGET_MS
+                };
+                let outcome = if let Some(pt) = point_f {
+                    Some(self.inspect_pointer_outcome(pt, drop_point_f, &drag_waypoints_f, ax_budget))
+                } else if pointer_review {
+                    // Pointer press without readable coordinates (e.g. `hold mouse` with no probe):
+                    // fail closed on sensitive turns rather than skipping Gate 4.
+                    Some(ax_guard::AxReadOutcome::Empty)
+                } else if is_focus_key {
+                    Some(self.b.ax.review_focused_with_budget(None, ax_budget))
                 } else {
                     None
                 };
-                let veto = if chord.is_some() {
-                    Some("local_ax_guard_cancelled")
+                let (_, current_recipient) = self.resolve_review_recipient(point_f);
+                if let Some(snap) = outcome.as_ref().and_then(|v| v.snapshot()) {
+                    if ax_guard::is_high_risk_dialog_text(&snap.dialog) {
+                        self.last_high_risk_dialog = Some((current_recipient, Instant::now()));
+                    } else if (snap.dialog.is_empty() || ax_guard::is_backs_out(snap))
+                        && self
+                            .last_high_risk_dialog
+                            .as_ref()
+                            .is_some_and(|(owner, _)| *owner == current_recipient)
+                    {
+                        self.last_high_risk_dialog = None;
+                    }
+                }
+                let has_high_risk_dialog = self.last_high_risk_dialog.as_ref().is_some_and(|(owner, t)| {
+                    t.elapsed() < DIALOG_HINT_TTL && (*owner == current_recipient || owner.is_none())
+                });
+                let veto: Option<(&'static str, String)> = if let Some(label) = chord {
+                    Some((
+                        "local_ax_guard_cancelled",
+                        format!("即将执行高风险快捷键「{label}」，确认仅执行本次操作？"),
+                    ))
+                } else if let Some(label) = send_chord {
+                    // Match macOS ClientSession (`sendChordRisk`): Ctrl/Cmd+Return
+                    // unconditionally requires review regardless of focused sub-control.
+                    Some((
+                        "local_ax_guard_cancelled",
+                        format!("快捷键「{label}」可能直接发送消息或提交表单，确认执行？"),
+                    ))
                 } else {
-                    outcome.and_then(|v| {
-                        match ax_guard::evaluate_outcome(&v, click, ax_guard::is_return_submit(&line, &held), sensitive)
-                        {
-                            LocalRiskDecision::RequireReview { refusal_error, .. } => Some(refusal_error),
-                            _ => None,
+                    outcome.as_ref().and_then(|v| {
+                        match ax_guard::evaluate_outcome(
+                            v,
+                            pointer_review,
+                            is_return_submit,
+                            sensitive || has_high_risk_dialog,
+                        ) {
+                            LocalRiskDecision::RequireReview {
+                                refusal_error, summary, ..
+                            } => Some((refusal_error, summary)),
+                            LocalRiskDecision::Allow => None,
                         }
                     })
                 };
-                if let Some(error) = veto {
+                if let Some((error, summary)) = veto {
                     self.final_gate.record_veto(FinalReviewVetoGate::Gate4HighRiskSemantic);
-                    if c.confirm_handoff != Some(true) || !self.local_review_enabled() || self.queue.len() > 1 {
-                        return Err(error.into());
+                    let dialogue_handoff = c.confirm_handoff == Some(true)
+                        && c.confirm_token.is_none()
+                        && (self.seed_live || c.epoch.is_some())
+                        && self.cfg.confirm == ConfirmPolicy::Defer;
+                    if dialogue_handoff {
+                        let (recipient_supported, recipient) = self.resolve_review_recipient(point_f);
+                        let snapshot = outcome.as_ref().and_then(|v| v.snapshot()).cloned();
+                        let diag_code = (i64::from(recipient.is_some()) * 10) + i64::from(snapshot.is_some());
+                        self.push_dialogue_diag(
+                            "dialogue_confirm_issued",
+                            Some(if pointer_review { "click" } else { "key" }),
+                            Some(diag_code),
+                        );
+                        let now = Instant::now();
+                        self.dialogue_confirm = Some(PendingDialogueConfirm {
+                            token: format!("cfm_{}", owner::random_hex()?),
+                            summary,
+                            verb: dialogue_verb_tag(&line),
+                            line: c.line.clone(),
+                            mode: c.mode.unwrap_or(self.cfg.mode),
+                            display: self.cfg.scope.display(),
+                            point: point_f,
+                            drop_point: drop_point_f,
+                            waypoints: drag_waypoints_f,
+                            is_click: pointer_review,
+                            is_focus_key,
+                            is_return_submit,
+                            is_send_chord: send_chord.is_some(),
+                            recipient,
+                            recipient_supported,
+                            snapshot,
+                            min_epoch: c.epoch,
+                            physical_takeover_ts: self.final_gate.last_physical_takeover_ts(),
+                            deadline: now + Duration::from_secs(300),
+                        });
+                        return Err("local_ax_guard_confirm".into());
                     }
-                    let last_interrupt = self.final_gate.last_interrupt_ts();
-                    let stamp = self
-                        .b
-                        .capture
-                        .review_stamp(self.cfg.scope.display(), point)
-                        .ok_or("stale_target")?;
-                    let summary = if error == "local_ax_guard_timeout" {
-                        "敏感目标核验超时，确认仅执行本次操作？"
-                    } else if click {
-                        "点击可能触发支付、删除或外发，确认仅点击一次？"
-                    } else {
-                        "高风险按键可能提交或删除内容，确认仅执行本次操作？"
-                    };
-                    let now = Instant::now();
-                    self.review = Some(LocalReview {
-                        id: format!("local-{}", c.cmd_id),
-                        token: owner::random_hex()?,
-                        line: c.line.clone(),
-                        epoch: c.epoch,
-                        held,
-                        summary,
-                        mapping,
-                        point,
-                        stamp,
-                        last_interrupt,
-                        deadline: now + Duration::from_secs(30),
-                        checked: now,
-                        shown: false,
-                        approved: false,
-                    });
-                    return Err("local_ax_guard_confirm".into());
+                    return Err(error.into());
                 }
             }
         }
@@ -2780,6 +2962,10 @@ impl<T: Transport> Client<T> {
         {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
             return Err(err.into());
+        }
+        // Begin pointer animation ONLY after Gates 1-4 pass so vetoed commands never flash a click ripple.
+        if c.readonly_mode != Some(true) {
+            *pointer_anim = self.begin_pointer_overlay(c);
         }
         // Resolve standalone releases only. A complete click or drag owns its paired up event.
         let events = if let [plan::PlannedEvent::MouseUp { button }] = events.as_slice() {
@@ -2797,42 +2983,73 @@ impl<T: Transport> Client<T> {
         } else {
             events
         };
+        // Idempotent hold/release (`R-PLAN-10`): suppress duplicate hold on an already-held
+        // key/button or release on an unheld key.
+        match events.as_slice() {
+            [plan::PlannedEvent::KeyDown { key }] => {
+                let canon = plan::canonical_plan_key(key);
+                if self.b.input.held().iter().any(|h| plan::canonical_plan_key(h) == canon) {
+                    return Ok(json!({ "via": "noop" }));
+                }
+            }
+            [plan::PlannedEvent::KeyUp { key }] => {
+                let canon = plan::canonical_plan_key(key);
+                if !self.b.input.held().iter().any(|h| plan::canonical_plan_key(h) == canon) {
+                    return Ok(json!({ "via": "noop" }));
+                }
+            }
+            [plan::PlannedEvent::MouseDown { button }] => {
+                let held_names = self.button_report().unwrap_or_else(|| self.unreported_buttons.names());
+                if held_names.iter().any(|h| plan::mouse_button(h) == Some(*button)) {
+                    return Ok(json!({ "via": "noop" }));
+                }
+            }
+            _ => {}
+        }
         if let Some((x, y)) = events.iter().rev().find_map(|event| match event {
             plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
             _ => None,
         }) {
             self.show_pointer(x, y);
         }
-        if c.single_window.is_some() {
-            let via = self.b.input.guarded_arrow(&events, target.ok_or("stale_target")?)?;
-            return Ok(json!({"via":via}));
-        }
         let no_held_before = self.b.input.held().is_empty() && self.unreported_buttons.is_empty();
-        let outcome = if self.bound_type_active() {
-            self.b
-                .input
-                .post_native_background(&events, target.ok_or("stale_target")?)
-        } else {
-            self.b.input.post(&events, self.cfg.mode, target)
-        };
-        let receipt = self
-            .finish_post(c, &events, outcome)
+        let outcome = self.b.input.post(&events, self.cfg.mode, None);
+        let mut receipt = self
+            .finish_post(c, &events, outcome, captured_post)
             .inspect(|_| self.note_posted_buttons(&events))?;
-        if let (
-            Some(target),
-            true,
-            [
-                plan::PlannedEvent::MouseMove { x: gx, y: gy },
-                plan::PlannedEvent::MouseDown {
-                    button: lines::Button::Left,
-                },
-                plan::PlannedEvent::MouseUp {
-                    button: lines::Button::Left,
-                },
-            ],
-        ) = (target, is_canonical_left_click(&c.line, &line), events.as_slice())
+        if matches!(&line, Line::Click { .. } | Line::Double { .. })
+            && let Some((sx, sy)) = events.iter().find_map(|e| match e {
+                // Windows targets the pixel containing the mapped point, including on displays left of zero.
+                plan::PlannedEvent::MouseMove { x, y } if self.cfg.platform.as_deref() == Some("windows") => {
+                    Some((x.floor() as i64, y.floor() as i64))
+                }
+                plan::PlannedEvent::MouseMove { x, y } => Some((x.round() as i64, y.round() as i64)),
+                _ => None,
+            })
+            && let Some(obj) = receipt.as_object_mut()
         {
-            return self.maybe_bind_text(c, receipt, target, mapping, [*gx, *gy], no_held_before);
+            obj.insert("screen_x".into(), Value::String(sx.to_string()));
+            obj.insert("screen_y".into(), Value::String(sy.to_string()));
+        }
+        if self.cfg.mode == Mode::Drive
+            && no_held_before
+            && matches!(&line, Line::Type { text } if !text.is_empty())
+            && self.b.input.take_drive_type_verified()
+            && let Some(obj) = receipt.as_object_mut()
+        {
+            obj.insert("ax_result".into(), Value::String("insertion_verified".into()));
+        }
+        if self.cfg.mode == Mode::Background
+            && let Some((bundle, app)) = self.b.input.last_background_target()
+            && let Some(obj) = receipt.as_object_mut()
+            && obj.get("ax_result").and_then(Value::as_str) != Some("insertion_verified")
+        {
+            if !bundle.is_empty() {
+                obj.insert("target_bundle".into(), Value::String(bundle));
+            }
+            if !app.is_empty() {
+                obj.insert("target_app".into(), Value::String(app));
+            }
         }
         Ok(receipt)
     }
@@ -2885,8 +3102,13 @@ impl<T: Transport> Client<T> {
     /// does: a held mouse button goes back to where it went down first.
     /// Returns the names released; a failure is logged, never fatal.
     pub fn release_input(&mut self) -> Vec<String> {
-        self.review = None;
-        self.invalidate_private_frames();
+        self.release_input_inner(false)
+    }
+
+    fn release_input_inner(&mut self, preserve_dialogue_confirm: bool) -> Vec<String> {
+        if !preserve_dialogue_confirm {
+            self.dialogue_confirm = None;
+        }
         let released = self.release(true);
         self.sync_agent_busy(false);
         released
@@ -2896,9 +3118,10 @@ impl<T: Transport> Client<T> {
     /// Windows WGC yellow border disappear when a run finishes or stops) while
     /// keeping the session connection reusable.
     pub fn stop_capture(&mut self) {
-        self.review = None;
-        self.invalidate_private_frames();
+        self.dialogue_confirm = None;
         self.last_frame_captured_at = None;
+        self.frames_held = None;
+        self.frames_held_pending_since = None;
         self.b.capture.stop_capture();
     }
 
@@ -2931,7 +3154,6 @@ impl<T: Transport> Client<T> {
             self.send_user_stop()?;
             return Ok(Decision::KillAll);
         }
-        self.check_waiting_review();
         let events = match self.monitor.as_mut() {
             Some(m) => m(),
             None => return Ok(Decision::Ignore),
@@ -2947,144 +3169,19 @@ impl<T: Transport> Client<T> {
         Ok(strongest)
     }
 
-    fn show_pointer(&self, x: f64, y: f64) {
-        if self.cfg.owner_token.is_some() && std::env::var("STARDIVE_SHOW_POINTER").as_deref() == Ok("1") {
-            eprintln!("SDPOINT {}", json!({"x": x, "y": y}));
-        }
-    }
+    fn show_pointer(&self, _x: f64, _y: f64) {}
 
-    /// `open "name"`: no input events. A native activation must not escape a private binding.
+    /// `open "name"`: native app launch in owner-authorized Windows Drive mode.
     fn open(&mut self, name: &str) -> Result<Value, String> {
-        let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
-        if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
-            && app(name) != app(target)
-        {
-            return Err("off_target_app".into());
-        }
         if self.cfg.mode == Mode::Drive
             && self.cfg.platform.as_deref() == Some("windows")
             && self.cfg.owner_token.is_some()
-            && matches!(self.cfg.scope, CaptureScope::FullScreen { .. })
             && self.b.input.held().is_empty()
         {
             self.b.input.open_app(name)?;
-            return Ok(json!({"via":"windows-app","open":"app","opened_app":name}));
+            return Ok(json!({"via":"workspace","open":"app","opened_app":name}));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
-    }
-
-    fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
-        let target = self.binding().ok_or("no_target_app")?;
-        let r = c
-            .element
-            .as_ref()
-            .or(c.open_folder.as_ref())
-            .ok_or("bad_command: element line without a table")?;
-        let n = match line {
-            Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
-            Line::Double { .. } | Line::Click { .. } if c.open_folder.is_some() => r.n,
-            _ => unreachable!(),
-        };
-        if n != r.n {
-            return Err("bad_command: element id differs from the table reference".into());
-        }
-        let sent = self.tables.iter().find(|t| t.name == r.table).ok_or("stale_target")?;
-        let table = &sent.rows;
-        let index = table.iter().position(|e| e.n == Some(n)).ok_or("stale_target")?;
-        let el = &table[index];
-        // Re-read: the element must still be there with the same role, name and frame.
-        let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
-        let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (now, truncated) = privacy::element_table(&tree, target, m.frame);
-        if let Line::Double { x, y } | Line::Click { x, y, .. } = line
-            && (truncated
-                || c.target.as_ref().is_none_or(|p| {
-                    p.x != *x as f64 || p.y != *y as f64 || p.display != Some(self.cfg.scope.display())
-                })
-                || el.role != "row"
-                || *x < el.x
-                || *x >= el.x + el.w
-                || *y < el.y
-                || *y >= el.y + el.h
-                || now.iter().any(|e| e.dialog.is_some())
-                || now.iter().filter(|e| e.role == "row" && e.title == el.title).count() != 1)
-        {
-            return Err("stale_target".into());
-        }
-        let same = |e: &AxElement| {
-            e.role == el.role
-                && e.window == el.window
-                && (
-                    e.title.as_ref(),
-                    e.label.as_ref(),
-                    e.placeholder.as_ref(),
-                    e.id.as_ref(),
-                ) == (
-                    el.title.as_ref(),
-                    el.label.as_ref(),
-                    el.placeholder.as_ref(),
-                    el.id.as_ref(),
-                )
-                && (e.x - el.x).abs() <= 1
-                && (e.y - el.y).abs() <= 1
-                && (e.w - el.w).abs() <= 1
-                && (e.h - el.h).abs() <= 1
-        };
-        let mut live = now.into_iter().filter(same);
-        let current = live.next().ok_or("stale_target")?;
-        // A row has to name one control. Twins with the same role, names and
-        // frame cannot be told apart, in the table the planner read or on
-        // this re-read, so the line is refused before anything is acted on.
-        if live.next().is_some() || table.iter().filter(|e| same(e)).count() > 1 {
-            return Err("off_target_element: more than one element matches".into());
-        }
-        let source = &sent.sources[index];
-        if *source == ElementSource::Ambiguous || *source != self.b.ax.element_source(&current) {
-            return Err("stale_target".into());
-        }
-        let action = match line {
-            // A recycled control can have the same name and bounds in a different row.
-            _ if el.local_row.is_some() && el.local_row != current.local_row => return Err("stale_target".into()),
-            Line::PressElement { .. } | Line::Double { .. } | Line::Click { .. } => AxAction::Press,
-            Line::FocusElement { .. } => AxAction::Focus,
-            Line::TypeElement { text, .. } => AxAction::Insert(text.clone()),
-            _ => unreachable!(),
-        };
-        // An OK button can keep its name and bounds while the question changes.
-        if current.dialog != el.dialog {
-            return Err("stale_target".into());
-        }
-        if current.enabled == Some(false) && action != AxAction::Focus {
-            return Err("element_disabled".into());
-        }
-        // An insert depends on the text the planner saw, even if the field stayed in place.
-        if matches!(action, AxAction::Insert(_)) && el.value.is_some() && el.value != current.value {
-            return Err("stale_target".into());
-        }
-        // Background mode must not steal foreground focus (#747): a Focus
-        // action (or Press on a text field, which focuses) is refused
-        // recoverably so the planner can use coordinates or ask for Drive.
-        // Dry-run above already planned it without posting anything.
-        if self.cfg.mode == Mode::Background
-            && (matches!(action, AxAction::Focus)
-                || (matches!(action, AxAction::Press)
-                    && matches!(current.role.as_str(), "field" | "combobox" | "document")))
-        {
-            return Err(
-                "background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode"
-                    .into(),
-            );
-        }
-        let read_back = json!({ "role": current.role, "title": current.title, "label": current.label });
-        if let Ok((x, y)) = m.to_global(current.x + current.w / 2, current.y + current.h / 2) {
-            self.show_pointer(x, y);
-        }
-        let via = if c.open_folder.is_some() {
-            self.b.ax.open_folder(target, &current)?
-        } else {
-            self.b.ax.act(target, &current, &action)?
-        };
-        Ok(json!({ "via": via, "element": read_back }))
     }
 
     /// Feed one user input event from the OS monitor. Esc twice stops the
@@ -3096,6 +3193,7 @@ impl<T: Transport> Client<T> {
     /// mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         if e.tag != safety::EVENT_TAG && matches!(e.kind, safety::UserEventKind::KeyDown { escape: true }) {
+            self.escape_pressed = true;
             // A failed feedback write must not suppress the second-Esc kill switch.
             let _ = self.dismiss_ink();
         }
@@ -3107,7 +3205,6 @@ impl<T: Transport> Client<T> {
                     | safety::UserEventKind::Scroll
             )
         {
-            self.review = None;
             let now = self.now();
             if self.final_gate.in_takeover_cooldown(now) {
                 self.final_gate.record_physical_activity(now);
@@ -3121,10 +3218,11 @@ impl<T: Transport> Client<T> {
             Decision::Ignore => {}
             Decision::Interrupt => {
                 // Physical takeover cancels this batch without ending live
-                // capture. Legacy clients may still reference the same frame.
+                // capture or wiping the frame ring (so stale post-takeover commands
+                // receive recoverable `stale_context`, not terminal `no_frame_mapping`).
                 self.interrupted = true;
                 if self.final_gate.run().is_some() {
-                    self.clear_observations();
+                    self.clear_transient_observations();
                 }
                 self.halt(NackScope::UserInput)?;
             }
@@ -3133,18 +3231,47 @@ impl<T: Transport> Client<T> {
         Ok(d)
     }
 
-    /// `client.state` with the pointer and held keys. `frontmost` is the
-    /// frontmost app instance; only the target's name is ever sent.
+    /// `client.state` with held keys and pointer strictly filtered to the shared display.
+    /// Off-display pointer coordinates are suppressed (`None`); `frontmost_app` is never leaked.
     pub fn send_state(
         &mut self,
         held: Vec<String>,
         pointer: Point,
         frontmost: Option<TargetBinding>,
     ) -> Result<(), String> {
+        self.b.capture.refresh();
+        let inside = self.b.capture.verify_display().is_ok()
+            && self
+                .b
+                .capture
+                .display_bounds(self.cfg.scope.display())
+                .is_some_and(|bounds| privacy::point_in_bounds(pointer, bounds));
+        let probe_front = frontmost.map(Some).or_else(|| self.b.probe.frontmost());
+        self.send_state_wire(held, inside.then_some(pointer), probe_front)
+    }
+
+    fn send_state_wire(
+        &mut self,
+        held: Vec<String>,
+        pointer: Option<Point>,
+        probe_front: Option<Option<TargetBinding>>,
+    ) -> Result<(), String> {
+        let (frames_held, frames_held_since) = match &self.frames_held {
+            Some((why, since)) => (Some(why.clone()), Some(*since)),
+            None => (None, None),
+        };
+        let frontmost = probe_front.flatten();
+        let frontmost_app = privacy::frontmost_for_wire(frontmost, &self.cfg.scope);
+        let frontmost_bundle = self.resolve_frontmost_bundle(frontmost);
+        let ax_focus = self.active_ax_focus(probe_front);
         let state = ClientState {
             held,
-            frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
+            frontmost_app,
+            frontmost_bundle,
             pointer,
+            ax_focus,
+            frames_held,
+            frames_held_since,
         };
         self.send(ev::CLIENT_STATE, &state)
     }
@@ -3158,7 +3285,6 @@ impl<T: Transport> Client<T> {
 /// Exit, an error or a panic: never leave a key or button down.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
-        self.reset_private_state();
         let _ = self.release_input();
     }
 }
@@ -3169,9 +3295,45 @@ mod tests {
     use crate::fakes::{self, FakeHandles};
     use crate::transport::{MemTransport, mem_pair};
 
+    fn single_screen() -> (Client<MemTransport>, MemTransport, FakeHandles) {
+        let (end, brain) = mem_pair();
+        let (backends, h) = fakes::backends();
+        let cfg = ClientConfig::new("stardive-windows/0.1");
+        (Client::new(cfg, end, backends), brain, h)
+    }
+
+    fn drain(peer: &mut MemTransport) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Some(msg) = peer.recv(Duration::ZERO).unwrap() {
+            if let Incoming::Text(text) = msg {
+                out.push(serde_json::from_str(&text).unwrap());
+            }
+        }
+        out
+    }
+
+    fn send_cmd(client: &mut Client<MemTransport>, peer: &mut MemTransport, cmds: Value) -> Vec<Value> {
+        peer.send_text(encode(ev::COMMANDS, Some("s1"), 1.0, 99, &json!({"cmds": cmds})))
+            .unwrap();
+        client.pump(Duration::from_millis(200)).unwrap();
+        drain(peer)
+            .into_iter()
+            .filter(|m| m["type"] == ev::COMMAND_RESULTS)
+            .flat_map(|m| m["data"]["results"].as_array().cloned().unwrap_or_default())
+            .collect()
+    }
+
+    fn last_frame_meta(peer: &mut MemTransport) -> Value {
+        drain(peer)
+            .into_iter()
+            .rfind(|m| m["type"] == ev::FRAME_META)
+            .expect("missing media.frame.meta")["data"]
+            .clone()
+    }
+
     #[test]
     fn desktop_live_routes_send_exact_start_and_stop() {
-        let (mut client, mut peer, _) = background();
+        let (mut client, mut peer, _) = single_screen();
         assert!(client.start_seed_live("qwen-direct").is_err());
         for (route, provider, speak) in [
             ("Raixis-Qwen", "raixis-realtime:qwen3.8-omni-flash-realtime", false),
@@ -3200,7 +3362,7 @@ mod tests {
     fn a_close_behind_a_queued_label_still_prevents_capture() {
         for ask in [true, false] {
             let (wire, mut peer) = crate::transport::mem_pair();
-            let (backends, handles) = crate::fakes::backends(None);
+            let (backends, handles) = crate::fakes::backends();
             let mut client = Client::new(ClientConfig::new("fixture"), wire, backends);
             peer.send_text(encode(
                 ev::LABEL_UPDATED,
@@ -3241,980 +3403,14 @@ mod tests {
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
     }
 
-    const APP: TargetBinding = TargetBinding { pid: 7, start_time: 1 };
-
-    /// The Save button of one of the app's windows. All of them look alike.
-    fn save(window: Option<i64>) -> privacy::AxNode {
-        privacy::AxNode {
-            role: "button".into(),
-            title: Some("Save".into()),
-            enabled: true,
-            owner: Some(APP),
-            rect: [600, 300, 80, 30],
-            window,
-            ..Default::default()
-        }
-    }
-
-    fn press(table: &str) -> WireCommand {
-        serde_json::from_value(json!({
-            "cmd_id": "c1", "line": "press #1", "frame_seq": 1, "mode": "background",
-            "element": {"table": table, "n": 1}
-        }))
-        .unwrap()
-    }
-
-    fn background() -> (Client<MemTransport>, MemTransport, FakeHandles) {
-        let (end, brain) = mem_pair();
-        let (backends, h) = fakes::backends(Some(APP));
-        let mut cfg = ClientConfig::new("freefall-test/0.1");
-        cfg.mode = Mode::Background;
-        cfg.scope = CaptureScope::Private {
-            display: 1,
-            binding: APP,
-            name: "FixtureApp".into(),
-        };
-        (Client::new(cfg, end, backends), brain, h)
-    }
-
     #[test]
-    fn a_numbered_press_stays_in_the_window_it_was_planned_for() {
-        const A: Option<i64> = Some(0xA0);
-        const B: Option<i64> = Some(0xB0);
-        for (planned, now, pressed) in [
-            (A, vec![A], true),
-            // The window closed or was minimized; another one is behind it.
-            (A, vec![B], false),
-            (A, vec![], false),
-            // Both are open, whichever is in front.
-            (A, vec![A, B], true),
-            (A, vec![B, A], true),
-            // A backend that does not know the window works as before.
-            (None, vec![None], true),
-        ] {
-            let (mut c, _brain, h) = background();
-            h.tree.borrow_mut().push(save(planned));
-            assert!(c.capture_once().unwrap());
-            *h.tree.borrow_mut() = now.iter().copied().map(save).collect();
-            let r = c.run(&press("t1"), None).map(|v| v["via"].clone());
-            let want = if pressed {
-                Ok(json!("ax-press"))
-            } else {
-                Err("stale_target".to_string())
-            };
-            assert_eq!(r, want, "{planned:?} -> {now:?}");
-            assert_eq!(h.acted.borrow().len(), usize::from(pressed));
-        }
-    }
-
-    #[test]
-    fn a_lookalike_window_gets_its_own_table_and_its_handle_stays_local() {
-        let (mut c, mut brain, h) = background();
-        let mut tables = Vec::new();
-        for window in [0xA0, 0xA0, 0xB0] {
-            *h.tree.borrow_mut() = vec![save(Some(window))];
-            assert!(c.capture_once().unwrap());
-            while let Some(message) = brain.recv(Duration::ZERO).unwrap() {
-                let Incoming::Text(text) = message else { continue };
-                let event: Value = serde_json::from_str(&text).unwrap();
-                if event["type"] == ev::AX_ELEMENTS {
-                    tables.push(event["data"].clone());
-                }
-            }
-        }
-        // Reusing the first table would refuse every press in the window now shown.
-        assert_eq!([0, 1, 2].map(|i| tables[i]["table"].clone()), ["t1", "t1", "t2"]);
-        assert_eq!(tables[1]["unchanged"], true);
-        assert!(c.run(&press("t2"), None).is_ok());
-        assert_eq!(tables[0]["elements"], tables[2]["elements"]);
-        assert_eq!(tables[0]["elements"][0].get("window"), None, "never sent");
-    }
-
-    struct PrivateState {
-        order: Vec<String>,
-        observed: Vec<(TargetBinding, [f64; 4], u32)>,
-        resets: usize,
-        guarded: Vec<(Vec<plan::PlannedEvent>, TargetBinding, u32, u32)>,
-        guarded_result: Result<&'static str, String>,
-        windows: Vec<privacy::WindowInfo>,
-        detached_ime: Option<privacy::WindowInfo>,
-        frame_size: [u32; 2],
-        bounds: Option<[f64; 4]>,
-        verify_ok: bool,
-        grab_ok: bool,
-        ax_ok: bool,
-        last_single_window_captured_at: FrameCaptureTime,
-        input_posted_at: std::cell::Cell<Option<Instant>>,
-        ax_posted_at: std::cell::Cell<Option<Instant>>,
-        last_dispatched_at: std::cell::Cell<Option<Instant>>,
-        supports_private_click: bool,
-        supports_bound_type: bool,
-        post_via_override: Option<&'static str>,
-        bind_calls: Vec<(TargetBinding, Mapping, [f64; 2])>,
-        bind_results: VecDeque<Result<Option<FakeBoundHandle>, String>>,
-    }
-
-    #[derive(Clone)]
-    struct FakeBoundHandle {
-        caret: [u32; 4],
-        valid: std::rc::Rc<std::cell::Cell<bool>>,
-        valid_calls: std::rc::Rc<std::cell::Cell<usize>>,
-        inserted: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
-        insert_at: std::rc::Rc<std::cell::Cell<Option<Instant>>>,
-        insert_error: Option<String>,
-        dropped: std::rc::Rc<std::cell::Cell<bool>>,
-    }
-
-    impl FakeBoundHandle {
-        fn new(caret: [u32; 4]) -> Self {
-            Self {
-                caret,
-                valid: std::rc::Rc::new(std::cell::Cell::new(true)),
-                valid_calls: std::rc::Rc::new(std::cell::Cell::new(0)),
-                inserted: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-                insert_at: Default::default(),
-                insert_error: None,
-                dropped: std::rc::Rc::new(std::cell::Cell::new(false)),
-            }
-        }
-    }
-
-    struct FakeBoundText(FakeBoundHandle);
-
-    impl crate::backend::BoundText for FakeBoundText {
-        fn caret(&self) -> [u32; 4] {
-            self.0.caret
-        }
-        fn valid(&self) -> bool {
-            self.0.valid_calls.set(self.0.valid_calls.get() + 1);
-            self.0.valid.get()
-        }
-        fn insert(self: Box<Self>, text: &str) -> Result<Instant, String> {
-            self.0.inserted.borrow_mut().push(text.to_string());
-            match &self.0.insert_error {
-                Some(err) => Err(err.clone()),
-                None => {
-                    let at = Instant::now();
-                    self.0.insert_at.set(Some(at));
-                    Ok(at)
-                }
-            }
-        }
-    }
-
-    impl Drop for FakeBoundText {
-        fn drop(&mut self) {
-            self.0.dropped.set(true);
-        }
-    }
-
-    struct CaptureWrap(
-        Box<dyn crate::backend::Capture>,
-        std::rc::Rc<std::cell::RefCell<PrivateState>>,
-    );
-
-    impl crate::backend::Capture for CaptureWrap {
-        fn verify_display(&self) -> Result<(), String> {
-            self.1
-                .borrow()
-                .verify_ok
-                .then_some(())
-                .ok_or_else(|| "display_changed".into())
-        }
-        fn displays(&self) -> Vec<DisplayInfo> {
-            self.0.displays()
-        }
-        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
-            (display == 1).then(|| self.1.borrow().bounds).flatten()
-        }
-        fn windows(&self) -> Vec<privacy::WindowInfo> {
-            let s = self.1.borrow();
-            s.windows.iter().chain(&s.detached_ime).cloned().collect()
-        }
-        fn bound_capture_windows(&self) -> Vec<privacy::WindowInfo> {
-            self.1.borrow().windows.clone()
-        }
-        fn grab(&mut self, display: u32, plan: &privacy::CapturePlan) -> Result<crate::backend::Frame, String> {
-            let (ok, [width, height]) = {
-                let mut s = self.1.borrow_mut();
-                let n = s.order.iter().filter(|e| e.starts_with("grab:")).count() + 1;
-                s.order.push(format!("grab:{n}"));
-                (s.grab_ok, s.frame_size)
-            };
-            if !ok {
-                return Err("grab failed".into());
-            }
-            let mut frame = self.0.grab(display, plan)?;
-            frame.width = width;
-            frame.height = height;
-            Ok(frame)
-        }
-        fn grab_with_time(
-            &mut self,
-            display: u32,
-            plan: &privacy::CapturePlan,
-        ) -> Result<(crate::backend::Frame, FrameCaptureTime), String> {
-            let frame = self.grab(display, plan)?;
-            Ok((frame, self.1.borrow().last_single_window_captured_at))
-        }
-    }
-
-    struct AxWrap(
-        Box<dyn crate::backend::Accessibility>,
-        std::rc::Rc<std::cell::RefCell<PrivateState>>,
-    );
-
-    impl crate::backend::Accessibility for AxWrap {
-        fn supports_bound_type(&self) -> bool {
-            self.1.borrow().supports_bound_type
-        }
-        fn bind_text(
-            &mut self,
-            target: TargetBinding,
-            mapping: Mapping,
-            point: [f64; 2],
-        ) -> Result<Option<Box<dyn crate::backend::BoundText>>, String> {
-            let mut s = self.1.borrow_mut();
-            s.bind_calls.push((target, mapping, point));
-            match s.bind_results.pop_front() {
-                Some(Ok(Some(handle))) => Ok(Some(Box::new(FakeBoundText(handle)))),
-                Some(Ok(None)) | None => Ok(None),
-                Some(Err(err)) => Err(err),
-            }
-        }
-        fn tree(
-            &mut self,
-            target: TargetBinding,
-            region: [f64; 4],
-            frame: [u32; 2],
-        ) -> Result<Vec<privacy::AxNode>, String> {
-            if !self.1.borrow().ax_ok {
-                return Err("ax failed".into());
-            }
-            self.0.tree(target, region, frame)
-        }
-        fn act(
-            &mut self,
-            target: TargetBinding,
-            element: &AxElement,
-            action: &AxAction,
-        ) -> Result<&'static str, String> {
-            let out = self.0.act(target, element, action);
-            if out.is_ok() {
-                let at = Instant::now();
-                let s = self.1.borrow();
-                s.ax_posted_at.set(Some(at));
-                s.last_dispatched_at.set(Some(at));
-            }
-            out
-        }
-        fn take_posted_at(&mut self) -> Option<Instant> {
-            self.1.borrow().ax_posted_at.take()
-        }
-    }
-
-    struct InputWrap(
-        Box<dyn crate::backend::Input>,
-        std::rc::Rc<std::cell::RefCell<PrivateState>>,
-    );
-
-    impl crate::backend::Input for InputWrap {
-        fn supports_private_click(&self) -> bool {
-            self.1.borrow().supports_private_click
-        }
-        fn observe_private_frame(&mut self, target: TargetBinding, region: [f64; 4], seq: u32) {
-            let mut s = self.1.borrow_mut();
-            s.order.push(format!("observe:{seq}"));
-            s.observed.push((target, region, seq));
-        }
-        fn reset_private_frames(&mut self) {
-            self.1.borrow_mut().resets += 1;
-        }
-        fn post_native_background(
-            &mut self,
-            events: &[plan::PlannedEvent],
-            target: TargetBinding,
-        ) -> Result<&'static str, String> {
-            self.1.borrow_mut().order.push("native-window".into());
-            self.post(events, Mode::Background, Some(target))
-        }
-        fn guarded_click(
-            &mut self,
-            events: &[plan::PlannedEvent],
-            target: TargetBinding,
-            source: u32,
-            latest: u32,
-        ) -> Result<&'static str, String> {
-            let mut s = self.1.borrow_mut();
-            s.guarded.push((events.to_vec(), target, source, latest));
-            let out = s.guarded_result.clone();
-            if out.is_ok() {
-                let at = Instant::now();
-                s.input_posted_at.set(Some(at));
-                s.last_dispatched_at.set(Some(at));
-            }
-            out
-        }
-        fn name(&self) -> &'static str {
-            self.0.name()
-        }
-        fn post(
-            &mut self,
-            events: &[plan::PlannedEvent],
-            mode: Mode,
-            target: Option<TargetBinding>,
-        ) -> Result<&'static str, String> {
-            let via = self.0.post(events, mode, target)?;
-            let at = Instant::now();
-            let s = self.1.borrow();
-            s.input_posted_at.set(Some(at));
-            s.last_dispatched_at.set(Some(at));
-            Ok(s.post_via_override.unwrap_or(via))
-        }
-        fn held(&self) -> Vec<String> {
-            self.0.held()
-        }
-        fn release_all(&mut self) -> Result<Vec<String>, String> {
-            self.0.release_all()
-        }
-        fn take_posted_at(&mut self) -> Option<Instant> {
-            self.1.borrow().input_posted_at.take()
-        }
-    }
-
-    fn private_click_client(
-        handshake: bool,
-    ) -> (
-        Client<MemTransport>,
-        MemTransport,
-        FakeHandles,
-        std::rc::Rc<std::cell::RefCell<PrivateState>>,
-    ) {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        let (mut backends, handles) = fakes::backends(Some(APP));
-        handles.tree.borrow_mut().push(save(Some(0xA0)));
-        let state = Rc::new(RefCell::new(PrivateState {
-            order: Vec::new(),
-            observed: Vec::new(),
-            resets: 0,
-            guarded: Vec::new(),
-            guarded_result: Ok("pid-events"),
-            windows: backends.capture.windows(),
-            detached_ime: None,
-            frame_size: fakes::FIXTURE_SIZE,
-            bounds: backends.capture.display_bounds(1),
-            verify_ok: true,
-            grab_ok: true,
-            ax_ok: true,
-            last_single_window_captured_at: FrameCaptureTime::Unsupported,
-            input_posted_at: std::cell::Cell::new(None),
-            ax_posted_at: std::cell::Cell::new(None),
-            last_dispatched_at: std::cell::Cell::new(None),
-            supports_private_click: true,
-            supports_bound_type: false,
-            post_via_override: None,
-            bind_calls: Vec::new(),
-            bind_results: VecDeque::new(),
-        }));
-        backends.capture = Box::new(CaptureWrap(backends.capture, state.clone()));
-        backends.ax = Box::new(AxWrap(backends.ax, state.clone()));
-        backends.input = Box::new(InputWrap(backends.input, state.clone()));
-
-        let mut cfg = ClientConfig::new("stardive-windows/0.1");
-        cfg.mode = Mode::Background;
-        cfg.owner_token = Some("owner-secret".into());
-        cfg.scope = CaptureScope::Private {
-            display: 1,
-            binding: APP,
-            name: "FixtureApp".into(),
-        };
-        let (end, mut peer) = mem_pair();
-        let mut client = Client::new(cfg, end, backends);
-        if handshake {
-            let server = std::thread::spawn(move || {
-                let Some(Incoming::Text(line)) = peer.recv(Duration::from_secs(1)).unwrap() else {
-                    panic!("missing session.create");
-                };
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                let nonce = msg["data"]["owner_nonce"].as_str().unwrap();
-                let proof = owner::proof("owner-secret", owner::Role::Brain, nonce);
-                peer.send_text(encode(
-                    ev::SESSION_CREATED,
-                    Some("s1"),
-                    0.0,
-                    1,
-                    &json!({"session": "s1", "brain": "test", "owner_proof": proof}),
-                ))
-                .unwrap();
-                peer
-            });
-            client.start(Duration::from_secs(1)).unwrap();
-            peer = server.join().unwrap();
-        }
-        (client, peer, handles, state)
-    }
-
-    fn drain(peer: &mut MemTransport) -> Vec<Value> {
-        let mut out = Vec::new();
-        while let Some(msg) = peer.recv(Duration::ZERO).unwrap() {
-            if let Incoming::Text(text) = msg {
-                out.push(serde_json::from_str(&text).unwrap());
-            }
-        }
-        out
-    }
-
-    fn send_cmd(client: &mut Client<MemTransport>, peer: &mut MemTransport, cmds: Value) -> Vec<Value> {
-        peer.send_text(encode(ev::COMMANDS, Some("s1"), 1.0, 99, &json!({"cmds": cmds})))
-            .unwrap();
-        client.pump(Duration::from_millis(200)).unwrap();
-        drain(peer)
-            .into_iter()
-            .filter(|m| m["type"] == ev::COMMAND_RESULTS)
-            .flat_map(|m| m["data"]["results"].as_array().cloned().unwrap_or_default())
-            .collect()
-    }
-
-    fn pclick(id: &str, src: u32, latest: u32) -> Value {
-        json!({"cmd_id":id,"line":"click 640 400","seq":src,"frame_seq":src,"private_click_seq":latest,"mode":"background"})
-    }
-
-    #[test]
-    fn private_click_that_ages_in_transit_cannot_be_downgraded() {
-        let (mut c, mut peer, h, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        drain(&mut peer);
-        let plain = |seq| json!({"cmd_id":format!("c{seq}"),"line":"click 640 400","seq":seq,"frame_seq":seq,"mode":"background"});
-        let results = send_cmd(&mut c, &mut peer, json!([plain(1), plain(2)]));
-        assert_eq!(results[0]["error"], "stale_target");
-        assert_eq!(results[1]["ok"], true);
-        assert_eq!(h.posted.borrow().len(), 3);
-        assert!(s.borrow().guarded.is_empty());
-    }
-
-    #[test]
-    fn private_click_does_not_span_a_release_or_an_intervening_input() {
-        for boundary in ["Listening", "release_input", "press tab", "release all"] {
-            let (mut c, mut peer, _, s) = private_click_client(true);
-            c.start_seed_live("Raixis-Qwen").unwrap();
-            assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-            drain(&mut peer);
-            let resets = s.borrow().resets;
-            let mut batch = vec![];
-            match boundary {
-                "Listening" => {
-                    peer.send_text(encode(
-                        ev::LABEL_UPDATED,
-                        Some("s1"),
-                        1.0,
-                        2,
-                        &json!({"label":boundary}),
-                    ))
-                    .unwrap();
-                    c.pump(Duration::from_millis(100)).unwrap();
-                }
-                "release_input" => assert!(c.release_input().is_empty()),
-                line => batch.push(json!({"cmd_id":"change","line":line,"seq":2,"frame_seq":2,"mode":"background"})),
-            }
-            batch.push(pclick("old", 1, 2));
-            let results = send_cmd(&mut c, &mut peer, json!(batch));
-            assert_eq!(results.len(), batch.len());
-            if results.len() == 2 {
-                assert_eq!(results[0]["ok"], true, "{boundary} {results:?}");
-            }
-            assert_eq!(results.last().unwrap()["error"], "stale_target", "{boundary}");
-            assert!(s.borrow().resets > resets && s.borrow().guarded.is_empty());
-            assert!(c.capture_once().unwrap());
-            assert_eq!(
-                send_cmd(&mut c, &mut peer, json!([pclick("mixed", 2, 3)]))[0]["error"],
-                "stale_target"
-            );
-            assert!(c.capture_once().unwrap());
-            assert_eq!(
-                send_cmd(&mut c, &mut peer, json!([pclick("fresh", 3, 4)]))[0]["ok"],
-                true
-            );
-            assert_eq!(s.borrow().guarded.len(), 1);
-        }
-    }
-
-    #[test]
-    fn private_click_positive_path_observes_before_grab_and_never_replays() {
-        let (mut c, mut peer, h, s) = private_click_client(true);
-        // Frame 1 before Raixis-Qwen live starts: must not observe private frame.
-        assert!(c.capture_once().unwrap());
-        assert!(s.borrow().observed.is_empty());
-
-        let resets_before = s.borrow().resets;
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(s.borrow().resets > resets_before);
-        s.borrow_mut().order.clear();
-
-        assert!(c.capture_once().unwrap()); // seq 2
-        assert!(c.capture_once().unwrap()); // seq 3
-        drain(&mut peer);
-
-        assert_eq!(s.borrow().order, ["observe:2", "grab:1", "observe:3", "grab:2"]);
-        assert_eq!(
-            s.borrow().observed,
-            [
-                (APP, [92.0, 92.0, 816.0, 516.0], 2),
-                (APP, [92.0, 92.0, 816.0, 516.0], 3),
-            ]
-        );
-
-        // Frame 1 predates Raixis-Qwen live, so source=1..latest=3 must fail.
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("pre", 1, 3)]))[0]["error"],
-            "stale_target"
-        );
-        assert!(s.borrow().guarded.is_empty() && h.posted.borrow().is_empty());
-
-        // Valid guarded click on unbroken live frames 2 -> 3.
-        let r = send_cmd(&mut c, &mut peer, json!([pclick("ok1", 2, 3)]));
-        assert_eq!(r[0]["ok"], true, "{r:?}");
-        assert_eq!(r[0]["observed"]["via"], "pid-events");
-        assert!(h.posted.borrow().is_empty());
-        assert_eq!(s.borrow().guarded.len(), 1);
-        let (events, target, source, latest) = &s.borrow().guarded[0];
-        assert_eq!((*target, *source, *latest), (APP, 2, 3));
-        assert!(matches!(
-            events.as_slice(),
-            [
-                plan::PlannedEvent::MouseMove { .. },
-                plan::PlannedEvent::MouseDown {
-                    button: lines::Button::Left
-                },
-                plan::PlannedEvent::MouseUp {
-                    button: lines::Button::Left
-                }
-            ]
-        ));
-
-        // Once sent, the same sequence cannot replay.
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("replay", 2, 3)]))[0]["error"],
-            "stale_target"
-        );
-        assert_eq!(s.borrow().guarded.len(), 1);
-        assert!(h.posted.borrow().is_empty());
-    }
-
-    #[test]
-    fn private_click_requires_verified_handshake_and_active_raixis_qwen() {
-        // Without handshake, even Raixis-Qwen never observes or clicks.
-        let (mut c, mut peer, h, s) = private_click_client(false);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        assert!(s.borrow().observed.is_empty());
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("c1", 1, 2)]))[0]["error"],
-            "stale_target"
-        );
-        assert!(s.borrow().guarded.is_empty() && h.posted.borrow().is_empty());
-
-        // Non-Qwen routes never observe or allow private_click_seq.
-        for route in ["Raixis-Realtime", "Raixis-Live", "Seed-Realtime"] {
-            let (mut c, mut peer, h, s) = private_click_client(true);
-            c.start_seed_live(route).unwrap();
-            assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-            assert!(s.borrow().observed.is_empty(), "{route}");
-            assert_eq!(
-                send_cmd(&mut c, &mut peer, json!([pclick("c1", 1, 2)]))[0]["error"],
-                "stale_target"
-            );
-            assert!(s.borrow().guarded.is_empty() && h.posted.borrow().is_empty());
-        }
-
-        // Stopping Raixis-Qwen resets private frames and blocks further private clicks.
-        let (mut c, mut peer, _, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        let resets = s.borrow().resets;
-        c.stop_seed_live().unwrap();
-        assert!(s.borrow().resets > resets);
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("c1", 1, 2)]))[0]["error"],
-            "stale_target"
-        );
-        assert!(s.borrow().guarded.is_empty());
-
-        // Mutating owner_token after handshake invalidates private_click.
-        let (mut c, mut peer, _, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        c.cfg.owner_token = Some("other-token".into());
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("c1", 1, 2)]))[0]["error"],
-            "stale_target"
-        );
-        assert!(s.borrow().guarded.is_empty());
-    }
-
-    #[test]
-    fn private_click_resets_on_pause_restart_stop_failure_and_multi_window() {
-        // 1. Paused label resets.
-        let (mut c, mut peer, _, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        let before = s.borrow().resets;
-        peer.send_text(encode(
-            ev::LABEL_UPDATED,
-            Some("s1"),
-            1.0,
-            2,
-            &json!({"label": "Paused"}),
-        ))
-        .unwrap();
-        c.pump(Duration::from_millis(100)).unwrap();
-        assert!(s.borrow().resets > before);
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("p", 1, 2)]))[0]["error"],
-            "stale_target"
-        );
-
-        // 2. Restarting Raixis-Qwen resets prior frames.
-        let (mut c, mut peer, _, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap());
-        let before = s.borrow().resets;
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(s.borrow().resets > before);
-        assert!(c.capture_once().unwrap());
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("r", 1, 2)]))[0]["error"],
-            "stale_target"
-        );
-
-        // 3. Grab failure resets observed frame.
-        let (mut c, mut peer, _, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap());
-        s.borrow_mut().grab_ok = false;
-        let before = s.borrow().resets;
-        assert!(c.capture_once().is_err());
-        assert!(s.borrow().resets > before);
-        s.borrow_mut().grab_ok = true;
-        assert!(c.capture_once().unwrap());
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("f", 1, 2)]))[0]["error"],
-            "stale_target"
-        );
-
-        // 4. Multi-window (cross-window) resets and refuses to observe.
-        let (mut c, mut peer, _, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap());
-        s.borrow_mut().windows.push(privacy::WindowInfo {
-            owner: APP,
-            rect: [950.0, 100.0, 200.0, 200.0],
-            on_screen: true,
-        });
-        let (before, obs_before) = (s.borrow().resets, s.borrow().observed.len());
-        assert!(c.capture_once().unwrap());
-        assert!(s.borrow().resets > before && s.borrow().observed.len() == obs_before);
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("m", 1, 2)]))[0]["error"],
-            "stale_target"
-        );
-
-        // 5. Window move resets old region, then consecutive frames at new region succeed.
-        let (mut c, mut peer, _, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap());
-        s.borrow_mut().windows[0].rect = [120.0, 110.0, 800.0, 500.0];
-        let before = s.borrow().resets;
-        assert!(c.capture_once().unwrap());
-        assert!(s.borrow().resets > before);
-        assert!(c.capture_once().unwrap());
-        let r = send_cmd(&mut c, &mut peer, json!([pclick("old", 1, 3), pclick("new", 2, 3)]));
-        assert_eq!(
-            (r[0]["error"].as_str(), r[1]["ok"].as_bool()),
-            (Some("stale_target"), Some(true))
-        );
-        assert_eq!(s.borrow().guarded.len(), 1);
-    }
-
-    #[test]
-    fn private_click_rejects_bad_lines_seq_mixed_fields_and_evicted_source() {
-        let (mut c, mut peer, h, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        for _ in 0..3 {
-            assert!(c.capture_once().unwrap());
-        }
-        drain(&mut peer);
-
-        let bad_cmds = vec![
-            json!({"cmd_id":"v1","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":null,"mode":"background"}),
-            json!({"cmd_id":"v2","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":false,"mode":"background"}),
-            json!({"cmd_id":"v3","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":true,"mode":"background"}),
-            json!({"cmd_id":"v4","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":0,"mode":"background"}),
-            json!({"cmd_id":"v5","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":-1,"mode":"background"}),
-            json!({"cmd_id":"v6","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":"3","mode":"background"}),
-            json!({"cmd_id":"v7","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3.0,"mode":"background"}),
-            json!({"cmd_id":"v8","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":4294967296_u64,"mode":"background"}),
-            json!({"cmd_id":"m1","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","single_window":true}),
-            json!({"cmd_id":"m2","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","element":{"table":"t1","n":1}}),
-            json!({"cmd_id":"m3","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","target":{"x":640,"y":400,"display":1}}),
-            json!({"cmd_id":"m4","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","open_folder":{"table":"t1","n":1}}),
-            json!({"cmd_id":"m5","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","after_click":"c0"}),
-            json!({"cmd_id":"m6","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","confirm_handoff":true}),
-            json!({"cmd_id":"m7","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background","confirm_token":"cfm_test"}),
-            json!({"cmd_id":"s1","line":"click 640 400","frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"s2","line":"click 640 400","seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"s3","line":"click 640 400","seq":0,"frame_seq":0,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"s4","line":"click 640 400","seq":1,"frame_seq":2,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"s5","line":"click 640 400","seq":3,"frame_seq":3,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"s6","line":"click 640 400","seq":2,"frame_seq":2,"private_click_seq":1,"mode":"background"}),
-            json!({"cmd_id":"s7","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":2,"mode":"background"}),
-            json!({"cmd_id":"s8","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":4,"mode":"background"}),
-            json!({"cmd_id":"l1","line":"click 640 400 left","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l2","line":"click 640 400 x1","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l3","line":"click 640 400 x2","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l4","line":"click 640 400 right","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l5","line":"click 640, 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l6","line":"click 640  400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l7","line":"CLICK 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l8","line":" click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l9","line":"click 640 400 ","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l10","line":"click 640.0 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l11","line":"click 0640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l12","line":"double 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l13","line":"move 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l14","line":"wait 10000","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"l15","line":"say \"hi\"","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"d1","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3}),
-            json!({"cmd_id":"d2","line":"click 640 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"drive"}),
-            json!({"cmd_id":"b1","line":"click 2000 400","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-            json!({"cmd_id":"b2","line":"click 1 1","seq":1,"frame_seq":1,"private_click_seq":3,"mode":"background"}),
-        ];
-        let results = send_cmd(&mut c, &mut peer, json!(bad_cmds));
-        assert_eq!(results.len(), bad_cmds.len());
-        for res in &results {
-            assert_eq!(
-                (res["ok"].as_bool(), res["error"].as_str()),
-                (Some(false), Some("stale_target")),
-                "{res}"
-            );
-        }
-        assert!(s.borrow().guarded.is_empty() && h.posted.borrow().is_empty());
-
-        for _ in 0..KEEP_FRAMES {
-            assert!(c.capture_once().unwrap());
-        }
-        drain(&mut peer);
-        let latest = c.seq;
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("evicted", 1, latest)]))[0]["error"],
-            "stale_target"
-        );
-        assert!(s.borrow().guarded.is_empty());
-    }
-
-    #[test]
-    fn private_click_rechecks_layout_ax_truncation_held_stop_and_never_falls_back() {
-        // Live layout moved or display-clamped edge shift changed keep rect.
-        for (before, after) in [
-            ([100.0, 100.0, 800.0, 500.0], [105.0, 100.0, 800.0, 500.0]),
-            ([0.0, 0.0, 400.0, 300.0], [4.0, 4.0, 396.0, 296.0]),
-        ] {
-            let (mut c, mut peer, h, s) = private_click_client(true);
-            s.borrow_mut().windows[0].rect = before;
-            c.start_seed_live("Raixis-Qwen").unwrap();
-            assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-            s.borrow_mut().windows[0].rect = after;
-            assert_eq!(
-                send_cmd(&mut c, &mut peer, json!([pclick("mv", 1, 2)]))[0]["error"],
-                "stale_target"
-            );
-            assert!(s.borrow().guarded.is_empty() && h.posted.borrow().is_empty());
-        }
-
-        // AX intermediate flicker (A -> B -> A) and live AX mutation before click.
-        let (mut c, mut peer, h, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap());
-        h.tree.borrow_mut()[0].rect[0] = 610;
-        assert!(c.capture_once().unwrap());
-        h.tree.borrow_mut()[0].rect[0] = 600;
-        assert!(c.capture_once().unwrap());
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("flk", 1, 3)]))[0]["error"],
-            "stale_target"
-        );
-        assert!(s.borrow().guarded.is_empty());
-
-        let (mut c, mut peer, h, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        h.tree.borrow_mut()[0].title = Some("Delete".into());
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("ax", 1, 2)]))[0]["error"],
-            "stale_target"
-        );
-        assert!(s.borrow().guarded.is_empty());
-
-        // Truncated AX disqualifies private click both during capture and on live re-read,
-        // and SentTable tracks truncation changes even when the 150 kept rows are identical.
-        let many = |n: usize| -> Vec<privacy::AxNode> {
-            (0..n)
-                .map(|i| privacy::AxNode {
-                    rect: [(i % 20) as i64 * 10, (i / 20) as i64 * 10, 8, 8],
-                    ..save(Some(0xA0))
-                })
-                .collect()
-        };
-        let (mut c, mut peer, h, s) = private_click_client(true);
-        *h.tree.borrow_mut() = many(privacy::MAX_ELEMENTS + 1);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("t1", 1, 2)]))[0]["error"],
-            "stale_target"
-        );
-        *h.tree.borrow_mut() = many(privacy::MAX_ELEMENTS);
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap()); // seq 3, 4 non-truncated
-        assert_eq!(send_cmd(&mut c, &mut peer, json!([pclick("t2", 3, 4)]))[0]["ok"], true);
-        assert_eq!(s.borrow().guarded.len(), 1);
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap()); // seq 5, 6 non-truncated
-        *h.tree.borrow_mut() = many(privacy::MAX_ELEMENTS + 1);
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("t3", 5, 6)]))[0]["error"],
-            "stale_target"
-        );
-        assert_eq!(s.borrow().guarded.len(), 1);
-
-        // Held key, PID reuse, frame size change, verify/bounds/ax failure all reject.
-        let (mut c, mut peer, h, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        h.held
-            .borrow_mut()
-            .apply(&plan::PlannedEvent::KeyDown { key: "shift".into() });
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("held", 1, 2)]))[0]["error"],
-            "stale_target"
-        );
-        h.held.borrow_mut().clear();
-        h.alive.borrow_mut().insert(APP.pid, 999);
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("pid", 1, 2)]))[0]["error"],
-            "stale_target"
-        );
-        assert!(s.borrow().guarded.is_empty() && h.posted.borrow().is_empty());
-
-        for kind in ["size", "verify", "bounds", "ax"] {
-            let (mut c, mut peer, h, s) = private_click_client(true);
-            c.start_seed_live("Raixis-Qwen").unwrap();
-            assert!(c.capture_once().unwrap());
-            if kind == "size" {
-                s.borrow_mut().frame_size = [640, 400];
-            }
-            assert!(c.capture_once().unwrap());
-            match kind {
-                "verify" => s.borrow_mut().verify_ok = false,
-                "bounds" => s.borrow_mut().bounds = None,
-                "ax" => s.borrow_mut().ax_ok = false,
-                _ => {}
-            }
-            assert_eq!(
-                send_cmd(&mut c, &mut peer, json!([pclick(kind, 1, 2)]))[0]["error"],
-                "stale_target",
-                "{kind}"
-            );
-            assert!(s.borrow().guarded.is_empty() && h.posted.borrow().is_empty());
-        }
-
-        // Esc twice during live AX re-read stops without posting or duplicating CommandResult.
-        let (mut c, mut peer, h, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        drain(&mut peer);
-        let reads = h.ax_reads.clone();
-        let mut esc = vec![
-            safety::UserEvent {
-                kind: safety::UserEventKind::KeyDown { escape: true },
-                tag: 0,
-                t: 1.0,
-            },
-            safety::UserEvent {
-                kind: safety::UserEventKind::KeyDown { escape: true },
-                tag: 0,
-                t: 1.1,
-            },
-        ];
-        c.set_user_monitor(Box::new(move || {
-            if reads.borrow().len() >= 3 {
-                std::mem::take(&mut esc)
-            } else {
-                vec![]
-            }
-        }));
-        let plain = json!({"cmd_id":"stop2","line":"click 640 400","seq":2,"frame_seq":2,"mode":"background"});
-        peer.send_text(encode(
-            ev::COMMANDS,
-            Some("s1"),
-            1.0,
-            5,
-            &json!({"cmds":[pclick("stop1", 1, 2), plain]}),
-        ))
-        .unwrap();
-        c.pump(Duration::from_millis(200)).unwrap();
-        let wire = drain(&mut peer);
-        assert!(c.stopped() && s.borrow().guarded.is_empty() && h.posted.borrow().is_empty());
-        assert!(
-            wire.iter()
-                .any(|m| m["type"] == ev::INPUT_NACK && m["data"]["scope"] == "escape")
-        );
-        let results: Vec<Value> = wire
-            .iter()
-            .filter(|m| m["type"] == ev::COMMAND_RESULTS)
-            .flat_map(|m| m["data"]["results"].as_array().cloned().unwrap_or_default())
-            .collect();
-        assert_eq!(results.len(), 2, "{results:?}");
-
-        // Backend error never falls back to post, and ordinary click keeps using Input::post.
-        let (mut c, mut peer, h, s) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        s.borrow_mut().guarded_result = Err("off_target_window".into());
-        let r = send_cmd(&mut c, &mut peer, json!([pclick("err1", 1, 2)]));
-        assert_eq!(
-            (r[0]["ok"].as_bool(), r[0]["error"].as_str()),
-            (Some(false), Some("off_target_window"))
-        );
-        assert_eq!(
-            (
-                s.borrow().guarded.len(),
-                h.posted.borrow().len(),
-                c.refusal_hints().count()
-            ),
-            (1, 0, 1)
-        );
-        let plain = json!({"cmd_id":"plain","line":"click 640 400","seq":2,"frame_seq":2,"mode":"background"});
-        assert_eq!(send_cmd(&mut c, &mut peer, json!([plain]))[0]["ok"], true);
-        assert_eq!((s.borrow().guarded.len(), h.posted.borrow().len()), (1, 3));
-    }
-
-    fn last_frame_meta(peer: &mut MemTransport) -> Value {
-        drain(peer)
-            .into_iter()
-            .rfind(|m| m["type"] == ev::FRAME_META)
-            .expect("missing media.frame.meta")["data"]
-            .clone()
-    }
-
-    #[test]
-    fn single_window_captured_at_bounds_conservative_time_and_rejects_invalid() {
+    fn frame_captured_at_bounds_conservative_time_and_rejects_invalid() {
         let started = Instant::now();
         let grab_started = started + Duration::from_millis(200);
         let post_grab = started + Duration::from_millis(210);
 
         assert_eq!(
-            single_window_captured_at(
+            frame_captured_at(
                 started,
                 grab_started,
                 post_grab,
@@ -4223,7 +3419,7 @@ mod tests {
             0.1
         );
         assert_eq!(
-            single_window_captured_at(
+            frame_captured_at(
                 started,
                 grab_started,
                 post_grab,
@@ -4232,15 +3428,15 @@ mod tests {
             0.2
         );
         assert_eq!(
-            single_window_captured_at(started, grab_started, post_grab, FrameCaptureTime::Unsupported),
+            frame_captured_at(started, grab_started, post_grab, FrameCaptureTime::Unsupported),
             0.2
         );
         assert_eq!(
-            single_window_captured_at(started, grab_started, post_grab, FrameCaptureTime::Unavailable),
+            frame_captured_at(started, grab_started, post_grab, FrameCaptureTime::Unavailable),
             0.0
         );
         assert_eq!(
-            single_window_captured_at(
+            frame_captured_at(
                 started,
                 grab_started,
                 post_grab,
@@ -4250,7 +3446,7 @@ mod tests {
         );
         if let Some(before_session) = started.checked_sub(Duration::from_millis(50)) {
             assert_eq!(
-                single_window_captured_at(
+                frame_captured_at(
                     started,
                     grab_started,
                     post_grab,
@@ -4262,897 +3458,8 @@ mod tests {
     }
 
     #[test]
-    fn single_window_wgc_capture_time_bounds_meta_captured_and_preserves_other_modes() {
-        let (mut c, mut peer, _, s) = private_click_client(true);
-        let started = Instant::now() - Duration::from_secs(1);
-        c.started = started;
-        c.start_seed_live("Raixis-Qwen").unwrap();
-
-        let stale = started + Duration::from_millis(100);
-        s.borrow_mut().last_single_window_captured_at = FrameCaptureTime::Known(stale);
-        assert!(c.capture_once().unwrap());
-        assert_eq!(last_frame_meta(&mut peer)["captured"].as_f64().unwrap(), 0.1);
-
-        let click = json!({"cmd_id":"c1","line":"click 640 400","seq":1,"frame_seq":1,"mode":"background"});
-        let res = send_cmd(&mut c, &mut peer, json!([click]));
-        assert_eq!(res[0]["ok"], true);
-        let cmd_at = res[0]["at"].as_f64().unwrap();
-        assert!(cmd_at >= 1.0, "{cmd_at}");
-
-        // Stale frame and repeated empty-pool reuse keep the same pre-input timestamp.
-        assert!(c.capture_once().unwrap());
-        let stale_cap = last_frame_meta(&mut peer)["captured"].as_f64().unwrap();
-        assert!(c.capture_once().unwrap());
-        let reused_cap = last_frame_meta(&mut peer)["captured"].as_f64().unwrap();
-        assert_eq!((stale_cap, reused_cap), (0.1, 0.1));
-        assert!(reused_cap <= cmd_at);
-
-        // Fresh post-input frame is not falsely rejected.
-        let fresh = Instant::now();
-        s.borrow_mut().last_single_window_captured_at = FrameCaptureTime::Known(fresh);
-        assert!(c.capture_once().unwrap());
-        let fresh_cap = last_frame_meta(&mut peer)["captured"].as_f64().unwrap();
-        assert!(fresh_cap > cmd_at, "{fresh_cap} > {cmd_at}");
-
-        // Unavailable or future timestamps never masquerade as fresh frames.
-        for bad in [
-            FrameCaptureTime::Unavailable,
-            FrameCaptureTime::Known(Instant::now() + Duration::from_secs(60)),
-        ] {
-            s.borrow_mut().last_single_window_captured_at = bad;
-            assert!(c.capture_once().unwrap());
-            assert_eq!(last_frame_meta(&mut peer)["captured"].as_f64().unwrap(), 0.0);
-            assert_eq!(c.last_frame_captured_at(), None);
-        }
-
-        // Unsupported backend and multi-window plans keep the pre-grab timestamp.
-        s.borrow_mut().last_single_window_captured_at = FrameCaptureTime::Unsupported;
-        assert!(c.capture_once().unwrap());
-        assert!(last_frame_meta(&mut peer)["captured"].as_f64().unwrap() >= cmd_at);
-
-        s.borrow_mut().last_single_window_captured_at = FrameCaptureTime::Unavailable;
-        s.borrow_mut().windows.push(privacy::WindowInfo {
-            owner: APP,
-            rect: [950.0, 100.0, 200.0, 200.0],
-            on_screen: true,
-        });
-        assert!(c.capture_once().unwrap());
-        assert!(last_frame_meta(&mut peer)["captured"].as_f64().unwrap() >= cmd_at);
-
-        // Non-negotiated, non-Qwen live, and ordinary sessions keep pre-grab timestamps.
-        for (handshake, route) in [
-            (false, Some("Raixis-Qwen")),
-            (true, Some("Raixis-Realtime")),
-            (true, None),
-        ] {
-            let (mut c2, mut peer2, _, s2) = private_click_client(handshake);
-            c2.started = Instant::now() - Duration::from_secs(1);
-            if let Some(r) = route {
-                c2.start_seed_live(r).unwrap();
-            }
-            s2.borrow_mut().last_single_window_captured_at = FrameCaptureTime::Unavailable;
-            assert!(c2.capture_once().unwrap());
-            let cap2 = last_frame_meta(&mut peer2)["captured"].as_f64().unwrap();
-            assert!(cap2 >= 1.0, "handshake={handshake} route={route:?} cap={cap2}");
-        }
-    }
-
-    #[test]
-    fn command_ack_at_uses_posted_instant_within_bounds_and_falls_back() {
-        let started = Instant::now();
-        let pre_run = started + Duration::from_millis(100);
-        let validation_frame = started + Duration::from_millis(120);
-        let posted = started + Duration::from_millis(130);
-        let in_action_repaint = started + Duration::from_millis(145);
-        let post_run = started + Duration::from_millis(160);
-
-        // Validation-phase frame <= at < in-action repaint < post_run.
-        for ack in [
-            command_ack_at(started, pre_run, post_run, Some(posted), None),
-            command_ack_at(started, pre_run, post_run, None, Some(posted)),
-        ] {
-            let val_cap =
-                single_window_captured_at(started, post_run, post_run, FrameCaptureTime::Known(validation_frame));
-            let repaint_cap =
-                single_window_captured_at(started, post_run, post_run, FrameCaptureTime::Known(in_action_repaint));
-            assert_eq!(ack, 0.13);
-            assert!(val_cap <= ack && repaint_cap > ack);
-        }
-        assert_eq!(command_ack_at(started, pre_run, post_run, None, None), 0.16);
-        assert_eq!(
-            command_ack_at(
-                started,
-                pre_run,
-                post_run,
-                Some(started + Duration::from_millis(99)),
-                None
-            ),
-            0.16
-        );
-        assert_eq!(
-            command_ack_at(
-                started,
-                pre_run,
-                post_run,
-                None,
-                Some(post_run + Duration::from_millis(1))
-            ),
-            0.16
-        );
-        assert_eq!(
-            command_ack_at(started, pre_run, post_run, Some(posted), Some(posted)),
-            0.16
-        );
-    }
-
-    #[test]
-    fn command_ack_at_tracks_dispatch_instant_for_active_private_qwen_only() {
-        let (mut c, mut peer, _, s) = private_click_client(true);
-        c.started = Instant::now() - Duration::from_secs(1);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        drain(&mut peer);
-
-        // Active Raixis-Qwen: UIA act, plain post, and guarded_click report the exact posted instant.
-        for cmd in [
-            json!({"cmd_id":"ax1","line":"press #1","frame_seq":2,"mode":"background","element":{"table":"t1","n":1}}),
-            json!({"cmd_id":"post1","line":"click 640 400","seq":2,"frame_seq":2,"mode":"background"}),
-            pclick("g1", 3, 4),
-        ] {
-            if cmd["cmd_id"] == "g1" {
-                assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-                drain(&mut peer);
-            }
-            s.borrow().last_dispatched_at.set(None);
-            let res = send_cmd(&mut c, &mut peer, json!([cmd]));
-            assert_eq!(res[0]["ok"], true, "{res:?}");
-            let expected = s
-                .borrow()
-                .last_dispatched_at
-                .get()
-                .unwrap()
-                .saturating_duration_since(c.started)
-                .as_secs_f64();
-            assert_eq!(res[0]["at"].as_f64().unwrap(), expected);
-            assert!(s.borrow().input_posted_at.get().is_none() && s.borrow().ax_posted_at.get().is_none());
-        }
-
-        // Pre-existing posted_at never leaks into a noop or failed command.
-        let stale = c.started + Duration::from_millis(50);
-        s.borrow().input_posted_at.set(Some(stale));
-        let noop = send_cmd(&mut c, &mut peer, json!([{"cmd_id":"n1","line":"say \"ok\""}]));
-        assert_eq!(noop[0]["ok"], true);
-        assert!(noop[0]["at"].as_f64().unwrap() >= 1.0);
-        assert!(s.borrow().input_posted_at.get().is_none());
-
-        s.borrow_mut().guarded_result = Err("off_target_window".into());
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap());
-        drain(&mut peer);
-        s.borrow().input_posted_at.set(Some(stale));
-        let fail_seq = c.seq;
-        let failed = send_cmd(&mut c, &mut peer, json!([pclick("fail1", fail_seq - 1, fail_seq)]));
-        assert_eq!(failed[0]["ok"], false);
-        assert!(failed[0]["at"].as_f64().unwrap() >= 1.0);
-        assert!(s.borrow().input_posted_at.get().is_none());
-
-        // Non-target scopes (no handshake, non-Qwen live, ordinary session) ignore posted_at and drain it.
-        for (handshake, route) in [
-            (false, Some("Raixis-Qwen")),
-            (true, Some("Raixis-Realtime")),
-            (true, None),
-        ] {
-            let (mut c2, mut peer2, _, s2) = private_click_client(handshake);
-            c2.started = Instant::now() - Duration::from_secs(1);
-            if let Some(r) = route {
-                c2.start_seed_live(r).unwrap();
-            }
-            assert!(c2.capture_once().unwrap());
-            drain(&mut peer2);
-            let res2 = send_cmd(
-                &mut c2,
-                &mut peer2,
-                json!([{"cmd_id":"other1","line":"press #1","frame_seq":1,"mode":"background","element":{"table":"t1","n":1}}]),
-            );
-            assert_eq!(res2[0]["ok"], true);
-            let dispatched = s2
-                .borrow()
-                .last_dispatched_at
-                .get()
-                .unwrap()
-                .saturating_duration_since(c2.started)
-                .as_secs_f64();
-            assert!(res2[0]["at"].as_f64().unwrap() >= dispatched);
-            assert!(s2.borrow().ax_posted_at.get().is_none());
-        }
-    }
-
-    fn btype(id: &str, text: &str, seq: u32, after_click: &str) -> Value {
-        json!({"cmd_id":id,"line":format!("type \"{text}\""),"mode":"background","seq":seq,"frame_seq":seq,"after_click":after_click})
-    }
-
-    fn bare_type(id: &str, text: &str, seq: u32) -> Value {
-        json!({"cmd_id":id,"line":format!("type \"{text}\""),"mode":"background","seq":seq,"frame_seq":seq})
-    }
-
-    fn plain_click(id: &str, seq: u32) -> Value {
-        json!({"cmd_id":id,"line":"click 640 400","seq":seq,"frame_seq":seq,"mode":"background"})
-    }
-
-    fn posted_unicode(h: &FakeHandles) -> usize {
-        h.posted
-            .borrow()
-            .iter()
-            .filter(|(_, e)| matches!(e, plan::PlannedEvent::Unicode { .. }))
-            .count()
-    }
-
-    fn bound_type_client() -> (
-        Client<MemTransport>,
-        MemTransport,
-        FakeHandles,
-        std::rc::Rc<std::cell::RefCell<PrivateState>>,
-    ) {
-        let (mut c, mut peer, h, s) = private_click_client(true);
-        s.borrow_mut().supports_bound_type = true;
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap());
-        drain(&mut peer);
-        (c, peer, h, s)
-    }
-
-    fn bind_at_seq1() -> (
-        Client<MemTransport>,
-        MemTransport,
-        FakeHandles,
-        std::rc::Rc<std::cell::RefCell<PrivateState>>,
-        FakeBoundHandle,
-    ) {
-        let (mut c, mut peer, h, s) = bound_type_client();
-        let handle = FakeBoundHandle::new([100, 100, 2, 20]);
-        s.borrow_mut().bind_results.push_back(Ok(Some(handle.clone())));
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([plain_click("c1", 1)]))[0]["observed"]["text_target"],
-            "bound"
-        );
-        drain(&mut peer);
-        (c, peer, h, s, handle)
-    }
-
-    #[test]
-    fn bound_capture_uses_the_same_window_filter_for_frames_and_click_rechecks() {
-        let (mut c, mut peer, _, s) = bound_type_client();
-        let bounds = s.borrow().bounds.unwrap();
-        let before = c.capture_plan(bounds).unwrap();
-        s.borrow_mut().detached_ime = Some(privacy::WindowInfo {
-            owner: APP,
-            rect: [950.0, 620.0, 160.0, 40.0],
-            on_screen: true,
-        });
-        assert_eq!(c.capture_plan(bounds).unwrap(), before);
-        assert!(c.capture_once().unwrap());
-        assert_eq!(s.borrow().observed.len(), 2);
-        let result = send_cmd(&mut c, &mut peer, json!([plain_click("live", 2)]));
-        assert_eq!(result[0]["ok"], true);
-        assert_eq!(s.borrow().bind_calls.len(), 1);
-        c.stop_seed_live().unwrap();
-        assert_eq!(c.capture_plan(bounds).unwrap().windows, Some(2));
-        c.start_seed_live("Raixis-Realtime").unwrap();
-        assert_eq!(c.capture_plan(bounds).unwrap().windows, Some(2));
-    }
-
-    #[test]
-    fn bound_live_input_keeps_current_frame_clicks_on_the_native_window() {
-        let (mut c, mut peer, h, s) = bound_type_client();
-        s.borrow_mut().order.clear();
-        let result = send_cmd(&mut c, &mut peer, json!([plain_click("live", 1)]));
-        assert_eq!(result[0]["ok"], true);
-        assert_eq!(s.borrow().order, ["native-window"]);
-        assert_eq!(s.borrow().bind_calls.len(), 1);
-        assert_eq!(h.posted.borrow().len(), 3);
-
-        c.stop_seed_live().unwrap();
-        drain(&mut peer);
-        s.borrow_mut().order.clear();
-        s.borrow_mut().post_via_override = Some("hid-events");
-        let other = send_cmd(&mut c, &mut peer, json!([plain_click("ordinary", 1)]));
-        assert_eq!(other[0]["observed"]["via"], "hid-events");
-        assert!(s.borrow().order.is_empty());
-        assert_eq!(s.borrow().bind_calls.len(), 1);
-    }
-
-    #[test]
-    fn bound_type_negotiation_and_positive_wire_at_paths() {
-        let check_cap = |mutator: &dyn Fn(&mut ClientConfig, &mut PrivateState), want: bool| {
-            let (mut c, mut peer, _, s) = private_click_client(false);
-            s.borrow_mut().supports_bound_type = true;
-            mutator(&mut c.cfg, &mut s.borrow_mut());
-            let tok = c.cfg.owner_token.clone();
-            let server = std::thread::spawn(move || {
-                let Some(Incoming::Text(line)) = peer.recv(Duration::from_secs(1)).unwrap() else {
-                    panic!("missing session.create");
-                };
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                let mut created = json!({"session": "s1", "brain": "test"});
-                if let (Some(t), Some(n)) = (tok.as_deref(), msg["data"]["owner_nonce"].as_str()) {
-                    created["owner_proof"] = json!(owner::proof(t, owner::Role::Brain, n));
-                }
-                peer.send_text(encode(ev::SESSION_CREATED, Some("s1"), 0.0, 1, &created))
-                    .unwrap();
-                msg["data"].clone()
-            });
-            c.start(Duration::from_secs(1)).unwrap();
-            let create = server.join().unwrap();
-            let caps = create["capabilities"].as_array().unwrap();
-            assert_eq!(caps.contains(&json!("input.bound_type")), want);
-            if want {
-                assert!(caps.contains(&json!("input.private_click")) && create.get("capture") == Some(&json!("app")));
-            }
-        };
-        check_cap(&|_, _| {}, true);
-        check_cap(&|_, s| s.supports_bound_type = false, false);
-        check_cap(&|_, s| s.supports_private_click = false, false);
-        check_cap(&|c, _| c.platform = Some("linux".into()), false);
-        check_cap(&|c, _| c.owner_token = None, false);
-        check_cap(&|c, _| c.owner_token = Some(" ".into()), false);
-        check_cap(&|c, _| c.scope = CaptureScope::FullScreen { display: 1 }, false);
-        check_cap(&|c, _| c.mode = Mode::Drive, false);
-
-        // Unverified handshake or non-Qwen route never binds and refuses after_click.
-        for (handshake, route) in [
-            (false, Some("Raixis-Qwen")),
-            (true, None),
-            (true, Some("Raixis-Realtime")),
-        ] {
-            let (mut c, mut peer, h, s) = private_click_client(handshake);
-            s.borrow_mut().supports_bound_type = true;
-            if let Some(r) = route {
-                c.start_seed_live(r).unwrap();
-            }
-            assert!(c.capture_once().unwrap());
-            s.borrow_mut()
-                .bind_results
-                .push_back(Ok(Some(FakeBoundHandle::new([130, 62, 2, 24]))));
-            assert_eq!(
-                send_cmd(&mut c, &mut peer, json!([plain_click("c1", 1)]))[0]["observed"],
-                json!({"via": "pid-events"})
-            );
-            assert!(s.borrow().bind_calls.is_empty());
-            assert!(c.capture_once().unwrap());
-            assert_eq!(
-                send_cmd(&mut c, &mut peer, json!([btype("t1", "hi", 2, "c1")]))[0]["error"],
-                "focus_unverified"
-            );
-            assert_eq!(h.posted.borrow().len(), 3);
-        }
-
-        // Positive plain click -> multi-frame chain -> latest-seq after_click + wire CommandResult.at proof.
-        let (mut c, mut peer, h, s) = private_click_client(true);
-        s.borrow_mut().supports_bound_type = true;
-        let started = Instant::now() - Duration::from_secs(1);
-        c.started = started;
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap()); // seq 1, 2
-        drain(&mut peer);
-
-        let h1 = FakeBoundHandle::new([130, 62, 2, 24]);
-        s.borrow_mut().bind_results.push_back(Ok(Some(h1.clone())));
-        let r = send_cmd(&mut c, &mut peer, json!([plain_click("c_plain", 2)]));
-        assert_eq!(
-            r[0]["observed"],
-            json!({"via": "pid-events", "text_target": "bound", "text_caret": [130, 62, 2, 24]})
-        );
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap()); // seq 3, 4
-        assert_eq!(h1.valid_calls.get(), 2);
-        drain(&mut peer);
-
-        let posted_before = h.posted.borrow().len();
-        peer.send_text(encode(
-            ev::COMMANDS,
-            Some("s1"),
-            1.0,
-            101,
-            &json!({"cmds": [btype("t1", "hello", 4, "c_plain")]}),
-        ))
-        .unwrap();
-        c.pump(Duration::from_millis(200)).unwrap();
-        let pkt = drain(&mut peer)
-            .into_iter()
-            .find(|m| m["type"] == ev::COMMAND_RESULTS)
-            .expect("missing computer.command.results");
-        let res = &pkt["data"]["results"][0];
-        assert_eq!(
-            (res["ok"].as_bool(), res["at"].as_f64()),
-            (
-                Some(true),
-                Some(h1.insert_at.get().unwrap().duration_since(started).as_secs_f64())
-            ),
-            "{pkt}"
-        );
-        assert_eq!(
-            res["observed"],
-            json!({"via": "ax-value", "ax_result": "insertion_verified"})
-        );
-        assert!(c.now() >= 1.0 && *h1.inserted.borrow() == ["hello"] && h1.dropped.get());
-        assert_eq!(h.posted.borrow().len(), posted_before);
-        // Replay and bare type after consumed after_click both fail without bare keys.
-        let r = send_cmd(
-            &mut c,
-            &mut peer,
-            json!([btype("dup", "x", 4, "c_plain"), bare_type("after_ok", "x", 4)]),
-        );
-        assert_eq!(
-            (r[0]["error"].as_str(), r[1]["error"].as_str()),
-            (Some("focus_unverified"), Some("focus_unverified"))
-        );
-        assert_eq!((h.posted.borrow().len(), posted_unicode(&h)), (posted_before, 0));
-
-        // Guarded click binds without click's own invalidation killing it.
-        assert!(c.capture_once().unwrap() && c.capture_once().unwrap()); // seq 5, 6
-        let h2 = FakeBoundHandle::new([10, 20, 4, 128]);
-        s.borrow_mut().bind_results.push_back(Ok(Some(h2.clone())));
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([pclick("c_guard", 5, 6)]))[0]["observed"],
-            json!({"via": "pid-events", "text_target": "bound", "text_caret": [10, 20, 4, 128]})
-        );
-        assert!(!h2.dropped.get() && c.capture_once().unwrap()); // seq 7
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([btype("t2", "world", 7, "c_guard")]))[0]["observed"],
-            json!({"via": "ax-value", "ax_result": "insertion_verified"})
-        );
-        assert!(*h2.inserted.borrow() == ["world"] && h.posted.borrow().len() == posted_before);
-
-        // Trusted Ok(None) clears Lost back to bare type; Err / bad carets enter Lost from unbound;
-        // non-canonical left clicks and non-left/double/hid/held/multi-window clicks skip bind_text
-        // while keeping ordinary click semantics and never clearing Lost.
-        assert!(c.capture_once().unwrap()); // seq 8
-        let confirm_non_text = |c: &mut Client<MemTransport>, peer: &mut MemTransport, id: &str| {
-            s.borrow_mut().bind_results.push_back(Ok(None));
-            assert_eq!(
-                send_cmd(c, peer, json!([plain_click(id, 8)]))[0]["observed"],
-                json!({"via": "pid-events"})
-            );
-            assert_eq!(send_cmd(c, peer, json!([bare_type("ok", "ok", 8)]))[0]["ok"], true);
-        };
-        confirm_non_text(&mut c, &mut peer, "c_none");
-        let mut unicode = posted_unicode(&h);
-        assert_eq!(unicode, 1);
-
-        s.borrow_mut().bind_results.push_back(Err("secure_field".into()));
-        let r = send_cmd(
-            &mut c,
-            &mut peer,
-            json!([plain_click("c_err", 8), bare_type("bs", "x", 8)]),
-        );
-        assert_eq!(
-            (r[0]["error"].as_str(), r[1]["error"].as_str()),
-            (Some("secure_field"), Some("focus_unverified"))
-        );
-        confirm_non_text(&mut c, &mut peer, "c_none2");
-        unicode += 1;
-        assert_eq!(posted_unicode(&h), unicode);
-        for bad in [
-            [10, 20, 0, 20],
-            [10, 20, 5, 20],
-            [10, 20, 2, 0],
-            [10, 20, 2, 129],
-            [1279, 20, 2, 20],
-        ] {
-            s.borrow_mut()
-                .bind_results
-                .push_back(Ok(Some(FakeBoundHandle::new(bad))));
-            let r = send_cmd(
-                &mut c,
-                &mut peer,
-                json!([plain_click("bad_c", 8), bare_type("bc", "x", 8)]),
-            );
-            assert_eq!(
-                (r[0]["error"].as_str(), r[1]["error"].as_str()),
-                (Some("focus_unverified"), Some("focus_unverified")),
-                "{bad:?}"
-            );
-        }
-        let calls = s.borrow().bind_calls.len();
-        for variant in [
-            "click 640 400 left",
-            "click 640 400 x1",
-            "click 640  400",
-            "CLICK 640 400",
-            " click 640 400",
-            "click 640 400 ",
-            "click 640, 400",
-            "click 640.0 400",
-            "click 0640 400",
-            "click 640 400 right",
-            "double 640 400",
-        ] {
-            let posted = h.posted.borrow().len();
-            s.borrow_mut()
-                .bind_results
-                .push_back(Ok(Some(FakeBoundHandle::new([100, 100, 2, 20]))));
-            let res = send_cmd(
-                &mut c,
-                &mut peer,
-                json!([{"cmd_id":"nc","line":variant,"seq":8,"frame_seq":8,"mode":"background"}]),
-            );
-            assert_eq!(res[0]["observed"], json!({"via": "pid-events"}), "{variant}");
-            assert!(h.posted.borrow().len() > posted, "{variant}");
-            s.borrow_mut().bind_results.clear();
-        }
-        s.borrow_mut().post_via_override = Some("hid-events");
-        send_cmd(&mut c, &mut peer, json!([plain_click("hid", 8)]));
-        s.borrow_mut().post_via_override = None;
-        h.held
-            .borrow_mut()
-            .apply(&plan::PlannedEvent::KeyDown { key: "shift".into() });
-        send_cmd(&mut c, &mut peer, json!([plain_click("held", 8)]));
-        h.held.borrow_mut().clear();
-        s.borrow_mut().windows.push(privacy::WindowInfo {
-            owner: APP,
-            rect: [950.0, 100.0, 200.0, 200.0],
-            on_screen: true,
-        });
-        send_cmd(&mut c, &mut peer, json!([plain_click("mw", 8)]));
-        assert_eq!(s.borrow().bind_calls.len(), calls);
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([bare_type("still_lost", "x", 8)]))[0]["error"],
-            "focus_unverified"
-        );
-        assert_eq!(posted_unicode(&h), unicode);
-    }
-
-    #[test]
-    fn bound_type_refuses_bad_after_click_null_omitted_stale_and_insert_errors() {
-        let bound_at_2 = || {
-            let (mut c, mut peer, h, s, handle) = bind_at_seq1();
-            assert!(c.capture_once().unwrap()); // seq 2
-            drain(&mut peer);
-            (c, peer, h, s, handle)
-        };
-
-        let bad_cases = [
-            json!({"cmd_id":"omit","line":"type \"bare\"","mode":"background","seq":2,"frame_seq":2}),
-            json!({"cmd_id":"null","line":"type \"bare\"","mode":"background","seq":2,"frame_seq":2,"after_click":null}),
-            json!({"cmd_id":"empty","line":"type \"x\"","mode":"background","seq":2,"frame_seq":2,"after_click":""}),
-            json!({"cmd_id":"wrong","line":"type \"x\"","mode":"background","seq":2,"frame_seq":2,"after_click":"c2"}),
-            json!({"cmd_id":"ax","line":"type \"x\"","mode":"background","seq":2,"frame_seq":2,"after_click":"c1","ax_only":true}),
-            json!({"cmd_id":"img","line":"type \"x\"","mode":"background","seq":2,"frame_seq":2,"after_click":"c1","image":{"png":""}}),
-            json!({"cmd_id":"tgt","line":"type \"x\"","mode":"background","seq":2,"frame_seq":2,"after_click":"c1","target":null}),
-            json!({"cmd_id":"nofs","line":"type \"x\"","mode":"background","seq":2,"after_click":"c1"}),
-            json!({"cmd_id":"noseq","line":"type \"x\"","mode":"background","frame_seq":2,"after_click":"c1"}),
-            json!({"cmd_id":"drv","line":"type \"x\"","mode":"drive","seq":2,"frame_seq":2,"after_click":"c1"}),
-            json!({"cmd_id":"s1","line":"type \"x\"","mode":"background","seq":1,"frame_seq":1,"after_click":"c1"}),
-            json!({"cmd_id":"sdiff","line":"type \"x\"","mode":"background","seq":1,"frame_seq":2,"after_click":"c1"}),
-            json!({"cmd_id":"sfut","line":"type \"x\"","mode":"background","seq":3,"frame_seq":3,"after_click":"c1"}),
-            json!({"cmd_id":"clk","line":"click 640 400","mode":"background","seq":2,"frame_seq":2,"after_click":"c1"}),
-            json!({"cmd_id":"prs","line":"press return","mode":"background","seq":2,"frame_seq":2,"after_click":"c1"}),
-            json!({"cmd_id":"el","line":"type #1 \"x\"","mode":"background","seq":2,"frame_seq":2,"after_click":"c1"}),
-            json!({"cmd_id":"wt","line":"wait 10000","mode":"background","seq":2,"frame_seq":2,"after_click":"c1"}),
-            json!({"cmd_id":"say","line":"say \"hi\"","mode":"background","seq":2,"frame_seq":2,"after_click":"c1"}),
-        ];
-        for bad in bad_cases {
-            let (mut c, mut peer, h, _, handle) = bound_at_2();
-            let before = h.posted.borrow().len();
-            peer.send_text(encode(
-                ev::COMMANDS,
-                Some("s1"),
-                1.0,
-                99,
-                &json!({"frame_seq": 2, "cmds": [bad.clone()]}),
-            ))
-            .unwrap();
-            c.pump(Duration::from_millis(200)).unwrap();
-            let r: Vec<Value> = drain(&mut peer)
-                .into_iter()
-                .filter(|m| m["type"] == ev::COMMAND_RESULTS)
-                .flat_map(|m| m["data"]["results"].as_array().cloned().unwrap_or_default())
-                .collect();
-            assert_eq!(r[0]["error"], "focus_unverified", "{bad}");
-            assert!(handle.inserted.borrow().is_empty() && handle.dropped.get(), "{bad}");
-            assert_eq!(h.posted.borrow().len(), before, "{bad}");
-        }
-
-        // Unbound explicit null cannot bypass, while unbound bare type keeps the original channel.
-        let (mut c, mut peer, h, _) = bound_type_client();
-        let r = send_cmd(
-            &mut c,
-            &mut peer,
-            json!([
-                {"cmd_id":"n","line":"type \"x\"","mode":"background","seq":1,"frame_seq":1,"after_click":null},
-                bare_type("u1", "ok", 1),
-            ]),
-        );
-        assert_eq!(
-            (r[0]["error"].as_str(), r[1]["ok"].as_bool(), posted_unicode(&h)),
-            (Some("focus_unverified"), Some(true), 1)
-        );
-
-        // Cross-frame contract: client at seq 7 on unbroken chain 2..=7 (same table) rejects old seq 2..7.
-        for old_seq in 2..7 {
-            let (mut c, mut peer, h, _, handle) = bind_at_seq1();
-            for _ in 2..=7 {
-                assert!(c.capture_once().unwrap());
-            }
-            drain(&mut peer);
-            let r = send_cmd(
-                &mut c,
-                &mut peer,
-                json!([btype("old", "x", old_seq, "c1"), bare_type("bare", "x", 7)]),
-            );
-            assert_eq!(
-                (r[0]["error"].as_str(), r[1]["error"].as_str(), posted_unicode(&h)),
-                (Some("focus_unverified"), Some("focus_unverified"), 0),
-                "old_seq={old_seq}"
-            );
-            assert!(handle.inserted.borrow().is_empty() && handle.dropped.get());
-        }
-
-        // Evicted seq fails; insert() Err keeps Lost and never falls back to bare keys.
-        let (mut c, mut peer, h, _, handle) = bound_at_2();
-        for _ in 0..KEEP_FRAMES {
-            assert!(c.capture_once().unwrap());
-        }
-        let before = h.posted.borrow().len();
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([btype("ev", "x", 2, "c1")]))[0]["error"],
-            "focus_unverified"
-        );
-        assert!(handle.dropped.get() && h.posted.borrow().len() == before);
-
-        let (mut c, mut peer, h, s) = bound_type_client();
-        let mut handle = FakeBoundHandle::new([100, 100, 2, 20]);
-        handle.insert_error = Some("insertion_unverified".into());
-        s.borrow_mut().bind_results.push_back(Ok(Some(handle.clone())));
-        send_cmd(&mut c, &mut peer, json!([plain_click("c1", 1)]));
-        assert!(c.capture_once().unwrap());
-        let before = h.posted.borrow().len();
-        let r = send_cmd(
-            &mut c,
-            &mut peer,
-            json!([btype("ie", "x", 2, "c1"), bare_type("after_ie", "x", 2)]),
-        );
-        assert_eq!(
-            (r[0]["error"].as_str(), r[1]["error"].as_str()),
-            (Some("insertion_unverified"), Some("focus_unverified"))
-        );
-        assert!(handle.dropped.get() && h.posted.borrow().len() == before && posted_unicode(&h) == 0);
-    }
-
-    #[test]
-    fn bound_type_invalidates_on_valid_false_chain_break_inputs_interrupt_and_mode_change() {
-        // valid() == false drops immediately and blocks both after_click and bare type.
-        let (mut c, mut peer, h, _, handle) = bind_at_seq1();
-        handle.valid.set(false);
-        assert!(c.capture_once().unwrap() && handle.dropped.get() && handle.valid_calls.get() == 1);
-        let before = h.posted.borrow().len();
-        let r = send_cmd(
-            &mut c,
-            &mut peer,
-            json!([btype("t1", "x", 2, "c1"), bare_type("t2", "bare", 2)]),
-        );
-        assert_eq!(
-            (r[0]["error"].as_str(), r[1]["error"].as_str()),
-            (Some("focus_unverified"), Some("focus_unverified"))
-        );
-        assert_eq!((h.posted.borrow().len(), posted_unicode(&h)), (before, 0));
-
-        // Command-driven invalidations reuse one client by re-binding after each step.
-        let (mut c, mut peer, h, s) = bound_type_client();
-        for (cmd, want_err) in [
-            (
-                json!({"cmd_id":"p","line":"press tab","mode":"background","seq":2,"frame_seq":2}),
-                None,
-            ),
-            (
-                json!({"cmd_id":"r","line":"release all","mode":"background","seq":2,"frame_seq":2}),
-                None,
-            ),
-            (
-                json!({"cmd_id":"o","line":"open \"OtherApp\"","mode":"background","seq":2,"frame_seq":2}),
-                Some("off_target_app"),
-            ),
-            (
-                json!({"cmd_id":"p9","line":"press #999","mode":"background","frame_seq":2,"element":{"table":"t1","n":999}}),
-                Some("stale_target"),
-            ),
-            (
-                json!({"cmd_id":"mv","line":"move 640 400","mode":"background"}),
-                Some("no_frame_mapping"),
-            ),
-            (pclick("pc_early", 1, 99), Some("stale_target")),
-        ] {
-            let click_seq = c.seq;
-            let handle = FakeBoundHandle::new([100, 100, 2, 20]);
-            s.borrow_mut().bind_results.push_back(Ok(Some(handle.clone())));
-            assert_eq!(
-                send_cmd(&mut c, &mut peer, json!([plain_click("c1", click_seq)]))[0]["observed"]["text_target"],
-                "bound"
-            );
-            assert!(c.capture_once().unwrap());
-            let seq = c.seq;
-            let mut cmd = cmd;
-            if cmd.get("seq").is_some() && cmd.get("private_click_seq").is_none() {
-                cmd["seq"] = json!(seq);
-            }
-            if cmd.get("frame_seq").is_some() && cmd.get("private_click_seq").is_none() {
-                cmd["frame_seq"] = json!(seq);
-            }
-            let r = send_cmd(
-                &mut c,
-                &mut peer,
-                json!([cmd.clone(), btype("t1", "x", seq, "c1"), bare_type("b1", "x", seq)]),
-            );
-            assert_eq!(
-                (
-                    r[0]["error"].as_str(),
-                    r[1]["error"].as_str(),
-                    r[2]["error"].as_str(),
-                    posted_unicode(&h)
-                ),
-                (want_err, Some("focus_unverified"), Some("focus_unverified"), 0),
-                "{cmd}"
-            );
-            assert!(handle.inserted.borrow().is_empty() && handle.dropped.get(), "{cmd}");
-        }
-
-        // State/environment invalidations keep Lost (0 Unicode) while mode exits restore bare type.
-        for kind in [
-            "ax_break",
-            "Paused",
-            "Listening",
-            "release_input",
-            "private_click_late_fail",
-            "private_click_post_fail",
-            "stop_live",
-            "restart_live",
-            "switch_route",
-            "held",
-            "move_window",
-            "multi_window",
-            "pid_reuse",
-        ] {
-            let (mut c, mut peer, h, s, handle) = bind_at_seq1();
-            assert!(c.capture_once().unwrap()); // seq 2
-            match kind {
-                "ax_break" => {
-                    h.tree.borrow_mut()[0].rect[0] = 610;
-                    assert!(c.capture_once().unwrap());
-                }
-                "Paused" | "Listening" => {
-                    peer.send_text(encode(ev::LABEL_UPDATED, Some("s1"), 1.0, 2, &json!({"label": kind})))
-                        .unwrap();
-                    c.pump(Duration::from_millis(100)).unwrap();
-                }
-                "release_input" => assert!(c.release_input().is_empty()),
-                "private_click_late_fail" => {
-                    assert!(c.capture_once().unwrap()); // seq 3
-                    s.borrow_mut().windows[0].rect = [120.0, 110.0, 800.0, 500.0];
-                    assert_eq!(
-                        send_cmd(&mut c, &mut peer, json!([pclick("pc2", 2, 3)]))[0]["error"],
-                        "stale_target"
-                    );
-                }
-                "private_click_post_fail" => {
-                    assert!(c.capture_once().unwrap()); // seq 3
-                    s.borrow_mut().guarded_result = Err("off_target_window".into());
-                    assert_eq!(
-                        send_cmd(&mut c, &mut peer, json!([pclick("pc3", 2, 3)]))[0]["error"],
-                        "off_target_window"
-                    );
-                }
-                "stop_live" => c.stop_seed_live().unwrap(),
-                "restart_live" => c.start_seed_live("Raixis-Qwen").unwrap(),
-                "switch_route" => c.start_seed_live("Raixis-Realtime").unwrap(),
-                "held" => h
-                    .held
-                    .borrow_mut()
-                    .apply(&plan::PlannedEvent::KeyDown { key: "shift".into() }),
-                "move_window" => {
-                    s.borrow_mut().windows[0].rect = [120.0, 110.0, 800.0, 500.0];
-                    assert!(c.capture_once().unwrap());
-                }
-                "multi_window" => {
-                    s.borrow_mut().windows.push(privacy::WindowInfo {
-                        owner: APP,
-                        rect: [950.0, 100.0, 200.0, 200.0],
-                        on_screen: true,
-                    });
-                    assert!(c.capture_once().unwrap());
-                }
-                "pid_reuse" => {
-                    h.alive.borrow_mut().insert(APP.pid, 999);
-                }
-                _ => unreachable!(),
-            }
-            let after_ev = h.posted.borrow().len();
-            let seq = c.seq;
-            let r = send_cmd(
-                &mut c,
-                &mut peer,
-                json!([btype("t1", "x", seq, "c1"), bare_type("b1", "x", seq)]),
-            );
-            assert_eq!(r[0]["error"], "focus_unverified", "{kind}");
-            assert!(handle.inserted.borrow().is_empty() && handle.dropped.get(), "{kind}");
-            if matches!(kind, "stop_live" | "restart_live" | "switch_route") {
-                assert_eq!((r[1]["ok"].as_bool(), posted_unicode(&h)), (Some(true), 1), "{kind}");
-            } else {
-                assert_eq!(
-                    (r[1]["error"].as_str(), h.posted.borrow().len(), posted_unicode(&h)),
-                    (Some("focus_unverified"), after_ev, 0),
-                    "{kind}"
-                );
-            }
-        }
-
-        // Esc twice during live AX re-read stops without insert or bare keys.
-        let (mut c, mut peer, h, _, handle) = bind_at_seq1();
-        assert!(c.capture_once().unwrap());
-        drain(&mut peer);
-        let reads_before = h.ax_reads.borrow().len();
-        let reads = h.ax_reads.clone();
-        let mut esc = vec![
-            safety::UserEvent {
-                kind: safety::UserEventKind::KeyDown { escape: true },
-                tag: 0,
-                t: 1.0,
-            },
-            safety::UserEvent {
-                kind: safety::UserEventKind::KeyDown { escape: true },
-                tag: 0,
-                t: 1.1,
-            },
-        ];
-        c.set_user_monitor(Box::new(move || {
-            if reads.borrow().len() > reads_before {
-                std::mem::take(&mut esc)
-            } else {
-                vec![]
-            }
-        }));
-        let before = h.posted.borrow().len();
-        peer.send_text(encode(
-            ev::COMMANDS,
-            Some("s1"),
-            1.0,
-            7,
-            &json!({"cmds": [btype("s", "x", 2, "c1")]}),
-        ))
-        .unwrap();
-        c.pump(Duration::from_millis(200)).unwrap();
-        let wire = drain(&mut peer);
-        assert!(
-            c.stopped()
-                && handle.inserted.borrow().is_empty()
-                && handle.dropped.get()
-                && h.posted.borrow().len() == before
-        );
-        assert!(
-            wire.iter()
-                .any(|m| m["type"] == ev::INPUT_NACK && m["data"]["scope"] == "escape")
-        );
-
-        // Mode switch cancels binding while preserving Drive mode.
-        let (mut c, mut peer, h, _, handle) = bind_at_seq1();
-        assert!(c.capture_once().unwrap());
-        c.cfg.mode = Mode::Drive;
-        assert_eq!(
-            send_cmd(&mut c, &mut peer, json!([btype("t1", "x", 2, "c1")]))[0]["error"],
-            "focus_unverified"
-        );
-        assert!(handle.dropped.get());
-        assert_eq!(
-            send_cmd(
-                &mut c,
-                &mut peer,
-                json!([{"cmd_id":"d","line":"type \"ok\"","mode":"drive","seq":2,"frame_seq":2}])
-            )[0]["ok"],
-            true
-        );
-        assert!(h.posted.borrow().iter().any(|(m, _)| *m == Mode::Drive));
-    }
-
-    #[test]
     fn send_text_with_live_provider_attaches_field_only_when_present() {
-        let (mut c, mut peer, _, _) = private_click_client(true);
+        let (mut c, mut peer, _) = single_screen();
         drain(&mut peer);
 
         c.send_text("plain command").unwrap();
@@ -5178,81 +3485,6 @@ mod tests {
         assert!(frames[2]["data"].get("live_provider").is_none());
     }
 
-    #[test]
-    fn single_window_rejects_confirm_handoff_and_confirm_token() {
-        struct GuardedArrowInput(Box<dyn crate::backend::Input>, std::rc::Rc<std::cell::Cell<usize>>);
-        impl crate::backend::Input for GuardedArrowInput {
-            fn supports_guarded_keys(&self) -> bool {
-                true
-            }
-            fn guarded_arrow(
-                &mut self,
-                _events: &[plan::PlannedEvent],
-                _target: TargetBinding,
-            ) -> Result<&'static str, String> {
-                self.1.set(self.1.get() + 1);
-                Ok("guarded-arrow")
-            }
-            fn name(&self) -> &'static str {
-                self.0.name()
-            }
-            fn post(
-                &mut self,
-                events: &[plan::PlannedEvent],
-                mode: Mode,
-                target: Option<TargetBinding>,
-            ) -> Result<&'static str, String> {
-                self.0.post(events, mode, target)
-            }
-            fn held(&self) -> Vec<String> {
-                self.0.held()
-            }
-            fn release_all(&mut self) -> Result<Vec<String>, String> {
-                self.0.release_all()
-            }
-        }
-
-        let (mut backends, handles) = fakes::backends(Some(APP));
-        handles.tree.borrow_mut().push(save(Some(0xA0)));
-        let arrows = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        backends.input = Box::new(GuardedArrowInput(backends.input, arrows.clone()));
-        let mut cfg = ClientConfig::new("stardive-windows/0.1");
-        cfg.mode = Mode::Background;
-        cfg.scope = CaptureScope::Private {
-            display: 1,
-            binding: APP,
-            name: "FixtureApp".into(),
-        };
-        let (end, mut peer) = mem_pair();
-        let mut c = Client::new(cfg, end, backends);
-        assert!(c.capture_once().unwrap());
-        drain(&mut peer);
-
-        // Positive control: plain single_window arrow succeeds
-        let ok = send_cmd(
-            &mut c,
-            &mut peer,
-            json!([{"cmd_id":"sw_ok","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true}]),
-        );
-        assert_eq!(ok[0]["ok"], true);
-        assert_eq!(arrows.get(), 1);
-
-        // With confirm_handoff or confirm_token, single_window must reject with stale_target and post 0 events
-        let bad = send_cmd(
-            &mut c,
-            &mut peer,
-            json!([
-                {"cmd_id":"sw_h","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true,"confirm_handoff":true},
-                {"cmd_id":"sw_t","line":"press left","seq":1,"frame_seq":1,"mode":"background","single_window":true,"confirm_token":"cfm_test"}
-            ]),
-        );
-        assert_eq!(bad[0]["ok"], false);
-        assert_eq!(bad[0]["error"], "stale_target");
-        assert_eq!(bad[1]["ok"], false);
-        assert_eq!(bad[1]["error"], "stale_target");
-        assert_eq!(arrows.get(), 1);
-    }
-
     type RecordedChunks = Arc<std::sync::Mutex<Vec<(u32, Vec<u8>)>>>;
 
     struct RecordingVoice {
@@ -5271,7 +3503,7 @@ mod tests {
 
     #[test]
     fn session_declares_live_and_voice_out_and_handles_binary_audio_and_memory_set() {
-        let (backends, _) = fakes::backends(None);
+        let (backends, _) = fakes::backends();
         let (client_t, mut peer) = mem_pair();
         let mut cfg = ClientConfig::new("stardive-windows/0.2");
         assert!(
@@ -5360,7 +3592,7 @@ mod tests {
     #[test]
     fn hosted_qwen_live_text_enables_mapping_floor_without_flipping_seed_live() {
         let (wire, mut peer) = crate::transport::mem_pair();
-        let (backends, _) = crate::fakes::backends(None);
+        let (backends, _) = crate::fakes::backends();
         let mut cfg = ClientConfig::new("stardive-windows/test");
         cfg.mode = Mode::Drive;
         cfg.scope = CaptureScope::FullScreen { display: 1 };
@@ -5390,7 +3622,7 @@ mod tests {
     #[test]
     fn slow_planner_turn_retains_frame_mapping_beyond_old_16_frame_window() {
         let (wire, mut peer) = crate::transport::mem_pair();
-        let (backends, _) = crate::fakes::backends(None);
+        let (backends, _) = crate::fakes::backends();
         let mut cfg = ClientConfig::new("stardive-windows/test");
         cfg.mode = Mode::Drive;
         cfg.scope = CaptureScope::FullScreen { display: 1 };
@@ -5414,7 +3646,7 @@ mod tests {
     #[test]
     fn live_activity_interrupt_clears_queue_releases_held_and_fences_gate() {
         let (end, mut peer) = mem_pair();
-        let (backends, h) = fakes::backends(None);
+        let (backends, h) = fakes::backends();
         let mut cfg = ClientConfig::new("stardive-windows/0.1");
         cfg.mode = Mode::Drive;
         let mut c = Client::new(cfg, end, backends);
@@ -5494,20 +3726,26 @@ mod tests {
         // A stale command referencing pre-interrupt frame_ts or older epoch is vetoed with zero delivery.
         drain(&mut peer);
         let posted_before = h.posted.borrow().len();
-        let res = send_cmd(
+        let res_ts = send_cmd(
             &mut c,
             &mut peer,
             json!([
-                {"cmd_id": "stale_ts", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "frame_ts": (fence_ts - 0.001).max(0.0), "epoch": 4},
+                {"cmd_id": "stale_ts", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "frame_ts": (fence_ts - 0.001).max(0.0), "epoch": 4}
+            ]),
+        );
+        assert_eq!(res_ts[0]["ok"], false);
+        assert_eq!(res_ts[0]["error"], "stale_context");
+        assert_eq!(res_ts[0]["observed"]["posted"], "0");
+        let res_ep = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([
                 {"cmd_id": "stale_ep", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "frame_ts": fence_ts + 1.0, "epoch": 3}
             ]),
         );
-        assert_eq!(res[0]["ok"], false);
-        assert_eq!(res[0]["error"], "stale_context");
-        assert_eq!(res[0]["observed"]["posted"], "0");
-        assert_eq!(res[1]["ok"], false);
-        assert_eq!(res[1]["error"], "stale_context");
-        assert_eq!(res[1]["observed"]["posted"], "0");
+        assert_eq!(res_ep[0]["ok"], false);
+        assert_eq!(res_ep[0]["error"], "stale_context");
+        assert_eq!(res_ep[0]["observed"]["posted"], "0");
         assert_eq!(h.posted.borrow().len(), posted_before);
 
         // Capture a fresh post-interrupt frame, then hold ctrl; default cancel_actions (omitted)
@@ -5520,7 +3758,7 @@ mod tests {
             json!([{"cmd_id": "h2", "line": "hold ctrl", "mode": "drive", "seq": 2, "frame_seq": 2, "frame_ts": fence_ts + 1.0, "epoch": 4}]),
         );
         assert_eq!(r_hold[0]["ok"], true);
-        assert_eq!(h.held.borrow().names(), vec!["ctrl"]);
+        assert_eq!(h.held.borrow().names(), vec!["control"]);
         peer.send_text(encode(
             ev::LIVE_ACTIVITY,
             Some("s1"),
@@ -5534,10 +3772,9 @@ mod tests {
     }
 
     #[test]
-    fn batch_readonly_blocks_regular_override_private_click_after_click_and_single_window() {
-        // 1. Regular command attempting readonly_mode: false inside readonly_mode: true batch.
+    fn batch_readonly_blocks_regular_override() {
         let (end, mut peer) = mem_pair();
-        let (backends, h) = fakes::backends(None);
+        let (backends, h) = fakes::backends();
         let mut cfg = ClientConfig::new("stardive-windows/0.1");
         cfg.mode = Mode::Drive;
         let mut c = Client::new(cfg, end, backends);
@@ -5563,124 +3800,6 @@ mod tests {
         assert_eq!(r["error"], "readonly_mode");
         assert_eq!(r["observed"]["posted"], "0");
         assert!(h.posted.borrow().is_empty());
-
-        // 2. Guarded private_click_seq inside readonly_mode: true batch.
-        let (mut c, mut peer, h, _) = private_click_client(true);
-        c.start_seed_live("Raixis-Qwen").unwrap();
-        assert!(c.capture_once().unwrap()); // seq 1
-        assert!(c.capture_once().unwrap()); // seq 2
-        drain(&mut peer);
-        peer.send_text(encode(
-            ev::COMMANDS,
-            Some("s1"),
-            1.0,
-            2,
-            &json!({
-                "readonly_mode": true,
-                "cmds": [
-                    {"cmd_id": "pc1", "line": "click 10 20", "mode": "background", "seq": 1, "frame_seq": 1, "private_click_seq": 2}
-                ]
-            }),
-        ))
-        .unwrap();
-        c.pump(Duration::from_millis(200)).unwrap();
-        let results = drain(&mut peer);
-        let r = &results[0]["data"]["results"][0];
-        assert_eq!(r["ok"], false);
-        assert_eq!(r["error"], "readonly_mode");
-        assert_eq!(r["observed"]["posted"], "0");
-        assert!(h.posted.borrow().is_empty());
-
-        // 3. Bound after_click inside readonly_mode: true batch.
-        let (mut c, mut peer, _h, _, handle) = bind_at_seq1();
-        assert!(c.capture_once().unwrap()); // seq 2
-        drain(&mut peer);
-        peer.send_text(encode(
-            ev::COMMANDS,
-            Some("s1"),
-            1.0,
-            3,
-            &json!({
-                "readonly_mode": true,
-                "cmds": [btype("bt1", "hello", 2, "c1")]
-            }),
-        ))
-        .unwrap();
-        c.pump(Duration::from_millis(200)).unwrap();
-        let results = drain(&mut peer);
-        let r = &results[0]["data"]["results"][0];
-        assert_eq!(r["ok"], false);
-        assert_eq!(r["error"], "readonly_mode");
-        assert_eq!(r["observed"]["posted"], "0");
-        assert!(handle.inserted.borrow().is_empty());
-
-        // 4. single_window: true arrow inside readonly_mode: true batch.
-        struct SwInput(Box<dyn crate::backend::Input>, std::rc::Rc<std::cell::Cell<usize>>);
-        impl crate::backend::Input for SwInput {
-            fn supports_guarded_keys(&self) -> bool {
-                true
-            }
-            fn guarded_arrow(
-                &mut self,
-                _events: &[plan::PlannedEvent],
-                _target: TargetBinding,
-            ) -> Result<&'static str, String> {
-                self.1.set(self.1.get() + 1);
-                Ok("guarded-arrow")
-            }
-            fn name(&self) -> &'static str {
-                self.0.name()
-            }
-            fn post(
-                &mut self,
-                events: &[plan::PlannedEvent],
-                mode: Mode,
-                target: Option<TargetBinding>,
-            ) -> Result<&'static str, String> {
-                self.0.post(events, mode, target)
-            }
-            fn held(&self) -> Vec<String> {
-                self.0.held()
-            }
-            fn release_all(&mut self) -> Result<Vec<String>, String> {
-                self.0.release_all()
-            }
-        }
-        let (mut backends, handles) = fakes::backends(Some(APP));
-        handles.tree.borrow_mut().push(save(Some(0xA0)));
-        let arrows = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        backends.input = Box::new(SwInput(backends.input, arrows.clone()));
-        let mut cfg = ClientConfig::new("stardive-windows/0.1");
-        cfg.mode = Mode::Background;
-        cfg.scope = CaptureScope::Private {
-            display: 1,
-            binding: APP,
-            name: "FixtureApp".into(),
-        };
-        let (end, mut peer) = mem_pair();
-        let mut c = Client::new(cfg, end, backends);
-        assert!(c.capture_once().unwrap());
-        drain(&mut peer);
-        peer.send_text(encode(
-            ev::COMMANDS,
-            Some("s1"),
-            1.0,
-            4,
-            &json!({
-                "readonly_mode": true,
-                "cmds": [
-                    {"cmd_id": "sw_ro", "line": "press left", "seq": 1, "frame_seq": 1, "mode": "background", "single_window": true}
-                ]
-            }),
-        ))
-        .unwrap();
-        c.pump(Duration::from_millis(200)).unwrap();
-        let results = drain(&mut peer);
-        let r = &results[0]["data"]["results"][0];
-        assert_eq!(r["ok"], false);
-        assert_eq!(r["error"], "readonly_mode");
-        assert_eq!(r["observed"]["posted"], "0");
-        assert_eq!(arrows.get(), 0);
     }
 
     #[test]
@@ -5712,7 +3831,7 @@ mod tests {
         let begins = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let finishes = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let (end, mut peer) = mem_pair();
-        let (mut backends, h) = fakes::backends(None);
+        let (mut backends, h) = fakes::backends();
         backends.overlay = Some(Box::new(CountingOverlay {
             begins: begins.clone(),
             finishes: finishes.clone(),
@@ -5770,7 +3889,7 @@ mod tests {
 
     #[test]
     fn stop_capture_releases_os_streams_and_allows_reusing_session() {
-        let (backends, handles) = fakes::backends(None);
+        let (backends, handles) = fakes::backends();
         let cfg = ClientConfig::new("stardive-windows/0.1");
         let (end, mut peer) = mem_pair();
         let mut c = Client::new(cfg, end, backends);
@@ -5790,7 +3909,7 @@ mod tests {
 
     #[test]
     fn client_history_vectors_are_fifo_bounded_and_results_total_stays_monotonic() {
-        let (backends, _) = fakes::backends(None);
+        let (backends, _) = fakes::backends();
         let cfg = ClientConfig::new("stardive-windows/0.1");
         let (end, mut peer) = mem_pair();
         let mut c = Client::new(cfg, end, backends);
@@ -5858,5 +3977,826 @@ mod tests {
         assert_eq!(c.results_total(), total);
         assert_eq!(c.results.first().unwrap().cmd_id, "c25");
         assert_eq!(c.results.last().unwrap().cmd_id, format!("c{}", total - 1));
+    }
+
+    #[test]
+    fn drive_type_attaches_insertion_verified_only_when_input_backend_confirms() {
+        struct ReadbackInput {
+            verified: std::rc::Rc<std::cell::Cell<bool>>,
+            last_verified: bool,
+        }
+        impl crate::backend::Input for ReadbackInput {
+            fn name(&self) -> &'static str {
+                "fake-win32"
+            }
+            fn post(
+                &mut self,
+                _events: &[plan::PlannedEvent],
+                _mode: Mode,
+                _target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                self.last_verified = self.verified.get();
+                Ok("hid-events")
+            }
+            fn take_drive_type_verified(&mut self) -> bool {
+                std::mem::take(&mut self.last_verified)
+            }
+        }
+
+        let verified = std::rc::Rc::new(std::cell::Cell::new(true));
+        let (mut backends, _) = fakes::backends();
+        backends.input = Box::new(ReadbackInput {
+            verified: verified.clone(),
+            last_verified: false,
+        });
+        let cfg = ClientConfig::new("stardive-windows/0.1");
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Verified drive type -> observed includes ax_result = insertion_verified.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({"cmds": [{"cmd_id": "t1", "line": "type hello", "mode": "drive", "seq": 1, "frame_seq": 1}]}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        let msgs = drain(&mut peer);
+        let r1 = &msgs[0]["data"]["results"][0];
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["observed"]["via"], "hid-events");
+        assert_eq!(r1["observed"]["ax_result"], "insertion_verified");
+
+        // Unverified drive type -> ax_result omitted cleanly.
+        verified.set(false);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            2.0,
+            2,
+            &json!({"cmds": [{"cmd_id": "t2", "line": "type world", "mode": "drive", "seq": 1, "frame_seq": 1}]}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        let msgs = drain(&mut peer);
+        let r2 = &msgs[0]["data"]["results"][0];
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["observed"]["via"], "hid-events");
+        assert!(r2["observed"].get("ax_result").is_none());
+    }
+
+    #[test]
+    fn effect_unknown_and_failed_close_chord_flush_queue_and_arm_post_action_boundary() {
+        struct CloseFailingInput {
+            posted_at: Option<Instant>,
+            posted_via: Option<&'static str>,
+            err: &'static str,
+        }
+        impl crate::backend::Input for CloseFailingInput {
+            fn name(&self) -> &'static str {
+                "fake-win32"
+            }
+            fn post(
+                &mut self,
+                _events: &[plan::PlannedEvent],
+                _mode: Mode,
+                _target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                self.posted_at = Some(Instant::now());
+                self.posted_via = Some("hid-events");
+                std::thread::sleep(Duration::from_millis(35));
+                Err(self.err.into())
+            }
+            fn let_go(&mut self) -> Result<Vec<String>, String> {
+                // Mirror WinInput::release_with wiping state on cleanup; session must preserve pre-let_go facts.
+                self.posted_at = None;
+                self.posted_via = None;
+                Ok(Vec::new())
+            }
+            fn take_posted_at(&mut self) -> Option<Instant> {
+                self.posted_at.take()
+            }
+            fn take_posted_via(&mut self) -> Option<&'static str> {
+                self.posted_via.take()
+            }
+        }
+
+        let (mut backends, _) = fakes::backends();
+        backends.input = Box::new(CloseFailingInput {
+            posted_at: None,
+            posted_via: None,
+            err: "effect_unknown",
+        });
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "cmds": [
+                    {"cmd_id": "close1", "line": "press alt+f4", "mode": "drive", "seq": 1, "frame_seq": 1},
+                    {"cmd_id": "after1", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1},
+                    {"cmd_id": "after2", "line": "type next", "mode": "drive", "seq": 1, "frame_seq": 1}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        let msgs = drain(&mut peer);
+        let results = msgs[0]["data"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["cmd_id"], "close1");
+        assert_eq!(results[0]["ok"], false);
+        assert_eq!(results[0]["error"], "effect_unknown");
+        assert_eq!(results[0]["observed"]["via"], "hid-events");
+        assert_eq!(results[0]["observed"]["posted"], "unknown");
+        assert_eq!(results[0]["observed"]["quit"], "unverified");
+        let close_at = results[0]["at"].as_f64().unwrap();
+        let flushed_at = results[1]["at"].as_f64().unwrap();
+        assert!(
+            flushed_at - close_at >= 0.025,
+            "close receipt `at` ({close_at}) must reflect posted timestamp before delayed flush ({flushed_at})"
+        );
+        assert_eq!(results[1]["cmd_id"], "after1");
+        assert_eq!(results[1]["ok"], false);
+        assert_eq!(results[1]["error"], "stale_target");
+        assert_eq!(results[1]["observed"], json!({ "via": "none", "posted": "0" }));
+        assert_eq!(results[2]["cmd_id"], "after2");
+        assert_eq!(results[2]["ok"], false);
+        assert_eq!(results[2]["error"], "stale_target");
+        assert_eq!(results[2]["observed"], json!({ "via": "none", "posted": "0" }));
+        // Posted error must still arm post-action verification boundary.
+        assert!(c.take_action_posted_at().is_some());
+    }
+
+    #[test]
+    fn client_state_suppresses_ax_focus_off_display_on_app_switch_and_bundle_during_frames_held() {
+        use crate::ax_guard::{AxReadOutcome, AxTargetSnapshot};
+        use crate::backend::{Accessibility, CAPTURE_FRAME_HELD};
+        use crate::privacy::ProcessProbe;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct FocusBundleProbe {
+            front: Rc<RefCell<Option<Option<TargetBinding>>>>,
+            ptr: Rc<RefCell<Option<Point>>>,
+        }
+        impl ProcessProbe for FocusBundleProbe {
+            fn start_time(&self, pid: u32) -> Option<u64> {
+                Some(pid as u64 * 10)
+            }
+            fn frontmost(&self) -> Option<Option<TargetBinding>> {
+                *self.front.borrow()
+            }
+            fn pointer(&self) -> Option<Point> {
+                *self.ptr.borrow()
+            }
+            fn frontmost_bundle(&self, binding: TargetBinding) -> Option<String> {
+                Some(format!("app-{}.exe", binding.pid))
+            }
+        }
+
+        struct CountingFocusAx {
+            calls: Rc<RefCell<u32>>,
+        }
+        impl Accessibility for CountingFocusAx {
+            fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _t: TargetBinding,
+                _e: &crate::protocol::AxElement,
+                _a: &crate::backend::AxAction,
+            ) -> Result<&'static str, String> {
+                Ok("ax")
+            }
+            fn open_folder(
+                &mut self,
+                _t: TargetBinding,
+                _e: &crate::protocol::AxElement,
+            ) -> Result<&'static str, String> {
+                Ok("ax")
+            }
+            fn review_focused(&mut self, _target: Option<TargetBinding>) -> AxReadOutcome {
+                *self.calls.borrow_mut() += 1;
+                AxReadOutcome::Resolved(AxTargetSnapshot {
+                    role: "button".into(),
+                    title: "Save".into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        struct HoldableCapture {
+            inner: fakes::FakeCapture,
+            hold: Rc<RefCell<bool>>,
+        }
+        impl crate::backend::Capture for HoldableCapture {
+            fn displays(&self) -> Vec<crate::protocol::DisplayInfo> {
+                self.inner.displays()
+            }
+            fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+                self.inner.display_bounds(display)
+            }
+            fn grab(&mut self, d: u32, p: &privacy::CapturePlan) -> Result<crate::backend::Frame, String> {
+                if *self.hold.borrow() {
+                    return Err(CAPTURE_FRAME_HELD.into());
+                }
+                self.inner.grab(d, p)
+            }
+        }
+
+        let app_a = TargetBinding {
+            pid: 10,
+            start_time: 100,
+        };
+        let app_b = TargetBinding {
+            pid: 20,
+            start_time: 200,
+        };
+        let front = Rc::new(RefCell::new(Some(Some(app_a))));
+        // Cursor sits on unshared Display 2 the entire time to verify off-display
+        // state clearing still transmits when `frontmost_bundle` / `ax_focus` clear!
+        let ptr = Rc::new(RefCell::new(Some(Point { x: 2200.0, y: 300.0 })));
+        let calls = Rc::new(RefCell::new(0u32));
+        let hold = Rc::new(RefCell::new(false));
+
+        let (mut backends, _) = fakes::backends();
+        backends.probe = Box::new(FocusBundleProbe {
+            front: front.clone(),
+            ptr: ptr.clone(),
+        });
+        backends.ax = Box::new(CountingFocusAx { calls: calls.clone() });
+        backends.capture = Box::new(HoldableCapture {
+            inner: fakes::FakeCapture::new(),
+            hold: hold.clone(),
+        });
+
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.mode = Mode::Drive;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Run a command while app_a is frontmost on the shared display (`pump` calls `sync_state`).
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({"cmds": [{"cmd_id": "cmd1", "line": "move 10 10", "mode": "drive", "seq": 1, "frame_seq": 1}]}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let st1_msgs = drain(&mut peer);
+        let st1 = st1_msgs
+            .iter()
+            .rev()
+            .find(|m| m["type"] == ev::CLIENT_STATE)
+            .expect("expected client.state after cmd1");
+        assert_eq!(st1["data"]["frontmost_bundle"], "app-10.exe");
+        assert_eq!(st1["data"]["ax_focus"]["title"], "Save");
+        assert_eq!(*calls.borrow(), 1);
+
+        // 1. Focus moves to an unshared display (`Some(None)`) within 5 s:
+        //    must immediately emit a clearing `client.state` with no `ax_focus` or `frontmost_bundle`.
+        *front.borrow_mut() = Some(None);
+        c.sync_state().unwrap();
+        let st_off = drain(&mut peer);
+        assert_eq!(
+            st_off.len(),
+            1,
+            "must transmit clearing client.state when focus leaves shared display"
+        );
+        assert!(st_off[0]["data"].get("frontmost_bundle").is_none());
+        assert!(st_off[0]["data"].get("ax_focus").is_none());
+
+        // Finishing another command while focus is on the unshared display must NOT query `review_focused`.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            2.0,
+            2,
+            &json!({"cmds": [{"cmd_id": "cmd2", "line": "move 20 20", "mode": "drive", "seq": 1, "frame_seq": 1}]}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        drain(&mut peer);
+        c.sync_state().unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            1,
+            "must not query UIA focus when frontmost is on unshared display"
+        );
+
+        // 2. Focus returns to app_a, refreshes ax_focus, then switches to app_b within 5 s:
+        //    stale `ax_focus` from app_a must not be emitted under app_b.
+        *front.borrow_mut() = Some(Some(app_a));
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            3.0,
+            3,
+            &json!({"cmds": [{"cmd_id": "cmd3", "line": "move 30 30", "mode": "drive", "seq": 1, "frame_seq": 1}]}),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let st_a_msgs = drain(&mut peer);
+        let st_a = st_a_msgs
+            .iter()
+            .rev()
+            .find(|m| m["type"] == ev::CLIENT_STATE)
+            .expect("expected client.state after cmd3");
+        assert_eq!(st_a["data"]["ax_focus"]["title"], "Save");
+
+        *front.borrow_mut() = Some(Some(app_b));
+        c.sync_state().unwrap();
+        let st_b = drain(&mut peer);
+        assert_eq!(st_b.len(), 1);
+        assert_eq!(st_b[0]["data"]["frontmost_bundle"], "app-20.exe");
+        assert!(st_b[0]["data"].get("ax_focus").is_none());
+
+        // 3. Transient (<2.0s) `CAPTURE_FRAME_HELD` holds pixels immediately at 0 ms without
+        // prematurely reporting `frames_held` on the wire, then reports `frames_held` once >= 2.0 s.
+        *front.borrow_mut() = Some(Some(app_a));
+        *hold.borrow_mut() = true;
+        assert!(!c.capture_once().unwrap());
+        let st_transient = drain(&mut peer);
+        assert!(
+            !st_transient
+                .iter()
+                .any(|m| m["type"] == ev::CLIENT_STATE && m["data"].get("frames_held").is_some()),
+            "transient <2.0s hold must not report frames_held on wire: {st_transient:?}"
+        );
+        c.started -= Duration::from_millis(2050);
+        assert!(!c.capture_once().unwrap());
+        let st_held = drain(&mut peer);
+        let held_state = st_held
+            .iter()
+            .rev()
+            .find(|m| m["type"] == ev::CLIENT_STATE)
+            .expect("expected client.state for sustained >=2.0s frames_held");
+        assert_eq!(held_state["data"]["frames_held"], "password");
+        assert!(held_state["data"].get("frontmost_bundle").is_none());
+        assert!(held_state["data"].get("ax_focus").is_none());
+    }
+
+    #[test]
+    fn pointerless_hold_mouse_on_unshared_display_refuses_off_target_window_before_gate4() {
+        let (mut backends, handles) = fakes::backends();
+        *handles.pointer.borrow_mut() = Some(Point { x: 2400.0, y: 400.0 });
+        struct RiskyPointAx;
+        impl crate::backend::Accessibility for RiskyPointAx {
+            fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _t: TargetBinding,
+                _e: &crate::protocol::AxElement,
+                _a: &crate::backend::AxAction,
+            ) -> Result<&'static str, String> {
+                Ok("ax")
+            }
+            fn open_folder(
+                &mut self,
+                _t: TargetBinding,
+                _e: &crate::protocol::AxElement,
+            ) -> Result<&'static str, String> {
+                Ok("ax")
+            }
+            fn review_point(&mut self, _x: f64, _y: f64, _t: Option<TargetBinding>) -> crate::ax_guard::AxReadOutcome {
+                panic!("Gate 4 review_point must never run for an off-display pointerless hold mouse");
+            }
+        }
+        backends.ax = Box::new(RiskyPointAx);
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.confirm_risky = true;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "cmds": [{
+                    "cmd_id": "hm1",
+                    "line": "hold mouse left",
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1,
+                    "sensitive_intent": true,
+                    "confirm_handoff": true
+                }]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let msgs = drain(&mut peer);
+        let r = &msgs[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "off_target_window");
+        assert!(handles.posted.borrow().is_empty());
+    }
+
+    #[test]
+    fn release_key_preserves_dialogue_confirm_and_idempotent_hold_release_are_noop() {
+        assert!(preserves_dialogue_confirm("release shift"));
+        assert!(preserves_dialogue_confirm("release control"));
+        assert!(preserves_dialogue_confirm("release all"));
+        assert!(preserves_dialogue_confirm("release mouse"));
+
+        let (mut backends, handles) = fakes::backends();
+        struct RiskyClickAx;
+        impl crate::backend::Accessibility for RiskyClickAx {
+            fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _t: TargetBinding,
+                _e: &crate::protocol::AxElement,
+                _a: &crate::backend::AxAction,
+            ) -> Result<&'static str, String> {
+                Ok("ax")
+            }
+            fn review_point(&mut self, _x: f64, _y: f64, _t: Option<TargetBinding>) -> crate::ax_guard::AxReadOutcome {
+                crate::ax_guard::AxReadOutcome::Resolved(crate::ax_guard::AxTargetSnapshot {
+                    role: "Button".into(),
+                    title: "永久删除".into(),
+                    ..Default::default()
+                })
+            }
+        }
+        backends.ax = Box::new(RiskyClickAx);
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.confirm_risky = true;
+        cfg.confirm = ConfirmPolicy::Defer;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Idempotent hold / duplicate hold / release / duplicate release.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "cmds": [
+                    {"cmd_id": "h1", "line": "hold shift", "mode": "drive", "seq": 1, "frame_seq": 1},
+                    {"cmd_id": "h2", "line": "hold shift", "mode": "drive", "seq": 1, "frame_seq": 1}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let msgs = drain(&mut peer);
+        assert_eq!(msgs[0]["data"]["results"][0]["observed"]["via"], "hid-events");
+        assert_eq!(msgs[0]["data"]["results"][1]["observed"]["via"], "noop");
+        assert_eq!(handles.posted.borrow().len(), 1);
+
+        // Trigger Gate 4 confirmation handoff while shift is held.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.1,
+            2,
+            &json!({
+                "cmds": [{
+                    "cmd_id": "c1",
+                    "line": "click 500 300",
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1,
+                    "confirm_handoff": true
+                }]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let ask_msgs = drain(&mut peer);
+        let ask = &ask_msgs[0]["data"]["results"][0];
+        assert_eq!(ask["ok"], false);
+        assert_eq!(ask["error"], "local_ax_guard_confirm");
+        let token = ask["observed"]["confirm_token"].as_str().unwrap().to_string();
+
+        // Turn-end `release shift` + duplicate `release shift` must preserve confirm_token!
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.2,
+            3,
+            &json!({
+                "cmds": [
+                    {"cmd_id": "r1", "line": "release shift", "mode": "drive", "seq": 1, "frame_seq": 1, "epoch": 1},
+                    {"cmd_id": "r2", "line": "release shift", "mode": "drive", "seq": 1, "frame_seq": 1, "epoch": 1}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let rels = drain(&mut peer);
+        assert_eq!(rels[0]["data"]["results"][0]["observed"]["via"], "hid-events");
+        assert_eq!(rels[0]["data"]["results"][1]["observed"]["via"], "noop");
+
+        // Retry with confirm_token still succeeds cleanly.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.3,
+            4,
+            &json!({
+                "cmds": [{
+                    "cmd_id": "c2",
+                    "line": "click 500 300",
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1,
+                    "confirm_token": token
+                }]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let ok_msgs = drain(&mut peer);
+        let ok = &ok_msgs[0]["data"]["results"][0];
+        assert_eq!(ok["ok"], true, "confirm_token must survive release <key>: {ok:?}");
+    }
+
+    #[test]
+    fn polyline_drag_checks_intermediate_waypoints_in_gate3_and_gate4() {
+        struct WaypointRoiCapture {
+            inner: fakes::FakeCapture,
+            mutated_at: (i32, i32),
+        }
+        impl crate::backend::Capture for WaypointRoiCapture {
+            fn displays(&self) -> Vec<crate::protocol::DisplayInfo> {
+                self.inner.displays()
+            }
+            fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+                self.inner.display_bounds(display)
+            }
+            fn grab(&mut self, display: u32, plan: &privacy::CapturePlan) -> Result<crate::backend::Frame, String> {
+                self.inner.grab(display, plan)
+            }
+            fn check_roi_mutated(&mut self, _source_seq: u32, x: i32, y: i32, _radius: u32) -> bool {
+                (x, y) == self.mutated_at
+            }
+        }
+        struct WaypointRiskAx;
+        impl crate::backend::Accessibility for WaypointRiskAx {
+            fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _t: TargetBinding,
+                _e: &crate::protocol::AxElement,
+                _a: &crate::backend::AxAction,
+            ) -> Result<&'static str, String> {
+                Ok("ax")
+            }
+            fn review_point(&mut self, x: f64, y: f64, _t: Option<TargetBinding>) -> crate::ax_guard::AxReadOutcome {
+                if (x - 640.5).abs() <= 5.0 && (y - 400.5).abs() <= 5.0 {
+                    crate::ax_guard::AxReadOutcome::Resolved(crate::ax_guard::AxTargetSnapshot {
+                        role: "Button".into(),
+                        title: "永久删除".into(),
+                        ..Default::default()
+                    })
+                } else {
+                    crate::ax_guard::AxReadOutcome::Resolved(crate::ax_guard::AxTargetSnapshot {
+                        role: "Button".into(),
+                        title: "Safe".into(),
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+
+        // 1. Gate 3 ROI vetoes when only intermediate waypoint (300, 300) mutated.
+        let (mut backends, handles) = fakes::backends();
+        backends.capture = Box::new(WaypointRoiCapture {
+            inner: fakes::FakeCapture::new(),
+            mutated_at: (300, 300),
+        });
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.confirm_risky = false;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "cmds": [{
+                    "cmd_id": "g3wp",
+                    "line": "drag 100 100 300 300 100 200",
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1
+                }]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let r_msgs = drain(&mut peer);
+        let r = &r_msgs[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "stale_target");
+        assert!(handles.posted.borrow().is_empty());
+
+        // 2. Gate 4 inspects intermediate waypoint (640, 400) and rejects shifted waypoint on retry.
+        let (mut backends2, handles2) = fakes::backends();
+        backends2.ax = Box::new(WaypointRiskAx);
+        let mut cfg2 = ClientConfig::new("stardive-windows/0.1");
+        cfg2.platform = Some("windows".into());
+        cfg2.confirm_risky = true;
+        cfg2.confirm = ConfirmPolicy::Defer;
+        let (end2, mut peer2) = mem_pair();
+        let mut c2 = Client::new(cfg2, end2, backends2);
+        assert!(c2.capture_once().unwrap());
+        drain(&mut peer2);
+        peer2
+            .send_text(encode(
+                ev::COMMANDS,
+                Some("s1"),
+                1.0,
+                1,
+                &json!({
+                    "cmds": [{
+                        "cmd_id": "g4wp1",
+                        "line": "drag 100 100 640 400 100 200",
+                        "mode": "drive",
+                        "seq": 1,
+                        "frame_seq": 1,
+                        "epoch": 1,
+                        "confirm_handoff": true
+                    }]
+                }),
+            ))
+            .unwrap();
+        c2.pump(Duration::from_millis(50)).unwrap();
+        let ask_msgs = drain(&mut peer2);
+        let ask = &ask_msgs[0]["data"]["results"][0];
+        assert_eq!(ask["ok"], false);
+        assert_eq!(ask["error"], "local_ax_guard_confirm");
+        let token = ask["observed"]["confirm_token"].as_str().unwrap().to_string();
+
+        // Retry with shifted intermediate waypoint -> stale_target!
+        peer2
+            .send_text(encode(
+                ev::COMMANDS,
+                Some("s1"),
+                1.1,
+                2,
+                &json!({
+                    "cmds": [{
+                        "cmd_id": "g4wp2",
+                        "line": "drag 100 100 700 400 100 200",
+                        "mode": "drive",
+                        "seq": 1,
+                        "frame_seq": 1,
+                        "epoch": 1,
+                        "confirm_token": token
+                    }]
+                }),
+            ))
+            .unwrap();
+        c2.pump(Duration::from_millis(50)).unwrap();
+        let shifted_msgs = drain(&mut peer2);
+        let shifted = &shifted_msgs[0]["data"]["results"][0];
+        assert_eq!(shifted["ok"], false);
+        assert_eq!(shifted["error"], "stale_target");
+        assert!(handles2.posted.borrow().is_empty());
+    }
+
+    #[test]
+    fn hidpi_display_scale_factor_scales_drag_steps_even_when_displays_reports_1x() {
+        struct HiDpiCapture;
+        impl crate::backend::Capture for HiDpiCapture {
+            fn displays(&self) -> Vec<crate::protocol::DisplayInfo> {
+                // Mirror WinCapture::displays(): per-monitor DPI aware reports physical pixels with scale=1.0.
+                vec![crate::protocol::DisplayInfo {
+                    id: 1,
+                    width_pt: 2000.0,
+                    height_pt: 2000.0,
+                    scale: 1.0,
+                    origin: [0.0, 0.0],
+                }]
+            }
+            fn display_scale_factor(&self, _display: u32) -> f64 {
+                2.0
+            }
+            fn display_bounds(&self, _display: u32) -> Option<[f64; 4]> {
+                Some([0.0, 0.0, 2000.0, 2000.0])
+            }
+            fn grab(
+                &mut self,
+                _display: u32,
+                _plan: &crate::privacy::CapturePlan,
+            ) -> Result<crate::backend::Frame, String> {
+                Ok(crate::backend::Frame {
+                    jpeg: fakes::FIXTURE_JPEG.to_vec(),
+                    width: 2000,
+                    height: 2000,
+                })
+            }
+        }
+
+        let (mut backends, handles) = fakes::backends();
+        backends.capture = Box::new(HiDpiCapture);
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.mode = Mode::Drive;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // 960 physical px drag at 2x DPI = 480 logical pt -> 480 / 24 = 20 steps (21 MouseMoves total), not 32!
+        let r = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([{
+                "cmd_id": "hidpi_drag",
+                "line": "drag 20 40 980 40",
+                "mode": "drive",
+                "seq": 1,
+                "frame_seq": 1,
+                "epoch": 1
+            }]),
+        );
+        assert_eq!(r[0]["ok"], true, "{r:?}");
+        let move_count = handles
+            .posted
+            .borrow()
+            .iter()
+            .filter(|(_, e)| matches!(e, plan::PlannedEvent::MouseMove { .. }))
+            .count();
+        assert_eq!(move_count, 21, "expected 1 start move + 20 logical-point drag steps");
+    }
+
+    #[test]
+    fn windows_ctrl_alt_del_and_ctrl_alt_delete_are_both_refused() {
+        let (backends, handles) = fakes::backends();
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.mode = Mode::Drive;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        for (cid, line) in [
+            ("cad1", "press ctrl+alt+del"),
+            ("cad2", "press ctrl+alt+delete"),
+            ("cad3", "press ctrl+alt+backspace"),
+        ] {
+            let r = send_cmd(
+                &mut c,
+                &mut peer,
+                json!([{
+                    "cmd_id": cid,
+                    "line": line,
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1
+                }]),
+            );
+            assert_eq!(r[0]["ok"], false, "{line} must be refused: {r:?}");
+            assert_eq!(r[0]["error"], "bad_command: system shortcut refused", "{line}: {r:?}");
+        }
+        assert!(handles.posted.borrow().is_empty());
     }
 }

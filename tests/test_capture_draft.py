@@ -74,7 +74,7 @@ def test_large_views_keep_their_size_and_orientation(size, expected):
     draw.rectangle((0, 0, size[0] // 2, size[1] // 2), fill="#cc2244")
     draw.rectangle((size[0] // 2, size[1] // 2, size[0], size[1]), fill="#2255cc")
     frame = Frame(jpeg(image), *size, 1.0, seq=17, meta={"display": 7, "windows": 1})
-    view = encode_view(frame, {}, private=True)
+    view = encode_view(frame, {})
     assert (view.width, view.height) == expected
     with Image.open(io.BytesIO(base64.b64decode(view.image)), formats=["JPEG"]) as wire:
         assert wire.size == expected
@@ -125,7 +125,7 @@ def test_large_odd_view_keeps_its_edge_coordinates():
     image = Image.new("RGB", (2881, 2881), "white")
     ImageDraw.Draw(image).rectangle((2800, 1440, 2804, 1600), fill="black")
     frame = Frame(jpeg(image), 2881, 2881, 1.0, seq=1, meta={"display": 1, "windows": 1})
-    view = encode_view(frame, {}, private=True)
+    view = encode_view(frame, {})
     assert (view.width, view.height) == (720, 720)
     with Image.open(io.BytesIO(base64.b64decode(view.image)), formats=["JPEG"]) as decoded:
         row = 380

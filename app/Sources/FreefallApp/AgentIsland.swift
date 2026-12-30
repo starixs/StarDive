@@ -9,6 +9,7 @@ struct AgentIsland: View {
     @ObservedObject var state: AppState
     @FocusState private var typing: Bool
     @Environment(\.onboardingStatic) private var still
+    @ViewState private var panelDragActive = false
     init(session: IslandSession) {
         self.session = session
         self.state = session.state
@@ -63,7 +64,16 @@ struct AgentIsland: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .frame(width: session.size.width, height: session.size.height)
-        .background(P.midnight, in: shape)
+        .background {
+            shape
+                .fill(P.midnight)
+                .contentShape(shape)
+                .onTapGesture(count: 2) {
+                    guard session.hasCustomPosition, phase != .typing else { return }
+                    session.resetPosition?()
+                }
+        }
+        .gesture(panelDragGesture, including: (phase == .typing || phase == .hidden) ? .subviews : .all)
         .overlay(shape.strokeBorder(phase == .invitation ? P.signal.opacity(0.66) : Color.white.opacity(0.19),
                                     lineWidth: phase == .invitation ? 1.1 : 0.75)
             .allowsHitTesting(false))
@@ -90,6 +100,13 @@ struct AgentIsland: View {
         }
         .onChange(of: phase, initial: true) { _, new in
             if new == .typing { DispatchQueue.main.async { typing = true } }
+            if (new == .typing || new == .hidden) && panelDragActive {
+                panelDragActive = false
+                if new == .typing { session.dragEnd?() }
+            }
+        }
+        .onChange(of: session.isPanelDragging) { _, active in
+            if !active && panelDragActive { panelDragActive = false }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("StarDive Agent Island")
@@ -113,8 +130,7 @@ struct AgentIsland: View {
             if state.turnProgress == .question { return tr("等你回答", "Waiting for your answer") }
             return phase == .listening ? listeningPrompt : tr("等待就绪", "Waiting")
         case .done: return tr("已完成", "Done")
-        case .error: return state.turnProgress == .failedStep
-            ? tr("这一步未成功", "Step failed") : tr("需要你处理", "Needs attention")
+        case .error: return tr("需要你处理", "Needs attention")
         }
     }
 
@@ -157,6 +173,7 @@ struct AgentIsland: View {
                     .lineLimit(1).minimumScaleFactor(0.85)
             }
         }
+        .allowsHitTesting(false)
     }
 
     private var placeholder: String {
@@ -209,10 +226,16 @@ struct AgentIsland: View {
             if !inPlaceTyping { markSlot }
             switch phase {
             case .typing:
+                let confirming = state.pendingDecision != nil
+                let activeBinding = confirming ? $state.confirmDraft : $state.draft
+                let activePlaceholder = confirming
+                    ? (state.confirmInputHint ?? tr("输入「同意」确认，或「取消」拒绝", "Type \"yes\" to confirm or \"cancel\""))
+                    : placeholder
+                let empty = (confirming ? state.confirmDraft : state.draft)
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 if inPlaceTyping {
-                    let empty = state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     HStack(spacing: 6) {
-                        TextField(placeholder, text: $state.draft)
+                        TextField(activePlaceholder, text: activeBinding)
                             .textFieldStyle(.plain)
                             .font(.system(size: 14))
                             .focused($typing)
@@ -224,7 +247,7 @@ struct AgentIsland: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(empty)
-                        .accessibilityLabel(tr("发送指令", "Send command"))
+                        .accessibilityLabel(confirming ? tr("发送确认回复", "Send confirmation reply") : tr("发送指令", "Send command"))
                     }
                     .padding(.leading, 12).padding(.trailing, 7)
                     .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
@@ -233,17 +256,17 @@ struct AgentIsland: View {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
                     )
-                    typeButton
+                    if !confirming || state.pendingDecision?.voice == true { typeButton }
                     more
                 } else {
-                    TextField(placeholder, text: $state.draft, axis: .vertical)
+                    TextField(activePlaceholder, text: activeBinding, axis: .vertical)
                         .textFieldStyle(.plain).lineLimit(1...2).font(.system(size: 15))
                         .focused($typing).onSubmit { session.submit() }
                     Button { session.submit() } label: {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 24))
-                            .foregroundStyle(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? P.ink3 : P.accent)
-                    }.buttonStyle(.plain).disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityLabel(tr("发送指令", "Send command"))
+                            .foregroundStyle(empty ? P.ink3 : P.accent)
+                    }.buttonStyle(.plain).disabled(empty)
+                        .accessibilityLabel(confirming ? tr("发送确认回复", "Send confirmation reply") : tr("发送指令", "Send command"))
                     more
                 }
             case .ready:
@@ -284,6 +307,7 @@ struct AgentIsland: View {
                             .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
                     }
                 }
+                .allowsHitTesting(false)
                 Spacer(minLength: 0)
                 if state.live || paused {
                     typeButton
@@ -310,6 +334,7 @@ struct AgentIsland: View {
                             .font(T.callout).foregroundStyle(P.ink2).lineLimit(1).truncationMode(.middle)
                     }
                 }
+                .allowsHitTesting(false)
                 Spacer(minLength: 0)
             }
             let taskStop = Self.showsTaskStop(phase: phase, state: state)
@@ -500,6 +525,24 @@ struct AgentIsland: View {
         .accessibilityElement(children: .contain)
     }
 
+    private var panelDragGesture: some Gesture {
+        DragGesture(minimumDistance: 5)
+            .onChanged { _ in
+                guard phase != .typing, phase != .hidden else { return }
+                if !panelDragActive {
+                    session.dragBegin?()
+                    guard session.isPanelDragging else { return }
+                    panelDragActive = true
+                }
+                session.dragMove?(NSEvent.mouseLocation)
+            }
+            .onEnded { _ in
+                guard panelDragActive else { return }
+                panelDragActive = false
+                session.dragEnd?()
+            }
+    }
+
     private var more: some View {
         SeedMenu(alignment: .trailing, minWidth: 236, maxWidth: 312,
                  verticalGap: 21, sections: { moreMenuSections }) {
@@ -531,12 +574,12 @@ struct AgentIsland: View {
                 if state.mode != item { state.mode = item }
             }
         }
-        let target = state.captureMode == .app ? (state.sharedApp ?? tr("选择应用", "Choose app")) : tr("整个屏幕", "Entire screen")
+        let target = state.shortSharingScope
         let scopeSection = SeedMenuSection([
             SeedMenuItem(
                 id: "scope",
                 title: tr("共享范围：\(target)", "Scope: \(target)"),
-                symbol: state.captureMode == .app ? "macwindow" : "display"
+                symbol: "display"
             ) {
                 state.showSettings(.privacy)
             }
@@ -594,6 +637,15 @@ struct AgentIsland: View {
                 state.showSettings(.general)
             },
         ]
+        if session.hasCustomPosition {
+            navItems.append(SeedMenuItem(
+                id: "reset-position",
+                title: tr("恢复默认位置", "Reset position"),
+                symbol: "arrow.counterclockwise"
+            ) {
+                session.resetPosition?()
+            })
+        }
         if !state.live && !state.canStop && phase != .hidden {
             navItems.append(SeedMenuItem(id: "dismiss", title: tr("收起小岛", "Dismiss island"), symbol: "xmark") {
                 session.send(.dismiss)

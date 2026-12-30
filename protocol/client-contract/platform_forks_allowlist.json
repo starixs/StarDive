@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "description": "Per-file baseline ceiling of platform-branch sites (resolve_platform, sys.platform, .platform ==/!=) in src/freefall/{server,live,safety,brain}/. Any NEW platform fork exceeding this ceiling fails test_client_contract.py immediately. Lower counts as Phase 2 removes residual forks.",
+  "scanned_roots": [
+    "src/freefall/server",
+    "src/freefall/live",
+    "src/freefall/safety",
+    "src/freefall/brain"
+  ],
+  "pattern": "resolve_platform|sys\\.platform|\\.platform\\s*[!=]=",
+  "file_max_counts": {
+    "src/freefall/server/__init__.py": 8,
+    "src/freefall/server/dispatch.py": 16,
+    "src/freefall/server/session.py": 22,
+    "src/freefall/live/agent.py": 1,
+    "src/freefall/live/qwen_direct.py": 4,
+    "src/freefall/safety/gate.py": 7,
+    "src/freefall/safety/terminal.py": 1,
+    "src/freefall/brain/loop.py": 7,
+    "src/freefall/brain/prompt.py": 3
+  },
+  "known_unregistered_client_errors": []
+}

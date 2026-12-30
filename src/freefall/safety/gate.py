@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§4.1 Gate 4) & protocol/client-contract/client_state_cases.json,platform_forks_allowlist.json — keep Brain/macOS/Windows symmetric
 """Safety gate: allow / confirm / deny every command before it runs.
 
 Order of checks:
@@ -200,9 +201,26 @@ _REMOTE_SCRIPT = (
     rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
     rf"|{_INTERP_RUNS}"
 )
+# `rm -r -f` and `rm --recursive --force` delete recursively and without
+# prompting just like `rm -rf`; read the separate option words the same way so
+# the deny does not depend on the flags sharing one token or short spelling.
+# Before the recursive option, skip only option words that cannot be it
+# (possessively, so an adversarial option chain stays linear); after it, skip
+# only words that cannot be the force option. The reversed order is the second
+# branch. `--` ends the options, so `rm -r -- -f` is not a force delete.
+_RM_RECURSIVE = r"(?:-[A-Za-z]*r[A-Za-z]*|--recursive)"
+_RM_FORCE = r"(?:-[A-Za-z]*f[A-Za-z]*|--force)"
+_RM_BEFORE_RECURSIVE = r"(?:-(?![A-Za-z]*r)[A-Za-z]+|--(?!recursive\b)[A-Za-z][A-Za-z-]*)"
+_RM_BEFORE_FORCE = r"(?:-(?![A-Za-z]*f)[A-Za-z]+|--(?!force\b)[A-Za-z][A-Za-z-]*)"
+_RM_SEPARATED_RECURSIVE_FORCE = (
+    rf"\brm\s+(?:{_RM_BEFORE_RECURSIVE}\s+)*+{_RM_RECURSIVE}\s+"
+    rf"(?:{_RM_BEFORE_FORCE}\s+)*+{_RM_FORCE}\b"
+    rf"|\brm\s+(?:{_RM_BEFORE_FORCE}\s+)*+{_RM_FORCE}\s+"
+    rf"(?:{_RM_BEFORE_RECURSIVE}\s+)*+{_RM_RECURSIVE}\b"
+)
 DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
-    rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
+    rf"{_RM_SEPARATED_RECURSIVE_FORCE}|{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
     re.I | re.M,
 )
 # Match command positions (including shell wrappers and pipelines) instead
@@ -227,7 +245,7 @@ DENY_TEXT = re.compile(
 _WIN_COMMANDS = (
     r"(?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|"
     r"initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|stop-process|"
-    r"invoke-expression|iex|format|sc|reg|vssadmin|wmic)(?:\.exe|\.com)?\b"
+    r"invoke-expression|iex|mshta|certutil|bitsadmin|format|sc|reg|vssadmin|wmic)(?:\.exe|\.com)?\b"
 )
 # PowerShell reads a switch after -, / or a dash look-alike (en dash, em
 # dash, horizontal bar). Some of its switches take a value
@@ -302,10 +320,12 @@ WINDOWS_DENY_TEXT = re.compile(
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;"']|$)
           | (?:invoke-expression|iex)\s*+\(
           | \[scriptblock\]::create\s*+\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -505,9 +525,11 @@ _WIN_COMMAND = r"""
         (?:
             (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
                remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
-               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex|mshta)
                (?:\.exe)?(?=[\s/;&"']|,(?=[a-z]:|[\\/.%"'])|$)
           | (?:invoke-expression|iex)\(
+          | certutil(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]urlcache\b)[^\s;&|]++\s++)*+[-/]urlcache\b
+          | bitsadmin(?:\.exe)?\s++(?:(?![;&|\r\n]|[-/]transfer\b)[^\s;&|]++\s++)*+[-/]transfer\b
           | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
           | sc(?:\.exe)?\s+delete\b
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
@@ -647,7 +669,7 @@ WINDOWS_DENY_LAUNCH = re.compile(
 WIN_COMMAND_WORD = re.compile(
     r"del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher|remove-item|ri|rm|clear-disk|"
     r"initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|"
-    r"stop-process|invoke-expression|iex|format|sc|reg|vssadmin|[-/–—―]e",
+    r"stop-process|invoke-expression|iex|mshta|certutil|bitsadmin|format|sc|reg|vssadmin|[-/–—―]e",
     re.I,
 )
 WIN_SHELL_WORD = re.compile(r"cmd|comspec|powershell|pwsh", re.I)
@@ -1552,6 +1574,281 @@ CHAT_LIKE = re.compile(
 # A terminal view (an editor's built-in terminal, a debug console): Return
 # runs the line, as in Terminal.app.
 TERMINAL_LIKE = re.compile(r"(?i)\b(terminal|console|shell|bash|zsh|fish|powershell|pwsh|cmd|ssh|tty)\b")
+TERMINAL_EXEC_REASON = "terminal command execution: "
+
+_TERMINAL_BUNDLES = frozenset(
+    {
+        "com.apple.terminal",
+        "com.apple.spotlight",
+        "com.googlecode.iterm2",
+        "dev.warp.warp-stable",
+        "dev.warp.warp",
+        "net.kovidgoyal.kitty",
+        "org.alacritty",
+        "io.alacritty",
+        "com.github.wez.wezterm",
+        "com.mitchellh.ghostty",
+        "co.zeit.hyper",
+        "org.tabby",
+        "com.raphaelamorim.rio",
+        "com.termius-dmg.mac",
+    }
+)
+_TERMINAL_AUMID_PREFIXES = (
+    "microsoft.windowsterminal",
+    "microsoft.powershell",
+    "microsoftcorporationii.windowssubsystemforlinux",
+    "canonicalgrouplimited.ubuntu",
+    "thedebianproject.debiangnulinux",
+    "kalilinux.",
+    "microsoft.windows.search",
+    "microsoft.windows.startmenuexperiencehost",
+)
+_LAUNCHER_APPS = frozenset(
+    {
+        "spotlight",
+        "聚焦",
+        "聚焦搜索",
+        "searchhost",
+        "startmenuexperiencehost",
+        "searchapp",
+        "searchui",
+    }
+)
+_EXPLORER_APPS = frozenset(
+    {
+        "explorer",
+        "file explorer",
+        "windows explorer",
+        "文件资源管理器",
+        "檔案總管",
+    }
+)
+_EXPLORER_ADDRESS_BAR_IDS = frozenset({"41477", "addressband", "address", "addressedit"})
+_EXPLORER_ADDRESS_BAR_RE = re.compile(
+    r"(?:^|[\s:：/\\(（])(?:address(?:\s*bar)?|地址(?:栏|欄)?)(?:$|[\s:：)）])",
+    re.I,
+)
+_LAUNCHER_DIALOG_TITLES = frozenset({"spotlight", "spotlight search", "聚焦", "聚焦搜索"})
+_TERMINAL_APPS = frozenset(
+    {
+        "terminal",
+        "终端",
+        "iterm",
+        "iterm2",
+        "warp",
+        "kitty",
+        "alacritty",
+        "wezterm",
+        "wezterm-gui",
+        "ghostty",
+        "hyper",
+        "tabby",
+        "rio",
+        "konsole",
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "xfce4-terminal",
+        "xterm",
+        "urxvt",
+        "foot",
+        "tilix",
+        "terminator",
+        "windowsterminal",
+        "windows terminal",
+        "wt",
+        "cmd",
+        "command prompt",
+        "命令提示符",
+        "powershell",
+        "windows powershell",
+        "powershell_ise",
+        "pwsh",
+        "conhost",
+        "openconsole",
+        "conemu",
+        "conemu64",
+        "conemuc",
+        "conemuc64",
+        "cmder",
+        "mintty",
+        "git bash",
+        "git-bash",
+        "git-cmd",
+        "bash",
+        "sh",
+        "zsh",
+        "fish",
+        "wsl",
+        "wslhost",
+        "putty",
+        "termius",
+    }
+)
+_IDE_APP_NAMES = frozenset(
+    {
+        "code",
+        "code - insiders",
+        "visual studio code",
+        "cursor",
+        "windsurf",
+        "xcode",
+        "zed",
+        "devenv",
+        "intellij idea",
+        "idea",
+        "idea64",
+        "pycharm",
+        "pycharm64",
+        "webstorm",
+        "webstorm64",
+        "goland",
+        "goland64",
+        "clion",
+        "clion64",
+        "rustrover",
+        "rustrover64",
+        "rider",
+        "rider64",
+        "datagrip",
+        "datagrip64",
+        "android studio",
+        "studio64",
+    }
+)
+_RUN_DIALOG_TITLES = frozenset({"run", "运行", "執行", "create new task", "运行新任务", "建立新工作"})
+_RUN_DIALOG_BODY_PHRASES = (
+    "type the name of a program, folder, document",
+    "键入程序、文件夹、文档",
+    "鍵入程式、資料夾、文件",
+)
+_CJK_TERMINAL_LIKE = re.compile(r"(?:终端|終端|控制台|命令行)")
+_CJK_EDITOR_BUFFER = re.compile(r"^(?:编辑器内容|編輯器內容)")
+_TERMINAL_ELEMENT_ROLES = TEXT_INPUT_ROLES | {"AXGroup", "AXScrollArea", "AXUnknown", "pane", "terminal", ""}
+
+
+def _norm_app_token(name: str | None) -> str:
+    if not isinstance(name, str):
+        return ""
+    s = name.strip().lower()
+    if "\\" in s or "/" in s:
+        s = re.split(r"[\\/]", s)[-1]
+    if s.endswith(".exe"):
+        s = s[:-4]
+    elif s.endswith(".app"):
+        s = s[:-4]
+    return s
+
+
+def _is_terminal_aumid(bundle: str) -> bool:
+    """True for Windows Store / MSIX terminal AppUserModelIDs (e.g.
+    ``Microsoft.WindowsTerminal_8wekyb3d8bbwe!App``)."""
+    if "!" not in bundle:
+        return False
+    pkg_name = bundle.split("!", 1)[0].split("_", 1)[0]
+    if pkg_name.startswith(_TERMINAL_AUMID_PREFIXES):
+        return True
+    tail = pkg_name.rsplit(".", 1)[-1]
+    return len(tail) >= 4 and tail in _TERMINAL_APPS
+
+
+def _target_dialog(el: dict) -> str:
+    dialog = element_dialog(el)
+    if dialog:
+        return dialog
+    ctx = el.get("context")
+    return ctx.strip() if isinstance(ctx, str) else ""
+
+
+def _is_run_dialog(dialog: str) -> bool:
+    d = dialog.strip().lower()
+    if not d:
+        return False
+    return (
+        d in _RUN_DIALOG_TITLES
+        or d in _LAUNCHER_DIALOG_TITLES
+        or any(phrase in d for phrase in _RUN_DIALOG_BODY_PHRASES)
+    )
+
+
+def _is_terminal_or_launcher_app(bundle_raw: str | None, app_raw: str | None) -> bool:
+    bundle = (bundle_raw or "").strip().lower()
+    if bundle in _TERMINAL_BUNDLES or _is_terminal_aumid(bundle):
+        return True
+    bundle_token = _norm_app_token(bundle_raw)
+    if bundle_token in _TERMINAL_APPS or bundle_token in _LAUNCHER_APPS:
+        return True
+    app = _norm_app_token(app_raw)
+    return app in _TERMINAL_APPS or app in _LAUNCHER_APPS
+
+
+def _is_explorer_app(bundle_raw: str | None, app_raw: str | None) -> bool:
+    bundle = (bundle_raw or "").strip().lower()
+    if bundle in ("explorer.exe", "windows.explorer"):
+        return True
+    return _norm_app_token(bundle_raw) in _EXPLORER_APPS or _norm_app_token(app_raw) in _EXPLORER_APPS
+
+
+def _is_explorer_address_bar(el: dict) -> bool:
+    for key in ("identifier", "automation_id", "automationId"):
+        val = el.get(key)
+        if isinstance(val, str) and val.strip().lower() in _EXPLORER_ADDRESS_BAR_IDS:
+            return True
+    around = [n.replace("_", " ") for n in element_surroundings(el)]
+    return any(_EXPLORER_ADDRESS_BAR_RE.search(n) for n in around)
+
+
+def is_terminal_context(
+    frontmost_bundle: str | None = None,
+    frontmost_app: str | None = None,
+    targets: Sequence[dict] = (),
+) -> bool:
+    """True when keyboard submission would execute a shell/command line or OS command launcher."""
+    if _is_terminal_or_launcher_app(frontmost_bundle, frontmost_app):
+        return True
+    bundle = (frontmost_bundle or "").strip().lower()
+    bundle_token = _norm_app_token(frontmost_bundle)
+    app = _norm_app_token(frontmost_app)
+    in_ide = bundle in CODE_EDITOR_APPS or bundle_token in _IDE_APP_NAMES or app in _IDE_APP_NAMES
+    in_explorer = _is_explorer_app(frontmost_bundle, frontmost_app)
+    for el in targets:
+        if not isinstance(el, dict):
+            continue
+        el_bundle = el.get("bundle") or el.get("target_bundle")
+        el_app = el.get("app") or el.get("target_app") or el.get("application")
+        if _is_terminal_or_launcher_app(
+            el_bundle if isinstance(el_bundle, str) else None,
+            el_app if isinstance(el_app, str) else None,
+        ):
+            return True
+        if _is_run_dialog(_target_dialog(el)):
+            return True
+        el_in_explorer = in_explorer or _is_explorer_app(
+            el_bundle if isinstance(el_bundle, str) else None,
+            el_app if isinstance(el_app, str) else None,
+        )
+        if el_in_explorer and _is_explorer_address_bar(el):
+            return True
+        role = str(el.get("role") or "")
+        if role.lower() == "terminal":
+            return True
+        own_names = [n.replace("_", " ") for n in element_names(el)]
+        if role in _TERMINAL_ELEMENT_ROLES and any(TERMINAL_LIKE.search(n) for n in own_names):
+            return True
+        el_bundle_norm = el_bundle.strip().lower() if isinstance(el_bundle, str) else ""
+        el_bundle_tok = _norm_app_token(el_bundle) if isinstance(el_bundle, str) else ""
+        el_app_tok = _norm_app_token(el_app) if isinstance(el_app, str) else ""
+        el_in_ide = in_ide or (
+            el_bundle_norm in CODE_EDITOR_APPS or el_bundle_tok in _IDE_APP_NAMES or el_app_tok in _IDE_APP_NAMES
+        )
+        if el_in_ide:
+            is_editor_buffer = any(CODE_EDITOR_AREA.search(n) or _CJK_EDITOR_BUFFER.search(n) for n in own_names)
+            around = [n.replace("_", " ") for n in element_surroundings(el)]
+            if any(TERMINAL_LIKE.search(n) for n in around):
+                return True
+            if not is_editor_buffer and any(_CJK_TERMINAL_LIKE.search(n) for n in around):
+                return True
+    return False
 
 
 def element_surroundings(el: dict) -> list[str]:

@@ -2,7 +2,6 @@
 //! Never execute a model-supplied path, command line, URL or shortcut.
 use super::{catalog, input, monitor, probe};
 use crate::catalog as app_catalog;
-use freefall_client_core::timing::mark;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -87,13 +86,13 @@ fn is_default_browser_path(path: &str) -> bool {
 fn check(epoch: LaunchEpoch) -> Result<(), String> {
     super::interrupt::check()?;
     let Some((input, motion)) = monitor::motion_epoch() else {
-        return Err("input: stopped".into());
+        return Err("mode_unavailable: stopped".into());
     };
     if input != epoch.input {
-        return Err("input: stopped".into());
+        return Err("stale_context: user input during launch".into());
     }
     if motion != epoch.motion && !launch_motion_allowed(epoch.cursor, current_cursor_pos()) {
-        return Err("input: stopped".into());
+        return Err("stale_context: user pointer motion during launch".into());
     }
     Ok(())
 }
@@ -147,39 +146,6 @@ fn activation_window(matches: &[(isize, u32)], pid: u32, before: &[isize]) -> Op
         return new.next().is_none().then_some(h);
     }
     if let [(h, _)] = matches { Some(*h) } else { None }
-}
-
-// Read-only snapshot after the deadline. Never promote or retry a window here.
-fn desktop_timeout(path: &str, display_spec: Option<&str>) {
-    let mut state = "open_no_matching_window";
-    for w in probe::raw_windows() {
-        if w.tool || !probe::image_path(w.pid).is_some_and(|v| desktop_image(path, &v)) {
-            continue;
-        }
-        if !w.visible || w.cloaked {
-            if state == "open_no_matching_window" {
-                state = "open_hidden";
-            }
-            continue;
-        }
-        let h = probe::hwnd(w.hwnd);
-        if !input::in_scope_for(h, display_spec) {
-            state = "open_scope_mismatch";
-            continue;
-        }
-        // SAFETY: read-only checks of a potentially stale window handle.
-        state = unsafe {
-            if IsIconic(h).as_bool() {
-                "open_still_minimized"
-            } else if GetForegroundWindow() == h {
-                "open_front_at_snapshot"
-            } else {
-                "open_not_foreground"
-            }
-        };
-        break;
-    }
-    mark(state);
 }
 
 fn named_main(w: &crate::winlist::RawWindow, name: &str, path: &str) -> bool {
@@ -281,7 +247,6 @@ fn shell_button(name: &str, epoch: LaunchEpoch, display_spec: Option<&str>) -> R
             return Err("off_target_window".into());
         }
         check(epoch)?;
-        mark("open_shell_invoke");
         super::interrupt::check()?;
         pattern.Invoke().map_err(|_| "focus_unverified".to_string())?;
         Ok(true)
@@ -291,35 +256,22 @@ fn shell_button(name: &str, epoch: LaunchEpoch, display_spec: Option<&str>) -> R
 fn wake_from_shell(name: &str, epoch: LaunchEpoch, display_spec: Option<&str>) -> Result<bool, String> {
     let invoked = shell_button(name, epoch, display_spec)?;
     check(epoch)?;
-    if !invoked && std::env::var("STARDIVE_GATEWAY_MIC").as_deref() == Ok("1") {
-        mark("open_needs_location");
-        return Err("open_needs_location".into());
-    }
     Ok(invoked)
 }
 
 fn request_focus(h: HWND) {
-    mark("open_focus_requested");
     // SAFETY: callers verified the matching HWND and checked the motion epoch.
     unsafe {
         if IsIconic(h).as_bool() {
             if super::interrupt::check().is_err() {
                 return;
             }
-            mark(if ShowWindowAsync(h, SW_RESTORE).as_bool() {
-                "open_restore_queued"
-            } else {
-                "open_restore_failed"
-            });
+            let _ = ShowWindowAsync(h, SW_RESTORE);
         }
         if super::interrupt::check().is_err() {
             return;
         }
-        mark(if SetForegroundWindow(h).as_bool() {
-            "open_focus_accepted"
-        } else {
-            "open_focus_denied"
-        });
+        let _ = SetForegroundWindow(h);
     }
 }
 
@@ -377,65 +329,52 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
     if !desktop || display_spec.is_none() {
         return Err("off_target_window".into());
     }
-    let (input, motion) = monitor::motion_epoch().ok_or("input: stopped")?;
+    let (input, motion) = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
     let epoch = LaunchEpoch {
         input,
         motion,
         cursor: current_cursor_pos(),
     };
-    mark("open_lookup");
     let app = find(name)?;
     check(epoch)?;
     let mut activated = None;
     let mut before = Vec::new();
     let mut requested = false;
+    let mut spawned = false;
     let mut restored = None;
     match &app {
         App::Desktop(path) => {
             let windows = desktop_windows(path);
-            let mut hits = windows.iter().filter(|w| w.visible);
-            let mut hidden = windows.iter().filter(|w| !w.visible && named_main(w, name, path));
-            if let Some(w) = hits.next() {
-                mark("open_existing");
+            let mut in_scope_hits = windows
+                .iter()
+                .filter(|w| w.visible && foreground_matches(probe::hwnd(w.hwnd), &app, None, display_spec));
+            let mut any_visible = windows.iter().filter(|w| w.visible);
+            let mut in_scope_hidden = windows.iter().filter(|w| {
+                !w.visible
+                    && named_main(w, name, path)
+                    && input::on_selected_display_for(probe::hwnd(w.hwnd), None, display_spec)
+                    && probe::pid_of(probe::hwnd(w.hwnd)) == w.pid
+                    && probe::image_path(w.pid).is_some_and(|v| desktop_image(path, &v))
+            });
+            if let Some(w) = in_scope_hits.next() {
                 let h = probe::hwnd(w.hwnd);
-                if hits.next().is_some() {
-                    mark("open_ambiguous");
-                    return Err("ambiguous_app".into());
-                }
-                if !foreground_matches(h, &app, None, display_spec) {
-                    mark("open_candidate_rejected");
-                    return Err("off_target_window".into());
-                }
                 check(epoch)?;
                 requested = true;
-                // SAFETY: do not toggle or reactivate an already focused app.
+                // SAFETY: activate topmost Z-order visible window on the shared display (1:1 with macOS NSWorkspace).
                 if unsafe { GetForegroundWindow() } != h || w.iconic {
                     request_focus(h);
                 }
-            } else if let Some(w) = hidden.next() {
+            } else if any_visible.next().is_some() {
+                return Err("off_target_window".into());
+            } else if let Some(w) = in_scope_hidden.next() {
                 let h = probe::hwnd(w.hwnd);
-                if hidden.next().is_some() {
-                    mark("open_ambiguous");
-                    return Err("ambiguous_app".into());
-                }
                 let start = probe::start_time(w.pid).ok_or("off_target_window")?;
-                if !input::on_selected_display_for(h, None, display_spec)
-                    || probe::pid_of(h) != w.pid
-                    || !probe::image_path(w.pid).is_some_and(|v| desktop_image(path, &v))
-                    || !named_main(w, name, path)
-                {
-                    mark("open_candidate_rejected");
-                    return Err("off_target_window".into());
-                }
                 check(epoch)?;
-                mark("open_hidden_main");
-                // SAFETY: unique catalog-matched main window on the selected monitor.
+                // SAFETY: catalog-matched main window on the selected monitor.
                 super::interrupt::check()?;
                 if !unsafe { ShowWindowAsync(h, if w.iconic { SW_RESTORE } else { SW_SHOW }) }.as_bool() {
-                    mark("open_restore_failed");
-                    return Err("focus_unverified".into());
+                    return Err("open_failed".into());
                 }
-                mark("open_restore_queued");
                 restored = Some((w.pid, start));
             } else if !crate::catalog::is_default_browser_query(name)
                 && !is_default_browser_path(path)
@@ -444,9 +383,8 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
                     .any(|w| !w.visible && input::on_selected_display_for(probe::hwnd(w.hwnd), None, display_spec))
                 && wake_from_shell(name, epoch, display_spec)?
             {
-                mark("open_shell_checked");
+                spawned = true;
             } else {
-                mark("open_no_visible_candidate");
                 if !Path::new(path).is_file() {
                     return Err("open_not_found".into());
                 }
@@ -480,11 +418,10 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
                     .stderr(std::process::Stdio::null());
                 super::interrupt::check()?;
                 let _child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
-                mark("open_spawned");
+                spawned = true;
             }
         }
         App::Packaged(id) => {
-            mark("open_packaged");
             before = probe::raw_windows().into_iter().map(|w| w.hwnd).collect();
             // SAFETY: activate only the catalog-provided package ID, without arguments.
             unsafe {
@@ -505,17 +442,20 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
     let mut until = Instant::now() + base_wait;
     let mut extended_for_helper = false;
     let mut next_probe = Instant::now() + Duration::from_millis(300);
-    let mut ambiguous = false;
+    let dispatched = |req: bool| req || spawned || activated.is_some() || restored.is_some();
     loop {
-        check(epoch)?;
+        if let Err(e) = check(epoch) {
+            return if dispatched(requested) { Ok(None) } else { Err(e) };
+        }
         // SAFETY: read-only query. No launch retry on timeout or focus refusal.
         let front = unsafe { GetForegroundWindow() };
         if foreground_matches(front, &app, activated, display_spec)
             && restored.is_none_or(|(pid, start)| probe::pid_of(front) == pid && probe::start_time(pid) == Some(start))
             && unsafe { !IsIconic(front).as_bool() && GetForegroundWindow() == front }
         {
-            freefall_client_core::timing::mark("open_verified");
-            check(epoch)?;
+            if let Err(e) = check(epoch) {
+                return if dispatched(requested) { Ok(None) } else { Err(e) };
+            }
             let owner = probe::owner_of(front).0;
             return Ok(probe::start_time(owner).map(|start| Activation {
                 hwnd: front.0 as isize,
@@ -529,13 +469,18 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
         // 1:1 with macOS PR #699 Executor.waitFrontmost + TransientFocusPolicy:
         // fail closed immediately on security prompts; grant one bounded extension
         // (min(base_wait, 250ms)) when an IME / text-input helper briefly holds focus.
-        apply_transient_focus_policy(
+        if let Err(e) = apply_transient_focus_policy(
             super::desktop_guard::foreground_owner_kind(),
             base_wait,
             &mut until,
             &mut extended_for_helper,
-        )
-        .map_err(str::to_owned)?;
+        ) {
+            return if dispatched(requested) {
+                Ok(None)
+            } else {
+                Err(e.to_owned())
+            };
+        }
         // A tray restore or launcher can produce a new HWND without taking focus.
         // Re-enumerate, never start a second instance or repeat an activation.
         if let App::Desktop(path) = &app
@@ -544,23 +489,21 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
         {
             next_probe = Instant::now() + Duration::from_millis(250);
             let windows = desktop_windows(path);
-            let mut visible = windows.iter().filter(|w| w.visible);
-            if let Some(w) = visible.next() {
-                ambiguous = visible.next().is_some();
+            if let Some(w) = windows
+                .iter()
+                .filter(|w| w.visible && foreground_matches(probe::hwnd(w.hwnd), &app, None, display_spec))
+                .find(|w| restored.is_none_or(|(pid, start)| w.pid == pid && probe::start_time(pid) == Some(start)))
+            {
                 let h = probe::hwnd(w.hwnd);
-                if !ambiguous
-                    && foreground_matches(h, &app, None, display_spec)
-                    && restored.is_none_or(|(pid, start)| w.pid == pid && probe::start_time(pid) == Some(start))
-                {
-                    check(epoch)?;
-                    requested = true;
-                    mark("open_reacquired");
-                    request_focus(h);
+                if let Err(e) = check(epoch) {
+                    return if dispatched(requested) { Ok(None) } else { Err(e) };
                 }
+                requested = true;
+                request_focus(h);
             }
         }
         // Store apps can return a transient launch PID and reuse a hosted CoreWindow.
-        // Focus only one verified in-scope match, never issue a second activation.
+        // Focus verified in-scope match, never issue a second activation.
         if let Some(pid) = activated.filter(|_| !requested && Instant::now() >= next_probe) {
             next_probe = Instant::now() + Duration::from_millis(250);
             let candidates: Vec<_> = probe::raw_windows()
@@ -569,30 +512,26 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
                 .filter(|w| foreground_matches(probe::hwnd(w.hwnd), &app, activated, display_spec))
                 .map(|w| (w.hwnd, probe::owner_of(probe::hwnd(w.hwnd)).0))
                 .collect();
-            ambiguous = candidates.len() > 1;
-            if let Some(raw) = activation_window(&candidates, pid, &before) {
-                ambiguous = false;
+            let chosen = activation_window(&candidates, pid, &before).or_else(|| candidates.first().map(|(h, _)| *h));
+            if let Some(raw) = chosen {
                 let h = probe::hwnd(raw);
-                check(epoch)?;
-                if !foreground_matches(h, &app, activated, display_spec) {
-                    return Err("focus_unverified".into());
+                if let Err(e) = check(epoch) {
+                    return if dispatched(requested) { Ok(None) } else { Err(e) };
                 }
-                requested = true;
-                request_focus(h);
+                if foreground_matches(h, &app, activated, display_spec) {
+                    requested = true;
+                    request_focus(h);
+                }
             }
         }
         if Instant::now() >= until {
-            mark("open_timeout");
-            if let App::Desktop(path) = &app
-                && std::env::var("STARDIVE_TIMELINE").as_deref() == Ok("1")
-            {
-                desktop_timeout(path, display_spec);
+            // Fact-only reporting (R-OPEN-04/05, 1:1 with macOS performOpen): once an app
+            // launch or activation request has been dispatched, report `Ok(None)` (`open_state == "unknown"`)
+            // so the brain observes the screen and decides whether to wait or retry.
+            if dispatched(requested) {
+                return Ok(None);
             }
-            if ambiguous {
-                mark("open_ambiguous");
-                return Err("ambiguous_app".into());
-            }
-            return Err("focus_unverified".into());
+            return Err("open_failed".into());
         }
         std::thread::sleep(Duration::from_millis(20));
     }

@@ -148,19 +148,24 @@ def _load_runtime(patch_root: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _save_active(patch_root: Path, data: dict) -> None:
-    patch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    active_path = patch_root / "active.json"
-    raw = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    with tempfile.NamedTemporaryFile(dir=patch_root, prefix=".active-", suffix=".tmp", delete=False) as fh:
-        fh.write(raw)
+def _write_bytes_atomic(target: Path, data: bytes) -> None:
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}-", suffix=".tmp", delete=False) as fh:
+        fh.write(data)
         tmp_name = fh.name
     try:
         if os.name != "nt":
             os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, active_path)
+        os.replace(tmp_name, target)
     finally:
         Path(tmp_name).unlink(missing_ok=True)
+
+
+def _save_active(patch_root: Path, data: dict) -> None:
+    patch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    active_path = patch_root / "active.json"
+    raw = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _write_bytes_atomic(active_path, raw)
 
 
 def runtime_status(patch_root: Path | None = None, brain_dir: Path | None = None) -> dict:
@@ -185,7 +190,20 @@ def runtime_status(patch_root: Path | None = None, brain_dir: Path | None = None
         if isinstance(failures, int) and not isinstance(failures, bool) and failures < MAX_PATCH_FAILURES:
             pv = active.get("patch_version")
             rel = active.get("path")
-            if isinstance(pv, str) and isinstance(rel, str) and (root / rel / "freefall" / "__init__.py").is_file():
+            verified_dir = root / "verified" / pv if isinstance(pv, str) and pv else None
+            has_verified = (
+                verified_dir is not None
+                and (verified_dir / HOTFIX_MANIFEST_NAME).is_file()
+                and not (verified_dir / HOTFIX_MANIFEST_NAME).is_symlink()
+                and (verified_dir / HOTFIX_SIGNATURE_NAME).is_file()
+                and not (verified_dir / HOTFIX_SIGNATURE_NAME).is_symlink()
+            )
+            if (
+                isinstance(pv, str)
+                and isinstance(rel, str)
+                and has_verified
+                and (root / rel / "freefall" / "__init__.py").is_file()
+            ):
                 try:
                     if parse_version4(pv) > parse_version4(base_version):
                         active_version = pv
@@ -464,8 +482,10 @@ class FoundHotfix:
         }
 
 
-def _fetch_hotfix_manifest(feed: Feed, keys: list[bytes], timeout: float) -> tuple[HotfixManifest, str] | None:
-    """Fetch & Ed25519-verify ``stardive-hotfix.json`` from ``feed``.
+def _fetch_hotfix_manifest_bundle(
+    feed: Feed, keys: list[bytes], timeout: float
+) -> tuple[HotfixManifest, str, bytes, bytes] | None:
+    """Fetch & Ed25519-verify ``stardive-hotfix.json`` from ``feed``, returning raw bytes + sig.
 
     Returns ``None`` on HTTP 404 (no hotfix published on this mirror yet).
     Tampered signatures always raise a non-recoverable ``UpdateError`` (fail closed).
@@ -484,7 +504,7 @@ def _fetch_hotfix_manifest(feed: Feed, keys: list[bytes], timeout: float) -> tup
             raise
         update.verify_signature(raw, sig, keys)
         m = parse_hotfix_manifest(raw)
-        return m, m.notes_url or feed.releases_page
+        return m, m.notes_url or feed.releases_page, raw, sig
 
     # GitHub Releases fallback: find newest published release carrying hotfix manifest + sig.
     raw_list = update.fetch(
@@ -519,7 +539,15 @@ def _fetch_hotfix_manifest(feed: Feed, keys: list[bytes], timeout: float) -> tup
     m = parse_hotfix_manifest(raw)
     if m.tag != tag:
         raise UpdateError(f"The signed hotfix manifest is for {m.tag}, not {tag}, so the update was refused.")
-    return m, feed.download_base + f"/{feed.repo}/releases/tag/{tag}"
+    return m, feed.download_base + f"/{feed.repo}/releases/tag/{tag}", raw, sig
+
+
+def _fetch_hotfix_manifest(feed: Feed, keys: list[bytes], timeout: float) -> tuple[HotfixManifest, str] | None:
+    bundle = _fetch_hotfix_manifest_bundle(feed, keys, timeout)
+    if bundle is None:
+        return None
+    manifest, rel_url, _, _ = bundle
+    return manifest, rel_url
 
 
 def check_hotfix(
@@ -596,11 +624,11 @@ def download_and_apply(
     failures: list[str] = []
     for idx, candidate in enumerate(feeds):
         try:
-            got = _fetch_hotfix_manifest(candidate, keys, check_timeout)
+            got = _fetch_hotfix_manifest_bundle(candidate, keys, check_timeout)
             if got is None:
                 failures.append(f"{candidate.source_label}: no hotfix manifest")
                 continue
-            manifest, rel_url = got
+            manifest, rel_url, manifest_raw, sig_raw = got
             ok, reason = is_eligible(
                 manifest,
                 shell_version=shell_version,
@@ -630,15 +658,31 @@ def download_and_apply(
             archive_path = Path(downloaded["path"])
             versions_dir = root / "versions"
             versions_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            verified_root = root / "verified"
+            verified_root.mkdir(mode=0o700, parents=True, exist_ok=True)
             staging_dir = Path(tempfile.mkdtemp(prefix=f".staging-{manifest.version}-", dir=versions_dir))
+            verified_staging = Path(tempfile.mkdtemp(prefix=f".staging-{manifest.version}-", dir=verified_root))
             final_dir = versions_dir / manifest.version
+            final_verified_dir = verified_root / manifest.version
             try:
+                if os.name != "nt":
+                    os.chmod(verified_staging, 0o700)
                 file_count = extract_brain_archive(archive_path, staging_dir)
+                _write_bytes_atomic(verified_staging / HOTFIX_MANIFEST_NAME, manifest_raw)
+                _write_bytes_atomic(verified_staging / HOTFIX_SIGNATURE_NAME, sig_raw)
+                verified_archive = verified_staging / manifest.asset.name
+                os.replace(archive_path, verified_archive)
+                if os.name != "nt":
+                    os.chmod(verified_archive, 0o600)
+                if final_verified_dir.exists():
+                    shutil.rmtree(final_verified_dir)
+                os.replace(verified_staging, final_verified_dir)
                 if final_dir.exists():
                     shutil.rmtree(final_dir)
                 os.replace(staging_dir, final_dir)
             except Exception:
                 shutil.rmtree(staging_dir, ignore_errors=True)
+                shutil.rmtree(verified_staging, ignore_errors=True)
                 raise
             finally:
                 archive_path.unlink(missing_ok=True)
@@ -649,6 +693,8 @@ def download_and_apply(
                 "base_version": shell_version,
                 "deps_sha256": deps_sha256,
                 "path": f"versions/{manifest.version}",
+                "verified": f"verified/{manifest.version}",
+                "archive": manifest.asset.name,
                 "sha256": manifest.asset.sha256,
                 "failures": 0,
                 "healthy": False,
@@ -656,6 +702,7 @@ def download_and_apply(
             _save_active(root, active_payload)
             (root / "runtime.json").unlink(missing_ok=True)
             _prune_old_versions(versions_dir, keep=manifest.version)
+            _prune_old_versions(verified_root, keep=manifest.version)
             return {
                 **FoundHotfix(manifest, rel_url).as_json(current_version, plat, candidate),
                 "status": "applied",

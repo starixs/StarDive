@@ -65,3 +65,176 @@ def test_ask_parses_structured_options_and_falls_back_cleanly():
     simple = parse_dsl_line("ask 要发给谁？")
     assert simple is not None
     assert simple.args == {"text": "要发给谁？"}
+
+
+def test_multipoint_drag_dsl_wire_remap_and_events():
+    from freefall.act.events import HeldState, plan_events
+    from freefall.act.mapping import Mapping
+    from freefall.commands import parse_line
+    from freefall.live.qwen_direct import _replay_norm_key, dsl_to_stardive_line
+    from freefall.stardive.vision import remap_dsl_command_from_crop_region
+
+    # Two-point drag preserves legacy args shape (no points key).
+    two = parse_dsl_line("drag 100 200 300 400")
+    assert two is not None and two.args == {"x1": 100, "y1": 200, "x2": 300, "y2": 400}
+
+    # Multi-point curve drag parses cleanly and preserves x1/y1/x2/y2 + full points.
+    curve = parse_dsl_line("drag 500 300 560 350 540 430 460 430 440 350 500 300")
+    assert curve is not None
+    assert curve.verb == "drag"
+    assert curve.args["x1"] == 500 and curve.args["y1"] == 300
+    assert curve.args["x2"] == 500 and curve.args["y2"] == 300
+    assert len(curve.args["points"]) == 6
+
+    # Invalid counts rejected (odd number of coords, >40 waypoints).
+    assert parse_dsl_line("drag 100 200 300 400 500") is None
+    assert parse_dsl_line("drag " + " ".join(["100 200"] * 41)) is None
+
+    # Replay keys distinguish two different closed curves with identical start/end.
+    curve_b = parse_dsl_line("drag 500 300 440 350 460 430 540 430 560 350 500 300")
+    assert _replay_norm_key(curve) != _replay_norm_key(curve_b)
+
+    # Crop remapping maps every waypoint into full-screen normalized space.
+    remapped = remap_dsl_command_from_crop_region(curve, (200.0, 100.0, 500.0, 500.0))
+    assert remapped.args["points"][0] == [450, 250]
+    assert remapped.args["points"][1] == [480, 275]
+    assert remapped.args["x1"] == 450 and remapped.args["y1"] == 250
+
+    # Wire line translation -> commands.parse_line -> act.events.plan_events.
+    wire = dsl_to_stardive_line(curve, 1000, 1000)
+    assert wire == "drag 500 300 560 350 540 430 460 430 440 350 500 300"
+    parsed = parse_line(wire, width=1000, height=1000)
+    assert parsed.verb == "drag" and len(parsed.args["points"]) == 6
+    evs = plan_events(parsed, Mapping(1000, 1000, 0.0, 0.0, 1000.0, 1000.0), HeldState())
+    kinds = [e.kind for e in evs]
+    assert kinds[0] == "mouse_move" and kinds[1] == "mouse_down" and kinds[-1] == "mouse_up"
+    drags = [e for e in evs if e.kind == "mouse_drag"]
+    assert len(drags) == 10  # 5 segments * 2 substeps
+    assert (drags[1].x, drags[1].y) == (560.5, 350.5)
+    assert (drags[-1].x, drags[-1].y) == (500.5, 300.5)
+
+
+def test_hold_key_release_key_dsl_and_wire_translation():
+    from freefall.commands import parse_line
+    from freefall.live.qwen_direct import dsl_to_stardive_line
+    from freefall.stardive.dsl import ActionCommand
+
+    # Valid modifier keys canonicalize cleanly across aliases.
+    assert parse_dsl_line("hold_key ctrl") == ActionCommand("hold_key", {"key": "control"}, raw="hold_key ctrl")
+    assert parse_dsl_line("release_key ctrl") == ActionCommand(
+        "release_key", {"key": "control"}, raw="release_key ctrl"
+    )
+    assert parse_dsl_line("hold shift") == ActionCommand("hold_key", {"key": "shift"}, raw="hold shift")
+    assert parse_dsl_line("release alt") == ActionCommand("release_key", {"key": "option"}, raw="release alt")
+    assert parse_dsl_line("按住 cmd") == ActionCommand("hold_key", {"key": "cmd"}, raw="按住 cmd")
+    assert parse_dsl_line("松开 shift") == ActionCommand("release_key", {"key": "shift"}, raw="松开 shift")
+
+    # Reject non-modifier keys, mouse, and multi-token garbage.
+    assert parse_dsl_line("hold_key mouse") is None
+    assert parse_dsl_line("hold mouse left") is None
+    assert parse_dsl_line("hold_key a") is None
+    assert parse_dsl_line("hold_key enter") is None
+    assert parse_dsl_line("hold_key ctrl shift") is None
+    assert parse_dsl_line("release_key") is None
+
+    # Wire translation round-trips cleanly through commands.parse_line.
+    h = parse_dsl_line("hold_key ctrl")
+    r = parse_dsl_line("release_key ctrl")
+    assert h is not None and r is not None
+    w_h = dsl_to_stardive_line(h, 1000, 1000)
+    w_r = dsl_to_stardive_line(r, 1000, 1000)
+    assert w_h == "hold control"
+    assert w_r == "release control"
+    assert parse_line(w_h, width=1000, height=1000).verb == "hold"
+    assert parse_line(w_r, width=1000, height=1000).verb == "release"
+
+
+def test_on_demand_prompt_slimming_and_held_key_auto_release():
+    import asyncio
+    from types import SimpleNamespace
+    from freefall.config import Config
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.server.session import Session
+    from freefall.stardive.context import DEFAULT_SYSTEM_PROMPT
+    from freefall.ui_surface import CAP_UI_SURFACE
+
+    # Default prompt trims redundant overlay verbs that pollute canvas drawing while exposing hold_key/release_key.
+    assert "- hold_key MOD" in DEFAULT_SYSTEM_PROMPT
+    assert "- release_key MOD" in DEFAULT_SYSTEM_PROMPT
+    for noisy in ("- draw_ink ", "- draw_arrow ", "- draw_line "):
+        assert noisy not in DEFAULT_SYSTEM_PROMPT
+
+    class _NoopWS:
+        async def send(self, text: str) -> None:
+            return None
+
+    class _NoopAdapter:
+        arch = "realtime"
+        model = "test"
+
+        async def open(self, system_prompt: str) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    async def run():
+        s = Session(Config(stt="none"), _NoopWS())
+        s.mode = "drive"
+        s.capture_mode = "screen"
+        s.capabilities = {CAP_UI_SURFACE}
+        dispatched: list[str] = []
+
+        async def fake_dispatch(cmd, step):
+            dispatched.append(f"{cmd.verb} {cmd.args.get('key', '')}".strip())
+            step.acknowledged_at = 1.0
+
+        s.dispatch = fake_dispatch  # type: ignore[method-assign]
+        s.ring.newest = lambda: SimpleNamespace(width=1000, height=1000, seq=1)  # type: ignore[method-assign]
+
+        agent = QwenDirectLiveAgent(s, spec="qwen-direct:test", adapter=_NoopAdapter(), db_path=":memory:")
+        try:
+            # Ordinary desktop prompt omits bloated ui JSON, vfs_patch, and callout instructions.
+            ordinary = agent._effective_base_prompt(user_hint="点击保存按钮并关闭弹窗")
+            assert "vfs_patch" not in ordinary
+            assert '"preset":"countdown"' not in ordinary
+            assert "callout X Y" not in ordinary
+
+            # Timer/widget intent activates ui JSON rule on-demand.
+            timer_p = agent._effective_base_prompt(user_hint="帮我设一个 10 秒倒计时")
+            assert '"preset":"countdown"' in timer_p
+            assert "vfs_patch" not in timer_p
+
+            # Notes/draft intent activates VFS rule on-demand.
+            notes_p = agent._effective_base_prompt(user_hint="把要点记到草稿笔记里")
+            assert "vfs_patch" in notes_p
+            assert '"preset":"countdown"' not in notes_p
+
+            # Auto-release safety invariant: forgotten held modifiers are released in LIFO order.
+            agent._held_keys = ["control", "shift"]
+            await agent._release_held_keys()
+            assert agent._held_keys == []
+            assert dispatched == ["release shift", "release control"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_two_point_drag_steps_scale_with_distance():
+    from freefall.act.events import HeldState, plan_events
+    from freefall.act.mapping import Mapping
+    from freefall.commands import parse_line
+
+    m = Mapping(1000, 1000, 0.0, 0.0, 1000.0, 1000.0, 1)
+    short_evs = plan_events(parse_line("drag 0 0 100 100", width=1000, height=1000), m, HeldState())
+    assert sum(1 for e in short_evs if e.kind == "mouse_drag") == 8
+    assert any(e.kind == "sleep" and e.ms == 12 for e in short_evs)
+
+    med_evs = plan_events(parse_line("drag 0 500 600 500", width=1000, height=1000), m, HeldState())
+    assert sum(1 for e in med_evs if e.kind == "mouse_drag") == 25
+    assert any(e.kind == "sleep" and e.ms == 8 for e in med_evs)
+
+    long_evs = plan_events(parse_line("drag 0 0 999 999", width=1000, height=1000), m, HeldState())
+    assert sum(1 for e in long_evs if e.kind == "mouse_drag") == 32
+    assert any(e.kind == "sleep" and e.ms == 8 for e in long_evs)

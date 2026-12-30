@@ -3,16 +3,13 @@
 import asyncio
 import json
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
-from freefall.config import ARK_SEED
 from freefall.providers.fake import FakeProvider
 from freefall.server import windows_memory as wm
-from freefall.server import windows_ui as ui
-from freefall.server.session import HISTORY_TTL_S, MEMORY_START
+from freefall.server.session import MEMORY_START
 
 from brain_host import as_brain_host
 from test_server import ack, client, send, until
@@ -28,18 +25,29 @@ def store(tmp_path, monkeypatch):
 
 def test_default_on_and_explicit_off_survives_empty_store(store):
     assert store.enabled and wm.Memory("raixis").enabled
+    assert store.path == Path.home() / ".stardive" / "memory.bin"
     assert not store.path.exists()
     store.record("first task")
     assert wm.Memory("ark").tasks == ["first task"]
+    assert wm.Memory("raixis").tasks == ["first task"]
     store.update(dict(action="clear"))
     assert wm.Memory("ark").enabled and not wm.Memory("ark").tasks
     store.update(dict(action="toggle", enabled=False))
     reopened = wm.Memory("ark")
-    assert not reopened.enabled and wm.Memory("raixis").enabled
+    assert not reopened.enabled and not wm.Memory("raixis").enabled
     reopened.record("ignored")
-    assert not wm.Memory("ark").tasks
+    assert not wm.Memory("ark").tasks and not wm.Memory("raixis").tasks
     reopened.update(dict(action="toggle", enabled=True))
-    assert wm.Memory("ark").enabled
+    assert wm.Memory("ark").enabled and wm.Memory("raixis").enabled
+
+
+def test_each_update_merges_intervening_writes(store):
+    other = wm.Memory("ark")
+    for color in ("red", "blue"):
+        other.update(dict(action="add", text=color))
+        result = store.update(dict(action="add", text="use " + color))
+        assert result["preferences"][:2] == ["use " + color, color]
+    assert wm.Memory("ark").preferences == ["use blue", "blue", "use red", "red"]
 
 
 def test_local_memory_policy(store):
@@ -53,9 +61,9 @@ def test_local_memory_policy(store):
     assert len(store.tasks) == 2
     assert "默认用中文回复".encode() not in store.path.read_bytes()
     assert wm.Memory("ark").context() == store.context()
-    assert not wm.Memory("raixis").context()
+    assert wm.Memory("raixis").context() == store.context()
     store.update(dict(action="toggle", enabled=False))
-    assert not wm.Memory("ark").context()
+    assert not wm.Memory("ark").context() and not wm.Memory("raixis").context()
     store.record("ignored")
     assert "ignored" not in store.tasks
     store.update(dict(action="remove", kind="preferences", text="i use arc"))
@@ -65,7 +73,7 @@ def test_local_memory_policy(store):
     assert not reopened.enabled and not reopened.tasks and not reopened.preferences
 
 
-def test_limits_and_isolation(store):
+def test_limits_and_global_tag_validation(store):
     store.update(dict(action="toggle", enabled=True))
     for i in range(16):
         store.record("我喜欢 " + str(i) + " " + "示例" * 200)
@@ -73,61 +81,10 @@ def test_limits_and_isolation(store):
     assert len(store.tasks[0]) == 200
     assert len(store.context()) == 1500
     assert store.context().startswith("Stated preferences: 我喜欢 15")
-    other = wm.Memory("raixis")
-    other.path.write_bytes(store.path.read_bytes())
+    assert wm.Memory("raixis").tasks == store.tasks
+    store.path.write_bytes(wm._encode(store.snapshot(), b"stardive-memory-wrong-v1\0"))
     with pytest.raises(ValueError):
         wm.Memory("raixis")
-
-
-def test_two_windows_jobs_keep_results_private_and_expire(store, monkeypatch):
-    as_brain_host(monkeypatch, "windows")
-    events = []
-    store.update(dict(action="toggle", enabled=True))
-    store.update(dict(action="add", text="请记住，默认用中文回复"))
-    monkeypatch.setattr(ui, "_enabled", True)
-    monkeypatch.setattr(ui, "_loop", None)
-    monkeypatch.setattr(ui, "_session", None)
-    monkeypatch.setattr(ui, "_previous", None)
-    monkeypatch.setattr(ui, "send", lambda event, **kw: events.append((event, kw)))
-    monkeypatch.setenv("STARDIVE_MEMORY_PROVIDER", "ark")
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script='done "result-42"\n'))
-
-    async def run():
-        async with client(platform="windows") as (ws, s):
-            s.cfg.provider = ARK_SEED
-            assert ui.attach(s)
-            s.cfg.provider = "fake"
-            assert "默认用中文回复" in s.live_context()
-            await send(ws, "input.text.append", text="计算二十三加十九")
-            await ack(ws, (await until(ws, "computer.commands"))["cmds"][0])
-            await until(ws, "task.updated", state="done")
-            if s.job:
-                await s.job
-            s.tasks.add("Always leak this", activate=False)
-            assert wm.Memory("ark").tasks == ["计算二十三加十九"]
-            assert "result-42" not in wm.Memory("ark").context()
-        carried = next(data["value"] for event, data in events if event == "private_context")
-        assert "result-42" in str(carried)
-        monkeypatch.setattr(ui, "_previous", json.loads(json.dumps(carried)))
-        async with client(platform="windows") as (_, s):
-            s.cfg.provider = ARK_SEED
-            assert ui.attach(s)
-            s.cfg.provider = "fake"
-            b = s.brain(planning=True)
-            assert any(MEMORY_START in hint for hint in b.private_hints)
-            assert any("result-42" in hint for hint in b.private_hints)
-            s.mode = "background"
-            assert not s.history
-            s.mode = "drive"
-            assert not s.history
-            carried["tasks"][0][0] = time.monotonic() - HISTORY_TTL_S - 1
-            ui.restore_context(s, carried)
-            assert not s.history
-            s._history.append((s.clock.now(), s.mode, "密码", "hidden", True))
-            ui.save_context(s)
-            assert not events[-1][1]["value"]["tasks"]
-
-    asyncio.run(run())
 
 
 def test_resident_ws_session_keeps_multiturn_context_and_cascades_memory_clear(tmp_path, monkeypatch):
@@ -255,7 +212,7 @@ def test_windows_memory_edit_preference_and_reject_secrets(store):
     assert wm.Memory("ark").preferences == ["回复尽量简短"]
 
 
-def test_failed_stopped_and_asked_tasks_never_pollute_windows_memory(store, monkeypatch):
+def test_fastbrain_task_events_report_completion_semantics_for_client_memory(store, monkeypatch):
     from freefall.config import ARK_SEED, Config
     from freefall.server.session import Session
 
@@ -270,40 +227,38 @@ def test_failed_stopped_and_asked_tasks_never_pollute_windows_memory(store, monk
             self.events.append(json.loads(raw))
 
     async def run():
-        # 1. Fast-brain task: stopped and asked must NOT write to desktop_memory; done MUST write.
         ws = _SinkWS()
         cfg = Config(provider=ARK_SEED, decider="local", stt="none")
         s = Session(cfg, ws)
-        s.desktop_memory = store
         try:
             await s.record_fastbrain_task("请记住：失败的偏好", outcome="stopped")
             await s.record_fastbrain_task("请记住：追问中的偏好", outcome="asked")
-            assert store.tasks == [] and store.preferences == []
-
+            await s.record_fastbrain_task("请记住：sk-secret-key-value", outcome="done")
             await s.record_fastbrain_task("请记住：完成后的偏好", outcome="done")
-            assert store.tasks == ["请记住：完成后的偏好"]
-            assert store.preferences == ["完成后的偏好"]
+
+            finals = [
+                ev["data"]
+                for ev in ws.events
+                if ev["type"] == "task.updated" and ev["data"].get("state") in ("done", "stopped")
+            ]
+            assert [(f["title"], f["state"], bool(f.get("needs_input"))) for f in finals] == [
+                ("请记住：失败的偏好", "stopped", False),
+                ("请记住：追问中的偏好", "done", True),
+                ("请记住：完成后的偏好", "done", False),
+            ]
+            assert store.tasks == [] and store.preferences == []
         finally:
             await s.close()
 
-        # 2. Regular planner task: max_turns / asked must NOT pollute desktop_memory.
-        store.update(dict(action="clear"))
-        monkeypatch.setattr(ui, "_enabled", True)
-        monkeypatch.setattr(ui, "_loop", None)
-        monkeypatch.setattr(ui, "_session", None)
-        monkeypatch.setattr(ui, "_previous", None)
-        monkeypatch.setattr(ui, "send", lambda *a, **kw: None)
-        monkeypatch.setenv("STARDIVE_MEMORY_PROVIDER", "ark")
         monkeypatch.setattr(
             "freefall.server.session.get_provider", lambda *_: FakeProvider(script='say "要发给谁？"\n')
         )
         async with client(platform="windows") as (cws, cs):
-            cs.cfg.provider = ARK_SEED
-            assert ui.attach(cs)
             cs.cfg.provider = "fake"
             await send(cws, "input.text.append", text="记住：别存这条未完成任务")
             await ack(cws, (await until(cws, "computer.commands"))["cmds"][0])
-            await until(cws, "task.updated", state="done")
+            done_ev = await until(cws, "task.updated", state="done")
+            assert done_ev.get("needs_input") is True
             if cs.job:
                 await cs.job
             assert wm.Memory("ark").tasks == []

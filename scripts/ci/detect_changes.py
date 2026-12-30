@@ -124,11 +124,14 @@ def classify(paths: list[str] | None) -> dict[str, object]:
     windows_python_hit = any("windows" in p.lower() for p in norm if _matches_prefix(p, ("src/", "tests/")))
     rust_gate_hit = any(_matches_prefix(p, ("clients/brain/gate/",)) for p in norm)
     install_hit = any(p in {"scripts/install.sh", "app/scripts/bundle.sh"} for p in norm)
+    contract_doc_hit = "docs/design/client-contract.md" in norm
 
     schema = (
         global_hit
         or src_hit
+        or contract_doc_hit
         or "tests/test_protocol_spec.py" in norm
+        or "tests/test_client_contract.py" in norm
         or "app/Sources/FreefallCore/Protocol.swift" in norm
     )
 
@@ -138,7 +141,9 @@ def classify(paths: list[str] | None) -> dict[str, object]:
     #   Windows when Windows-specific code changes.
     # - Run Rust/E2E/MSI on PR only when their own directories or global/protocol files change.
     python_macos = False
-    python_ubuntu = global_hit or src_hit or tests_hit or scripts_hit or app_sources_hit or clients_hit
+    python_ubuntu = (
+        global_hit or src_hit or tests_hit or scripts_hit or app_sources_hit or clients_hit or contract_doc_hit
+    )
     python_windows = global_hit or clients_windows_hit or windows_python_hit
 
     python_matrix = [
