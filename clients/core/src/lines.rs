@@ -698,8 +698,18 @@ mod tests {
             }
         );
         assert_eq!(parse("hold esc").unwrap(), Line::Hold { key: "escape".into() });
-        assert_eq!(parse("press f1").unwrap(), Line::Press { keys: vec!["f1".into()] });
-        assert_eq!(parse("press f24").unwrap(), Line::Press { keys: vec!["f24".into()] });
+        assert_eq!(
+            parse("press f1").unwrap(),
+            Line::Press {
+                keys: vec!["f1".into()]
+            }
+        );
+        assert_eq!(
+            parse("press f24").unwrap(),
+            Line::Press {
+                keys: vec!["f24".into()]
+            }
+        );
         assert!(parse("press f+1").is_err());
         assert!(parse("press f01").is_err());
         assert!(parse("hold f01").is_err());

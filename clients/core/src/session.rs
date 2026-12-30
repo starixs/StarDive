@@ -4548,7 +4548,7 @@ mod tests {
             fn grab(
                 &mut self,
                 _display: u32,
-                _plan: &crate::backend::CapturePlan,
+                _plan: &crate::privacy::CapturePlan,
             ) -> Result<crate::backend::Frame, String> {
                 Ok(crate::backend::Frame {
                     jpeg: fakes::FIXTURE_JPEG.to_vec(),

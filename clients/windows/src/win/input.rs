@@ -525,11 +525,11 @@ fn run_background_msgs<H: Copy>(
     mut compensate_up: impl FnMut(H, u32, isize),
 ) -> Result<(), String> {
     for m in msgs {
-        match m {
-            &Msg::Mouse { x, y, .. } => {
+        match *m {
+            Msg::Mouse { x, y, .. } => {
                 resolve_point(x, y, true)?;
             }
-            &Msg::Wheel { x, y, .. } => {
+            Msg::Wheel { x, y, .. } => {
                 resolve_point(x, y, false)?;
             }
             _ => {}
@@ -539,8 +539,8 @@ fn run_background_msgs<H: Copy>(
     let res = (|| -> Result<(), String> {
         for m in msgs {
             check_interrupt()?;
-            match m {
-                &Msg::Mouse { msg, x, y, .. } => {
+            match *m {
+                Msg::Mouse { msg, x, y, .. } => {
                     let (h, lp) = resolve_point(x, y, true)?;
                     dispatch(m, Some((h, lp)))?;
                     if let Some(up_msg) = button_down_to_up(msg) {
@@ -549,7 +549,7 @@ fn run_background_msgs<H: Copy>(
                         active_down = None;
                     }
                 }
-                &Msg::Wheel { x, y, .. } => {
+                Msg::Wheel { x, y, .. } => {
                     let (h, lp) = resolve_point(x, y, false)?;
                     dispatch(m, Some((h, lp)))?;
                 }
@@ -689,6 +689,9 @@ impl Drop for Physical {
         }
     }
 }
+
+type BgReleaseEntry = (PlannedEvent, TargetBinding, Option<isize>);
+type BgReleasePlan = (Vec<String>, Vec<BgReleaseEntry>);
 
 fn physical_cursor() -> Result<POINT, String> {
     let mut point = POINT::default();
@@ -1137,9 +1140,7 @@ impl Input for WinInput {
                 self.note_bg_held(events, binding, clicked_hwnd);
                 if routed_release {
                     self.clicked = previous;
-                } else if !is_wheel
-                    && let Some(id) = clicked_hwnd
-                {
+                } else if !is_wheel && let Some(id) = clicked_hwnd {
                     self.clicked = Some((binding, id));
                 }
                 self.record_background_target(binding.pid);
@@ -1236,7 +1237,7 @@ impl WinInput {
             .map(|&(_, target, hwnd)| (target, hwnd))
     }
 
-    fn drain_bg_release_plan(&mut self) -> (Vec<String>, Vec<(PlannedEvent, TargetBinding, Option<isize>)>) {
+    fn drain_bg_release_plan(&mut self) -> BgReleasePlan {
         if self.bg_held.is_empty() {
             self.bg_key_targets.clear();
             return (Vec::new(), Vec::new());
@@ -1345,8 +1346,14 @@ mod motion_tests {
     #[test]
     fn bg_held_tracks_per_key_targets_across_clicks_and_scrolls_on_other_windows() {
         use freefall_client_core::lines::Button;
-        let win_a = TargetBinding { pid: 100, start_time: 1 };
-        let win_b = TargetBinding { pid: 200, start_time: 2 };
+        let win_a = TargetBinding {
+            pid: 100,
+            start_time: 1,
+        };
+        let win_b = TargetBinding {
+            pid: 200,
+            start_time: 2,
+        };
         let mut input = WinInput::default();
 
         // Hold shift on Window A.
@@ -1448,7 +1455,10 @@ mod motion_tests {
             |h, up, lp| compensated.push((h, up, lp)),
         );
         assert_eq!(pre_err.unwrap_err(), "off_target_window");
-        assert!(posted.is_empty(), "pre-validation must block before posting WM_LBUTTONDOWN");
+        assert!(
+            posted.is_empty(),
+            "pre-validation must block before posting WM_LBUTTONDOWN"
+        );
         assert!(compensated.is_empty());
 
         // 2. Mid-drag window miss after WM_LBUTTONDOWN posts compensating WM_LBUTTONUP to h_down.
@@ -1474,7 +1484,11 @@ mod motion_tests {
             |h, up, lp| compensated_mid.push((h, up, lp)),
         );
         assert_eq!(mid_err.unwrap_err(), "off_target_window");
-        assert_eq!(posted_mid.len(), 2, "only LBUTTONDOWN and Sleep ran before MOUSEMOVE failed");
+        assert_eq!(
+            posted_mid.len(),
+            2,
+            "only LBUTTONDOWN and Sleep ran before MOUSEMOVE failed"
+        );
         assert_eq!(compensated_mid, vec![(42isize, background::WM_LBUTTONUP, 10isize)]);
 
         // 3. Mid-drag interrupt after WM_LBUTTONDOWN also posts compensating WM_LBUTTONUP.
