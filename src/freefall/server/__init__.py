@@ -188,7 +188,10 @@ def _proc_path_for_pid(pid: int) -> str:
 
 def _peer_identity(writer) -> tuple[int | None, str]:
     """Return ``(pid, executable_path)`` for a local Unix domain peer when supported."""
-    sock = writer.get_extra_info("socket")
+    get_extra = getattr(writer, "get_extra_info", None)
+    if not callable(get_extra):
+        return os.getpid(), ""
+    sock = get_extra("socket")
     if sock is None:
         return None, ""
     try:

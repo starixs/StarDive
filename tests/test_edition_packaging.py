@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -158,9 +163,49 @@ print(is_official_build(), os.getenv("STARDIVE_PATCH_VERSION", "bundled"))
     assert run(boot, "--patch-root", str(patches), str(probe)) == f"{official} bundled"
 
     # Pure-Python updates carry no marker. The installed edition must still win.
-    shutil.copytree(source, patches / "versions/1.0.0.1/freefall", ignore=ignore)
+    overlay_root = patches / "versions/1.0.0.1"
+    shutil.copytree(source, overlay_root / "freefall", ignore=ignore)
     manifest = {"freefall": {"version": "1.0.0"}, "deps_sha256": "1" * 64}
     (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Sign the synthetic overlay so brain_boot.py's boot-time signature and full-tree
+    # integrity checks verify it end to end.
+    verified_dir = patches / "verified/1.0.0.1"
+    verified_dir.mkdir(parents=True)
+    archive_name = "stardive-brain-1.0.0.1.tar.gz"
+    archive_path = verified_dir / archive_name
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for file_path in sorted((overlay_root / "freefall").rglob("*")):
+            if file_path.is_file():
+                tf.add(file_path, arcname=file_path.relative_to(overlay_root).as_posix())
+    archive_bytes = archive_path.read_bytes()
+    priv = Ed25519PrivateKey.generate()
+    pub_b64 = base64.b64encode(priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
+    (tmp_path / "update_keys.json").write_text(
+        json.dumps({"schema": 1, "keys": [{"id": "test", "ed25519": pub_b64}]}),
+        encoding="utf-8",
+    )
+    hotfix_manifest = {
+        "schema": 1,
+        "version": "1.0.0.1",
+        "tag": "v1.0.0.1",
+        "min_shell_version": "1.0.0",
+        "deps_sha256": {
+            "macos-arm64": manifest["deps_sha256"],
+            "windows-x64": manifest["deps_sha256"],
+            "linux-x64": manifest["deps_sha256"],
+        },
+        "asset": {
+            "name": archive_name,
+            "sha256": hashlib.sha256(archive_bytes).hexdigest(),
+            "size": len(archive_bytes),
+        },
+    }
+    raw_manifest = (json.dumps(hotfix_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    (verified_dir / "stardive-hotfix.json").write_bytes(raw_manifest)
+    sig_b64 = base64.b64encode(priv.sign(raw_manifest)).decode("ascii")
+    (verified_dir / "stardive-hotfix.json.sig").write_text(sig_b64 + "\n", encoding="utf-8")
+
     active = {
         "schema": 1,
         "base_version": "1.0.0",

@@ -945,11 +945,13 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isVisible("#officialFeedbackCard"),false);
   assert.equal(await page.isVisible("#officialFeedbackFormWrap"),false);
   assert.equal(await page.isVisible("#ossFeedbackCard"),true);
-  // OSS keyless providers (chatgpt & fake) and fake memory exclusion.
+  // OSS chatgpt option is retired on Windows (legacy saved config prompts re-selection); fake remains keyless.
   await page.click('[data-page="1"]');
-  await page.click('[data-provider="chatgpt"]');
-  assert.equal(await page.isVisible("#keylessProviderPanel"),true);
-  assert.match(await page.innerText("#keylessProviderInfo"),/Codex CLI/);
+  assert.equal(await page.locator('[data-provider="chatgpt"]').count(),0,"chatgpt option removed on Windows");
+  await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"chatgpt"}));
+  await page.reload();
+  await page.click('[data-page="1"]');
+  assert.equal(await page.isVisible("#chooseProvider"),true,"legacy chatgpt config asks user to re-select provider");
   await page.click('[data-provider="fake"]');
   assert.equal(await page.isVisible("#keylessProviderPanel"),true);
   await page.click('[data-page="2"]');

@@ -65,7 +65,7 @@ $restore=@(
 )
 $discard=@(
  '${If} ${FileExists} "$INSTDIR\.stardive-rollback\brain-prev\*.*"',
- '  RMDir /r "$INSTDIR\.stardive-rollback\brain-prev"',
+ '  RMDir /r /REBOOTOK "$INSTDIR\.stardive-rollback\brain-prev"',
  '${EndIf}'
 )
 $rollbackManifest=@('# StarDive rollback backup manifest (backup_entry<TAB>relative_path)',"brain-prev`tbrain")
@@ -76,7 +76,7 @@ for($i=0;$i -lt $payload.Length;$i++){
  $rollbackManifest+=("$i`t"+$relPath.Replace('$$','$'))
  $save+=@(('${If} ${FileExists} "'+$path+'"'),('  Rename "'+$path+'" "'+$backup+'"'),'  IfErrors restore','${EndIf}')
  $restore+=@(('${If} ${FileExists} "'+$backup+'"'),('  Delete "'+$path+'"'),('  Rename "'+$backup+'" "'+$path+'"'),'${EndIf}')
- $discard+=('Delete "'+$backup+'"')
+ $discard+=('Delete /REBOOTOK "'+$backup+'"')
 }
 [IO.File]::WriteAllLines("$manifestDir\rollback-manifest.txt",[string[]]$rollbackManifest,[Text.UTF8Encoding]::new($false))
 foreach($part in 'save','restore','discard'){
