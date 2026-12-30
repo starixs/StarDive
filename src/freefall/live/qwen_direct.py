@@ -111,8 +111,12 @@ from ..stardive.fast_lane import match_fast_lane, plan_fast_lane
 from ..stardive.flywheel import FlywheelRecorder
 from ..stardive.intent import is_readonly_intent
 from ..stardive.memory_policy import (
+    PreparedStore,
+    attach_managed_store,
     clear_legacy_store,
+    has_ram_state,
     open_managed_cold_store,
+    prepare_after_clear,
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
@@ -1253,6 +1257,7 @@ class QwenDirectLiveAgent:
         )
         resolved_db = mem_policy.db_path
         self._managed_disk_db = mem_policy.managed_disk
+        self._memory_resume: tuple[int, asyncio.Task[None]] | None = None
         try:
             if mem_policy.managed_disk and isinstance(resolved_db, Path):
                 store = open_managed_cold_store(resolved_db, encrypt=mem_policy.encrypt, reuse_frames=True)
@@ -1609,6 +1614,9 @@ class QwenDirectLiveAgent:
             return
         if purged:
             self.s._pending_fastbrain_purge = False
+        self._retire_memory_store(old_store)
+
+    def _retire_memory_store(self, old_store: ColdMemoryStore) -> None:
         if old_store is not self.context.store:
             writer_active = self._write_worker is not None and not self._write_worker.done()
             if writer_active and not self._closed:
@@ -1703,6 +1711,133 @@ class QwenDirectLiveAgent:
         except (sqlite3.Error, ValueError):
             return {"ok": False, "error": "store_error"}
 
+    def resume_after_clear(self, generation: int) -> asyncio.Task[None]:
+        # Reserve this agent before yielding: a queued preference edit may run before gather starts.
+        pending = self._memory_resume
+        if pending is not None and pending[0] == generation and not pending[1].done():
+            return pending[1]
+
+        async def resume() -> None:
+            # Re-enabling during a read supersedes that snapshot. Recheck
+            # ownership and prepare afresh after the stale store is closed.
+            while True:
+                context, revoked = self.context, self.context.revoke_generation
+                await self._resume_after_clear(generation)
+                if (
+                    self.context is not context
+                    or context.revoke_generation == revoked
+                    or self._managed_disk_db
+                    or self._memory_suspended
+                    or not self.s.memory_on
+                    or self.s._fastbrain_purge_gen != generation
+                ):
+                    return
+
+        task = asyncio.create_task(resume())
+        self._memory_resume = generation, task
+
+        def finished(done: asyncio.Task[None]) -> None:
+            if self._memory_resume is not None and self._memory_resume[1] is done:
+                self._memory_resume = None
+
+        task.add_done_callback(finished)
+        return task
+
+    async def _resume_after_clear(self, generation: int) -> None:
+        """Resume a RAM agent after a successful clear, without copying a half-finished turn."""
+        if (
+            self._closed
+            or self._writer_closing_store
+            or self.s._closed
+            or not self.s.memory_on
+            or self.s._fastbrain_purge_gen != generation
+            or (self.s.live is not self and self.s._qwen_text_agent is not self)
+        ):
+            return
+        if self._managed_disk_db or self._explicit_db is not None:
+            self.refresh_user_context()
+            return
+        session, context = self.s, self.context
+        live = session.live is self
+        slot = session._live_gen if live else session._qwen_text_scope
+        old, revision, revoked = context.store, context.generation, context.revoke_generation
+
+        def target() -> tuple[Path, str] | None:
+            if (
+                session._closed
+                or self._closed
+                or self._writer_closing_store
+                or self._managed_disk_db
+                or session._fastbrain_purge_gen != generation
+                or session._pending_fastbrain_purge
+                or (session.live if live else session._qwen_text_agent) is not self
+                or (session._live_gen if live else session._qwen_text_scope) != slot
+                or self.context is not context
+                or context.store is not old
+                or not session.owner
+                or context.generation != revision
+                or context.revoke_generation != revoked
+                or context._purge_on_exit_prefix is not None
+            ):
+                return None
+            policy = resolve_managed_memory_policy(session)
+            if not policy.managed_disk or not isinstance(policy.db_path, Path):
+                return None
+            return policy.db_path, self._explicit_scope_key or self._compute_scope_key(policy.db_path)
+
+        request = target()
+        if request is None or old.path != ":memory:":
+            return
+        while target() == request:
+            turn = self._active_turn
+            if turn is not None and not turn.done():
+                # The user may revoke memory or replace this slot during a long turn.
+                await asyncio.wait((turn,), timeout=0.25)
+                continue
+            if self._busy:
+                # The turn can finish one loop tick before its owner releases the idle flag.
+                await asyncio.sleep(0.01)
+                continue
+            migrate = has_ram_state(context)
+            ready = await self._prepare_resume(*request, migrate)
+            if ready is None:
+                return
+            try:
+                if target() != request:
+                    return
+                if self._busy or self._active_turn is not turn or migrate != has_ram_state(context):
+                    continue
+                # No await between checking ownership and installing the current RAM state.
+                self._memory_revoked = False
+                if isinstance(self.adapter, QwenRealtimeAdapter):
+                    self.adapter._recovery_allowed = True
+                attach_managed_store(context, ready.store, request[1], prepared=ready)
+                self._managed_disk_db = True
+                return
+            finally:
+                # A queued close can be dropped by a second revoke. Close the unused store here.
+                retired = old if context.store is ready.store else ready.store
+                closing = asyncio.get_running_loop().run_in_executor(None, retired.close)
+                await asyncio.shield(closing)
+
+    @staticmethod
+    async def _prepare_resume(path: Path, scope: str, migrate: bool) -> PreparedStore | None:
+        loop = asyncio.get_running_loop()
+        worker = loop.run_in_executor(None, prepare_after_clear, path, scope, migrate)
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # Cancelling the waiter cannot cancel a running executor call.
+            def discard(done: asyncio.Future) -> None:
+                if not done.cancelled() and done.exception() is None:
+                    loop.run_in_executor(None, done.result().store.close)
+
+            worker.add_done_callback(discard)
+            raise
+        except Exception as exc:
+            _log.warning("fastbrain_memory_resume_skipped error=%s", type(exc).__name__)
+            return None
+
     def refresh_user_context(self) -> None:
         """Resume persistence after the session enables memory."""
         if self._memory_suspended:
@@ -1735,7 +1870,7 @@ class QwenDirectLiveAgent:
                 if self.context._hydration_error:
                     return
             self.context.enable_persistence()
-        else:
+        elif self._memory_resume is None or self._memory_resume[1].done():
             self._maybe_upgrade_to_managed_disk()
 
     def _has_crop_context(self) -> bool:

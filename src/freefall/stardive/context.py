@@ -29,7 +29,7 @@ import unicodedata
 from collections import OrderedDict, deque
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -1059,6 +1059,8 @@ class TurnRecord:
     assistant_text: str = ""
     receipt: str = ""
     recalled_frame: ScaledFrame | None = None
+    # A cancelled turn can already be in the hot window, even with a carried receipt.
+    completed: bool = field(default=False, repr=False, compare=False, kw_only=True)
 
 
 _WINDOWS_SID_RE = re.compile(r"^S-1-\d+(?:-\d+)+$")
@@ -2639,6 +2641,25 @@ class ColdMemoryStore:
         }
 
 
+@dataclass(frozen=True)
+class ScopeSnapshot:
+    """The read-only inputs needed to restore one scope, without an active context or its queues."""
+
+    checkpoint: tuple[str, float] | None
+    tasks: list[dict[str, Any]]
+    files: dict[str, str]
+    history: list[dict[str, Any]]
+
+    @classmethod
+    def read(cls, store: ColdMemoryStore, prefix: str) -> ScopeSnapshot:
+        return cls(
+            store.read_file_with_ts(prefix + CHECKPOINT_VFS_PATH),
+            store.list_tasks(prefix=prefix),
+            store.list_files(prefix=prefix, include_internal=False, max_age_s=store.ttl_seconds, now=time.time()),
+            store.list_history(prefix=prefix, limit=32),
+        )
+
+
 class ContextManager:
     """Single-owner fast-brain context manager: Append-Only hot window + cold archive."""
 
@@ -2834,14 +2855,16 @@ class ContextManager:
         while len(self._archive_ids) > _ARCHIVE_ID_LIMIT:
             self._archive_ids.popitem(last=False)
 
-    def _hydrate_from_store(self) -> None:
+    def _hydrate_from_store(self, snapshot: ScopeSnapshot | None = None) -> None:
         """Read durable state across all 4 tables for a stable workspace/user scope (strictly read-only)."""
         restored_any = False
         now = time.time()
         ttl = self.store.ttl_seconds
 
         try:
-            ckpt_row = self.store.read_file_with_ts(self._prefix + CHECKPOINT_VFS_PATH)
+            if snapshot is None:
+                snapshot = ScopeSnapshot.read(self.store, self._prefix)
+            ckpt_row = snapshot.checkpoint
         except (ValueError, sqlite3.Error) as exc:
             self._hydration_error = type(exc).__name__
             self._persistence_enabled = False
@@ -2885,19 +2908,7 @@ class ContextManager:
                             self._live_actions.append(act.strip()[:220])
                             restored_any = True
 
-        try:
-            tasks = self.store.list_tasks(prefix=self._prefix)
-            files = self.store.list_files(prefix=self._prefix, include_internal=False, max_age_s=ttl, now=now)
-            history_rows = self.store.list_history(prefix=self._prefix, limit=32)
-        except (ValueError, sqlite3.Error) as exc:
-            self._hydration_error = type(exc).__name__
-            self._persistence_enabled = False
-            self._primary_goal = None
-            self._steering_notes.clear()
-            self._failures.clear()
-            self._live_actions.clear()
-            return
-
+        tasks, files, history_rows = snapshot.tasks, snapshot.files, snapshot.history
         for t in tasks:
             tid = t["task_id"]
             if ttl > 0 and t.get("updated_at") and (now - float(t["updated_at"])) > ttl:
@@ -3301,6 +3312,7 @@ class ContextManager:
                 ts=turn.ts,
             )
         )
+        turn.completed = True
 
     def finish_turn(self, turn: TurnRecord, assistant_text: str, receipt: str = "") -> None:
         sensitive = self._current_turn_sensitive(turn)

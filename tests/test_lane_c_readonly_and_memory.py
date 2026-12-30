@@ -411,6 +411,237 @@ def test_locked_managed_store_is_not_deleted_on_clear_or_reopen(tmp_path, monkey
     asyncio.run(run())
 
 
+def _assert_restored_store(agent: QwenDirectLiveAgent, tmp_path: Path) -> None:
+    from freefall.stardive.memory_policy import MANAGED_DB_FILENAME
+
+    store = agent.context.store
+    assert Path(store.path) == tmp_path / MANAGED_DB_FILENAME
+    assert store._enc_key is not None
+    assert store._frame_refs is not None
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["during-open", "ready-at-handoff"])
+def test_clear_while_enabled_keeps_loop_responsive_when_reattaching_ram_agent(tmp_path, monkeypatch, queued):
+    import threading
+
+    from freefall.stardive import memory_policy
+    from freefall.stardive.context import ColdMemoryStore, KeychainUnavailableError
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-restore-fixture")
+
+    async def run():
+        ws = _RecordingWS()
+        s = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        s.owner, s.memory, s.platform = True, "enabled", "windows"
+        previous = ColdMemoryStore(tmp_path / memory_policy.MANAGED_DB_FILENAME)
+        previous.upsert_task("old", "before clear")
+        previous.close()
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        responsive = []
+
+        def unavailable(*args, **kwargs):
+            raise KeychainUnavailableError("offline RAM fallback")
+
+        serviced = threading.Event()
+
+        def edit_preferences():
+            serviced.set()
+            s.set_memory("new preference", enabled=True)
+
+        def reopen(path, **kwargs):
+            # A settings change during the open must not reopen the store on the loop.
+            if not queued and not serviced.is_set():
+                loop.call_soon_threadsafe(edit_preferences)
+            responsive.append(threading.get_ident() != loop_thread and serviced.wait(timeout=3))
+            return ColdMemoryStore(path, **kwargs)
+
+        monkeypatch.setattr(memory_policy, "ColdMemoryStore", unavailable)
+        agent = s.live = _new_hosted_agent(s)
+        if queued:
+            resume = agent.resume_after_clear
+
+            def queue_edit(generation):
+                loop.call_soon(edit_preferences)
+                return resume(generation)
+
+            monkeypatch.setattr(agent, "resume_after_clear", queue_edit)
+        monkeypatch.setattr(memory_policy, "ColdMemoryStore", reopen)
+        await agent.start()
+        try:
+            assert s.memory_on and agent.context.store.path == ":memory:"
+            s.set_memory("", enabled=True, clear=True)
+            assert s._pending_fastbrain_purge
+            agent.context.queue_goal("after clear", "active")
+            await asyncio.gather(*list(s._live_writes))
+            await agent.context.writes.join()
+            assert not s._pending_fastbrain_purge
+            assert agent._managed_disk_db
+            _assert_restored_store(agent, tmp_path)
+            assert agent.context.active_primary_goal_text == "after clear"
+            assert [row["title"] for row in agent.context.store.list_tasks()] == ["after clear"]
+            assert responsive == [True]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["done", "cancel", "replace"])
+def test_restore_while_waiting_for_a_reply_archives_only_completed_turns(tmp_path, monkeypatch, outcome):
+    import threading
+
+    from freefall.stardive import memory_policy
+    from freefall.stardive.context import ColdMemoryStore
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-restore-fixture")
+
+    async def run():
+        s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
+        s.owner = True
+        ColdMemoryStore(tmp_path / memory_policy.MANAGED_DB_FILENAME).close()
+        loop = asyncio.get_running_loop()
+        opening, reply = asyncio.Event(), asyncio.Event()
+        started = threading.Event()
+
+        def reopen(path, **kwargs):
+            loop.call_soon_threadsafe(opening.set)
+            assert started.wait(timeout=3)
+            return ColdMemoryStore(path, **kwargs)
+
+        class DelayedReply(_StubAdapter):
+            async def stream_turn(self, **kwargs):
+                started.set()
+                await reply.wait()
+                async for delta in super().stream_turn(**kwargs):
+                    yield delta
+
+        monkeypatch.setattr(memory_policy, "ColdMemoryStore", reopen)
+        agent = s._qwen_text_agent = QwenDirectLiveAgent(s, adapter=DelayedReply())
+        prepare = agent._prepare_resume
+
+        async def after_read(*args):
+            result = await prepare(*args)
+            if not reply.is_set():
+                if outcome != "done":
+                    agent.cancel_tools()
+                reply.set()
+            return result
+
+        monkeypatch.setattr(agent, "_prepare_resume", after_read)
+        try:
+            async with asyncio.timeout(6):
+                s.set_memory("")
+                s.set_memory("enabled")
+                await opening.wait()
+                s.ring.push(_frame(t=time.monotonic(), w=640, h=400))
+                first = asyncio.create_task(agent.run_text_once("read the field"))
+                if outcome == "done":
+                    await first
+                else:
+                    with pytest.raises(asyncio.CancelledError):
+                        await first
+                    if outcome == "replace":
+                        await asyncio.create_task(agent.run_text_once("read the second field"))
+                await asyncio.gather(*list(s._live_writes))
+                await agent.context.writes.join()
+            assert agent._managed_disk_db
+            _assert_restored_store(agent, tmp_path)
+            history = agent.context.store.list_history()
+            if outcome == "cancel":
+                assert not history
+            else:
+                assert len(history) == 1
+                expected = "read the second field" if outcome == "replace" else "read the field"
+                assert expected in history[0]["summary"] and history[0]["receipt"]
+        finally:
+            started.set()
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_after_clear_migrates_finished_steps_even_with_no_reply_or_receipt(tmp_path, monkeypatch):
+    from freefall.stardive import memory_policy
+    from freefall.stardive.context import ColdMemoryStore
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-restore-fixture")
+
+    async def run():
+        s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
+        s.owner = True
+        ColdMemoryStore(tmp_path / memory_policy.MANAGED_DB_FILENAME).close()
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter())
+        await agent.start()
+        try:
+            s.set_memory("")
+            s.set_memory("enabled")
+            ctx = agent.context
+            interrupted = ctx.start_turn(user_text="interrupted", frame=None)
+            finished = ctx.start_turn(user_text="finished", frame=None, receipt="earlier receipt")
+            ctx.queue_turn(finished, "", "")
+            assert interrupted.receipt and not finished.receipt
+            await asyncio.gather(*list(s._live_writes))
+            await ctx.writes.join()
+            assert agent._managed_disk_db
+            _assert_restored_store(agent, tmp_path)
+            assert [row["logical_step"] for row in ctx.store.list_history()] == [finished.step_id]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["before-open", "during-open"])
+def test_after_clear_migrates_custom_vfs_without_a_goal(tmp_path, monkeypatch, late):
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-restore-fixture")
+
+    async def run():
+        s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
+        s.owner = True
+        s.memory = "enabled"
+        s._fastbrain_purge_active = True
+        s._pending_fastbrain_purge = True
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter())
+        await agent.start()
+        try:
+            ctx = agent.context
+            assert ctx.store.path == ":memory:" and ctx._primary_goal is None
+            if not late:
+                assert ctx.vfs_patch("plan.md", old="", new="first", create_if_missing=True)["ok"]
+
+            prepare = agent._prepare_resume
+            reads = []
+
+            async def during_open(path, scope, migrate):
+                result = await prepare(path, scope, migrate)
+                reads.append(migrate)
+                if len(reads) == 1:
+                    assert ctx.vfs_patch("plan.md", old="" if late else "first", new="latest", create_if_missing=late)[
+                        "ok"
+                    ]
+                return result
+
+            monkeypatch.setattr(agent, "_prepare_resume", during_open)
+            s._fastbrain_purge_active = False
+            s._pending_fastbrain_purge = False
+            async with asyncio.timeout(6):
+                await agent.resume_after_clear(s._fastbrain_purge_gen)
+                await ctx.writes.join()
+            assert agent._managed_disk_db and ctx._primary_goal is None
+            _assert_restored_store(agent, tmp_path)
+            assert reads == ([False, True] if late else [True])
+            assert ctx.store.read_file(ctx._prefix + "vfs/plan.md") == "latest"
+            revision = ctx.state_revision()
+            assert revision > 0
+            assert ctx.vfs_patch("plan.md", old="latest", new="saved", expected_revision=1)["ok"]
+            assert ctx.state_revision() > revision
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("immediate", [False, True], ids=["after-purge", "during-purge"])
 def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with_memory_off_and_reenable_works(
     tmp_path, monkeypatch, immediate
@@ -715,5 +946,127 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
         assert max_callback_jitter_ms < budget_ms, (
             f"event-loop callback jitter exceeded {budget_ms:.1f} ms: {max_callback_jitter_ms:.3f} ms"
         )
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("slot", ["live", "_qwen_text_agent"])
+def test_clear_while_suspended_keeps_new_goal_on_reopen(tmp_path, slot):
+    async def run():
+        from freefall.stardive.context import ColdMemoryStore
+        from freefall.stardive.memory_policy import MANAGED_DB_FILENAME
+
+        s = Session(Config(data_dir=str(tmp_path), stt="none", provider="fake:scripted"), _RecordingWS())
+        s.owner = True
+        old = ColdMemoryStore(tmp_path / MANAGED_DB_FILENAME)
+        old.upsert_task("old", "before clear")
+        old.close()
+        s.set_memory("", enabled=False)
+        agent = QwenDirectLiveAgent(s, adapter=_StubAdapter())
+        setattr(s, slot, agent)
+        await agent.start()
+        try:
+            agent.context.queue_goal("disabled period", "active")
+            s.set_memory("", enabled=True, clear=True)
+            assert s._pending_fastbrain_purge
+            agent.context.queue_goal("fresh task", "active")
+            await asyncio.gather(*list(s._live_writes))
+            assert agent._managed_disk_db
+            assert not agent._memory_suspended
+            s.set_memory("preference", enabled=True)
+            await agent.context.writes.join()
+            assert agent.context.active_primary_goal_text == "fresh task"
+            assert [t["title"] for t in agent.context.store.list_tasks()] == ["fresh task"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_voice_boundary_rebases_with_newer_disk_steps(tmp_path, pending):
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.stardive import memory_policy
+    from freefall.stardive.context import ColdMemoryStore
+
+    context = _LiveContext(store=ColdMemoryStore(":memory:"), scope_key="scope")
+    before = context.store
+    current = ColdMemoryStore(":memory:")
+    try:
+        context.start_turn(user_text="first", frame=None)
+        context.record_user_intent("first", persist=False)
+        context.record_user_intent("first-private", force_steering=True, persist=False)
+        context.remember_failure("click", "click 110 220", "first-failure")
+        context.remember_action("wait 123", "old")
+        context.begin_voice(continuing=False)
+        context.start_turn(user_text="second", frame=None)
+        context.record_user_intent("current-note", force_steering=True, persist=False)
+        context.remember_action("wait 456", "current")
+        snapshot = context.live_snapshot()
+        assert "first-private" not in snapshot and "current-note" in snapshot and "wait 456" in snapshot
+        prepared = memory_policy.PreparedStore(current, None, 5) if pending else None
+        if not pending:
+            current.max_logical_step = lambda prefix: 5
+        memory_policy.attach_managed_store(context, current, "scope", prepared=prepared)
+        after = context.live_snapshot()
+        assert "first-private" not in after and "first-failure" not in after and "wait 123" not in after
+        assert "current-note" in after and "wait 456" in after
+        assert context.voice_floor == 6 and context.step_count == 7
+        assert "[step 7] wait 456" in after
+    finally:
+        before.close()
+        current.close()
+
+
+@pytest.mark.parametrize("slot", ["live", "_qwen_text_agent"])
+@pytest.mark.parametrize("again", [True, False])
+def test_toggle_while_background_resume_is_waiting(tmp_path, monkeypatch, slot, again):
+    async def run():
+        from freefall.stardive.context import ColdMemoryStore
+        from freefall.stardive.memory_policy import MANAGED_DB_FILENAME
+
+        s = Session(Config(data_dir=str(tmp_path), stt="none", provider="fake:scripted"), _RecordingWS())
+        s.owner = True
+        old = ColdMemoryStore(tmp_path / MANAGED_DB_FILENAME)
+        old.upsert_task("old", "before clear")
+        old.close()
+        s.set_memory("", enabled=False)
+        agent = QwenDirectLiveAgent(s, adapter=_StubAdapter())
+        setattr(s, slot, agent)
+        await agent.start()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        prepare = agent._prepare_resume
+
+        async def blocked(*a):
+            ready = await prepare(*a)
+            entered.set()
+            await release.wait()
+            return ready
+
+        monkeypatch.setattr(agent, "_prepare_resume", blocked)
+        try:
+            async with asyncio.timeout(6):
+                s.set_memory("", enabled=True, clear=True)
+                await entered.wait()
+                s.set_memory("", enabled=False)
+                agent.context.queue_goal("private-period", "active")
+                if again:
+                    s.set_memory("", enabled=True)
+                    agent.context.queue_goal("newest", "active")
+                release.set()
+                while s._live_writes:
+                    await asyncio.gather(*list(s._live_writes))
+                    await asyncio.sleep(0)
+                await agent.context.writes.join()
+                assert agent._managed_disk_db == again
+                if again:
+                    assert [row["title"] for row in agent.context.store.list_tasks()] == ["newest"]
+                else:
+                    assert agent.context.store.path == ":memory:"
+                    assert not s.memory_on
+        finally:
+            release.set()
+            await agent.close()
 
     asyncio.run(run())

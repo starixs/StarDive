@@ -12,11 +12,12 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 
 from freefall.raixis_auth import _while_shared
-from freefall.stardive.context import ColdMemoryStore
+from freefall.stardive.context import ColdMemoryStore, ContextManager, ScopeSnapshot
 
 MANAGED_DB_FILENAME = "stardive-memory.sqlite"
 _PRE_STARDIVE_DB_FILENAME = "fastbrain-memory.sqlite"
@@ -112,6 +113,57 @@ def resolve_managed_memory_policy(
     )
 
 
+@dataclass(frozen=True)
+class PreparedStore:
+    store: ColdMemoryStore
+    snapshot: ScopeSnapshot | None
+    last_step: int
+
+
+def _ram_vfs_files(context: Any) -> dict[str, str]:
+    old_store: ColdMemoryStore = context.store
+    old_prefix: str = getattr(context, "_prefix", "")
+    # Snapshot any custom user VFS files created in RAM before swapping stores.
+    extra_vfs_files: dict[str, str] = {}
+    with suppress(Exception):
+        for rel_path, content in old_store.list_files(
+            prefix=old_prefix, include_internal=False, max_age_s=old_store.ttl_seconds
+        ).items():
+            if rel_path.startswith("vfs/") and rel_path not in ("vfs/notes.md", "vfs/compacted.md"):
+                extra_vfs_files[rel_path] = content
+    return extra_vfs_files
+
+
+def has_ram_state(context: Any, *, files: dict[str, str] | None = None) -> bool:
+    return bool(
+        context._primary_goal is not None
+        or context._live_notes
+        or context._window_turns
+        or context._compacted_summary
+        or (_ram_vfs_files(context) if files is None else files)
+    )
+
+
+def prepare_after_clear(disk_path: Path, scope_key: str, migrate: bool) -> PreparedStore:
+    """Prepare only the reads needed by this handoff. No live state escapes the owning loop."""
+    prefix = scope_key if scope_key.endswith("/") else scope_key + "/"
+    store = ColdMemoryStore(disk_path, encrypt=True, reuse_frames=True)
+    try:
+        if migrate:
+            return PreparedStore(store, None, int(store.max_logical_step(prefix) or 0))
+        snapshot = ScopeSnapshot.read(store, prefix)
+        if snapshot.checkpoint or snapshot.history or snapshot.tasks or snapshot.files:
+            # Validate restored fields in isolation before replacing any active state.
+            probe = ContextManager(store=store, scope_key=scope_key, hydrate=False)
+            probe._hydrate_from_store(snapshot)
+            if probe._hydration_error:
+                raise ValueError("unreadable memory snapshot")
+        return PreparedStore(store, snapshot, 0)
+    except BaseException:
+        store.close()
+        raise
+
+
 def upgrade_context_to_managed_disk(
     context: Any,
     *,
@@ -128,8 +180,6 @@ def upgrade_context_to_managed_disk(
 
     Returns `(old_store, purged_pending)`.
     """
-    old_store: ColdMemoryStore = context.store
-    old_prefix: str = getattr(context, "_prefix", "")
     new_store = open_managed_cold_store(disk_path, encrypt=True, reuse_frames=True)
     purged = False
     if pending_purge:
@@ -137,15 +187,15 @@ def upgrade_context_to_managed_disk(
             new_store.purge_scope("", vacuum=False)
             purged = True
 
-    # Snapshot any custom user VFS files created in RAM before swapping stores.
-    extra_vfs_files: dict[str, str] = {}
-    with suppress(Exception):
-        for rel_path, content in old_store.list_files(
-            prefix=old_prefix, include_internal=False, max_age_s=old_store.ttl_seconds
-        ).items():
-            if rel_path.startswith("vfs/") and rel_path not in ("vfs/notes.md", "vfs/compacted.md"):
-                extra_vfs_files[rel_path] = content
+    return attach_managed_store(context, new_store, scope_key), purged
 
+
+def attach_managed_store(
+    context: Any, new_store: ColdMemoryStore, scope_key: str, *, prepared: PreparedStore | None = None
+) -> ColdMemoryStore:
+    """Adopt on the owning loop, using the current RAM contents even if work arrived during the read."""
+    old_store: ColdMemoryStore = context.store
+    extra_vfs_files = _ram_vfs_files(context)
     # Drain any pending writes that captured `old_store` (`:memory:` writes run
     # synchronously on the event loop, never in a worker thread, so draining
     # them here eliminates any race before closing `old_store`).
@@ -172,23 +222,27 @@ def upgrade_context_to_managed_disk(
     context._persistence_enabled = True
     context._hydration_error = ""
 
-    has_ram_state = bool(
-        context._primary_goal is not None
-        or context._live_notes
-        or context._window_turns
-        or context._compacted_summary
-        or extra_vfs_files
-    )
-    if not has_ram_state:
-        context._hydrate_from_store()
+    if not has_ram_state(context, files=extra_vfs_files):
+        if prepared is None:
+            context._hydrate_from_store()
+        else:
+            context._hydrate_from_store(prepared.snapshot)
     else:
         # Prevent logical_step collisions with pre-existing disk history by rebasing
         # RAM step counters strictly above the highest persisted logical_step in this scope.
-        disk_max_step = 0
-        with suppress(Exception):
-            disk_max_step = int(new_store.max_logical_step(context._prefix) or 0)
+        disk_max_step = prepared.last_step if prepared else 0
+        if prepared is None:
+            with suppress(Exception):
+                disk_max_step = int(new_store.max_logical_step(context._prefix) or 0)
         if disk_max_step > 0:
             context._step_counter += disk_max_step
+            # Keep the current voice task's cutoff and action receipts in the
+            # same step space as the rebased steering notes and failures.
+            if getattr(context, "voice_floor", None) is not None:
+                context.voice_floor += disk_max_step
+            for idx, line in enumerate(context._live_actions):
+                if match := re.match(r"^\[step (\d+)\]", line):
+                    context._live_actions[idx] = f"[step {int(match[1]) + disk_max_step}]" + line[match.end() :]
             if getattr(context, "_header_step", 0) > 0:
                 context._header_step += disk_max_step
             if context._primary_goal is not None:
@@ -260,6 +314,8 @@ def upgrade_context_to_managed_disk(
                 generation=gen,
             )
         for turn in list(context._window_turns):
+            if prepared is not None and not turn.completed:
+                continue
             if turn.frame is not None and hasattr(context, "_pending"):
                 context._pending[turn.step_id] = turn.frame
             record = replace(turn, recalled_frame=None)
@@ -273,4 +329,4 @@ def upgrade_context_to_managed_disk(
     if shutdown_pending:
         context.writes.put_nowait(None)
 
-    return old_store, purged
+    return old_store
