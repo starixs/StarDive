@@ -387,6 +387,7 @@ class StarDiveRuntime:
                     if c.verb == "note" and progress.record_note_output(str(c.args.get("text", ""))):
                         novel_note = True
                 is_obs_only = all(c.verb in ("inspect", "load_history") for c in commands)
+                after_frame = None
                 if self.stall_limit > 0:
                     after_frame = await self.env.capture_frame(tier="cruise")
                     verdict = progress.evaluate_step(
@@ -403,6 +404,21 @@ class StarDiveRuntime:
                             f"stall:{verdict.halt_reason}", action_steps=action_steps
                         )
                         break
+                visual_changed = (
+                    (after_frame.jpeg != frame.jpeg)
+                    if after_frame is not None
+                    else any(r.ok and "miss_empty" not in (r.detail or "") for r in receipts)
+                )
+                ledger_state = self.context.on_visual_progress(
+                    last_cmd.raw,
+                    last_receipt_str,
+                    visual_changed=visual_changed,
+                )
+                if ledger_state == "reset":
+                    if hasattr(self.adapter, "retire_socket"):
+                        await self.adapter.retire_socket(preserve_goal=True)
+                    else:
+                        await self.adapter.reset_session(self.context.system_prompt)
                 if is_obs_only and observe_steps < self.max_observe_steps:
                     observe_steps += 1
                 else:

@@ -1380,8 +1380,15 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         preamble_parts: list[str] = []
         if window_enabled:
             assert self.max_hot_ws_turns is not None
+            previous = self._ws_turn_items[-1] if self._ws_turn_items else None
+            compacted = context.compactions != (previous.compactions if previous else 0)
+            token_pressure = (
+                compacted
+                and len(self._ws_turn_items) > self.max_hot_ws_turns
+                and context.estimated_tokens() >= context.policy.max_est_tokens
+            )
             high = self.prune_high_water or self.max_hot_ws_turns + 1
-            pruning = len(self._ws_turn_items) >= high
+            pruning = len(self._ws_turn_items) >= high or token_pressure
             evicted = []
             if pruning:
                 evicted = self._ws_turn_items[: -self.max_hot_ws_turns]
@@ -1400,8 +1407,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": oid}))
                     self._ws_pruned_items += 1
                     deleting.add(oid)
-            previous = self._ws_turn_items[-1] if self._ws_turn_items else None
-            compacted = context.compactions != (previous.compactions if previous else 0)
             snapshot = ""
             if pruning or reopened or compacted:
                 if reopened and hasattr(context, "build_recovery_packet"):
@@ -2004,8 +2009,15 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             assert self.max_hot_ws_turns is not None
             # Deleting the prefix invalidates the provider's KV cache. Callers
             # without a high water mark retain their strict history limit.
+            previous = self._ws_turn_items[-1] if self._ws_turn_items else None
+            compacted = context.compactions != (previous.compactions if previous else 0)
+            token_pressure = (
+                compacted
+                and len(self._ws_turn_items) > self.max_hot_ws_turns
+                and context.estimated_tokens() >= context.policy.max_est_tokens
+            )
             high = self.prune_high_water or self.max_hot_ws_turns + 1
-            pruning = len(self._ws_turn_items) >= high
+            pruning = len(self._ws_turn_items) >= high or token_pressure
             evicted = []
             if pruning:
                 evicted = self._ws_turn_items[: -self.max_hot_ws_turns]
@@ -2068,8 +2080,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 self._goal_pinned_text = pin_text
                 pending_pin_create = True
 
-            previous = self._ws_turn_items[-1] if self._ws_turn_items else None
-            compacted = context.compactions != (previous.compactions if previous else 0)
             snapshot = ""
             if pruning or reopened or compacted:
                 if reopened and hasattr(context, "build_recovery_packet"):
@@ -2122,6 +2132,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if frame is not None and (frame.crop_region is not None or frame.crop_box is not None):
                     snapshot = _sanitize_snapshot_for_roi(snapshot)
                 user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
+
+        ledger = getattr(context, "ledger", None)
+        if ledger is not None and (advisory := ledger.consume_advisory()):
+            adv_line = f"[ADVISORY]: {advisory}"
+            user_text = f"{user_text}\n{adv_line}" if user_text else adv_line
 
         if self.live_context:
             extra = self.live_context()
