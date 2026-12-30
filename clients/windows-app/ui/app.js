@@ -176,7 +176,7 @@ let official=true;
 const voiceSectionTitle=()=>official?"账号与语音":"模型与语音";
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
+  confirmRisky:true,confirmTimeout:30,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
 let endpointTamperNotice=false;
 let endpointSealError="";
 let endpointSealChain=Promise.resolve();
@@ -279,7 +279,7 @@ function prefs(raw) {
     &&Number.isInteger(saved.taskTokenLimit)&&TASK_TOKEN_LIMIT_OPTIONS.includes(saved.taskTokenLimit);
   p.taskTokenLimit=validSavedLimit?saved.taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT;
   p.taskTokenLimitExplicit=validSavedLimit&&(p.taskTokenLimit>0||saved.taskTokenLimitExplicit===true);
-  p.confirmTimeout=Number.isInteger(p.confirmTimeout)?Math.max(1,Math.min(10,p.confirmTimeout)):defaults.confirmTimeout;
+  p.confirmTimeout=Number.isInteger(p.confirmTimeout)?Math.max(1,Math.min(60,p.confirmTimeout)):defaults.confirmTimeout;
   if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
   p.voiceRate=Number.isFinite(p.voiceRate)?Math.max(.5,Math.min(1.5,p.voiceRate)):1;
@@ -1429,7 +1429,7 @@ function settings(){
     if($("externalControl"))$("externalControl").checked=!!p.externalControl;
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
     $("countdownMinus").disabled=p.confirmTimeout<=1;
-    $("countdownPlus").disabled=p.confirmTimeout>=10;
+    $("countdownPlus").disabled=p.confirmTimeout>=60;
     $("dailyUpdates").checked=!!p.dailyUpdates;
     if($("drawingOn"))$("drawingOn").checked=p.drawingOn!==false;
     if($("overlayVisible"))$("overlayVisible").checked=!!p.overlayVisible;
@@ -1552,8 +1552,8 @@ function settings(){
       render();
     };
   }
-  $("countdownMinus").onclick=()=>{if(p.confirmTimeout>1)saveConfirmation({confirmTimeout:p.confirmTimeout-1});};
-  $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10)saveConfirmation({confirmTimeout:p.confirmTimeout+1});};
+  $("countdownMinus").onclick=()=>{if(p.confirmTimeout>1)saveConfirmation({confirmTimeout:p.confirmTimeout>10?Math.max(10,p.confirmTimeout-5):p.confirmTimeout-1});};
+  $("countdownPlus").onclick=()=>{if(p.confirmTimeout<60)saveConfirmation({confirmTimeout:p.confirmTimeout>=10?Math.min(60,p.confirmTimeout+5):p.confirmTimeout+1});};
   $("dailyUpdates").onchange=()=>{
     p.dailyUpdates=$("dailyUpdates").checked;
     save(p);

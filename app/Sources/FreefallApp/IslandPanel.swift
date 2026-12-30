@@ -251,6 +251,17 @@ final class IslandPanel: NSPanel {
         if let activeSpaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(activeSpaceObserver) }
         if let dragEventMonitor { NSEvent.removeMonitor(dragEventMonitor) }
         OwnWindows.setIslandFrame(nil)
+        OwnWindows.setIslandKey(false)
+    }
+
+    override func becomeKey() {
+        super.becomeKey()
+        OwnWindows.setIslandKey(true)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        OwnWindows.setIslandKey(false)
     }
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
@@ -267,6 +278,7 @@ final class IslandPanel: NSPanel {
         session.setPanelDragging(false)
         answerPanel.orderOut(nil)
         OwnWindows.setIslandFrame(nil)
+        OwnWindows.setIslandKey(false)
         super.orderOut(sender)
     }
 
@@ -456,7 +468,10 @@ final class IslandPanel: NSPanel {
             animator().setFrame(target, display: true)
             animator().alphaValue = 1
         }
-        if session.pillPhase == .typing { makeKey() }
-        else if isKeyWindow { finishEditing() }
+        if session.pillPhase == .typing {
+            if session.shouldAutoFocusTyping { makeKey() }
+        } else if isKeyWindow {
+            finishEditing()
+        }
     }
 }

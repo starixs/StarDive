@@ -7,12 +7,19 @@ struct SeedCounter: View {
     let label: String
     @Binding var value: Int
     let range: ClosedRange<Int>
+    var step: ((Int, Int) -> Int)? = nil
     var body: some View {
         HStack(spacing: 0) {
-            Button { value -= 1 } label: { Image(systemName: "minus") }
+            Button {
+                let next = step?(value, -1) ?? (value - 1)
+                value = max(range.lowerBound, min(range.upperBound, next))
+            } label: { Image(systemName: "minus") }
                 .disabled(value <= range.lowerBound).accessibilityLabel(tr("减少", "Decrease"))
             Rectangle().fill(P.hairline).frame(width: 1, height: 14)
-            Button { value += 1 } label: { Image(systemName: "plus") }
+            Button {
+                let next = step?(value, 1) ?? (value + 1)
+                value = max(range.lowerBound, min(range.upperBound, next))
+            } label: { Image(systemName: "plus") }
                 .disabled(value >= range.upperBound).accessibilityLabel(tr("增加", "Increase"))
         }
         .buttonStyle(SeedIconButton(size: 28)).seedSurface(radius: 8)

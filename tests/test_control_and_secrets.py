@@ -772,3 +772,156 @@ def test_legacy_env_owner_token_is_redacted_after_take_owner_token(monkeypatch):
     assert "FREEFALL_OWNER_TOKEN" not in os.environ
     scrubbed = redact(f"debug leaked {legacy_tok} end")
     assert legacy_tok not in scrubbed and MARK in scrubbed
+
+
+def test_concurrent_confirmations_serialize_fifo_and_emit_waiting_label():
+    """Concurrent confirm.request calls (e.g. terminal command + external MCP peer) must
+    serialize so only one confirmation is active at a time, emit Waiting for you, and
+    ensure a single '同意' approves ONLY the first confirmation—never the second."""
+    from freefall.server.session import Session
+
+    async def run():
+        s = Session(Config(provider="fake", decider="fake"))
+        emitted: list[tuple[str, dict]] = []
+
+        async def fake_emit(kind, **data):
+            emitted.append((kind, data))
+
+        s.emit = fake_emit
+        s.status = "Working"
+
+        req_a = asyncio.create_task(
+            s.request("term-1", "confirm.request", 5, confirm_id="term-1", summary="确认在终端执行命令：npm install？")
+        )
+        await asyncio.sleep(0)
+        # Second concurrent confirmation arrives while first is still awaiting user input.
+        req_b = asyncio.create_task(
+            s.request("mcp-2", "confirm.request", 5, confirm_id="mcp-2", summary="允许本机外部进程调用 tasks 吗？")
+        )
+        await asyncio.sleep(0)
+
+        # Only confirm A is on screen and Waiting for you was emitted before confirm.request.
+        confirm_events = [d for k, d in emitted if k == "confirm.request"]
+        assert [d["confirm_id"] for d in confirm_events] == ["term-1"]
+        assert ("computer.label.updated", {"label": "Waiting for you"}) in emitted
+        assert list(s._pending_confirms.keys()) == ["term-1"]
+
+        # Typed "同意" resolves ONLY A; B must NOT be approved by A's reply.
+        await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "同意"}}))
+        assert await req_a is True
+        await asyncio.sleep(0)
+
+        # Now B becomes active and waits for its own explicit reply.
+        confirm_events = [d for k, d in emitted if k == "confirm.request"]
+        assert [d["confirm_id"] for d in confirm_events] == ["term-1", "mcp-2"]
+        assert not req_b.done()
+        assert list(s._pending_confirms.keys()) == ["mcp-2"]
+
+        # Expanded cancel phrases ("停下" / "不行") decline B cleanly and restore prior Working label.
+        await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "停下"}}))
+        assert await req_b is False
+        assert s.status == "Working"
+
+    asyncio.run(run())
+
+
+def test_cancel_phrases_and_qwen_declined_confirm_message():
+    """'停下' and '不行' decline confirmations, and declined actions explain cancellation
+    rather than reporting a screen-changed ('not_dispatched') error."""
+    from freefall.live import spoken_decision
+    from freefall.live.qwen_direct import _failure_reply_message, _is_confirm_cancel_phrase
+
+    summary = "确认在终端执行命令：npm install？"
+    for phrase in ("停下", "停下！", "不行", "不行。"):
+        assert spoken_decision.declined(phrase) is True
+        assert spoken_decision.decide_confirmation(phrase, summary) is False
+        assert _is_confirm_cancel_phrase(phrase) is True
+
+    declined_msg = _failure_reply_message("confirm_declined")
+    assert "取消" in declined_msg and "画面发生变化" not in declined_msg
+    timeout_msg = _failure_reply_message("confirm_timeout")
+    assert "超时" in timeout_msg and "画面发生变化" not in timeout_msg
+
+
+def test_qwen_live_voice_confirmation_emits_client_verifiable_transcript_without_interrupt():
+    """When Qwen live voice is actively listening during a confirm.request (e.g. terminal command),
+    begin_confirmation enables voice=True, spoken '同意' emits live.transcript(confirm_id, audio_seq)
+    without interrupting the waiting task, and spoken '不行' declines immediately."""
+    from types import SimpleNamespace
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.server.session import Session
+
+    class _FakeTranscriber:
+        def __init__(self, reply: str):
+            self.reply = reply
+
+        async def transcribe(self, pcm: bytes, sample_rate: int) -> str:
+            return self.reply
+
+    async def run():
+        s = Session(Config(provider="fake", decider="fake"))
+        emitted: list[tuple[str, dict]] = []
+
+        async def fake_emit(kind, **data):
+            emitted.append((kind, data))
+
+        s.emit = fake_emit
+        s.status = "Working"
+
+        agent = object.__new__(QwenDirectLiveAgent)
+        agent.s = s
+        agent.rate = 24000
+        agent._closed = False
+        agent._audio_paused = False
+        agent.duplex = None
+        agent.native_vad = None
+        agent._confirm_transcriber = _FakeTranscriber("同意")
+        agent._wire_confirm_id = None
+        agent._wire_confirm_mic_seq = None
+        agent._wire_confirm_vad = None
+        agent._wire_confirm_pcm = bytearray()
+        agent._wire_confirm_tasks = set()
+        agent._bg_tasks = set()
+        agent._pcm16_buf = bytearray()
+        agent.vad = SimpleNamespace(reset=lambda: None)
+        agent.onset_gate = SimpleNamespace(reset=lambda: None)
+        interrupted = []
+        agent._interrupt_for_voice = lambda *a, **kw: interrupted.append((a, kw))
+        s.live = agent
+
+        # 1) Spoken "同意" emits client-verifiable live.transcript with confirm_id + audio_seq.
+        req_task = asyncio.create_task(
+            s.request(
+                "term-voice-1", "confirm.request", 5, confirm_id="term-voice-1", summary="确认在终端执行命令：ls？"
+            )
+        )
+        await asyncio.sleep(0)
+        req_ev = next(d for k, d in emitted if k == "confirm.request")
+        assert req_ev.get("voice") is True
+
+        agent.note_microphone(42, b"\x01\x02" * 480)
+        agent._dispatch_wire_confirm_utterance("term-voice-1", b"\x01\x02" * 1600, 42)
+        await asyncio.sleep(0.05)
+        assert not interrupted
+        tr = [d for k, d in emitted if k == "live.transcript" and d.get("confirm_id") == "term-voice-1"]
+        assert len(tr) == 1
+        assert tr[0]["role"] == "user" and tr[0]["final"] is True
+        assert tr[0]["text"] == "同意" and tr[0]["audio_seq"] == 42
+        # Brain never self-approves without client confirm.reply.
+        assert not req_task.done()
+        s.resolve("term-voice-1", True)
+        assert await req_task is True
+
+        # 2) Spoken "不行" declines directly on the server.
+        agent._confirm_transcriber = _FakeTranscriber("不行")
+        req_task2 = asyncio.create_task(
+            s.request(
+                "term-voice-2", "confirm.request", 5, confirm_id="term-voice-2", summary="确认在终端执行命令：rm？"
+            )
+        )
+        await asyncio.sleep(0)
+        agent._dispatch_wire_confirm_utterance("term-voice-2", b"\x01\x02" * 1600, 43)
+        assert await req_task2 is False
+        assert not interrupted
+
+    asyncio.run(run())

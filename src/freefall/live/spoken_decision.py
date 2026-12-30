@@ -9,7 +9,7 @@ _AFFIRM = re.compile(
     r"删掉吧|删除吧|确认删除|确定删除|确定[，,]?删掉吧|delete it|确认支付|确定支付|支付吧|付款吧|pay now)[。.!！]?"
 )
 _DENY = re.compile(
-    r"(?:拒绝|取消|不允许|不要|不用了?|算了|别删了?|不要删了?|别付了?|不支付|不同意|拒绝执行|"
+    r"(?:拒绝|取消|不允许|不要|不用了?|算了|停下|不行|别删了?|不要删了?|别付了?|不支付|不同意|拒绝执行|"
     r"no|cancel|reject|deny|stop)[。.!！]?"
 )
 # Explicit typed dialogue replies (input.text.append) may also use direct typed confirmations.
@@ -19,7 +19,7 @@ _TEXT_AFFIRM = re.compile(
     r"删掉吧|删除吧|确认删除|确定删除|确定[，,]?删掉吧|delete it|确认支付|确定支付|支付吧|付款吧|pay now)[。.!！]?"
 )
 _TEXT_DENY = re.compile(
-    r"(?:拒绝|取消|不允许|不要|不用了?|算了|停止|别删了?|不要删了?|别付了?|不支付|不同意|拒绝执行|"
+    r"(?:拒绝|取消|不允许|不要|不用了?|算了|停止|停下|不行|别删了?|不要删了?|别付了?|不支付|不同意|拒绝执行|"
     r"no|cancel|reject|deny|decline|stop)[。.!！]?"
 )
 

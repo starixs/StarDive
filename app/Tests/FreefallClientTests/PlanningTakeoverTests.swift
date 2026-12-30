@@ -212,6 +212,20 @@ extension PlanningTakeoverTests {
         #expect(!s.acceptsTakeover && !s.inputUnfinished)
     }
 
+    @MainActor @Test func typingIntoFocusedIslandDoesNotTriggerTakeoverWhileKillAllStillStops() {
+        let s = seed()
+        var islandIsKey = true
+        s.cachedIslandKey = { islandIsKey }
+        let keyInput = ObservedInput(kind: .keyDown, keyCode: 16, userData: 0, time: 1.0, flags: 0)
+        #expect(s.isOwnIslandInteraction(.interrupt, keyInput))
+        // Emergency double-Esc (.killAll) is NEVER exempted even when typing in the Island.
+        #expect(!s.isOwnIslandInteraction(.killAll, keyInput))
+        // Typing in another app while Island is not key still triggers takeover.
+        islandIsKey = false
+        #expect(!s.isOwnIslandInteraction(.interrupt, keyInput))
+        s.close()
+    }
+
     @MainActor @Test func seedQueuedClickCannotCrossASharingPause() async {
         let s = seed()
         let map = Mapping(shotW: 100, shotH: 100, display: PointerDispatchTests.display)

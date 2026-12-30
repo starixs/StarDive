@@ -859,6 +859,7 @@ class Session:
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
         self._pending_confirms: dict[str, str] = {}
+        self._confirm_lock = asyncio.Lock()
         self.background_target: dict[str, str] | None = None
         self.audio = bytearray()
         self._talk_seq = 0
@@ -1083,11 +1084,33 @@ class Session:
             await self.emit("computer.label.updated", label=value, **({"nack_id": nack_id} if nack_id else {}))
 
     async def request(self, key, kind, timeout, **data):
+        if kind == "confirm.request":
+            async with self._confirm_lock:
+                if self._closed:
+                    return None
+                prev_status = self.status
+                if self.status != "Waiting for you":
+                    await self.label("Waiting for you")
+                try:
+                    return await self._request_once(key, kind, timeout, **data)
+                finally:
+                    if (
+                        not self._closed
+                        and self.status == "Waiting for you"
+                        and prev_status
+                        and prev_status != "Waiting for you"
+                    ):
+                        await self.label(prev_status)
+        return await self._request_once(key, kind, timeout, **data)
+
+    async def _request_once(self, key, kind, timeout, **data):
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         live = self.live
+        begin_confirm = getattr(live, "begin_confirmation", None) if kind == "confirm.request" else None
+        end_confirm = getattr(live, "end_confirmation", None) if kind == "confirm.request" else None
         if kind == "confirm.request":
             self._pending_confirms[key] = str(data.get("summary") or "")
-            if isinstance(live, (ArkConversation, SeedRealtimeAgent)) and live.begin_confirmation(key):
+            if callable(begin_confirm) and begin_confirm(key):
                 data["voice"] = True
         try:
             await self.emit(kind, **data)
@@ -1099,8 +1122,8 @@ class Session:
             self.pending.pop(key, None)
             if kind == "confirm.request":
                 self._pending_confirms.pop(key, None)
-                if isinstance(live, (ArkConversation, SeedRealtimeAgent)):
-                    live.end_confirmation(key)
+                if callable(end_confirm):
+                    end_confirm(key)
 
     def resolve(self, key, value):
         future = self.pending.get(key)
@@ -1301,7 +1324,7 @@ class Session:
                 return None
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
-            if isinstance(self.live, SeedRealtimeAgent):
+            if callable(getattr(self.live, "note_microphone", None)):
                 self.live.note_microphone(seq, payload)
             if defer_heavy and hasattr(self.live, "feed_audio_packet_async"):
                 return ("audio_duplex", self.live, payload, seq, ts)
@@ -2002,7 +2025,21 @@ class Session:
                 elif not replay and not required and self._pending_confirms:
                     from freefall.live import spoken_decision
 
-                    confirm_id, summary = next(reversed(self._pending_confirms.items()))
+                    req_confirm_id = d.get("confirm_id")
+                    if req_confirm_id is not None and not isinstance(req_confirm_id, str):
+                        raise ValueError("invalid confirm_id")
+                    if req_confirm_id is not None:
+                        if req_confirm_id not in self._pending_confirms:
+                            await self.emit(
+                                "say",
+                                text="该确认请求已失效，当前另有待确认操作，请核对后再回复「同意」或「取消」。",
+                            )
+                            return
+                        confirm_id = req_confirm_id
+                        summary = self._pending_confirms[confirm_id]
+                    else:
+                        # Always target the oldest active confirmation (FIFO), never a newly arrived one.
+                        confirm_id, summary = next(iter(self._pending_confirms.items()))
                     decision = spoken_decision.decide_confirmation(d["text"], summary)
                     if decision is not None:
                         self.resolve(confirm_id, decision)

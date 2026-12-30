@@ -4209,7 +4209,7 @@ fn execute_task(
                         &req["journalId"],
                         &scope.description,
                         r,
-                        confirmation::task_limit(req).max(confirmation::LIVE_LIMIT),
+                        confirmation::task_limit(req),
                         false,
                         Some(trace),
                     );
@@ -6766,9 +6766,9 @@ pub(crate) fn dialogue_confirm_decision(text: &str, summary: &str) -> Option<boo
         "确认支付" | "确定支付" | "支付吧" | "付款吧" | "pay now" => {
             summary_mentions_payment(summary).then_some(true)
         }
-        "取消" | "拒绝" | "不同意" | "不允许" | "不要" | "不用" | "不用了" | "算了" | "停止" | "拒绝执行" | "别删"
-        | "别删了" | "不要删" | "不要删了" | "别付" | "别付了" | "不支付" | "no" | "cancel" | "reject" | "deny"
-        | "decline" | "stop" => Some(false),
+        "取消" | "拒绝" | "不同意" | "不允许" | "不要" | "不用" | "不用了" | "算了" | "停止" | "停下" | "不行"
+        | "拒绝执行" | "别删" | "别删了" | "不要删" | "不要删了" | "别付" | "别付了" | "不支付" | "no" | "cancel"
+        | "reject" | "deny" | "decline" | "stop" => Some(false),
         _ => None,
     }
 }
@@ -9582,6 +9582,14 @@ fn dialogue_consent_requires_voice_request_and_live_mic_and_forbids_ui_approval(
     );
     assert_eq!(
         dialogue_confirm_decision("取消", "确认在终端执行命令：npm install？"),
+        Some(false)
+    );
+    assert_eq!(
+        dialogue_confirm_decision("停下", "确认在终端执行命令：npm install？"),
+        Some(false)
+    );
+    assert_eq!(
+        dialogue_confirm_decision("不行！", "确认在终端执行命令：npm install？"),
         Some(false)
     );
     assert_eq!(

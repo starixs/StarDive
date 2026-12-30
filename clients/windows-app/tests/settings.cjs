@@ -423,7 +423,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isChecked("#drawingOn"),true);
   assert.equal(await page.isChecked("#confirmRisky"),true);
   assert.equal(await page.inputValue("#tolerance"),"standard");
-  assert.equal(await page.textContent("#countdownValue"),"3 秒");
+  assert.equal(await page.textContent("#countdownValue"),"30 秒");
   await snap("general");
   const security=async()=>{
     await page.click('[data-page="2"]');
@@ -442,7 +442,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.uncheck("#externalControl");
   assert.equal(await page.isChecked("#externalControl"),false);
   assert.equal(await page.evaluate(()=>(window.panelCalls||[]).includes("reset-brain")),true);
-  for(const [button,count] of [["Minus",2],["Plus",9]]){
+  for(const [button,count] of [["Minus",13],["Plus",19]]){
     for(let i=0;i<count;i++)await page.click("#countdown"+button);
     assert.equal(await page.isDisabled("#countdown"+button),true);
   }
@@ -450,7 +450,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.reload();
   await security();
   assert.equal(await page.isChecked("#confirmRisky"),false);
-  assert.equal(await page.textContent("#countdownValue"),"10 秒");
+  assert.equal(await page.textContent("#countdownValue"),"60 秒");
   await page.evaluate(()=>localStorage.prefs=JSON.stringify({confirmRisky:false,confirmTimeout:5}));
   await page.reload();
   await security();
@@ -470,7 +470,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.reload();
   await security();
   assert.equal(await page.isChecked("#confirmRisky"),true);
-  assert.equal(await page.textContent("#countdownValue"),"3 秒");
+  assert.equal(await page.textContent("#countdownValue"),"30 秒");
   await page.evaluate(()=>localStorage.removeItem("prefs"));
   await page.reload();
   await page.waitForSelector("#modes button");
@@ -1141,7 +1141,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.reload();
   await security();
   assert.equal(await page.isChecked("#confirmRisky"),true);
-  assert.equal(await page.textContent("#countdownValue"),"3 秒");
+  assert.equal(await page.textContent("#countdownValue"),"30 秒");
   assert.deepEqual(errors,[]);
   console.log("PASS source build local model, direct keys, disclosure, settings separation and optional account");
   await page.evaluate(()=>sessionStorage.removeItem("failPrefsRead"));

@@ -51,6 +51,23 @@ public enum OwnWindows {
         return islandFrame
     }
 
+    /// Whether StarDive's floating Agent Island panel currently holds key-window
+    /// focus (e.g. while the user is typing a command or confirmation reply into
+    /// the Island). Read on the `CGEventTap` thread without touching AppKit.
+    private static var islandKey = false
+
+    public static func setIslandKey(_ active: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        islandKey = active
+    }
+
+    public static var islandKeySnapshot: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return islandKey
+    }
+
     /// The drawing layer's windows and whether frames may show them
     /// (Settings > Drawings: "Let the model see its drawings"). Read by the
     /// capture filter.
