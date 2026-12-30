@@ -23,6 +23,9 @@ use windows::core::PCWSTR;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const UPDATE_STATE_FILE: &str = "update-state.json";
 const MAX_STATE_BYTES: u64 = 16 * 1024;
+const ROLLBACK_DIR_NAME: &str = ".stardive-rollback";
+const ROLLBACK_DISCARDED_MARKER: &str = ".discarded";
+const MAX_MARKER_BYTES: u64 = 1024;
 
 /// Summary of post-install update cleanup executed on startup.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -227,6 +230,38 @@ pub fn reclaim_completed_update_artifacts(service_home: &Path, current_version: 
     report
 }
 
+/// Remove `<install_dir>\.stardive-rollback` ONLY when it contains the installer's
+/// `.discarded` marker proving that an upgrade completed and only post-install
+/// leftover cleanup remained. Never removes a genuine interrupted-upgrade backup
+/// and never follows symlinks or NTFS reparse points.
+pub fn reclaim_discarded_rollback_dir(install_dir: &Path) -> bool {
+    if is_symlink_or_reparse(install_dir) {
+        return false;
+    }
+    let rollback = install_dir.join(ROLLBACK_DIR_NAME);
+    if is_symlink_or_reparse(&rollback) {
+        return false;
+    }
+    let Ok(rb_meta) = fs::symlink_metadata(&rollback) else {
+        return false;
+    };
+    if !rb_meta.is_dir() {
+        return false;
+    }
+    let marker = rollback.join(ROLLBACK_DISCARDED_MARKER);
+    let Ok(marker_meta) = fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    if marker_meta.file_type().is_symlink()
+        || (marker_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !marker_meta.is_file()
+        || marker_meta.len() > MAX_MARKER_BYTES
+    {
+        return false;
+    }
+    remove_dir_no_follow(&rollback)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +330,26 @@ mod tests {
         assert!(record_pending_installer_update(&home, "0.0.29", "0.0.28").is_err());
         assert!(record_pending_installer_update(&home, "0.0.29", "../evil").is_err());
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn reclaim_discarded_rollback_dir_only_removes_marked_backups() {
+        let install_dir = temp_home("rollback-cleanup");
+        let rollback = install_dir.join(ROLLBACK_DIR_NAME);
+        fs::create_dir_all(rollback.join("brain-prev")).unwrap();
+        fs::write(rollback.join("manifest.txt"), b"brain-prev\tbrain\n").unwrap();
+        fs::write(rollback.join("brain-prev").join("old.pyd"), b"locked").unwrap();
+
+        // Without `.discarded` marker (genuine interrupted install): must stay untouched.
+        assert!(!reclaim_discarded_rollback_dir(&install_dir));
+        assert!(rollback.is_dir());
+        assert!(rollback.join("manifest.txt").is_file());
+
+        // With `.discarded` marker (post-success leftover): removed cleanly.
+        fs::write(rollback.join(ROLLBACK_DISCARDED_MARKER), b"discarded\r\n").unwrap();
+        assert!(reclaim_discarded_rollback_dir(&install_dir));
+        assert!(!rollback.exists());
+
+        let _ = fs::remove_dir_all(install_dir);
     }
 }

@@ -41,7 +41,7 @@ def test_app_owned_brain_disables_control_channel_by_default(monkeypatch, tmp_pa
 
     start_unix = AsyncMock(side_effect=AssertionError("unix control socket must not start by default"))
     start_win = AsyncMock(side_effect=AssertionError("windows control listener must not start by default"))
-    monkeypatch.setattr(asyncio, "start_unix_server", start_unix)
+    monkeypatch.setattr(asyncio, "start_unix_server", start_unix, raising=False)
     monkeypatch.setattr(server, "_start_windows_control", start_win)
 
     @asynccontextmanager
