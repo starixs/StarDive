@@ -26,7 +26,8 @@ AVOID_RADIUS_SQ = AVOID_RADIUS_PX * AVOID_RADIUS_PX
 _CLICK_CYCLE_NORM_RADIUS = 16
 _CLICK_CYCLE_NORM_RADIUS_SQ = _CLICK_CYCLE_NORM_RADIUS * _CLICK_CYCLE_NORM_RADIUS
 _CLICK_TRAIL_LIMIT = 16
-_ACTION_SIG_TRAIL_LIMIT = 32
+_ACTION_SIG_TRAIL_LIMIT = 80
+_ACTION_CYCLE_MAX_PERIOD = 8
 _SAME_SCREEN_RATIO_LIMIT = 0.08
 _CYCLE_MEAN_LUMA_LIMIT = 2.0
 _STATE_RING_LIMIT = 16
@@ -48,7 +49,8 @@ DEFAULT_MAX_ACTIVE_WAITS = 15
 DEFAULT_MAX_CONSECUTIVE_REPLANS = 10
 DEFAULT_MAX_SAME_ACTION_REPEATS = 6
 DEFAULT_MAX_SAME_ACTION_PROGRESS_REPEATS = 24
-DEFAULT_MAX_ACTION_CYCLES = 5
+DEFAULT_MAX_ACTION_CYCLES = 24
+DEFAULT_MAX_PROGRESS_CYCLE_STEPS = 48
 DEFAULT_MAX_STALLED_ACTION_CYCLES = 3
 DEFAULT_MAX_CONSECUTIVE_VFS_WRITES = 3
 DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT = 3
@@ -419,6 +421,7 @@ class TaskProgress:
     max_same_action_repeats: int = DEFAULT_MAX_SAME_ACTION_REPEATS
     max_same_action_progress_repeats: int = DEFAULT_MAX_SAME_ACTION_PROGRESS_REPEATS
     max_action_cycles: int = DEFAULT_MAX_ACTION_CYCLES
+    max_progress_cycle_steps: int = DEFAULT_MAX_PROGRESS_CYCLE_STEPS
     max_stalled_action_cycles: int = DEFAULT_MAX_STALLED_ACTION_CYCLES
     max_revisits_without_artifact: int = DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT
 
@@ -436,7 +439,7 @@ class TaskProgress:
     consecutive_same_action: int = 0
     consecutive_stalled_same_action: int = 0
     _last_action_sig: str = ""
-    _action_sig_trail: deque[str] = field(default_factory=lambda: deque(maxlen=_ACTION_SIG_TRAIL_LIMIT))
+    _action_sig_trail: deque[tuple[str, bool]] = field(default_factory=lambda: deque(maxlen=_ACTION_SIG_TRAIL_LIMIT))
     consecutive_internal: int = 0
     had_external_since_note: bool = True
     _watchdog_fired: bool = False
@@ -616,27 +619,61 @@ class TaskProgress:
                     return True
         return False
 
-    def _action_cycle_repeats(self) -> tuple[int, int]:
-        """Return (period, consecutive_cycles) for a repeating suffix of period 2..4 with >=2 distinct actions."""
+    def _progress_cycle_cap(self, period: int, unit_sigs: Sequence[str] = ()) -> int:
+        if self.max_action_cycles <= 0 or period <= 0:
+            return 0
+        # Cycles repeatedly invoking a cancel/dismiss key (`escape`) never represent forward
+        # pagination or batch processing; cap them tightly even under continuously changing frames.
+        if any(sig in ("key:escape", "key:esc") for sig in unit_sigs):
+            return min(self.max_action_cycles, 5 if period == 2 else 4)
+        if self.max_progress_cycle_steps > 0:
+            step_cap = max(self.max_stalled_action_cycles + 1, self.max_progress_cycle_steps // period)
+            return min(self.max_action_cycles, step_cap)
+        return self.max_action_cycles
+
+    def _action_cycle_repeats(self) -> tuple[int, int, int, tuple[str, ...]]:
+        """Return (period, total_cycles, trailing_stalled_cycles, unit_sigs) for a repeating suffix of period 2..8.
+
+        A repeated cycle counts as *stalled* only when NONE of the steps inside that cycle
+        produced genuine novel screen progress (so `pagedown + wait`, `click Next + wait`, and
+        `click archive + down` over genuinely new pages are never mistaken for stalled loops,
+        while stalled/oscillating/small-change loops and long 5..8-step cycles still halt).
+        """
         trail = list(self._action_sig_trail)
         n = len(trail)
-        best_period = 0
-        best_repeats = 0
-        for period in (2, 3, 4):
+        best: tuple[tuple[int, float, int], tuple[int, int, int, tuple[str, ...]]] | None = None
+        stalled_cap = max(1, self.max_stalled_action_cycles)
+        for period in range(2, _ACTION_CYCLE_MAX_PERIOD + 1):
             if n < period * 2:
                 continue
-            unit = trail[n - period : n]
-            if len(set(unit)) < 2:
+            unit_sigs = tuple(sig for sig, _ in trail[n - period : n])
+            if len(set(unit_sigs)) < 2:
                 continue
-            repeats = 1
-            pos = n - period * 2
-            while pos >= 0 and trail[pos : pos + period] == unit:
-                repeats += 1
+            total = 0
+            trailing_stalled = 0
+            still_stalled = True
+            pos = n - period
+            while pos >= 0 and tuple(sig for sig, _ in trail[pos : pos + period]) == unit_sigs:
+                total += 1
+                cycle_progressed = any(prog for _, prog in trail[pos : pos + period])
+                if still_stalled and not cycle_progressed:
+                    trailing_stalled += 1
+                else:
+                    still_stalled = False
                 pos -= period
-            if repeats > best_repeats or (repeats == best_repeats and period < best_period):
-                best_period = period
-                best_repeats = repeats
-        return best_period, best_repeats
+            if total < 2:
+                continue
+            prog_cap = self._progress_cycle_cap(period, unit_sigs)
+            stalled_hit = int(self.max_action_cycles > 0 and trailing_stalled >= stalled_cap)
+            prog_hit = int(prog_cap > 0 and total >= prog_cap)
+            pressure = max(
+                trailing_stalled / stalled_cap,
+                (total / prog_cap) if prog_cap > 0 else 0.0,
+            )
+            rank = (stalled_hit * 2 + prog_hit, pressure, -period)
+            if best is None or rank > best[0]:
+                best = (rank, (period, total, trailing_stalled, unit_sigs))
+        return best[1] if best is not None else (0, 0, 0, ())
 
     def evaluate_step(
         self,
@@ -792,13 +829,6 @@ class TaskProgress:
                 after_rgb=after_rgb,
             )
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
-            if page_changed:
-                self.consecutive_waits = 0
-                self.consecutive_stalled_waits = 0
-                self._action_sig_trail.clear()
-            else:
-                self._action_sig_trail.append("wait")
-
             oscillating_wait = bool(
                 changed
                 and not no_visual_change
@@ -811,6 +841,18 @@ class TaskProgress:
                     small_local_change=False,
                 )
             )
+            wait_stalled = (not changed) or no_visual_change or oscillating_wait
+            if page_changed:
+                self.consecutive_waits = 0
+                self.consecutive_stalled_waits = 0
+                self._action_sig_trail.clear()
+            else:
+                self._action_sig_trail.append(("wait", not wait_stalled))
+                if wait_stalled:
+                    self.consecutive_stalled_waits += 1
+                else:
+                    self.consecutive_stalled_waits = 0
+
             if resolved_after_luma is not None or pkey[0]:
                 self._state_ring.append(
                     StateFingerprint(
@@ -823,21 +865,18 @@ class TaskProgress:
                     )
                 )
 
-            wait_stalled = (not changed) or no_visual_change or oscillating_wait
-            if page_changed:
-                self.consecutive_stalled_waits = 0
-            elif wait_stalled:
-                self.consecutive_stalled_waits += 1
-            else:
-                self.consecutive_stalled_waits = 0
-
-            _, wait_cycle_repeats = self._action_cycle_repeats()
-            wait_cycle_cap = (
-                0
-                if self.max_action_cycles <= 0
-                else (self.max_stalled_action_cycles if wait_stalled else self.max_action_cycles)
+            wait_period, wait_total_cycles, wait_stalled_cycles, wait_unit = self._action_cycle_repeats()
+            wait_prog_cap = self._progress_cycle_cap(wait_period, wait_unit)
+            wait_stalled_cap = self.max_stalled_action_cycles if self.max_action_cycles > 0 else 0
+            wait_cycle_halt = not page_changed and (
+                (wait_stalled_cap > 0 and wait_stalled_cycles >= wait_stalled_cap)
+                or (wait_prog_cap > 0 and wait_total_cycles >= wait_prog_cap)
             )
-            if not page_changed and wait_cycle_cap > 0 and wait_cycle_repeats >= wait_cycle_cap:
+            wait_cycle_warn = not page_changed and (
+                (wait_stalled_cap > 0 and wait_stalled_cycles >= max(2, wait_stalled_cap - 1))
+                or (wait_prog_cap > 0 and wait_total_cycles >= max(3, wait_prog_cap - 1))
+            )
+            if wait_cycle_halt:
                 stall_delta = max(2.0, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 2.0
                 self.stall_score += stall_delta
                 self.stall_reason = "action_cycle_loop"
@@ -872,7 +911,7 @@ class TaskProgress:
                 )
 
             if (changed and not no_visual_change and not oscillating_wait) or page_changed:
-                if not page_changed and wait_cycle_cap > 0 and wait_cycle_repeats >= max(3, wait_cycle_cap - 1):
+                if wait_cycle_warn:
                     stall_delta = 2.0
                     self.stall_score += stall_delta
                     self.stall_reason = "action_cycle_loop"
@@ -933,10 +972,11 @@ class TaskProgress:
             self.consecutive_same_action = 1
             self.consecutive_stalled_same_action = 0
 
-        if verified_write or novel_note_written or vfs_write_committed or page_changed_early or not trail_sig:
+        clear_cycle_trail = bool(
+            verified_write or novel_note_written or vfs_write_committed or page_changed_early or not trail_sig
+        )
+        if clear_cycle_trail:
             self._action_sig_trail.clear()
-        else:
-            self._action_sig_trail.append(trail_sig)
 
         progressed = False
         stall_delta = 0.0
@@ -987,11 +1027,34 @@ class TaskProgress:
                 if self.max_same_action_repeats > 0
                 else 0
             )
-            _, cycle_repeats = self._action_cycle_repeats()
-            cycle_cap = (
-                0
-                if self.max_action_cycles <= 0
-                else (self.max_stalled_action_cycles if stalled_or_local else self.max_action_cycles)
+            if page_changed:
+                self._action_sig_trail.clear()
+                cycle_period, total_cycles, stalled_cycles, cycle_unit = 0, 0, 0, ()
+            else:
+                # Check oscillation before recording step progress into the action-cycle trail
+                # so oscillating frames (e.g. popup open <-> close) count as non-progressing.
+                step_oscillating = (
+                    not no_progress
+                    and not small_local_change
+                    and self._matches_earlier_cycle(
+                        resolved_after_luma,
+                        after_rgb,
+                        pkey,
+                        fine_hash=fine_hash,
+                        small_local_change=False,
+                    )
+                )
+                step_novel_progress = (not stalled_or_local) and (not step_oscillating)
+                if not clear_cycle_trail:
+                    self._action_sig_trail.append((trail_sig, step_novel_progress))
+                cycle_period, total_cycles, stalled_cycles, cycle_unit = self._action_cycle_repeats()
+            prog_cycle_cap = self._progress_cycle_cap(cycle_period, cycle_unit)
+            stalled_cycle_cap = self.max_stalled_action_cycles if self.max_action_cycles > 0 else 0
+            cycle_halt = (stalled_cycle_cap > 0 and stalled_cycles >= stalled_cycle_cap) or (
+                prog_cycle_cap > 0 and total_cycles >= prog_cycle_cap
+            )
+            cycle_warn = (stalled_cycle_cap > 0 and stalled_cycles >= max(2, stalled_cycle_cap - 1)) or (
+                prog_cycle_cap > 0 and total_cycles >= max(3, prog_cycle_cap - 1)
             )
             if (
                 (coarse_changed and not no_visual_change and not small_local_change)
@@ -1042,7 +1105,7 @@ class TaskProgress:
                 and (previous_click is None or _within_click_radius(previous_click, click_points[-1], click_frame_size))
             ):
                 # Ignore animation on an initial or nearby click, but break alternating cycles if repeated.
-                if cycle_cap > 0 and cycle_repeats >= cycle_cap:
+                if cycle_halt:
                     stall_delta = max(2.0, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 2.0
                     self.stall_score += stall_delta
                     self.stall_reason = "action_cycle_loop"
@@ -1082,14 +1145,14 @@ class TaskProgress:
                     self.stall_score += stall_delta
                     self.stall_reason = "page_revisit"
                     is_cycle = True
-                elif cycle_cap > 0 and cycle_repeats >= cycle_cap:
-                    # Repeating alternating action cycle (period 2..4, e.g. click <-> esc)
-                    # on continuously changing frames without verified writes, notes, or page switch.
+                elif cycle_halt:
+                    # Repeating multi-step action cycle (period 2..8): halts quickly on stalled
+                    # cycles and caps runaway cycles even on continuously changing frames.
                     stall_delta = max(2.0, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 2.0
                     self.stall_score += stall_delta
                     self.stall_reason = "action_cycle_loop"
                     is_cycle = True
-                elif cycle_cap > 0 and cycle_repeats >= max(3, cycle_cap - 1):
+                elif cycle_warn:
                     # Approaching alternating-cycle cap: emit Watchdog reflection before hard halt.
                     stall_delta = 2.0
                     self.stall_score += stall_delta

@@ -1,9 +1,12 @@
 """Exercise the native session and the actual realtime messages, without a network."""
 
 import asyncio
+import io
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from PIL import Image
 import pytest
 
 from freefall.live.qwen_direct import QwenDirectLiveAgent
@@ -394,47 +397,202 @@ def test_bare_verb_receipts_never_false_trip_repeat_action_loop():
         assert v.progressed and not v.should_halt
 
 
-def test_period_3_and_click_wait_alternating_cycles_halt():
-    """Multi-step alternating cycles (k=3 and click<->wait) halt via action_cycle_loop."""
-    # Distinct monotonically-brightening luma frames so oscillation never trips first.
-    frames = [_jpeg(320, 200, (10 + i * 10, 10 + i * 10, 10 + i * 10)) for i in range(25)]
+def _textured_page_jpeg(idx: int, width: int = 320, height: int = 200) -> bytes:
+    """Create visually distinct structured page JPEGs whose 32x32 luma tiles never collide."""
+    img = Image.new("RGB", (width, height), (245, 245, 245))
+    # Paint a unique layout of dark content blocks per page index (simulating distinct document/list pages).
+    for row in range(8):
+        for col in range(8):
+            if ((idx + 1) * 31 + row * 17 + col * 13 + (idx >> 2) * (row + 3)) % 5 == 0:
+                x0 = col * (width // 8)
+                y0 = row * (height // 8)
+                x1 = min(width, x0 + (width // 8) - 2)
+                y1 = min(height, y0 + (height // 8) - 2)
+                shade = (20 + ((idx * 19 + row * 41 + col * 29) % 120),) * 3
+                for y in range(y0, y1):
+                    for x in range(x0, x1):
+                        img.putpixel((x, y), shade)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
 
-    # 1) Period-3 cycle: click -> key tab -> key escape repeated on distinct frames
-    p3 = TaskProgress(stall_limit=5.0)
-    seq = [("click", "click@10,10"), ("key", "key:tab"), ("key", "key:escape")]
-    halted_p3 = None
-    for i in range(20):
-        verb, sig = seq[i % 3]
-        v = p3.evaluate_step(
-            verbs=[verb],
-            action_signatures=[sig],
-            before_jpeg=frames[i],
-            after_jpeg=frames[i + 1],
+
+def test_progressing_multi_step_workflows_never_false_stop():
+    """Legitimate multi-step loops over genuinely new pages/items must complete 20 rounds:
+    (1) pagedown + settle wait, (2) click Next + loading wait, (3) click archive + key down.
+    Once the document hits the end (stalled rounds), the same loop still halts promptly."""
+    pages = [_textured_page_jpeg(i) for i in range(45)]
+
+    # 1) pagedown (loads new page) + wait (already settled -> unchanged) × 20 rounds, then hits bottom
+    p_page = TaskProgress(stall_limit=5.0)
+    for r in range(20):
+        v_key = p_page.evaluate_step(
+            verbs=["key"],
+            action_signatures=["key:pagedown"],
+            before_jpeg=pages[r],
+            after_jpeg=pages[r + 1],
         )
-        if v.should_halt:
-            halted_p3 = (i + 1, v.halt_reason)
-            break
-    assert halted_p3 == (14, "action_cycle_loop")
+        assert v_key.progressed and not v_key.should_halt, f"pagedown round {r + 1}"
+        v_wait = p_page.evaluate_step(
+            verbs=["wait"],
+            receipts=["wait 300->waited(300ms)"],
+            before_jpeg=pages[r + 1],
+            after_jpeg=pages[r + 1],
+        )
+        assert not v_wait.should_halt, f"settle wait falsely halted at round {r + 1}: {v_wait.halt_reason}"
 
-    # 2) Alternating click <-> wait on distinct frames
+    # After reaching the bottom of the document (no more frame progress), 3 stalled rounds halt promptly.
+    bottom = pages[20]
+    halted_bottom = None
+    for r in range(5):
+        v1 = p_page.evaluate_step(
+            verbs=["key"],
+            action_signatures=["key:pagedown"],
+            before_jpeg=bottom,
+            after_jpeg=bottom,
+        )
+        if v1.should_halt:
+            halted_bottom = (r * 2 + 1, v1.halt_reason)
+            break
+        v2 = p_page.evaluate_step(
+            verbs=["wait"],
+            receipts=["wait 300->waited(300ms)"],
+            before_jpeg=bottom,
+            after_jpeg=bottom,
+        )
+        if v2.should_halt:
+            halted_bottom = (r * 2 + 2, v2.halt_reason)
+            break
+    assert halted_bottom is not None and halted_bottom[0] <= 6
+
+    # 2) click Next (triggers spinner / unchanged) + wait (new page renders) × 20 rounds
+    p_next = TaskProgress(stall_limit=5.0)
+    for r in range(20):
+        v_click = p_next.evaluate_step(
+            verbs=["click"],
+            action_signatures=["click@50,30"],
+            click_points=[(800, 480)],
+            before_jpeg=pages[r],
+            after_jpeg=pages[r],
+        )
+        assert not v_click.should_halt, f"click Next round {r + 1}: {v_click.halt_reason}"
+        v_wait = p_next.evaluate_step(
+            verbs=["wait"],
+            receipts=["wait 400->waited(400ms)"],
+            before_jpeg=pages[r],
+            after_jpeg=pages[r + 1],
+        )
+        assert v_wait.progressed and not v_wait.should_halt, f"load wait round {r + 1}: {v_wait.halt_reason}"
+
+    # 3) click archive + key down (batch processing 20 distinct rows)
+    p_batch = TaskProgress(stall_limit=5.0)
+    for r in range(20):
+        v_arch = p_batch.evaluate_step(
+            verbs=["click"],
+            action_signatures=["click@40,12"],
+            click_points=[(640, 200)],
+            before_jpeg=pages[r * 2],
+            after_jpeg=pages[r * 2 + 1],
+        )
+        assert v_arch.progressed and not v_arch.should_halt, f"archive round {r + 1}: {v_arch.halt_reason}"
+        v_down = p_batch.evaluate_step(
+            verbs=["key"],
+            action_signatures=["key:down"],
+            before_jpeg=pages[r * 2 + 1],
+            after_jpeg=pages[r * 2 + 2],
+        )
+        assert v_down.progressed and not v_down.should_halt, f"down round {r + 1}: {v_down.halt_reason}"
+
+
+def test_stalled_and_period_5_alternating_cycles_halt():
+    """Stalled alternating cycles (period 2, 3, and 5) halt fast, and even novel-frame period-5 loops hit ceiling."""
+    static = _jpeg(320, 200, (120, 120, 120))
+    distinct = [_textured_page_jpeg(i) for i in range(90)]
+
+    # 1) Stalled click <-> escape halts fast at <= 6 steps.
+    p2 = TaskProgress(stall_limit=5.0)
+    halted_p2 = None
+    for i in range(12):
+        verb, sig = ("click", "click@10,10") if i % 2 == 0 else ("key", "key:escape")
+        v = p2.evaluate_step(verbs=[verb], action_signatures=[sig], before_jpeg=static, after_jpeg=static)
+        if v.should_halt:
+            halted_p2 = (i + 1, v.halt_reason)
+            break
+    assert halted_p2 is not None and halted_p2[0] <= 6
+
+    # 2) Stalled click <-> wait halts fast (<= 6 steps).
     pw = TaskProgress(stall_limit=5.0)
     halted_pw = None
-    for i in range(16):
+    for i in range(12):
         if i % 2 == 0:
             v = pw.evaluate_step(
-                verbs=["click"],
-                action_signatures=["click@20,20"],
-                before_jpeg=frames[i],
-                after_jpeg=frames[i + 1],
+                verbs=["click"], action_signatures=["click@20,20"], before_jpeg=static, after_jpeg=static
             )
         else:
             v = pw.evaluate_step(
-                verbs=["wait"],
-                receipts=["wait 300->waited(300ms)"],
-                before_jpeg=frames[i],
-                after_jpeg=frames[i + 1],
+                verbs=["wait"], receipts=["wait 300->waited(300ms)"], before_jpeg=static, after_jpeg=static
             )
         if v.should_halt:
             halted_pw = (i + 1, v.halt_reason)
             break
-    assert halted_pw == (10, "action_cycle_loop")
+    assert halted_pw is not None and halted_pw[0] <= 6
+
+    # 3) Period-5 stalled loop halts in <= 15 steps.
+    seq5_no_esc = [
+        ("click", "click@10,10"),
+        ("click", "click@20,20"),
+        ("key", "key:tab"),
+        ("key", "key:space"),
+        ("wait", "wait"),
+    ]
+    p5_stalled = TaskProgress(stall_limit=5.0)
+    halted_p5_stalled = None
+    for i in range(30):
+        verb, sig = seq5_no_esc[i % 5]
+        v = p5_stalled.evaluate_step(
+            verbs=[verb],
+            action_signatures=[] if verb == "wait" else [sig],
+            receipts=["wait 200->waited(200ms)"] if verb == "wait" else [],
+            before_jpeg=static,
+            after_jpeg=static,
+        )
+        if v.should_halt:
+            halted_p5_stalled = (i + 1, v.halt_reason)
+            break
+    assert halted_p5_stalled is not None and halted_p5_stalled[0] <= 15
+
+    # 4) Adversarial period-5 loop with continuously changing full-screen frames (even without escape)
+    # still halts well under 80 steps (warns at cycle 8 / step 40 and halts by step 45).
+    p5_novel = TaskProgress(stall_limit=5.0)
+    halted_p5_novel = None
+    for i in range(80):
+        verb, sig = seq5_no_esc[i % 5]
+        v = p5_novel.evaluate_step(
+            verbs=[verb],
+            action_signatures=[] if verb == "wait" else [sig],
+            receipts=["wait 200->waited(200ms)"] if verb == "wait" else [],
+            before_jpeg=distinct[i],
+            after_jpeg=distinct[i + 1],
+        )
+        if v.should_halt:
+            halted_p5_novel = (i + 1, v.halt_reason)
+            break
+    assert halted_p5_novel is not None and halted_p5_novel[0] <= 45 and halted_p5_novel[1] == "action_cycle_loop"
+
+
+def test_qwen_windows_prompt_documents_del_vs_backspace():
+    agent_win = object.__new__(QwenDirectLiveAgent)
+    agent_win._custom_system_prompt = None
+    agent_win.s = SimpleNamespace(platform="windows")
+    agent_win._can_open = lambda: False
+    agent_win._can_use_vfs = lambda: False
+    win_prompt = agent_win._effective_base_prompt()
+    assert "del" in win_prompt and "forwarddelete" in win_prompt and "shift+del" in win_prompt
+
+    agent_mac = object.__new__(QwenDirectLiveAgent)
+    agent_mac._custom_system_prompt = None
+    agent_mac.s = SimpleNamespace(platform="macos")
+    agent_mac._can_open = lambda: False
+    agent_mac._can_use_vfs = lambda: False
+    mac_prompt = agent_mac._effective_base_prompt()
+    assert "del" in mac_prompt and "forwarddelete" in mac_prompt

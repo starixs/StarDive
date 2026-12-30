@@ -1650,14 +1650,17 @@ class QwenDirectLiveAgent:
         if platform == "macos":
             key_hint = (
                 "- key COMBO (当前系统为 macOS，快捷键用 cmd+c/cmd+v/cmd+a/cmd+f/cmd+l/cmd+down 等 cmd 组合，"
-                "勿误用 ctrl；支持 left、right、up、down、enter、escape、backspace、pagedown、pageup、home、end)"
+                "勿误用 ctrl；支持 left、right、up、down、enter、escape、backspace、del、pagedown、pageup、home、end；"
+                "其中 backspace/delete 为向前退格，del/forwarddelete 为向后删除)"
             )
             find_shortcut = "key cmd+f"
             bottom_shortcut = "key cmd+down / key end"
         else:
             key_hint = (
                 "- key COMBO (快捷键用 ctrl+c/ctrl+v/ctrl+a/ctrl+f/ctrl+l/ctrl+end 等 ctrl 组合；"
-                "支持 left、right、up、down、enter、escape、backspace、pagedown、pageup、home、end)"
+                "支持 left、right、up、down、enter、escape、backspace、del、pagedown、pageup、home、end；"
+                "注意：删除选中文件或向后删字符请用 del 或 forwarddelete，shift+del 为永久删除；"
+                "backspace 与 delete 均映射为退格键 Backspace)"
             )
             find_shortcut = "key ctrl+f"
             bottom_shortcut = "key ctrl+end / key end"
@@ -6090,7 +6093,7 @@ class QwenDirectLiveAgent:
                             input_hint = _CLIPBOARD_COPIED_HINT
                         elif control == "observe" and rcpt == "unsupported_key":
                             input_hint = (
-                                "按键名称无效，未执行。请改用标准键名（如 enter、tab、escape、backspace、minus、cmd+c），"
+                                "按键名称无效，未执行。请改用标准键名（如 enter、tab、escape、backspace、del、minus、cmd+c），"
                                 '或改用 type 直接输入符号/文字（如 type "+"）。'
                             )
                         elif control == "observe" and rcpt == "dispatched_no_visual_change":
