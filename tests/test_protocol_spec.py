@@ -734,3 +734,54 @@ def test_structured_error_and_live_state_fields_validate_against_spec():
     assert errors(
         envelope("live.state", {"on": False, "error": "x", "error_category": "unknown_category"}),
     )
+
+
+def test_app_quit_capability_schema_and_owner_gate():
+    from types import SimpleNamespace
+
+    from freefall.server.app_quit import APP_QUIT_REASON_USER, CAP_APP_QUIT, can_quit_self, emit_app_quit
+
+    assert CAP_APP_QUIT == "app.quit"
+    assert CAP_APP_QUIT in SPEC["x-capabilities"]
+    assert "app.quit" in events(B2C)
+
+    for valid in ({}, {"reason": APP_QUIT_REASON_USER}):
+        assert not errors(envelope("app.quit", valid)), valid
+    for invalid in (
+        {"reason": "other"},
+        {"reason": ""},
+        {"reason": None},
+        {"reason": "user_request", "extra": 1},
+    ):
+        assert errors(envelope("app.quit", invalid)), invalid
+    # Client-to-brain envelope without brain metadata is rejected.
+    assert errors({"type": "app.quit", "data": {"reason": "user_request"}})
+
+    emitted: list[tuple[str, dict]] = []
+
+    async def fake_emit(kind: str, **data):
+        emitted.append((kind, data))
+
+    owner_ok = SimpleNamespace(
+        _closed=False,
+        owner=True,
+        owner_proof="a" * 64,
+        capabilities={CAP_APP_QUIT},
+        emit=fake_emit,
+    )
+    assert can_quit_self(owner_ok) is True
+    assert asyncio.run(emit_app_quit(owner_ok)) is True
+    assert emitted == [("app.quit", {"reason": "user_request"})]
+
+    emitted.clear()
+    # Non-owner, missing owner_proof, missing capability, closed, or unknown reason all fail closed.
+    for blocked in (
+        SimpleNamespace(_closed=False, owner=False, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof=None, capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof="a" * 64, capabilities=set(), emit=fake_emit),
+        SimpleNamespace(_closed=True, owner=True, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit),
+    ):
+        assert can_quit_self(blocked) is False
+        assert asyncio.run(emit_app_quit(blocked)) is False
+    assert asyncio.run(emit_app_quit(owner_ok, reason="invalid_reason")) is False
+    assert emitted == []

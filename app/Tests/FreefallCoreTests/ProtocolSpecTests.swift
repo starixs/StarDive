@@ -57,6 +57,7 @@ import Testing
         "UIAction": { _ = try JSONDecoder().decode(UIAction.self, from: $0) },
         "UISurface": { _ = try JSONDecoder().decode(UISurface.self, from: $0) },
         "UISurfaceClose": { _ = try JSONDecoder().decode(UISurfaceClose.self, from: $0) },
+        "AppQuitEvent": { _ = try JSONDecoder().decode(AppQuitEvent.self, from: $0) },
     ]
 
     @Test func everySpecExampleDecodesIntoItsSwiftType() throws {

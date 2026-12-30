@@ -45,6 +45,7 @@ public enum EventType {
     public static let error = "error"
     public static let uiSurface = "ui.surface"
     public static let uiSurfaceClose = "ui.surface.close"
+    public static let appQuit = "app.quit"
 }
 
 /// `{"type", "id", "session", "ts", "data"}`.
@@ -998,6 +999,14 @@ public struct UISurfaceClose: Codable, Equatable, Sendable {
     public init(surfaceID: String, includePinned: Bool? = nil, reason: String? = nil) {
         self.surface_id = surfaceID
         self.include_pinned = includePinned
+        self.reason = reason
+    }
+}
+
+public struct AppQuitEvent: Codable, Equatable, Sendable {
+    public var reason: String?
+
+    public init(reason: String? = nil) {
         self.reason = reason
     }
 }

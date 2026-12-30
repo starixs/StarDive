@@ -60,6 +60,7 @@ pub mod ev {
     pub const FRAME_REQUEST: &str = "frame.request";
     pub const UI_SURFACE: &str = "ui.surface";
     pub const UI_SURFACE_CLOSE: &str = "ui.surface.close";
+    pub const APP_QUIT: &str = "app.quit";
 }
 
 pub const CLIENT_TO_BRAIN: [&str; 19] = [
@@ -83,7 +84,7 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::DRAW_EVENT,
     ev::UI_ACTION,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 18] = [
+pub const BRAIN_TO_CLIENT: [&str; 19] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
@@ -102,6 +103,7 @@ pub const BRAIN_TO_CLIENT: [&str; 18] = [
     ev::FRAME_REQUEST,
     ev::UI_SURFACE,
     ev::UI_SURFACE_CLOSE,
+    ev::APP_QUIT,
 ];
 
 /// Capabilities supported by the Rust client core.

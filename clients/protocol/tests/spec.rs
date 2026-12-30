@@ -216,6 +216,7 @@ fn brain_payloads_round_trip_with_every_field() {
     check::<LiveActivity>(&s, "LiveActivity");
     check::<UiSurface>(&s, "UISurface");
     check::<UiSurfaceClose>(&s, "UISurfaceClose");
+    check::<AppQuit>(&s, "AppQuit");
 }
 
 #[test]

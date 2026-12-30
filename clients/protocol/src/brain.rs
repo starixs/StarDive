@@ -806,6 +806,19 @@ pub struct UiSurfaceClose {
     pub reason: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppQuitReason {
+    UserRequest,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppQuit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<AppQuitReason>,
+}
+
 /// One brain envelope as JSON text: brain frames always carry id, session and ts.
 pub fn encode_brain(kind: &str, id: &str, session: &str, ts: f64, data: &impl Serialize) -> Result<String, String> {
     if !BRAIN_TO_CLIENT.contains(&kind) {
