@@ -1704,6 +1704,9 @@ impl<T: Transport> Client<T> {
                     } else {
                         "unknown"
                     };
+                    if self.sharing_stopped()? {
+                        return Ok(());
+                    }
                     return self.send(
                         ev::AX_RESULT,
                         &AxResult {

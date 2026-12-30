@@ -119,6 +119,8 @@ public enum InputMode: String, Codable, CaseIterable, Sendable {
 
 public struct SessionCreate: Codable, Equatable, Sendable {
     public var client: String
+    /// The keyboard belongs to this Mac, even when the brain runs on a different OS.
+    public var platform: String?
     public var displays: [DisplayInfo]
     public var modes: [String]
     public var mode: String
@@ -134,6 +136,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
                 confirmations: Bool = true,
                 capabilities: [String]? = StarDive.capabilities) {
         self.client = client
+        self.platform = "macos"
         self.displays = displays
         self.modes = [mode.rawValue]
         self.mode = mode.rawValue
