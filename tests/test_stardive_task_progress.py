@@ -378,3 +378,63 @@ def test_single_point_repeat_small_clicks_allow_two_and_intercept_on_third():
     assert not a2.is_cycle
     assert a3.is_cycle and a3.stall_reason == "click_cycle"
     assert alt.consume_inspect_flag() == ("watchdog", None)
+
+
+def test_bare_verb_receipts_never_false_trip_repeat_action_loop():
+    """Receipts without arguments (`key->ok`, `type->ok`) must not collapse distinct inputs into a loop."""
+    progress = TaskProgress(stall_limit=5.0)
+    frames = [_jpeg(320, 200, ((i * 29) % 250, (i * 53) % 250, (i * 71) % 250)) for i in range(15)]
+    for i in range(10):
+        v = progress.evaluate_step(
+            verbs=["type" if i % 2 == 0 else "key"],
+            receipts=["type->dispatched_check_new_frame" if i % 2 == 0 else "key->dispatched_check_new_frame"],
+            before_jpeg=frames[i],
+            after_jpeg=frames[i + 1],
+        )
+        assert v.progressed and not v.should_halt
+
+
+def test_period_3_and_click_wait_alternating_cycles_halt():
+    """Multi-step alternating cycles (k=3 and click<->wait) halt via action_cycle_loop."""
+    # Distinct monotonically-brightening luma frames so oscillation never trips first.
+    frames = [_jpeg(320, 200, (10 + i * 10, 10 + i * 10, 10 + i * 10)) for i in range(25)]
+
+    # 1) Period-3 cycle: click -> key tab -> key escape repeated on distinct frames
+    p3 = TaskProgress(stall_limit=5.0)
+    seq = [("click", "click@10,10"), ("key", "key:tab"), ("key", "key:escape")]
+    halted_p3 = None
+    for i in range(20):
+        verb, sig = seq[i % 3]
+        v = p3.evaluate_step(
+            verbs=[verb],
+            action_signatures=[sig],
+            before_jpeg=frames[i],
+            after_jpeg=frames[i + 1],
+        )
+        if v.should_halt:
+            halted_p3 = (i + 1, v.halt_reason)
+            break
+    assert halted_p3 == (14, "action_cycle_loop")
+
+    # 2) Alternating click <-> wait on distinct frames
+    pw = TaskProgress(stall_limit=5.0)
+    halted_pw = None
+    for i in range(16):
+        if i % 2 == 0:
+            v = pw.evaluate_step(
+                verbs=["click"],
+                action_signatures=["click@20,20"],
+                before_jpeg=frames[i],
+                after_jpeg=frames[i + 1],
+            )
+        else:
+            v = pw.evaluate_step(
+                verbs=["wait"],
+                receipts=["wait 300->waited(300ms)"],
+                before_jpeg=frames[i],
+                after_jpeg=frames[i + 1],
+            )
+        if v.should_halt:
+            halted_pw = (i + 1, v.halt_reason)
+            break
+    assert halted_pw == (10, "action_cycle_loop")

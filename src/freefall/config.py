@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§1.2,§6) & protocol/client-contract/budget_params.json — keep Brain/macOS/Windows symmetric
 """Typed configuration from TOML + environment + CLI overrides.
 
 Lookup order (later wins): defaults, ~/.config/stardive/config.toml,
@@ -254,8 +255,8 @@ LIVE_DEFAULT_MAX_STEPS = 0
 LIVE_DEFAULT_STALL_LIMIT = 5.0
 LIVE_DEFAULT_MAX_SECONDS = 0.0
 LIVE_DEFAULT_MAX_TOKENS = 0
-LIVE_DEFAULT_CHECKPOINT_TOKENS = 1_000_000
-LIVE_DEFAULT_CHECKPOINT_SECONDS = 900.0
+LIVE_DEFAULT_CHECKPOINT_TOKENS = 0
+LIVE_DEFAULT_CHECKPOINT_SECONDS = 0.0
 LIVE_DEFAULT_MILESTONE_INTERVAL = 12
 
 

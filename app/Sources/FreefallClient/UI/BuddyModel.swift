@@ -103,6 +103,32 @@ public final class BuddyModel: ObservableObject {
         public func remaining(at time: Double) -> Double {
             countdown(at: time).remaining
         }
+
+        /// Parse a whole-message confirmation dialogue reply (`true` = approve, `false` = decline, `nil` = unrecognized).
+        /// Strips at most one trailing sentence mark (`.`, `!`, `。`, `！`); never strips question marks or negations.
+        public static func parseDialogueReply(_ text: String, summary: String) -> Bool? {
+            var phrase = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let last = phrase.last, ".!。！".contains(last) {
+                phrase.removeLast()
+                phrase = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !phrase.isEmpty else { return nil }
+            switch phrase {
+            case "允许", "允许本次", "同意", "确认", "确定", "可以", "好的", "继续", "继续吧",
+                 "确定执行", "确认执行", "allow", "allow once", "approve", "yes", "confirm", "ok", "go ahead":
+                return true
+            case "删掉吧", "删除吧", "确认删除", "确定删除", "确定，删掉吧", "确定,删掉吧", "确定删掉吧", "delete it":
+                return summary.range(of: "删除|删掉|废纸篓|回收站|delete|trash", options: [.regularExpression, .caseInsensitive]) != nil ? true : nil
+            case "确认支付", "确定支付", "支付吧", "付款吧", "pay now":
+                return summary.range(of: "支付|付款|pay", options: [.regularExpression, .caseInsensitive]) != nil ? true : nil
+            case "取消", "拒绝", "不同意", "不允许", "不要", "不用", "不用了", "算了", "停止", "拒绝执行",
+                 "别删", "别删了", "不要删", "不要删了", "别付", "别付了", "不支付",
+                 "no", "cancel", "reject", "deny", "decline", "stop":
+                return false
+            default:
+                return nil
+            }
+        }
     }
 
     /// A drawing on the overlay. Shapes: circle, rect (inspect), highlight,
@@ -256,9 +282,13 @@ public final class BuddyModel: ObservableObject {
 
     /// Who answered the confirmation pill; logged with every approval.
     public enum ConfirmSource: String, Sendable {
-        case click, key, voice
+        case click, key, voice, text
         case accessibility = "accessibility action"
         case program  // StarDive itself: a time-out, a state change, a demo
+    }
+
+    public enum ConfirmTextOutcome: Equatable, Sendable {
+        case approved, declined, unrecognized, settling
     }
 
     /// No approval counts in the first `approveSettle` seconds of a pill: an
@@ -303,8 +333,12 @@ public final class BuddyModel: ObservableObject {
         let now = clock()
         // An answer can arrive before the next animation frame checks the deadline.
         let allow = approved && c.remaining(at: now) > 0
-        // Island questions have no click, key, accessibility or automation approval path.
-        if allow && islandMode && (!c.voice || source != .voice) { return }
+        // Island questions have no click, key, accessibility or automation approval path;
+        // only live voice (when authorized on the request) or explicit dialogue text may approve.
+        if allow && islandMode {
+            let allowedSource = (source == .voice && c.voice) || source == .text
+            if !allowedSource { return }
+        }
         if allow {
             if let why = Self.approvalRefusal(sinceShown: now - c.start, injected: injectedReason()) {
                 onLog?("confirmation \(c.id): approval by \(source.rawValue) ignored: \(why)")
@@ -316,6 +350,30 @@ public final class BuddyModel: ObservableObject {
         if !allow { cancelPreview() }  // declined or timed out: the previewed line will not run
         onConfirm?(c.id, allow)
         set(state: allow ? .working : .idle)
+    }
+
+    /// Resolve a user-typed dialogue confirmation reply without any click button path.
+    @discardableResult
+    public func answerConfirmText(_ text: String) -> ConfirmTextOutcome {
+        guard let c = confirm else { return .unrecognized }
+        guard let decision = Confirm.parseDialogueReply(text, summary: c.summary) else {
+            return .unrecognized
+        }
+        if !decision {
+            answerConfirm(false, source: .text)
+            return .declined
+        }
+        let now = clock()
+        if c.remaining(at: now) <= 0 {
+            answerConfirm(false, source: .text)
+            return .declined
+        }
+        if let why = Self.approvalRefusal(sinceShown: now - c.start, injected: injectedReason()) {
+            onLog?("confirmation \(c.id): approval by text ignored: \(why)")
+            return .settling
+        }
+        answerConfirm(true, source: .text)
+        return .approved
     }
 
     public func hoverConfirm(_ inside: Bool) {

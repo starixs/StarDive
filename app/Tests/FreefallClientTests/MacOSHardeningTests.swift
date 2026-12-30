@@ -228,4 +228,100 @@ struct MacOSHardeningTests {
         #expect(guardCheck.reviewOutcome(.timedOut, point: .zero, verb: "click") == .proceed)
         #expect(guardCheck.reviewOutcome(.timedOut, point: .zero, verb: "click", sensitiveIntent: true) == .cancelled("unexpected_prompt"))
     }
+
+    @Test func executorLocalAXGuardUsesStructuredOutcomeAndFailsClosedOnSensitiveTimeout() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .drive, poster: poster)
+        let mapping = Mapping(
+            shotW: 1000, shotH: 1000,
+            display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 1000, scale: 1)
+        )
+        var prompted = 0
+        ex.localAXGuard = LocalAXGuard(
+            outcomeReader: { _ in .timedOut },
+            prompt: { _ in
+                prompted += 1
+                return .cancelled("timeout_guard")
+            }
+        )
+
+        // Sensitive intent + AX timeout fails closed before posting any OS event.
+        let blocked = ex.execute(.click(x: 200, y: 200, button: .left, count: 1),
+                                 mapping: mapping, sensitiveIntent: true)
+        #expect(!blocked.ok)
+        #expect(blocked.error == "local_ax_guard_cancelled:timeout_guard")
+        #expect(prompted == 1)
+        #expect(poster.log.isEmpty)
+
+        // High-risk dialog context + AX timeout also fails closed.
+        let blockedDialog = ex.execute(.click(x: 200, y: 200, button: .left, count: 1),
+                                       mapping: mapping, hasHighRiskDialog: true)
+        #expect(!blockedDialog.ok)
+        #expect(blockedDialog.error == "local_ax_guard_cancelled:timeout_guard")
+        #expect(prompted == 2)
+        #expect(poster.log.isEmpty)
+
+        // Ordinary non-sensitive click still proceeds on AX timeout (ADR 0001).
+        let allowed = ex.execute(.click(x: 200, y: 200, button: .left, count: 1),
+                                 mapping: mapping, sensitiveIntent: false, hasHighRiskDialog: false)
+        #expect(allowed.ok)
+        #expect(prompted == 2)
+        #expect(!poster.log.isEmpty)
+    }
+
+    @Test func newVisibleWindowIsMaskedOnFirstFrameOrHeldUntilInitialScanCompletes() {
+        let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let rectNew = CGRect(x: 640, y: 300, width: 220, height: 26)
+
+        // 1) Fast initial scan completes within initialScanWait -> frame #1 is already masked.
+        let fast = SecureFieldMask()
+        fast.trusted = { true }
+        fast.focused = { _ in .none }
+        fast.pidOnDisplay = { pid, _ in pid == 303 }
+        fast.visibleWindowPIDs = { _ in [303] }
+        fast.waitForUnseen = true
+        fast.initialScanWait = 0.2
+        fast.scan = { pid in .init(rects: pid == 303 ? [rectNew] : []) }
+        #expect(fast.verdict(.screen(front: 303, display: display)) == .mask([rectNew]))
+
+        // 2) Slow initial scan exceeds initialScanWait -> frame #1 is held, next frame after scan is masked.
+        let slow = SecureFieldMask()
+        var now = 0.0
+        var queued: [() -> Void] = []
+        slow.now = { now }
+        slow.trusted = { true }
+        slow.focused = { _ in .none }
+        slow.pidOnDisplay = { pid, _ in pid == 404 }
+        slow.visibleWindowPIDs = { _ in [404] }
+        slow.background = { queued.append($0) }
+        slow.waitForUnseen = true
+        slow.initialScanWait = 0.01
+        slow.initialScanGrace = 0.35
+        slow.scan = { pid in .init(rects: pid == 404 ? [rectNew] : []) }
+
+        #expect(slow.verdict(.screen(front: 404, display: display)) == .hold(.windowScanPending))
+        #expect(queued.count == 1)
+        queued.removeFirst()()
+        now = 0.1
+        #expect(slow.verdict(.screen(front: 404, display: display)) == .mask([rectNew]))
+
+        // 3) Hung initial scan past initialScanGrace stops holding so capture never deadlocks.
+        let hung = SecureFieldMask()
+        var hungNow = 0.0
+        var hungQueued: [() -> Void] = []
+        hung.now = { hungNow }
+        hung.trusted = { true }
+        hung.focused = { _ in .none }
+        hung.pidOnDisplay = { pid, _ in pid == 505 }
+        hung.visibleWindowPIDs = { _ in [505] }
+        hung.background = { hungQueued.append($0) }
+        hung.waitForUnseen = true
+        hung.initialScanWait = 0.005
+        hung.initialScanGrace = 0.35
+        hung.scan = { _ in .init(rects: []) }
+
+        #expect(hung.verdict(.screen(front: 505, display: display)) == .hold(.windowScanPending))
+        hungNow = 0.4
+        #expect(hung.verdict(.screen(front: 505, display: display)) == .mask([]))
+    }
 }

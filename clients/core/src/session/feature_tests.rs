@@ -145,7 +145,7 @@ fn emergency_revokes_local_card_before_worker_cleanup() {
 
 #[test]
 fn local_gate_only_releases_the_exact_approved_action_once() {
-    for line in ["click 10 20", "click 100 40", "press shift+delete"] {
+    for line in ["click 10 20", "click 100 40", "press shift+forwarddelete"] {
         for case in [
             "accept",
             "deny",
@@ -1288,41 +1288,58 @@ fn dialogue_consent_sensitive_delete_key_prompts_then_executes_with_token() {
         ..Default::default()
     }));
 
-    // Non-sensitive backspace (e.g. typo fix) executes immediately without nagging.
-    let mut typo = cmd("press backspace");
-    typo.cmd_id = "typo-1".into();
-    typo.epoch = Some(1);
-    typo.confirm_handoff = Some(true);
-    typo.sensitive_intent = Some(false);
-    assert!(c.execute(&typo).ok);
-    let posted_after_typo = h.posted.borrow().len();
-    assert!(posted_after_typo > 0);
+    // Per R-G4-07 / AXG-11: plain Backspace / Delete and Ctrl+Delete inside a Document
+    // execute without client Gate 4 veto even when sensitive_intent is true.
+    let mut epoch = 0u64;
+    for (line, sensitive) in [
+        ("press backspace", false),
+        ("press backspace", true),
+        ("press delete", true),
+        ("press ctrl+delete", true),
+        ("press ctrl+backspace", true),
+    ] {
+        epoch += 1;
+        let before = h.posted.borrow().len();
+        let mut key_cmd = cmd(line);
+        key_cmd.cmd_id = format!("exempt-{epoch}");
+        key_cmd.epoch = Some(epoch);
+        key_cmd.confirm_handoff = Some(true);
+        key_cmd.sensitive_intent = Some(sensitive);
+        let res = c.execute(&key_cmd);
+        assert!(res.ok, "{line} (sensitive={sensitive}) should execute: {res:?}");
+        assert!(h.posted.borrow().len() > before, "{line} should post");
+    }
 
-    // Sensitive backspace ("把文档里这句话删掉") triggers Dialogue Consent handoff.
-    let mut del = cmd("press backspace");
-    del.cmd_id = "del-1".into();
-    del.epoch = Some(2);
-    del.confirm_handoff = Some(true);
-    del.sensitive_intent = Some(true);
-    let ask = c.execute(&del);
+    // Genuine destructive delete chord (Shift+ForwardDelete) triggers Dialogue Consent handoff.
+    let posted_before_chord = h.posted.borrow().len();
+    epoch += 1;
+    let mut chord = cmd("press shift+forwarddelete");
+    chord.cmd_id = "del-chord-1".into();
+    chord.epoch = Some(epoch);
+    chord.confirm_handoff = Some(true);
+    chord.sensitive_intent = Some(true);
+    let ask = c.execute(&chord);
     assert!(!ask.ok);
     assert_eq!(ask.error.as_deref(), Some("local_ax_guard_confirm"));
     let obs = ask.observed.expect("confirm handoff receipt");
+    assert_eq!(obs["via"], "none");
+    assert_eq!(obs["posted"], "0");
     let token = obs["confirm_token"].as_str().unwrap().to_string();
     let summary = obs["confirm_summary"].as_str().unwrap();
-    assert!(summary.contains("删除"), "summary should mention deletion: {summary}");
-    assert_eq!(h.posted.borrow().len(), posted_after_typo);
+    assert!(summary.contains("Shift+Delete"), "unexpected summary: {summary}");
+    assert_eq!(h.posted.borrow().len(), posted_before_chord);
 
-    // Retry after spoken "授权" with new cmd_id and epoch=3 executes cleanly.
-    let mut retry = cmd("press backspace");
-    retry.cmd_id = "del-2".into();
-    retry.epoch = Some(3);
+    // Retry after spoken approval with new cmd_id and higher epoch executes cleanly.
+    epoch += 1;
+    let mut retry = cmd("press shift+forwarddelete");
+    retry.cmd_id = "del-chord-2".into();
+    retry.epoch = Some(epoch);
     retry.confirm_token = Some(token);
     retry.confirm_handoff = None;
     retry.sensitive_intent = Some(true);
     let res = c.execute(&retry);
-    assert!(res.ok, "approved sensitive delete should execute: {res:?}");
-    assert!(h.posted.borrow().len() > posted_after_typo);
+    assert!(res.ok, "approved destructive delete chord should execute: {res:?}");
+    assert!(h.posted.borrow().len() > posted_before_chord);
 }
 
 #[test]

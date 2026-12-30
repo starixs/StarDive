@@ -122,6 +122,59 @@ import Testing
         #expect(payload?["owner_token"] as? String == a)
     }
 
+    @Test func childEnvironmentBlocksInheritedExternalControlButAllowsExplicitOptIn() {
+        let base = [
+            "PATH": "/usr/bin",
+            "FREEFALL_EXTERNAL_CONTROL": "1",
+            "freefall_external_control": "true",
+            "FREEFALL_SECRETS_STDIN": "1",
+            "FREEFALL_KEYCHAIN_OWNER": "app",
+            "FREEFALL_PROVIDER": "ollama:m",
+        ]
+        // Non-strict OSS profile must NOT inherit FREEFALL_EXTERNAL_CONTROL from ambient shell.
+        let oss = BrainLaunch.childEnvironment(base: base, keys: [:], providerSpec: "openai:gpt-6-luna", edition: .openSource)
+        #expect(oss[BrainLaunch.externalControlEnv] == nil)
+        #expect(oss["freefall_external_control"] == nil)
+        #expect(oss["FREEFALL_PROVIDER"] == "ollama:m")
+
+        // Official / strict profile also blocks ambient FREEFALL_EXTERNAL_CONTROL.
+        let official = BrainLaunch.childEnvironment(
+            base: base, keys: [:], providerSpec: "raixis:doubao-seed-2-2-turbo", edition: .official
+        )
+        #expect(official[BrainLaunch.externalControlEnv] == nil)
+
+        // When secretsViaStdin is false, ambient FREEFALL_SECRETS_STDIN / FREEFALL_KEYCHAIN_OWNER do not leak.
+        let legacy = BrainLaunch.childEnvironment(
+            base: base, keys: [:], providerSpec: "openai:gpt-6-luna", edition: .openSource, secretsViaStdin: false
+        )
+        #expect(legacy[BrainLaunch.secretsStdinEnv] == nil)
+        #expect(legacy[BrainLaunch.keychainOwnerEnv] == nil)
+        #expect(legacy[BrainLaunch.externalControlEnv] == nil)
+
+        // Explicit app/caller opt-in via extraEnv is preserved.
+        let optedIn = BrainLaunch.childEnvironment(
+            base: base,
+            keys: [:],
+            providerSpec: "openai:gpt-6-luna",
+            extraEnv: [BrainLaunch.externalControlEnv: "1"],
+            edition: .openSource
+        )
+        #expect(optedIn[BrainLaunch.externalControlEnv] == "1")
+    }
+
+    @Test func secretsPayloadCarriesOptionalRaixisSyncEndpoint() {
+        let data = BrainLaunch.secretsPayload(
+            ownerToken: "t",
+            keys: [:],
+            raixisSession: "c2Vzc2lvbg==",
+            raixisSyncSocket: "/tmp/ksync.sock",
+            raixisSyncToken: "s"
+        )
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        #expect(obj?["raixis_sync_socket"] as? String == "/tmp/ksync.sock")
+        #expect(obj?["raixis_sync_token"] as? String == "s")
+    }
+
     @Test func keyFingerprintChangesWithTheKey() {
         let a = BrainLaunch.fingerprint(["OPENROUTER_API_KEY": "one"])
         #expect(a == BrainLaunch.fingerprint(["OPENROUTER_API_KEY": "one", "OPENAI_API_KEY": ""]))
