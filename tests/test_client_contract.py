@@ -613,15 +613,20 @@ def test_error_codes_catalog_protocol_schema_live_activity_and_static_client_sca
         p = ROOT / rel
         assert p.is_file(), f"missing Rust wire-error source file {rel}"
         text = p.read_text(encoding="utf-8")
-        # Strip unit test blocks so test-only fixture labels do not trigger false positives
-        prod_text = text.split("#[cfg(test)]", 1)[0]
+        # Split only at an inline `#[cfg(test)] mod <name> {` block so top-of-file
+        # `#[cfg(test)] mod feature_tests;` or inline `#[cfg(test)]` statements never
+        # truncate production code in session.rs or win/input.rs.
+        prod_text = re.split(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{", text, maxsplit=1)[0]
         for m in RUST_WIRE_ERR_RE.finditer(prod_text):
             code = m.group(1) or m.group(2)
             rust_matched.add(code)
             assert code in seen_codes or code in known_unregistered_codes, (
                 f"{rel}: uncataloged Rust wire error code {code!r}"
             )
-    assert len(rust_matched) >= 20, f"Rust static wire error scanner matched unexpectedly few codes: {rust_matched}"
+    assert len(rust_matched) >= 25, f"Rust static wire error scanner matched unexpectedly few codes: {rust_matched}"
+    assert {"stale_context", "local_ax_guard_confirm", "effect_unknown"} <= rust_matched, (
+        f"Rust static wire error scanner missed core session/input codes: {rust_matched}"
+    )
 
     # Verify known_unregistered_client_errors entries still exist (bidirectional burn-down)
     for item in allowlist["known_unregistered_client_errors"]:
