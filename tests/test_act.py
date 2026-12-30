@@ -264,6 +264,22 @@ def test_parse_combo_aliases():
     assert parse_combo("cmd+nope") is None
 
 
+def test_delete_and_backspace_normalization_matches_across_macos_and_windows(monkeypatch):
+    from types import SimpleNamespace
+    from freefall.act import keys as act_keys
+
+    for host in ("darwin", "win32"):
+        monkeypatch.setattr(act_keys, "sys", SimpleNamespace(platform=host))
+        assert act_keys.normalize_key("delete") == "delete"
+        assert act_keys.normalize_key("backspace") == "delete"
+        assert act_keys.normalize_key("bksp") == "delete"
+        assert act_keys.normalize_key("del") == "forwarddelete"
+        assert act_keys.normalize_key("forwarddelete") == "forwarddelete"
+        assert act_keys.parse_combo("shift+delete") == ["shift", "delete"]
+        assert act_keys.parse_combo("control + option + delete") == ["control", "option", "delete"]
+        assert act_keys.parse_combo("ctrl+alt+del") == ["control", "option", "forwarddelete"]
+
+
 @pytest.mark.parametrize(("size", "stop_at"), [(7, 1), (45, 1), (45, 3)])
 def test_live_typing_honours_a_stop_even_during_the_last_chunk(size, stop_at):
     ks = KillSwitch()

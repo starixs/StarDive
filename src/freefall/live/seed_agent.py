@@ -278,6 +278,8 @@ class SeedAction:
             if not isinstance(observed, dict):
                 observed = {}
             via = observed.get("via")
+            if via == "windows-app":
+                via = "workspace"
             if click and phase == "ack" and via == "hid-events":
                 fields.update(screen_x=observed.get("screen_x"), screen_y=observed.get("screen_y"))
             fields["via"] = via if isinstance(via, str) and via in CHANNELS else "other"
@@ -576,7 +578,7 @@ class SeedRealtimeAgent(LiveAgent):
             not self.hosted
             or self.confirmation
             or not s.owner
-            or ("ax.controls" not in s.capabilities and not key.startswith("local-"))
+            or "ax.controls" not in s.capabilities
             or s.current not in s.user_tasks
             or s.live is not self
             or self.closed

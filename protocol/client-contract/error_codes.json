@@ -782,5 +782,122 @@
       },
       "expect": { "ok": false, "code": "copy_failed", "via": "none", "posted": "0" }
     }
+  ],
+  "command_result_schema_cases": [
+    {
+      "id": "SCHEMA-RCPT-01/valid-workspace-open-app",
+      "rule": "R-RCPT-02",
+      "result": {
+        "cmd_id": "c_open_1",
+        "ok": true,
+        "at": 12.4,
+        "observed": { "via": "workspace", "open": "app", "opened_app": "Notepad" }
+      },
+      "expect_valid": true
+    },
+    {
+      "id": "SCHEMA-RCPT-02/valid-zero-delivery-with-explicit-zero-posted",
+      "rule": "R-RCPT-02",
+      "result": {
+        "cmd_id": "c_refuse_1",
+        "ok": false,
+        "at": 12.4,
+        "error": "stale_target",
+        "observed": { "via": "none", "posted": "0" }
+      },
+      "expect_valid": true
+    },
+    {
+      "id": "SCHEMA-RCPT-03/valid-zero-delivery-omitted-posted",
+      "rule": "R-RCPT-02",
+      "result": {
+        "cmd_id": "c_refuse_2",
+        "ok": false,
+        "at": 12.4,
+        "error": "screen_unavailable",
+        "observed": { "via": "none" }
+      },
+      "expect_valid": true
+    },
+    {
+      "id": "SCHEMA-RCPT-04/reject-missing-observed",
+      "rule": "R-RCPT-02",
+      "result": {
+        "cmd_id": "c_bad_1",
+        "ok": false,
+        "at": 12.4,
+        "error": "stale_target"
+      },
+      "expect_valid": false
+    },
+    {
+      "id": "SCHEMA-RCPT-05/reject-empty-observed-missing-via",
+      "rule": "R-RCPT-02",
+      "result": {
+        "cmd_id": "c_bad_2",
+        "ok": true,
+        "at": 12.4,
+        "observed": {}
+      },
+      "expect_valid": false
+    },
+    {
+      "id": "SCHEMA-RCPT-06/reject-legacy-windows-app-channel-in-v1-schema",
+      "rule": "R-RCPT-02",
+      "result": {
+        "cmd_id": "c_bad_3",
+        "ok": true,
+        "at": 12.4,
+        "observed": { "via": "windows-app", "open": "app", "opened_app": "Notepad" }
+      },
+      "expect_valid": false
+    },
+    {
+      "id": "SCHEMA-RCPT-07/reject-unknown-channel",
+      "rule": "R-RCPT-02",
+      "result": {
+        "cmd_id": "c_bad_4",
+        "ok": true,
+        "at": 12.4,
+        "observed": { "via": "magic-channel" }
+      },
+      "expect_valid": false
+    },
+    {
+      "id": "SCHEMA-RCPT-08/reject-zero-delivery-contradiction-posted-one",
+      "rule": "R-RCPT-03",
+      "result": {
+        "cmd_id": "c_bad_5",
+        "ok": false,
+        "at": 12.4,
+        "error": "stale_target",
+        "observed": { "via": "none", "posted": "1" }
+      },
+      "expect_valid": false
+    },
+    {
+      "id": "SCHEMA-RCPT-09/reject-zero-delivery-contradiction-posted-unknown",
+      "rule": "R-RCPT-03",
+      "result": {
+        "cmd_id": "c_bad_6",
+        "ok": false,
+        "at": 12.4,
+        "error": "effect_unknown",
+        "observed": { "via": "none", "posted": "unknown" }
+      },
+      "expect_valid": false
+    },
+    {
+      "id": "SCHEMA-RCPT-10/valid-partial-delivery-posted-unknown-on-hid",
+      "rule": "R-RCPT-04",
+      "result": {
+        "cmd_id": "c_partial_1",
+        "ok": false,
+        "at": 12.4,
+        "error": "effect_unknown",
+        "observed": { "via": "hid-events", "quit": "unverified", "posted": "unknown" }
+      },
+      "expect_valid": true
+    }
   ]
 }

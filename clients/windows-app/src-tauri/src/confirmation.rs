@@ -55,11 +55,7 @@ impl Card {
         }
         let wait = Duration::from_secs_f64(requested.min(limit.as_secs_f64()));
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let id = if wire_id.starts_with("local-") {
-            format!("local-{serial}")
-        } else {
-            serial.to_string()
-        };
+        let id = serial.to_string();
         Some(Self {
             wire_id: wire_id.into(),
             id,
@@ -235,12 +231,12 @@ mod tests {
     }
 
     #[test]
-    fn local_cards_keep_their_label_without_reusing_wire_authority() {
+    fn cards_use_fresh_presentation_ids_without_reusing_wire_authority() {
         let now = Instant::now();
-        let fresh = || Card::new("local-command", 30.0, LIVE_LIMIT, now).unwrap();
+        let fresh = || Card::new("confirm-command", 30.0, LIVE_LIMIT, now).unwrap();
         let old = fresh();
         let mut pending = Some(fresh());
-        assert!(old.id.starts_with("local-"));
+        assert_ne!(old.id, pending.as_ref().unwrap().id);
         let id = pending.as_ref().unwrap().id.clone();
         let at = now + Duration::from_secs(1);
         for stale in [&old.id, &old.wire_id] {
@@ -248,7 +244,7 @@ mod tests {
         }
         let (card, allowed) = Card::decide(&mut pending, Some((&id, true)), at, true).unwrap();
         assert!(!allowed);
-        assert_eq!(card.wire_id, "local-command");
+        assert_eq!(card.wire_id, "confirm-command");
         assert!(pending.is_none());
     }
 
