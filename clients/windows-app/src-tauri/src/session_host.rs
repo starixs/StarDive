@@ -6640,7 +6640,6 @@ fn begin_island_confirm(
             )
             .is_err()
     {
-        freefall_windows::win::monitor::set_confirm_window(0);
         if let Some(tr) = trace {
             tr.push_approval(&card.summary, false);
         }
@@ -6666,9 +6665,7 @@ fn poll_confirmation(
     let visible = app
         .get_webview_window("island")
         .is_some_and(|w| crate::island::is_hwnd_visible(&w));
-    let cancelled = !visible
-        || client.stopped()
-        || client.final_gate().last_interrupt_ts() > card.interrupt_ts;
+    let cancelled = !visible || client.stopped() || client.final_gate().last_interrupt_ts() > card.interrupt_ts;
     let answer = decision.as_ref().map(|(id, ok)| (id.as_str(), *ok));
     let now = Instant::now();
     if let Some((card, approved)) = Card::decide(pending, answer, now, cancelled) {
@@ -6682,7 +6679,6 @@ fn poll_confirmation(
 }
 
 fn dismiss_card(app: &AppHandle, card: &Card, expired: bool, approved: bool) {
-    freefall_windows::win::monitor::set_confirm_window(0);
     let _ = app.emit_to(
         "island",
         "confirm_dismiss",
@@ -7181,7 +7177,8 @@ mod tests {
         );
         assert!(Card::decide(&mut second, decision, later, next.input.token.stopped()).is_none());
         assert!(second.is_some());
-        assert!(next.check().is_ok());
+        assert!(old.input.token.stopped());
+        assert!(next.input.token.check().is_ok());
     }
 
     #[test]

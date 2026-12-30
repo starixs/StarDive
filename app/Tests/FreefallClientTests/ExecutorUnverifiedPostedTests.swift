@@ -116,6 +116,36 @@ import Testing
         #expect(repOut.postedAt == repAt)
         #expect(repOut.observed["posted"] == "1")
         #expect(repOut.observedJSON.object?["posted"] == .string("1"))
+
+        // 5. openFolder AXPressMenu failure -> press_unverified includes posted="1" and pre-call postedAt.
+        let target = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        ex.targetAlive = { $0 == target }
+        ex.frontmostPID = { 42 }
+        let rowHit = Executor.FileRowHit(
+            pid: 42,
+            frame: CGRect(x: 0, y: 0, width: 100, height: 24),
+            enabled: true,
+            stillMatches: { true },
+            select: { true },
+            readyForKeys: { true },
+            listFocused: { true },
+            isDirectoryTarget: true,
+            windowMain: { true }
+        )
+        let openAt = manual.clock.now()
+        let openOut = ex.openFolder(rowHit, at: CGPoint(x: 10, y: 10), target: target) {
+            .available(recheck: { true }, press: {
+                manual.advance(seconds: 0.5)
+                return .cannotComplete
+            })
+        }
+        #expect(!openOut.ok)
+        #expect(openOut.error == "press_unverified")
+        #expect(openOut.via == "ax-press")
+        #expect(openOut.postedAt == openAt)
+        #expect(manual.clock.now() > openAt)
+        #expect(openOut.observed["posted"] == "1")
+        #expect(openOut.observedJSON.object?["posted"] == .string("1"))
     }
 
     @Test func quitReceiptEffectUnknownUsesPostedAtAndReportsPostedCount() throws {

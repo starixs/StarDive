@@ -204,6 +204,11 @@ type StateWireKey = (
     Option<(String, String, Option<String>, Option<String>)>,
 );
 
+struct CapturedPost {
+    at: Option<Instant>,
+    via: Option<&'static str>,
+}
+
 /// Per-session `cmd_id` deduplicator (symmetric with macOS `SeenCommands.swift`).
 ///
 /// Canonical brain IDs (`c_{:012}` for `n >= 1`, exact round-trip equality so
@@ -2190,6 +2195,7 @@ impl<T: Transport> Client<T> {
         let _ = self.b.input.take_drive_type_verified();
         let _ = self.b.ax.take_posted_at();
         let mut pointer_anim: Option<(u64, &'static str)> = None;
+        let mut captured_post: Option<CapturedPost> = None;
         let pre_run = Instant::now();
         let dialogue_pending = if c.confirm_token.is_some() || !preserves_dialogue_confirm(&c.line) {
             self.dialogue_confirm.take()
@@ -2232,7 +2238,7 @@ impl<T: Transport> Client<T> {
                         self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
                         Err("stale_target".into())
                     } else {
-                        self.run(c, Some(d), &mut pointer_anim)
+                        self.run(c, Some(d), &mut pointer_anim, &mut captured_post)
                     }
                 }
             } else {
@@ -2243,7 +2249,7 @@ impl<T: Transport> Client<T> {
                 Err("stale_target".into())
             }
         } else {
-            self.run(c, None, &mut pointer_anim)
+            self.run(c, None, &mut pointer_anim, &mut captured_post)
         };
         let post_run = Instant::now();
         self.sync_agent_busy(false);
@@ -2252,8 +2258,15 @@ impl<T: Transport> Client<T> {
                 overlay.finish_pointer(serial, outcome.is_ok(), verb);
             }
         }
-        let input_posted = self.b.input.take_posted_at();
-        let input_via = self.b.input.take_posted_via();
+        let (input_posted, input_via) = match captured_post {
+            Some(captured) => {
+                // Drain any residual fields in case let_go() touched them.
+                let _ = self.b.input.take_posted_at();
+                let _ = self.b.input.take_posted_via();
+                (captured.at, captured.via)
+            }
+            None => (self.b.input.take_posted_at(), self.b.input.take_posted_via()),
+        };
         let ax_posted = self.b.ax.take_posted_at();
         let at_instant = input_posted
             .or(ax_posted)
@@ -2382,7 +2395,14 @@ impl<T: Transport> Client<T> {
         c: &WireCommand,
         events: &[plan::PlannedEvent],
         outcome: Result<&'static str, String>,
+        captured_post: &mut Option<CapturedPost>,
     ) -> Result<Value, String> {
+        // Capture delivery timestamps BEFORE `release_input()` -> `let_go()` runs,
+        // so no backend `let_go()` can wipe or overwrite a failed command's receipt.
+        *captured_post = Some(CapturedPost {
+            at: self.b.input.take_posted_at(),
+            via: self.b.input.take_posted_via(),
+        });
         match outcome {
             Ok(via) => Ok(json!({ "via": via })),
             Err(e) => {
@@ -2468,6 +2488,7 @@ impl<T: Transport> Client<T> {
         c: &WireCommand,
         approved: Option<PendingDialogueConfirm>,
         pointer_anim: &mut Option<(u64, &'static str)>,
+        captured_post: &mut Option<CapturedPost>,
     ) -> Result<Value, String> {
         if c.after_click.is_some() || c.open_folder.is_some() {
             return Err("stale_target".into());
@@ -2992,7 +3013,7 @@ impl<T: Transport> Client<T> {
         let no_held_before = self.b.input.held().is_empty() && self.unreported_buttons.is_empty();
         let outcome = self.b.input.post(&events, self.cfg.mode, None);
         let mut receipt = self
-            .finish_post(c, &events, outcome)
+            .finish_post(c, &events, outcome, captured_post)
             .inspect(|_| self.note_posted_buttons(&events))?;
         if matches!(&line, Line::Click { .. } | Line::Double { .. })
             && let Some((sx, sy)) = events.iter().find_map(|e| match e {
@@ -4030,6 +4051,7 @@ mod tests {
     fn effect_unknown_and_failed_close_chord_flush_queue_and_arm_post_action_boundary() {
         struct CloseFailingInput {
             posted_at: Option<Instant>,
+            posted_via: Option<&'static str>,
             err: &'static str,
         }
         impl crate::backend::Input for CloseFailingInput {
@@ -4043,20 +4065,28 @@ mod tests {
                 _target: Option<TargetBinding>,
             ) -> Result<&'static str, String> {
                 self.posted_at = Some(Instant::now());
+                self.posted_via = Some("hid-events");
                 std::thread::sleep(Duration::from_millis(35));
                 Err(self.err.into())
+            }
+            fn let_go(&mut self) -> Result<Vec<String>, String> {
+                // Mirror WinInput::release_with wiping state on cleanup; session must preserve pre-let_go facts.
+                self.posted_at = None;
+                self.posted_via = None;
+                Ok(Vec::new())
             }
             fn take_posted_at(&mut self) -> Option<Instant> {
                 self.posted_at.take()
             }
             fn take_posted_via(&mut self) -> Option<&'static str> {
-                Some("hid-events")
+                self.posted_via.take()
             }
         }
 
         let (mut backends, _) = fakes::backends();
         backends.input = Box::new(CloseFailingInput {
             posted_at: None,
+            posted_via: None,
             err: "effect_unknown",
         });
         let mut cfg = ClientConfig::new("stardive-windows/0.1");

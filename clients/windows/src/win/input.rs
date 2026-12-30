@@ -1275,7 +1275,6 @@ impl WinInput {
     }
 
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
-        self.posted_at = None;
         if super::interrupt::token_stopped() {
             // The independent release path owns the accepted records.
             let mut names = self.held.names();

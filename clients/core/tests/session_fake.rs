@@ -2082,9 +2082,7 @@ fn seen_cmd_ids_never_evict_past_512_handles_out_of_order_nack_and_new_session()
     let posted_after_first = h.posted.borrow().len();
     assert!(posted_after_first > 0);
 
-    let batch_canon: Vec<Value> = (2u64..=520)
-        .map(|n| cmd(&format!("c_{n:012}"), "say \"ok\""))
-        .collect();
+    let batch_canon: Vec<Value> = (2u64..=520).map(|n| cmd(&format!("c_{n:012}"), "say \"ok\"")).collect();
     let batch_res = command(&mut brain, &mut c, Value::Array(batch_canon));
     assert_eq!(batch_res.len(), 519);
 
@@ -2106,7 +2104,10 @@ fn seen_cmd_ids_never_evict_past_512_handles_out_of_order_nack_and_new_session()
 
     brain.say("computer.commands", json!({"cmds": [cmd("first", "press b")]}));
     c.pump(T).unwrap();
-    assert!(brain.idle(), "replayed arbitrary 'first' must emit no duplicate receipt");
+    assert!(
+        brain.idle(),
+        "replayed arbitrary 'first' must emit no duplicate receipt"
+    );
     assert_eq!(h.posted.borrow().len(), posted_after_arb);
 
     // 2. Out-of-order canonical IDs and skipped gaps across 600 commands.
@@ -2238,6 +2239,9 @@ fn command_result_at_uses_posted_timestamp_and_unverified_failures_report_posted
             self.inner.release_all()
         }
         fn let_go(&mut self) -> Result<Vec<String>, String> {
+            // Mirror WinInput::release_with wiping posted_at on cleanup; session must preserve pre-let_go facts.
+            self.posted_at = None;
+            self.posted_via = None;
             self.inner.let_go()
         }
         fn take_posted_at(&mut self) -> Option<Instant> {
@@ -2285,12 +2289,16 @@ fn command_result_at_uses_posted_timestamp_and_unverified_failures_report_posted
     let after_press = c.now();
     assert_eq!(press_res[0]["ok"], false);
     assert_eq!(press_res[0]["error"], "press_unverified");
-    assert_eq!(press_res[0]["observed"], json!({"via": "ax-press", "posted": "unknown"}));
+    assert_eq!(
+        press_res[0]["observed"],
+        json!({"via": "ax-press", "posted": "unknown"})
+    );
     let press_at = press_res[0]["at"].as_f64().unwrap();
     assert!(
         press_at >= before_press && after_press - press_at >= 0.030,
         "press_unverified receipt at={press_at} must reflect posted_at (before={before_press}, after={after_press})"
     );
+    assert!(c.take_action_posted_at().is_some());
 
     // 3. `effect_unknown` on Alt+F4 reports `via` + `posted: "unknown"` + `quit: "unverified"`,
     //    uses pre-wait `posted_at` (earlier than flushed `stale_target` receipts), and flushes queue cleanly.
@@ -2325,4 +2333,5 @@ fn command_result_at_uses_posted_timestamp_and_unverified_failures_report_posted
         flush_at - close_at >= 0.030,
         "effect_unknown at={close_at} must reflect posted_at before delayed flush at={flush_at}"
     );
+    assert!(c.take_action_posted_at().is_some());
 }

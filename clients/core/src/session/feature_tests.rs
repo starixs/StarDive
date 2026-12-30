@@ -160,7 +160,10 @@ fn seen_commands_unlimited_monotonic_intervals_and_non_canonical_dedup() {
 
     // 3. Non-canonical variants never collide with canonical c_000000000001.
     for variant in ["c_1", "c_0000000000001", "c_000000000000"] {
-        assert!(seen.take(variant), "{variant} must not collide with canonical c_000000000001");
+        assert!(
+            seen.take(variant),
+            "{variant} must not collide with canonical c_000000000001"
+        );
         assert!(!seen.take(variant), "replay of {variant} must be rejected");
     }
 
@@ -201,7 +204,10 @@ fn seen_commands_unlimited_monotonic_intervals_and_non_canonical_dedup() {
         assert!(capped.take(&format!("c_{n:012}")));
     }
     assert!(!capped.take("c_000000000001"));
-    let taken: Vec<bool> = ["a", "b", "c", "c", "b", "a"].into_iter().map(|s| capped.take(s)).collect();
+    let taken: Vec<bool> = ["a", "b", "c", "c", "b", "a"]
+        .into_iter()
+        .map(|s| capped.take(s))
+        .collect();
     assert_eq!(taken, vec![true, true, true, false, false, true]);
 }
 
@@ -284,7 +290,10 @@ fn dialogue_consent_end_to_end_through_real_command_queue_enforces_once_and_drop
 
         // Replaying the original cmd_id through the real queue must be silently dropped by seen_cmd_ids.
         c.handle(&parse_cmds(json!([&first]))).unwrap();
-        assert!(take_results(&mut rx).is_none(), "replayed cmd_id must emit no duplicate receipt");
+        assert!(
+            take_results(&mut rx).is_none(),
+            "replayed cmd_id must emit no duplicate receipt"
+        );
         assert!(h.posted.borrow().is_empty());
 
         let mut retry = json!({
@@ -302,11 +311,12 @@ fn dialogue_consent_end_to_end_through_real_command_queue_enforces_once_and_drop
                 retry["confirm_token"] = json!("cfm_rejected_wrong");
             }
             "timeout" => {
-                c.dialogue_confirm.as_mut().unwrap().deadline =
-                    Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+                c.dialogue_confirm.as_mut().unwrap().deadline = Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
             }
             "takeover" => {
-                c.final_gate.record_interrupt(c.now() + 0.1, true);
+                c.final_gate.record_interrupt_with_takeover(c.now() + 0.1, false, true);
             }
             _ => {}
         }
