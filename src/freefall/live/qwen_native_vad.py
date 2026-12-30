@@ -1146,7 +1146,16 @@ class QwenNativeVadDuplex:
             if adapter._ws is not None:
                 self.connected = True
                 c.session_ws = adapter._ws
-            if c.cancel_event.is_set() or self._closed:
+            if self._closed:
+                if (
+                    c.session_ws is not None
+                    and getattr(adapter, "_ws", None) is c.session_ws
+                    and hasattr(adapter, "retire_socket")
+                ):
+                    with suppress(Exception):
+                        await adapter.retire_socket(abort=True, preserve_goal=False)
+                return
+            if c.cancel_event.is_set():
                 return
 
             paused_goal = bool((a._takeover_paused or a._checkpoint_paused) and a._has_resumable_goal())
@@ -1206,9 +1215,16 @@ class QwenNativeVadDuplex:
                     type(exc).__name__,
                     _safe_exc_summary(exc),
                 )
-                with suppress(Exception):
-                    await adapter.retire_socket(abort=True, preserve_goal=True)
+                if (
+                    c.session_ws is not None
+                    and getattr(adapter, "_ws", None) is c.session_ws
+                    and hasattr(adapter, "retire_socket")
+                ):
+                    with suppress(Exception):
+                        await adapter.retire_socket(abort=True, preserve_goal=True)
                 c.session_ws = None
+                if c.cancel_event.is_set() or self._closed:
+                    return
                 await adapter.open_native_vad(
                     a.context.system_prompt,
                     vad_type=self.vad_type,
@@ -1217,7 +1233,16 @@ class QwenNativeVadDuplex:
                 if adapter._ws is not None:
                     self.connected = True
                     c.session_ws = adapter._ws
-                if c.cancel_event.is_set() or self._closed:
+                if self._closed:
+                    if (
+                        c.session_ws is not None
+                        and getattr(adapter, "_ws", None) is c.session_ws
+                        and hasattr(adapter, "retire_socket")
+                    ):
+                        with suppress(Exception):
+                            await adapter.retire_socket(abort=True, preserve_goal=False)
+                    return
+                if c.cancel_event.is_set():
                     return
                 prep = await adapter.prepare_native_vad_turn(
                     a.context,
@@ -1431,6 +1456,9 @@ class QwenNativeVadDuplex:
                 self.arm_idle_disconnect()
                 return
 
+            if tel.raw_text and not tel.error and not tel.cancelled:
+                self._last_nonfatal_error_reply_at = float("-inf")
+
             if not c.enqueued and not c.cancel_event.is_set() and not self._closed:
                 if tel.raw_text or tel.error:
                     self._enqueue_for_execution(c)
@@ -1482,6 +1510,7 @@ class QwenNativeVadDuplex:
                     is_fatal_hosted_error(exc)
                     or (not self.connected and isinstance(exc, HostedError))
                     or (isinstance(exc, GatewayRefusal) and exc.status_code in (402, 429))
+                    or (isinstance(exc, ConnectionClosed) and exc.rcvd is not None and exc.rcvd.code == 4429)
                 )
                 now = self.clock()
                 if always_emit or (now - self._last_nonfatal_error_reply_at) >= _ERROR_REPLY_COOLDOWN_S:

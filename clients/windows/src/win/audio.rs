@@ -4,13 +4,14 @@
 //! `Process Loopback` fallback) feeding local real-time echo cancellation.
 //!
 //! Privacy & audio quality guarantees:
-//! - Opens capture strictly in `eConsole` (ordinary media role), never
-//!   `eCommunications`, avoiding unnecessary system attenuation or HFP profile
-//!   degradation when using a separate mic alongside Bluetooth output.
+//! - Selects the capture endpoint strictly via `eConsole` (ordinary media role),
+//!   never `eCommunications`, avoiding Bluetooth HFP profile degradation or
+//!   unwanted re-routing when using a separate mic alongside Bluetooth output.
 //! - Requests `AudioCategory_Communications` via `IAudioClient2::SetClientProperties`
 //!   (best-effort, ignoring errors on unsupported/virtual drivers) before format
 //!   negotiation so Windows/hardware APOs enable voice noise suppression without
-//!   changing the default `eConsole` capture endpoint.
+//!   changing the `eConsole` capture endpoint. Note: on some Windows systems the
+//!   `mmsys.cpl` Communications auto-ducking setting may apply while recording.
 //! - System loopback reference audio stays strictly in an ephemeral RAM ring
 //!   buffer and is explicitly zeroed on stop or device switch. It is never
 //!   written to disk and never transmitted off the machine.
@@ -25,15 +26,16 @@ use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, S_FALSE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
-    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    ActivateAudioInterfaceAsync, AudioCategory_Communications, AudioClientProperties, DEVICE_STATE, DEVICE_STATE_ACTIVE,
-    EDataFlow, ERole, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
-    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IAudioClient2, IAudioClient3,
-    IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
-    MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMOPTIONS_NONE,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, AudioCategory_Communications,
+    AudioClientProperties, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient,
+    IAudioClient, IAudioClient2, IAudioClient3, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole,
+    eRender,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
@@ -445,8 +447,7 @@ fn capture_communications_properties() -> AudioClientProperties {
         cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
         bIsOffload: BOOL(0),
         eCategory: AudioCategory_Communications,
-        // Options defaults to AUDCLNT_STREAMOPTIONS_NONE (0) so OS/driver APOs stay enabled.
-        ..Default::default()
+        Options: AUDCLNT_STREAMOPTIONS_NONE,
     }
 }
 
@@ -1489,7 +1490,7 @@ fn capture_properties_requests_communications_category_without_offload() {
     assert_eq!(props.cbSize as usize, std::mem::size_of::<AudioClientProperties>());
     assert_eq!(props.bIsOffload, BOOL(0));
     assert_eq!(props.eCategory, AudioCategory_Communications);
-    assert_eq!(props.Options, Default::default());
+    assert_eq!(props.Options, AUDCLNT_STREAMOPTIONS_NONE);
 }
 
 struct PlaybackState {

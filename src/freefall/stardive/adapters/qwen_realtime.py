@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -24,7 +25,8 @@ from typing import AsyncIterator, Awaitable, Callable
 import certifi
 from websockets.asyncio.client import ClientConnection
 
-from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError, InvalidStatus
+from websockets.frames import Close
 
 from freefall import raixis_auth
 from freefall.config import ws_proxy
@@ -588,13 +590,25 @@ class _ObservedSocket:
         await self._ws.close()
 
 
+def _ws_close_code(ws: object | None) -> int | None:
+    """Return integer WebSocket close code if present on a socket or _ObservedSocket wrapper."""
+    while isinstance(ws, _ObservedSocket):
+        ws = ws._ws
+    if ws is None:
+        return None
+    code = getattr(ws, "close_code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return int(code)
+    return None
+
+
 def _ws_is_closed(ws: object | None) -> bool:
     """Return True if a websocket (or _ObservedSocket wrapper) is already closed or closing."""
     while isinstance(ws, _ObservedSocket):
         ws = ws._ws
     if ws is None:
         return True
-    if getattr(ws, "close_code", None) is not None:
+    if _ws_close_code(ws) is not None:
         return True
     if getattr(ws, "closed", False) is True:
         return True
@@ -603,8 +617,17 @@ def _ws_is_closed(ws: object | None) -> bool:
         name = getattr(state, "name", None)
         if isinstance(name, str) and name.upper() in ("CLOSED", "CLOSING"):
             return True
-        if str(state).upper().endswith(("CLOSED", "CLOSING")):
+        if str(state).upper().split(".")[-1] in ("CLOSED", "CLOSING"):
             return True
+    transport = getattr(ws, "transport", None)
+    is_closing = getattr(transport, "is_closing", None)
+    if callable(is_closing) and not inspect.iscoroutinefunction(is_closing):
+        with suppress(Exception):
+            closing = is_closing()
+            if inspect.iscoroutine(closing):
+                closing.close()
+            elif closing is True:
+                return True
     return False
 
 
@@ -751,13 +774,22 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 await self._open_session(system_prompt, vad_type=norm_vad, enable_transcription=enable_transcription)
                 return
             if self._prestreamed:
+                ws = self._ws
                 try:
                     await self.clear_live_audio()
-                except Exception:
-                    await self._retire_socket(abort=True, preserve_goal=True)
-            if self._ws is None or _ws_is_closed(self._ws):
-                if self._ws is not None:
-                    await self._retire_socket(abort=True, preserve_goal=True)
+                except asyncio.CancelledError:
+                    if self._ws is ws:
+                        await self._retire_socket(abort=True, preserve_goal=False)
+                    raise
+                except Exception as exc:
+                    refusal, status = await self._retire_on_native_vad_error(ws, exc, stage="append")
+                    if self.hosted_session is not None and (refusal is not None or status is not None):
+                        if refusal is not None and refusal is not exc:
+                            raise refusal from None
+                        raise
+            if self._ws is not None and _ws_is_closed(self._ws):
+                await self._retire_socket(abort=True, preserve_goal=True)
+            if self._ws is None:
                 await self._open_session(system_prompt, vad_type=norm_vad, enable_transcription=enable_transcription)
                 return
             target_candidates = self._native_vad_candidates(norm_vad, enable_transcription=enable_transcription)
@@ -1345,6 +1377,23 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     deleting.add(iid)
         self._ws_turn_items.clear()
 
+    async def _retire_on_native_vad_error(
+        self,
+        ws: ClientConnection | _ObservedSocket | None,
+        exc: Exception,
+        *,
+        stage: str = "append",
+    ) -> tuple[GatewayRefusal | None, int | None]:
+        """Classify a native-VAD socket error, clear stale auth on 401/403, and retire ws if still active."""
+        refusal = _refusal(exc, stage) if self.hosted_session is not None else None
+        status = fatal_hosted_status(refusal or exc)
+        preserve_goal = status not in (401, 403)
+        if status in (401, 403):
+            self._authorization = None
+        if ws is not None and self._ws is ws:
+            await self._retire_socket(abort=True, preserve_goal=preserve_goal)
+        return refusal, status
+
     async def prepare_native_vad_turn(
         self,
         context: ContextManager,
@@ -1357,7 +1406,15 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         ws = self._ws
         if ws is None or _ws_is_closed(ws):
             if ws is not None:
-                await self._retire_socket(abort=True, preserve_goal=True)
+                close_code = _ws_close_code(ws)
+                if close_code is not None:
+                    closed_exc = ConnectionClosedError(Close(close_code, ""), None, None)
+                    refusal, _ = await self._retire_on_native_vad_error(ws, closed_exc, stage="append")
+                    if refusal is not None:
+                        raise refusal from None
+                    raise closed_exc
+                if self._ws is ws:
+                    await self._retire_socket(abort=True, preserve_goal=True)
             raise ConnectionError("native VAD socket not open")
         try:
             window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
@@ -1545,13 +1602,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 await self._retire_socket(abort=True, preserve_goal=False)
             raise
         except Exception as exc:
-            refusal = _refusal(exc, "append") if self.hosted_session is not None else None
-            status = fatal_hosted_status(refusal or exc)
-            preserve_goal = status not in (401, 403)
-            if status in (401, 403):
-                self._authorization = None
-            if self._ws is ws:
-                await self._retire_socket(abort=True, preserve_goal=preserve_goal)
+            refusal, _ = await self._retire_on_native_vad_error(ws, exc, stage="append")
             if refusal is not None and refusal is not exc:
                 raise refusal from None
             raise

@@ -1054,24 +1054,44 @@ def test_pointer_cursor_sent_on_native_first_turn_and_not_fabricated(monkeypatch
 
 def test_ws_is_closed_handles_real_states_observed_wrapper_and_lightweight_fakes():
     from types import SimpleNamespace
+    from unittest.mock import MagicMock
 
     from websockets.protocol import State
 
     assert qwen_realtime._ws_is_closed(None) is True
     assert qwen_realtime._ws_is_closed(_NativeVadPeer()) is False
     assert qwen_realtime._ws_is_closed(SimpleNamespace()) is False
+    assert qwen_realtime._ws_is_closed(MagicMock()) is False
+    assert qwen_realtime._ws_is_closed(AsyncMock()) is False
     assert qwen_realtime._ws_is_closed(SimpleNamespace(close_code=None, closed=0, state=State.OPEN)) is False
+    assert qwen_realtime._ws_is_closed(SimpleNamespace(close_code=True)) is False
     assert qwen_realtime._ws_is_closed(SimpleNamespace(closed=1)) is False
+    assert qwen_realtime._ws_is_closed(SimpleNamespace(state="UNCLOSED")) is False
     assert qwen_realtime._ws_is_closed(SimpleNamespace(close_code=4503)) is True
     assert qwen_realtime._ws_is_closed(SimpleNamespace(closed=True)) is True
     assert qwen_realtime._ws_is_closed(SimpleNamespace(state=State.CLOSING)) is True
     assert qwen_realtime._ws_is_closed(SimpleNamespace(state=State.CLOSED)) is True
     assert qwen_realtime._ws_is_closed(SimpleNamespace(state="CLOSED")) is True
+    assert qwen_realtime._ws_is_closed(SimpleNamespace(state="State.CLOSED")) is True
+    assert qwen_realtime._ws_is_closed(SimpleNamespace(transport=SimpleNamespace(is_closing=lambda: True))) is True
+    assert qwen_realtime._ws_is_closed(SimpleNamespace(transport=SimpleNamespace(is_closing=lambda: False))) is False
+    assert (
+        qwen_realtime._ws_is_closed(
+            SimpleNamespace(transport=SimpleNamespace(is_closing=lambda: (_ for _ in ()).throw(RuntimeError("boom"))))
+        )
+        is False
+    )
+
+    assert qwen_realtime._ws_close_code(None) is None
+    assert qwen_realtime._ws_close_code(MagicMock()) is None
+    assert qwen_realtime._ws_close_code(SimpleNamespace(close_code=True)) is None
+    assert qwen_realtime._ws_close_code(SimpleNamespace(close_code=4503)) == 4503
 
     open_observed = qwen_realtime._ObservedSocket(SimpleNamespace(state=State.OPEN), 1, lambda *a: None)
     closed_observed = qwen_realtime._ObservedSocket(SimpleNamespace(close_code=4503), 2, lambda *a: None)
     assert qwen_realtime._ws_is_closed(open_observed) is False
     assert qwen_realtime._ws_is_closed(closed_observed) is True
+    assert qwen_realtime._ws_close_code(closed_observed) == 4503
 
 
 def test_open_native_vad_detects_idle_closed_4503_socket_and_redials_fresh(monkeypatch):
@@ -1123,15 +1143,28 @@ def test_open_native_vad_detects_idle_closed_4503_socket_and_redials_fresh(monke
             assert adapter._ws is fresh_peer
             assert dead_peer.closed >= 1
 
-            # Part 3: prepare_native_vad_turn refuses to write to an already-closed socket and retires it.
+            # Part 3: prepare_native_vad_turn refuses to write to an already-closed socket,
+            # preserves close_code when present, and falls back to ConnectionError when absent.
             fresh_peer.close_code = 4503
             sent_before = len(fresh_peer.sent)
+            with pytest.raises(ConnectionClosedError) as closed_exc:
+                await adapter.prepare_native_vad_turn(
+                    type("Ctx", (), {"step_count": 0, "compactions": 0, "retire_previous_items": False})()
+                )
+            assert closed_exc.value.rcvd is not None and closed_exc.value.rcvd.code == 4503
+            assert adapter._ws is None
+            assert len(fresh_peer.sent) == sent_before
+
+            no_code_peer = _NativeVadPeer()
+            no_code_peer.state = State.CLOSED
+            adapter._ws = no_code_peer
             with pytest.raises(ConnectionError):
                 await adapter.prepare_native_vad_turn(
                     type("Ctx", (), {"step_count": 0, "compactions": 0, "retire_previous_items": False})()
                 )
             assert adapter._ws is None
-            assert len(fresh_peer.sent) == sent_before
+            assert no_code_peer.closed >= 1
+            assert not no_code_peer.sent
         finally:
             await adapter.close()
 
@@ -1315,6 +1348,7 @@ def test_repeated_nonfatal_errors_throttle_ui_reply(monkeypatch):
         (4401, "登录", True),
         (4402, "积分", True),
         (4403, "开通", True),
+        (4422, "安全审核", True),
         (4429, "过多", False),
     ],
 )
@@ -1368,7 +1402,8 @@ def test_fatal_hosted_errors_bypass_throttle_never_retry_warm_and_disconnect_imm
             assert adapter._ws is peer1
             answers_after_t1 = len(client.answers)
 
-            # Pretend a non-fatal error reply was JUST emitted 0.5s ago (inside 10s cooldown).
+            # Populate cached auth and pretend a non-fatal error reply was JUST emitted 0.5s ago.
+            adapter._authorization = "Bearer secret"
             agent.native_vad._last_nonfatal_error_reply_at = 100.0
             fake_now[0] = 100.5
 
@@ -1389,6 +1424,10 @@ def test_fatal_hosted_errors_bypass_throttle_never_retry_warm_and_disconnect_imm
             assert dial.call_count == 1
             assert adapter._ws is None
             assert peer1.closed >= 1
+            if ws_code in (4401, 4403):
+                assert adapter._authorization is None
+            else:
+                assert adapter._authorization == "Bearer secret"
             assert len(client.answers) == answers_after_t1 + 1
             assert hint in client.answers[-1]
             if expect_disconnect:
@@ -1398,5 +1437,398 @@ def test_fatal_hosted_errors_bypass_throttle_never_retry_warm_and_disconnect_imm
                 assert client.session.live is agent
         finally:
             await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "ws_code,hint,expect_disconnect",
+    [
+        (4401, "登录", True),
+        (4402, "积分", True),
+        (4403, "开通", True),
+        (4422, "安全审核", True),
+        (4429, "过多", False),
+    ],
+)
+def test_prepare_entry_preserves_hosted_close_codes_without_warm_retry(monkeypatch, ws_code, hint, expect_disconnect):
+    async def run():
+        fake_now = [100.0]
+        peer1 = _NativeVadPeer(vad_replies=[{"reply": "done 首轮成功\n"}], vad_trigger_audio_bytes=3200)
+        dial = AsyncMock(side_effect=[peer1])
+        monkeypatch.setattr(qwen_realtime, "hosted_connect", dial)
+        monkeypatch.setattr(qwen_realtime.raixis_auth, "get_access_token", lambda **kw: "tok")
+        monkeypatch.setattr(qwen_realtime.raixis_auth, "api_base", lambda *a: "https://gateway.invalid")
+        monkeypatch.setattr(
+            local_speech,
+            "LocalTranscription",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("local SenseVoice must not run")),
+        )
+
+        client = _RecordingClient("success")
+        mic_holder: list[_MicFeeder | None] = [None]
+        gate = AudioGate(
+            SileroDetector(probability=lambda pcm: 1.0 if any(pcm) else 0.0),
+            clock=lambda: mic_holder[0].now if mic_holder[0] else 0.0,
+        )
+        adapter = QwenRealtimeAdapter("offline", hosted_session="hosted-1", max_hot_ws_turns=4)
+        monkeypatch.setattr(adapter, "_ensure_authorized", AsyncMock(return_value=None))
+        agent = client.session.live = QwenDirectLiveAgent(
+            client.session,
+            adapter=adapter,
+            db_path=":memory:",
+            audio_gate=gate,
+            stream_audio_live=True,
+            heartbeat_s=0.1,
+            native_vad="semantic_vad_ec",
+        )
+        agent._hosted = True
+        agent.native_vad.clock = lambda: fake_now[0]
+        mic = _MicFeeder(agent)
+        mic_holder[0] = mic
+        await agent.start()
+        client.frame(1)
+        try:
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.turn is not None and agent.turn.done() and agent.stats["turns"] == 1)
+            assert adapter._ws is peer1
+            answers_after_t1 = len(client.answers)
+            sent_after_t1 = len(peer1.sent)
+
+            # Simulate close_code arriving right after open_native_vad reused the warm socket.
+            adapter._authorization = "Bearer secret"
+            agent.native_vad._last_nonfatal_error_reply_at = 100.0
+            fake_now[0] = 100.5
+            orig_open = adapter.open_native_vad
+
+            async def open_then_close(*args, **kwargs):
+                await orig_open(*args, **kwargs)
+                peer1.close_code = ws_code
+
+            monkeypatch.setattr(adapter, "open_native_vad", open_then_close)
+
+            await mic.feed(6, VOICE)
+            await _until(
+                lambda: agent.native_vad._last_session_task is not None and agent.native_vad._last_session_task.done()
+            )
+            if agent.native_vad.disconnect is not None:
+                await asyncio.wait_for(agent.native_vad.disconnect, 2.0)
+
+            assert dial.call_count == 1
+            assert len(peer1.sent) == sent_after_t1
+            assert adapter._ws is None
+            assert peer1.closed >= 1
+            if ws_code in (4401, 4403):
+                assert adapter._authorization is None
+            else:
+                assert adapter._authorization == "Bearer secret"
+            assert len(client.answers) == answers_after_t1 + 1
+            assert hint in client.answers[-1]
+            if expect_disconnect:
+                assert client.session.live is None
+                assert client.states and client.states[-1]["on"] is False
+            else:
+                assert client.session.live is agent
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "ws_code,expected_exc_type",
+    [
+        (4401, "ConnectionClosedError"),
+        (4402, "GatewayRefusal"),
+        (4403, "ConnectionClosedError"),
+        (4422, "ConnectionClosedError"),
+        (4429, "GatewayRefusal"),
+    ],
+)
+def test_open_native_vad_clear_live_audio_hosted_fatal_or_refusal_does_not_redial(
+    monkeypatch, ws_code, expected_exc_type
+):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    async def run():
+        peer1 = _NativeVadPeer()
+        peer2 = _NativeVadPeer()
+        orig_send = peer1.send
+
+        async def fail_clear(raw):
+            ev = json.loads(raw)
+            if ev.get("type") == "input_audio_buffer.clear":
+                raise ConnectionClosedError(Close(ws_code, "hosted"), None, None)
+            await orig_send(raw)
+
+        peer1.send = fail_clear
+        dial = AsyncMock(side_effect=[peer1, peer2])
+        adapter = QwenRealtimeAdapter("offline", hosted_session="hosted-1")
+        monkeypatch.setattr(qwen_realtime, "hosted_connect", dial)
+        monkeypatch.setattr(qwen_realtime.raixis_auth, "get_access_token", lambda **kw: "tok")
+        monkeypatch.setattr(qwen_realtime.raixis_auth, "api_base", lambda *a: "https://gateway.invalid")
+        monkeypatch.setattr(adapter, "_ensure_authorized", AsyncMock(return_value=None))
+        try:
+            await adapter.open_native_vad("sys", vad_type="semantic_vad_ec", enable_transcription=True)
+            assert dial.call_count == 1
+            adapter._authorization = "Bearer secret"
+            adapter._prestreamed.extend(b"\x01" * 640)
+
+            exc_cls = qwen_realtime.GatewayRefusal if expected_exc_type == "GatewayRefusal" else ConnectionClosedError
+            with pytest.raises(exc_cls):
+                await adapter.open_native_vad("sys", vad_type="semantic_vad_ec", enable_transcription=True)
+
+            assert dial.call_count == 1
+            assert adapter._ws is None
+            assert peer1.closed >= 1
+            if ws_code in (4401, 4403):
+                assert adapter._authorization is None
+            else:
+                assert adapter._authorization == "Bearer secret"
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+
+
+def test_open_native_vad_clear_live_audio_cancelled_retires_without_preserving_goal(monkeypatch):
+    async def run():
+        peer = _NativeVadPeer()
+        orig_send = peer.send
+
+        async def cancel_on_clear(raw):
+            ev = json.loads(raw)
+            if ev.get("type") == "input_audio_buffer.clear":
+                raise asyncio.CancelledError
+            await orig_send(raw)
+
+        peer.send = cancel_on_clear
+        adapter = QwenRealtimeAdapter("offline")
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[peer]))
+        try:
+            await adapter.open_native_vad("sys", vad_type="semantic_vad_ec", enable_transcription=True)
+            adapter._active_voice_goal = "旧任务"
+            adapter._pinned_voice_transcript = "旧任务"
+            adapter._prestreamed.extend(b"\x01" * 640)
+            with pytest.raises(asyncio.CancelledError):
+                await adapter.open_native_vad("sys", vad_type="semantic_vad_ec", enable_transcription=True)
+            assert adapter._ws is None
+            assert peer.closed >= 1
+            assert adapter._recovery_allowed is False
+            assert adapter._active_voice_goal == ""
+            assert adapter._pinned_voice_transcript == ""
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+
+
+def test_warm_retry_double_failure_is_bounded_and_retires_second_socket(monkeypatch):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    async def run():
+        peer1 = _NativeVadPeer(vad_replies=[{"reply": "done 第一轮\n"}], vad_trigger_audio_bytes=3200)
+        peer2 = _NativeVadPeer(vad_trigger_audio_bytes=3200)
+        orig_p2_send = peer2.send
+
+        async def p2_fail_prepare(raw):
+            ev = json.loads(raw)
+            if ev.get("type") in ("conversation.item.create", "conversation.item.delete"):
+                raise ConnectionClosedError(Close(4503, "retry socket also dropped"), None, None)
+            await orig_p2_send(raw)
+
+        peer2.send = p2_fail_prepare
+        peer3 = _NativeVadPeer(vad_replies=[{"reply": "done 不应拨号\n"}], vad_trigger_audio_bytes=3200)
+
+        async with _native_live(monkeypatch, [peer1, peer2, peer3]) as (agent, client, mic, dial):
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.turn is not None and agent.turn.done() and agent.stats["turns"] == 1)
+            assert dial.call_count == 1
+            answers_after_t1 = len(client.answers)
+
+            async def p1_dead_send(_raw):
+                raise ConnectionClosedError(Close(4503, "warm dropped"), None, None)
+
+            peer1.send = p1_dead_send
+            agent._voice_question = "确保重试prepare发包"
+
+            begin_calls = 0
+            orig_begin_voice = agent.context.begin_voice
+
+            def tracked_begin_voice(*, continuing: bool) -> None:
+                nonlocal begin_calls
+                begin_calls += 1
+                orig_begin_voice(continuing=continuing)
+
+            monkeypatch.setattr(agent.context, "begin_voice", tracked_begin_voice)
+
+            await mic.feed(6, VOICE)
+            await _until(lambda: dial.call_count == 2 and agent.native_vad._last_session_task.done())
+
+            # Strictly bounded to 1 retry (peer1 -> peer2, never peer3), and both failed sockets retired.
+            assert dial.call_count == 2
+            assert begin_calls == 1
+            assert peer1.closed >= 1
+            assert peer2.closed >= 1
+            assert agent.adapter._ws is None
+            assert len(client.answers) == answers_after_t1 + 1
+
+    asyncio.run(run())
+
+
+def test_prepare_native_vad_turn_cancelled_retires_with_preserve_goal_false(monkeypatch):
+    async def run():
+        peer = _NativeVadPeer()
+        orig_send = peer.send
+
+        async def cancel_on_create(raw):
+            ev = json.loads(raw)
+            if ev.get("type") == "conversation.item.create":
+                raise asyncio.CancelledError
+            await orig_send(raw)
+
+        peer.send = cancel_on_create
+        adapter = QwenRealtimeAdapter("offline")
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[peer]))
+        try:
+            await adapter.open_native_vad("sys", vad_type="semantic_vad_ec", enable_transcription=True)
+            adapter._active_voice_goal = "导出报表"
+            adapter._pinned_voice_transcript = "导出报表"
+            adapter._recovery_allowed = True
+            ctx = type("Ctx", (), {"step_count": 1, "compactions": 0, "retire_previous_items": False})()
+            with pytest.raises(asyncio.CancelledError):
+                await adapter.prepare_native_vad_turn(ctx, steering=True, extra_text="继续导出")
+            assert adapter._ws is None
+            assert peer.closed >= 1
+            assert adapter._recovery_allowed is False
+            assert adapter._active_voice_goal == ""
+            assert adapter._pinned_voice_transcript == ""
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+
+
+def test_error_cooldown_near_zero_reset_on_recovery_and_raw_4429_bypass(monkeypatch):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    async def run():
+        fake_now = [0.5]
+
+        def make_dropping_peer(code: int = 4503) -> _NativeVadPeer:
+            p = _NativeVadPeer()
+            orig = p.send
+
+            async def send_drop(raw):
+                ev = json.loads(raw)
+                if ev.get("type") == "conversation.item.create":
+                    raise ConnectionClosedError(Close(code, "drop"), None, None)
+                await orig(raw)
+
+            p.send = send_drop
+            return p
+
+        noise_peer = _NativeVadPeer(ignore_vad_audio=True)
+        ok_peer = _NativeVadPeer(vad_replies=[{"reply": "done 恢复成功\n"}], vad_trigger_audio_bytes=3200)
+        peers = [
+            make_dropping_peer(4503),
+            make_dropping_peer(4503),
+            noise_peer,
+            make_dropping_peer(4503),
+            make_dropping_peer(4429),
+            ok_peer,
+            make_dropping_peer(4503),
+        ]
+        async with _native_live(monkeypatch, peers, unstarted_silence_ms=600, clock=lambda: fake_now[0]) as (
+            agent,
+            client,
+            mic,
+            dial,
+        ):
+            agent._voice_question = "触发prepare"
+
+            # 1) Clock near 0.0 (t=0.5): first non-fatal error MUST emit UI reply.
+            await mic.feed(6, VOICE)
+            await _until(lambda: dial.call_count == 1 and agent.native_vad._last_session_task.done())
+            assert len(client.answers) == 1
+
+            # 2) t=2.0 (< 10s cooldown): second non-fatal error is throttled.
+            fake_now[0] = 2.0
+            await mic.feed(6, VOICE)
+            await _until(lambda: dial.call_count == 2 and agent.native_vad._last_session_task.done())
+            assert len(client.answers) == 1
+
+            # 3) t=3.0: noise-filtered turn (native_vad_idle_filtered) must NOT reset cooldown.
+            fake_now[0] = 3.0
+            agent._voice_question = ""
+            await mic.feed(8, VOICE)
+            await _until(
+                lambda: dial.call_count == 3 and any(e["type"] == "input_audio_buffer.append" for e in noise_peer.sent)
+            )
+            await mic.feed(35, SILENCE)
+            await _until(lambda: noise_peer.closed >= 1 and agent.native_vad._last_session_task.done())
+
+            fake_now[0] = 4.0
+            agent._voice_question = "触发prepare"
+            await mic.feed(6, VOICE)
+            await _until(lambda: dial.call_count == 4 and agent.native_vad._last_session_task.done())
+            assert len(client.answers) == 1
+
+            # 4) t=4.5: raw ConnectionClosed(4429) in direct mode bypasses throttle immediately.
+            fake_now[0] = 4.5
+            await mic.feed(6, VOICE)
+            await _until(lambda: dial.call_count == 5 and agent.native_vad._last_session_task.done())
+            assert len(client.answers) == 2
+            assert "频繁" in client.answers[-1]
+
+            # 5) t=5.0: recovered turn with real model raw_text resets the non-fatal cooldown.
+            fake_now[0] = 5.0
+            agent._voice_question = ""
+            await mic.feed(12, VOICE)
+            await _until(lambda: dial.call_count == 6 and agent.stats["turns"] == 1 and agent.turn.done())
+            assert any("恢复成功" in ans for ans in client.answers)
+            answers_after_recovery = len(client.answers)
+
+            # 6) t=6.0 (only 1s after recovery and < 10s since t=0.5): next non-fatal error emits immediately.
+            await agent.adapter.retire_socket(abort=True, preserve_goal=True)
+            fake_now[0] = 6.0
+            agent._voice_question = "触发prepare"
+            await mic.feed(6, VOICE)
+            await _until(lambda: dial.call_count == 7 and agent.native_vad._last_session_task.done())
+            assert len(client.answers) == answers_after_recovery + 1
+
+    asyncio.run(run())
+
+
+def test_close_during_open_native_vad_retires_newly_opened_socket(monkeypatch):
+    async def run():
+        peer = _NativeVadPeer()
+        open_entered = asyncio.Event()
+        release_open = asyncio.Event()
+        async with _native_live(monkeypatch, [peer]) as (agent, _client, mic, dial):
+            orig_open = agent.adapter.open_native_vad
+
+            async def slow_open(*args, **kwargs):
+                open_entered.set()
+                await release_open.wait()
+                await orig_open(*args, **kwargs)
+
+            monkeypatch.setattr(agent.adapter, "open_native_vad", slow_open)
+            await mic.feed(6, VOICE)
+            await open_entered.wait()
+            session_task = agent.native_vad._last_session_task
+            assert session_task is not None
+
+            # Mark duplex closed while open_native_vad is mid-flight, then allow open to finish.
+            agent.native_vad._closed = True
+            release_open.set()
+            await asyncio.wait_for(session_task, 2.0)
+
+            assert dial.call_count == 1
+            assert agent.adapter._ws is None
+            assert peer.closed >= 1
 
     asyncio.run(run())
