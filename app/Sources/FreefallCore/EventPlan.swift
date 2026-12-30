@@ -1,3 +1,4 @@
+// @contract: docs/design/client-contract.md (§3.3 R-PLAN) & protocol/client-contract/plan_cases.json,platform_params.json — keep macOS/Windows symmetric
 import Foundation
 
 /// One OS input event. Pure value, so recording tests and live backends see
@@ -132,7 +133,7 @@ public enum EventPlanner {
                     for i in 1...substeps {
                         let t = Double(i) / Double(substeps)
                         evs.append(OSEvent(.mouseDrag, x: sx + (ex - sx) * t, y: sy + (ey - sy) * t, flags: f))
-                        evs.append(OSEvent(.sleep, ms: backgroundPixels ? 6 : 8))
+                        evs.append(OSEvent(.sleep, ms: 8))
                     }
                 }
             }
@@ -142,7 +143,7 @@ public enum EventPlanner {
             let (gx, gy) = try g(x, y)
             func lines(_ d: Int) -> Int {
                 guard d != 0 else { return 0 }
-                let l = -Int((Double(d) / Double(scrollPxPerLine)).rounded())
+                let l = -Int((Double(d) / Double(scrollPxPerLine)).rounded(.toNearestOrEven))
                 return l != 0 ? l : (d > 0 ? -1 : 1)
             }
             return [OSEvent(.mouseMove, x: gx, y: gy, flags: f), OSEvent(.scroll, x: gx, y: gy, flags: f, dx: lines(dx), dy: lines(dy))]

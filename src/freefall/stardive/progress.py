@@ -18,14 +18,15 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from .dsl import ActionCommand
-from .vision import TILE_GRID_COLS, TILE_GRID_LUMA_BYTES, TILE_GRID_RGB_BYTES, TileDiffDetector
+from freefall.stardive.dsl import ActionCommand
+from freefall.stardive.vision import TILE_GRID_COLS, TILE_GRID_LUMA_BYTES, TILE_GRID_RGB_BYTES, TileDiffDetector
 
 AVOID_RADIUS_PX = 16
 AVOID_RADIUS_SQ = AVOID_RADIUS_PX * AVOID_RADIUS_PX
 _CLICK_CYCLE_NORM_RADIUS = 16
 _CLICK_CYCLE_NORM_RADIUS_SQ = _CLICK_CYCLE_NORM_RADIUS * _CLICK_CYCLE_NORM_RADIUS
 _CLICK_TRAIL_LIMIT = 16
+_ACTION_SIG_TRAIL_LIMIT = 32
 _SAME_SCREEN_RATIO_LIMIT = 0.08
 _CYCLE_MEAN_LUMA_LIMIT = 2.0
 _STATE_RING_LIMIT = 16
@@ -43,10 +44,64 @@ DEFAULT_WATCHDOG_THRESHOLD = 3.0
 DEFAULT_MAX_PRODUCTIVE_SCROLLS = 12
 DEFAULT_MAX_CONSECUTIVE_OBS = 2
 DEFAULT_MAX_CONSECUTIVE_WAITS = 5
+DEFAULT_MAX_ACTIVE_WAITS = 15
 DEFAULT_MAX_CONSECUTIVE_REPLANS = 10
 DEFAULT_MAX_SAME_ACTION_REPEATS = 6
+DEFAULT_MAX_SAME_ACTION_PROGRESS_REPEATS = 24
+DEFAULT_MAX_ACTION_CYCLES = 5
+DEFAULT_MAX_STALLED_ACTION_CYCLES = 3
 DEFAULT_MAX_CONSECUTIVE_VFS_WRITES = 3
 DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT = 3
+
+
+def action_command_signature(cmd: ActionCommand) -> str:
+    """Build a privacy-safe, argument-preserving signature for one DSL command."""
+    verb = cmd.verb
+    if (
+        verb in _INTERNAL_VERBS
+        or verb in _PURE_OBSERVE_VERBS
+        or verb in ("wait", "ui", "done", "ask", "confirm_allow", "confirm_deny", "callout", "clear")
+        or verb.startswith("draw_")
+    ):
+        return ""
+    if verb in _CLICK_VERBS or verb == "move":
+        if "x" in cmd.args and "y" in cmd.args:
+            return f"{verb}@{int(cmd.args['x']) // 16},{int(cmd.args['y']) // 16}"
+        return ""
+    if verb == "drag":
+        if all(k in cmd.args for k in ("x1", "y1", "x2", "y2")):
+            return (
+                f"drag@{int(cmd.args['x1']) // 16},{int(cmd.args['y1']) // 16}"
+                f"->{int(cmd.args['x2']) // 16},{int(cmd.args['y2']) // 16}"
+            )
+        return ""
+    if verb == "scroll":
+        dx = int(cmd.args.get("dx", 0))
+        dy = int(cmd.args.get("dy", 0))
+        return f"scroll:{(dx > 0) - (dx < 0)},{(dy > 0) - (dy < 0)}"
+    if verb == "key":
+        combo = "+".join(p.strip().casefold() for p in str(cmd.args.get("combo", "")).split("+") if p.strip())
+        return f"key:{combo}" if combo else ""
+    if verb in ("hold_key", "release_key"):
+        key_name = str(cmd.args.get("key", "")).strip().casefold()
+        return f"{verb}:{key_name}" if key_name else ""
+    if verb == "type":
+        text = str(cmd.args.get("text", ""))
+        if not text:
+            return ""
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+        return f"type:{digest}:{len(text)}"
+    if verb == "open":
+        target = " ".join(str(cmd.args.get("text", "")).split()).casefold()[:80]
+        return f"open:{target}" if target else ""
+    if verb == "copy":
+        if all(k in cmd.args for k in ("x", "y", "w", "h")):
+            return (
+                f"copy@{int(cmd.args['x']) // 16},{int(cmd.args['y']) // 16},"
+                f"{int(cmd.args['w']) // 16},{int(cmd.args['h']) // 16}"
+            )
+        return ""
+    return ""
 
 
 @dataclass
@@ -120,8 +175,30 @@ def _frame_stalled(
     *,
     before_luma: bytes | None = None,
     after_luma: bytes | None = None,
+    before_rgb: bytes | None = None,
+    after_rgb: bytes | None = None,
 ) -> bool:
     """True when `after` shows no substantial screen progression compared to `before`."""
+    if (
+        before_rgb is not None
+        and after_rgb is not None
+        and len(before_rgb) == TILE_GRID_RGB_BYTES
+        and len(after_rgb) == TILE_GRID_RGB_BYTES
+    ):
+        if before_rgb != after_rgb:
+            changed_rgb = 0
+            for i in range(0, TILE_GRID_RGB_BYTES, 3):
+                if (
+                    max(
+                        abs(before_rgb[i] - after_rgb[i]),
+                        abs(before_rgb[i + 1] - after_rgb[i + 1]),
+                        abs(before_rgb[i + 2] - after_rgb[i + 2]),
+                    )
+                    >= 12
+                ):
+                    changed_rgb += 1
+            if (changed_rgb / TILE_GRID_LUMA_BYTES) >= _SAME_SCREEN_RATIO_LIMIT:
+                return False
     if (
         before_luma is not None
         and after_luma is not None
@@ -305,6 +382,11 @@ def _watchdog_message(reason: str, *, scrolls: int = 0, waits: int = 0, stall_sc
             "[Watchdog] 检测到连续多步重复执行完全相同的操作且未产生实质进展（忽略背景动画变化）。"
             "请停止机械重复，核对界面焦点或换一条路径。"
         )
+    if reason == "action_cycle_loop":
+        return (
+            "[Watchdog] 检测到正在反复交替执行同一组操作循环且未产生实质产出。"
+            "禁止继续重复该操作序列，请核对当前界面状态、换一条路径，或直接向用户说明卡点。"
+        )
     if reason == "action_failed":
         return "[Watchdog] 连续操作未生效或被拒。请重新核对当前画面、焦点或权限状态，切勿重复同一失败动作。"
     return (
@@ -332,8 +414,12 @@ class TaskProgress:
     max_productive_scrolls: int = DEFAULT_MAX_PRODUCTIVE_SCROLLS
     max_consecutive_obs: int = DEFAULT_MAX_CONSECUTIVE_OBS
     max_consecutive_waits: int = DEFAULT_MAX_CONSECUTIVE_WAITS
+    max_active_waits: int = DEFAULT_MAX_ACTIVE_WAITS
     max_consecutive_replans: int = DEFAULT_MAX_CONSECUTIVE_REPLANS
     max_same_action_repeats: int = DEFAULT_MAX_SAME_ACTION_REPEATS
+    max_same_action_progress_repeats: int = DEFAULT_MAX_SAME_ACTION_PROGRESS_REPEATS
+    max_action_cycles: int = DEFAULT_MAX_ACTION_CYCLES
+    max_stalled_action_cycles: int = DEFAULT_MAX_STALLED_ACTION_CYCLES
     max_revisits_without_artifact: int = DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT
 
     # Live counters & state ring
@@ -345,9 +431,12 @@ class TaskProgress:
     observe_steps: int = 0
     consecutive_obs: int = 0
     consecutive_waits: int = 0
+    consecutive_stalled_waits: int = 0
     consecutive_replans: int = 0
     consecutive_same_action: int = 0
+    consecutive_stalled_same_action: int = 0
     _last_action_sig: str = ""
+    _action_sig_trail: deque[str] = field(default_factory=lambda: deque(maxlen=_ACTION_SIG_TRAIL_LIMIT))
     consecutive_internal: int = 0
     had_external_since_note: bool = True
     _watchdog_fired: bool = False
@@ -527,11 +616,34 @@ class TaskProgress:
                     return True
         return False
 
+    def _action_cycle_repeats(self) -> tuple[int, int]:
+        """Return (period, consecutive_cycles) for a repeating suffix of period 2..4 with >=2 distinct actions."""
+        trail = list(self._action_sig_trail)
+        n = len(trail)
+        best_period = 0
+        best_repeats = 0
+        for period in (2, 3, 4):
+            if n < period * 2:
+                continue
+            unit = trail[n - period : n]
+            if len(set(unit)) < 2:
+                continue
+            repeats = 1
+            pos = n - period * 2
+            while pos >= 0 and trail[pos : pos + period] == unit:
+                repeats += 1
+                pos -= period
+            if repeats > best_repeats or (repeats == best_repeats and period < best_period):
+                best_period = period
+                best_repeats = repeats
+        return best_period, best_repeats
+
     def evaluate_step(
         self,
         *,
         verbs: Sequence[str],
         receipts: Sequence[str] = (),
+        action_signatures: Sequence[str] = (),
         before_jpeg: bytes | None = None,
         after_jpeg: bytes | None = None,
         before_luma: bytes | None = None,
@@ -627,12 +739,20 @@ class TaskProgress:
         if norm_verbs and all(v in _INTERNAL_VERBS for v in norm_verbs):
             if vfs_write_committed and self.consecutive_internal < DEFAULT_MAX_CONSECUTIVE_VFS_WRITES:
                 self.consecutive_internal += 1
+                self.consecutive_same_action = 0
+                self.consecutive_stalled_same_action = 0
+                self._last_action_sig = ""
+                self._action_sig_trail.clear()
                 self.stall_score = 0.0
                 self.stall_reason = ""
                 return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
             if novel_note_written and self.consecutive_internal == 0 and self.had_external_since_note:
                 self.consecutive_internal = 1
                 self.had_external_since_note = False
+                self.consecutive_same_action = 0
+                self.consecutive_stalled_same_action = 0
+                self._last_action_sig = ""
+                self._action_sig_trail.clear()
                 self.stall_score = 0.0
                 self.stall_reason = ""
                 return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
@@ -659,31 +779,106 @@ class TaskProgress:
         if all(v in (_INTERNAL_VERBS | {"wait"}) for v in norm_verbs):
             self.consecutive_waits += 1
             self.consecutive_same_action = 0
+            self.consecutive_stalled_same_action = 0
             self._last_action_sig = ""
+            resolved_after_luma = _resolve_luma(after_jpeg, after_luma)
+            fine_hash = _fine_frame_hash(after_jpeg)
             changed = _screen_changed(
                 before_jpeg,
                 after_jpeg,
                 before_luma=before_luma,
-                after_luma=after_luma,
+                after_luma=resolved_after_luma,
                 before_rgb=before_rgb,
                 after_rgb=after_rgb,
             )
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
             if page_changed:
                 self.consecutive_waits = 0
-            if (
-                self.max_consecutive_waits > 0
-                and self.consecutive_waits >= self.max_consecutive_waits
+                self.consecutive_stalled_waits = 0
+                self._action_sig_trail.clear()
+            else:
+                self._action_sig_trail.append("wait")
+
+            oscillating_wait = bool(
+                changed
+                and not no_visual_change
                 and not page_changed
+                and self._matches_earlier_cycle(
+                    resolved_after_luma,
+                    after_rgb,
+                    pkey,
+                    fine_hash=fine_hash,
+                    small_local_change=False,
+                )
+            )
+            if resolved_after_luma is not None or pkey[0]:
+                self._state_ring.append(
+                    StateFingerprint(
+                        step_id=self._ring_step_seq,
+                        luma=resolved_after_luma,
+                        rgb=after_rgb,
+                        page_key=pkey,
+                        artifact_rev=self.artifact_rev,
+                        fine_hash=fine_hash,
+                    )
+                )
+
+            wait_stalled = (not changed) or no_visual_change or oscillating_wait
+            if page_changed:
+                self.consecutive_stalled_waits = 0
+            elif wait_stalled:
+                self.consecutive_stalled_waits += 1
+            else:
+                self.consecutive_stalled_waits = 0
+
+            _, wait_cycle_repeats = self._action_cycle_repeats()
+            wait_cycle_cap = (
+                0
+                if self.max_action_cycles <= 0
+                else (self.max_stalled_action_cycles if wait_stalled else self.max_action_cycles)
+            )
+            if not page_changed and wait_cycle_cap > 0 and wait_cycle_repeats >= wait_cycle_cap:
+                stall_delta = max(2.0, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 2.0
+                self.stall_score += stall_delta
+                self.stall_reason = "action_cycle_loop"
+                return self._finalize_verdict(
+                    progressed=False, stall_delta=stall_delta, is_cycle=True, is_observe_only=False
+                )
+
+            if (
+                not page_changed
+                and self.max_consecutive_waits > 0
+                and self.consecutive_stalled_waits >= self.max_consecutive_waits
             ):
-                # Hard cap on consecutive pure waits regardless of ambient video/animation changes.
+                # Static or looping-spinner waits halt promptly at max_consecutive_waits.
                 stall_delta = max(1.5, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 1.5
                 self.stall_score += stall_delta
-                self.stall_reason = "wait_loop" if changed else "wait_no_change"
+                self.stall_reason = "wait_loop" if oscillating_wait else "wait_no_change"
+                return self._finalize_verdict(
+                    progressed=False, stall_delta=stall_delta, is_cycle=oscillating_wait, is_observe_only=False
+                )
+
+            active_wait_cap = (
+                max(self.max_consecutive_waits, self.max_active_waits) if self.max_consecutive_waits > 0 else 0
+            )
+            if not page_changed and active_wait_cap > 0 and self.consecutive_waits >= active_wait_cap:
+                # Upper ceiling on continuously changing waits (e.g. ambient video) while
+                # letting real download/build progress bars finish past 5 waits.
+                stall_delta = max(1.5, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 1.5
+                self.stall_score += stall_delta
+                self.stall_reason = "wait_loop"
                 return self._finalize_verdict(
                     progressed=False, stall_delta=stall_delta, is_cycle=False, is_observe_only=False
                 )
-            if (changed and not no_visual_change) or page_changed:
+
+            if (changed and not no_visual_change and not oscillating_wait) or page_changed:
+                if not page_changed and wait_cycle_cap > 0 and wait_cycle_repeats >= max(3, wait_cycle_cap - 1):
+                    stall_delta = 2.0
+                    self.stall_score += stall_delta
+                    self.stall_reason = "action_cycle_loop"
+                    return self._finalize_verdict(
+                        progressed=False, stall_delta=stall_delta, is_cycle=True, is_observe_only=False
+                    )
                 self.stall_score = 0.0
                 self.stall_reason = ""
                 self.consecutive_internal = 0
@@ -691,15 +886,17 @@ class TaskProgress:
                 if pkey[0]:
                     self._last_page_key = pkey
                 return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
-            stall_delta = 1.0
+
+            stall_delta = 1.5 if oscillating_wait else 1.0
             self.stall_score += stall_delta
-            self.stall_reason = "wait_no_change"
+            self.stall_reason = "wait_loop" if oscillating_wait else "wait_no_change"
             return self._finalize_verdict(
-                progressed=False, stall_delta=stall_delta, is_cycle=False, is_observe_only=False
+                progressed=False, stall_delta=stall_delta, is_cycle=oscillating_wait, is_observe_only=False
             )
 
         # Case 4: External acting step (click/type/key/scroll/drag/open/move/overlay).
         self.consecutive_waits = 0
+        self.consecutive_stalled_waits = 0
         self.consecutive_internal = 0
         self.had_external_since_note = True
         previous_click = self._last_click_point
@@ -709,17 +906,37 @@ class TaskProgress:
         if verified_write:
             self.record_artifact_progress()
 
-        # Track consecutive identical non-scroll actions independent of background video/animation.
-        action_sig = self._build_action_signature(norm_verbs, receipts, click_points)
+        # Track consecutive identical non-scroll actions and multi-step alternating cycles (k=2..4).
+        action_sig = self._build_action_signature(
+            norm_verbs,
+            receipts,
+            click_points,
+            action_signatures=action_signatures,
+            include_scroll=False,
+        )
+        trail_sig = self._build_action_signature(
+            norm_verbs,
+            receipts,
+            click_points,
+            action_signatures=action_signatures,
+            include_scroll=True,
+        )
         page_changed_early = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
-        if verified_write or novel_note_written or page_changed_early or not action_sig:
+        if verified_write or novel_note_written or vfs_write_committed or page_changed_early or not action_sig:
             self.consecutive_same_action = 0
+            self.consecutive_stalled_same_action = 0
             self._last_action_sig = ""
         elif action_sig == self._last_action_sig:
             self.consecutive_same_action += 1
         else:
             self._last_action_sig = action_sig
             self.consecutive_same_action = 1
+            self.consecutive_stalled_same_action = 0
+
+        if verified_write or novel_note_written or vfs_write_committed or page_changed_early or not trail_sig:
+            self._action_sig_trail.clear()
+        else:
+            self._action_sig_trail.append(trail_sig)
 
         progressed = False
         stall_delta = 0.0
@@ -749,6 +966,8 @@ class TaskProgress:
                 after_jpeg,
                 before_luma=before_luma,
                 after_luma=resolved_after_luma,
+                before_rgb=before_rgb,
+                after_rgb=after_rgb,
             )
             small_local_change = bool(
                 verified_pixel_change and (not coarse_changed or (localized_area_change and is_pure_click_step))
@@ -756,6 +975,24 @@ class TaskProgress:
             fine_hash = _fine_frame_hash(after_jpeg)
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
             no_progress = not changed and not page_changed and not novel_note_written
+            stalled_or_local = no_progress or background_animation or small_local_change
+            if action_sig and self.consecutive_same_action > 0:
+                if stalled_or_local:
+                    self.consecutive_stalled_same_action += 1
+                else:
+                    self.consecutive_stalled_same_action = 0
+            stalled_same_cap = self.max_same_action_repeats if self.max_same_action_repeats > 0 else 0
+            progress_same_cap = (
+                max(self.max_same_action_repeats, self.max_same_action_progress_repeats)
+                if self.max_same_action_repeats > 0
+                else 0
+            )
+            _, cycle_repeats = self._action_cycle_repeats()
+            cycle_cap = (
+                0
+                if self.max_action_cycles <= 0
+                else (self.max_stalled_action_cycles if stalled_or_local else self.max_action_cycles)
+            )
             if (
                 (coarse_changed and not no_visual_change and not small_local_change)
                 or page_changed
@@ -789,9 +1026,11 @@ class TaskProgress:
                 elif zone.hits >= 12:
                     stall_delta = 1.0
                     self.stall_score += stall_delta
-            elif self.max_same_action_repeats > 0 and self.consecutive_same_action >= self.max_same_action_repeats:
+            elif (stalled_same_cap > 0 and self.consecutive_stalled_same_action >= stalled_same_cap) or (
+                progress_same_cap > 0 and self.consecutive_same_action >= progress_same_cap
+            ):
                 # Identical action repeated without verified writes, novel notes, or page switch:
-                # halt even if ambient screen pixels (e.g. video playback) keep changing.
+                # fast cap on consecutive stalled/animated repeats, higher ceiling on novel pages.
                 stall_delta = max(2.0, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 2.0
                 self.stall_score += stall_delta
                 self.stall_reason = "repeat_action_loop"
@@ -802,8 +1041,14 @@ class TaskProgress:
                 and click_points
                 and (previous_click is None or _within_click_radius(previous_click, click_points[-1], click_frame_size))
             ):
-                # Ignore animation on an initial or nearby click, but charge distant clicks below.
-                self.stall_reason = ""
+                # Ignore animation on an initial or nearby click, but break alternating cycles if repeated.
+                if cycle_cap > 0 and cycle_repeats >= cycle_cap:
+                    stall_delta = max(2.0, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 2.0
+                    self.stall_score += stall_delta
+                    self.stall_reason = "action_cycle_loop"
+                    is_cycle = True
+                else:
+                    self.stall_reason = ""
             elif no_progress:
                 stall_delta = 1.0
                 self.stall_score += stall_delta
@@ -837,18 +1082,30 @@ class TaskProgress:
                     self.stall_score += stall_delta
                     self.stall_reason = "page_revisit"
                     is_cycle = True
+                elif cycle_cap > 0 and cycle_repeats >= cycle_cap:
+                    # Repeating alternating action cycle (period 2..4, e.g. click <-> esc)
+                    # on continuously changing frames without verified writes, notes, or page switch.
+                    stall_delta = max(2.0, self.stall_limit - self.stall_score) if self.stall_limit > 0 else 2.0
+                    self.stall_score += stall_delta
+                    self.stall_reason = "action_cycle_loop"
+                    is_cycle = True
+                elif cycle_cap > 0 and cycle_repeats >= max(3, cycle_cap - 1):
+                    # Approaching alternating-cycle cap: emit Watchdog reflection before hard halt.
+                    stall_delta = 2.0
+                    self.stall_score += stall_delta
+                    self.stall_reason = "action_cycle_loop"
+                    is_cycle = True
+                elif (
+                    stalled_same_cap > 0 and self.consecutive_stalled_same_action >= max(3, stalled_same_cap - 2)
+                ) or (progress_same_cap > 0 and self.consecutive_same_action >= max(3, progress_same_cap - 2)):
+                    # Approaching repeat-action cap: warn instead of resetting stall score.
+                    stall_delta = 1.0
+                    self.stall_score += stall_delta
+                    self.stall_reason = "repeat_action_loop"
                 else:
-                    if self.max_same_action_repeats > 0 and self.consecutive_same_action >= max(
-                        3, self.max_same_action_repeats - 2
-                    ):
-                        # Approaching repeat-action cap on animated screen: warn instead of resetting score.
-                        stall_delta = 1.0
-                        self.stall_score += stall_delta
-                        self.stall_reason = "repeat_action_loop"
-                    else:
-                        self.stall_score = 0.0
-                        self.stall_reason = ""
-                        progressed = True
+                    self.stall_score = 0.0
+                    self.stall_reason = ""
+                    progressed = True
                 if resolved_after_luma is not None or pkey[0]:
                     self._state_ring.append(
                         StateFingerprint(
@@ -1058,26 +1315,40 @@ class TaskProgress:
         norm_verbs: tuple[str, ...],
         receipts: Sequence[str],
         click_points: Sequence[tuple[int, int]],
+        *,
+        action_signatures: Sequence[str] = (),
+        include_scroll: bool = False,
     ) -> str:
-        """Build a stable action signature for repeat detection, ignoring scroll/internal verbs."""
-        if not norm_verbs or any(v == "scroll" for v in norm_verbs):
+        """Build a stable action signature for repeat/cycle detection without collapsing bare verbs."""
+        if action_signatures:
+            sigs = [s.strip().casefold() for s in action_signatures if s and s.strip()]
+            if not sigs:
+                return ""
+            if not include_scroll and any(s.startswith("scroll:") for s in sigs):
+                return ""
+            return "|".join(sigs)
+        if not norm_verbs:
+            return ""
+        if not include_scroll and any(v == "scroll" for v in norm_verbs):
             return ""
         parts: list[str] = []
+        click_idx = 0
         for idx, verb in enumerate(norm_verbs):
             if verb in _INTERNAL_VERBS or verb in _PURE_OBSERVE_VERBS or verb == "wait":
+                continue
+            if verb in _CLICK_VERBS and click_points:
+                px, py = click_points[click_idx] if click_idx < len(click_points) else click_points[-1]
+                click_idx += 1
+                # Bucket clicks into 16-unit grid cells to catch near-identical repeated clicks.
+                parts.append(f"{verb}@{px // 16},{py // 16}")
                 continue
             head = ""
             if idx < len(receipts):
                 head = receipts[idx].partition("->")[0].strip().casefold()
-            if verb in _CLICK_VERBS and click_points:
-                px, py = click_points[-1]
-                # Bucket clicks into 16px grid cells to catch near-identical repeated clicks.
-                parts.append(f"{verb}@{px // 16},{py // 16}")
-            elif head:
+            # Never collapse argument-free bare verbs (`key`, `type`, `open`) into one signature.
+            if head and head != verb and (" " in head or ":" in head or "@" in head):
                 parts.append(head[:120])
             else:
-                # Without a concrete receipt command or click coordinate, generic verbs
-                # like `key` cannot distinguish distinct inputs and must not false-trip.
                 return ""
         return "|".join(parts)
 
@@ -1109,6 +1380,7 @@ class TaskProgress:
                 "wait_loop": "连续多步仅等待未推进目标",
                 "replan_loop": "连续多次重新规划仍未推进目标",
                 "repeat_action_loop": "连续重复相同操作未产生实质进展",
+                "action_cycle_loop": "反复交替执行同一组操作循环未产生实质进展",
                 "internal_loop": "连续仅记录笔记未推进外部操作",
                 "pure_observe_loop": "连续仅观察画面未执行操作",
                 "same_zone_click": "连续点击同一区域未见进展",

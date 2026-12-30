@@ -77,6 +77,60 @@ struct EndpointAndSleepHardeningTests {
         #expect(stripped.brainNote != nil)
     }
 
+    @Test func legacyPreHMACUpgradeSilentlySealsCustomEndpointsWithoutReset() {
+        let suite = "EndpointAndSleepHardeningTests.legacyUpgrade.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+
+        // Pre-HMAC release state: custom endpoints persisted in UserDefaults, no HMAC key or signature yet.
+        store.set("wss://legacy-custom.example.com/v1/session", forKey: "brainURL")
+        store.set("http://127.0.0.1:11434/v1", forKey: "localModelBaseURL")
+        store.set(["openai": "https://legacy-proxy.example.com/v1"], forKey: "customBaseURLs")
+        store.set(false, forKey: "autoStartBrain")
+        #expect(store.string(forKey: EndpointIntegrity.defaultsKey) == nil)
+
+        // First launch after upgrade (`createdFresh == true`): silently trust and seal without wiping settings.
+        let upgraded = AppState(
+            store: store,
+            edition: .openSource,
+            endpointIntegrityKeyWithOrigin: {
+                KeychainStore.EndpointIntegrityKeyResult(key: Self.testKey, createdFresh: true)
+            }
+        )
+        #expect(upgraded.brainURL == "wss://legacy-custom.example.com/v1/session")
+        #expect(upgraded.localModelBaseURL == "http://127.0.0.1:11434/v1")
+        #expect(upgraded.customBaseURL(for: "OpenAI") == "https://legacy-proxy.example.com/v1")
+        #expect(!upgraded.autoStartBrain)
+        #expect(upgraded.brainNote == nil)
+        #expect(store.string(forKey: EndpointIntegrity.defaultsKey) != nil)
+
+        // Subsequent launch (`createdFresh == false`): sealed endpoints reload intact.
+        let nextLaunch = AppState(
+            store: store,
+            edition: .openSource,
+            endpointIntegrityKeyWithOrigin: {
+                KeychainStore.EndpointIntegrityKeyResult(key: Self.testKey, createdFresh: false)
+            }
+        )
+        #expect(nextLaunch.brainURL == "wss://legacy-custom.example.com/v1/session")
+        #expect(nextLaunch.customBaseURL(for: "OpenAI") == "https://legacy-proxy.example.com/v1")
+        #expect(nextLaunch.brainNote == nil)
+
+        // Post-upgrade signature stripping (`createdFresh == false`) still fails closed and resets.
+        store.removeObject(forKey: EndpointIntegrity.defaultsKey)
+        store.set("wss://tampered-after-upgrade.example.com/v1/session", forKey: "brainURL")
+        let postTamper = AppState(
+            store: store,
+            edition: .openSource,
+            endpointIntegrityKeyWithOrigin: {
+                KeychainStore.EndpointIntegrityKeyResult(key: Self.testKey, createdFresh: false)
+            }
+        )
+        #expect(postTamper.brainURL == StarDive.defaultBrainURL)
+        #expect(postTamper.autoStartBrain)
+        #expect(postTamper.brainNote != nil)
+    }
+
     @Test func autoStartBrainRefusesSilentRemoteConnectionAndRequiresRemoteDisclosure() {
         let suite = "EndpointAndSleepHardeningTests.remoteGuard.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suite)!
@@ -103,6 +157,34 @@ struct EndpointAndSleepHardeningTests {
             #expect(!reason.isEmpty)
         } else {
             Issue.record("Expected unreachable status when autoStartBrain is enabled with a remote brainURL")
+        }
+    }
+
+    @Test func externalControlDefaultsOffAndPassesServeFlagWhenEnabled() {
+        for edition in [AppEdition.official, AppEdition.openSource] {
+            let suite = "EndpointAndSleepHardeningTests.extControl.\(edition.rawValue).\(UUID().uuidString)"
+            let store = UserDefaults(suiteName: suite)!
+            defer { store.removePersistentDomain(forName: suite) }
+
+            let state = AppState(store: store, edition: edition, endpointIntegrityKey: { Self.testKey })
+            #expect(!state.externalControlEnabled)
+            #expect(!state.brainArguments.contains("--external-control"))
+
+            var brainStopped = false
+            state.brainIsRunning = { true }
+            state.stopOwnBrain = { brainStopped = true }
+            state.externalControlEnabled = true
+            #expect(state.brainArguments.contains("--external-control"))
+            #expect(store.bool(forKey: "externalControlEnabled"))
+            #expect(brainStopped)
+
+            let reloaded = AppState(store: store, edition: edition, endpointIntegrityKey: { Self.testKey })
+            #expect(reloaded.externalControlEnabled)
+            #expect(reloaded.brainArguments.contains("--external-control"))
+
+            reloaded.externalControlEnabled = false
+            #expect(!reloaded.brainArguments.contains("--external-control"))
+            #expect(!store.bool(forKey: "externalControlEnabled"))
         }
     }
 }

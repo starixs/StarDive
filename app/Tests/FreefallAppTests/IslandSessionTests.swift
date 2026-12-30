@@ -404,3 +404,42 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
     state.chooseQuestionOption("允许本次")
     #expect(sent.filter { $0.type == EventType.inputTextAppend }.isEmpty)
 }
+
+@MainActor
+@Test func nonVoiceConfirmationOpensDialogueInputAndPreservesDraft() throws {
+    let state = onboardingState()
+    state.onboarded = true
+    state.status = .connected
+    state.overlay.islandMode = true
+    let model = state.overlay.model
+    var now = BuddyModel.now - 1
+    model.clock = { now }
+    model.injectedReason = { nil }
+    var replies: [(String, Bool)] = []
+    model.onConfirm = { id, ok in replies.append((id, ok)) }
+    state.draft = "未发送的草稿"
+    let island = IslandSession(state: state)
+
+    model.requestConfirm(id: "term-1", summary: "确认在终端执行命令：npm install？", countdown: 30, voice: false)
+    island.refresh()
+    #expect(island.phase == .approval)
+    #expect(island.pillPhase == .typing)
+    #expect(island.corner?.phase == .approval)
+    #expect(state.draft == "未发送的草稿")
+
+    // Unrecognized reply keeps the confirmation open and shows a guidance hint.
+    now += BuddyModel.approveSettle + 0.1
+    state.confirmDraft = "确认吗？"
+    island.submit()
+    #expect(replies.isEmpty && state.pendingDecision?.id == "term-1")
+    #expect(state.confirmInputHint != nil)
+    #expect(island.pillPhase == .typing)
+
+    // Strict affirmative text resolves the confirmation cleanly without touching `state.draft`.
+    state.confirmDraft = "同意"
+    island.submit()
+    #expect(replies.count == 1 && replies[0].0 == "term-1" && replies[0].1 == true)
+    #expect(state.pendingDecision == nil)
+    #expect(state.draft == "未发送的草稿")
+    #expect(state.confirmDraft.isEmpty)
+}

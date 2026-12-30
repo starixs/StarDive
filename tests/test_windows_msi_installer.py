@@ -232,7 +232,15 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     # Says plainly, before anything, that Windows starts in foreground (drive) mode with Esc-twice stop.
     notice = START.index("Foreground (drive) by default; move mouse to take over.")
     assert notice < START.index('"%CLIENT%"') and "Press Esc twice to end a task." in START
-    assert 'start "StarDive brain" /min "%HERE%stardive-brain.cmd" --only-named-hosted' in body
+    # Owner token must never be set in environment variables; the bundled Python helper
+    # delivers it to stardive-brain.cmd over stdin (FREEFALL_SECRETS_STDIN=1) and writes a
+    # private file referenced by FREEFALL_OWNER_TOKEN_FILE, deleted on exit.
+    assert 'set "FREEFALL_OWNER_TOKEN="' in body
+    assert not re.search(r'set\s+"?FREEFALL_OWNER_TOKEN=[^"\s]', body, re.I)
+    assert 'set "FREEFALL_OWNER_TOKEN_FILE="' in body
+    assert 'set "STARDIVE_BRAIN_CMD=%HERE%stardive-brain.cmd"' in body
+    assert "from freefall.server import launch_windows_cmd_brain; print(launch_windows_cmd_brain())" in body
+    assert 'if defined FREEFALL_OWNER_TOKEN_FILE del /f /q "%FREEFALL_OWNER_TOKEN_FILE%" >nul 2>&1' in body
     # The MSI adds only bin to PATH. Display a command without running it.
     timeout = START.split("echo The brain did not answer within a minute.", 1)[1].split("pause", 1)[0]
     hint = r'echo   "%HERE%brain\python\python.exe" -I -B -m freefall.cli login'
@@ -269,13 +277,15 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     and task prompt replaced, so nothing waits, opens or listens."""
     script = START.replace(r"bin\stardive-windows.exe", r"bin\stardive-windows.cmd")
     script = script.replace('"%CLIENT%" --fake', 'call "%CLIENT%" --fake')
-    script = script.replace('start "StarDive brain" /min "%HERE%', 'call "%HERE%')
     script = script.replace('set /p "TASK=What should StarDive do? "', "echo TASK-PROMPT& exit /b 0")
-    # The owner token comes from the bundled Python; the stand-in prints a fixed one.
-    token_call = 'call "%MISSING%" -I -B -c "import secrets; print(secrets.token_hex(32))"'
-    assert token_call in script
-    script = script.replace(token_call, "echo 0000000000000000000000000000000000000000000000000000000000000000")
-    assert script.count('call "%CLIENT%" --fake') == 2 and "TASK-PROMPT" in script and 'start "' not in script
+    # The launcher helper runs bundled Python to deliver the owner token over stdin and print a private file path.
+    launch_call = (
+        'call "%MISSING%" -I -B -c "from freefall.server import launch_windows_cmd_brain; '
+        'print(launch_windows_cmd_brain())"'
+    )
+    assert launch_call in script
+    script = script.replace(launch_call, 'call "%STARDIVE_BRAIN_CMD%"')
+    assert script.count('call "%CLIENT%" --fake') == 2 and "TASK-PROMPT" in script
 
     def run(codes, default=0, *, client=True, brain=True, python=True, env=None, args=()):
         here = tmp_path / f"case {len(list(tmp_path.iterdir()))}" / "Free fall (x86) & co"
@@ -287,8 +297,15 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
             (here / f"bin/code{i}.txt").write_text(f"{code}\n", encoding="ascii")
         (here / "bin/default.txt").write_text(f"{default}\n", encoding="ascii")
         if brain:
-            # The brain records the owner token it was started with.
-            brain_cmd = '@echo off\n>"%~dp0started.txt" echo %FREEFALL_OWNER_TOKEN% %FREEFALL_OWNER_BRAIN%\n'
+            # Stand-in launcher helper verifies FREEFALL_OWNER_TOKEN was cleared, writes a token file, and prints its path.
+            brain_cmd = (
+                "@echo off\n"
+                "setlocal EnableDelayedExpansion\n"
+                'set "D=%~dp0"\n'
+                '>"!D!started.txt" echo [!FREEFALL_OWNER_TOKEN!]\n'
+                '>"!D!owner.token" echo 0000000000000000000000000000000000000000000000000000000000000000\n'
+                "echo !D!owner.token\n"
+            )
             (here / "stardive-brain.cmd").write_text(brain_cmd, encoding="ascii")
         if python:
             (here / "brain/python").mkdir(parents=True)
@@ -307,7 +324,9 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
         probes = int(count.read_text().strip()) if count.exists() else 0
         started = here / "started.txt"
         if started.exists():
-            assert started.read_text().split() == ["0" * 64, "ws://127.0.0.1:8765/v1/session"]
+            assert started.read_text().strip() == "[]"
+            if done.returncode != 0:
+                assert not (here / "owner.token").exists()
         return done.returncode, done.stdout + done.stderr, probes, started.exists()
 
     def stopped(result, *named):

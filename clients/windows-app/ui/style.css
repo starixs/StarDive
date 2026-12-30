@@ -129,6 +129,7 @@ kbd{border:1px solid var(--strong);border-radius:5px;padding:4px 7px;color:var(-
 #voiceSignal canvas{width:28px;height:28px;pointer-events:none}
 .pill button{padding:0;border:0;color:var(--secondary)}
 .pill #caption{min-width:0;color:white;text-align:left;cursor:grab}
+#island .pill[data-drag-disabled="1"] #voiceSignal,#island .pill[data-drag-disabled="1"] #caption{cursor:default}
 #caption .headline{display:flex;gap:8px;align-items:center}
 #caption strong,#caption small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #caption strong{font-size:16px;font-weight:600;line-height:21px}

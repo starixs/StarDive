@@ -45,3 +45,16 @@ def test_traditional_phrases_do_not_approve_another_action(speech, summary):
 def test_traditional_refusals_are_declines(speech):
     assert declined(speech) is True
     assert affirmative(speech) is None
+
+
+def test_traditional_typed_dialogue_confirmations_match_voice_rules():
+    from freefall.live.spoken_decision import decide_confirmation
+
+    assert decide_confirmation("確認", "要刪除這個檔案嗎？") is True
+    assert decide_confirmation("確認刪除", "要刪除這個檔案嗎？") is True
+    assert decide_confirmation("允許", "在終端執行命令") is True
+    assert decide_confirmation("拒絕", "要刪除這個檔案嗎？") is False
+    assert decide_confirmation("確認刪除", "要付款嗎？") is None
+    # Casual spoken traditional phrases stay too weak for voice approval.
+    assert affirmative("允許") is None
+    assert agrees_with("允許", "在終端執行命令") is False
