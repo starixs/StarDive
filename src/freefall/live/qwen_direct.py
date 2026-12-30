@@ -118,7 +118,7 @@ from ..stardive.memory_policy import (
 )
 from ..stardive.pointer_trail import HumanPointerTrail
 from ..stardive.private_replay import PrivateReplay
-from ..stardive.progress import TaskProgress
+from ..stardive.progress import TaskProgress, shortcut_signature
 from freefall.ui_surface import (
     CAP_UI_SURFACE,
     SurfaceValidationError,
@@ -5323,6 +5323,8 @@ class QwenDirectLiveAgent:
                 executed: list[str] = []
                 step_pixel_changed = False
                 step_click_points: list[tuple[int, int]] = []
+                step_inputs: list[str] = []
+                notes_before = self.context._notes_seq
 
                 stream_kwargs: dict[str, Any] = {
                     "context": self.context,
@@ -5464,6 +5466,7 @@ class QwenDirectLiveAgent:
                     executed=executed,
                     step_verbs=step_verbs,
                     step_click_points=step_click_points,
+                    step_inputs=step_inputs,
                     step_crop_box=step_crop_box,
                     step_crop_region=step_crop_region,
                     step_last_roi_region=last_roi_region,
@@ -5718,6 +5721,7 @@ class QwenDirectLiveAgent:
                                     confirm_token=approved_item.token,
                                     barrier=barrier,
                                     dispatch_clock=step_dispatch_clock,
+                                    step_inputs=step_inputs,
                                 )
                             else:
                                 rcpt, control = "ignored", "continue"
@@ -5856,6 +5860,7 @@ class QwenDirectLiveAgent:
                                     generation=_turn_write_gen(),
                                     barrier=barrier,
                                     dispatch_clock=step_dispatch_clock,
+                                    step_inputs=step_inputs,
                                 )
                         if (
                             cmd.verb == "ui"
@@ -6837,7 +6842,9 @@ class QwenDirectLiveAgent:
                     )
                     or (control == "observe" and bool(step_verbs) and all(v in _VFS_READ_VERBS for v in step_verbs))
                 )
-                step_novel_note = any(r.endswith("->note_in_session") for r in executed)
+                step_novel_note = self.context._notes_seq > notes_before and any(
+                    r.endswith("->note_in_session") for r in executed
+                )
                 step_vfs_committed = any(r.startswith("vfs_patch->vfs_patch(rev=") for r in executed)
                 step_verified_write = any(
                     r.endswith(("->field_value_verified", "->clipboard_copied")) for r in executed
@@ -6858,6 +6865,7 @@ class QwenDirectLiveAgent:
                     verified_write=step_verified_write,
                     verified_pixel_change=step_pixel_changed,
                     click_points=step_click_points,
+                    step_inputs=step_inputs,
                     click_frame_size=(raw_frame.width, raw_frame.height),
                     had_failure=False,
                     is_pure_observe=is_pure_observe,
@@ -7760,6 +7768,7 @@ class QwenDirectLiveAgent:
         confirm_token: str | None = None,
         barrier: PostActionBarrier | None = None,
         dispatch_clock: StepDispatchClock | None = None,
+        step_inputs: list[str] | None = None,
     ) -> tuple[str, str]:
         is_click = cmd.verb in ("click", "double_click", "right_click")
         if not is_click:
@@ -8136,6 +8145,13 @@ class QwenDirectLiveAgent:
                     self._unconfirmed = ""
                     self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=raw_frame.seq)
                     return "clipboard_copied", "observe"
+                # Compare only acknowledged inputs locally. Keep arguments out of receipts and traces.
+                if step_inputs is not None and step.sent and not step.not_executed:
+                    if parsed.verb == "press":
+                        step_inputs.append(shortcut_signature(parsed.args["keys"]))
+                    elif parsed.verb == "drag":
+                        # Distinct grid points may round to the same complete path on the client.
+                        step_inputs.append(parsed.raw)
                 if parsed.verb == "open":
                     if not step.opened:
                         return "effect_unknown", "failed"

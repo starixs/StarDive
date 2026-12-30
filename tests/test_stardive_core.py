@@ -422,6 +422,54 @@ class _FakeEnv:
         self.stream_events.append(event)
 
 
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        (["key right", "key down", "key left", "key up", "key tab", "key home", "key end"], "done"),
+        (["key ctrl+tab", "key shift+tab", "key tab"] * 3, "done"),
+        (["key down", "key arrowdown"] * 4, "stuck"),
+        (["key ctrl+shift+down", "key shift+control+arrowdown"] * 4, "stuck"),
+        (["key left\nkey down", "key down\nkey left"] * 4, "done"),
+        (["key tab\nmove 100 100", "move 100 100\nkey tab"] * 4, "done"),
+    ],
+)
+def test_runtime_repetition_uses_acknowledged_shortcuts(steps, expected):
+    class ChangingScreen(_FakeEnv):
+        async def capture_frame(self, *, tier="cruise"):
+            shade = (self.seq * 57) % 255
+            self.frame_color = (shade, shade, shade)
+            return await super().capture_frame(tier=tier)
+
+    async def run():
+        env = ChangingScreen()
+        adapter = _FakeAdapter([step + "\n" for step in steps] + ["done complete\n"])
+        runtime = StarDiveRuntime(adapter, env, stall_limit=5, settle_delay_s=0, max_steps=12)
+        result = await runtime.run_episode(user_text="Navigate the controls")
+        assert result.final_status == expected
+        sent = steps[:6] if expected == "stuck" else steps
+        assert len(env.executed) == sum(len(step.splitlines()) for step in sent)
+        for step in result.steps[: len(sent)]:
+            assert all(r.status == "ok" and not r.detail for r in step.receipts)
+        if expected == "done":
+            assert result.final_text == "complete"
+            last = "; ".join(f"{cmd.verb}->ok" for cmd in result.steps[-2].commands)
+            assert f"prev_receipt: {last}" in runtime.context.latest_turn_text().splitlines()
+
+    asyncio.run(run())
+
+
+def test_runtime_repetition_keeps_the_static_screen_limit():
+    async def run():
+        env = _FakeEnv()
+        adapter = _FakeAdapter(["key down\n", "key right\n"] * 4)
+        runtime = StarDiveRuntime(adapter, env, stall_limit=5, settle_delay_s=0, max_steps=12)
+        result = await runtime.run_episode(user_text="Navigate the controls")
+        assert result.final_status == "stuck"
+        assert len(env.executed) == 5
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("takeover", [False, True])
 def test_wait_uses_only_motion_that_settles_on_a_new_screen(takeover):
     async def run():

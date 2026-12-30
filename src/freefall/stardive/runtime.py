@@ -17,11 +17,12 @@ from collections.abc import AsyncGenerator, Awaitable
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol, Sequence
 
+from ..act.keys import parse_combo
 from .adapters.base import ModelSessionAdapter, TurnTelemetry
 from .audio import EnergyVAD, SpectralSileroVAD, SpeechOnsetGate, VADUtterance, is_filler_transcript, pcm16_to_wav
 from .context import CompactionPolicy, ContextManager
 from .dsl import ActionCommand, DSLStreamParser, StreamActionEvent
-from .progress import TaskProgress
+from .progress import TaskProgress, shortcut_signature
 from .vision import (
     ClickCalibration,
     ScaledFrame,
@@ -389,9 +390,15 @@ class StarDiveRuntime:
                 is_obs_only = all(c.verb in ("inspect", "load_history") for c in commands)
                 if self.stall_limit > 0:
                     after_frame = await self.env.capture_frame(tier="cruise")
+                    # Only the repeat counter needs the shortcuts. Keep status receipts unchanged.
+                    step_inputs: list[str] = []
+                    for cmd, receipt in zip(commands, receipts):
+                        if cmd.verb == "key" and receipt.ok and (keys := parse_combo(cmd.args["combo"])):
+                            step_inputs.append(shortcut_signature(keys))
                     verdict = progress.evaluate_step(
                         verbs=[c.verb for c in commands],
                         receipts=[r.status for r in receipts],
+                        step_inputs=step_inputs,
                         before_jpeg=frame.jpeg,
                         after_jpeg=after_frame.jpeg,
                         novel_note_written=novel_note,

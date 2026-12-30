@@ -6,6 +6,7 @@ import asyncio
 import json
 from io import BytesIO
 
+import pytest
 from PIL import Image, ImageDraw
 
 import brain_host
@@ -316,6 +317,69 @@ def test_animated_screen_halts_repeated_wait_and_repeated_key_loops(monkeypatch)
             halted_replan = (i + 1, v.halt_reason)
             break
     assert halted_replan == (10, "replan_loop")
+
+
+@pytest.mark.parametrize(
+    ("actions", "stalled"),
+    [
+        ([f"key {key}" for key in ("down", "right", "up", "left", "home", "end")], False),
+        (["key tab"] * 6, True),
+        (["key ctrl+shift+down", "key shift+control+arrowdown"] * 3, True),
+        ([f"drag {x} 200 {x + 50} 250" for x in range(50, 650, 100)], False),
+        ([f"drag 100 200 {x} 215 700 260" for x in range(150, 750, 100)], False),
+        (["drag 100 200 450 250"] * 6, True),
+        # At 640x400 both lines send exactly "drag 64 80 288 100".
+        (["drag 100 200 450 250", "drag 100 201 450 251"] * 3, True),
+    ],
+)
+def test_live_repeat_limit_compares_acknowledged_inputs(monkeypatch, actions, stalled):
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        ws = _SteppingWS(_distinct_jpeg)
+        s = _make_session(ws, Config(stt="off"))
+        adapter = _TokenStepAdapter([*(f"{line}\n" for line in actions), "done 已完成浏览\n"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", milestone_interval=0)
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "按顺序浏览内容", text_input=True)
+            assert len(ws.commands) == 6
+            assert all(line.startswith(("press ", "drag ")) for line in ws.commands)
+            assert agent.stats["stall_halts"] == int(stalled)
+            assert agent._checkpoint_paused is stalled
+            assert adapter.calls == (6 if stalled else 7)
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_only_a_new_saved_note_breaks_the_same_action_streak(monkeypatch, duplicate):
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        ws = _SteppingWS(_distinct_jpeg)
+        s = _make_session(ws, Config(stt="off"))
+        note = "一月销量同比增长二成"
+        save = f"note {note}\n"
+        replies = ([save] if duplicate else []) + ["key tab\n"] * 3 + [save] + ["key tab\n"] * 3
+        adapter = _TokenStepAdapter([*replies, "done 已完成浏览\n"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", milestone_interval=0)
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "按顺序浏览并记录结果", text_input=True)
+            await agent._write_queue.join()
+            ctx = agent.context
+            assert note in ctx._live_notes
+            assert note in ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+            assert ws.commands == ["press tab"] * 6
+            assert agent.stats["stall_halts"] == int(duplicate)
+            assert adapter.calls == len(replies) + int(not duplicate)
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
 
 
 def test_unlimited_mode_pauses_at_soft_checkpoint_and_can_resume(monkeypatch):
