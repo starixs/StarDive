@@ -239,7 +239,7 @@ class BrainConfig:
     early_oscillation_limit: int = 3
     extend_min_remaining_s: float = EXTEND_MIN_REMAINING_S
     max_seconds: float = 120.0
-    max_tokens: int = 600
+    max_tokens: int = 2048
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     # Single domain mode: foreground ("drive", default) or "background".

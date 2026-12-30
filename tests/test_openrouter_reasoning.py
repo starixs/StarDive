@@ -102,9 +102,10 @@ def test_next_task_skips_a_known_reasoning_refusal_in_this_session(monkeypatch, 
     asyncio.run(exercise())
     off = {"enabled": False}
     low = {"effort": "low", "exclude": True}
+    default_tokens = Config().max_tokens
     assert requests == [
-        (off, 600),
-        (low, 600 + REASONING_HEADROOM),
+        (off, default_tokens),
+        (low, default_tokens + REASONING_HEADROOM),
         (low, 400 + REASONING_HEADROOM),
         (off, 400),
         (low, 400 + REASONING_HEADROOM),

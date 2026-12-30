@@ -2416,6 +2416,10 @@ fn is_allowed_external_url(url: &str) -> bool {
             | "https://github.com/starixs/StarDive/issues/new?template=feature_request.yml"
             | "https://github.com/starixs/StarDive/security/advisories/new"
             | "https://github.com/starixs/StarDive/releases"
+            | "https://stardive.ai"
+            | "https://stardive.ai/download/"
+            | "https://stardive.cc"
+            | "https://stardive.cc/download/"
             | "https://www.raixis.com"
             | "https://www.starixs.com/downloads/stardive"
             | "https://www.starixs.com/news/stardive"
@@ -3175,6 +3179,10 @@ mod shell_tests {
             "https://github.com/starixs/StarDive/releases/tag/v0.0.26",
             "https://github.com/starixs/StarDive/releases/tag/v0.0.26.1",
             "https://www.raixis.com",
+            "https://stardive.ai",
+            "https://stardive.ai/download/",
+            "https://stardive.cc",
+            "https://stardive.cc/download/",
             "https://www.starixs.com/downloads/stardive",
             "https://www.starixs.com/news/stardive",
         ] {
