@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§2,§4.1) & protocol/client-contract/error_codes.json,client_state_cases.json,platform_forks_allowlist.json — keep Brain/macOS/Windows symmetric
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
 import asyncio
@@ -38,6 +39,7 @@ from ..commands import (
     SHOW_VERBS,
     Command,
     describe_command,
+    element_dialog,
     parse_line,
     quote,
     wire_line,
@@ -304,14 +306,23 @@ def stale(cmd, frame, latest, now):
         return True
     if now - frame.t <= 1.5 or frame.jpeg == latest.jpeg:
         return False
-    x, y = point["x"], point["y"]
-    u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
-    x0 = max(0, min(x, u) - 8)
-    y0 = max(0, min(y, v) - 8)
-    x1 = min(frame.width, max(x, u) + 9)
-    y1 = min(frame.height, max(y, v) + 9)
+    xs = [point["x"]]
+    ys = [point["y"]]
+    if "x2" in cmd.args and "y2" in cmd.args:
+        xs.append(cmd.args["x2"])
+        ys.append(cmd.args["y2"])
+    pts = cmd.args.get("points")
+    if cmd.verb == "drag" and isinstance(pts, list):
+        for p in pts:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                xs.append(p[0])
+                ys.append(p[1])
+    x0 = max(0, min(xs) - 8)
+    y0 = max(0, min(ys) - 8)
+    x1 = min(frame.width, max(xs) + 9)
+    y1 = min(frame.height, max(ys) + 9)
     box = (x0, y0, x1, y1)
-    single_point = x == u and y == v
+    single_point = cmd.verb != "drag" and min(xs) == max(xs) and min(ys) == max(ys)
 
     with Image.open(BytesIO(frame.jpeg)) as im_a, Image.open(BytesIO(latest.jpeg)) as im_b:
         return _patch_changed(im_a.crop(box), im_b.crop(box), single_point=single_point)
@@ -503,12 +514,39 @@ class WireGate(SafetyGate):
         state = getattr(self.s, "state", None)
         if not isinstance(state, dict):
             state = {}
+        all_targets = list(targets) if targets else []
+        mode = getattr(self.s, "mode", None)
+        mode_val = getattr(mode, "value", mode)
+        if mode_val == "background":
+            bg = state.get("background_target")
+            if not isinstance(bg, dict):
+                bg = getattr(self.s, "background_target", None)
+            if isinstance(bg, dict) and any(bg.get(k) for k in ("bundle", "app", "role", "title", "context", "dialog")):
+                bg_bundle = bg.get("bundle")
+                bg_app = bg.get("app")
+                bg_targets = list(all_targets)
+                if any(bg.get(k) for k in ("role", "title", "label", "context", "dialog", "identifier")):
+                    bg_el = dict(bg)
+                    if not element_dialog(bg_el):
+                        ctx = bg_el.get("context")
+                        if isinstance(ctx, str) and ctx.strip():
+                            bg_el["dialog"] = ctx.strip()
+                    bg_targets.append(bg_el)
+                return is_terminal_context(
+                    frontmost_bundle=bg_bundle if isinstance(bg_bundle, str) else None,
+                    frontmost_app=bg_app if isinstance(bg_app, str) else None,
+                    targets=bg_targets,
+                )
         front_bundle = state.get("frontmost_bundle")
         front_app = state.get("frontmost_app")
-        all_targets = list(targets) if targets else []
         ax_focus = state.get("ax_focus")
         if isinstance(ax_focus, dict):
-            all_targets.append(ax_focus)
+            focus_el = dict(ax_focus)
+            if not element_dialog(focus_el):
+                ctx = focus_el.get("context")
+                if isinstance(ctx, str) and ctx.strip():
+                    focus_el["dialog"] = ctx.strip()
+            all_targets.append(focus_el)
         return is_terminal_context(
             frontmost_bundle=front_bundle if isinstance(front_bundle, str) else None,
             frontmost_app=front_app if isinstance(front_app, str) else None,
@@ -539,7 +577,12 @@ class WireGate(SafetyGate):
         combined = f"{self.typed_line}{typed_part}"
         lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
         raw_preview = " ; ".join(lines) if lines else ""
-        preview = redact(raw_preview).replace("\r", " ").replace("\n", " ").strip()[:120]
+        cleaned = redact(raw_preview).replace("\r", " ").replace("\n", " ").strip()
+        if len(cleaned) > 240:
+            omitted = len(cleaned) - 200
+            preview = f"{cleaned[:120]} …（已省略中间 {omitted} 字）… {cleaned[-80:]}"
+        else:
+            preview = cleaned
         return Verdict("confirm", f"{TERMINAL_EXEC_REASON}{preview or '<Enter>'}")
 
     def _local_policy_exempts_confirm(self, cmd, verdict, held=()) -> bool:
@@ -588,6 +631,14 @@ class WireGate(SafetyGate):
         # explicit decision, even if the decider would score it as harmless.
         return Verdict("confirm", "confirm the proposed target and action")
 
+    def _is_user_scoped(self) -> bool:
+        s = self.s
+        current = getattr(s, "current", None)
+        # Allow local TaskStore user tasks and active owner LiveStep turns while
+        # blocking MCP tasks (task id not in user_tasks) and taskless external
+        # calls such as MCP `act` (live_step is None even when Live sits in standby).
+        return current in getattr(s, "user_tasks", ()) or (current is None and isinstance(self.live_step, LiveStep))
+
     def _local_user_task(self):
         s = self.s
         return (
@@ -595,24 +646,18 @@ class WireGate(SafetyGate):
             and s.owner
             and "ax.controls" in getattr(s, "capabilities", ())
             and resolve_platform(s.platform) == "macos"
-            and getattr(s, "current", None) in getattr(s, "user_tasks", ())
+            and self._is_user_scoped()
             and s.mode in ("drive", "background")
         )
 
     def _windows_local_task(self):
         s = self.s
-        current = getattr(s, "current", None)
-        # Allow local user tasks and active Live voice turns while blocking MCP tasks
-        # (whose task id is not in user_tasks) and taskless non-live external calls.
-        user_scoped = current in getattr(s, "user_tasks", ()) or (
-            current is None and getattr(s, "live", None) is not None
-        )
         return (
             not self.direct
             and s.owner
             and resolve_platform(s.platform) == "windows"
             and bool(getattr(s, "owner_proof", None))
-            and user_scoped
+            and self._is_user_scoped()
             and s.mode in ("drive", "background")
         )
 
@@ -620,7 +665,7 @@ class WireGate(SafetyGate):
         return self._local_user_task() or self._windows_local_task()
 
     def _owner_controls(self):
-        return self._local_user_task()
+        return self._local_user_task() and getattr(self.s, "current", None) in getattr(self.s, "user_tasks", ())
 
     def verified_control(self, cmd, held):
         table = self.control_table
@@ -1503,6 +1548,25 @@ class WireSink(Executor):
                 self._type_retry = (frame.seq, typed_table)
             return ExecResult(cmd, error=error, posted_client_t=client_t)
         observed = reply.get("observed")
+        if s.mode == "background" and isinstance(observed, dict):
+            bg_bundle = observed.get("target_bundle") or observed.get("opened_bundle")
+            bg_app = observed.get("target_app") or observed.get("opened_app")
+            bg_role = observed.get("role")
+            bg_title = observed.get("title")
+            bg_context = observed.get("context") or observed.get("dialog")
+            if any(isinstance(v, str) and v.strip() for v in (bg_bundle, bg_app, bg_role, bg_title, bg_context)):
+                bg_info: dict[str, str] = {}
+                if isinstance(bg_bundle, str) and bg_bundle.strip():
+                    bg_info["bundle"] = bg_bundle.strip()[:256]
+                if isinstance(bg_app, str) and bg_app.strip():
+                    bg_info["app"] = bg_app.strip()[:256]
+                if isinstance(bg_role, str) and bg_role.strip():
+                    bg_info["role"] = bg_role.strip()[:128]
+                if isinstance(bg_title, str) and bg_title.strip():
+                    bg_info["title"] = bg_title.strip()[:256]
+                if isinstance(bg_context, str) and bg_context.strip():
+                    bg_info["context"] = bg_context.strip()[:256]
+                s.background_target = bg_info
         if native_open:
             if not (
                 isinstance(observed, dict)

@@ -87,7 +87,7 @@ class RaixisProvider(ArkProvider):
         self.timing = StreamTiming()
         self._session_id = f"sd-{uuid.uuid4().hex[:20]}"
         self._turn = 0
-        self._turn_by_request_id: OrderedDict[str, int] = OrderedDict()
+        self._request_state: OrderedDict[str, tuple[int, int | None]] = OrderedDict()
 
     @property
     def key_missing(self) -> bool:
@@ -129,15 +129,16 @@ class RaixisProvider(ArkProvider):
         ctx = _STEP_REQUEST_CTX.get()
         if ctx is not None:
             request_id, retry_attempt = ctx
-            if request_id in self._turn_by_request_id:
-                turn = self._turn_by_request_id[request_id]
-                self._turn_by_request_id.move_to_end(request_id)
+            state = self._request_state.get(request_id)
+            if state is not None:
+                turn = state[0]
+                self._request_state.move_to_end(request_id)
             else:
                 turn = self._turn
                 self._turn += 1
-                self._turn_by_request_id[request_id] = turn
-                while len(self._turn_by_request_id) > _MAX_TRACKED_REQUEST_IDS:
-                    self._turn_by_request_id.popitem(last=False)
+                self._request_state[request_id] = (turn, None)
+                while len(self._request_state) > _MAX_TRACKED_REQUEST_IDS:
+                    self._request_state.popitem(last=False)
         else:
             request_id = uuid.uuid4().hex
             retry_attempt = 0
@@ -156,6 +157,7 @@ class RaixisProvider(ArkProvider):
         if strategy is not None:
             payload["stardive_strategy"] = strategy
 
+        last_sent_attempt: int | None = None
         for attempt in range(2):
             # The structured decider can have several risk checks in flight.
             timing = self.timing = StreamTiming()
@@ -163,6 +165,25 @@ class RaixisProvider(ArkProvider):
             # last command, so check any final text before the brain flushes it.
             buffered: list[str] | None = [] if transcript or json_object else None
             yielded = False
+            if ctx is not None:
+                state = self._request_state.get(request_id)
+                if state is not None:
+                    turn, last_attempt = state
+                    wire_attempt = retry_attempt if last_attempt is None else max(retry_attempt, last_attempt + 1)
+                else:
+                    # Evicted while awaiting 401 refresh: preserve bound `turn` and advance monotonically.
+                    wire_attempt = (
+                        max(retry_attempt, attempt)
+                        if last_sent_attempt is None
+                        else max(retry_attempt, last_sent_attempt + 1)
+                    )
+                self._request_state[request_id] = (turn, wire_attempt)
+                self._request_state.move_to_end(request_id)
+                while len(self._request_state) > _MAX_TRACKED_REQUEST_IDS:
+                    self._request_state.popitem(last=False)
+                last_sent_attempt = wire_attempt
+            else:
+                wire_attempt = attempt
             headers = {
                 **raixis_auth.client_headers(),
                 "Authorization": f"Bearer {token}",
@@ -170,7 +191,7 @@ class RaixisProvider(ArkProvider):
                 "X-SeedDive-Turn": str(turn),
                 "X-SeedDive-Request-Id": request_id,
                 "Idempotency-Key": request_id,
-                "X-SeedDive-Attempt": str(retry_attempt),
+                "X-SeedDive-Attempt": str(wire_attempt),
             }
             stream = self._stream_responses_once(
                 headers=headers,

@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="assets/social-preview.png" width="100%" alt="StarDive · 对标 OpenAI Skydive 与 Freefall 的 macOS 与 Windows 原生语音桌面 AI Agent" />
+  <img src="assets/social-preview.png" width="100%" alt="StarDive · 面向 macOS 与 Windows 的开源原生语音桌面 AI Agent" />
 </p>
 
 <p align="center"><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <a href="README.md">English</a> · <b>简体中文</b></p>
 
-<h1 align="center">StarDive — OpenAI Skydive 与 Freefall 开源跨平台替代方案</h1>
+<h1 align="center">StarDive — 开源跨平台原生语音桌面 AI Agent</h1>
 
-<p align="center"><b>一句话，解放双手</b><br />面向 <b>macOS · Windows</b> 的原生 <b>Skydive / Freefall</b> 语音桌面 AI Agent（支持中英文）。<br />默认后台静默执行不抢鼠标，按需授权前台接管，双击 <code>Esc</code> 随时叫停。</p>
+<p align="center"><b>一句话，解放双手</b><br />面向 <b>macOS · Windows</b> 的开源原生语音桌面 AI Agent（基于 <b>Freefall</b> 公开历史演进，支持中英文）。<br />默认 <b>前台（Drive）</b> 模式真实键鼠执行，移动鼠标随时接管、双击 <code>Esc</code> 立即叫停，并可选 <b>后台（Background）</b> 模式不抢鼠标。</p>
 
 <p align="center"><b><a href="https://www.starixs.com/downloads/stardive">打开 StarDive 官方下载页</a></b> · <a href="#demos">实拍演示</a> · <a href="#why-stardive">核心优势</a> · <a href="#editions">版本对比</a> · <a href="#modes">工作方式</a> · <a href="#install">下载指南</a> · <a href="#community">社区交流</a></p>
 
@@ -67,20 +67,20 @@
 
 <a id="why-stardive"></a>
 
-## 为什么选 StarDive？（对比 OpenAI Skydive 与 Freefall）
+## 为什么选 StarDive？
 
-基于 Freefall 公开历史并独立演进，作为面向 macOS 与 Windows 的 **OpenAI Skydive** 开源替代方案，StarDive 聚焦 **端侧低延迟、不抢鼠标的后台控制与全模型零锁定**：
+基于 Freefall 公开历史并独立演进，作为面向 macOS 与 Windows 的开源原生语音桌面 AI Agent，StarDive 聚焦 **端侧低延迟、前台可控与后台不抢鼠标双模式，以及全模型零锁定**：
 
-| 核心能力 | StarDive | OpenAI Skydive | 上游 Freefall |
+| 核心能力 | StarDive | 闭源语音桌面 Agent | 上游 Freefall |
 |---|---|---|---|
-| **后台静默操作（不抢鼠标）** | **原生 macOS AX &amp; Windows UIA**，手继续干活、后台自动执行 | 前台接管键鼠 | macOS AX（Windows 预览） |
+| **前台可控 &amp; 后台静默双模式** | **前台（默认）** 移动鼠标随时接管 + **原生 macOS AX &amp; Windows UIA 后台**不抢鼠标 | 仅前台接管键鼠 | macOS AX（Windows 预览） |
 | **随行灵动岛 &amp; A2UI 微界面** | **Agent Island** + 原生 **A2UI 小组件**（60fps 倒计时、待办、信息卡） | 浮层提示 | 菜单栏弹框 |
 | **端侧低延迟快脑感知** | **Swift Metal 32×32**（Mac）+ **D3D11 30fps**（Win）+ 1ms 流式 DSL | 云端主导 | ScreenCaptureKit |
 | **跨平台原生桌面客户端** | **macOS 14+（Swift 6）** + **Windows 10/11（Rust + Tauri 2）** + Linux CLI | 仅 macOS（闭源测试） | macOS（Win/Linux 预览） |
-| **多模型、本机语音与中英双语** | **中英双语**；自有 Key、**Ollama / vLLM**、Codex CLI、本机 **Qwen3-ASR / SenseVoice / Whisper** | 仅 OpenAI 模型 | 国际 API + Ollama |
+| **多模型、本机语音与中英双语** | **中英双语**；自有 Key、**Ollama / vLLM**、Codex CLI、本机 **Qwen3-ASR / SenseVoice / Whisper** | 单一闭源云端模型 | 国际 API + Ollama |
 | **外部 Coding Agent 接入（MCP）** | **11 个 stdio MCP 工具**，直连 Claude Code / Cursor / Codex + 单屏严格隔离 | 无 | MCP 工具 |
 
-> 正在找 **Freefall Windows 版**，或可接本地模型的 **OpenAI Skydive** 开源替代？StarDive 同时提供原生 macOS（Swift 6）与 Windows（Rust + Tauri 2）桌面端，免绑定云端模型。
+> 正在找 **Freefall Windows 版**，或可接本地模型的开源原生语音桌面 Agent？StarDive 同时提供原生 macOS（Swift 6）与 Windows（Rust + Tauri 2）桌面端，免绑定云端模型。
 
 ---
 
@@ -154,13 +154,15 @@
 
 ## 工作方式
 
+StarDive 提供两种执行模式，默认 **前台（Drive）** 模式直接操作且移动鼠标可随时接管，并可选 **后台（Background）** 模式（通过原生 AX / UIA 在后台执行，不移动鼠标）：
+
 | 模式 | 可以这样说 | 谁来操作 | 真实键鼠投递 | 安全与接管边界 |
 |---|---|---|---|---|
-| **后台** | 「在搜索框输入苹果并搜索。」 | 客户端按控件能力通过原生 AX / 进程事件执行 | **后台静默** | 鼠标留给你；焦点不符、共享变更或效果不明时停止 |
-| **前台** | 「只点击一次搜索。」 | 需单独开启前台权限并主动选中该模式 | **真实键鼠** | 移动鼠标或**连按两次 `Esc`** 随时接管 |
+| **前台（默认）** | 「只点击一次搜索。」 | 客户端直接投递前台真实键鼠操作 | **真实键鼠** | 移动鼠标随时接管，或**连按两次 `Esc`** 立即停止 |
+| **后台** | 「在搜索框输入苹果并搜索。」 | 客户端按控件能力通过原生 AX / UIA / 进程事件执行，不移动光标 | **后台静默** | 鼠标留给你；焦点不符、共享变更或效果不明时停止 |
 
 > [!TIP]
-> **首次安全试用建议**：选择一块不含敏感信息的屏幕共享（多屏环境下仅看并操作所选屏幕，其余屏幕完全隔离）→ 优先使用 **后台** 模式，将鼠标留在自己手里 → 确需真实键鼠接管时再切换 **前台** 模式 → 任何时候**连按两次 `Esc`** 立即停止任务与语音传输（Windows 管理员窗口拦截快捷键时，请点浮窗「停止」）。详见 [安全与数据去向](SECURITY.md)。
+> **首次安全试用建议**：选择一块不含敏感信息的屏幕共享（多屏环境下仅看并操作所选屏幕，其余屏幕完全隔离）→ 默认使用 **前台** 模式（移动鼠标即可随时接管），希望不抢鼠标时可切换 **后台** 模式 → 任何时候**连按两次 `Esc`** 立即停止任务与语音传输（Windows 管理员窗口拦截快捷键时，请点浮窗「停止」）。详见 [安全与数据去向](SECURITY.md)。
 
 ---
 
@@ -186,7 +188,7 @@
 
 ## 系统架构
 
-围绕 **OpenAI Skydive** 开启的实时流式桌面交互范式并基于 **Freefall** 公开核心持续演进，StarDive 将端侧低延迟感知、全双工语音仲裁与客户端五道 FinalReviewGate 终审解耦到 macOS、Windows 与 Linux 原生执行层：
+围绕实时流式桌面交互范式并基于 **Freefall** 公开核心持续演进，StarDive 将端侧低延迟感知、全双工语音仲裁与客户端五道 FinalReviewGate 终审解耦到 macOS、Windows 与 Linux 原生执行层：
 
 <p align="center">
   <img src="assets/readme/architecture-zh.png" width="100%" alt="StarDive 系统架构图" />
@@ -248,7 +250,7 @@ make app && make open
 <blockquote>
 
 1. **选择模型**：确保已安装 WebView2。官方版在「模型与语音」登录锐识账号；[开源自编译桌面版](clients/windows-app/README.md)纯走「自有密钥 / 本地模型 / 自定义」，支持本机或远程 Ollama、自定义 OpenAI 兼容接口（API Key 可选）及主流云端自有密钥，不含锐识登录入口。
-2. **选择共享屏幕**：在「隐私与安全」中选定一块要共享的屏幕（默认跟随开始共享时鼠标所在屏幕），核对共享范围与接收方，建议先从「后台」模式开始试用。
+2. **选择共享屏幕**：在「隐私与安全」中选定一块要共享的屏幕（默认跟随开始共享时鼠标所在屏幕），核对共享范围与接收方（默认「前台」模式，移动鼠标可随时接管，也可按需切换「后台」模式）。
 3. **开始说话**：完成 3 步引导与 10 秒声纹录入后，点小岛麦克风录音（再点结束、核对后回车）或开启连续语音（支持后台与前台模式）。
 
 *注：[旧版 0.0.6](windows-ui/README.md) 设置与当前不同；[命令行版 MSI](clients/windows/README.md) 仅提供终端入口。*
@@ -263,7 +265,7 @@ make app && make open
 <blockquote>
 
 - **千问实时语音（macOS / Windows）**：开通后确认共享并开启监听，可在多步任务中直接改口并支持打字指令混用，断线自动退避重连。
-- **豆包实时音视频（macOS）**：本机检测到语音才连接转发所选画面与音频（含开口前最多半秒缓冲），按时长计费；静默约 5 秒自动断开云端并保留桌面会话，点雪花键「冻结监听」立即停传。
+- **豆包实时音视频（macOS）**：本机检测到语音才连接转发所选画面与音频（含开口前最多半秒缓冲），按时长计费；静默约 5 秒自动断开云端并保留桌面会话，点小岛麦克风按钮「暂停聆听」（或按收音快捷键 / 双击 `Esc`）即可立即停传。
 - **本机离线转写与隐私停麦**：在「设置 → 语音」可切换 **SenseVoice / Qwen3-ASR / 本机 Whisper** 将录音留在本地；锁屏、息屏、切换用户或静默 5 分钟自动停麦，单独说「停一下」或双击 `Esc` 立即取消任务。
 - **单屏严格隔离（macOS / Windows）**：在「设置 → 隐私与共享」选择要共享的单一屏幕（支持「开始共享时鼠标所在屏幕」或指定具体显示器），会话全程只观察并操作所选屏幕，未共享屏幕的画面、指针、焦点与输入全部隔离。
 

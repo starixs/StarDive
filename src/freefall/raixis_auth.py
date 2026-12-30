@@ -22,6 +22,7 @@ from __future__ import annotations
 import atexit
 import base64
 import contextlib
+import ctypes
 import errno
 import hashlib
 import hmac
@@ -32,6 +33,7 @@ import os
 import platform
 import re
 import secrets
+import socket
 import stat
 import subprocess
 import sys
@@ -611,6 +613,77 @@ class FileCredentialStore:
                 pass
 
 
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
+_DEFAULT_CDLL = ctypes.CDLL
+_MACOS_KEYCHAIN_LIB_LOCK = threading.Lock()
+_MACOS_KEYCHAIN_LIBS: tuple[Any, Any] | None = None
+_MACOS_KEYCHAIN_LIBS_FAILED = False
+
+
+def _load_macos_keychain_libs() -> tuple[Any, Any] | None:
+    try:
+        sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        sec.SecKeychainCopyDefault.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        sec.SecKeychainCopyDefault.restype = ctypes.c_int32
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+        return (sec, cf)
+    except (OSError, AttributeError):
+        return None
+
+
+def has_macos_default_keychain() -> bool:
+    """Return True when macOS has a default Keychain without triggering SecurityAgent UI.
+
+    Invoking `/usr/bin/security -i` (`add-generic-password`) or `SecKeychainAddGenericPassword`
+    when no default Keychain exists (for example under an ephemeral `HOME` or headless
+    environment) makes macOS SecurityAgent pop a blocking "A keychain cannot be found to store
+    ... / Reset To Defaults" dialog. Probing `SecKeychainCopyDefault` first fails closed
+    non-interactively.
+    """
+    global _MACOS_KEYCHAIN_LIBS, _MACOS_KEYCHAIN_LIBS_FAILED
+    if sys.platform != "darwin":
+        return True
+    using_real_cdll = ctypes.CDLL is _DEFAULT_CDLL
+    libs: tuple[Any, Any] | None
+    if using_real_cdll:
+        libs = _MACOS_KEYCHAIN_LIBS
+        if libs is None and not _MACOS_KEYCHAIN_LIBS_FAILED:
+            with _MACOS_KEYCHAIN_LIB_LOCK:
+                libs = _MACOS_KEYCHAIN_LIBS
+                if libs is None and not _MACOS_KEYCHAIN_LIBS_FAILED:
+                    libs = _load_macos_keychain_libs()
+                    if libs is not None:
+                        _MACOS_KEYCHAIN_LIBS = libs
+                    else:
+                        _MACOS_KEYCHAIN_LIBS_FAILED = True
+    else:
+        libs = _load_macos_keychain_libs()
+    if libs is not None:
+        sec, cf = libs
+        ref = ctypes.c_void_p()
+        try:
+            status = sec.SecKeychainCopyDefault(ctypes.byref(ref))
+        except (OSError, ctypes.ArgumentError, TypeError, ValueError):
+            return False
+        if status == 0 and ref.value:
+            cf.CFRelease(ref)
+            return True
+        return False
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/security", "default-keychain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 class MacOSKeychainStore:
     """macOS login Keychain store shared with StarDive.app.
 
@@ -658,6 +731,14 @@ class MacOSKeychainStore:
         cmd = f'add-generic-password -U -s "{self.service}" -a "{self.account}" -w "{encoded}"\n'
         if len(cmd.encode("ascii")) > _MAX_SECURITY_LINE_BYTES:
             raise RaixisAuthError("Raixis session payload exceeds macOS Keychain command limit")
+        if (
+            self._runner is None
+            and self._security == "/usr/bin/security"
+            and subprocess.run is _DEFAULT_SUBPROCESS_RUN
+            and sys.platform == "darwin"
+            and not has_macos_default_keychain()
+        ):
+            raise RaixisAuthError("macOS default Keychain is not available")
         proc = self._exec([self._security, "-i"], input_text=cmd)
         if proc.returncode != 0:
             raise RaixisAuthError(f"failed to save Raixis session to macOS Keychain (exit {proc.returncode})")
@@ -699,15 +780,82 @@ class MacOSKeychainStore:
             raise RaixisAuthError(f"failed to remove Raixis session from macOS Keychain (exit {proc.returncode})")
 
 
+def _raixis_sync_rpc(
+    op: str,
+    *,
+    encoded_session: str | None = None,
+    account: str = KEYCHAIN_ACCOUNT,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Send a single authenticated JSON-line RPC to the macOS app's Keychain sync socket."""
+    endpoint = secrets_store.get_raixis_sync_endpoint()
+    if endpoint is None:
+        return False, None
+    sock_path, sync_token = endpoint
+    if not hasattr(socket, "AF_UNIX"):
+        return False, None
+    req: dict[str, Any] = {"op": op, "token": sync_token, "account": account}
+    if encoded_session is not None:
+        req["raixis_session"] = encoded_session
+    wire = (json.dumps(req, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5.0)
+        sock.connect(sock_path)
+        sock.sendall(wire)
+        buf = bytearray()
+        max_resp = _MAX_SESSION_BYTES + 4096
+        while len(buf) < max_resp:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            nl = chunk.find(b"\n")
+            if nl >= 0:
+                buf.extend(chunk[:nl])
+                break
+            buf.extend(chunk)
+    parsed = json.loads(buf.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("invalid sync response")
+    return True, parsed
+
+
 class MemoryCredentialStore(CredentialStore):
-    """In-memory Raixis credential store fed over stdin by a native app Keychain owner."""
+    """In-memory Raixis credential store fed over stdin by a native app Keychain owner.
+
+    When launched inside long-lived ``stardive serve`` with an app-hosted Keychain sync
+    socket, rotated refresh tokens are persisted back to the app-owned Keychain item and
+    concurrent rotations by short-lived CLI tools are observed on ``load()``.
+    """
 
     def save(self, session: RaixisSession) -> None:
         raw = json.dumps(session.to_dict(), ensure_ascii=True, separators=(",", ":")).encode("utf-8")
         encoded = base64.b64encode(raw).decode("ascii")
         secrets_store.set_raixis_session(encoded, dirty=True)
+        try:
+            used, resp = _raixis_sync_rpc("save", encoded_session=encoded)
+        except (OSError, ValueError) as exc:
+            _log.warning("raixis_keychain_sync_save_failed exc_type=%s", type(exc).__name__)
+            raise RaixisAuthError("failed to persist Raixis session to app Keychain") from None
+        if used:
+            if not isinstance(resp, dict) or resp.get("ok") is not True:
+                raise RaixisAuthError("failed to persist Raixis session to app Keychain")
+            secrets_store.set_raixis_session(encoded, dirty=False)
 
     def load(self) -> RaixisSession | None:
+        try:
+            used, resp = _raixis_sync_rpc("load")
+        except (OSError, ValueError) as exc:
+            _log.warning("raixis_keychain_sync_load_failed exc_type=%s", type(exc).__name__)
+            used, resp = False, None
+        if used and isinstance(resp, dict) and resp.get("ok") is True:
+            synced = resp.get("raixis_session")
+            if isinstance(synced, str) and synced.strip():
+                secrets_store.set_raixis_session(synced, dirty=False)
+                return _decode_session_payload(synced)
+            if synced is None:
+                secrets_store.clear_raixis_session()
+                return None
+        elif used:
+            _log.warning("raixis_keychain_sync_load_unavailable")
         raw = secrets_store.get_raixis_session()
         if not raw:
             return None
@@ -715,6 +863,13 @@ class MemoryCredentialStore(CredentialStore):
 
     def clear(self) -> None:
         secrets_store.clear_raixis_session()
+        try:
+            used, resp = _raixis_sync_rpc("clear")
+        except (OSError, ValueError) as exc:
+            _log.warning("raixis_keychain_sync_clear_failed exc_type=%s", type(exc).__name__)
+            raise RaixisAuthError("failed to clear Raixis session in app Keychain") from None
+        if used and (not isinstance(resp, dict) or resp.get("ok") is not True):
+            raise RaixisAuthError("failed to clear Raixis session in app Keychain")
 
 
 def default_store() -> CredentialStore:
@@ -878,8 +1033,12 @@ def _refresh_lock_path(cred_store: CredentialStore) -> Path | None:
         return Path(explicit).expanduser()
     if isinstance(cred_store, FileCredentialStore):
         return cred_store.path.parent / f".{cred_store.path.name}.lock"
-    if isinstance(cred_store, MacOSKeychainStore):
-        key = f"{cred_store.service}\0{cred_store.account}".encode("utf-8")
+    if isinstance(cred_store, (MacOSKeychainStore, MemoryCredentialStore)):
+        service = getattr(cred_store, "service", None) or (
+            os.environ.get("FREEFALL_KEYCHAIN_SERVICE") or KEYCHAIN_SERVICE
+        )
+        account = getattr(cred_store, "account", KEYCHAIN_ACCOUNT)
+        key = f"{service}\0{account}".encode("utf-8")
         digest = hashlib.sha256(key).hexdigest()[:16]
         return Path.home() / ".stardive" / f"raixis_refresh.{digest}.lock"
     return None

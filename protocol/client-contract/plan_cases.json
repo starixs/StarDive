@@ -1,0 +1,180 @@
+{
+  "schema": 1,
+  "description": "Cross-runner EventPlan contract fixtures covering click, double, adaptive 2-point drag, polyline drag, scroll rounding, press modifier ordering, idempotent hold/release, and UTF-16/CRLF type chunking.",
+  "mapping": {
+    "shot_w": 1000,
+    "shot_h": 1000,
+    "display_x": 0.0,
+    "display_y": 0.0,
+    "display_w": 1000.0,
+    "display_h": 1000.0
+  },
+  "cases": [
+    {
+      "id": "PLAN-01/click-single-pixel-center",
+      "rule": "R-PLAN-01",
+      "mode": "drive",
+      "lines": ["click 10 20"],
+      "expect_events": [
+        { "kind": "mouse_move", "x": 10.5, "y": 20.5 },
+        { "kind": "mouse_down", "button": "left" },
+        { "kind": "mouse_up", "button": "left" }
+      ]
+    },
+    {
+      "id": "PLAN-02/double-click-emits-two-pairs",
+      "rule": "R-PLAN-02",
+      "mode": "drive",
+      "lines": ["double 10 20"],
+      "expect_events": [
+        { "kind": "mouse_move", "x": 10.5, "y": 20.5 },
+        { "kind": "mouse_down", "button": "left" },
+        { "kind": "mouse_up", "button": "left" },
+        { "kind": "mouse_down", "button": "left" },
+        { "kind": "mouse_up", "button": "left" }
+      ]
+    },
+    {
+      "id": "PLAN-03/drag-short-2pt-drive-8-steps-12ms",
+      "rule": "R-PLAN-03",
+      "mode": "drive",
+      "lines": ["drag 10 20 90 20"],
+      "expect_drag": {
+        "settle_ms": 50,
+        "move_steps": 8,
+        "step_ms": 12,
+        "start": [10.5, 20.5],
+        "end": [90.5, 20.5]
+      }
+    },
+    {
+      "id": "PLAN-04/drag-long-2pt-drive-adaptive-20-steps-8ms",
+      "rule": "R-PLAN-03",
+      "mode": "drive",
+      "lines": ["drag 10 20 490 20"],
+      "expect_drag": {
+        "settle_ms": 50,
+        "move_steps": 20,
+        "step_ms": 8,
+        "start": [10.5, 20.5],
+        "end": [490.5, 20.5]
+      }
+    },
+    {
+      "id": "PLAN-05/drag-very-long-2pt-clamped-32-steps",
+      "rule": "R-PLAN-03",
+      "mode": "drive",
+      "lines": ["drag 10 20 970 20"],
+      "expect_drag": {
+        "settle_ms": 50,
+        "move_steps": 32,
+        "step_ms": 8,
+        "start": [10.5, 20.5],
+        "end": [970.5, 20.5]
+      }
+    },
+    {
+      "id": "PLAN-06/drag-polyline-3pt-drive-4-substeps-8ms",
+      "rule": "R-PLAN-03",
+      "mode": "drive",
+      "lines": ["drag 10 20 110 20 110 120"],
+      "expect_drag": {
+        "settle_ms": 50,
+        "move_steps": 4,
+        "step_ms": 8,
+        "start": [10.5, 20.5],
+        "waypoints": [[110.5, 20.5]],
+        "end": [110.5, 120.5]
+      }
+    },
+    {
+      "id": "PLAN-07/drag-short-2pt-background-17ms-settle-8ms-step",
+      "rule": "R-PLAN-03",
+      "mode": "background",
+      "lines": ["drag 10 20 90 20"],
+      "expect_drag": {
+        "settle_ms": 17,
+        "move_steps": 8,
+        "step_ms": 8,
+        "start": [10.5, 20.5],
+        "end": [90.5, 20.5]
+      }
+    },
+    {
+      "id": "PLAN-08/drag-polyline-background-17ms-settle-8ms-step",
+      "rule": "R-PLAN-03",
+      "mode": "background",
+      "lines": ["drag 10 20 110 20 110 120"],
+      "expect_drag": {
+        "settle_ms": 17,
+        "move_steps": 4,
+        "step_ms": 8,
+        "start": [10.5, 20.5],
+        "waypoints": [[110.5, 20.5]],
+        "end": [110.5, 120.5]
+      }
+    },
+    {
+      "id": "PLAN-09/press-modifiers-wrap-main-in-reverse-order",
+      "rule": "R-PLAN-04",
+      "mode": "drive",
+      "lines": ["press t+shift+cmd"],
+      "expect_events": [
+        { "kind": "key_down", "key": "shift" },
+        { "kind": "key_down", "key": "cmd" },
+        { "kind": "key_down", "key": "t" },
+        { "kind": "key_up", "key": "t" },
+        { "kind": "key_up", "key": "cmd" },
+        { "kind": "key_up", "key": "shift" }
+      ]
+    },
+    {
+      "id": "PLAN-10/scroll-half-to-even-and-subline-clamp",
+      "rule": "R-PLAN-08",
+      "mode": "drive",
+      "lines": ["scroll 50 60 10 120"],
+      "expect_events": [
+        { "kind": "mouse_move", "x": 50.5, "y": 60.5 },
+        { "kind": "scroll", "dx": -1, "dy": -3 }
+      ]
+    },
+    {
+      "id": "PLAN-11/scroll-60px-half-to-even-rounds-to-2",
+      "rule": "R-PLAN-08",
+      "mode": "drive",
+      "lines": ["scroll 50 60 20 60"],
+      "expect_events": [
+        { "kind": "mouse_move", "x": 50.5, "y": 60.5 },
+        { "kind": "scroll", "dx": -1, "dy": -2 }
+      ]
+    },
+    {
+      "id": "PLAN-11b/scroll-100px-half-to-even-rounds-to-2",
+      "rule": "R-PLAN-08",
+      "mode": "drive",
+      "lines": ["scroll 50 60 20 100"],
+      "expect_events": [
+        { "kind": "mouse_move", "x": 50.5, "y": 60.5 },
+        { "kind": "scroll", "dx": -1, "dy": -2 }
+      ]
+    },
+    {
+      "id": "PLAN-12/hold-and-release-are-idempotent",
+      "rule": "R-PLAN-10",
+      "mode": "drive",
+      "lines": ["hold shift", "hold shift", "release shift", "release shift"],
+      "expect_events": [
+        { "kind": "key_down", "key": "shift" },
+        { "kind": "key_up", "key": "shift" }
+      ]
+    },
+    {
+      "id": "PLAN-13/type-utf16-chunks-preserve-crlf-and-surrogates",
+      "rule": "R-PLAN-07",
+      "mode": "drive",
+      "utf16_chunk_only": true,
+      "type_text": "1234567890123456789\r\n😀A",
+      "expect_type_chunks": ["1234567890123456789", "\r\n😀A"]
+    }
+  ]
+}

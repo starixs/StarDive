@@ -288,6 +288,10 @@
 <div class="rowRow"><label for="tolerance">鼠标接管灵敏度</label><div class="segments" id="toleranceSegments" role="group" aria-label="鼠标接管灵敏度"><button type="button" data-tolerance="sensitive">灵敏</button><button type="button" data-tolerance="standard">标准</button><button type="button" data-tolerance="assistive">辅助</button></div><select id="tolerance" hidden aria-hidden="true"><option value="sensitive">灵敏</option><option value="standard">标准</option><option value="assistive">辅助</option></select></div>
 <p>在普通桌面连按两次 Esc，或在托盘菜单中选择「停止任务」。安全桌面无法操作小岛和托盘。</p>
 </div>
+<h3>外部工具接入（MCP）</h3><div class="prefCard">
+<label>允许本机外部 AI 工具接入<input id="externalControl" type="checkbox"></label>
+<p>默认关闭。开启后，本机运行的 Claude Code、Cursor、Codex 等工具可通过 MCP 连接当前桌面；外部进程首次调用时仍需在小岛对话确认。</p>
+</div>
 </section>
 <section hidden>
 <div class="brandCard"><img src="mark.png" alt=""><div class="brandMeta"><strong>StarDive</strong><div class="mono">版本 <span id="appVersion">—</span></div><p>用语音或文字，和模型一起操作桌面。</p></div><div class="brandActions"><button class="regular" id="brandCheckUpdate" type="button">检查更新</button><button class="wechatPill" id="openWeChatQr" type="button" hidden><svg class="wechatIcon" viewBox="0 0 24 24" aria-hidden="true"><path fill="#07C160" d="M8.5 2.5C4.36 2.5 1 5.34 1 8.85c0 1.98 1.07 3.74 2.74 4.91l-.74 2.49 2.66-1.36c.9.25 1.85.39 2.84.39.27 0 .53-.02.79-.04a5.6 5.6 0 0 1-.29-1.79c0-3.44 3.22-6.23 7.2-6.23.29 0 .58.02.86.05C16.32 4.52 12.78 2.5 8.5 2.5zm-2.6 5a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1zm5.2 0a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1z"/><path fill="#07C160" d="M16.2 8.7c-3.42 0-6.2 2.34-6.2 5.23s2.78 5.23 6.2 5.23c.73 0 1.44-.11 2.09-.31l2.14 1.09-.59-2c1.43-.96 2.36-2.4 2.36-4.01 0-2.89-2.78-5.23-6-5.23zm-2.05 4.25a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84zm4.1 0a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84z"/></svg><span>微信反馈群</span></button></div></div>

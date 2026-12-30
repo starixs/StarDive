@@ -248,6 +248,17 @@ def test_drag_has_down_moves_up():
     assert kinds.count("mouse_drag") == 8
 
 
+def test_plan_events_background_drag_uses_17ms_settle_and_8ms_step():
+    m = Mapping(shot_w=1000, shot_h=1000, origin_x=0.0, origin_y=0.0, width_pt=1000.0, height_pt=1000.0)
+    evs_2pt = plan_events(parse_line("drag 10 20 90 20"), m, HeldState(), background=True)
+    sleeps_2pt = [e.ms for e in evs_2pt if e.kind == "sleep"]
+    assert sleeps_2pt == [17] + [8] * 8
+
+    evs_poly = plan_events(parse_line("drag 10 20 110 20 110 120"), m, HeldState(), background=True)
+    sleeps_poly = [e.ms for e in evs_poly if e.kind == "sleep"]
+    assert sleeps_poly == [17] + [8] * 4
+
+
 def test_parse_combo_aliases():
     assert parse_combo("ctrl+alt+del") == ["control", "option", "forwarddelete"]
     assert parse_combo("cmd+nope") is None
