@@ -163,6 +163,24 @@
       }
     },
     {
+      "id": "CAP-SAFE-05",
+      "area": "safety",
+      "rule": "R-G3-11",
+      "summary": "Post-mouseMove Gate 3 hover highlight tolerance (16 < delta <= 48) gated on matching AX/UIA control identity, while keeping high-risk, closed-curve drag, and delta > 48 checks strict.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallClientTests/LaneBDispatchTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/core/src/session.rs", "clients/core/src/tile_diff.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"],
+        "reason": "Windows clients/core currently executes Gate 3 ROI checks pre-dispatch only without a post-mouseMove re-check; align UIA-verified post-hover tolerance when post-move re-check is implemented.",
+        "tracking": "windows-gate3-post-hover-parity"
+      }
+    },
+    {
       "id": "CAP-SEC-01",
       "area": "security",
       "rule": "R-HOLD-08",
