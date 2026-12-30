@@ -141,7 +141,8 @@ struct TaskTokenLimitTests {
         #expect(state.canApplyTaskTokenLimitNow)
         #expect(applies == 1)
 
-        // Pending voice-only high-risk confirmation also defers brain restart until answered.
+        // Pending voice-only high-risk confirmation during continuous Live defers brain restart
+        // both while confirmation is pending AND while continuous Live remains open.
         let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
         state.status = .connected
         state.brainSession = "s-confirm"
@@ -156,7 +157,71 @@ struct TaskTokenLimitTests {
         #expect(applies == 1)
 
         client.events.confirmationAnswered("cf-1", false)
+        // Continuous Live is still active, so brain must NOT restart yet.
+        #expect(!state.canApplyTaskTokenLimitNow)
+        #expect(applies == 1)
+
+        // Ending continuous Live clears the last blocker and flushes the deferred apply once.
+        state.endLive(notify: false)
         #expect(state.canApplyTaskTokenLimitNow)
         #expect(applies == 2)
+    }
+
+    @Test func continuousLiveAndWantsLiveDeferApplyUntilFullyIdle() throws {
+        let suite = "TaskTokenLimitTests.live.\(UUID().uuidString)"
+        let store = try #require(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let state = AppState(store: store, edition: .official)
+        var applies = 0
+        var liveAtApply: [Bool] = []
+        state.applyBrainSettings = {
+            applies += 1
+            liveAtApply.append(state.live)
+        }
+
+        // 1) Active idle continuous Live must block immediate brain restart and flush when Live ends.
+        state.live = true
+        #expect(!state.canApplyTaskTokenLimitNow)
+        state.taskTokenLimit = 1_000_000
+        #expect(state.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == "1000000")
+        #expect(applies == 0)
+
+        state.endLive(notify: false)
+        #expect(state.canApplyTaskTokenLimitNow)
+        #expect(applies == 1)
+        #expect(liveAtApply == [false])
+
+        // 2) Pending wantsLive (awaiting disclosure consent before opening Live) also defers.
+        state.wantsLive = true
+        #expect(!state.canApplyTaskTokenLimitNow)
+        state.taskTokenLimit = 2_000_000
+        #expect(applies == 1)
+
+        state.wantsLive = false
+        #expect(state.canApplyTaskTokenLimitNow)
+        #expect(applies == 2)
+
+        // 3) Pausing mic with keepTask: true while a Live task is draining stays deferred until task finishes.
+        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        state.status = .connected
+        state.brainSession = "s-drain"
+        state.session = client
+        state.wire(client)
+        state.live = true
+        state.label = .working
+        state.taskUpdated(TaskUpdated(taskID: "t-drain", state: "active", title: "长任务", notes: nil, origin: "user"))
+        state.taskTokenLimit = 5_000_000
+        #expect(applies == 2)
+
+        state.pauseListening(keepTask: true)
+        #expect(!state.live)
+        #expect(!state.canApplyTaskTokenLimitNow)
+        #expect(applies == 2)
+
+        state.taskUpdated(TaskUpdated(taskID: "t-drain", state: "done", title: "长任务", notes: nil, origin: "user"))
+        state.label = .idle
+        #expect(state.canApplyTaskTokenLimitNow)
+        #expect(applies == 3)
     }
 }

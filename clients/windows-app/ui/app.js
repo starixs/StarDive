@@ -5,9 +5,16 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
-function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,...options},op) {
+function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,...options},op) {
   if(op==="task")options.confirmTimeout=confirmTimeout;
   if(op==="live")options.read=!official&&read===true;
+  const limit=normalizeTaskTokenLimit(taskTokenLimit);
+  if(limit>0){
+    options.taskTokenLimit=limit;
+  }else if(taskTokenLimitExplicit===true){
+    options.taskTokenLimit=0;
+    options.taskTokenLimitExplicit=true;
+  }
   return {...options,op};
 }
 const DEFAULT_IDLE_PAUSE_MINUTES=5;
@@ -24,6 +31,9 @@ const TASK_TOKEN_LIMIT_BUSY_KEY="task-token-limit-busy";
 function normalizeTaskTokenLimit(value){
   const n=Number(value);
   return Number.isInteger(n)&&TASK_TOKEN_LIMIT_OPTIONS.includes(n)?n:DEFAULT_TASK_TOKEN_LIMIT;
+}
+function isTaskTokenLimitBusyFlag(){
+  try{return localStorage.getItem(TASK_TOKEN_LIMIT_BUSY_KEY)==="1";}catch{return false;}
 }
 function showsTaskTokenLimitSetting(p){
   return official||p?.provider==="raixis";
@@ -165,7 +175,7 @@ let official=true;
 const voiceSectionTitle=()=>official?"账号与语音":"模型与语音";
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:true,confirmTimeout:3,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT};
+  confirmRisky:true,confirmTimeout:3,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
 function storedPrefs(raw){
   try{
     const value=JSON.parse((raw===undefined?localStorage.getItem(prefKey()):raw)||"{}");
@@ -195,7 +205,11 @@ function prefs(raw) {
     p.taskShortcut=p.voiceShortcut===DEFAULT_TASK_SHORTCUT?"":DEFAULT_TASK_SHORTCUT;
   }
   p.idlePauseMinutes=normalizeIdlePauseMinutes(p.idlePauseMinutes);
-  p.taskTokenLimit=normalizeTaskTokenLimit(p.taskTokenLimit);
+  const rawTaskTokenLimit=Number(saved.taskTokenLimit);
+  const validSavedLimit=saved.taskTokenLimit!==undefined&&saved.taskTokenLimit!==null
+    &&Number.isInteger(rawTaskTokenLimit)&&TASK_TOKEN_LIMIT_OPTIONS.includes(rawTaskTokenLimit);
+  p.taskTokenLimit=validSavedLimit?rawTaskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT;
+  p.taskTokenLimitExplicit=validSavedLimit&&(p.taskTokenLimit>0||saved.taskTokenLimitExplicit===true);
   p.confirmTimeout=Number.isInteger(p.confirmTimeout)?Math.max(1,Math.min(10,p.confirmTimeout)):defaults.confirmTimeout;
   if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
@@ -1335,7 +1349,7 @@ function settings(){
       $("taskTokenLimitSection").hidden=!showLimit;
       if($("taskTokenLimit")){
         $("taskTokenLimit").value=String(p.taskTokenLimit);
-        $("taskTokenLimit").disabled=!showLimit||localStorage.getItem(TASK_TOKEN_LIMIT_BUSY_KEY)==="1";
+        $("taskTokenLimit").disabled=!showLimit||isTaskTokenLimitBusyFlag();
       }
     }
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
@@ -1395,17 +1409,20 @@ function settings(){
   }
   if($("taskTokenLimit")){
     $("taskTokenLimit").onchange=()=>{
-      if(!showsTaskTokenLimitSetting(p)||localStorage.getItem(TASK_TOKEN_LIMIT_BUSY_KEY)==="1"){
+      if(!showsTaskTokenLimitSetting(p)||isTaskTokenLimitBusyFlag()){
         $("taskTokenLimit").value=String(p.taskTokenLimit);
         return;
       }
       const next=normalizeTaskTokenLimit(Number($("taskTokenLimit").value));
-      if(next===p.taskTokenLimit){
+      if(next===p.taskTokenLimit&&p.taskTokenLimitExplicit){
         $("taskTokenLimit").value=String(p.taskTokenLimit);
         return;
       }
+      const prevLimit=p.taskTokenLimit, prevExplicit=p.taskTokenLimitExplicit;
       p.taskTokenLimit=next;
-      save(p);render();
+      p.taskTokenLimitExplicit=true;
+      try{save(p);}catch{p.taskTokenLimit=prevLimit;p.taskTokenLimitExplicit=prevExplicit;}
+      render();
     };
   }
   $("speech").onchange=()=>chooseSpeech($("speech").value);
@@ -2966,13 +2983,28 @@ function settings(){
   listen("login-account",()=>{closeQuickGuide();page(2);accountAction("login");});
   listen("refresh-account",()=>{closeQuickGuide();page(2);accountAction("whoami");});
   listen("open-guide",openQuickGuide);
+  let busyStorageGeneration=0;
+  async function reconcileTaskTokenLimitBusy(){
+    const gen=busyStorageGeneration;
+    if(!isTaskTokenLimitBusyFlag())return;
+    const active=await Promise.resolve(invoke("island_activity",{})).catch(()=>false);
+    if(gen!==busyStorageGeneration)return;
+    if(active!==true){
+      try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
+      render();
+    }
+  }
   addEventListener("storage",e=>{
-    if(e.key===TASK_TOKEN_LIMIT_BUSY_KEY){render();return;}
+    if(e.key===TASK_TOKEN_LIMIT_BUSY_KEY){busyStorageGeneration++;render();return;}
     if(e.key!==prefKey())return;
-    const {mode,taskTokenLimit}=prefs();
+    const {mode,taskTokenLimit,taskTokenLimitExplicit}=prefs();
     let changed=false;
     if(p.mode!==mode){p.mode=mode;changed=true;}
-    if(p.taskTokenLimit!==taskTokenLimit){p.taskTokenLimit=taskTokenLimit;changed=true;}
+    if(p.taskTokenLimit!==taskTokenLimit||p.taskTokenLimitExplicit!==taskTokenLimitExplicit){
+      p.taskTokenLimit=taskTokenLimit;
+      p.taskTokenLimitExplicit=taskTokenLimitExplicit;
+      changed=true;
+    }
     if(changed)render();
   });
   function setServiceBadge(text,tone){
@@ -2987,11 +3019,18 @@ function settings(){
   listen("open-history",()=>{closeQuickGuide();page(7);});
   listen("open-update",()=>{closeQuickGuide();page(6);$("checkUpdate").click();});
   listen("progress",({payload:m})=>{setServiceBadge(m.event==="status"?m.text:"处理中");});
-  listen("cancel",()=>{resetEscape();setServiceBadge("已停止","stopped");});
+  listen("cancel",()=>{
+    resetEscape();
+    busyStorageGeneration++;
+    try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
+    setServiceBadge("已停止","stopped");
+    render();
+  });
   addEventListener("storage",e=>{
     if(e.key==="state"){resetEscape();setServiceBadge(e.newValue||"待命");}
   });
   render();page(0);loadVersion();
+  reconcileTaskTokenLimitBusy();
   inputsReady.finally(()=>voiceCtrl.refresh(true));
   if(official&&p.provider==="raixis")accountAction("whoami");
   if(firstRun){openSetup(false);panel("settings").catch(()=>{});}
@@ -3051,6 +3090,7 @@ function island(){
   localVoices();
   if(window.ResizeObserver)observeIsland($("voiceSignal").parentElement);
   let busy=false, cancellingTask=false, recording=null, generation=0, cancelledGeneration=-1;
+  let live=null, editing=null, lastTaskTokenLimitBusy=null, pendingTaskTokenLimitRestart=false;
   const caption=$("caption"), input=$("prompt");
   const heading=caption.querySelector?.("strong")||caption.firstElementChild;
   let view;
@@ -3158,6 +3198,7 @@ function island(){
       pendingCornerCard=undefined;
       if(!cornerEnabled){
         corner=null;
+        syncTaskTokenLimitBusy();
         if(islandSurfaceStore?.ephemeral)renderIslandSurface();
         else if(missed?.kind==="problem"&&missed.text.startsWith("已停止：")&&
                 lastOutput?.revision===answerRevision&&(!busy&&!live||generation===cancelledGeneration)&&
@@ -3197,14 +3238,15 @@ function island(){
     if(!cornerChecked){
       pendingCornerCard=next;
       corner=next;
-      view?.render();
-      syncTaskTokenLimitBusy();
+      try{view?.render();}finally{syncTaskTokenLimitBusy();}
       return;
     }
-    if(!cornerEnabled)return;
+    if(!cornerEnabled){
+      if(corner){corner=null;syncTaskTokenLimitBusy();}
+      return;
+    }
     corner=next;
-    view?.render();
-    syncTaskTokenLimitBusy();
+    try{view?.render();}finally{syncTaskTokenLimitBusy();}
     Promise.resolve(invoke("answer_publish",{card:next})).catch(()=>{
       if(corner!==next||!next)return;
       if(attempt<1){
@@ -3336,6 +3378,9 @@ function island(){
       declineActiveConfirm(activeConfirmId);
     }
   },true);
+  addEventListener("beforeunload",()=>{
+    try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
+  });
   addEventListener("pagehide",()=>{
     try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
     if(corner)present(null);
@@ -3460,13 +3505,16 @@ function island(){
   }
   function clearConfirm(matchId=""){
     if(matchId&&activeConfirmId&&activeConfirmId!==matchId)return;
-    activeConfirmId="";
-    if(corner?.kind==="approval"){
-      present(underApproval?.kind==="surface"?null:underApproval);
-      underApproval=null;
+    try{
+      activeConfirmId="";
+      if(corner?.kind==="approval"){
+        present(underApproval?.kind==="surface"?null:underApproval);
+        underApproval=null;
+      }
+      view?.render();
+    }finally{
+      syncTaskTokenLimitBusy();
     }
-    view?.render();
-    syncTaskTokenLimitBusy();
     if(islandSurfaceStore?.ephemeral&&surfaceSlot?.hidden)renderIslandSurface();
   }
   function showConfirm(m){
@@ -3514,7 +3562,6 @@ function island(){
     $("mic").title=gateway?"开始连续语音 · 锐识网关":"开始语音转写";
     say(gateway?"暂停聆听":"随时听候",destination(p));
   }
-  let live=null;
   async function liveCall(p){
     if(!continuous(p)||p.provider!=="raixis")return;
     edit(false);
@@ -3816,18 +3863,24 @@ function island(){
     }
     const call={id,close,gateway,toggleMute,syncPlayback,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
     function close(finished=false){
-      clearIdlePauseTimer();
-      connected=false;muted=false;unlisten?.();unlisten=null;
-      stopMicCapture();
-      if(live!==call)return;
-      call.closing=true;call.connected=false;call.working=false;call.planning=false;call.hearing=false;call.muted=false;call.pausedByIdleSilence=false;call.pendingAudio=null;
-      if(!finished||corner?.kind!=="reply"||!corner.options?.length)clearChoices();
-      stopSpeech();reply="";flush();
-      if(ctx&&ctx.state!=="closed")ctx.close();
-      $("mic").classList.remove("listening");
-      if(!submitted||finished){live=null;state(false);}
-      else{$("mic").disabled=true;}
-      syncTaskTokenLimitBusy();
+      try{
+        clearIdlePauseTimer();
+        connected=false;muted=false;unlisten?.();unlisten=null;
+        stopMicCapture();
+        if(live!==call)return;
+        call.closing=true;call.connected=false;call.working=false;call.planning=false;call.hearing=false;call.muted=false;call.pausedByIdleSilence=false;call.pendingAudio=null;
+        if(!finished||corner?.kind!=="reply"||!corner.options?.length)clearChoices();
+        stopSpeech();reply="";flush();
+        if(ctx&&ctx.state!=="closed")ctx.close();
+        $("mic").classList.remove("listening");
+      }finally{
+        if(live===call){
+          call.closing=true;call.connected=false;call.working=false;call.planning=false;call.hearing=false;call.muted=false;call.pausedByIdleSilence=false;call.pendingAudio=null;
+          if(!submitted||finished){live=null;state(false);}
+          else{$("mic").disabled=true;}
+        }
+        syncTaskTokenLimitBusy();
+      }
     }
     function finishGatewayTurn(turnState){
       if(live.problem){reply="";return;}
@@ -4080,7 +4133,6 @@ function island(){
     if(recording){generation++;recording.cancel();}
     if(live){generation++;live.close();panel("stop");}
   });
-  let editing=null;
   function edit(open){
     if(open&&!cornerEnabled)clearChoices();
     editing=open?prefs():null;
@@ -4097,16 +4149,12 @@ function island(){
       .catch(()=>{});
     if(open)input.focus();
   }
-  let lastTaskTokenLimitBusy=null, pendingTaskTokenLimitRestart=false;
   function isTaskTokenLimitBusy(){
     return Boolean(
       recording
       || activeConfirmId
       || corner?.question
-      || live?.working
-      || live?.planning
-      || live?.hearing
-      || (live&&!live.connected&&!live.closing)
+      || (live&&!live.closing)
       || (busy&&!live&&!cancellingTask)
     );
   }
@@ -4119,17 +4167,19 @@ function island(){
     }
     if(!busyNow&&pendingTaskTokenLimitRestart){
       pendingTaskTokenLimitRestart=false;
-      if(live){panel("stop");return;}
-      if(!busy){if(editing)edit(false);ready();}
+      if(!busy&&!live){if(editing)edit(false);ready();}
     }
   }
   syncTaskTokenLimitBusy();
   function publishActivity(){
-    view?.render();
-    const active=busy||!!recording;
-    Promise.resolve(invoke("island_activity",{active})).catch(()=>{});
-    localStorage.setItem("state",active?"处理中":"待命");
-    syncTaskTokenLimitBusy();
+    try{
+      view?.render();
+    }finally{
+      const active=busy||!!recording;
+      Promise.resolve(invoke("island_activity",{active})).catch(()=>{});
+      try{localStorage.setItem("state",active?"处理中":"待命");}catch{}
+      syncTaskTokenLimitBusy();
+    }
   }
   function state(value){
     if(busy!==value)resetEscape();
@@ -4355,6 +4405,7 @@ function island(){
       $("keyboard").disabled=false;
       view?.render();
     }
+    syncTaskTokenLimitBusy();
   });
   listen("confirm_request",({payload:m})=>{if(currentEvent(m))showConfirm(m);});
   listen("confirm_dismiss",({payload:m})=>{
@@ -4370,15 +4421,19 @@ function island(){
   listen("ui_surface_close",({payload:m})=>{islandSurfaceStore?.close(m);});
   listen("ui_surface_escape",()=>{dismissOutput();islandSurfaceStore?.handleEscapeStop();});
   listen("cancel",event=>{
-    resetEscape();cancelledGeneration=++generation;clearOutput();clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
-    listeningPaused=continuous(prefs());pausedByIdleSilence=false;liveConfirmationNote=false;
-    if(busy&&!live)cancellingTask=true;
-    live?.close();
-    recording?.cancel();
-    panel("clear");edit(false);
-    if(typeof event?.payload==="string"&&event.payload.startsWith("已停止：")){bumpAnswerRevision();say("已停止",event.payload.slice(4),"failure_visible");}
-    else if(!view){say("已停止","已执行的操作不会撤销，请核对结果");}
-    else view.render();
+    try{
+      resetEscape();cancelledGeneration=++generation;clearOutput();clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
+      listeningPaused=continuous(prefs());pausedByIdleSilence=false;liveConfirmationNote=false;
+      if(busy&&!live)cancellingTask=true;
+      live?.close();
+      recording?.cancel();
+      panel("clear");edit(false);
+      if(typeof event?.payload==="string"&&event.payload.startsWith("已停止：")){bumpAnswerRevision();say("已停止",event.payload.slice(4),"failure_visible");}
+      else if(!view){say("已停止","已执行的操作不会撤销，请核对结果");}
+      else view.render();
+    }finally{
+      syncTaskTokenLimitBusy();
+    }
   });
   addEventListener("storage",e=>{
     if(e.key!==prefKey())return;
@@ -4399,12 +4454,18 @@ function island(){
     if(before.voiceShortcut!==after.voiceShortcut||before.taskShortcut!==after.taskShortcut)view?.render();
     const beforeOpts=sessionOptions(before), afterOpts=sessionOptions(after);
     if(e.newValue&&JSON.stringify(beforeOpts)===JSON.stringify(afterOpts))return;
-    const {taskTokenLimit:_bLimit,...beforeOther}=beforeOpts;
-    const {taskTokenLimit:_aLimit,...afterOther}=afterOpts;
-    const onlyTokenLimitChanged=beforeOpts.taskTokenLimit!==afterOpts.taskTokenLimit
+    const {taskTokenLimit:_bLimit,taskTokenLimitExplicit:_bExplicit,...beforeOther}=beforeOpts;
+    const {taskTokenLimit:_aLimit,taskTokenLimitExplicit:_aExplicit,...afterOther}=afterOpts;
+    const onlyTokenLimitChanged=(beforeOpts.taskTokenLimit!==afterOpts.taskTokenLimit
+      ||beforeOpts.taskTokenLimitExplicit!==afterOpts.taskTokenLimitExplicit)
       &&JSON.stringify(beforeOther)===JSON.stringify(afterOther);
-    if(onlyTokenLimitChanged&&isTaskTokenLimitBusy()){
-      pendingTaskTokenLimitRestart=true;
+    if(onlyTokenLimitChanged){
+      if(isTaskTokenLimitBusy()){
+        pendingTaskTokenLimitRestart=true;
+        return;
+      }
+      pendingTaskTokenLimitRestart=false;
+      if(!busy){if(editing)edit(false);ready();}
       return;
     }
     pendingTaskTokenLimitRestart=false;
@@ -4446,8 +4507,8 @@ function island(){
     // getUserMedia cannot be aborted. Release the controls now and discard
     // late permission results without touching a newer recording.
     const take={cancel(){
-      if(take.recorder?.state==="recording")take.recorder.stop();
-      release();
+      try{if(take.recorder?.state==="recording")take.recorder.stop();}
+      finally{release();}
     }};
     recording=take;publishActivity();
     function release(){
@@ -4538,6 +4599,7 @@ invoke("official_build").then(value=>{
   if(!official)Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"});
   if($("settings"))settings();else island();
 },()=>{
+  try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
   // Without the edition we cannot safely select a preference store.
   if($("settings"))$("settings").textContent="无法识别应用版本，已暂停操作。请重启 StarDive。";
   else ($("caption").querySelector?.("strong")||$("caption").firstElementChild).textContent="无法识别应用版本，已暂停操作";

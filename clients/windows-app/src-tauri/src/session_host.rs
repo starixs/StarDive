@@ -3088,16 +3088,19 @@ fn normalized_task_token_limit(raw: Option<&Value>) -> Option<u64> {
     if value.is_null() {
         return None;
     }
-    let parsed = value.as_u64().unwrap_or(0);
-    Some(if ALLOWED_TASK_TOKEN_LIMITS.contains(&parsed) {
-        parsed
-    } else {
-        0
-    })
+    let parsed = value.as_u64()?;
+    ALLOWED_TASK_TOKEN_LIMITS.contains(&parsed).then_some(parsed)
 }
 
 fn populate_task_token_limit_env(fp: &mut BrainFingerprint, req: &Value) {
-    if let Some(limit) = normalized_task_token_limit(req.get("taskTokenLimit")) {
+    let Some(limit) = normalized_task_token_limit(req.get("taskTokenLimit")) else {
+        return;
+    };
+    // Leave FREEFALL_LIVE_MAX_TOKENS unset for the untouched Unlimited (0) default
+    // so user config.toml `live_max_tokens` is preserved (macOS AppState.swift parity);
+    // export "0" only when the user explicitly chose Unlimited in Settings.
+    let explicit = req["taskTokenLimitExplicit"].as_bool().unwrap_or(false);
+    if limit > 0 || explicit {
         fp.extra_env
             .insert("FREEFALL_LIVE_MAX_TOKENS".into(), limit.to_string());
     }
@@ -6532,10 +6535,12 @@ mod tests {
         assert_eq!(normalized_task_token_limit(Some(&json!(1_000_000))), Some(1_000_000));
         assert_eq!(normalized_task_token_limit(Some(&json!(2_000_000))), Some(2_000_000));
         assert_eq!(normalized_task_token_limit(Some(&json!(5_000_000))), Some(5_000_000));
-        assert_eq!(normalized_task_token_limit(Some(&json!(-99))), Some(0));
-        assert_eq!(normalized_task_token_limit(Some(&json!(250_000))), Some(0));
-        assert_eq!(normalized_task_token_limit(Some(&json!("1000000"))), Some(0));
+        assert_eq!(normalized_task_token_limit(Some(&json!(-99))), None);
+        assert_eq!(normalized_task_token_limit(Some(&json!(250_000))), None);
+        assert_eq!(normalized_task_token_limit(Some(&json!("1000000"))), None);
 
+        // Untouched default (omitted or taskTokenLimit: 0 without explicit flag) must NOT
+        // export FREEFALL_LIVE_MAX_TOKENS=0 so user config.toml is preserved.
         let mut fp_live_default = BrainFingerprint::new(RAIXIS_SEED, true);
         populate_turn_mic_env(
             &mut fp_live_default,
@@ -6543,20 +6548,21 @@ mod tests {
         )
         .unwrap();
         populate_task_token_limit_env(&mut fp_live_default, &json!({"taskTokenLimit": 0}));
-        assert_eq!(
-            fp_live_default
-                .extra_env
-                .get("FREEFALL_LIVE_MAX_TOKENS")
-                .map(String::as_str),
-            Some("0")
+        assert_eq!(fp_live_default.extra_env.get("FREEFALL_LIVE_MAX_TOKENS"), None);
+
+        let mut fp_invalid = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(
+            &mut fp_invalid,
+            &json!({"taskTokenLimit": -99, "taskTokenLimitExplicit": true}),
         );
+        assert_eq!(fp_invalid.extra_env.get("FREEFALL_LIVE_MAX_TOKENS"), None);
 
         // Matching typed task reuses the warm live Brain.
         let mut fp_task_default = BrainFingerprint::new(RAIXIS_SEED, true);
-        populate_task_token_limit_env(&mut fp_task_default, &json!({"taskTokenLimit": 0}));
+        populate_task_token_limit_env(&mut fp_task_default, &json!({}));
         assert!(fp_live_default.can_serve(&fp_task_default));
 
-        // Changing the configured limit invalidates the Brain fingerprint so the resident
+        // Setting a finite budget invalidates the Brain fingerprint so the resident
         // Python Brain restarts cleanly with the updated FREEFALL_LIVE_MAX_TOKENS value.
         let mut fp_task_capped = BrainFingerprint::new(RAIXIS_SEED, true);
         populate_task_token_limit_env(&mut fp_task_capped, &json!({"taskTokenLimit": 2_000_000}));
@@ -6568,6 +6574,22 @@ mod tests {
             Some("2000000")
         );
         assert!(!fp_live_default.can_serve(&fp_task_capped));
+
+        // Explicitly choosing Unlimited (0) in UI exports "0" and restarts away from a finite cap.
+        let mut fp_task_explicit_zero = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(
+            &mut fp_task_explicit_zero,
+            &json!({"taskTokenLimit": 0, "taskTokenLimitExplicit": true}),
+        );
+        assert_eq!(
+            fp_task_explicit_zero
+                .extra_env
+                .get("FREEFALL_LIVE_MAX_TOKENS")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert!(!fp_task_capped.can_serve(&fp_task_explicit_zero));
+        assert!(!fp_live_default.can_serve(&fp_task_explicit_zero));
     }
 
     #[test]

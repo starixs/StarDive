@@ -491,3 +491,212 @@ assert.equal(lastSignal, "error");
 """
     res = subprocess.run([node, "-e", script], capture_output=True, text=True, encoding="utf-8", check=False)
     assert res.returncode == 0, f"Node parity assertions failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+
+
+def test_windows_task_token_limit_lifecycle_live_defer_config_preservation_and_busy_recovery():
+    """#884 parity: defer during active Live without panel('stop'), preserve config.toml on default, never stick busy."""
+    app_js = _read(UI_DIR / "app.js")
+    session_host_rs = _read(TAURI_SRC / "session_host.rs")
+
+    # 1) Never kill active Live listening via panel("stop") when taskTokenLimit changes or flushes.
+    sync_fn = app_js.split("function syncTaskTokenLimitBusy(){", 1)[1].split("function publishActivity(){", 1)[0]
+    assert 'panel("stop")' not in sync_fn, "syncTaskTokenLimitBusy must never kill Live via panel('stop')"
+    busy_fn = app_js.split("function isTaskTokenLimitBusy(){", 1)[1].split("function syncTaskTokenLimitBusy(){", 1)[0]
+    assert "live&&!live.closing" in busy_fn, "isTaskTokenLimitBusy must cover any open continuous Live session"
+    assert "onlyTokenLimitChanged" in app_js
+    assert "taskTokenLimitExplicit" in app_js
+    assert "reconcileTaskTokenLimitBusy" in app_js
+
+    # 2) Rust session_host must NOT unconditionally export FREEFALL_LIVE_MAX_TOKENS=0 overriding user config.toml.
+    fn_block = session_host_rs.split("fn populate_task_token_limit_env", 1)[1].split("fn populate_turn_mic_env", 1)[0]
+    assert "taskTokenLimitExplicit" in fn_block
+    assert "limit > 0 || explicit" in fn_block
+    norm_block = session_host_rs.split("fn normalized_task_token_limit", 1)[1].split(
+        "fn populate_task_token_limit_env", 1
+    )[0]
+    assert ".unwrap_or(0)" not in norm_block, "invalid taskTokenLimit must return None instead of coercing to 0"
+
+    # 3) Real JS execution check (uses Node when installed, or macOS JavaScriptCore as local fallback).
+    node = shutil.which("node")
+    jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+    if node is None and not Path(jsc).is_file():
+        pytest.skip("neither node nor jsc available")
+
+    js_probe = f"""
+const src = {json.dumps(app_js)};
+const storageMap = new Map();
+const listeners = new Map();
+const tauriListeners = new Map();
+const panelCalls = [];
+const requestCalls = [];
+const invokeResponses = {{}};
+const els = {{}};
+const mkEl = (id) => ({{
+  id, hidden: false, disabled: false, value: "", textContent: "", innerHTML: "", title: "",
+  dataset: {{}}, style: {{ setProperty(){{}} }},
+  classList: {{ toggle(){{}}, add(){{}}, remove(){{}}, contains(){{ return false; }} }},
+  setAttribute(){{}}, addEventListener(){{}}, focus(){{}}, blur(){{}}, setCustomValidity(){{}}, reportValidity(){{}},
+  closest(){{ return els.pill || (els.pill = mkEl("pill")); }},
+  querySelector(){{ return els[id + "_child"] || (els[id + "_child"] = mkEl(id + "_child")); }},
+  querySelectorAll(){{ return []; }},
+  replaceChildren(){{}},
+  getClientRects(){{ return []; }},
+  firstElementChild: {{ textContent: "", append(){{}} }},
+  lastElementChild: {{ textContent: "" }},
+}});
+for (const id of ["caption","prompt","editor","destination","keyboard","mic","more","stop","voiceSignal","surfaceSlot","pill"]) {{
+  els[id] = mkEl(id);
+}}
+const assertEq = (a, b, msg) => {{
+  if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error((msg || "assertEq") + ": " + JSON.stringify(a) + " !== " + JSON.stringify(b));
+}};
+const localStorage = {{
+  getItem: (k) => storageMap.has(k) ? storageMap.get(k) : null,
+  setItem: (k, v) => storageMap.set(k, String(v)),
+  removeItem: (k) => storageMap.delete(k),
+}};
+const addEventListener = (name, fn) => {{
+  if (!listeners.has(name)) listeners.set(name, []);
+  listeners.get(name).push(fn);
+}};
+const dispatch = (name, ev) => {{
+  for (const fn of (listeners.get(name) || [])) fn(ev);
+}};
+let resolveLiveReq = null;
+let rejectLiveReq = null;
+const __TAURI__ = {{
+  core: {{
+    invoke: (name, args = {{}}) => {{
+      if (name === "official_build") return Promise.resolve(true);
+      if (name === "panel") {{ panelCalls.push(args.action); return Promise.resolve(); }}
+      if (name === "request") {{
+        requestCalls.push(args.req);
+        if (args.req.op === "live") {{
+          return new Promise((res, rej) => {{ resolveLiveReq = res; rejectLiveReq = rej; }});
+        }}
+        if (invokeResponses.requestFail) return Promise.reject(new Error("host disconnected"));
+        return Promise.resolve({{ text: "ok", completed: true }});
+      }}
+      if (name === "native_mic_start") return Promise.resolve({{ ok: true, mode: "wasapi", deviceId: "mic-1" }});
+      if (name === "native_mic_stop") return Promise.resolve();
+      if (name === "native_mic_gate") return Promise.resolve();
+      if (name === "answer_available") return Promise.resolve(true);
+      if (name === "island_activity") return Promise.resolve(false);
+      return Promise.resolve();
+    }},
+  }},
+  event: {{
+    listen: (name, fn) => {{
+      tauriListeners.set(name, fn);
+      return Promise.resolve(() => {{ tauriListeners.delete(name); }});
+    }},
+  }},
+}};
+const document = {{
+  hidden: false,
+  body: mkEl("body"),
+  getElementById: (id) => (id === "settings" ? null : (els[id] || (els[id] = mkEl(id)))),
+  querySelector: () => null,
+  createElement: (tag) => mkEl(tag),
+}};
+const window = {{
+  __TAURI__, localStorage, addEventListener, document,
+  speechSynthesis: {{ getVoices: () => [], cancel(){{}} }},
+  crypto: {{
+    randomUUID: () => "uuid-1",
+    subtle: {{ digest: () => Promise.resolve(new Uint8Array([1, 2, 3, 4]).buffer) }},
+  }},
+  TextEncoder: class {{ encode(s) {{ return new Uint8Array([...String(s)].map((c) => c.charCodeAt(0))); }} }},
+  AudioContext: class {{ constructor(){{ this.state = "running"; }} resume(){{ return Promise.resolve(); }} close(){{ this.state = "closed"; }} }},
+  performance: {{ now: () => 0 }},
+  navigator: {{ mediaDevices: {{}} }},
+  requestAnimationFrame: () => 0,
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  setInterval: () => 1,
+  clearInterval: () => {{}},
+  createIslandView: () => ({{ render(){{}}, status(){{}}, wake(){{}}, hideMenu(){{}}, volume(){{}}, markDone(){{}}, completed(){{}}, expand(){{}}, dismiss(){{}} }}),
+}};
+Object.assign(globalThis, window, {{ window, globalThis }});
+const fn = new Function(src + "\\nreturn {{ prefs, sessionOptions, save }};");
+const api = fn();
+Promise.resolve().then(async () => {{
+  await new Promise((r) => {{
+    let n = 0;
+    const drain = () => (++n < 8 ? Promise.resolve().then(drain) : r());
+    drain();
+  }});
+
+  // A) Untouched default omits taskTokenLimit so config.toml is preserved.
+  const defP = api.prefs(JSON.stringify({{ mode: "drive" }}));
+  assertEq(defP.taskTokenLimit, 0, "default limit");
+  assertEq(defP.taskTokenLimitExplicit, false, "default not explicit");
+  const defOpts = api.sessionOptions(defP, "task");
+  assertEq("taskTokenLimit" in defOpts, false, "default must omit taskTokenLimit");
+  assertEq("taskTokenLimitExplicit" in defOpts, false, "default must omit taskTokenLimitExplicit");
+
+  // Finite preset exports numeric limit; explicit Unlimited (0) exports limit=0 + explicit=true.
+  const cappedOpts = api.sessionOptions({{ ...defP, taskTokenLimit: 2000000, taskTokenLimitExplicit: true }}, "task");
+  assertEq(cappedOpts.taskTokenLimit, 2000000, "finite limit exported");
+  const explicitZeroOpts = api.sessionOptions({{ ...defP, taskTokenLimit: 0, taskTokenLimitExplicit: true }}, "task");
+  assertEq(explicitZeroOpts.taskTokenLimit, 0, "explicit 0 exported");
+  assertEq(explicitZeroOpts.taskTokenLimitExplicit, true, "explicit 0 flag exported");
+
+  // B) Start continuous Live listening (connected & idle): busy key must be "1" and changing ONLY taskTokenLimit must NEVER call panel("stop").
+  const liveInvoke = tauriListeners.get("island-invoke");
+  assertEq(typeof liveInvoke, "function", "island-invoke registered");
+  const liveRun = liveInvoke();
+  await new Promise((r) => {{
+    let n = 0;
+    const drain = () => (++n < 16 ? Promise.resolve().then(drain) : r());
+    drain();
+  }});
+  const liveRecv = tauriListeners.get("live");
+  assertEq(typeof liveRecv, "function", "live listener registered");
+  liveRecv({{ payload: {{ stream: "uuid-1", kind: "state", on: true }} }});
+  assertEq(localStorage.getItem("task-token-limit-busy"), "1", "active idle live must set busy=1");
+
+  const beforeStr = JSON.stringify({{ ...defP, taskTokenLimit: 0, taskTokenLimitExplicit: false }});
+  const afterStr = JSON.stringify({{ ...defP, taskTokenLimit: 2000000, taskTokenLimitExplicit: true }});
+  localStorage.setItem("prefs", afterStr);
+  panelCalls.length = 0;
+  dispatch("storage", {{ key: "prefs", oldValue: beforeStr, newValue: afterStr }});
+  assertEq(panelCalls.includes("stop"), false, "changing taskTokenLimit during active Live must NEVER call panel('stop')");
+
+  // Muted-but-open Live session must ALSO keep busy="1" and defer without panel("stop").
+  liveRecv({{ payload: {{ stream: "uuid-1", kind: "audio_paused", paused: true, taskActive: false }} }});
+  assertEq(localStorage.getItem("task-token-limit-busy"), "1", "muted open live must keep busy=1");
+  const after5mStr = JSON.stringify({{ ...defP, taskTokenLimit: 5000000, taskTokenLimitExplicit: true }});
+  localStorage.setItem("prefs", after5mStr);
+  dispatch("storage", {{ key: "prefs", oldValue: afterStr, newValue: after5mStr }});
+  assertEq(panelCalls.includes("stop"), false, "changing taskTokenLimit during muted Live must NEVER call panel('stop')");
+
+  // C) Even if the Live IPC request rejects (host crash/disconnect), task-token-limit-busy must reset to "0" without calling panel("stop").
+  rejectLiveReq(new Error("host crashed"));
+  await liveRun;
+  assertEq(localStorage.getItem("task-token-limit-busy"), "0", "busy must reset to 0 after live crash/rejection");
+  assertEq(panelCalls.includes("stop"), false, "deferred flush after Live ends must NEVER call panel('stop')");
+
+  // D) Pending confirmation sets busy="1", and cancel resets it cleanly to "0".
+  const confirmReq = tauriListeners.get("confirm_request");
+  confirmReq({{ payload: {{ confirmId: "cf-1", summary: "删除文件", remainingMs: 30000, expiresAtMs: Date.now() + 30000 }} }});
+  assertEq(localStorage.getItem("task-token-limit-busy"), "1", "pending confirm must set busy=1");
+  tauriListeners.get("cancel")({{ payload: null }});
+  assertEq(localStorage.getItem("task-token-limit-busy"), "0", "cancel must clear busy back to 0");
+  if (typeof print === "function") print("JS_OK");
+}}).catch((err) => {{
+  const detail = (err && (err.message || String(err))) + "\\n" + (err && err.stack || "");
+  if (typeof print === "function") print("JS_FAIL: " + detail);
+  else console.error("JS_FAIL:", detail);
+  if (typeof process !== "undefined") process.exit(1);
+  throw err;
+}});
+"""
+    if node is not None:
+        res = subprocess.run([node, "-e", js_probe], capture_output=True, text=True, encoding="utf-8", check=False)
+        assert res.returncode == 0, f"Node lifecycle assertions failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+    else:
+        res = subprocess.run([jsc, "-e", js_probe], capture_output=True, text=True, encoding="utf-8", check=False)
+        assert res.returncode == 0 and "JS_OK" in res.stdout and "JS_FAIL:" not in res.stdout, (
+            f"JSC lifecycle assertions failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+        )

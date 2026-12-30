@@ -88,6 +88,7 @@ class RaixisProvider(ArkProvider):
         self._session_id = f"sd-{uuid.uuid4().hex[:20]}"
         self._turn = 0
         self._turn_by_request_id: OrderedDict[str, int] = OrderedDict()
+        self._attempt_by_request_id: OrderedDict[str, int] = OrderedDict()
 
     @property
     def key_missing(self) -> bool:
@@ -137,10 +138,16 @@ class RaixisProvider(ArkProvider):
                 self._turn += 1
                 self._turn_by_request_id[request_id] = turn
                 while len(self._turn_by_request_id) > _MAX_TRACKED_REQUEST_IDS:
-                    self._turn_by_request_id.popitem(last=False)
+                    evicted_id, _ = self._turn_by_request_id.popitem(last=False)
+                    self._attempt_by_request_id.pop(evicted_id, None)
+            if request_id in self._attempt_by_request_id:
+                base_attempt = max(retry_attempt, self._attempt_by_request_id[request_id] + 1)
+                self._attempt_by_request_id.move_to_end(request_id)
+            else:
+                base_attempt = retry_attempt
         else:
             request_id = uuid.uuid4().hex
-            retry_attempt = 0
+            base_attempt = 0
             turn = self._turn
             self._turn += 1
         payload: dict[str, Any] = {
@@ -163,6 +170,12 @@ class RaixisProvider(ArkProvider):
             # last command, so check any final text before the brain flushes it.
             buffered: list[str] | None = [] if transcript or json_object else None
             yielded = False
+            wire_attempt = base_attempt + attempt
+            if ctx is not None:
+                self._attempt_by_request_id[request_id] = wire_attempt
+                self._attempt_by_request_id.move_to_end(request_id)
+                while len(self._attempt_by_request_id) > _MAX_TRACKED_REQUEST_IDS:
+                    self._attempt_by_request_id.popitem(last=False)
             headers = {
                 **raixis_auth.client_headers(),
                 "Authorization": f"Bearer {token}",
@@ -170,7 +183,7 @@ class RaixisProvider(ArkProvider):
                 "X-SeedDive-Turn": str(turn),
                 "X-SeedDive-Request-Id": request_id,
                 "Idempotency-Key": request_id,
-                "X-SeedDive-Attempt": str(retry_attempt),
+                "X-SeedDive-Attempt": str(wire_attempt),
             }
             stream = self._stream_responses_once(
                 headers=headers,

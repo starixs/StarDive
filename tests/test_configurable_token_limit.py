@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time as real_time
 from io import BytesIO
+from types import SimpleNamespace
 
+import pytest
 from PIL import Image, ImageDraw
 
 import brain_host
 from freefall.config import (
+    LIVE_DEFAULT_CHECKPOINT_SECONDS,
+    LIVE_DEFAULT_CHECKPOINT_TOKENS,
     LIVE_DEFAULT_MAX_SECONDS,
     LIVE_DEFAULT_MAX_STEPS,
     LIVE_DEFAULT_MAX_TOKENS,
     Config,
     load_config,
 )
+import freefall.live.qwen_direct as qwen_direct_mod
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER, Session
 from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
@@ -38,11 +44,19 @@ class _TokenStepAdapter(ModelSessionAdapter):
     model = "qwen3.8-omni-flash-realtime"
     name = "stub:token_budget"
 
-    def __init__(self, replies: list[str], *, input_tokens: int = 1000, output_tokens: int = 50) -> None:
+    def __init__(
+        self,
+        replies: list[str],
+        *,
+        input_tokens: int = 1000,
+        output_tokens: int = 50,
+        on_step=None,
+    ) -> None:
         super().__init__()
         self._replies = list(replies)
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
+        self._on_step = on_step
         self.calls = 0
 
     async def open(self, system_prompt: str) -> None:
@@ -50,6 +64,8 @@ class _TokenStepAdapter(ModelSessionAdapter):
 
     async def stream_turn(self, *, context, frame, user_text, audio_pcm=None, audio_wav=None, cancel_event=None):
         self.calls += 1
+        if self._on_step is not None:
+            self._on_step(self.calls)
         txt = self._replies.pop(0) if self._replies else "done 完成\n"
         self.last_telemetry = TurnTelemetry(
             model=self.model,
@@ -115,9 +131,13 @@ def test_default_config_is_unlimited_with_no_fixed_step_time_or_token_cap():
     assert LIVE_DEFAULT_MAX_TOKENS == 0
     assert LIVE_DEFAULT_MAX_STEPS == 0
     assert LIVE_DEFAULT_MAX_SECONDS == 0.0
+    assert LIVE_DEFAULT_CHECKPOINT_TOKENS == 0
+    assert LIVE_DEFAULT_CHECKPOINT_SECONDS == 0.0
     assert cfg.live_max_tokens == 0
     assert cfg.live_max_steps == 0
     assert cfg.live_max_seconds == 0.0
+    assert cfg.live_checkpoint_tokens == 0
+    assert cfg.live_checkpoint_seconds == 0.0
 
 
 def test_cwd_untrusted_config_cannot_override_live_token_or_step_limits(tmp_path, monkeypatch, capsys):
@@ -348,14 +368,121 @@ def test_unlimited_mode_pauses_at_soft_checkpoint_and_can_resume(monkeypatch):
     asyncio.run(run())
 
 
+def test_default_unlimited_does_not_pause_at_1m_tokens(monkeypatch):
+    """Default Unlimited mode (live_max_tokens=0) must never pause at 1M tokens."""
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        ws = _SteppingWS(_distinct_jpeg)
+        s = _make_session(ws, Config(stt="off", live_max_tokens=0))
+        replies = [f"note 进展 {i + 1}\nclick {80 + (i % 8) * 50} 150\n" for i in range(4)]
+        replies.append("done 超过百万Token无暂停完成\n")
+        # 5 * 400,000 = 2,000,000 tokens (> 1M) must complete seamlessly with default checkpoint=0.
+        adapter = _TokenStepAdapter(replies, input_tokens=399_000, output_tokens=1_000)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, milestone_interval=0)
+        assert agent.checkpoint_tokens == 0
+        assert agent.checkpoint_seconds == 0.0
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "无限制长程大上下文任务", text_input=True)
+            assert len(ws.commands) == 4
+            assert agent._checkpoint_paused is False
+            assert agent.stats["checkpoint_pauses"] == 0
+            say_texts = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
+            assert any("超过百万Token无暂停完成" in t for t in say_texts)
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("preset_tokens", [0, 1_000_000, 2_000_000, 5_000_000])
+def test_default_presets_do_not_trigger_900s_time_pause(monkeypatch, preset_tokens):
+    """No preset (0 / 1M / 2M / 5M) may trigger an unadvertised 15-minute (900s) pause by default."""
+    brain_host.as_brain_host(monkeypatch, "macos")
+    clock = {"now": 1000.0}
+    fake_time = SimpleNamespace(
+        monotonic=lambda: clock["now"],
+        time=real_time.time,
+        sleep=real_time.sleep,
+        perf_counter=real_time.perf_counter,
+    )
+    monkeypatch.setattr(qwen_direct_mod, "time", fake_time)
+
+    def _advance_step(_call_idx: int) -> None:
+        clock["now"] += 350.0
+
+    async def run():
+        ws = _SteppingWS(_distinct_jpeg)
+        s = _make_session(ws, Config(stt="off", live_max_tokens=preset_tokens))
+        replies = [f"note 进展 {i + 1}\nclick {80 + (i % 8) * 50} 150\n" for i in range(4)]
+        replies.append("done 跨越十五分钟无暂停完成\n")
+        adapter = _TokenStepAdapter(replies, input_tokens=2_000, output_tokens=100, on_step=_advance_step)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, milestone_interval=0)
+        assert agent.checkpoint_seconds == 0.0
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "长耗时整理任务", text_input=True)
+            assert len(ws.commands) == 4
+            assert agent._checkpoint_paused is False
+            assert agent.stats["checkpoint_pauses"] == 0
+            say_texts = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
+            assert any("跨越十五分钟无暂停完成" in t for t in say_texts)
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_explicit_checkpoint_seconds_pauses_and_resumes(monkeypatch):
+    """Explicit positive live_checkpoint_seconds still pauses when max_turn_seconds == 0 and resumes cleanly."""
+    brain_host.as_brain_host(monkeypatch, "macos")
+    clock = {"now": 1000.0}
+    fake_time = SimpleNamespace(
+        monotonic=lambda: clock["now"],
+        time=real_time.time,
+        sleep=real_time.sleep,
+        perf_counter=real_time.perf_counter,
+    )
+    monkeypatch.setattr(qwen_direct_mod, "time", fake_time)
+
+    def _advance_step(_call_idx: int) -> None:
+        clock["now"] += 35.0
+
+    async def run():
+        ws = _SteppingWS(_distinct_jpeg)
+        s = _make_session(ws, Config(stt="off", live_max_seconds=0.0, live_checkpoint_seconds=60.0))
+        replies = [f"note 进展 {i + 1}\nclick {80 + (i % 8) * 50} 150\n" for i in range(3)]
+        replies.append("done 时间检查点续跑完成\n")
+        adapter = _TokenStepAdapter(replies, input_tokens=2_000, output_tokens=100, on_step=_advance_step)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, milestone_interval=0)
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "显式时间分段检查点测试", text_input=True)
+            assert len(ws.commands) == 2
+            assert agent._checkpoint_paused is True
+            assert agent.stats["checkpoint_pauses"] == 1
+            say_msgs = [m["data"] for m in ws.messages if m.get("type") == "say"]
+            assert any(m.get("options") == ["继续"] for m in say_msgs)
+            await agent._run_utterance(None, "继续", text_input=True)
+            assert len(ws.commands) == 3
+            all_says = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
+            assert any("时间检查点续跑完成" in t for t in all_says)
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_cwd_untrusted_config_cannot_override_checkpoint_limits(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "stardive.toml").write_text(
-        "live_checkpoint_tokens = 0\nlive_checkpoint_seconds = 0\n",
+        "live_checkpoint_tokens = 12345\nlive_checkpoint_seconds = 60\n",
         encoding="utf-8",
     )
     cfg = load_config()
-    assert cfg.live_checkpoint_tokens == 1_000_000
-    assert cfg.live_checkpoint_seconds == 900.0
+    assert cfg.live_checkpoint_tokens == 0
+    assert cfg.live_checkpoint_seconds == 0.0
     err = capsys.readouterr().err
     assert "live_checkpoint_tokens" in err
+    assert "live_checkpoint_seconds" in err
