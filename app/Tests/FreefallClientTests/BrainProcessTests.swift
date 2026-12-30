@@ -384,6 +384,119 @@ import Testing
         #expect(!p.isRunning, "an orphaned brain would keep stale keys and block the port")
         b.stop()
     }
+
+    @Test func raixisSessionSyncServerAuthenticatesPeerPIDTokenAndAccount() throws {
+        final class SyncBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: String? = "aW5pdGlhbA=="
+            func get() -> String? { lock.withLock { value } }
+            func set(_ v: String?) { lock.withLock { value = v } }
+        }
+        let box = SyncBox()
+        let handlers = BrainProcess.RaixisSessionSyncHandlers(
+            account: "RAIXIS_SESSION",
+            load: { box.get() },
+            save: { box.set($0); return true },
+            delete: { box.set(nil); return true }
+        )
+        let server = try BrainProcess.RaixisSessionSyncServer(handlers: handlers)
+        defer { server.stop() }
+
+        // Private 0700 directory and 0600 socket permissions.
+        let sockURL = URL(fileURLWithPath: server.socketPath)
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: sockURL.deletingLastPathComponent().path)
+        let sockAttrs = try FileManager.default.attributesOfItem(atPath: server.socketPath)
+        #expect((dirAttrs[.posixPermissions] as? Int) == 0o700)
+        #expect((sockAttrs[.posixPermissions] as? Int) == 0o600)
+
+        func sendRPC(_ payload: [String: Any]) -> [String: Any]? {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = Array(server.socketPath.utf8CString)
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: bytes.count) { dst in
+                    for i in 0..<bytes.count { dst[i] = bytes[i] }
+                }
+            }
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard rc == 0 else { return nil }
+            guard var data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+            data.append(0x0A)
+            _ = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
+            var resp = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n <= 0 { break }
+                resp.append(buf, count: n)
+                if resp.contains(0x0A) { break }
+            }
+            return (try? JSONSerialization.jsonObject(with: resp)) as? [String: Any]
+        }
+
+        // 1. Before authorizedPID matches our PID -> rejected fail-closed.
+        server.authorizedPID = getpid() + 99999
+        let wrongPID = sendRPC(["op": "load", "token": server.token, "account": "RAIXIS_SESSION"])
+        #expect(wrongPID == nil || (wrongPID?["ok"] as? Bool) == false)
+
+        // 2. Authorize current PID; wrong token -> rejected.
+        server.authorizedPID = getpid()
+        let badToken = sendRPC(["op": "load", "token": "wrong", "account": "RAIXIS_SESSION"])
+        #expect((badToken?["ok"] as? Bool) == false)
+
+        // 3. Disallowed or missing account -> rejected.
+        let badAccount = sendRPC(["op": "load", "token": server.token, "account": "OPENAI_API_KEY"])
+        #expect((badAccount?["ok"] as? Bool) == false)
+        let missingAccount = sendRPC(["op": "load", "token": server.token])
+        #expect((missingAccount?["ok"] as? Bool) == false)
+
+        // 3b. Malformed session save -> rejected without mutating stored value.
+        let badSession = sendRPC(["op": "save", "token": server.token, "account": "RAIXIS_SESSION", "raixis_session": "not-base64!!!"])
+        #expect((badSession?["ok"] as? Bool) == false)
+        #expect(box.get() == "aW5pdGlhbA==")
+
+        // 3c. Oversized payload (> 68 KiB) -> rejected.
+        let huge = sendRPC([
+            "op": "save",
+            "token": server.token,
+            "account": "RAIXIS_SESSION",
+            "raixis_session": String(repeating: "A", count: 72 * 1024),
+        ])
+        #expect(huge == nil || (huge?["ok"] as? Bool) == false)
+        #expect(box.get() == "aW5pdGlhbA==")
+
+        // 4. Authorized load -> returns current session.
+        let loaded = sendRPC(["op": "load", "token": server.token, "account": "RAIXIS_SESSION"])
+        #expect((loaded?["ok"] as? Bool) == true)
+        #expect(loaded?["raixis_session"] as? String == "aW5pdGlhbA==")
+
+        // 5. Authorized save -> persists rotated session.
+        let rotated = Data(#"{"access_token":"a2","refresh_token":"r2","expires_at":9999999999}"#.utf8).base64EncodedString()
+        let saved = sendRPC(["op": "save", "token": server.token, "account": "RAIXIS_SESSION", "raixis_session": rotated])
+        #expect((saved?["ok"] as? Bool) == true)
+        #expect(box.get() == rotated)
+
+        // 6. Authorized clear -> removes session.
+        let cleared = sendRPC(["op": "clear", "token": server.token, "account": "RAIXIS_SESSION"])
+        #expect((cleared?["ok"] as? Bool) == true)
+        #expect(box.get() == nil)
+
+        // 7. Stop removes socket and private temp dir cleanly.
+        let dirPath = sockURL.deletingLastPathComponent().path
+        server.stop()
+        #expect(!FileManager.default.fileExists(atPath: server.socketPath))
+        #expect(!FileManager.default.fileExists(atPath: dirPath))
+    }
 }
 
 /// Real Keychain round trip on a throwaway service. Opt in with

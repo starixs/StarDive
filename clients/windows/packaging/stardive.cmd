@@ -30,6 +30,7 @@ set "ERRORLEVEL="
 rem The owner token of the brain this launcher starts (below). One left in
 rem the environment from elsewhere would make the client refuse every brain.
 set "FREEFALL_OWNER_TOKEN="
+set "FREEFALL_OWNER_TOKEN_FILE="
 set "FREEFALL_OWNER_BRAIN="
 if not exist "%CLIENT%" goto no_client
 "%CLIENT%" --fake >nul 2>&1
@@ -45,18 +46,17 @@ set "MISSING=%HERE%stardive-brain.cmd"
 if not exist "%MISSING%" goto missing
 set "MISSING=%HERE%brain\python\python.exe"
 if not exist "%MISSING%" goto missing
-rem A fresh 32-byte owner token for the brain started here. The brain reads
-rem it once (FREEFALL_OWNER_TOKEN) and every client run below proves it holds
-rem the same token and checks the brain's answer before anything is sent, so
-rem a program that only holds the port gets nothing (same handshake as the
-rem Mac app). The check below waits for that proof, not for any reply.
-for /f "delims=" %%t in ('call "%MISSING%" -I -B -c "import secrets; print(secrets.token_hex(32))"') do set "FREEFALL_OWNER_TOKEN=%%t"
-if not defined FREEFALL_OWNER_TOKEN goto no_token
+rem A fresh 32-byte owner token for the brain started here. The helper passes
+rem it to the brain over stdin (FREEFALL_SECRETS_STDIN=1, --only-named-hosted)
+rem and writes it to a private user-only file (FREEFALL_OWNER_TOKEN_FILE) so
+rem FREEFALL_OWNER_TOKEN never enters any process environment or command line.
+rem Every client run below proves it holds the same token and checks the
+rem brain's answer before anything is sent (same handshake as the Mac app).
+set "STARDIVE_BRAIN_CMD=%HERE%stardive-brain.cmd"
+for /f "delims=" %%f in ('call "%MISSING%" -I -B -c "from freefall.server import launch_windows_cmd_brain; print(launch_windows_cmd_brain())"') do set "FREEFALL_OWNER_TOKEN_FILE=%%f"
+if not defined FREEFALL_OWNER_TOKEN_FILE goto no_token
 set "FREEFALL_OWNER_BRAIN=ws://127.0.0.1:8765/v1/session"
 echo Starting the StarDive brain in its own window...
-rem --only-named-hosted: a key in the environment alone never picks a hosted
-rem safety checker or speech-to-text (as the client's own brain start).
-start "StarDive brain" /min "%HERE%stardive-brain.cmd" --only-named-hosted
 for /l %%i in (1,1,60) do (
   timeout /t 1 /nobreak >nul
   "%CLIENT%" --fake >nul 2>&1 && goto ready
@@ -102,6 +102,7 @@ echo Reinstall StarDive to put it back.
 goto stop
 
 :stop
+if defined FREEFALL_OWNER_TOKEN_FILE del /f /q "%FREEFALL_OWNER_TOKEN_FILE%" >nul 2>&1
 pause
 exit /b 1
 

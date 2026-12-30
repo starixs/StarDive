@@ -7,11 +7,16 @@
 //! `session.created`. The token itself never crosses the socket, and a
 //! program that only holds the port cannot answer.
 
-/// The variable the brain reads its token from (and the launcher sets).
+/// The legacy environment variable the launcher used to pass the owner token.
 pub const TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
+/// Private owner-only file holding the launcher's owner token (preferred over
+/// `FREEFALL_OWNER_TOKEN` so secrets stay out of child process environments).
+pub const TOKEN_FILE_ENV: &str = "FREEFALL_OWNER_TOKEN_FILE";
 /// The brain URL the launcher started that brain on: the token only proves
 /// a brain at this address.
 pub const BRAIN_ENV: &str = "FREEFALL_OWNER_BRAIN";
+
+const MAX_TOKEN_FILE_BYTES: u64 = 1024;
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -59,12 +64,57 @@ pub fn matches(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The token the launcher gave this client for `brain`, from the
-/// environment. None when it started no brain, or started it elsewhere.
+/// Read a private launcher owner token file cleanly, failing closed on
+/// symlinks, non-regular files, oversized files, or malformed contents.
+fn read_token_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    if !meta.file_type().is_file() || meta.len() > MAX_TOKEN_FILE_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.len() > MAX_TOKEN_FILE_BYTES {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(MAX_TOKEN_FILE_BYTES + 1).read_to_string(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        return None;
+    }
+    let token = raw.trim().to_string();
+    (token.len() >= 32 && token.is_ascii() && !token.chars().any(char::is_whitespace)).then_some(token)
+}
+
+fn from_parts(brain: &str, url: Option<&str>, token_file: Option<&str>, token_env: Option<&str>) -> Option<String> {
+    if url? != brain {
+        return None;
+    }
+    if let Some(path) = token_file.map(str::trim).filter(|p| !p.is_empty()) {
+        return read_token_file(std::path::Path::new(path));
+    }
+    token_env
+        .map(str::trim)
+        .filter(|t| t.len() >= 32)
+        .map(str::to_string)
+}
+
+/// The token the launcher gave this client for `brain`, from a private token
+/// file (`FREEFALL_OWNER_TOKEN_FILE`) or the environment (`FREEFALL_OWNER_TOKEN`).
+/// None when it started no brain, or started it elsewhere.
 pub fn from_env(brain: &str) -> Option<String> {
-    let token = std::env::var(TOKEN_ENV).ok().filter(|t| t.len() >= 32)?;
-    let url = std::env::var(BRAIN_ENV).ok()?;
-    (url == brain).then_some(token)
+    let url = std::env::var(BRAIN_ENV).ok();
+    let token_file = std::env::var(TOKEN_FILE_ENV).ok();
+    let token_env = std::env::var(TOKEN_ENV).ok();
+    from_parts(brain, url.as_deref(), token_file.as_deref(), token_env.as_deref())
 }
 
 /// What listens at a brain address.
@@ -448,5 +498,64 @@ mod tests {
         });
         assert_eq!(listener(brain_addr, wait), Listener::StarDive);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn from_env_reads_private_token_file_and_fails_closed_when_invalid() {
+        let dir = std::env::temp_dir().join(format!("stardive-owner-file-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("owner.token");
+        let tok = "b".repeat(64);
+        std::fs::write(&good, format!("{tok}\n")).unwrap();
+        let brain = "ws://127.0.0.1:8765/v1/session";
+
+        // Valid token file wins without reading FREEFALL_OWNER_TOKEN.
+        assert_eq!(read_token_file(&good), Some(tok.clone()));
+
+        // Short, whitespace-containing, oversized, missing, or directory paths fail closed.
+        let short = dir.join("short.token");
+        std::fs::write(&short, "too-short\n").unwrap();
+        assert_eq!(read_token_file(&short), None);
+
+        let spaced = dir.join("spaced.token");
+        std::fs::write(&spaced, format!("{} {}\n", "a".repeat(20), "b".repeat(20))).unwrap();
+        assert_eq!(read_token_file(&spaced), None);
+
+        let huge = dir.join("huge.token");
+        std::fs::write(&huge, "x".repeat(4096)).unwrap();
+        assert_eq!(read_token_file(&huge), None);
+
+        assert_eq!(read_token_file(&dir.join("missing.token")), None);
+        assert_eq!(read_token_file(&dir), None);
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.token");
+            std::os::unix::fs::symlink(&good, &link).unwrap();
+            assert_eq!(read_token_file(&link), None);
+        }
+
+        // Test lookup priority: TOKEN_FILE_ENV takes precedence and fails closed even if TOKEN_ENV is set.
+        let fallback = "c".repeat(64);
+        assert_eq!(
+            from_parts(brain, Some(brain), Some(good.to_str().unwrap()), Some(fallback.as_str())),
+            Some(tok)
+        );
+        let missing = dir.join("missing.token");
+        assert_eq!(
+            from_parts(brain, Some(brain), Some(missing.to_str().unwrap()), Some(fallback.as_str())),
+            None
+        );
+        assert_eq!(
+            from_parts(brain, Some(brain), None, Some(fallback.as_str())),
+            Some(fallback)
+        );
+        assert_eq!(
+            from_parts(brain, Some("ws://127.0.0.1:9999/v1/session"), Some(good.to_str().unwrap()), None),
+            None
+        );
+        assert_eq!(TOKEN_FILE_ENV, "FREEFALL_OWNER_TOKEN_FILE");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
