@@ -6,6 +6,7 @@ name: Contract Guard
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   workflow_dispatch:
@@ -15,7 +16,7 @@ permissions:
 
 concurrency:
   group: contract-guard-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUST_TOOLCHAIN: "1.98.1"
@@ -25,6 +26,7 @@ env:
 jobs:
   contract-guard:
     name: contract-guard
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

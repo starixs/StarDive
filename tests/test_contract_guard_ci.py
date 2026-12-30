@@ -157,13 +157,21 @@ def test_non_triggering_paths_pass_without_declarations(guard, tmp_path, files):
         "src/freefall/safety/gate.py",
         "src/freefall/server/dispatch.py",
         "src/freefall/server/action_approval.py",
+        "src/freefall/server/session.py",
+        "src/freefall/server/windows_memory.py",
         "src/freefall/server/__init__.py",
         "src/freefall/live/qwen_direct.py",
         "src/freefall/live/seed_trace.py",
+        "src/freefall/raixis_auth.py",
         "src/freefall/redact.py",
         "src/freefall/secrets_store.py",
         "src/freefall/hotfix.py",
+        "scripts/brain_boot.py",
         "clients/protocol/src/lib.rs",
+        "clients/core/src/disclosure.rs",
+        "clients/windows/src/win/monitor.rs",
+        "clients/brain/gate/src/lib.rs",
+        "clients/brain/lines/src/lib.rs",
     ],
 )
 def test_contracted_surface_without_doc_or_declaration_fails(guard, tmp_path, contracted_file):
@@ -199,6 +207,16 @@ def test_contracted_surface_with_contract_fixture_passes(guard, tmp_path):
         "- Contract-Impact: none -- Renamed local helper in dispatch.py without behavior change.",
         "* Contract-Impact: none - Comment cleanup in safety/gate.py only.",
         "Contract-Impact：none：纯内部变量整理，未改动协议字段和错误码",
+        "Contract-Impact: none — 无协议字段变更，仅调整日志输出格式",
+        "**Contract-Impact**: none — Internal logging refactor only.",
+        "- **Contract-Impact**: none — Internal logging refactor only.",
+        "- **Contract-Impact:** none — Internal logging refactor only.",
+        "**Contract-Impact: none** — Internal logging refactor only.",
+        "`Contract-Impact: none` — Internal logging refactor only.",
+        "- [x] Contract-Impact: none — Internal logging refactor only.",
+        "> Contract-Impact: none — Internal logging refactor only.",
+        "Contract-Impact: none – Internal logging refactor only.",
+        "Summary\r\n\r\nContract-Impact: none — CRLF body internal refactor only.\r\n",
         "Summary\n\n<!-- Contract-Impact: none — TODO -->\n- Contract-Impact: none: Internal refactor with identical wire schema",
     ],
 )
@@ -223,6 +241,13 @@ def test_contracted_surface_with_valid_declaration_passes(guard, tmp_path, pr_bo
         "Contract-Impact: none — short",
         "Contract-Impact: none — abc       ",
         "Contract-Impact: none — <explain why unchanged>",
+        "Contract-Impact: none — <why no contract/fixture change is needed>.",
+        "Contract-Impact: none —— TODO: fill in later",
+        "Contract-Impact: none --- TODO: fill in later",
+        "Contract-Impact: none :: TODO: fill in later",
+        "Contract-Impact: none —— 12345678",
+        "Contract-Impact: none — 待补充待补充待补充待补充",
+        "Contract-Impact: none — 待补充：后续补写说明",
         "Contract-Impact: none — ----------",
         "Contract-Impact: none — aaaaaaaaaaaa",
         "<!-- Contract-Impact: none — Valid looking reason trapped inside HTML comment -->",
@@ -408,10 +433,40 @@ def test_parity_matrix_rejects_pending_without_valid_reason_and_tracking(guard, 
             "windows": {"status": "pending", "reason": "too short", "tracking": "   "},
         }
     )
+    matrix["capabilities"].append(
+        {
+            "id": "placeholder_pending",
+            "macos": {"status": "implemented"},
+            "windows": {"status": "pending", "reason": "TODO: fill later", "tracking": "TBD"},
+        }
+    )
+    matrix["capabilities"].append(
+        {
+            "id": "empty_platform_na",
+            "macos": {"status": "implemented"},
+            "windows": {"status": "platform_na"},
+        }
+    )
     _write_matrix(tmp_path, matrix)
     errs = guard.validate_parity_matrix(tmp_path)
-    assert any("reason" in e for e in errs)
-    assert any("tracking" in e for e in errs)
+    assert any("bad_pending" in e and "reason" in e for e in errs)
+    assert any("bad_pending" in e and "tracking" in e for e in errs)
+    assert any("placeholder_pending" in e and "reason" in e for e in errs)
+    assert any("placeholder_pending" in e and "tracking" in e for e in errs)
+    assert any("empty_platform_na" in e and "reason" in e for e in errs)
+
+
+def test_deleting_parity_matrix_fails_rule2_and_rule3(guard, tmp_path):
+    # Matrix is in changed files (deleted), so it does not exist on disk.
+    res = guard.evaluate_guard(
+        files=["app/Sources/FreefallApp/SettingsView.swift", "protocol/client-contract/parity_matrix.json"],
+        pr_body="",
+        repo_root=tmp_path,
+    )
+    assert not res.ok
+    joined = "\n".join(res.errors)
+    assert "Rule 2" in joined
+    assert "Rule 3" in joined
 
 
 def test_contracted_paths_all_exist_in_repository(guard):
@@ -424,12 +479,16 @@ def test_contracted_paths_all_exist_in_repository(guard):
 def test_parity_matrix_rejects_missing_or_escaping_code_and_test_paths(guard, tmp_path):
     matrix = _make_valid_matrix(tmp_path)
     matrix["capabilities"][0]["macos"]["code"].append("app/Sources/FreefallCore/DoesNotExist.swift")
+    matrix["capabilities"][0]["macos"]["code"].append(".")
     matrix["capabilities"][0]["windows"]["tests"].append("../outside.rs")
+    matrix["capabilities"][0]["windows"]["tests"].append(r"clients\core\tests\client_contract.rs")
     matrix["capabilities"][0]["windows"]["code"].append(r"C:\absolute\path.rs")
     _write_matrix(tmp_path, matrix)
     errs = guard.validate_parity_matrix(tmp_path)
     assert any("DoesNotExist.swift" in e for e in errs)
+    assert any("repo root" in e for e in errs)
     assert any("../outside.rs" in e for e in errs)
+    assert any("client_contract.rs" in e and "repo-relative" in e for e in errs)
     assert any("repo-relative" in e and "absolute" in e for e in errs)
 
 
@@ -541,6 +600,57 @@ def test_cli_git_pr_merge_commit_diff(tmp_path):
     assert "src/freefall/commands.py" in proc_base_head.stdout + proc_base_head.stderr
 
 
+def test_cli_git_diff_catches_renames_unicode_and_rejects_single_parent_pr_head(guard, tmp_path):
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", *args],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            },
+        )
+
+    git("init", "-b", "main")
+    (tmp_path / "src" / "freefall").mkdir(parents=True)
+    (tmp_path / "src" / "freefall" / "commands.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir(parents=True)
+    (tmp_path / "docs" / "方案 说明.md").write_text("v1\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "base")
+
+    # Rename contracted file out of CONTRACTED_EXACT and edit a Unicode + spaced filename.
+    git("checkout", "-b", "rename-pr")
+    git("mv", "src/freefall/commands.py", "src/freefall/commands_renamed.py")
+    (tmp_path / "docs" / "方案 说明.md").write_text("v2\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "rename and unicode edit")
+
+    # Single-parent non-merge HEAD without origin/$GITHUB_BASE_REF must fail loudly instead of silently diffing HEAD^1..HEAD.
+    proc_single = _run_cli(["--event", "pull_request", "--repo-root", str(tmp_path)])
+    assert proc_single.returncode == 1
+    assert "Unable to determine PR changed files" in proc_single.stdout + proc_single.stderr
+
+    # Explicit base..head sees BOTH the rename source path and the unescaped Unicode/spaced path.
+    paths = guard.changed_paths_from_git(tmp_path, base="main", head="HEAD")
+    assert "src/freefall/commands.py" in paths
+    assert "src/freefall/commands_renamed.py" in paths
+    assert "docs/方案 说明.md" in paths
+
+    # Evaluating the rename commit catches Rule 1 on the original contracted path.
+    proc_rename = _run_cli(
+        ["--event", "pull_request", "--base", "main", "--head", "HEAD", "--repo-root", str(tmp_path)]
+    )
+    assert proc_rename.returncode == 1
+    assert "src/freefall/commands.py" in proc_rename.stdout + proc_rename.stderr
+
+
 def test_cli_files_flag_splits_commas_and_newlines(tmp_path):
     proc = _run_cli(
         [
@@ -594,6 +704,8 @@ def test_contract_guard_workflow_passes_policy_and_security_hygiene(gate):
 
     text = WORKFLOW_PATH.read_text(encoding="utf-8")
     assert "pull_request:" in text
+    assert "edited" in text
+    assert "github.event.pull_request.state == 'open'" in text
     assert "push:" in text
     assert "workflow_dispatch:" in text
     assert "persist-credentials: false" in text

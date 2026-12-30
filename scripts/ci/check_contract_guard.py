@@ -51,12 +51,16 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/act/keys.py",
         "src/freefall/server/dispatch.py",
         "src/freefall/server/action_approval.py",
+        "src/freefall/server/session.py",
+        "src/freefall/server/windows_memory.py",
         "src/freefall/server/__init__.py",
         "src/freefall/live/qwen_direct.py",
         "src/freefall/live/seed_trace.py",
+        "src/freefall/raixis_auth.py",
         "src/freefall/redact.py",
         "src/freefall/secrets_store.py",
         "src/freefall/hotfix.py",
+        "scripts/brain_boot.py",
         "app/Sources/FreefallCore/Protocol.swift",
         "app/Sources/FreefallCore/Commands.swift",
         "app/Sources/FreefallCore/EventPlan.swift",
@@ -79,11 +83,13 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "clients/core/src/privacy.rs",
         "clients/core/src/pacing.rs",
         "clients/core/src/backpressure.rs",
+        "clients/core/src/disclosure.rs",
         "clients/core/src/session.rs",
         "clients/windows/src/win/review.rs",
         "clients/windows/src/win/ax_guard.rs",
         "clients/windows/src/win/input.rs",
         "clients/windows/src/win/probe.rs",
+        "clients/windows/src/win/monitor.rs",
         "clients/windows/src/keys.rs",
         "clients/windows/src/background.rs",
         "clients/windows-app/src-tauri/src/session_host.rs",
@@ -96,6 +102,8 @@ CONTRACTED_PREFIXES: tuple[str, ...] = (
     "src/freefall/safety/",
     "clients/protocol/src/",
     "clients/core/src/session/",
+    "clients/brain/gate/src/",
+    "clients/brain/lines/src/",
 )
 
 MACOS_PARITY_PATHS: tuple[str, ...] = (
@@ -155,15 +163,29 @@ _NON_PRODUCTION_FILENAMES: frozenset[str] = frozenset(
     }
 )
 
-CONTRACT_IMPACT_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?Contract-Impact\s*[:：]\s*none\s*(?:—|--|-|:|：)\s*(\S.{9,})$")
-PARITY_IMPACT_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?Parity-Impact\s*[:：]\s*none\s*(?:—|--|-|:|：)\s*(\S.{9,})$")
+_LINE_PREFIX = r"^\s*(?:>\s*)*(?:[-*+]\s+(?:\[[xX ]\]\s+)?)?"
+_INLINE_WRAP = r"(?:\*\*|__|`|\*)?"
+_SEP_RUN = r"[—–\-:：][—–\-:：\s]*"
+
+CONTRACT_IMPACT_RE = re.compile(
+    rf"(?im){_LINE_PREFIX}{_INLINE_WRAP}Contract-Impact{_INLINE_WRAP}\s*[:：]{_INLINE_WRAP}"
+    rf"\s*{_INLINE_WRAP}none{_INLINE_WRAP}\s*{_SEP_RUN}(.+?)\s*$"
+)
+PARITY_IMPACT_RE = re.compile(
+    rf"(?im){_LINE_PREFIX}{_INLINE_WRAP}Parity-Impact{_INLINE_WRAP}\s*[:：]{_INLINE_WRAP}"
+    rf"\s*{_INLINE_WRAP}none{_INLINE_WRAP}\s*{_SEP_RUN}(.+?)\s*$"
+)
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_LEADING_PLACEHOLDER_RE = re.compile(r"(?i)^(?:todo|tbd|fixme|wip)\b")
+_TRIM_CHARS = " \t\r\n*_~`—–-:：.。!！?？,;；/\\|"
+_LEADING_PLACEHOLDER_RE = re.compile(r"(?i)^(?:(?:todo|tbd|fixme|wip)\b|(?:待补充|待定|暂无|占位符))")
 _WRAPPED_PLACEHOLDER_RE = re.compile(r"^(?:<[^>]+>|\[[^\]]+\])$")
 _WORD_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]+")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_REPEATED_PLACEHOLDER_RE = re.compile(
+    r"^(?:todo|tbd|fixme|wip|na|none|nil|null|placeholder|reason|xxx|待补充|待定|暂无|占位符|无|略)+$"
+)
 
 _PLACEHOLDER_TOKENS: frozenset[str] = frozenset(
     {
@@ -201,8 +223,9 @@ class GuardResult:
         return not self.errors
 
 
-def normalize_path(path: str) -> str:
-    cleaned = path.strip().replace("\\", "/")
+def normalize_path(path: str, *, strip_whitespace: bool = True) -> str:
+    cleaned = path.strip() if strip_whitespace else path
+    cleaned = cleaned.replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
     return cleaned
@@ -251,11 +274,12 @@ def is_windows_parity_path(path: str) -> bool:
 
 
 def _strip_html_comments(text: str) -> str:
-    return _HTML_COMMENT_RE.sub("", text)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _HTML_COMMENT_RE.sub("", normalized)
 
 
 def _is_valid_reason(raw: str) -> bool:
-    reason = raw.strip()
+    reason = raw.strip().strip(_TRIM_CHARS)
     if len(reason) < 10:
         return False
     if _WRAPPED_PLACEHOLDER_RE.fullmatch(reason):
@@ -268,7 +292,21 @@ def _is_valid_reason(raw: str) -> bool:
     if _LEADING_PLACEHOLDER_RE.match(reason):
         return False
     tokens = _WORD_TOKEN_RE.findall(reason.lower())
-    if not tokens or all(tok in _PLACEHOLDER_TOKENS for tok in tokens):
+    if not tokens or all(tok in _PLACEHOLDER_TOKENS or _REPEATED_PLACEHOLDER_RE.fullmatch(tok) for tok in tokens):
+        return False
+    return True
+
+
+def _is_valid_tracking(raw: str) -> bool:
+    val = raw.strip().strip(_TRIM_CHARS)
+    if not val:
+        return False
+    if _WRAPPED_PLACEHOLDER_RE.fullmatch(val):
+        return False
+    if _LEADING_PLACEHOLDER_RE.match(val):
+        return False
+    tokens = _WORD_TOKEN_RE.findall(val.lower())
+    if not tokens or all(tok in _PLACEHOLDER_TOKENS or _REPEATED_PLACEHOLDER_RE.fullmatch(tok) for tok in tokens):
         return False
     return True
 
@@ -304,7 +342,7 @@ def _validate_relative_paths(
                 continue
             rel = raw_path.strip()
             p = Path(rel)
-            if p.is_absolute() or rel.startswith(("/", "\\")) or _WIN_DRIVE_RE.match(rel) or ".." in p.parts:
+            if "\\" in rel or p.is_absolute() or rel.startswith("/") or _WIN_DRIVE_RE.match(rel) or ".." in p.parts:
                 errors.append(f"{PARITY_MATRIX_REL}: {loc} must be a repo-relative path without '..': {rel!r}")
                 continue
             target = repo_root / p
@@ -315,6 +353,11 @@ def _validate_relative_paths(
                 continue
             if not resolved_target.is_relative_to(resolved_root):
                 errors.append(f"{PARITY_MATRIX_REL}: {loc} escapes repository root: {rel!r}")
+                continue
+            if resolved_target == resolved_root:
+                errors.append(
+                    f"{PARITY_MATRIX_REL}: {loc} must reference a specific file or subdirectory, not repo root: {rel!r}"
+                )
                 continue
             if not target.exists():
                 errors.append(f"{PARITY_MATRIX_REL}: {loc} does not exist in repo: {rel!r}")
@@ -379,15 +422,23 @@ def validate_parity_matrix(repo_root: Path) -> list[str]:
                 errors.append(f"{PARITY_MATRIX_REL}: {label}.{platform}.status={status!r} must be one of: {allowed}")
             elif status == "pending":
                 reason = entry.get("reason")
-                if not isinstance(reason, str) or len(reason.strip()) < 10:
+                if not isinstance(reason, str) or not _is_valid_reason(reason):
                     errors.append(
                         f"{PARITY_MATRIX_REL}: {label}.{platform} has status='pending' and requires "
-                        f"reason (>= 10 non-whitespace chars)"
+                        f"a non-placeholder reason (>= 10 chars)"
                     )
                 tracking = entry.get("tracking")
-                if not isinstance(tracking, str) or not tracking.strip():
+                if not isinstance(tracking, str) or not _is_valid_tracking(tracking):
                     errors.append(
-                        f"{PARITY_MATRIX_REL}: {label}.{platform} has status='pending' and requires non-empty tracking"
+                        f"{PARITY_MATRIX_REL}: {label}.{platform} has status='pending' and requires "
+                        f"a non-placeholder tracking reference"
+                    )
+            elif status == "platform_na":
+                reason = entry.get("reason")
+                if not isinstance(reason, str) or not _is_valid_reason(reason):
+                    errors.append(
+                        f"{PARITY_MATRIX_REL}: {label}.{platform} has status='platform_na' and requires "
+                        f"a non-placeholder reason (>= 10 chars)"
                     )
             _validate_relative_paths(entry, f"{label}.{platform}", repo_root, resolved_root, errors)
 
@@ -413,11 +464,14 @@ def evaluate_guard(files: list[str], pr_body: str, repo_root: Path) -> GuardResu
                 "  Contract-Impact: none — <at least 10 chars explaining why contract behavior is unchanged>"
             )
 
+    matrix_path = repo_root / PARITY_MATRIX_REL
+    matrix_exists = matrix_path.is_file()
+
     # Rule 2: Bidirectional Mac <-> Windows Parity (Scheme A)
     macos_hits = [p for p in norm_files if is_macos_parity_path(p)]
     windows_hits = [p for p in norm_files if is_windows_parity_path(p)]
     if bool(macos_hits) != bool(windows_hits):
-        has_matrix_update = PARITY_MATRIX_REL in norm_files
+        has_matrix_update = PARITY_MATRIX_REL in norm_files and matrix_exists
         if not has_matrix_update and not has_valid_parity_impact_none(pr_body):
             if macos_hits:
                 side_desc = "macOS client files without corresponding Windows client changes"
@@ -435,10 +489,14 @@ def evaluate_guard(files: list[str], pr_body: str, repo_root: Path) -> GuardResu
                 "  Parity-Impact: none — <at least 10 chars explaining why the change is platform-internal>"
             )
 
-    # Rule 3: parity_matrix.json Integrity Check (when file exists)
-    matrix_path = repo_root / PARITY_MATRIX_REL
-    if not matrix_path.is_file():
-        result.notes.append(f"Rule 3 skipped: {PARITY_MATRIX_REL} not found in repo root yet.")
+    # Rule 3: parity_matrix.json Integrity Check (when file exists, or fail if deleted)
+    if not matrix_exists:
+        if PARITY_MATRIX_REL in norm_files:
+            result.errors.append(
+                f"Rule 3 (parity_matrix.json Integrity) failed: {PARITY_MATRIX_REL} was deleted or is missing on disk."
+            )
+        else:
+            result.notes.append(f"Rule 3 skipped: {PARITY_MATRIX_REL} not found in repo root yet.")
     else:
         matrix_errors = validate_parity_matrix(repo_root)
         result.errors.extend(matrix_errors)
@@ -457,28 +515,29 @@ def _rev_exists(repo_root: Path, rev: str) -> bool:
 
 
 def changed_paths_from_git(repo_root: Path, base: str | None = None, head: str | None = None) -> list[str]:
+    base_cmd = ["git", "diff", "-z", "--no-renames", "--name-only"]
     if base is not None or head is not None:
         rev_base = base or "HEAD^1"
         rev_head = head or "HEAD"
-        cmd = ["git", "diff", "--name-only", rev_base, rev_head]
+        cmd = [*base_cmd, rev_base, rev_head]
     elif _rev_exists(repo_root, "HEAD^1") and _rev_exists(repo_root, "HEAD^2"):
-        cmd = ["git", "diff", "--name-only", "HEAD^1", "HEAD"]
+        cmd = [*base_cmd, "HEAD^1", "HEAD"]
     else:
         base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
         if base_ref and _rev_exists(repo_root, f"origin/{base_ref}"):
-            cmd = ["git", "diff", "--name-only", f"origin/{base_ref}...HEAD"]
-        elif _rev_exists(repo_root, "HEAD^1"):
-            cmd = ["git", "diff", "--name-only", "HEAD^1", "HEAD"]
+            cmd = [*base_cmd, f"origin/{base_ref}...HEAD"]
         else:
             raise RuntimeError(
-                "Unable to determine PR changed files from git (expected PR merge commit HEAD^1..HEAD); "
-                "pass --base/--head or --files."
+                "Unable to determine PR changed files from git (expected PR merge commit HEAD^1..HEAD "
+                "or origin/$GITHUB_BASE_REF); pass --base/--head or --files."
             )
 
-    diff = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True)
+    diff = subprocess.run(
+        cmd, cwd=repo_root, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape"
+    )
     if diff.returncode != 0:
         raise RuntimeError(f"git diff failed ({' '.join(cmd)}): {diff.stderr.strip()}")
-    return [normalize_path(line) for line in diff.stdout.splitlines() if line.strip()]
+    return [normalize_path(entry, strip_whitespace=False) for entry in diff.stdout.split("\0") if entry]
 
 
 def _parse_explicit_files(
