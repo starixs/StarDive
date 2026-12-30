@@ -321,7 +321,7 @@
     "3 分钟": "3 min",
     "5 分钟": "5 min",
     "10 分钟": "10 min",
-    "持续聆听期间连续静默达到该时长后自动暂停并关麦；正在执行中的任务将继续完成。": "Automatically pauses listening and mutes after silence; running tasks keep finishing.",
+    "空闲时连续静默达到该时长后自动关麦。按收音快捷键或点击小岛麦克风可重新开麦，正在执行的任务会继续。": "The microphone turns off after this much idle silence. Press the voice shortcut or click the microphone to listen again. Running tasks continue.",
     "安静独处": "Quiet Room",
     "自动": "Auto",
     "近场抗扰": "Near-Field Noise Guard",

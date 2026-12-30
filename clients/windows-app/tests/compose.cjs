@@ -555,8 +555,10 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(ids.caption.firstElementChild.textContent,"正在执行");
     assert.equal(ids.caption.lastElementChild.textContent,"点击");
   }
-  // Native WASAPI path: mute calls native_mic_stop without panel("stop"), unmute re-starts native mic & gate.
-  {
+  // Native WASAPI path: the idle pause can keep a task alive or end the call.
+  for(const outcome of ["paused","ack-first","stop","cancelled","error","idle",
+    "ended","ended-early","ended-late","ended-click","ended-stop","ended-cancel","ended-error","ended-target","ended-mic",
+    "ended-release","ended-release-stop","ended-timeout","ended-start-stop","ended-stopped","ended-limit","ended-failure"]){
     const makeEl=()=>{
       const classes=new Set();
       const children=[];
@@ -574,7 +576,9 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       };
       return el;
     };
-    const events={}, ids={}, tasks=[], nativeCalls=[], liveAudio=[], timers=new Map();
+    const events={}, ids={}, tasks=[], nativeCalls=[], liveAudio=[], panels=[], timers=new Map();
+    let finishLive,failLive,finishPause,releaseMic,finishRestart;
+    const stored={...p,speech:"raixis-live"};
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     vm.runInNewContext(src,{
@@ -585,17 +589,34 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
           if(name==="official_build")return {then(fn){fn(true);}};
           if(name==="journal_ui")return Promise.resolve(true);
           if(name==="island_focus")return Promise.resolve();
-          if(name==="native_mic_start"){nativeCalls.push(["start",payload.stream]);return Promise.resolve({ok:true});}
-          if(name==="native_mic_stop"){nativeCalls.push(["stop",payload.stream]);return Promise.resolve();}
+          if(name==="native_mic_start"){
+            nativeCalls.push(["start",payload.stream]);
+            if(outcome==="ended-start-stop"&&tasks.length&&payload.stream!==tasks[0].stream){
+              return new Promise(resolve=>finishRestart=resolve);
+            }
+            return Promise.resolve({ok:true});
+          }
+          if(name==="native_mic_stop"){
+            nativeCalls.push(["stop",payload.stream]);
+            if(outcome.startsWith("ended-release")&&nativeCalls.filter(([k])=>k==="stop").length===2){
+              return new Promise(resolve=>releaseMic=resolve);
+            }
+            return Promise.resolve();
+          }
           if(name==="native_mic_gate"){nativeCalls.push(["gate",payload.open]);return Promise.resolve();}
-          if(name==="live_audio"){liveAudio.push(payload);return Promise.resolve();}
-          if(name==="request"){tasks.push(payload.req);return new Promise(()=>{});}
+          if(name==="live_audio"){
+            liveAudio.push(payload);
+            if(payload.idle&&outcome==="ack-first")return new Promise(resolve=>finishPause=resolve);
+            return Promise.resolve();
+          }
+          if(name==="panel"){panels.push(payload.action);return Promise.resolve();}
+          if(name==="request"){tasks.push(payload.req);return new Promise((resolve,reject)=>{finishLive=resolve;failLive=reject;});}
         }},
         event:{listen(name,fn){events[name]=fn;return Promise.resolve(()=>{});}}
       }},
       document:{getElementById,createElement:()=>makeEl()},
       addEventListener(name,fn){events[name]=fn;},
-      localStorage:{getItem:key=>key==="prefs"?JSON.stringify({...p,speech:"raixis-live"}):null,setItem(){}},
+      localStorage:{getItem:key=>key==="prefs"?JSON.stringify(stored):null,setItem(){}},
       AudioContext:class{
         constructor(){this.state="running";this.destination={};}
         async resume(){}
@@ -633,7 +654,83 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(liveAudio.at(-1).active,false,"idle timeout must mute the resident session");
     assert.equal(liveAudio.at(-1).idle,true,"idle timeout must discard unfinished speech");
     assert.equal(nativeCalls.filter(([k])=>k==="stop").length,2);
-    assert.equal(tasks.length,1,"idle pause must preserve the live session");
+    assert.equal(tasks.length,1);
+    if(outcome==="ended-click"){
+      assert.equal(ids.mic.disabled,false);
+      await ids.mic.onclick({isTrusted:true});
+    }else if(!["idle","ended","ended-late"].includes(outcome)){
+      await events["voice-toggle"]();
+      await events["voice-toggle"]();
+    }
+    events.live({payload:{stream:"other",kind:"audio_paused",paused:true,taskActive:true}});
+    assert.equal(nativeCalls.filter(([k])=>k==="start").length,2,"wait for this stream's pause");
+    if(outcome.startsWith("ended")){
+      events.live({payload:{stream,kind:"state",on:false}});
+      if(outcome==="ended-late"){
+        await events["voice-toggle"]();
+        await events["voice-toggle"]();
+      }
+      assert.ok(!panels.includes("stop"),"a draining idle call is not a stop request");
+      assert.equal(tasks.length,1,"wait until the old call has released the session");
+      if(outcome==="ended-stop")ids.stop.onclick();
+      if(outcome==="ended-cancel")events.cancel();
+      if(outcome==="ended-target")stored.target="screen-2";
+      if(outcome==="ended-mic")stored.micDevice="other";
+      if(outcome==="ended-timeout")failLive("等待收音状态超时");
+      else finishLive({muted:outcome!=="ended-error",stopped:outcome==="ended-stopped",
+        limit:outcome==="ended-limit",error:outcome==="ended-failure"});
+      if(outcome.startsWith("ended-release")){
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(nativeCalls.filter(([k])=>k==="start").length,2);
+        if(outcome==="ended-release-stop")ids.stop.onclick();
+        releaseMic();
+      }
+      await new Promise(resolve=>setImmediate(resolve));
+      if(outcome==="ended-start-stop"){
+        ids.stop.onclick();
+        finishRestart({ok:true});
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(tasks.length,1,"stop during microphone startup must cancel the new request");
+        assert.equal(nativeCalls.filter(([k])=>k==="stop").length,3);
+        continue;
+      }
+      const restart=["ended-early","ended-late","ended-click","ended-release"].includes(outcome);
+      assert.equal(tasks.length,restart?2:1,outcome);
+      assert.equal(nativeCalls.filter(([k])=>k==="start").length,restart?3:2,outcome);
+      if(outcome==="ended"){
+        assert.match(ids.caption.title,/静默超时.*重新开麦/);
+        events["voice-toggle"]();
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(tasks.length,2);
+      }
+      if(tasks.length===2){
+        assert.notEqual(tasks[1].stream,stream);
+        events.live({payload:{stream,kind:"state",on:true}});
+        assert.equal(nativeCalls.filter(([k,v])=>k==="gate"&&v).length,2);
+        events.live({payload:{stream:tasks[1].stream,kind:"state",on:true}});
+        assert.equal(nativeCalls.filter(([k,v])=>k==="gate"&&v).length,3);
+      }
+    }else{
+      if(outcome==="cancelled")events.cancel();
+      if(outcome==="stop")ids.stop.onclick();
+      const error=outcome==="error"?"暂停失败":"";
+      events.live({payload:{stream,kind:"audio_paused",paused:true,taskActive:true,error}});
+      if(outcome==="ack-first"){
+        assert.equal(nativeCalls.filter(([k])=>k==="start").length,2);
+        finishPause();
+      }
+      await new Promise(resolve=>setImmediate(resolve));
+      const resume=outcome==="paused"||outcome==="ack-first";
+      assert.equal(nativeCalls.filter(([k])=>k==="start").length,resume?3:2);
+      assert.equal(liveAudio.length,resume?4:3);
+      if(resume){
+        assert.equal(liveAudio.at(-1).stream,stream);
+        assert.equal(liveAudio.at(-1).active,true);
+        assert.equal(nativeCalls.filter(([k,v])=>k==="gate"&&v).length,2);
+        events.live({payload:{stream,kind:"state",on:true}});
+        assert.equal(nativeCalls.filter(([k,v])=>k==="gate"&&v).length,3);
+      }
+    }
   }
   console.log("PASS disambiguation options & live audio mute/unmute decoupling");
 

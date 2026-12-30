@@ -679,7 +679,8 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
       lastCardId=card?.id;
     }
     const unified=continuous(p),connected=!!live?.connected,muted=!!live?.muted;
-    const connecting=Boolean(live&&!connected&&!live.closing);
+    const idleClosing=Boolean(live?.pausedByIdleSilence&&(!connected||live.pendingAudio==="pause"));
+    const connecting=Boolean(live&&!connected&&!live.closing&&!idleClosing);
     // Task state does NOT clear merely because a reply card appeared mid-task.
     const runningTask=Boolean(live?.working||live?.planning||(busy&&!state.cancelling&&!live&&!recording));
     const approvalOnLive=Boolean(approval&&connected);
@@ -705,7 +706,7 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
     else{more.dataset.mode=p.mode;more.innerHTML=modeLabel+svg("M4 9l8 8 8-8");}
     more.title=modeLabel+tr(" · 更多操作"," · More actions");
     $("foldIsland").hidden=unified||!idle;
-    const showStop=Boolean(runningTask||recording||connecting||approval||live?.pendingAudio);
+    const showStop=Boolean(runningTask||recording||connecting||approval||live?.pendingAudio||idleClosing);
     stopBtn.hidden=!showStop;
     const tk=compactKey(p.taskShortcut), vk=compactKey(p.voiceShortcut);
     stopBtn.title=tr(
@@ -713,13 +714,21 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
       "Stop current task only"+(tk?" ("+tk+")":"")+" without changing mic mute (press Esc twice to end turn)"
     );
     stopBtn.setAttribute("aria-label",tr("停止任务","Stop task"));
+    if(idleClosing&&!runningTask&&!approval){
+      stopBtn.title=tr("停止语音并取消开麦请求","Stop voice and cancel the unmute request");
+      stopBtn.setAttribute("aria-label",stopBtn.title);
+    }
     // Mac AgentIsland.swift:319-332: keep unmute button visible alongside stop button during typed tasks in unified mode.
     mic.hidden=connecting||(!!editing&&!unified)||(!unified&&(!!runningTask||!!approval));
     mic.dataset.style=unified?(connected&&!muted?"on":"off"):"plain";
     mic.innerHTML=recording?svg("M12 2a10 10 0 1 0 .1 0M9 9h6v6H9z"):
       svg(unified&&(!connected||muted)?"M2 2l20 20M9 5a3 3 0 0 1 6 0v7M5 11a7 7 0 0 0 12 5M12 18v4m-4 0h8":"M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");
     if(unified){
-      if(connected&&!muted){
+      if(idleClosing){
+        mic.title=live.resumeAfterIdle?tr("已请求开麦，正在等待关麦确认","Waiting for microphone release")
+          :tr("静默关麦中 · 点击请求重新开麦","Muting after silence · Click to request voice input");
+        mic.setAttribute("aria-label",mic.title);
+      }else if(connected&&!muted){
         mic.title=runningTask
           ?tr("暂停收音"+(vk?"（"+vk+"）":"")+"，不影响正在执行的任务（点右侧停止按钮"+(tk?"（"+tk+"）":"")+"可终止任务）",
               "Mute microphone"+(vk?" ("+vk+")":"")+"; the running task keeps going (click Stop"+(tk?" ("+tk+")":"")+" to end the task)")
@@ -760,6 +769,9 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
       sub.textContent=(showStarters?"":modeLabel+" · ")+promptHint;
     }else if(title==="无法识别应用版本，已暂停操作"){
       head.textContent=title;sub.textContent="";
+    }else if(idleClosing&&live.resumeAfterIdle&&!approval&&!runningTask){
+      head.textContent=tr("已请求开麦","Unmute requested");
+      sub.textContent=tr("等待关麦确认","Waiting for microphone release");
     }else if(connecting){
       head.textContent=stage==="voice_connecting"
         ?tr("正在连接语音","Starting voice")
@@ -800,7 +812,11 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
     }else if(unified){
       head.textContent=tr("暂停聆听","Listening paused");
       const bySilence=Boolean(live?.pausedByIdleSilence||state.pausedByIdleSilence);
-      if(bySilence){
+      if(bySilence&&!live){
+        head.textContent=tr("静默超时已关麦","Muted after silence");
+        sub.textContent=vk?tr(vk+" 或点击麦克风重新开麦",vk+" or click mic to restart")
+          :tr("点击麦克风重新开麦","Click mic to restart");
+      }else if(bySilence){
         sub.textContent=vk
           ?tr("静默超时已静音 · "+vk+" 或点麦恢复","Muted after silence · "+vk+" or click mic")
           :tr("静默超时已静音 · 点麦克风恢复","Muted after silence · Click mic to unmute");

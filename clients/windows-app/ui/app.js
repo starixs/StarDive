@@ -1,7 +1,12 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = id => document.getElementById(id);
-const panel = action => invoke("panel", {action});
+// The native cancel event may arrive after a pending microphone acknowledgement.
+let stopSerial=0;
+const panel = action => {
+  if(action==="stop")stopSerial++;
+  return invoke("panel", {action});
+};
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
@@ -3515,7 +3520,7 @@ function island(){
     say(gateway?"暂停聆听":"随时听候",destination(p));
   }
   let live=null;
-  async function liveCall(p){
+  async function liveCall(p,micProfile){
     if(!continuous(p)||p.provider!=="raixis")return;
     edit(false);
     let gateway=true;
@@ -3531,10 +3536,13 @@ function island(){
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
     startLog("session_start");
     const current=()=>gen===generation&&live===call;
+    // Stop invalidates the pending capture immediately. The host can still report
+    // a paused session or a task result until the native cancel event arrives.
+    let captureSerial=stopSerial;
+    const captureCurrent=()=>current()&&captureSerial===stopSerial;
     let submitted=false;
     let reply="",receivedFinalAnswer=false;
     const mut_native = { active: false, hasRealStream: false, unlisten: null, stopping: null };
-    let micProfile;
     let ctx, mic, signal, processor, connected=false, muted=false, idlePauseTimer=null, idleDeadlineAt=0, sustainedVoiceFrames=0, togglingMic=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
     let audioWatchdog=null, lastAudioAt=0, audioStallWarned=false;
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
@@ -3547,7 +3555,7 @@ function island(){
       if(!mut_native.hasRealStream||typeof setInterval!=="function")return;
       lastAudioAt=Date.now();
       audioWatchdog=setInterval(()=>{
-        if(!current()||!connected||muted||!mut_native.active)return stopAudioWatchdog();
+        if(!captureCurrent()||!connected||muted||!mut_native.active)return stopAudioWatchdog();
         const age=Date.now()-lastAudioAt;
         if(age>=12000){
           stopAudioWatchdog();
@@ -3599,7 +3607,8 @@ function island(){
     function syncMicButton(){
       if(live!==call)return;
       view?.render();
-      $("mic").disabled=busy&&(!connected||!!call.pendingAudio);
+      const idleClosing=call.pausedByIdleSilence&&(!connected||call.pendingAudio==="pause");
+      $("mic").disabled=idleClosing?call.resumeAfterIdle:busy&&(!connected||!!call.pendingAudio);
       $("keyboard").disabled=(busy&&!connected)||Boolean(call.working||call.planning);
       $("mic").classList.toggle("listening",connected&&!muted&&!call.pendingAudio);
     }
@@ -3626,16 +3635,17 @@ function island(){
       if(live===call)voiceSignal("idle");
     }
     async function attachMicCapture(){
+      captureSerial=stopSerial;
       if(mut_native.stopping){
         const stopped=await mut_native.stopping;
         mut_native.stopping=null;
-        if(!stopped||!current()||muted||!connected)return false;
+        if(!stopped||!captureCurrent()||muted||!connected)return false;
       }
       if(!ctx||ctx.state==="closed"){
         ctx=new AudioContext({sampleRate:24000});
       }
       await ctx.resume();
-      if(!current()||muted)return false;
+      if(!captureCurrent()||muted)return false;
       let deviceLabel=null;
       if(p.micDevice&&navigator.mediaDevices?.enumerateDevices){
         try{
@@ -3643,14 +3653,14 @@ function island(){
           if(found?.label)deviceLabel=found.label;
         }catch{}
       }
-      if(!current()||muted)return false;
+      if(!captureCurrent()||muted)return false;
       const nativeInfo=await Promise.resolve(invoke("native_mic_start",{
         stream:id,
         deviceId:p.micDevice||null,
         deviceLabel,
         echoCancel:true,
       })).catch(()=>null);
-      if(!current()||muted){
+      if(!captureCurrent()||muted){
         if(nativeInfo?.ok)Promise.resolve(invoke("native_mic_stop",{stream:id})).catch(()=>{});
         return false;
       }
@@ -3658,11 +3668,11 @@ function island(){
         mut_native.active=true;
         mut_native.hasRealStream=Boolean(nativeInfo.mode);
         const key=await micProfileId(p.micDevice,deviceLabel,nativeInfo.deviceId);
-        if(!current()||muted)return false;
+        if(!captureCurrent()||muted)return false;
         if(micProfile&&key!==micProfile)throw Error("麦克风已更换，请重新开启语音。");
         micProfile=key;
         mut_native.unlisten=await listen("native-mic",({payload:ev})=>{
-          if(!current()||ev?.stream!==id)return;
+          if(!captureCurrent()||ev?.stream!==id)return;
           if(ev.kind==="level"&&connected&&!muted&&!call.pendingAudio){
             lastAudioAt=Date.now();
             if(audioStallWarned){audioStallWarned=false;view?.status("正在聆听","","listening");}
@@ -3678,7 +3688,7 @@ function island(){
             if(current()&&!muted)panel("stop");
           }
         });
-        if(!current()||muted){
+        if(!captureCurrent()||muted){
           stopMicCapture();
           return false;
         }
@@ -3693,13 +3703,13 @@ function island(){
         throw new DOMException("deviceId","OverconstrainedError");
       }
       const stream=await navigator.mediaDevices.getUserMedia(micOptions(p,true));
-      if(!current()||muted){
+      if(!captureCurrent()||muted){
         stream.getTracks().forEach(t=>t.stop());
         return false;
       }
       mic=stream;
       const key=await micProfileId(p.micDevice,mic.getAudioTracks()[0].label||deviceLabel);
-      if(!current()||muted)return false;
+      if(!captureCurrent()||muted)return false;
       if(micProfile&&key!==micProfile)throw Error("麦克风已更换，请重新开启语音。");
       micProfile=key;
       signal=watchCapture(mic,()=>connected&&!muted&&!call.pendingAudio);
@@ -3709,7 +3719,7 @@ function island(){
       processor=ctx.createScriptProcessor(1024,1,1);
       const capture=processor;
       processor.onaudioprocess=e=>{
-        if(!current()||!connected||muted||call.pendingAudio||processor!==capture)return;
+        if(!captureCurrent()||!connected||muted||call.pendingAudio||processor!==capture)return;
         const samples=e.inputBuffer.getChannelData(0);
         let energy=0;
         for(let i=0;i<samples.length;i++)energy+=samples[i]*samples[i];
@@ -3721,7 +3731,7 @@ function island(){
           if(queued>=8){connected=false;panel("stop");return;}
           const pcm=btoa(String.fromCharCode(...new Uint8Array(frame.buffer)));
           queued++;
-          tail=tail.then(()=>current()&&connected&&!muted&&processor===capture?invoke("live_pcm",{stream:id,pcm}):null)
+          tail=tail.then(()=>captureCurrent()&&connected&&!muted&&processor===capture?invoke("live_pcm",{stream:id,pcm}):null)
             .catch(()=>{if(current()&&!muted&&processor===capture)panel("stop");}).finally(()=>queued--);
         }
       };
@@ -3735,9 +3745,29 @@ function island(){
       if(connected)signal.update();
       return true;
     }
+    // The shortcut can arrive before the host decides whether the idle call still has a task.
+    function requestedResume(){
+      if(!call.resumeAfterIdle||!captureCurrent()||!pausedByIdleSilence||!muted||activeConfirmId)return null;
+      const next=prefs();
+      if(next.micDevice!==p.micDevice||JSON.stringify(sessionOptions(next))!==JSON.stringify(sessionOptions(p)))return null;
+      return next;
+    }
+    function resumeIfPaused(){
+      if(!connected||togglingMic||call.pendingAudio)return;
+      const requested=requestedResume();
+      call.resumeAfterIdle=false;
+      if(requested)toggleMute();
+    }
     async function toggleMute(opts={}){
       const byIdleSilence=Boolean(opts?.byIdleSilence);
-      if(!current()||!connected||togglingMic||call.pendingAudio)return;
+      if(!current())return;
+      if(muted&&pausedByIdleSilence&&!byIdleSilence&&(!connected||call.pendingAudio==="pause"||togglingMic)){
+        call.resumeAfterIdle=true;
+        syncMicButton();
+        if(!view)say("已请求开麦","关麦确认后恢复收音或重新开始通话");
+        return;
+      }
+      if(!connected||togglingMic||call.pendingAudio)return;
       togglingMic=true;
       try{
         if(!muted){
@@ -3753,6 +3783,7 @@ function island(){
           try{
             await invoke("live_audio",{stream:id,active:false,...(byIdleSilence?{idle:true}:{})});
           }catch(e){
+            call.resumeAfterIdle=false;
             if(current()){
               call.pendingAudio=null;
               syncMicButton();
@@ -3766,12 +3797,12 @@ function island(){
         }else{
           muted=false;
           listeningPaused=false;
-          pausedByIdleSilence=false;
+          pausedByIdleSilence=call.pausedByIdleSilence=false;
           call.pendingAudio="resume";
           syncMicButton();
           voiceSignal("loading");
           const ok=await attachMicCapture();
-          if(!ok||!current()){
+          if(!ok||!captureCurrent()||!connected){
             call.pendingAudio=null;
             muted=true;
             listeningPaused=true;
@@ -3797,6 +3828,7 @@ function island(){
         }
       }catch(e){
         clearIdlePauseTimer();
+        call.resumeAfterIdle=false;
         call.pendingAudio=null;
         muted=true;
         listeningPaused=true;
@@ -3806,6 +3838,7 @@ function island(){
         if(current()){bumpAnswerRevision();say("麦克风暂不可用",String(e),"failure_visible");}
       }finally{
         togglingMic=false;
+        resumeIfPaused();
       }
     }
     function syncPlayback(){
@@ -3814,8 +3847,10 @@ function island(){
         if(current()&&connected)panel("stop");
       });
     }
-    const call={id,close,gateway,toggleMute,syncPlayback,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
+    const call={id,close,gateway,toggleMute,syncPlayback,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false,resumeAfterIdle:false};
     function close(finished=false){
+      // Permission and listener registration can resolve after Stop, even during a new call.
+      call.resumeAfterIdle=false;
       clearIdlePauseTimer();
       connected=false;muted=false;unlisten?.();unlisten=null;
       stopMicCapture();
@@ -3864,6 +3899,8 @@ function island(){
         live.gateway=gateway;
         live.nativePlayback=m.nativePlayback===true&&!official;
       }else if(m.kind==="state"){
+        if(m.on||m.error)call.resumeAfterIdle=false;
+        if(m.on&&!captureCurrent())return;
         connected=m.on;
         live.connected=connected;
         const resumed=connected&&call.pendingAudio==="resume";
@@ -3880,11 +3917,13 @@ function island(){
         if(connected&&!muted){voiceSignal("listening");scheduleIdlePause(true);if(mut_native.active)startAudioWatchdog();view?.status("正在聆听","","listening");}
         else if(!connected){clearIdlePauseTimer();stopAudioWatchdog();voiceSignal("loading");stopSpeech();reply="";flush();view?.render();}
       }else if(m.kind==="audio_paused"){
+        if(m.error||!m.paused)call.resumeAfterIdle=false;
+        if(!m.paused&&!captureCurrent())return;
         call.pendingAudio=null;
         if(m.taskActive===true)live.working=true;
         muted=Boolean(m.paused);
         listeningPaused=muted;
-        if(!muted)pausedByIdleSilence=false;
+        if(!muted||m.error)pausedByIdleSilence=false;
         live.muted=muted;
         live.pausedByIdleSilence=pausedByIdleSilence;
         if(muted){clearIdlePauseTimer();stopMicCapture();}
@@ -3896,6 +3935,7 @@ function island(){
         syncMicButton();
         if(m.error){bumpAnswerRevision();say("需要你处理",m.error,"failure_visible");}
         else view?.render();
+        resumeIfPaused();
       }else if(m.kind==="task"&&connected){
         if(!["active","done","stopped"].includes(m.state))return;
         const active=m.state==="active";
@@ -3946,6 +3986,7 @@ function island(){
         if(corner?.kind==="reply")showOutput("reply",corner.text,corner.question,m.text);
         else{bumpAnswerRevision();say("需要你处理",m.text,"failure_visible");}
       }else if(m.kind==="turn_error"){
+        call.resumeAfterIdle=false;
         clearChoices();
         stopSpeech();reply="";
         live.hearing=false;live.problem=true;live.lastAnswer="";
@@ -4017,20 +4058,28 @@ function island(){
         syncTaskTokenLimitBusy();
       }
     }
+    let restart=null;
     live=call;state(true);panel("clear");stopSpeech();
     voiceSignal("loading");view?.status("正在连接，麦克风未开","","waking");
     try{
       if(!await attachMicCapture())return;
       unlisten=await listen("live",receive);
-      if(!current())return;
+      if(!captureCurrent())return;
       submitted=true;
       const end=await request("live",{...p,micProfile,stream:id,journalId});
-      if(current()){
+      // An off event alone cannot authorize a new call. Wait for the host and capture to finish.
+      if(end?.muted===true&&!end.stopped&&!end.error&&!end.limit&&call.resumeAfterIdle){
+        if(!mut_native.stopping||await mut_native.stopping)restart=requestedResume();
+      }
+      if(current()&&!restart){
+        if(!captureCurrent()||end?.error||end?.limit)pausedByIdleSilence=false;
         if(end?.stopped){
           listeningPaused=true;
+          pausedByIdleSilence=false;
           view?.render();
         }else if(end?.muted){
           listeningPaused=true;
+          if(!view&&pausedByIdleSilence)say("静默超时已关麦","按收音快捷键或点击麦克风重新开麦");
           // The host joins all final answers in this call. Only publish an unshown current-turn
           // answer that has not been dismissed or superseded by a newer error/problem card.
           if(live?.lastAnswer){
@@ -4072,6 +4121,7 @@ function island(){
       close(true);
       if(submitted)localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
     }
+    if(restart)void liveCall(restart,micProfile);
   }
   addEventListener("storage",e=>{
     if(e.key===prefKey()&&live)live.rescheduleIdlePause?.();
@@ -4331,7 +4381,7 @@ function island(){
     }
   });
   listen("voice-toggle",async ()=>{
-    if(live?.connected)return live.toggleMute();
+    if(live?.connected||live?.pausedByIdleSilence)return live.toggleMute();
     if(live){
       panel("stop");
       return;
@@ -4512,7 +4562,7 @@ function island(){
   }
   $("mic").onclick=async event=>{
     if(!event.isTrusted)return;
-    if(live?.connected){
+    if(live?.connected||live?.pausedByIdleSilence){
       await live.toggleMute();
       return;
     }
