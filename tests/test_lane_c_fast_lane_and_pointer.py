@@ -261,9 +261,7 @@ def test_fast_lane_match_latency_under_2ms_and_boundaries():
 
     t0 = time.perf_counter()
     for txt, app in samples:
-        intent, elapsed_ms = match_fast_lane(
-            txt, mode="drive", platform="macos", app=app, last_scroll=None, now=now
-        )
+        intent, elapsed_ms = match_fast_lane(txt, mode="drive", platform="macos", app=app, last_scroll=None, now=now)
         assert intent is not None, f"expected fast-lane match for {txt!r}"
         assert elapsed_ms < 2.0, f"fast-lane match took {elapsed_ms:.3f} ms"
     avg_ms = (time.perf_counter() - t0) * 1000.0 / len(samples)
@@ -295,9 +293,7 @@ def test_fast_lane_match_latency_under_2ms_and_boundaries():
         assert intent is None
 
     # `plan_fast_lane` refuses bare click when no verified human pointer is present.
-    click_intent, _ = match_fast_lane(
-        "点一下", mode="drive", platform="macos", app="Safari", last_scroll=None, now=now
-    )
+    click_intent, _ = match_fast_lane("点一下", mode="drive", platform="macos", app="Safari", last_scroll=None, now=now)
     assert click_intent is not None
     f = _frame(seq=1)
     assert plan_fast_lane(click_intent, frame=f, pointer_px=None) is None

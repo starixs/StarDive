@@ -287,6 +287,7 @@ class QwenNativeVadDuplex:
         self._uploaded_ws_frames = [(ws, f) for ws, f in buf if f is not frame]
         target_ws = cur_ws
         if getattr(self.agent.adapter, "arch", "") == "realtime_ws" and hasattr(self.agent.adapter, "retire_socket"):
+
             async def _retire_bound() -> None:
                 if getattr(self.agent.adapter, "_ws", None) is target_ws:
                     with suppress(Exception):
@@ -1431,8 +1432,7 @@ class QwenNativeVadDuplex:
                     with suppress(Exception):
                         await a.adapter.retire_socket(
                             abort=True,
-                            preserve_goal=not getattr(a, "_memory_revoked", False)
-                            and not getattr(a, "_closed", False),
+                            preserve_goal=not getattr(a, "_memory_revoked", False) and not getattr(a, "_closed", False),
                         )
             if not c.enqueued:
                 if self.current is c:
@@ -1445,6 +1445,7 @@ class QwenNativeVadDuplex:
         self.active = c
         retired_for_discard = False
         try:
+
             async def _retire_if_discarded(*, notify: bool) -> bool:
                 nonlocal retired_for_discard
                 if not c.has_discarded_frame():
@@ -1465,8 +1466,7 @@ class QwenNativeVadDuplex:
                     retired_for_discard = True
                     await a.adapter.retire_socket(
                         abort=True,
-                        preserve_goal=not getattr(a, "_memory_revoked", False)
-                        and not getattr(a, "_closed", False),
+                        preserve_goal=not getattr(a, "_memory_revoked", False) and not getattr(a, "_closed", False),
                     )
                 if (
                     notify
@@ -1529,7 +1529,6 @@ class QwenNativeVadDuplex:
                     with suppress(Exception):
                         await a.adapter.retire_socket(
                             abort=True,
-                            preserve_goal=not getattr(a, "_memory_revoked", False)
-                            and not getattr(a, "_closed", False),
+                            preserve_goal=not getattr(a, "_memory_revoked", False) and not getattr(a, "_closed", False),
                         )
             self.arm_idle_disconnect()
