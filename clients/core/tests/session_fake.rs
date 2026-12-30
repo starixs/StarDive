@@ -2071,3 +2071,258 @@ fn dialog_hint_ttl_matches_macos_750ms_focus_hint_lifetime() {
         Duration::from_millis(750)
     );
 }
+
+#[test]
+fn seen_cmd_ids_never_evict_past_512_handles_out_of_order_nack_and_new_session() {
+    let (mut c, mut brain, h) = drive_session();
+
+    // 1. 520 unique canonical IDs (c_000000000001..c_000000000520) + arbitrary IDs ("first", "2".."513").
+    let first_res = command(&mut brain, &mut c, json!([cmd("c_000000000001", "press a")]));
+    assert_eq!(first_res[0]["ok"], true);
+    let posted_after_first = h.posted.borrow().len();
+    assert!(posted_after_first > 0);
+
+    let batch_canon: Vec<Value> = (2u64..=520)
+        .map(|n| cmd(&format!("c_{n:012}"), "say \"ok\""))
+        .collect();
+    let batch_res = command(&mut brain, &mut c, Value::Array(batch_canon));
+    assert_eq!(batch_res.len(), 519);
+
+    // Replay c_000000000001 after 520 unique canonical commands -> dropped (no exec, no receipt).
+    brain.say("computer.commands", json!({"cmds": [cmd("c_000000000001", "press a")]}));
+    c.pump(T).unwrap();
+    assert!(brain.idle(), "replayed c_000000000001 must emit no duplicate receipt");
+    assert_eq!(h.posted.borrow().len(), posted_after_first);
+
+    // Arbitrary string IDs past 512 ("first" + "2".."513").
+    let arb_first = command(&mut brain, &mut c, json!([cmd("first", "press b")]));
+    assert_eq!(arb_first[0]["ok"], true);
+    let posted_after_arb = h.posted.borrow().len();
+    assert!(posted_after_arb > posted_after_first);
+
+    let batch_arb: Vec<Value> = (2..=513).map(|n| cmd(&n.to_string(), "say \"ok\"")).collect();
+    let arb_res = command(&mut brain, &mut c, Value::Array(batch_arb));
+    assert_eq!(arb_res.len(), 512);
+
+    brain.say("computer.commands", json!({"cmds": [cmd("first", "press b")]}));
+    c.pump(T).unwrap();
+    assert!(brain.idle(), "replayed arbitrary 'first' must emit no duplicate receipt");
+    assert_eq!(h.posted.borrow().len(), posted_after_arb);
+
+    // 2. Out-of-order canonical IDs and skipped gaps across 600 commands.
+    let ooo_res = command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("c_000000000903", "say \"3\""),
+            cmd("c_000000000901", "say \"1\""),
+            cmd("c_000000000902", "say \"2\"")
+        ]),
+    );
+    assert_eq!(ooo_res.len(), 3);
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [
+            cmd("c_000000000901", "press c"),
+            cmd("c_000000000902", "press c"),
+            cmd("c_000000000903", "press c")
+        ]}),
+    );
+    c.pump(T).unwrap();
+    assert!(brain.idle());
+    assert_eq!(h.posted.borrow().len(), posted_after_arb);
+
+    let gap_start = command(&mut brain, &mut c, json!([cmd("c_000000001001", "say \"g1\"")]));
+    assert_eq!(gap_start.len(), 1);
+    let gap_after: Vec<Value> = (1003u64..=1602)
+        .map(|n| cmd(&format!("c_{n:012}"), "say \"g\""))
+        .collect();
+    assert_eq!(command(&mut brain, &mut c, Value::Array(gap_after)).len(), 600);
+    brain.say("computer.commands", json!({"cmds": [cmd("c_000000001001", "press c")]}));
+    c.pump(T).unwrap();
+    assert!(brain.idle());
+    assert_eq!(h.posted.borrow().len(), posted_after_arb);
+
+    // 3. Replay of a cancelled (LiveActivity cancel_actions) or NACKed cmd_id is rejected.
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [
+            cmd("c_000000002001", "wait 5000"),
+            cmd("c_000000002002", "press d")
+        ]}),
+    );
+    c.pump(T).unwrap();
+    brain.say(
+        "live.activity",
+        json!({"who": "user", "active": true, "interrupted": true, "cancel_actions": true}),
+    );
+    c.pump(T).unwrap();
+    while !brain.idle() {}
+    let posted_after_cancel = h.posted.borrow().len();
+    brain.say("computer.commands", json!({"cmds": [cmd("c_000000002002", "press d")]}));
+    c.pump(T).unwrap();
+    assert!(brain.idle(), "replayed cancelled cmd_id must emit no receipt");
+    assert_eq!(h.posted.borrow().len(), posted_after_cancel);
+
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [
+            cmd("c_000000002003", "hold shift"),
+            cmd("c_000000002004", "wait 5000"),
+            cmd("c_000000002005", "press e")
+        ]}),
+    );
+    c.pump(T).unwrap();
+    brain.expect("computer.command.results");
+    assert_eq!(c.on_user_event(CLICK).unwrap(), Decision::Interrupt);
+    let nack = brain.expect("computer.input.nack");
+    assert_eq!(nack["cmd_ids"], json!(["c_000000002004", "c_000000002005"]));
+    let posted_after_nack = h.posted.borrow().len();
+    brain.say("computer.commands", json!({"cmds": [cmd("c_000000002005", "press e")]}));
+    c.pump(T).unwrap();
+    assert!(brain.idle(), "replayed NACKed cmd_id must emit no receipt");
+    assert_eq!(h.posted.borrow().len(), posted_after_nack);
+
+    // 4. New session starts fresh from c_000000000001 cleanly.
+    brain.say("session.created", json!({"session": "s_2", "brain": "freefall/0.2"}));
+    c.pump(T).unwrap();
+    let fresh_res = command(&mut brain, &mut c, json!([cmd("c_000000000001", "press f")]));
+    assert_eq!(fresh_res.len(), 1);
+    assert_eq!(fresh_res[0]["ok"], true);
+    assert!(h.posted.borrow().len() > posted_after_nack);
+}
+
+#[test]
+fn command_result_at_uses_posted_timestamp_and_unverified_failures_report_posted() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct DelayedOutcome {
+        result: Result<&'static str, &'static str>,
+        via: &'static str,
+        delay: Duration,
+    }
+
+    struct DelayedPostedInput {
+        inner: Box<dyn Input>,
+        next: Rc<RefCell<DelayedOutcome>>,
+        posted_at: Option<Instant>,
+        posted_via: Option<&'static str>,
+    }
+
+    impl Input for DelayedPostedInput {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn post(
+            &mut self,
+            events: &[PlannedEvent],
+            mode: Mode,
+            target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            let spec = self.next.borrow().clone();
+            let _ = self.inner.post(events, mode, target);
+            self.posted_at = Some(Instant::now());
+            self.posted_via = Some(spec.via);
+            std::thread::sleep(spec.delay);
+            match spec.result {
+                Ok(v) => Ok(v),
+                Err(e) => Err(e.into()),
+            }
+        }
+        fn held(&self) -> Vec<String> {
+            self.inner.held()
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            self.inner.release_all()
+        }
+        fn let_go(&mut self) -> Result<Vec<String>, String> {
+            self.inner.let_go()
+        }
+        fn take_posted_at(&mut self) -> Option<Instant> {
+            self.posted_at.take()
+        }
+        fn take_posted_via(&mut self) -> Option<&'static str> {
+            self.posted_via.take()
+        }
+    }
+
+    let outcome = Rc::new(RefCell::new(DelayedOutcome {
+        result: Ok("hid-events"),
+        via: "hid-events",
+        delay: Duration::from_millis(45),
+    }));
+    let outcome_for_input = Rc::clone(&outcome);
+    let (mut c, mut brain, _h) = drive_session_with(move |inner| {
+        Box::new(DelayedPostedInput {
+            inner,
+            next: outcome_for_input,
+            posted_at: None,
+            posted_via: None,
+        })
+    });
+
+    // 1. Successful posted command with delayed post-dispatch readback: `at` reflects posted_at, not post_run.
+    let before_ok = c.now();
+    let ok_res = command(&mut brain, &mut c, json!([cmd("c_000000000001", "press a")]));
+    let after_ok = c.now();
+    assert_eq!(ok_res[0]["ok"], true);
+    let ok_at = ok_res[0]["at"].as_f64().unwrap();
+    assert!(
+        ok_at >= before_ok && after_ok - ok_at >= 0.030,
+        "ok receipt at={ok_at} must reflect posted_at before delayed return (before={before_ok}, after={after_ok})"
+    );
+
+    // 2. Unverified AX/post-delivery failure (`press_unverified` via `ax-press`) preserves posted_at and reports posted.
+    *outcome.borrow_mut() = DelayedOutcome {
+        result: Err("press_unverified"),
+        via: "ax-press",
+        delay: Duration::from_millis(45),
+    };
+    let before_press = c.now();
+    let press_res = command(&mut brain, &mut c, json!([cmd("c_000000000002", "click 20 30")]));
+    let after_press = c.now();
+    assert_eq!(press_res[0]["ok"], false);
+    assert_eq!(press_res[0]["error"], "press_unverified");
+    assert_eq!(press_res[0]["observed"], json!({"via": "ax-press", "posted": "unknown"}));
+    let press_at = press_res[0]["at"].as_f64().unwrap();
+    assert!(
+        press_at >= before_press && after_press - press_at >= 0.030,
+        "press_unverified receipt at={press_at} must reflect posted_at (before={before_press}, after={after_press})"
+    );
+
+    // 3. `effect_unknown` on Alt+F4 reports `via` + `posted: "unknown"` + `quit: "unverified"`,
+    //    uses pre-wait `posted_at` (earlier than flushed `stale_target` receipts), and flushes queue cleanly.
+    *outcome.borrow_mut() = DelayedOutcome {
+        result: Err("effect_unknown"),
+        via: "hid-events",
+        delay: Duration::from_millis(45),
+    };
+    c.cfg.platform = Some("windows".into());
+    let flush_res = command(
+        &mut brain,
+        &mut c,
+        json!([
+            cmd("c_000000000003", "press alt+f4"),
+            cmd("c_000000000004", "click 10 20")
+        ]),
+    );
+    assert_eq!(flush_res.len(), 2);
+    assert_eq!(flush_res[0]["ok"], false);
+    assert_eq!(flush_res[0]["error"], "effect_unknown");
+    assert_eq!(
+        flush_res[0]["observed"],
+        json!({"via": "hid-events", "posted": "unknown", "quit": "unverified"})
+    );
+    assert_eq!(flush_res[1]["cmd_id"], "c_000000000004");
+    assert_eq!(flush_res[1]["ok"], false);
+    assert_eq!(flush_res[1]["error"], "stale_target");
+    assert_eq!(flush_res[1]["observed"], json!({"via": "none", "posted": "0"}));
+    let close_at = flush_res[0]["at"].as_f64().unwrap();
+    let flush_at = flush_res[1]["at"].as_f64().unwrap();
+    assert!(
+        flush_at - close_at >= 0.030,
+        "effect_unknown at={close_at} must reflect posted_at before delayed flush at={flush_at}"
+    );
+}

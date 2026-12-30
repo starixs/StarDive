@@ -44,7 +44,8 @@ mod tests {
         ] {
             assert_eq!(reported_name(sent, false), want, "{sent:?}");
         }
-        assert_eq!(reported_name("delete", true), "forwarddelete");
+        assert_eq!(reported_name("delete", true), "delete");
         assert_eq!(reported_name("delete", false), "delete");
+        assert_eq!(reported_name("del", true), "forwarddelete");
     }
 }

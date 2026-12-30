@@ -4931,7 +4931,6 @@ fn execute_live(
                             let now = Instant::now();
                             if let Some(card) = &pending_confirm
                                 && now < card.deadline
-                                && (!card.wire_id.starts_with("local-") || session.client.review_active(&card.wire_id))
                                 && bridge.active.load(Ordering::Acquire)
                                 && let Some(approved) = spoken_decision(tr, &card.wire_id, &card.summary, |seq, ok| {
                                     bridge.take_decision_audio(seq, ok)
@@ -6579,8 +6578,8 @@ fn begin_island_confirm(
         return; // A duplicate cannot extend the original deadline.
     }
     fail_closed_confirm(app, client, pending, trace.as_deref_mut());
-    let local = request.confirm_id.starts_with("local-");
-    if local && !client.review_active(&request.confirm_id) {
+    // Retired legacy `local-` confirmation cards always fail closed immediately.
+    if request.confirm_id.starts_with("local-") {
         if let Some(tr) = trace {
             tr.push_approval(&request.summary, false);
         }
@@ -6625,13 +6624,6 @@ fn begin_island_confirm(
         .unwrap_or_default()
         .as_millis()
         + remaining;
-    if local
-        && shown
-        && let Some(window) = app.get_webview_window("island")
-        && let Ok(hwnd) = window.hwnd()
-    {
-        freefall_windows::win::monitor::set_confirm_window(hwnd.0 as isize);
-    }
     if !shown
         || remaining == 0
         || request.summary.trim().is_empty()
@@ -6675,7 +6667,6 @@ fn poll_confirmation(
         .get_webview_window("island")
         .is_some_and(|w| crate::island::is_hwnd_visible(&w));
     let cancelled = !visible
-        || (card.wire_id.starts_with("local-") && !client.review_active(&card.wire_id))
         || client.stopped()
         || client.final_gate().last_interrupt_ts() > card.interrupt_ts;
     let answer = decision.as_ref().map(|(id, ok)| (id.as_str(), *ok));
@@ -8928,12 +8919,12 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
 #[test]
 fn spoken_authority_is_final_exact_and_bound_to_fresh_microphone_audio() {
     let mut tr: freefall_client_core::protocol::brain::LiveTranscript = serde_json::from_value(
-        json!({"role":"user","text":"确认","final":true,"confirm_id":"local-c1","audio_seq":50}),
+        json!({"role":"user","text":"确认","final":true,"confirm_id":"confirm-c1","audio_seq":50}),
     )
     .unwrap();
     let decide = |t: &freefall_client_core::protocol::brain::LiveTranscript, summary: &str| {
         let mut allowed = HashSet::from([50u32]);
-        spoken_decision(t, "local-c1", summary, |seq, _ok| allowed.remove(&seq))
+        spoken_decision(t, "confirm-c1", summary, |seq, _ok| allowed.remove(&seq))
     };
     assert_eq!(decide(&tr, "发送邮件"), Some(true));
     for yes in ["允许本次", "同意", "确定", "可以", "继续吧", "Yes", "Go Ahead"] {

@@ -576,7 +576,7 @@ class SeedRealtimeAgent(LiveAgent):
             not self.hosted
             or self.confirmation
             or not s.owner
-            or ("ax.controls" not in s.capabilities and not key.startswith("local-"))
+            or "ax.controls" not in s.capabilities
             or s.current not in s.user_tasks
             or s.live is not self
             or self.closed
