@@ -14,15 +14,19 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
+from websockets.exceptions import ConnectionClosed
+
 from freefall.audio import local_speech
 from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.redact import error_text, redact_provider_text
 from freefall.stardive.adapters.qwen_realtime import (
     HostedError,
+    InspectionRefusal,
     QwenRealtimeAdapter,
     direct_error,
     hosted_error,
     is_fatal_hosted_error,
+    is_inspection_refusal,
 )
 from freefall.stardive.arbiter import BargeInArbiter
 from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
@@ -80,6 +84,7 @@ class Speech:
     onset_hold_expired: bool = False
     created_mono: float = field(default_factory=time.monotonic)
     local_card: tuple[str, int | None] | None = None
+    preview_refused: bool = False
 
     def authorized(self):
         return self.permit is not None and self.permit.can_dispatch_action(*self.key)
@@ -1025,6 +1030,7 @@ class QwenDuplex:
             and self.native_stream
             and not c.busy
             and not c.preview
+            and not c.preview_refused
             and a.s.ring.newest() is not None
             and not a.s.frame_hold()
         )
@@ -1236,12 +1242,24 @@ class QwenDuplex:
                 if active_preview is None or active_preview.done():
                     a.context.previewing = False
                 return outputs
+            previous = getattr(a.adapter, "last_telemetry", None)
             c.preview_submit_t = time.monotonic()
             preview_tracked = (
                 a._begin_frame_upload(frame, duplex_epoch=epoch) if hasattr(a, "_begin_frame_upload") else []
             )
             try:
-                await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
+                result = await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
+            except asyncio.CancelledError:
+                # A frame change may retire the transport between its reader finishing
+                # and commit receiving the result. Never inherit the preceding turn's error.
+                current = getattr(a.adapter, "last_telemetry", None)
+                if current is not previous and is_inspection_refusal(getattr(current, "error", None)):
+                    c.preview_refused = True
+                raise
+            except (InspectionRefusal, ConnectionClosed) as exc:
+                if isinstance(exc, InspectionRefusal) or (exc.rcvd is not None and exc.rcvd.code == 4422):
+                    c.preview_refused = True
+                raise
             finally:
                 still_owner_epoch = epoch == self.wire_epoch and not getattr(a, "_closed", False)
                 if preview_tracked and hasattr(a, "_end_frame_upload"):
@@ -1252,6 +1270,8 @@ class QwenDuplex:
                     cur_ws = getattr(a.adapter, "_ws", None)
                     if cur_ws is not None and hasattr(a, "_retire_poisoned_ws"):
                         a._retire_poisoned_ws(cur_ws)
+            if is_inspection_refusal(getattr(result, "error", None)):
+                c.preview_refused = True
             return outputs
 
         c.preview = asyncio.create_task(predict())
@@ -1480,11 +1500,15 @@ class QwenDuplex:
             async for delta in a.adapter.stream_turn(**kwargs):
                 yield delta
             return
-        if c and pcm and c.preview:
-            c.preview_consumed = True
-            a.context.retire_previous_items = False
+        if c and pcm and (c.preview or c.preview_refused):
+            c.preview_consumed = c.preview is not None
+            if c.preview_consumed:
+                a.context.retire_previous_items = False
             try:
-                outputs = await c.preview
+                outputs = await c.preview if c.preview else ()
+                # Replacing a preview or resuming speech does not create a new utterance.
+                if c.preview_refused:
+                    raise InspectionRefusal()
                 for delta in (*c.released, *outputs):
                     yield delta
             finally:

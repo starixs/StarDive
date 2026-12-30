@@ -7,6 +7,8 @@ import base64
 from unittest.mock import AsyncMock
 
 import pytest
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
 
 from freefall.stardive.adapters import qwen_realtime as wire
 from freefall.stardive.context import ContextManager
@@ -156,16 +158,18 @@ def test_turn1_prompt_sync_fails_closed_when_socket_retired_during_clear(monkeyp
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("settled", [False, True])
 @pytest.mark.parametrize(
-    "exc_factory,expected_type",
+    "exc_factory,expected_type,terminal",
     [
-        (lambda: wire.HostedError("锐识积分不足，请充值后恢复监听。"), wire.HostedError),
-        (lambda: ConnectionError("dial reset"), ConnectionError),
-        (lambda: TimeoutError("dial timed out"), wire.ProviderError),
+        (lambda: wire.HostedError("锐识积分不足，请充值后恢复监听。"), wire.HostedError, True),
+        (lambda: ConnectionError("dial reset"), ConnectionError, False),
+        (lambda: TimeoutError("dial timed out"), wire.ProviderError, False),
+        (lambda: ConnectionClosedError(Close(4422, ""), None, None), wire.ProviderError, True),
     ],
 )
 def test_same_utterance_wire_epoch_handoff_propagates_prewarm_failure_without_double_dial(
-    monkeypatch, exc_factory, expected_type
+    monkeypatch, exc_factory, expected_type, terminal, settled
 ):
     async def run():
         started = asyncio.Event()
@@ -188,6 +192,16 @@ def test_same_utterance_wire_epoch_handoff_propagates_prewarm_failure_without_do
             transport.prewarm(0, 1)
             await asyncio.wait_for(started.wait(), 2)
 
+            if settled:
+                release_fail.set()
+                async with asyncio.timeout(2):
+                    while transport._warmup is not None:
+                        await asyncio.sleep(0)
+                assert transport.can_prewarm
+                if terminal:
+                    # A repeated prewarm for this phrase must also reuse the refusal.
+                    transport.prewarm(0, 1)
+
             await transport.send(1, 1, 0, SECOND)
             commit_task = asyncio.create_task(transport.commit(1, 1, audio_pcm=SECOND))
             await asyncio.sleep(0)
@@ -195,7 +209,8 @@ def test_same_utterance_wire_epoch_handoff_propagates_prewarm_failure_without_do
             release_fail.set()
             with pytest.raises(expected_type):
                 await asyncio.wait_for(commit_task, 2)
-            assert attempts == 1
+            # An in-flight failure still belongs to the original first send.
+            assert attempts == (2 if settled and not terminal else 1)
         finally:
             await transport.close()
             ctx.store.close()

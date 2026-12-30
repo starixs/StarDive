@@ -10,7 +10,7 @@ from typing import Awaitable, Callable
 from freefall.providers._http import WS_CLOSE_TIMEOUT_S, ws_close_bounded
 from freefall.redact import error_text, redact_provider_text
 from freefall.stardive.adapters.base import TurnTelemetry
-from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter, is_fatal_hosted_error
 from freefall.stardive.audio import CHUNK_BYTES
 from freefall.stardive.context import ContextManager
 from freefall.stardive.vision import ScaledFrame
@@ -77,6 +77,7 @@ class LazyTransport:
         self._max_pending_bytes = max_pending_bytes
         self._turn: _Turn | None = None
         self._warmup: _Warmup | None = None
+        self._failed_warmup: _Warmup | None = None
         self._last = (-1, -1)
         self._last_prewarm_key: tuple[int, int] = (-1, -1)
         self._cancelled = -1
@@ -149,7 +150,11 @@ class LazyTransport:
         """Open only the socket. The first send or text commit owns the turn and its key."""
         if not self.can_prewarm or epoch <= self._cancelled or not self._allowed(epoch, utterance_id):
             return
+        previous = self._failed_warmup
+        if previous and previous.utterance_id == utterance_id and previous.epoch <= epoch <= previous.epoch + 1:
+            return
         self._cancel_idle()
+        self._failed_warmup = None
         self._last_prewarm_key = max(self._last_prewarm_key, (epoch, utterance_id))
         deadline = asyncio.get_running_loop().time() + self._handshake_timeout_s
 
@@ -158,7 +163,22 @@ class LazyTransport:
                 self._check(self._turn)
             elif self._closed or epoch <= self._cancelled or not self._allowed(epoch, utterance_id):
                 return
-            await self._open(deadline)
+            try:
+                await self._open(deadline)
+            except Exception as exc:
+                # The pump sees an adopted warmup directly. Only carry an explicit
+                # terminal refusal across the handoff; a transient dial may recover.
+                warmup = self._warmup
+                if (
+                    warmup
+                    and warmup.task is asyncio.current_task()
+                    and not self._closed
+                    and epoch > self._cancelled
+                    and is_fatal_hosted_error(exc)
+                ):
+                    self._failed_warmup = warmup
+                    self._arm_idle(self._last)
+                raise
 
         task = asyncio.create_task(warm())
         self._warmup = _Warmup(epoch, utterance_id, task)
@@ -326,7 +346,8 @@ class LazyTransport:
         try:
             self._check(t)
             was_connected = getattr(self._adapter, "_ws", None) is not None
-            warmup, self._warmup = self._warmup, None
+            warmup = self._warmup or self._failed_warmup
+            self._warmup = self._failed_warmup = None
             if warmup is not None:
                 # QwenDuplex calls prewarm(wire_epoch, uid) before bumping wire_epoch += 1
                 # on the same utterance's first send()/stream(). Treat an uncancelled
@@ -477,7 +498,7 @@ class LazyTransport:
         try:
             await asyncio.sleep(self._tail)
             if not self._closed and self._last == key and self._turn is None:
-                self._warmup = None
+                self._warmup = self._failed_warmup = None
                 _log.info("lazy_transport_idle_disconnect key=%s tail_s=%.1f", key, self._tail)
                 await self._adapter.disconnect_idle()
         finally:
@@ -487,6 +508,8 @@ class LazyTransport:
     def mark_cancelled(self, epoch: int, *, clear_audio: bool = False) -> None:
         """Publish cancellation on the owner loop before its authority or epoch changes."""
         self._cancelled = max(epoch, self._cancelled)
+        if self._failed_warmup and (self._closed or self._failed_warmup.epoch <= epoch):
+            self._failed_warmup = None
         t = self._turn
         if t and t.key[0] <= epoch:
             t.preserve_socket = clear_audio and not t.committing

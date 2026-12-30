@@ -48,6 +48,7 @@ from freefall.redact import batch_redactor, error_text, redact_provider_text
 from ..stardive.adapters.base import ModelSessionAdapter
 from freefall.stardive.adapters.qwen_realtime import (
     HostedError,
+    InspectionRefusal,
     QwenRealtimeAdapter,
     direct_error,
     fatal_hosted_status,
@@ -4178,7 +4179,16 @@ class QwenDirectLiveAgent:
             self.context.system_prompt = base_prompt
             update_prompt = getattr(self.adapter, "update_system_prompt", None)
             if callable(update_prompt):
-                await update_prompt(base_prompt)
+                try:
+                    await update_prompt(base_prompt)
+                except InspectionRefusal as exc:
+                    self._busy = False
+                    self.stats["last_error"] = "data_inspection_failed"
+                    if not self._turn_block_reason(turn_authority):
+                        await self._emit_action_failure(str(exc), text_input=text_input)
+                        if not self._closed and not self.s.stopping and not self._has_queued_task():
+                            await self.s.label("Listening")
+                    return
         if text_input:
             if self.context.voice_floor is not None:
                 goal = self.context.primary_goal
