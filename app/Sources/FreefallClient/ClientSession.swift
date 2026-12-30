@@ -2363,10 +2363,9 @@ public final class ClientSession {
                 stopSpeaking()
                 flushVoice()
             }
-            // Island supports dialogue-based confirmation for both live voice and typed replies
-            // (zero click buttons). Non-voice typed replies need at least 30 s (capped by countdown_s)
-            // so users can read the summary and type a reply instead of expiring on a 3 s pill timer.
-            let limit = (o.islandMode && !spoken) ? max(confirmCountdown, 30) : confirmCountdown
+            // Honor the user's configured confirmation wait directly (clamped only by the server's
+            // request countdown_s) so changing confirmation timeout in Settings takes effect.
+            let limit = confirmCountdown
             events.confirmationShown(r)
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: limit), voice: spoken,
@@ -3645,6 +3644,10 @@ public final class ClientSession {
     /// (updated on main thread by `IslandPanel` on show/hide/move/resize) so `CGEventTap`
     /// never performs synchronous WindowServer IPC (`NSWindow.windowNumber(at:...)`).
     public var cachedIslandRect: () -> CGRect? = { OwnWindows.islandFrameSnapshot }
+    /// Pure-memory cached key-window state of StarDive's floating Agent Island panel
+    /// (updated on main thread by `IslandPanel.becomeKey`/`resignKey`) so typing into
+    /// StarDive's own confirmation/chat input never registers as a target-app takeover.
+    public var cachedIslandKey: () -> Bool = { OwnWindows.islandKeySnapshot }
     private let emergencyReleaseQueue = DispatchQueue(
         label: "com.starixs.StarDive.emergency-release",
         qos: .userInteractive
@@ -3713,6 +3716,8 @@ public final class ClientSession {
         case .mouseUp:
             generationLock.withLock { _ownIslandDragOrigin = .none }
             return false
+        case .keyDown, .keyUp, .flagsChanged:
+            return cachedIslandKey()
         default:
             return false
         }
@@ -3748,6 +3753,8 @@ public final class ClientSession {
             if let x = input.x, let y = input.y, isOwnFloatingWindowPoint(x: x, y: y) {
                 return
             }
+        case .keyDown, .keyUp, .flagsChanged:
+            if cachedIslandKey() { return }
         default:
             if let x = input.x, let y = input.y, isOwnFloatingWindowPoint(x: x, y: y) {
                 return

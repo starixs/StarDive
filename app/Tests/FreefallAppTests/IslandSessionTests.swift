@@ -443,3 +443,41 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
     #expect(state.draft == "未发送的草稿")
     #expect(state.confirmDraft.isEmpty)
 }
+
+@MainActor
+@Test func unsolicitedConfirmDoesNotStealKeyboardFocusAndHonorsTimeoutSetting() throws {
+    let state = onboardingState()
+    state.onboarded = true
+    state.status = .connected
+    state.overlay.islandMode = true
+    let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+    state.session = client
+    state.wire(client)
+
+    // Default countdown is 30 s (range 1...60), and non-voice Island honors the user setting directly.
+    #expect(state.countdown == 30)
+    state.countdown = 7
+    #expect(client.confirmCountdown == 7)
+    client.confirm(ConfirmRequest(confirmID: "c-7s", cmdID: nil, summary: "确认在终端执行命令：npm test？", countdown: 60))
+    let card = try #require(state.overlay.model.confirm)
+    #expect(card.total == 7)
+
+    let island = IslandSession(state: state)
+    island.refresh()
+    // Unsolicited confirmation opens the inline reply input WITHOUT stealing keyboard focus.
+    #expect(island.phase == .approval)
+    #expect(island.pillPhase == .typing)
+    #expect(!island.shouldAutoFocusTyping)
+
+    // Explicit keyboard invocation focuses the confirmation input.
+    island.send(.edit)
+    #expect(island.shouldAutoFocusTyping)
+
+    // Expanded cancel phrases ("停下", "不行") decline cleanly.
+    #expect(BuddyModel.Confirm.parseDialogueReply("停下", summary: card.summary) == false)
+    #expect(BuddyModel.Confirm.parseDialogueReply("不行！", summary: card.summary) == false)
+    state.confirmDraft = "停下"
+    island.submit()
+    #expect(state.pendingDecision == nil)
+    #expect(island.shouldAutoFocusTyping)
+}

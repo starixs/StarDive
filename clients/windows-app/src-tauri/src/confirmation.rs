@@ -19,7 +19,7 @@ pub fn configure(cfg: &mut ClientConfig, enabled: bool) {
 }
 
 pub fn task_limit(req: &Value) -> Duration {
-    Duration::from_secs(req["confirmTimeout"].as_i64().unwrap_or(3).clamp(1, 10) as u64)
+    Duration::from_secs(req["confirmTimeout"].as_i64().unwrap_or(30).clamp(1, 60) as u64)
 }
 
 pub const LIVE_LIMIT: Duration = Duration::from_secs(30);
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn limits_follow_the_execution_path_and_never_extend_the_request() {
         let now = Instant::now();
-        for seconds in [1, 3, 5, 10] {
+        for seconds in [1, 3, 5, 10, 30, 60] {
             let req = json!({"confirmTimeout":seconds,"speech":"raixis-live"});
             let card = Card::new("delete", 60.0, task_limit(&req), now).unwrap();
             assert_eq!(card.deadline - now, Duration::from_secs(seconds));
@@ -211,10 +211,10 @@ mod tests {
             json!({"confirmTimeout":"10"}),
             json!({"confirmTimeout":true}),
         ] {
-            assert_eq!(task_limit(&req), Duration::from_secs(3));
+            assert_eq!(task_limit(&req), Duration::from_secs(30));
         }
         assert_eq!(task_limit(&json!({"confirmTimeout":-1})), Duration::from_secs(1));
-        assert_eq!(task_limit(&json!({"confirmTimeout":11})), Duration::from_secs(10));
+        assert_eq!(task_limit(&json!({"confirmTimeout":61})), Duration::from_secs(60));
         assert_eq!(
             Card::new("send", 60.0, LIVE_LIMIT, now).unwrap().deadline - now,
             Duration::from_secs(30)

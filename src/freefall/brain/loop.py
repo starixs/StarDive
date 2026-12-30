@@ -1557,6 +1557,13 @@ class Brain:
             timing.extra["risk_backend"] = verdict.backend
         if verdict.action == "deny":
             self._turn_had_error = True
+            live_step = getattr(self.executor, "live_step", None)
+            if (
+                live_step is not None
+                and getattr(live_step, "error", None) == "not_dispatched"
+                and verdict.reason.endswith("(not confirmed)")
+            ):
+                live_step.error = "confirm_declined"
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)
             timing.dispatched_t = self.clock.now()

@@ -775,6 +775,8 @@ class WireGate(SafetyGate):
             countdown_s=60,
         )
         await s.label("Working")
+        if approved is not True and self.live_step is not None and self.live_step.error == "not_dispatched":
+            self.live_step.error = "confirm_timeout" if approved is None else "confirm_declined"
         return approved is True
 
     def _delegates_confirm_to_client(self) -> bool:

@@ -391,7 +391,7 @@ _CONFIRM_APPROVE_RE = re.compile(
     re.I,
 )
 _CONFIRM_CANCEL_RE = re.compile(
-    r"^(?:取消|拒绝|不要|不用了?|别发了?|不发了?|算了|停止|终止|不执行|不允许|"
+    r"^(?:取消|拒绝|不要|不用了?|别发了?|不发了?|算了|停止|停下|不行|终止|不执行|不允许|"
     r"cancel|decline|deny|reject|no|nope|stop|abort|don'?t(?:\s+send)?)[。！!.,，\s]*$",
     re.I,
 )
@@ -512,6 +512,10 @@ def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
         return "未通过本地安全确认，已取消操作。"
     if code in ("readonly_mode", "skipped:readonly_mode") or base == "readonly_mode":
         return "当前处于只读模式，未执行键鼠操作。"
+    if base == "confirm_declined":
+        return "你已取消该操作，未执行。"
+    if base == "confirm_timeout":
+        return "等待确认超时，未执行该操作。"
     if base == "confirm_target_changed":
         return "等待确认期间目标窗口或控件已变化，未执行操作，请确认当前画面后再试。"
     if base == "stale_context":
@@ -1536,6 +1540,12 @@ class QwenDirectLiveAgent:
         self._pending_ask_options: list[str] = []
         self._voice_question = ""
         self._pending_confirm: _PendingConfirm | None = None
+        self._confirm_transcriber = local_transcriber
+        self._wire_confirm_id: str | None = None
+        self._wire_confirm_mic_seq: int | None = None
+        self._wire_confirm_vad: SpectralSileroVAD | None = None
+        self._wire_confirm_pcm = bytearray()
+        self._wire_confirm_tasks: set[asyncio.Task[Any]] = set()
         self._roi_reobserved_target: tuple[int, int] | None = None
         self._checkpoint_paused: bool = False
         self._takeover_paused: bool = False
@@ -2004,6 +2014,8 @@ class QwenDirectLiveAgent:
         if self._closed or self._retiring or worker is not self._worker:
             return
         self._closed = True
+        if self._wire_confirm_id is not None:
+            self.end_confirmation(self._wire_confirm_id)
         self._busy = False
         reason = "cancelled" if worker.cancelled() else "unexpected_exit"
         if error is not None:
@@ -2103,6 +2115,8 @@ class QwenDirectLiveAgent:
             pending_writes.add(writer)
             writer.add_done_callback(pending_writes.discard)
         self._closed = True
+        if self._wire_confirm_id is not None:
+            self.end_confirmation(self._wire_confirm_id)
         stopping = self.cancel_tools()
         if self._revoke_close_task is not None and not self._revoke_close_task.done():
             stopping.append(self._revoke_close_task)
@@ -2714,12 +2728,140 @@ class QwenDirectLiveAgent:
         if self.flywheel is not None:
             self.flywheel.record_event(kind, {"turn": self.stats["turns"], **fields})
 
+    def _confirm_recognizer(self):
+        if self._confirm_transcriber is not None:
+            return self._confirm_transcriber
+        if self.duplex is not None and self.duplex.recognizer is not None:
+            return self.duplex.recognizer
+        try:
+            if local_speech.is_bundled(local_speech.BUNDLED_DEFAULT):
+                return local_speech.LocalTranscription(local_speech.BUNDLED_DEFAULT)
+        except OSError:
+            return None
+        return None
+
+    def begin_confirmation(self, key: str) -> bool:
+        if (
+            self._closed
+            or self._audio_paused
+            or self.s.live is not self
+            or self.s.stopping
+            or self.s.guard_tripped()
+            or self._wire_confirm_id is not None
+        ):
+            return False
+        if self._confirm_recognizer() is None:
+            return False
+        self._wire_confirm_id = key
+        self._wire_confirm_mic_seq = None
+        self._wire_confirm_pcm.clear()
+        self._wire_confirm_vad = SpectralSileroVAD(silence_ms=500)
+        # Discard any pre-prompt audio so speech spoken before the confirmation card
+        # appeared can never resolve or interrupt it.
+        self._pcm16_buf.clear()
+        self.vad.reset()
+        self.onset_gate.reset()
+        if self.native_vad:
+            self.native_vad.reset_gate()
+        if self.duplex:
+            self.duplex.reset_gate()
+        return True
+
+    def end_confirmation(self, key: str) -> None:
+        if self._wire_confirm_id != key:
+            return
+        self._wire_confirm_id = None
+        self._wire_confirm_mic_seq = None
+        self._wire_confirm_pcm.clear()
+        self._wire_confirm_vad = None
+        for task in list(self._wire_confirm_tasks):
+            if not task.done():
+                task.cancel()
+        self._wire_confirm_tasks.clear()
+
+    def note_microphone(self, seq: int, pcm: bytes) -> None:
+        if self._wire_confirm_id is not None and any(pcm):
+            self._wire_confirm_mic_seq = seq
+
+    def _feed_wire_confirm_audio(self, payload: bytes, seq: int | None) -> None:
+        key = self._wire_confirm_id
+        vad = self._wire_confirm_vad
+        if key is None or vad is None or not payload:
+            return
+        if seq is not None and any(payload):
+            self._wire_confirm_mic_seq = seq
+        pcm16 = resample_pcm16(payload, self.rate, SAMPLE_RATE)
+        self._wire_confirm_pcm.extend(pcm16)
+        while len(self._wire_confirm_pcm) >= CHUNK_BYTES:
+            chunk = bytes(self._wire_confirm_pcm[:CHUNK_BYTES])
+            del self._wire_confirm_pcm[:CHUNK_BYTES]
+            utt = vad.feed(chunk)
+            if utt is not None:
+                self._dispatch_wire_confirm_utterance(key, utt.pcm, seq or self._wire_confirm_mic_seq)
+
+    def _dispatch_wire_confirm_utterance(self, key: str, pcm: bytes, audio_seq: int | None) -> None:
+        if self._wire_confirm_id != key or key not in self.s.pending:
+            return
+        task = self._track_bg_task(
+            asyncio.create_task(
+                self._handle_wire_confirm_utterance(key, pcm, audio_seq),
+                name=f"qwen-wire-confirm-{key[:8]}",
+            )
+        )
+        self._wire_confirm_tasks.add(task)
+        task.add_done_callback(self._wire_confirm_tasks.discard)
+
+    async def _handle_wire_confirm_utterance(self, key: str, pcm: bytes, audio_seq: int | None) -> None:
+        if self._wire_confirm_id != key or key not in self.s.pending:
+            return
+        recognizer = self._confirm_recognizer()
+        if recognizer is None:
+            return
+        try:
+            async with asyncio.timeout(5.0):
+                text = await recognizer.transcribe(pcm, SAMPLE_RATE)
+        except Exception:
+            return
+        if (
+            not text
+            or self._wire_confirm_id != key
+            or key not in self.s.pending
+            or self._closed
+            or self.s.stopping
+            or self.s.guard_tripped()
+            or self.s.live is not self
+        ):
+            return
+        cleaned = text.strip()
+        if spoken_decision.declined(cleaned) or is_stop(cleaned):
+            self.s.resolve(key, False)
+            return
+        phrase = spoken_decision.affirmative(cleaned)
+        if not phrase or audio_seq is None:
+            return
+        summary = self.s._pending_confirms.get(key, "")
+        if not spoken_decision.agrees_with(phrase, summary):
+            return
+        # Never approve directly on the Brain: emit a client-verifiable live.transcript
+        # so the client independently checks confirm_id and post-settle live mic audio_seq.
+        await self.s.emit(
+            "live.transcript",
+            role="user",
+            final=True,
+            text=phrase,
+            confirm_id=key,
+            audio_seq=audio_seq,
+        )
+
     def feed_audio(self, payload: bytes, seq: int | None = None) -> None:
         self.feed_audio_packet(payload, seq, None)
 
     async def feed_audio_packet_async(self, payload: bytes, seq: int | None, client_ts: float | None) -> None:
         """Async WS ingress: runs 50 Hz duplex AudioGate/VAD inference off the event loop."""
         if self._closed or self._audio_paused or not payload:
+            return
+        if self._wire_confirm_id is not None:
+            self._feed_wire_confirm_audio(payload, seq)
             return
         controller = self.native_vad or self.duplex
         if controller:
@@ -2751,6 +2893,9 @@ class QwenDirectLiveAgent:
 
     def feed_audio_packet(self, payload: bytes, seq: int | None, client_ts: float | None) -> None:
         if self._closed or self._audio_paused or not payload:
+            return
+        if self._wire_confirm_id is not None:
+            self._feed_wire_confirm_audio(payload, seq)
             return
         controller = self.native_vad or self.duplex
         if controller:
@@ -2923,6 +3068,11 @@ class QwenDirectLiveAgent:
 
     def flush_audio(self) -> None:
         """Flush buffered speech (useful for finite audio clips in tests/replay)."""
+        if self._wire_confirm_id is not None and self._wire_confirm_vad is not None:
+            utt = self._wire_confirm_vad.flush()
+            if utt is not None:
+                self._dispatch_wire_confirm_utterance(self._wire_confirm_id, utt.pcm, self._wire_confirm_mic_seq)
+            return
         controller = self.native_vad or self.duplex
         if controller:
             if self._pcm16_buf:
@@ -3132,6 +3282,8 @@ class QwenDirectLiveAgent:
             return False
         if self._has_active_or_queued_task():
             self._audio_paused = True
+            if self._wire_confirm_id is not None:
+                self.end_confirmation(self._wire_confirm_id)
             if self.native_vad:
                 self.native_vad.reset_gate()
                 self.native_vad.reset_candidate("cancelled")

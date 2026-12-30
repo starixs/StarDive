@@ -99,10 +99,17 @@ struct AgentIsland: View {
             else { session.send(state.canStop ? .stop : .dismiss) }
         }
         .onChange(of: phase, initial: true) { _, new in
-            if new == .typing { DispatchQueue.main.async { typing = true } }
+            if new == .typing && session.shouldAutoFocusTyping {
+                DispatchQueue.main.async { typing = true }
+            }
             if (new == .typing || new == .hidden) && panelDragActive {
                 panelDragActive = false
                 if new == .typing { session.dragEnd?() }
+            }
+        }
+        .onChange(of: session.shouldAutoFocusTyping) { _, wantsFocus in
+            if phase == .typing && wantsFocus {
+                DispatchQueue.main.async { typing = true }
             }
         }
         .onChange(of: session.isPanelDragging) { _, active in
@@ -229,7 +236,9 @@ struct AgentIsland: View {
                 let confirming = state.pendingDecision != nil
                 let activeBinding = confirming ? $state.confirmDraft : $state.draft
                 let activePlaceholder = confirming
-                    ? (state.confirmInputHint ?? tr("输入「同意」确认，或「取消」拒绝", "Type \"yes\" to confirm or \"cancel\""))
+                    ? (state.confirmInputHint ?? (session.shouldAutoFocusTyping
+                        ? tr("输入「同意」确认，或「取消」拒绝", "Type \"yes\" to confirm or \"cancel\"")
+                        : tr("点击此处输入「同意」确认，或「取消」拒绝", "Click here and type \"yes\" or \"cancel\"")))
                     : placeholder
                 let empty = (confirming ? state.confirmDraft : state.draft)
                     .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

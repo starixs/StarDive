@@ -146,7 +146,7 @@ for(const path of ["keyboard","shortcut"]){
   assert.equal(tasks[0].target,p.target);
   assert.equal(tasks[0].provider,p.provider);
   assert.equal(tasks[0].confirmRisky,true);
-  assert.equal(tasks[0].confirmTimeout,3);
+  assert.equal(tasks[0].confirmTimeout,30);
 }
 for(const [config,expected] of [
   [p,true],[{...p,confirmRisky:true},true],[{...p,confirmRisky:false},true],
@@ -158,7 +158,7 @@ for(const [config,expected] of [
   sample.ids.prompt.onkeydown(enter);
   assert.equal(sample.tasks[0].confirmRisky,expected);
 }
-for(const seconds of [1,3,5,10]){
+for(const seconds of [1,3,5,10,30,60]){
   const sample=island({...p,confirmTimeout:seconds});
   sample.ids.keyboard.onclick();
   sample.ids.prompt.value="Sample";

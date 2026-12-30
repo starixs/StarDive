@@ -434,7 +434,17 @@ struct SettingsView: View {
                     PreferenceRow(tr("等待确认", "Confirmation timeout")) {
                         Text(tr("\(state.countdown) 秒", "\(state.countdown) s")).font(T.monoStrong)
                             .padding(.horizontal, 11).frame(height: 28).background(P.quiet, in: RoundedRectangle(cornerRadius: 8))
-                        SeedCounter(label: tr("等待确认的秒数", "Seconds before declining"), value: $state.countdown, range: 1...10)
+                        SeedCounter(
+                            label: tr("等待确认的秒数", "Seconds before declining"),
+                            value: $state.countdown,
+                            range: 1...60,
+                            step: { current, delta in
+                                if delta < 0 {
+                                    return current > 10 ? max(10, current - 5) : current - 1
+                                }
+                                return current >= 10 ? min(60, current + 5) : current + 1
+                            }
+                        )
                     }
                     PreferenceHint(tr("请直接说出你的决定。超时未确认会自动拒绝。", "Say your decision aloud. Unanswered requests are declined on timeout."))
                 }

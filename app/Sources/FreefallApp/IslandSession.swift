@@ -263,6 +263,10 @@ final class IslandSession: ObservableObject {
     private var editing = false
     private var confirmEditing = false
     private var editingBeforeConfirm = false
+    /// Whether entering `.typing` should proactively call `makeKey()` and focus the text field.
+    /// User-initiated typing always auto-focuses; unsolicited confirmation popups never steal
+    /// keyboard focus from whichever app the user was typing in unless the Island was already editing.
+    @Published private(set) var shouldAutoFocusTyping = true
     private var presented = false
     private var invitation = false
     private var awaitingSpeech = false
@@ -336,6 +340,8 @@ final class IslandSession: ObservableObject {
                 invitation = false
                 editing = true
                 confirmEditing = true
+                shouldAutoFocusTyping = true
+                didChange(phase)
             }
             refresh()
             return
@@ -378,6 +384,7 @@ final class IslandSession: ObservableObject {
             state.cancelLiveStart()
             presented = true
             invitation = false
+            shouldAutoFocusTyping = true
             editing = true
         case .tapSpeech where state.usesUnifiedIsland:
             toggleLive()
@@ -405,6 +412,7 @@ final class IslandSession: ObservableObject {
             editing = false
             confirmEditing = false
             editingBeforeConfirm = false
+            shouldAutoFocusTyping = true
             finishEditing()
             invitation = false
             let keepVisible = state.live || (state.listeningPaused && state.usesUnifiedIsland)
@@ -473,10 +481,12 @@ final class IslandSession: ObservableObject {
             if outcome == .approved || outcome == .declined {
                 editing = false
                 confirmEditing = false
+                shouldAutoFocusTyping = true
                 finishEditing()
             } else {
                 editing = true
                 confirmEditing = true
+                shouldAutoFocusTyping = true
             }
             refresh()
             return
@@ -629,9 +639,11 @@ final class IslandSession: ObservableObject {
                 if !decision.voice {
                     editing = true
                     confirmEditing = true
+                    shouldAutoFocusTyping = editingBeforeConfirm
                 } else {
                     editing = false
                     confirmEditing = false
+                    shouldAutoFocusTyping = true
                     finishEditing()
                 }
             }
@@ -645,6 +657,7 @@ final class IslandSession: ObservableObject {
             confirmEditing = false
             editing = editingBeforeConfirm
             editingBeforeConfirm = false
+            shouldAutoFocusTyping = true
             if !editing { finishEditing() }
         }
         let activity = state.menuBarActivity.displayLabel

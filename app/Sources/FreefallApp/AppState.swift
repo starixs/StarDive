@@ -347,7 +347,7 @@ final class AppState: ObservableObject {
     }
     @Published var countdown: Int {
         didSet {
-            let clamped = min(10, max(1, countdown))
+            let clamped = min(60, max(1, countdown))
             if clamped != countdown {
                 countdown = clamped
                 return
@@ -2008,8 +2008,8 @@ final class AppState: ObservableObject {
         storedProviderName = initialProvider
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
         externalControlEnabled = d.bool(forKey: "externalControlEnabled")
-        let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
-        countdown = min(10, max(1, storedCountdown))
+        let storedCountdown = d.object(forKey: "countdown") as? Int ?? 30
+        countdown = min(60, max(1, storedCountdown))
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5

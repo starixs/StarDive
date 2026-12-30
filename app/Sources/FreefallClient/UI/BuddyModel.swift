@@ -121,7 +121,7 @@ public final class BuddyModel: ObservableObject {
                 return summary.range(of: "删除|删掉|废纸篓|回收站|delete|trash", options: [.regularExpression, .caseInsensitive]) != nil ? true : nil
             case "确认支付", "确定支付", "支付吧", "付款吧", "pay now":
                 return summary.range(of: "支付|付款|pay", options: [.regularExpression, .caseInsensitive]) != nil ? true : nil
-            case "取消", "拒绝", "不同意", "不允许", "不要", "不用", "不用了", "算了", "停止", "拒绝执行",
+            case "取消", "拒绝", "不同意", "不允许", "不要", "不用", "不用了", "算了", "停止", "停下", "不行", "拒绝执行",
                  "别删", "别删了", "不要删", "不要删了", "别付", "别付了", "不支付",
                  "no", "cancel", "reject", "deny", "decline", "stop":
                 return false
