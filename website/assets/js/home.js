@@ -97,9 +97,8 @@
         (r) => `
       <tr>
         <td>${escapeHtml(r[0])}</td>
-        <td class="col-stardive"><strong>${escapeHtml(r[1])}</strong></td>
-        <td>${escapeHtml(r[2])}</td>
-        <td>${escapeHtml(r[3])}</td>
+        <td>${escapeHtml(r[1])}</td>
+        <td class="col-stardive"><strong>${escapeHtml(r[2])}</strong></td>
       </tr>`
       )
       .join("");
