@@ -54,8 +54,9 @@ MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 BANNED_LEGACY_NAME = "sky" + "dive"
 SWIFT_WIRE_ERR_RE = re.compile(r'(?:\b(?:fail|refuse)\(\s*|error:\s*)"([a-z][a-z0-9_]*)(?::|"|\s[^"]*")')
 RUST_WIRE_ERR_RE = re.compile(
-    r'(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*)"([a-z][a-z0-9_]*)(?::|")'
-    r'|(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*)"([a-z][a-z0-9_]*_[a-z0-9_]+)\s',
+    r'(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*|uia_act_err\(\s*|\.map_err\(\s*\|[^|]*\|\s*(?:format!\(\s*)?)"([a-z][a-z0-9_]*)(?::|")'
+    r'|(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*)"([a-z][a-z0-9_]*_[a-z0-9_]+)\s'
+    r'|move\s*\|[^|]+\|\s*format!\(\s*"([a-z][a-z0-9_]*):',
     re.S,
 )
 RUST_WIRE_ERR_FILES = (
@@ -70,6 +71,7 @@ RUST_WIRE_ERR_FILES = (
     "clients/windows/src/win/ax.rs",
     "clients/windows/src/win/ax_guard.rs",
     "clients/windows/src/win/clipboard.rs",
+    "clients/windows/src/win/launch.rs",
     "clients/windows/src/win/overlay.rs",
     "clients/windows/src/win/review.rs",
     "clients/windows/src/background.rs",
@@ -135,8 +137,18 @@ def _load_json(name: str) -> dict:
     return data
 
 
+_UNEXPECTED_EXCEPTION_RE = re.compile(
+    r"(?:^|\b)(?:KeyError|TypeError|AttributeError|NameError|ValueError|RuntimeError|SyntaxError|IndexError|ZeroDivisionError|Traceback)\b"
+)
+
+
 class PendingTracker:
-    """Bidirectional pending-divergence tracker mirroring Swift and Rust runners."""
+    """Bidirectional pending-divergence tracker mirroring Swift and Rust runners.
+
+    Binds each pending entry to a non-empty structured divergence diagnostic and
+    rejects blank diagnostics, unrelated Python runtime exceptions, or drift from
+    optional `expected_error` / `expected_actual` fields on pending entries.
+    """
 
     def __init__(self, pending_doc: dict, allowed_suites: set[str], source_name: str = "pending_python.json") -> None:
         assert pending_doc.get("schema") == 1
@@ -146,6 +158,8 @@ class PendingTracker:
         self._seen: set[tuple[str, str]] = set()
         self.unlisted_divergences: list[str] = []
         self.stale_pending: list[str] = []
+        self.mismatched_pending: list[str] = []
+        self.recorded_divergences: dict[tuple[str, str], str] = {}
         for entry in pending_doc["cases"]:
             suite, cid = entry["suite"], entry["id"]
             if suite not in allowed_suites:
@@ -159,8 +173,31 @@ class PendingTracker:
         key = (suite, cid)
         self._seen.add(key)
         if key in self._entries:
+            entry = self._entries[key]
             if mismatch is None:
                 self.stale_pending.append(f"{suite}::{cid} now matches contract; remove it from {self._source_name}")
+                return
+            if not isinstance(mismatch, str) or not mismatch.strip():
+                self.mismatched_pending.append(
+                    f"{suite}::{cid}: pending divergence must include a non-empty diagnostic string"
+                )
+                return
+            self.recorded_divergences[key] = mismatch
+            expected_error = entry.get("expected_error")
+            expected_actual = entry.get("expected_actual")
+            if expected_error is not None and expected_error not in mismatch:
+                self.mismatched_pending.append(
+                    f"{suite}::{cid}: divergence drifted from expected_error={expected_error!r} (got {mismatch!r})"
+                )
+            if expected_actual is not None and str(expected_actual) not in mismatch:
+                self.mismatched_pending.append(
+                    f"{suite}::{cid}: divergence drifted from expected_actual={expected_actual!r} (got {mismatch!r})"
+                )
+            allows_exception = expected_error is not None and bool(_UNEXPECTED_EXCEPTION_RE.search(expected_error))
+            if not allows_exception and _UNEXPECTED_EXCEPTION_RE.search(mismatch):
+                self.mismatched_pending.append(
+                    f"{suite}::{cid}: unexpected runtime exception must not be masked by {self._source_name}: {mismatch!r}"
+                )
         elif mismatch is not None:
             self.unlisted_divergences.append(f"{suite}::{cid}: {mismatch}")
 
@@ -171,6 +208,9 @@ class PendingTracker:
         unknown = self.unknown_keys()
         assert not unknown, f"{self._source_name} references unknown fixture cases: {unknown}"
         assert not self.stale_pending, f"stale {self._source_name} entries:\n" + "\n".join(self.stale_pending)
+        assert not self.mismatched_pending, f"pending divergence mismatch in {self._source_name}:\n" + "\n".join(
+            self.mismatched_pending
+        )
         assert not self.unlisted_divergences, "unlisted contract divergences:\n" + "\n".join(self.unlisted_divergences)
 
 
@@ -229,6 +269,7 @@ class _FakeSession:
 def test_all_contract_json_files_parse_and_have_valid_schemas():
     expected_files = {
         "error_codes.json",
+        "error_feedback_cases.json",
         "gate1_cases.json",
         "arbiter_cases.json",
         "keys_cases.json",
@@ -339,10 +380,86 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
             assert isinstance(case.get("expect_review"), bool), f"{cid}: outcome case missing bool expect_review"
 
 
-def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
-    params = _load_json("platform_params.json")
-    inv = params["shared_invariants"]
-    adapt = params["platform_adaptations"]
+class _TrackedParams:
+    """Lightweight dict wrapper that records every accessed dot-separated leaf path."""
+
+    def __init__(self, data: dict, accessed: set[str], prefix: str = "") -> None:
+        self._data = data
+        self._accessed = accessed
+        self._prefix = prefix
+
+    def __getitem__(self, key: str):
+        val = self._data[key]
+        path = f"{self._prefix}.{key}" if self._prefix else key
+        if isinstance(val, dict):
+            return _TrackedParams(val, self._accessed, path)
+        self._accessed.add(path)
+        return val
+
+
+def _collect_leaf_paths(obj: dict, prefix: str = "", *, skip_top_keys: frozenset[str] = frozenset()) -> set[str]:
+    leaves: set[str] = set()
+    for k, v in obj.items():
+        if not prefix and k in skip_top_keys:
+            continue
+        path = f"{prefix}.{k}" if prefix else k
+        if isinstance(v, dict):
+            leaves.update(_collect_leaf_paths(v, path))
+        else:
+            leaves.add(path)
+    return leaves
+
+
+def _mutate_leaf_path(params: dict, dot_path: str) -> dict:
+    clone = json.loads(json.dumps(params))
+    parts = dot_path.split(".")
+    node = clone
+    for part in parts[:-1]:
+        node = node[part]
+    leaf_key = parts[-1]
+    val = node[leaf_key]
+    if isinstance(val, bool):
+        node[leaf_key] = not val
+    elif isinstance(val, int):
+        node[leaf_key] = val + 1
+    elif isinstance(val, float):
+        node[leaf_key] = val + 1.5
+    elif isinstance(val, str):
+        node[leaf_key] = f"{val}_mutated"
+    else:
+        raise AssertionError(f"unsupported platform_params leaf type at {dot_path}: {type(val)}")
+    return clone
+
+
+def _load_platform_param_sources() -> dict[str, str]:
+    files = {
+        "py_events": "src/freefall/act/events.py",
+        "swift_commands": "app/Sources/FreefallCore/Commands.swift",
+        "swift_safety": "app/Sources/FreefallCore/Safety.swift",
+        "swift_final_gate": "app/Sources/FreefallCore/FinalReviewGate.swift",
+        "swift_event_plan": "app/Sources/FreefallCore/EventPlan.swift",
+        "swift_client_session": "app/Sources/FreefallClient/ClientSession.swift",
+        "swift_capture": "app/Sources/FreefallClient/Capture.swift",
+        "swift_executor": "app/Sources/FreefallClient/Executor.swift",
+        "swift_ax_guard": "app/Sources/FreefallClient/LocalAXGuard.swift",
+        "swift_app_state": "app/Sources/FreefallApp/AppState.swift",
+        "rust_final_gate": "clients/core/src/final_gate.rs",
+        "rust_ax_guard": "clients/core/src/ax_guard.rs",
+        "rust_lines": "clients/core/src/lines.rs",
+        "rust_plan": "clients/core/src/plan.rs",
+        "rust_session": "clients/core/src/session.rs",
+        "win_keys": "clients/windows/src/keys.rs",
+        "win_review": "clients/windows/src/win/review.rs",
+        "win_session_host": "clients/windows-app/src-tauri/src/session_host.rs",
+    }
+    return {k: (ROOT / rel).read_text(encoding="utf-8") for k, rel in files.items()}
+
+
+def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) -> set[str]:
+    accessed: set[str] = set()
+    tracked = _TrackedParams(params, accessed)
+    inv = tracked["shared_invariants"]
+    adapt = tracked["platform_adaptations"]
 
     # Python runtime constant bindings
     assert inv["max_type_chars"] == MAX_TYPE_CHARS
@@ -353,24 +470,24 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     assert adapt["typing"]["macos"]["chunk_size"] == TYPE_CHUNK
     assert adapt["typing"]["windows"]["brain_drive_max_chars"] == WINDOWS_DRIVE_TYPE_CHARS
 
-    # Live source constant checks across Swift and Rust (no `or` loopholes, no bare-number matches)
-    swift_commands = (ROOT / "app/Sources/FreefallCore/Commands.swift").read_text(encoding="utf-8")
-    swift_safety = (ROOT / "app/Sources/FreefallCore/Safety.swift").read_text(encoding="utf-8")
-    swift_final_gate = (ROOT / "app/Sources/FreefallCore/FinalReviewGate.swift").read_text(encoding="utf-8")
-    swift_event_plan = (ROOT / "app/Sources/FreefallCore/EventPlan.swift").read_text(encoding="utf-8")
-    swift_client_session = (ROOT / "app/Sources/FreefallClient/ClientSession.swift").read_text(encoding="utf-8")
-    swift_capture = (ROOT / "app/Sources/FreefallClient/Capture.swift").read_text(encoding="utf-8")
-    swift_executor = (ROOT / "app/Sources/FreefallClient/Executor.swift").read_text(encoding="utf-8")
-    swift_ax_guard = (ROOT / "app/Sources/FreefallClient/LocalAXGuard.swift").read_text(encoding="utf-8")
-    swift_app_state = (ROOT / "app/Sources/FreefallApp/AppState.swift").read_text(encoding="utf-8")
-    rust_final_gate = (ROOT / "clients/core/src/final_gate.rs").read_text(encoding="utf-8")
-    rust_ax_guard = (ROOT / "clients/core/src/ax_guard.rs").read_text(encoding="utf-8")
-    rust_lines = (ROOT / "clients/core/src/lines.rs").read_text(encoding="utf-8")
-    rust_plan = (ROOT / "clients/core/src/plan.rs").read_text(encoding="utf-8")
-    rust_session = (ROOT / "clients/core/src/session.rs").read_text(encoding="utf-8")
-    win_keys = (ROOT / "clients/windows/src/keys.rs").read_text(encoding="utf-8")
-    win_review = (ROOT / "clients/windows/src/win/review.rs").read_text(encoding="utf-8")
-    win_session_host = (ROOT / "clients/windows-app/src-tauri/src/session_host.rs").read_text(encoding="utf-8")
+    py_events = sources["py_events"]
+    swift_commands = sources["swift_commands"]
+    swift_safety = sources["swift_safety"]
+    swift_final_gate = sources["swift_final_gate"]
+    swift_event_plan = sources["swift_event_plan"]
+    swift_client_session = sources["swift_client_session"]
+    swift_capture = sources["swift_capture"]
+    swift_executor = sources["swift_executor"]
+    swift_ax_guard = sources["swift_ax_guard"]
+    swift_app_state = sources["swift_app_state"]
+    rust_final_gate = sources["rust_final_gate"]
+    rust_ax_guard = sources["rust_ax_guard"]
+    rust_lines = sources["rust_lines"]
+    rust_plan = sources["rust_plan"]
+    rust_session = sources["rust_session"]
+    win_keys = sources["win_keys"]
+    win_review = sources["win_review"]
+    win_session_host = sources["win_session_host"]
 
     # Shared invariants live-bound on BOTH macOS (Swift) and Windows (Rust)
     assert f"window: Double = {inv['double_esc_window_s']}" in swift_safety
@@ -389,7 +506,14 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
         in swift_event_plan
     )
     assert f"backgroundPixels ? {inv['drag_background_settle_ms']} : {inv['drag_drive_settle_ms']}" in swift_event_plan
+    assert (
+        f"let stepMs = backgroundPixels ? {inv['drag_background_step_ms']} : "
+        f"(steps > {inv['drag_min_steps']} ? {inv['drag_drive_long_step_ms']} : {inv['drag_drive_step_ms']})"
+        in swift_event_plan
+    )
     assert f"let substeps = {inv['drag_polyline_substeps']}" in swift_event_plan
+    assert f"evs.append(OSEvent(.sleep, ms: {inv['drag_polyline_background_step_ms']}))" in swift_event_plan
+    assert inv["drag_polyline_background_step_ms"] == inv["drag_polyline_drive_step_ms"]
     assert f"cfg.takeoverCooldownSeconds = {inv['takeover_cooldown_s']}" in swift_app_state
     assert f"cfg.takeover_cooldown_secs = {inv['takeover_cooldown_s']}" in win_session_host
     assert f"var holdReportAfter = {inv['secure_hold_report_debounce_s']}" in swift_capture
@@ -403,13 +527,35 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     assert f"LINES_PER_NOTCH: i64 = {inv['lines_per_notch']}" in rust_plan
     assert f".clamp({inv['drag_min_steps']}, {inv['drag_max_steps']})" in rust_plan
     assert f"/ {float(inv['drag_px_per_step'])}" in rust_plan
+    assert f"Sleep {{ ms: {inv['drag_background_settle_ms']} }}" in rust_plan
     assert f"Sleep {{ ms: {inv['drag_drive_settle_ms']} }}" in rust_plan
     assert (
         f"if steps > {inv['drag_min_steps']} {{ {inv['drag_drive_long_step_ms']} }} else {{ {inv['drag_drive_step_ms']} }}"
         in rust_plan
     )
+    assert (
+        f"let step_ms = if opts.background {{ {inv['drag_background_step_ms']} }} else {{ drive_step_ms }};"
+        in rust_plan
+    )
     assert f"let substeps = {inv['drag_polyline_substeps']};" in rust_plan
     assert f"Sleep {{ ms: {inv['drag_polyline_drive_step_ms']} }}" in rust_plan
+    assert f"Sleep {{ ms: {inv['drag_polyline_background_step_ms']} }}" in rust_plan
+
+    # Live Python planner binding for background 2-point & polyline drag step timings
+    drag_map = Mapping(1000, 1000, 0.0, 0.0, 1000.0, 1000.0)
+    bg_2pt_evs = plan_events(parse_line("drag 10 10 50 10"), drag_map, HeldState(), background=True)
+    bg_2pt_sleeps = [e.ms for e in bg_2pt_evs if e.kind == "sleep"]
+    assert bg_2pt_sleeps[0] == inv["drag_background_settle_ms"]
+    assert bg_2pt_sleeps[1:] and all(ms == inv["drag_background_step_ms"] for ms in bg_2pt_sleeps[1:])
+    bg_poly_evs = plan_events(parse_line("drag 10 10 50 10 90 10"), drag_map, HeldState(), background=True)
+    bg_poly_sleeps = [e.ms for e in bg_poly_evs if e.kind == "sleep"]
+    assert bg_poly_sleeps[0] == inv["drag_background_settle_ms"]
+    assert bg_poly_sleeps[1:] and all(ms == inv["drag_polyline_background_step_ms"] for ms in bg_poly_sleeps[1:])
+    drive_poly_evs = plan_events(parse_line("drag 10 10 50 10 90 10"), drag_map, HeldState(), background=False)
+    drive_poly_sleeps = [e.ms for e in drive_poly_evs if e.kind == "sleep"]
+    assert drive_poly_sleeps[0] == inv["drag_drive_settle_ms"]
+    assert drive_poly_sleeps[1:] and all(ms == inv["drag_polyline_drive_step_ms"] for ms in drive_poly_sleeps[1:])
+
     assert inv["secure_hold_pixel_delay_ms"] == 0
     assert "SecureFieldMask.shared.verdict" in swift_capture and "pub(super) fn safe_area" in win_review
     assert inv["ax_query_budget_max_ms"] == max(
@@ -418,29 +564,92 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     )
 
     # Platform adaptations live-bound to actual OS sources
+    assert adapt["typing"]["macos"]["chunk_unit"] == "utf16"
+    assert "let u = ch.utf16.count" in swift_event_plan
+    assert 'ch.encode("utf-16-le"' in py_events
+    # Live UTF-16 unit check: 11 supplementary-plane emoji = 22 UTF-16 units -> splits at 20 UTF-16 units (10 + 1).
+    emoji_evs = plan_events(Command("type", {"text": "\U0001f600" * 11}, raw=""), drag_map, HeldState())
+    assert [e.text for e in emoji_evs if e.kind == "unicode"] == ["\U0001f600" * 10, "\U0001f600"]
     assert f"usleep({adapt['typing']['macos']['inter_chunk_gap_ms']}_000)" in swift_executor
     assert (
         adapt["typing"]["macos"]["carry_trailing_space_run"] is True
         and 'if ch == " ", chunk.last == " "' in swift_event_plan
     )
-    assert adapt["typing"]["macos"]["crlf_pair_atomic"] is True
+    assert adapt["typing"]["macos"]["crlf_pair_atomic"] is True and "crlf_pair =" in py_events
+    # Live macOS CRLF atomicity check: 19 ASCII chars + CRLF keeps "\r\n" intact in chunk 2 instead of splitting CR/LF.
+    crlf_evs = plan_events(Command("type", {"text": "a" * 19 + "\r\n"}, raw=""), drag_map, HeldState())
+    assert [e.text for e in crlf_evs if e.kind == "unicode"] == ["a" * 19, "\r\n"]
+    assert adapt["typing"]["windows"]["chunk_unit"] == "unicode_scalar"
+    assert adapt["typing"]["windows"]["chunk_size"] == 1
+    assert "for (i, ch) in text.chars().enumerate()" in win_keys
+    assert "out.push(PlannedEvent::Unicode { text: ch.to_string() });" in win_keys
     assert f"TYPE_GAP_MS: u64 = {adapt['typing']['windows']['inter_chunk_gap_ms']}" in win_keys
-    assert f"pub const {adapt['typing']['windows']['newline_vk']}:" in win_keys
-    assert f"pub const {adapt['typing']['windows']['tab_vk']}:" in win_keys
+    newline_vk = adapt["typing"]["windows"]["newline_vk"]
+    tab_vk = adapt["typing"]["windows"]["tab_vk"]
+    assert f"pub const {newline_vk}:" in win_keys
+    assert f"pub const {tab_vk}:" in win_keys
+    assert f"'\\n' | '\\r' => out.push(Typed::Key({newline_vk}))" in win_keys
+    assert f"'\\t' => out.push(Typed::Key({tab_vk}))" in win_keys
     assert (
-        adapt["typing"]["windows"]["crlf_pair_atomic"] is True
-        and "'\\n' | '\\r' => out.push(Typed::Key(VK_RETURN))" in win_keys
+        adapt["typing"]["windows"]["crlf_pair_atomic"] is True and win_keys.count('text.replace("\\r\\n", "\\n")') >= 2
     )
     assert f"waitCancelable(ms: {adapt['double_click_gap_ms']['macos_background_pid']})" in swift_executor
-    assert adapt["double_click_gap_ms"]["macos_drive"] == 0
-    assert adapt["double_click_gap_ms"]["windows_drive"] == 0
+    assert (
+        adapt["double_click_gap_ms"]["macos_drive"] == 0
+        and "return try plan(.click(x: x, y: y, button: .left, count: 2), mapping: mapping, held: &held)"
+        in swift_event_plan
+    )
+    assert (
+        adapt["double_click_gap_ms"]["windows_drive"] == 0
+        and "Line::Double { x, y } => std::iter::once(at(*x, *y)?).chain(click(Button::Left, 2)).collect(),"
+        in rust_plan
+    )
+    # Live zero-gap double-click check: Drive double click emits 0 sleep events between the two clicks.
+    dbl_evs = plan_events(parse_line("double 10 10"), drag_map, HeldState())
+    assert [e for e in dbl_evs if e.kind == "sleep"] == []
+    assert [e.kind for e in dbl_evs] == ["mouse_move", "mouse_down", "mouse_up", "mouse_down", "mouse_up"]
     assert f"totalBudgetNanos: UInt64 = {adapt['ax_query_budget_ms']['macos']['normal']}_000_000" in swift_ax_guard
+    assert f"totalBudgetNanos: UInt64 = {adapt['ax_query_budget_ms']['macos']['sensitive']}_000_000" in swift_ax_guard
+    assert (
+        f"AXUIElementSetMessagingTimeout(app.element, {adapt['ax_query_budget_ms']['macos']['sensitive'] / 1000.0})"
+        in swift_ax_guard
+    )
     assert f"QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['normal']}" in rust_ax_guard
     assert f"APPROVED_QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['sensitive']}" in rust_ax_guard
     assert f"static let focusHintLifetime = {adapt['dialog_hint_ttl_s']['macos_focus_hint_s']}" in swift_client_session
-    assert f"Duration::from_secs({int(adapt['dialog_hint_ttl_s']['windows_dialog_ttl_s'])})" in rust_session
+    win_dialog_ttl_ms = int(round(adapt["dialog_hint_ttl_s"]["windows_dialog_ttl_s"] * 1000))
+    assert f"Duration::from_millis({win_dialog_ttl_ms})" in rust_session
+    return accessed
+
+
+def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
+    params = _load_json("platform_params.json")
+    sources = _load_platform_param_sources()
+    accessed_leaves = _assert_platform_params_live_bound(params, sources)
+
+    # Meta-check: EVERY leaf key in platform_params.json must be live-asserted (zero silent drift).
+    all_leaves = _collect_leaf_paths(params, skip_top_keys=frozenset({"schema", "description"}))
+    assert len(all_leaves) >= 50, f"expected >= 50 platform_params.json leaf keys, got {len(all_leaves)}"
+    unasserted = sorted(all_leaves - accessed_leaves)
+    assert not unasserted, f"unasserted platform_params.json leaf key(s): {unasserted}"
+    assert accessed_leaves == all_leaves
+
+    # In-memory mutation proof: mutating ANY leaf key in platform_params.json MUST fail the live-binding assertions.
+    surviving_mutations: list[str] = []
+    for leaf in sorted(all_leaves):
+        mutated = _mutate_leaf_path(params, leaf)
+        try:
+            _assert_platform_params_live_bound(mutated, sources)
+        except AssertionError:
+            continue
+        surviving_mutations.append(leaf)
+    assert not surviving_mutations, (
+        f"platform_params.json leaf key(s) survived mutation without failing live-binding assertions: {surviving_mutations}"
+    )
 
     # Budget params contract binding across Python, macOS Swift, and Windows Rust
+    swift_app_state = sources["swift_app_state"]
+    win_session_host = sources["win_session_host"]
     budget = _load_json("budget_params.json")["token_budget"]
     assert LIVE_DEFAULT_MAX_TOKENS == budget["default_max_tokens"]
     assert LIVE_DEFAULT_MAX_STEPS == budget["default_max_steps"]
@@ -506,6 +715,42 @@ def test_parity_matrix_enforces_bidirectional_macos_windows_integrity():
                 tracking = entry.get("tracking", "")
                 assert isinstance(reason, str) and len(reason.strip()) >= 15, f"{cid}.{side}: pending needs reason"
                 assert isinstance(tracking, str) and len(tracking.strip()) >= 4, f"{cid}.{side}: pending needs tracking"
+
+
+def test_every_parity_matrix_code_path_is_covered_by_contract_guard():
+    import importlib.util
+
+    guard_path = ROOT / "scripts/ci/check_contract_guard.py"
+    spec = importlib.util.spec_from_file_location("check_contract_guard_coverage", guard_path)
+    assert spec is not None and spec.loader is not None
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+
+    matrix = _load_json("parity_matrix.json")
+    uncovered: list[str] = []
+    seen_code_paths: set[str] = set()
+    for cap in matrix["capabilities"]:
+        cid = cap["id"]
+        containers: list[tuple[str, dict]] = [(cid, cap)]
+        if isinstance(cap.get("brain"), dict):
+            containers.append((f"{cid}.brain", cap["brain"]))
+        for side in ("macos", "windows"):
+            containers.append((f"{cid}.{side}", cap[side]))
+        for label, container in containers:
+            for rel in container.get("code", []):
+                seen_code_paths.add(rel)
+                covered = (
+                    guard.is_contracted_path(rel)
+                    or guard.is_macos_parity_path(rel)
+                    or guard.is_windows_parity_path(rel)
+                )
+                if not covered:
+                    uncovered.append(f"{label}: {rel}")
+    assert len(seen_code_paths) >= 50, f"unexpectedly few code paths in parity_matrix.json: {len(seen_code_paths)}"
+    assert not uncovered, (
+        "parity_matrix.json references production code file(s) uncovered by scripts/ci/check_contract_guard.py:\n"
+        + "\n".join(uncovered)
+    )
 
 
 def test_ai_discoverability_entrypoints_and_contract_source_anchors():
@@ -618,7 +863,7 @@ def test_error_codes_catalog_protocol_schema_live_activity_and_static_client_sca
         # truncate production code in session.rs or win/input.rs.
         prod_text = re.split(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{", text, maxsplit=1)[0]
         for m in RUST_WIRE_ERR_RE.finditer(prod_text):
-            code = m.group(1) or m.group(2)
+            code = m.group(1) or m.group(2) or m.group(3)
             rust_matched.add(code)
             assert code in seen_codes or code in known_unregistered_codes, (
                 f"{rel}: uncataloged Rust wire error code {code!r}"
@@ -628,12 +873,56 @@ def test_error_codes_catalog_protocol_schema_live_activity_and_static_client_sca
         f"Rust static wire error scanner missed core session/input codes: {rust_matched}"
     )
 
-    # Verify known_unregistered_client_errors entries still exist (bidirectional burn-down)
-    for item in allowlist["known_unregistered_client_errors"]:
-        target_text = (ROOT / item["file"]).read_text(encoding="utf-8")
-        assert item["token"] in target_text, (
-            f"stale known_unregistered_client_errors entry {item['token']!r} in {item['file']}; remove it!"
-        )
+    # Verify known_unregistered_client_errors has burned down to 0 (all Rust client errors canonicalized)
+    assert allowlist["known_unregistered_client_errors"] == [], (
+        f"all Rust client error prefixes must be canonicalized: {allowlist['known_unregistered_client_errors']}"
+    )
+
+    # CommandResult.observed.via enum MUST match x-observed-via 1:1 and validate positive/negative schema fixtures.
+    cmd_res_schema = SPEC["$defs"]["CommandResult"]
+    assert "observed" in cmd_res_schema.get("required", []), "CommandResult must require observed"
+    observed_via_enum = cmd_res_schema["properties"]["observed"]["properties"]["via"]["enum"]
+    assert set(observed_via_enum) == set(SPEC["x-observed-via"]), (
+        f"CommandResult.observed.via enum drifted from x-observed-via: {observed_via_enum}"
+    )
+    cmd_res_validator = Draft202012Validator({"$defs": SPEC["$defs"], "$ref": "#/$defs/CommandResult"})
+    schema_case_ids: set[str] = set()
+    for sc in data["command_result_schema_cases"]:
+        scid = sc["id"]
+        assert scid not in schema_case_ids, f"duplicate command_result_schema_cases id {scid}"
+        schema_case_ids.add(scid)
+        errs = list(cmd_res_validator.iter_errors(sc["result"]))
+        if sc["expect_valid"]:
+            assert not errs, f"{scid}: expected valid CommandResult, got {errs}"
+        else:
+            assert errs, f"{scid}: expected schema rejection for {sc['result']}"
+
+    # ErrorEvent & LiveState cross-language field parity (v1.json == Rust == Protocol.swift)
+    spec_err_fields = set(SPEC["$defs"]["Error"]["properties"])
+    assert {"code", "message", "speech_fallback", "audio_end_id", "terminal", "task_id", "category"} <= spec_err_fields
+    for rel, pat in (
+        ("clients/protocol/src/lib.rs", r"pub struct ErrorEvent\s*\{([^}]+)\}"),
+        ("app/Sources/FreefallCore/Protocol.swift", r"public struct ErrorEvent[^{]*\{([^}]+)\}"),
+    ):
+        body = re.search(pat, (ROOT / rel).read_text(encoding="utf-8"), re.S)
+        assert body is not None, f"ErrorEvent struct not found in {rel}"
+        for field in spec_err_fields:
+            assert re.search(rf"\b{field}\b", body.group(1)), f"{rel}: ErrorEvent missing field {field}"
+
+    spec_ls_fields = set(SPEC["$defs"]["LiveState"]["properties"])
+    assert {"on", "error", "error_code", "error_category"} <= spec_ls_fields
+    for rel, pat, required_ls in (
+        ("clients/protocol/src/brain.rs", r"pub struct LiveState\s*\{([^}]+)\}", spec_ls_fields),
+        (
+            "app/Sources/FreefallCore/Protocol.swift",
+            r"public struct LiveState[^{]*\{([^}]+)\}",
+            spec_ls_fields - {"audio_rate"},
+        ),
+    ):
+        body = re.search(pat, (ROOT / rel).read_text(encoding="utf-8"), re.S)
+        assert body is not None, f"LiveState struct not found in {rel}"
+        for field in required_ls:
+            assert re.search(rf"\b{field}\b", body.group(1)), f"{rel}: LiveState missing field {field}"
 
     probe_ids: set[str] = set()
     for probe in data["rust_client_probes"]:
@@ -934,8 +1223,15 @@ def test_pending_files_have_strict_referential_integrity():
         pending = _load_json(filename)
         assert isinstance(pending.get("about"), list) and pending["about"]
         seen_pairs: set[tuple[str, str]] = set()
+        required_keys = {"suite", "id", "rule", "reason"}
+        optional_keys = {"expected_error", "expected_actual"}
         for entry in pending["cases"]:
-            assert set(entry) == {"suite", "id", "rule", "reason"}, f"{filename}: bad keys in {entry}"
+            assert required_keys <= set(entry) <= (required_keys | optional_keys), f"{filename}: bad keys in {entry}"
+            for opt in optional_keys:
+                if opt in entry:
+                    assert isinstance(entry[opt], str) and entry[opt].strip(), (
+                        f"{filename}: {opt} must be a non-empty string in {entry}"
+                    )
             suite, cid = entry["suite"], entry["id"]
             assert suite in allowed_suites, f"{filename}: unexpected suite {suite}"
             assert (suite, cid) not in seen_pairs, f"{filename}: duplicate entry {(suite, cid)}"
@@ -964,3 +1260,221 @@ def test_pending_tracker_enforces_bidirectional_discipline_and_ghost_ids():
     assert tracker.unknown_keys() == [("keys_cases_win32", "ghost_case")]
     assert len(tracker.stale_pending) == 1 and "now_fixed" in tracker.stale_pending[0]
     assert len(tracker.unlisted_divergences) == 1 and "unlisted_bug" in tracker.unlisted_divergences[0]
+
+
+def test_pending_tracker_binds_divergence_reasons_and_rejects_unrelated_exceptions():
+    synthetic = {
+        "schema": 1,
+        "about": ["synthetic divergence-binding test"],
+        "cases": [
+            {
+                "suite": "keys_cases_win32",
+                "id": "expected_error_match",
+                "rule": "R-CMD-09",
+                "reason": "known win32 delete alias",
+                "expected_error": "forwarddelete",
+            },
+            {
+                "suite": "keys_cases_win32",
+                "id": "expected_error_drift",
+                "rule": "R-CMD-09",
+                "reason": "known win32 delete alias",
+                "expected_error": "forwarddelete",
+            },
+            {
+                "suite": "keys_cases_win32",
+                "id": "expected_actual_drift",
+                "rule": "R-CMD-09",
+                "reason": "known value drift",
+                "expected_actual": "['control', 'forwarddelete']",
+            },
+            {
+                "suite": "keys_cases_win32",
+                "id": "blank_mismatch",
+                "rule": "R-CMD-09",
+                "reason": "blank mismatch must fail",
+            },
+            {
+                "suite": "keys_cases_win32",
+                "id": "swallowed_keyerror",
+                "rule": "R-CMD-09",
+                "reason": "unrelated runtime exception must not be swallowed",
+            },
+            {
+                "suite": "keys_cases_win32",
+                "id": "expected_error_does_not_mask_keyerror",
+                "rule": "R-CMD-09",
+                "reason": "expected_error substring must not mask KeyError",
+                "expected_error": "forwarddelete",
+            },
+            {
+                "suite": "keys_cases_win32",
+                "id": "both_expected_fields_checked",
+                "rule": "R-CMD-09",
+                "reason": "both expected_error and expected_actual must be enforced independently",
+                "expected_error": "forwarddelete",
+                "expected_actual": "['control', 'forwarddelete']",
+            },
+        ],
+    }
+    tracker = PendingTracker(synthetic, {"keys_cases_win32"})
+    tracker.record(
+        "keys_cases_win32",
+        "expected_error_match",
+        "act_keys.normalize_key('delete') expected 'delete', got 'forwarddelete'",
+    )
+    tracker.record(
+        "keys_cases_win32",
+        "expected_error_drift",
+        "act_keys.normalize_key('delete') expected 'delete', got 'space'",
+    )
+    tracker.record(
+        "keys_cases_win32",
+        "expected_actual_drift",
+        "act_keys.parse_combo('ctrl+delete') expected ['control', 'delete'], got None",
+    )
+    tracker.record("keys_cases_win32", "blank_mismatch", "   ")
+    tracker.record("keys_cases_win32", "swallowed_keyerror", "KeyError: 'unexpected_key'")
+    tracker.record("keys_cases_win32", "expected_error_does_not_mask_keyerror", "KeyError: 'forwarddelete'")
+    tracker.record(
+        "keys_cases_win32",
+        "both_expected_fields_checked",
+        "act_keys.parse_combo('ctrl+delete') got 'forwarddelete' instead of list",
+    )
+
+    assert not tracker.unknown_keys()
+    assert not tracker.stale_pending
+    assert not tracker.unlisted_divergences
+    assert ("keys_cases_win32", "expected_error_match") in tracker.recorded_divergences
+    joined = "\n".join(tracker.mismatched_pending)
+    assert len(tracker.mismatched_pending) == 6, tracker.mismatched_pending
+    assert "expected_error_drift" in joined
+    assert "expected_actual_drift" in joined
+    assert "blank_mismatch" in joined
+    assert "swallowed_keyerror" in joined
+    assert "expected_error_does_not_mask_keyerror" in joined
+    assert "both_expected_fields_checked" in joined
+
+    # Empty pending list (0 entries, post-PR 3-B state) passes cleanly.
+    empty_tracker = PendingTracker({"schema": 1, "about": ["empty"], "cases": []}, {"keys_cases_win32"})
+    empty_tracker.record("keys_cases_win32", "aligned_case", None)
+    empty_tracker.assert_clean()
+
+
+def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
+    """CAP-UX-02 / A8: Brain emits structured Error/LiveState fields; macOS retires prose-substring rewriting."""
+    from freefall.server.session import (
+        Session,
+        classify_error_category,
+        classify_live_error,
+        is_non_terminal_error_code,
+    )
+
+    fb = _load_json("error_feedback_cases.json")
+    spec_cats = set(SPEC["$defs"]["Error"]["properties"]["category"]["enum"])
+    assert set(fb["categories"]) == spec_cats
+    err_validator = Draft202012Validator({"$defs": SPEC["$defs"], "$ref": "#/$defs/Error"})
+
+    seen_ids: set[str] = set()
+    for case in fb["cases"]:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate error_feedback_cases id {cid}"
+        seen_ids.add(cid)
+        ev = case["event"]
+        errs = list(err_validator.iter_errors(ev))
+        assert not errs, f"{cid}: invalid Error fixture: {errs}"
+        if ev.get("terminal") is None:
+            assert is_non_terminal_error_code(ev["code"]) is (
+                not case["expect_show"] and not case["expect_buffer"]
+            ), cid
+
+    # Brain helper categorizes errors structurally across languages/codes.
+    assert classify_error_category("insufficient_credits", "") == "credits"
+    assert classify_error_category("auth_expired", "") == "auth"
+    assert classify_error_category("missing_key", "") == "config"
+    assert classify_error_category("accessibility", "") == "permission"
+    assert classify_error_category("screen_unavailable", "") == "permission"
+    assert classify_error_category("audio", "") == "voice"
+    assert classify_error_category("timeout", "") == "network"
+    assert classify_error_category("task", "HTTP 402 payment required") == "credits"
+    assert classify_error_category("task", "HTTP 401 unauthorized") == "auth"
+    assert classify_error_category("task", "千问 API 密钥无效或已过期，请检查密钥设置。") == "auth"
+    assert classify_error_category("task", "所选千问实时模型不存在或未开通，请检查模型名称。") == "config"
+    assert classify_error_category("task", "所选千问实时模型不可用，请检查模型配置。") == "config"
+    assert classify_live_error("所选千问实时模型不存在或未开通，请检查模型名称。") == ("invalid_model", "config")
+    assert classify_error_category("audio", "锐识积分不足，请充值后重试。") == "credits"
+    assert classify_error_category("audio", "锐识登录已过期，请重新登录。") == "auth"
+    assert classify_error_category("audio", "锐识账号暂无语音权限，请检查账号状态。") == "auth"
+    assert classify_error_category("audio", "语音服务鉴权失败（HTTP 401），请检查密钥。") == "auth"
+    assert classify_error_category("audio", "No speech heard") == "voice"
+    assert classify_error_category("task", "Worker pid 44000 crashed") == "task"
+    assert classify_live_error("Worker pid 44000 disconnected") == ("live_error", "network")
+    assert classify_error_category("stopped", "Task stopped: command failed or denied") == "task"
+
+    # Brain helper classifies real fatal & transient live.state startup/disconnect errors structurally.
+    assert classify_live_error("WebSocket close 4402") == ("insufficient_credits", "credits")
+    assert classify_live_error("Seed-Realtime connection refused (HTTP 402)") == ("insufficient_credits", "credits")
+    assert classify_live_error("WebSocket close 4403") == ("forbidden", "auth")
+    assert classify_live_error("HTTP 403 Forbidden") == ("forbidden", "auth")
+    assert classify_live_error("请确认锐识账号已开通千问实时语音。") == ("forbidden", "auth")
+    assert classify_live_error("锐识实时语音未开通") == ("forbidden", "auth")
+    assert classify_live_error("当前千问 API 密钥无权访问所选实时模型，请检查模型权限。") == ("forbidden", "auth")
+    assert classify_live_error("千问 API 密钥无效或已过期，请检查密钥设置。") == ("auth_expired", "auth")
+    assert classify_live_error("no Qwen API key (set DASHSCOPE_API_KEY)") == ("missing_key", "config")
+    assert classify_live_error("所选千问实时模型不可用，请检查模型配置。") == ("invalid_model", "config")
+    assert classify_live_error("千问实时请求参数无效，请检查模型配置。") == ("invalid_model", "config")
+    assert classify_live_error("InvalidApiKey") == ("auth_expired", "auth")
+    assert classify_live_error("Arrearage") == ("insufficient_credits", "credits")
+    assert classify_live_error("DataInspectionFailed") == ("content_filter", "safety")
+    assert classify_live_error("WebSocket close 4422") == ("content_filter", "safety")
+    assert classify_live_error("WebSocket close 4429") == ("rate_limited", "network")
+    assert classify_live_error("锐识实时连接过多，请关闭其他监听后重试。") == ("rate_limited", "network")
+    assert classify_live_error("千问实时请求过于频繁或并发超限，请稍后重试。") == ("rate_limited", "network")
+    assert classify_live_error("another_stardive: only the app that started it") == ("another_stardive", "auth")
+    assert classify_live_error("realtime_timeout") == ("realtime_timeout", "network")
+    assert classify_live_error("live session closed") == ("live_closed", "network")
+
+    # Live Session.emit enriches error and live.state frames and sanitizes None/invalid values.
+    sent: list[dict] = []
+
+    class _CaptureWS:
+        async def send(self, raw):
+            sent.append(json.loads(raw))
+
+    async def _exercise():
+        s = Session(Config(provider="fake:demo", decider="fake", stt="off"), _CaptureWS())
+        await s.emit("error", code="task", message="Something failed")
+        await s.emit("error", code="step_failed", message="Retrying")
+        await s.emit("error", code="insufficient_credits", message="out of credits", task_id=9)
+        await s.emit("live.state", on=False, provider="raixis-realtime:qwen", error="WebSocket close 4402")
+        await s.emit("error", code="task", message="Sanitize None", terminal=None, task_id=None, category="bogus")
+        await s.emit(
+            "live.state",
+            on=False,
+            provider="raixis-realtime:qwen",
+            error="HTTP 403 Forbidden",
+            error_code=None,
+            error_category="bogus",
+        )
+
+    asyncio.run(_exercise())
+    assert len(sent) == 6
+    assert sent[0]["data"]["terminal"] is True and sent[0]["data"]["category"] == "task"
+    assert sent[1]["data"]["terminal"] is False and sent[1]["data"]["category"] == "task"
+    assert sent[2]["data"]["terminal"] is True and sent[2]["data"]["category"] == "credits"
+    assert sent[2]["data"]["task_id"] == 9
+    assert sent[3]["data"]["error_code"] == "insufficient_credits"
+    assert sent[3]["data"]["error_category"] == "credits"
+    assert sent[4]["data"]["terminal"] is True and sent[4]["data"]["category"] == "task"
+    assert "task_id" not in sent[4]["data"]
+    assert sent[5]["data"]["error_code"] == "forbidden"
+    assert sent[5]["data"]["error_category"] == "auth"
+    spec_validator = Draft202012Validator(SPEC)
+    for frame in sent:
+        assert not list(spec_validator.iter_errors(frame)), frame
+
+    # macOS retires prose-substring rewriting helpers (symmetric with Windows retiring classifyProblem/friendly_problem).
+    companion_swift = (ROOT / "app/Sources/FreefallCore/CompanionNotice.swift").read_text(encoding="utf-8")
+    app_state_swift = (ROOT / "app/Sources/FreefallApp/AppState.swift").read_text(encoding="utf-8")
+    assert "func taskFeedback(" not in companion_swift, "CompanionNotice.taskFeedback must be retired (A8)"
+    assert "func localizeLiveError(" not in app_state_swift, "AppState.localizeLiveError must be retired (A8)"

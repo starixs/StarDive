@@ -789,4 +789,47 @@ struct ClientContractTests {
         #expect(tracker.unlistedDivergences.count == 1)
         #expect(tracker.unlistedDivergences[0].contains("case_unlisted_bug"))
     }
+
+    private struct ErrorFeedbackFile: Decodable {
+        struct Case: Decodable {
+            let id: String
+            let rule: String
+            let event: ErrorEvent
+            let task_active: Bool
+            let followup_task_state: String?
+            let expect_show: Bool
+            let expect_buffer: Bool
+            let expect_pane_class: String
+            let expect_passthrough_message: Bool
+        }
+        let schema: Int
+        let categories: [String]
+        let cases: [Case]
+    }
+
+    @Test("Swift structured ErrorEvent classification matches all shared error_feedback_cases.json fixtures")
+    func swiftStructuredErrorFeedbackMatchesSharedContract() throws {
+        let file = try Self.load("error_feedback_cases.json", as: ErrorFeedbackFile.self)
+        #expect(file.schema == 1)
+        #expect(file.cases.count >= 12)
+        for c in file.cases {
+            let dec = CompanionNotice.classify(c.event, taskActive: c.task_active)
+            #expect(dec.shouldBuffer == c.expect_buffer, "\(c.id): shouldBuffer mismatch")
+            let effectiveShow: Bool
+            if dec.shouldBuffer {
+                effectiveShow = (c.followup_task_state == "stopped" || c.followup_task_state == "failed")
+            } else {
+                effectiveShow = dec.showNow
+            }
+            #expect(effectiveShow == c.expect_show, "\(c.id): effectiveShow mismatch")
+            #expect(dec.paneClass.rawValue == c.expect_pane_class, "\(c.id): paneClass mismatch")
+            if c.expect_passthrough_message {
+                #expect(dec.notice.full == c.event.message.trimmingCharacters(in: .whitespacesAndNewlines),
+                        "\(c.id): non-empty brain message must pass through verbatim without rewriting")
+            } else {
+                #expect(!dec.notice.full.isEmpty && dec.notice.full != c.event.code,
+                        "\(c.id): bare-code fallback must produce localized guidance without bare code")
+            }
+        }
+    }
 }

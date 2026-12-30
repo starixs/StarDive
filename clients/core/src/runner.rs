@@ -726,12 +726,7 @@ fn wait_for_task_with_live<T: Transport>(
         let recent_start = c.results.len() - added_results;
         if observe_input
             && c.results[recent_start..].iter().any(|result| {
-                (result.ok
-                    && result
-                        .observed
-                        .as_ref()
-                        .and_then(|v| v["via"].as_str())
-                        .is_some_and(|via| via != "noop"))
+                (result.ok && result.observed["via"].as_str().is_some_and(|via| via != "noop"))
                     || (!result.ok
                         && result
                             .error

@@ -198,7 +198,7 @@ fn check_desktop_loss(background: bool) {
     for (element, action) in [(field, AxAction::Insert("stale".into())), (button, AxAction::Press)] {
         let error = b.ax.act(target, element, &action).unwrap_err();
         assert!(
-            error == "input: stopped" || error == Reason::Desktop.message(),
+            error == "mode_unavailable: stopped" || error == Reason::Desktop.message(),
             "{error}"
         );
     }

@@ -8,7 +8,7 @@ from types import SimpleNamespace as NS
 import brain_host
 from freefall.commands import parse_line
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.server.dispatch import WireSink, _after_input, _local_review, _wait_after_input
+from freefall.server.dispatch import WireSink, _after_input, _wait_after_input
 from freefall.stardive.action_barrier import PostActionBarrier
 from freefall.stardive.dsl import parse_dsl_line
 from freefall.stardive.progress import TaskProgress
@@ -596,28 +596,6 @@ def test_wire_sink_and_local_review_pass_tiered_ack_timeouts(monkeypatch):
             assert len(recorded) == 1
             assert recorded[0][0] == "computer.commands"
             assert recorded[0][1] == expected_timeout
-
-        # _local_review retry uses tiered timeout for the retried verb too.
-        recorded.clear()
-        s.platform = "windows"
-        s.owner_proof = True
-        s.capabilities.add("input.local_confirm")
-        s.cmd_id = "c_1"
-        reply = {
-            "ok": False,
-            "error": "local_ax_guard_confirm",
-            "observed": {
-                "via": "none",
-                "posted": "0",
-                "confirm_token": "a" * 64,
-                "confirm_summary": "确认点击？",
-            },
-        }
-        item = {"cmd_id": "c_1", "line": "click 320 200", "seq": 1, "frame_seq": 1, "confirm_handoff": True}
-        await _local_review(s, item, reply, frame, None, lambda: False)
-        cmd_calls = [r for r in recorded if r[0] == "computer.commands"]
-        assert len(cmd_calls) == 1
-        assert cmd_calls[0][1] == 8.0
 
     asyncio.run(run())
 

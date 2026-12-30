@@ -522,7 +522,13 @@ def test_stale_element_result_replans_on_a_newer_frame(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "error", ["bad_command: element takes no text", "uia: act: 0x80131509", "bad_command: the field is read-only"]
+    "error",
+    [
+        "bad_command: element takes no text",
+        "insertion_unverified: uia set_value: 0x80131509",
+        "uia: act: 0x80131509",
+        "bad_command: the field is read-only",
+    ],
 )
 def test_windows_background_replans_only_a_refused_insert(monkeypatch, error):
     as_brain_host(monkeypatch, "windows")

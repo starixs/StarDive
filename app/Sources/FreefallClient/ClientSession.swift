@@ -1306,7 +1306,9 @@ public final class ClientSession {
     func finishOnDevice(_ text: String, after e: ErrorEvent, token: UUID) {
         guard speechGeneration == token, !closed, !stopped else { return }
         guard !text.isEmpty else {
-            overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
+            if !CompanionNotice.isNonTerminal(e) {
+                overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message, category: e.category).short)
+            }
             events.error(e)
             return
         }
@@ -2287,10 +2289,14 @@ public final class ClientSession {
                     }
                 }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
-                capturer?.endStarDiveVerification()
-                // A plain line that fits; the app puts the whole reason in the answer card.
-                if overlay?.model.confirm == nil {
-                    overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
+                let decision = CompanionNotice.classify(e, taskActive: activeTaskID != nil)
+                let sameTaskOrUnscoped = e.task_id == nil || activeTaskID == nil || e.task_id == activeTaskID
+                if decision.showNow && sameTaskOrUnscoped {
+                    capturer?.endStarDiveVerification()
+                    // A plain line that fits; the app puts the whole reason in the answer card.
+                    if overlay?.model.confirm == nil {
+                        overlay?.model.showError(decision.notice.short)
+                    }
                 }
                 events.error(e)
             }

@@ -311,10 +311,10 @@ impl<'a> TypingWatch<'a> {
     pub fn check(&mut self, held: &Held) -> Result<(), String> {
         let input = (self.user_input)();
         if input == u64::MAX {
-            return Err("interrupted: the input hooks are lost".into());
+            return Err("mode_unavailable: input hooks are lost".into());
         }
         if input != self.input_at_start {
-            return Err("interrupted: user input while typing".into());
+            return Err("stale_context: user input while typing".into());
         }
         (self.modifiers)(held)?;
         let now = (self.front)();
@@ -538,7 +538,10 @@ pub fn drive_checked(
                         .into(),
                 );
             }
-            return Err("input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into());
+            return Err(
+                "post_permission_denied: SendInput was blocked part way (UIPI or a secure desktop); held keys released"
+                    .into(),
+            );
         }
         i = end;
     }
@@ -1296,13 +1299,13 @@ mod tests {
                 pauses += 1;
                 assert_eq!(h.names(), ["shift"], "the pause sees what the agent holds");
                 if stop.get() {
-                    Err("interrupted: user input while typing".into())
+                    Err("stale_context: user input while typing".into())
                 } else {
                     Ok(())
                 }
             },
         );
-        assert_eq!(r.unwrap_err(), "interrupted: user input while typing");
+        assert_eq!(r.unwrap_err(), "stale_context: user input while typing");
         assert_eq!(pauses, 2, "stopped at the first pause after the stop");
         assert_eq!(
             sent.len(),
@@ -1350,12 +1353,13 @@ mod tests {
         assert!(w.check(&held).is_ok());
         assert!(w.check(&held).is_ok(), "nothing changed");
         input.set(8); // a key or button press, or a scroll, by the user
-        assert!(w.check(&held).unwrap_err().starts_with("interrupted"));
+        assert!(w.check(&held).unwrap_err().starts_with("stale_context"));
 
         reset();
         let mut w = watch();
         input.set(u64::MAX); // the hooks are lost
-        assert!(w.check(&held).unwrap_err().contains("hooks are lost"));
+        let lost_err = w.check(&held).unwrap_err();
+        assert!(lost_err.starts_with("mode_unavailable") && lost_err.contains("hooks are lost"));
 
         reset();
         let mut w = watch();
@@ -1460,14 +1464,14 @@ mod tests {
             &mut |ms, _| {
                 assert_eq!(ms, TYPE_GAP_MS);
                 if sent.get() == 5 {
-                    Err("interrupted: user input while typing".into())
+                    Err("stale_context: user input while typing".into())
                 } else {
                     Ok(())
                 }
             },
         )
         .unwrap_err();
-        assert_eq!(err, "interrupted: user input while typing");
+        assert_eq!(err, "stale_context: user input while typing");
         assert_eq!(sent.get(), 5);
     }
 
