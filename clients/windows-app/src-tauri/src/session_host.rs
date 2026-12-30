@@ -57,6 +57,16 @@ use crate::{desktop_enum, island, journal, storage};
 const RAIXIS_SEED: &str = "raixis:doubao-seed-2-2-turbo";
 const RAIXIS_QWEN_LIVE: &str = "raixis-realtime:qwen3.8-omni-flash-realtime";
 const RAIXIS_REALTIME_LIVE: &str = "raixis-realtime:1.3.0.0";
+
+/// True when `live_provider` routes to StarDive Qwen fast-brain (aligned 1:1
+/// with macOS `LiveProviders.isStarDive`), enabling `32x32`-aligned cruise
+/// frames (`CAP-VISION-01`) so Brain hits `passthrough_jpeg` zero-reencode.
+pub(crate) fn is_stardive_live_provider(spec: Option<&str>) -> bool {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    raw == "qwen-direct" || raw == RAIXIS_QWEN_LIVE || raw.starts_with("qwen-direct:")
+}
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
 const LIVE_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1435,6 +1445,7 @@ struct PersistentSession {
     key: SessionKey,
     client: Client<PrioritizedWsTransport>,
     sender: PrioritizedSender,
+    cruise_aligned: Arc<AtomicBool>,
     provider: String,
     provider_spec: String,
     scope_description: String,
@@ -3660,10 +3671,12 @@ fn ensure_connected_session_coded<'a>(
     if !reusable {
         *slot = None;
 
-        let mut backends = freefall_windows::win::backends_with_overlay(
+        let cruise_aligned = Arc::new(AtomicBool::new(false));
+        let mut backends = freefall_windows::win::backends_with_overlay_and_cruise(
             mode == Mode::Background,
             drawing_on.then(|| overlay.clone()),
             display_key,
+            Arc::clone(&cruise_aligned),
         )
         .map_err(|e| ("disconnected", e))?;
 
@@ -3723,6 +3736,7 @@ fn ensure_connected_session_coded<'a>(
             key: desired_key,
             client,
             sender,
+            cruise_aligned,
             provider: service.provider.clone(),
             provider_spec: service.spec.clone(),
             scope_description: scope.description.clone(),
@@ -3919,6 +3933,16 @@ fn execute_task(
     let mut on_frame = crate::funnel::once_captured(|| {
         report(crate::funnel::Stage::Permissions);
     });
+    let live_provider = if service.provider == "raixis" && profile.as_ref().is_some_and(|p| p.qwen_realtime) {
+        Some(RAIXIS_QWEN_LIVE)
+    } else {
+        None
+    };
+    let live_text = live_provider.is_some();
+    session
+        .cruise_aligned
+        .store(is_stardive_live_provider(live_provider), Ordering::Release);
+
     let first_sent = match session.client.capture_once() {
         Ok(sent) => sent,
         Err(err) => {
@@ -3932,13 +3956,6 @@ fn execute_task(
     if session.client.stopped() {
         return Ok(json!({"stopped": true, "reason": "escape", "text": "", "needs_input": false}));
     }
-
-    let live_provider = if service.provider == "raixis" && profile.as_ref().is_some_and(|p| p.qwen_realtime) {
-        Some(RAIXIS_QWEN_LIVE)
-    } else {
-        None
-    };
-    let live_text = live_provider.is_some();
 
     run.check()?;
     if let Err(err) = session.client.send_text_with_live_provider(&text, live_provider) {
@@ -4565,6 +4582,9 @@ fn execute_live(
     });
     let (first_sent, bridge, audio_err_rx, first_captured_at) = {
         let session = slot.as_mut().expect("live session connected");
+        session
+            .cruise_aligned
+            .store(is_stardive_live_provider(Some(live_provider)), Ordering::Release);
         let sent = match session.client.capture_once() {
             Ok(sent) => sent,
             Err(err) => {
@@ -5723,6 +5743,9 @@ fn execute_live(
                     bridge.clear_pending_audio();
                     while audio_err_rx.try_recv().is_ok() {}
 
+                    re_session
+                        .cruise_aligned
+                        .store(is_stardive_live_provider(Some(live_provider)), Ordering::Release);
                     let now_re = Instant::now();
                     pacer = FramePacer::default();
                     last_sample = now_re;
@@ -9771,4 +9794,22 @@ fn dialogue_consent_requires_voice_request_and_live_mic_and_forbids_ui_approval(
     let (no_dec, no_status) = resolve_confirm_text(&pending, &cid, "取消", start + Duration::from_millis(100));
     assert_eq!(no_dec, Some((cid, false)));
     assert_eq!(no_status.unwrap(), "declined");
+}
+
+#[test]
+fn stardive_live_provider_gating_matches_macos_for_aligned_cruise_capture() {
+    assert!(is_stardive_live_provider(Some(RAIXIS_QWEN_LIVE)));
+    assert!(is_stardive_live_provider(Some("qwen-direct")));
+    assert!(is_stardive_live_provider(Some(
+        "qwen-direct:qwen3.8-omni-flash-realtime"
+    )));
+    assert!(is_stardive_live_provider(Some("  qwen-direct  ")));
+
+    assert!(!is_stardive_live_provider(None));
+    assert!(!is_stardive_live_provider(Some("")));
+    assert!(!is_stardive_live_provider(Some("   ")));
+    assert!(!is_stardive_live_provider(Some(RAIXIS_REALTIME_LIVE)));
+    assert!(!is_stardive_live_provider(Some(RAIXIS_SEED)));
+    assert!(!is_stardive_live_provider(Some("seed-realtime:1.3.0.0")));
+    assert!(!is_stardive_live_provider(Some("openai:gpt-5")));
 }

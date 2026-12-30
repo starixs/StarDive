@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame, FrameCaptureTime, GrabOptions, SampleResult};
@@ -926,6 +927,11 @@ pub struct WinCapture {
     last_crop_region: Option<[f64; 4]>,
     /// Capture-time password-field pixel & tile redaction tracker (`#699`).
     secure_mask: super::review::CaptureSecureMask,
+    /// When true (StarDive fast-brain Qwen mode), cruise frames emit 32x32
+    /// tile-aligned dimensions (`aligned_cruise_size`, e.g. `1152x640` on 4K)
+    /// for zero-reencode Brain `passthrough_jpeg` and full-screen `frame.inspect`
+    /// uses nearest-integer rounding (`fitted_size_rounded`) matching macOS.
+    cruise_aligned: Arc<AtomicBool>,
 }
 
 impl WinCapture {
@@ -941,6 +947,12 @@ impl WinCapture {
     /// Construct capture with an explicit display spec (`None` uses the primary
     /// monitor without consulting `STARDIVE_DISPLAY`).
     pub fn new_with_display(display: Option<&str>) -> Result<WinCapture, String> {
+        Self::new_with_options(display, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Construct capture with an explicit display spec and a live atomic toggle
+    /// enabling StarDive `32x32`-aligned cruise sizing (`CAP-VISION-01`).
+    pub fn new_with_options(display: Option<&str>, cruise_aligned: Arc<AtomicBool>) -> Result<WinCapture, String> {
         pin_capture_dll()?;
         let mut session = 0u32;
         // SAFETY: a plain out-parameter call on this process's own id.
@@ -986,6 +998,7 @@ impl WinCapture {
             roi_grids: VecDeque::with_capacity(ROI_GRIDS_KEEP),
             last_crop_region: None,
             secure_mask: super::review::CaptureSecureMask::default(),
+            cruise_aligned,
         })
     }
 
@@ -1177,17 +1190,19 @@ impl WinCapture {
         let src_w = img.width;
         let src_h = img.height;
         let env_edge = std::env::var("STARDIVE_MAX_EDGE").ok();
-        let (max_edge, quality) = match inspect_max_edge {
-            Some(req) => (
-                frame::resolve_inspect_max_edge(img.width, img.height, dpi, env_edge.as_deref(), req),
-                super::jpeg::INSPECT_QUALITY,
-            ),
-            None => (
-                frame::resolve_max_edge(img.width, img.height, dpi, env_edge.as_deref()),
-                super::jpeg::QUALITY,
-            ),
+        let cruise_aligned = self.cruise_aligned.load(Ordering::Acquire);
+        let (target_w, target_h, quality) = match inspect_max_edge {
+            Some(req) => {
+                let (w, h) =
+                    frame::resolve_inspect_target_size(src_w, src_h, dpi, cruise_aligned, env_edge.as_deref(), req);
+                (w, h, super::jpeg::INSPECT_QUALITY)
+            }
+            None => {
+                let (w, h) = frame::resolve_cruise_target_size(src_w, src_h, dpi, cruise_aligned, env_edge.as_deref());
+                (w, h, super::jpeg::QUALITY)
+            }
         };
-        let img = frame::fit(img, max_edge);
+        let img = frame::fit_exact(img, target_w, target_h);
         let (width, height) = (img.width, img.height);
         let source_tiles = Arc::clone(&tiles);
         let tiles = if (src_w, src_h) != (width, height) {
@@ -1798,6 +1813,38 @@ mod tests {
         // Moved/resized Private window with identical 16:9 aspect -> must fail closed!
         ring.push_back((3, [100.0, 50.0, 1280.0, 720.0], f2));
         assert!(check_roi_ring(&ring, &grids, 1, 160, 90, 32));
+    }
+
+    #[test]
+    fn roi_ring_accepts_4k_inspect_and_aligned_cruise_on_same_monitor_and_detects_mutations() {
+        let mut ring = VecDeque::new();
+        let mut grids = VecDeque::new();
+        let region_4k = [0.0, 0.0, 3840.0, 2160.0];
+        let inspect = Arc::new(Bgra::black(2048, 1152));
+        let cruise = Arc::new(Bgra::black(1152, 640));
+        ring.push_back((1, region_4k, Arc::clone(&inspect)));
+        ring.push_back((2, region_4k, Arc::clone(&cruise)));
+        // Unchanged 4K inspect (2048x1152) -> aligned cruise (1152x640) passes Gate 3.
+        assert!(!check_roi_ring(&ring, &grids, 1, 1024, 576, 32));
+
+        // Mutated patch around the target fails closed.
+        let mut mutated_cruise = Bgra::black(1152, 640);
+        for py in 300..340 {
+            for px in 556..596 {
+                let o = ((py * mutated_cruise.width + px) * 4) as usize;
+                mutated_cruise.data[o..o + 3].fill(255);
+            }
+        }
+        ring.push_back((3, region_4k, Arc::new(mutated_cruise)));
+        assert!(check_roi_ring(&ring, &grids, 1, 1024, 576, 32));
+
+        // Grid fallback ring (after full-res eviction) also accepts aligned cruise <-> inspect.
+        ring.clear();
+        ring.push_back((50, region_4k, Arc::clone(&cruise)));
+        let black_grid = Arc::new(FrameGate::sample_bgra(&cruise.data, cruise.width, cruise.height));
+        grids.push_back((1, region_4k, 2048, 1152, Arc::clone(&black_grid)));
+        grids.push_back((50, region_4k, 1152, 640, Arc::clone(&black_grid)));
+        assert!(!check_roi_ring(&ring, &grids, 1, 1024, 576, 32));
     }
 
     #[test]

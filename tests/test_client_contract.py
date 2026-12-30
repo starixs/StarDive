@@ -1602,3 +1602,59 @@ def test_open_resolution_fixture_and_cap_open_and_prim04_contract_coverage():
     doc_text = (ROOT / DOC_REL).read_text(encoding="utf-8")
     for required_token in ("CAP-OPEN-01", "CAP-PRIM-04", "open_resolution.json", "MAPVK_VK_TO_VSC"):
         assert required_token in doc_text, f"{DOC_REL} missing required contract section/token {required_token!r}"
+
+
+def test_cap_vision_01_aligned_cruise_contract_and_tile_grid_fixture():
+    """CAP-VISION-01 / R-TIME-11: macOS & Windows StarDive 32x32-aligned cruise sizing parity."""
+    from freefall.stardive.vision import (
+        CRUISE_TOKEN_BUDGET,
+        TILE_SIZE,
+        compute_tile_dimensions,
+        same_tiled_surface,
+    )
+    from freefall.types import Frame
+
+    fixture_path = ROOT / "tests/fixtures/tile_grid_parity.json"
+    assert fixture_path.is_file(), "missing shared tests/fixtures/tile_grid_parity.json"
+    cases = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(cases) >= 25
+    for case in cases:
+        w, h, _ = compute_tile_dimensions(
+            int(case["widthPt"] * case["scale"]),
+            int(case["heightPt"] * case["scale"]),
+            budget_tokens=CRUISE_TOKEN_BUDGET,
+            tile_size=TILE_SIZE,
+        )
+        assert (w, h) == (case["width"], case["height"]), case
+        # Idempotency required for Brain passthrough_jpeg zero-reencode fast path
+        # (holds for every real display above the 0.41x tiny-surface lift floor).
+        if w * h >= int(CRUISE_TOKEN_BUDGET * (TILE_SIZE**2) * (0.41**2)):
+            assert compute_tile_dimensions(w, h, budget_tokens=CRUISE_TOKEN_BUDGET, tile_size=TILE_SIZE)[:2] == (w, h)
+
+    # 4K / 2K / 1080p StarDive cruise (1152x640) must match rounded inspect frames in same_tiled_surface.
+    for phys_w, phys_h, exp_cruise, exp_inspect in (
+        (3840, 2160, (1152, 640), (2048, 1152)),
+        (2560, 1440, (1152, 640), (2048, 1152)),
+        (1920, 1080, (1152, 640), (1920, 1080)),
+        (3440, 1440, (1312, 544), (2048, 857)),
+        (2160, 3840, (640, 1152), (1152, 2048)),
+    ):
+        assert compute_tile_dimensions(phys_w, phys_h)[:2] == exp_cruise
+        f_cruise = Frame(b"c", *exp_cruise, 0.0, meta={"meta_received": True, "display": 1, "scale": 1.0})
+        f_inspect = Frame(b"i", *exp_inspect, 0.0, meta={"meta_received": True, "display": 1, "scale": 1.0})
+        assert same_tiled_surface(f_cruise, f_inspect)
+        assert same_tiled_surface(f_inspect, f_cruise)
+
+    # parity_matrix.json must register CAP-VISION-01 as implemented on both macOS and Windows.
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-VISION-01" in caps_by_id, "parity_matrix.json missing CAP-VISION-01"
+    cap = caps_by_id["CAP-VISION-01"]
+    assert cap["rule"] == "R-TIME-11"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+
+    # client-contract.md must document R-TIME-11 and tile_grid_parity.json.
+    doc = (ROOT / "docs/design/client-contract.md").read_text(encoding="utf-8")
+    for token in ("R-TIME-11", "CAP-VISION-01", "tile_grid_parity.json", "passthrough_jpeg"):
+        assert token in doc, f"docs/design/client-contract.md missing {token}"

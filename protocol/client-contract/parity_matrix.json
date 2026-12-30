@@ -434,6 +434,26 @@
           "tests/test_client_contract.py"
         ]
       }
+    },
+    {
+      "id": "CAP-VISION-01",
+      "area": "protocol",
+      "rule": "R-TIME-11",
+      "summary": "StarDive 32x32-aligned cruise frame sizing (768-token budget matching tests/fixtures/tile_grid_parity.json for Brain passthrough_jpeg zero-reencode), nearest-integer full-screen frame.inspect rounding, Gate 3 cross-scale tile-aligned surface matching, and non-StarDive/STARDIVE_MAX_EDGE proportional preservation.",
+      "brain": {
+        "code": ["src/freefall/stardive/vision.py"],
+        "tests": ["tests/test_fastbrain_codec_ipc_fastpath.py", "tests/test_client_contract.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/Mapping.swift", "app/Sources/FreefallClient/Capture.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/MappingAndPlanTests.swift", "app/Tests/FreefallClientTests/StarDiveSamplingTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/tile_diff.rs", "clients/windows/src/frame.rs", "clients/windows/src/win/capture.rs", "clients/windows-app/src-tauri/src/session_host.rs"],
+        "tests": ["clients/core/src/tile_diff.rs", "clients/core/tests/client_contract.rs", "clients/windows/src/frame.rs", "clients/windows/src/win/capture.rs", "clients/windows-app/src-tauri/src/session_host.rs"]
+      }
     }
   ]
 }

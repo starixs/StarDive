@@ -20,6 +20,8 @@ pub mod probe;
 mod review;
 
 use std::os::windows::process::CommandExt;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::{marker::PhantomData, rc::Rc};
 
 use freefall_client_core::backend::Backends;
@@ -96,7 +98,23 @@ pub fn backends_with_overlay(
     shared_overlay: Option<overlay::NativeOverlayService>,
     display_key: Option<&str>,
 ) -> Result<Backends, String> {
-    let capture = capture::WinCapture::new_with_display(display_key)?;
+    backends_with_overlay_and_cruise(
+        background,
+        shared_overlay,
+        display_key,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Like [`backends_with_overlay`], passing a live atomic flag that toggles
+/// StarDive `32x32`-aligned cruise frame sizing (`CAP-VISION-01`) on `WinCapture`.
+pub fn backends_with_overlay_and_cruise(
+    background: bool,
+    shared_overlay: Option<overlay::NativeOverlayService>,
+    display_key: Option<&str>,
+    cruise_aligned: Arc<AtomicBool>,
+) -> Result<Backends, String> {
+    let capture = capture::WinCapture::new_with_options(display_key, cruise_aligned)?;
     let display_spec = display_key
         .map(str::to_owned)
         .or_else(|| capture.selected_display_spec());

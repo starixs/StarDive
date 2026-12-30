@@ -2039,3 +2039,77 @@ fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
         vec![Some("t-1".to_string()), Some("t-2".to_string()), None]
     );
 }
+
+#[test]
+fn cap_vision_01_aligned_cruise_size_matches_shared_tile_grid_parity_fixture() {
+    use freefall_client_core::tile_diff::{aligned_cruise_size, matches_capture_sizes};
+
+    #[derive(Deserialize)]
+    struct GridCase {
+        #[serde(rename = "widthPt")]
+        width_pt: f64,
+        #[serde(rename = "heightPt")]
+        height_pt: f64,
+        scale: f64,
+        width: u32,
+        height: u32,
+    }
+
+    let fixture_path = repo_root().join("tests/fixtures/tile_grid_parity.json");
+    let cases: Vec<GridCase> = serde_json::from_str(
+        &std::fs::read_to_string(&fixture_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", fixture_path.display())),
+    )
+    .expect("valid tile_grid_parity.json");
+    assert!(cases.len() >= 25, "expected >=25 tile grid parity cases");
+
+    for case in &cases {
+        let phys_w = (case.width_pt * case.scale).trunc().max(0.0) as u32;
+        let phys_h = (case.height_pt * case.scale).trunc().max(0.0) as u32;
+        let got = aligned_cruise_size(phys_w, phys_h);
+        assert_eq!(
+            got,
+            (case.width, case.height),
+            "aligned_cruise_size mismatch for {}x{} @{}x (phys {}x{})",
+            case.width_pt,
+            case.height_pt,
+            case.scale,
+            phys_w,
+            phys_h
+        );
+    }
+
+    // Verify cross-scale Gate 3 size matching across common Windows/macOS cruise <-> inspect pairs.
+    for (inspect, cruise) in [
+        ((2048, 1152), (1152, 640)),
+        ((2560, 1440), (1152, 640)),
+        ((1920, 1080), (1152, 640)),
+        ((2048, 857), (1312, 544)),
+        ((1152, 2048), (640, 1152)),
+        ((2048, 1330), (1088, 704)),
+        ((2048, 1122), (1152, 640)),
+    ] {
+        assert!(
+            matches_capture_sizes(inspect.0, inspect.1, cruise.0, cruise.1),
+            "expected inspect {inspect:?} to match cruise {cruise:?}"
+        );
+        assert!(
+            matches_capture_sizes(cruise.0, cruise.1, inspect.0, inspect.1),
+            "expected cruise {cruise:?} to match inspect {inspect:?}"
+        );
+    }
+    assert!(!matches_capture_sizes(1184, 640, 1152, 640));
+    assert!(!matches_capture_sizes(1280, 720, 1024, 1024));
+
+    // Verify CAP-VISION-01 is registered as implemented on both macOS and Windows in parity_matrix.json.
+    let matrix: Value = load_contract_json("parity_matrix.json");
+    let cap = matrix["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "CAP-VISION-01")
+        .expect("parity_matrix.json missing CAP-VISION-01");
+    assert_eq!(cap["rule"], "R-TIME-11");
+    assert_eq!(cap["macos"]["status"], "implemented");
+    assert_eq!(cap["windows"]["status"], "implemented");
+}
