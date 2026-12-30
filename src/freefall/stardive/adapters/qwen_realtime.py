@@ -588,6 +588,26 @@ class _ObservedSocket:
         await self._ws.close()
 
 
+def _ws_is_closed(ws: object | None) -> bool:
+    """Return True if a websocket (or _ObservedSocket wrapper) is already closed or closing."""
+    while isinstance(ws, _ObservedSocket):
+        ws = ws._ws
+    if ws is None:
+        return True
+    if getattr(ws, "close_code", None) is not None:
+        return True
+    if getattr(ws, "closed", False) is True:
+        return True
+    state = getattr(ws, "state", None)
+    if state is not None:
+        name = getattr(state, "name", None)
+        if isinstance(name, str) and name.upper() in ("CLOSED", "CLOSING"):
+            return True
+        if str(state).upper().endswith(("CLOSED", "CLOSING")):
+            return True
+    return False
+
+
 class QwenRealtimeAdapter(ModelSessionAdapter):
     arch = "realtime_ws"
 
@@ -724,13 +744,20 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         norm_vad = normalize_native_vad(vad_type) or "semantic_vad_ec"
         async with self._session_lock:
             self._system_prompt = system_prompt
+            if self._ws is not None and _ws_is_closed(self._ws):
+                _log.info("qwen_native_vad_retiring_closed_socket")
+                await self._retire_socket(abort=True, preserve_goal=True)
             if self._ws is None:
                 await self._open_session(system_prompt, vad_type=norm_vad, enable_transcription=enable_transcription)
                 return
             if self._prestreamed:
-                with suppress(Exception):
+                try:
                     await self.clear_live_audio()
-            if self._ws is None:
+                except Exception:
+                    await self._retire_socket(abort=True, preserve_goal=True)
+            if self._ws is None or _ws_is_closed(self._ws):
+                if self._ws is not None:
+                    await self._retire_socket(abort=True, preserve_goal=True)
                 await self._open_session(system_prompt, vad_type=norm_vad, enable_transcription=enable_transcription)
                 return
             target_candidates = self._native_vad_candidates(norm_vad, enable_transcription=enable_transcription)
@@ -1328,184 +1355,206 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     ) -> dict[str, object]:
         """Prune hot WS window, handle goal pinning, and send any needed context text before audio."""
         ws = self._ws
-        if ws is None:
+        if ws is None or _ws_is_closed(ws):
+            if ws is not None:
+                await self._retire_socket(abort=True, preserve_goal=True)
             raise ConnectionError("native VAD socket not open")
-        window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
-        ctx_step = int(getattr(context, "step_count", 0))
-        if self._goal_context is not None and (self._goal_context() is not context or ctx_step < self._goal_step):
-            self._clear_voice_goal()
-            self._hydrated_recovered = False
-        hydrated_recover = bool(getattr(context, "hydrated", False)) and not self._hydrated_recovered
-        same_context = self._goal_context is None or self._goal_context() is context
-        has_pinned_goal = bool(self._pinned_voice_pcm or self._pinned_voice_transcript)
-        reopened = (
-            not self._ws_turn_items
-            and self._recovery_allowed
-            and (
-                (ctx_step > 1 and (bool(self._active_voice_goal) or has_pinned_goal or same_context))
-                or (ctx_step >= 1 and has_pinned_goal)
-                or hydrated_recover
+        try:
+            window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
+            ctx_step = int(getattr(context, "step_count", 0))
+            if self._goal_context is not None and (self._goal_context() is not context or ctx_step < self._goal_step):
+                self._clear_voice_goal()
+                self._hydrated_recovered = False
+            hydrated_recover = bool(getattr(context, "hydrated", False)) and not self._hydrated_recovered
+            same_context = self._goal_context is None or self._goal_context() is context
+            has_pinned_goal = bool(self._pinned_voice_pcm or self._pinned_voice_transcript)
+            reopened = (
+                not self._ws_turn_items
+                and self._recovery_allowed
+                and (
+                    (ctx_step > 1 and (bool(self._active_voice_goal) or has_pinned_goal or same_context))
+                    or (ctx_step >= 1 and has_pinned_goal)
+                    or hydrated_recover
+                )
             )
-        )
-        deleting: set[str] = set()
-        await self._retire_previous_voice_items(ws, context, deleting)
-        if window_enabled and self._stale_pinned_ids:
-            for stale_id in self._stale_pinned_ids:
-                await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
-                self._ws_pruned_items += 1
-                deleting.add(stale_id)
-            self._stale_pinned_ids.clear()
-        if not steering and not preserve_paused_goal:
-            self._clear_voice_goal()
-            for turn in self._ws_turn_items:
-                turn.is_voice_source = False
-            if window_enabled and self._goal_item_id:
-                await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id}))
-                self._ws_pruned_items += 1
-                deleting.add(self._goal_item_id)
-                self._goal_item_id = None
-            if window_enabled and self._pinned_audio_item_id:
-                await self._ws_send(
-                    ws, json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
-                )
-                self._ws_pruned_items += 1
-                deleting.add(self._pinned_audio_item_id)
-                self._pinned_audio_item_id = None
-        elif self.prune_high_water:
-            for turn in self._ws_turn_items:
-                if turn.is_voice_source and turn.audio_item_id:
-                    turn.preserve_audio_order = True
-
-        sent_snapshot_key = ""
-        sent_live_key: str | None = None
-        sent_dialogue_key: str | None = None
-        sent_ltm_key: str | None = None
-        urgent_keys: frozenset[str] = frozenset()
-        preamble_parts: list[str] = []
-        if window_enabled:
-            assert self.max_hot_ws_turns is not None
-            high = self.prune_high_water or self.max_hot_ws_turns + 1
-            pruning = len(self._ws_turn_items) >= high
-            evicted = []
-            if pruning:
-                evicted = self._ws_turn_items[: -self.max_hot_ws_turns]
-                del self._ws_turn_items[: -self.max_hot_ws_turns]
-            for old_turn in evicted:
-                voice_source = (
-                    old_turn.is_voice_source and not self._active_voice_goal and self._pinned_audio_item_id is None
-                )
-                if voice_source and old_turn.audio_item_id:
-                    self._pinned_audio_item_id = old_turn.audio_item_id
-                if old_turn.is_voice_source:
-                    self._active_voice_source_in_window = False
-                for oid in old_turn.item_ids:
-                    if oid == self._pinned_audio_item_id:
-                        continue
-                    await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": oid}))
+            deleting: set[str] = set()
+            await self._retire_previous_voice_items(ws, context, deleting)
+            if window_enabled and self._stale_pinned_ids:
+                for stale_id in self._stale_pinned_ids:
+                    await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
                     self._ws_pruned_items += 1
-                    deleting.add(oid)
-            previous = self._ws_turn_items[-1] if self._ws_turn_items else None
-            compacted = context.compactions != (previous.compactions if previous else 0)
-            snapshot = ""
-            if pruning or reopened or compacted:
-                if reopened and hasattr(context, "build_recovery_packet"):
-                    snapshot = context.build_recovery_packet()
-                else:
-                    try:
-                        snapshot = context.live_snapshot(include_compacted=True, include_history_index=True)
-                    except TypeError:
-                        snapshot = context.live_snapshot()
-                cur_key = (
-                    context.snapshot_durable_key(snapshot)
-                    if hasattr(context, "snapshot_durable_key")
-                    else _snapshot_memory_key(snapshot)
-                )
-                last_snap_key = next((t.snapshot_key for t in reversed(self._ws_turn_items) if t.snapshot_key), "")
-                if snapshot and (reopened or last_snap_key != cur_key):
-                    sent_snapshot_key = cur_key
-                else:
-                    snapshot = ""
-            floor = getattr(context, "voice_floor", None)
-            failures = {k: f for k, f in context.snapshot_failures().items() if floor is None or f.step_id > floor}
-            steering_notes = [
-                f"[step {n.step_id}] {n.text}" for n in context.steering_notes if floor is None or n.step_id > floor
-            ]
-            urgent_keys = frozenset(failures).union(steering_notes)
-            pending = urgent_keys - previous.urgent_keys if previous else urgent_keys
-            if pending and not snapshot:
-                updates = []
-                new_notes = [note for note in steering_notes if note in pending]
-                new_failures = [f.format_line() for key, f in failures.items() if key in pending]
-                if new_notes:
-                    updates.append("Steering notes: " + " | ".join(new_notes))
-                if new_failures:
-                    updates.append(
-                        "Failed actions & avoid zones (do not repeat same failed area):\n" + "\n".join(new_failures)
+                    deleting.add(stale_id)
+                self._stale_pinned_ids.clear()
+            if not steering and not preserve_paused_goal:
+                self._clear_voice_goal()
+                for turn in self._ws_turn_items:
+                    turn.is_voice_source = False
+                if window_enabled and self._goal_item_id:
+                    await self._ws_send(
+                        ws, json.dumps({"type": "conversation.item.delete", "item_id": self._goal_item_id})
                     )
-                snapshot = "\n".join(updates)
-            if snapshot:
-                preamble_parts.append(snapshot)
-        elif reopened and hasattr(context, "build_recovery_packet"):
-            snapshot = context.build_recovery_packet()
-            if snapshot:
-                preamble_parts.append(snapshot)
+                    self._ws_pruned_items += 1
+                    deleting.add(self._goal_item_id)
+                    self._goal_item_id = None
+                if window_enabled and self._pinned_audio_item_id:
+                    await self._ws_send(
+                        ws, json.dumps({"type": "conversation.item.delete", "item_id": self._pinned_audio_item_id})
+                    )
+                    self._ws_pruned_items += 1
+                    deleting.add(self._pinned_audio_item_id)
+                    self._pinned_audio_item_id = None
+            elif self.prune_high_water:
+                for turn in self._ws_turn_items:
+                    if turn.is_voice_source and turn.audio_item_id:
+                        turn.preserve_audio_order = True
 
-        if self.live_context:
-            extra = self.live_context()
-            key = hashlib.sha256(extra.encode()).hexdigest() if extra else ""
-            last_key = next(
-                (t.live_context_key for t in reversed(self._ws_turn_items) if t.live_context_key is not None), ""
-            )
-            if key != last_key:
-                sent_live_key = key
+            sent_snapshot_key = ""
+            sent_live_key: str | None = None
+            sent_dialogue_key: str | None = None
+            sent_ltm_key: str | None = None
+            urgent_keys: frozenset[str] = frozenset()
+            preamble_parts: list[str] = []
+            if window_enabled:
+                assert self.max_hot_ws_turns is not None
+                high = self.prune_high_water or self.max_hot_ws_turns + 1
+                pruning = len(self._ws_turn_items) >= high
+                evicted = []
+                if pruning:
+                    evicted = self._ws_turn_items[: -self.max_hot_ws_turns]
+                    del self._ws_turn_items[: -self.max_hot_ws_turns]
+                for old_turn in evicted:
+                    voice_source = (
+                        old_turn.is_voice_source and not self._active_voice_goal and self._pinned_audio_item_id is None
+                    )
+                    if voice_source and old_turn.audio_item_id:
+                        self._pinned_audio_item_id = old_turn.audio_item_id
+                    if old_turn.is_voice_source:
+                        self._active_voice_source_in_window = False
+                    for oid in old_turn.item_ids:
+                        if oid == self._pinned_audio_item_id:
+                            continue
+                        await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": oid}))
+                        self._ws_pruned_items += 1
+                        deleting.add(oid)
+                previous = self._ws_turn_items[-1] if self._ws_turn_items else None
+                compacted = context.compactions != (previous.compactions if previous else 0)
+                snapshot = ""
+                if pruning or reopened or compacted:
+                    if reopened and hasattr(context, "build_recovery_packet"):
+                        snapshot = context.build_recovery_packet()
+                    else:
+                        try:
+                            snapshot = context.live_snapshot(include_compacted=True, include_history_index=True)
+                        except TypeError:
+                            snapshot = context.live_snapshot()
+                    cur_key = (
+                        context.snapshot_durable_key(snapshot)
+                        if hasattr(context, "snapshot_durable_key")
+                        else _snapshot_memory_key(snapshot)
+                    )
+                    last_snap_key = next((t.snapshot_key for t in reversed(self._ws_turn_items) if t.snapshot_key), "")
+                    if snapshot and (reopened or last_snap_key != cur_key):
+                        sent_snapshot_key = cur_key
+                    else:
+                        snapshot = ""
+                floor = getattr(context, "voice_floor", None)
+                failures = {k: f for k, f in context.snapshot_failures().items() if floor is None or f.step_id > floor}
+                steering_notes = [
+                    f"[step {n.step_id}] {n.text}" for n in context.steering_notes if floor is None or n.step_id > floor
+                ]
+                urgent_keys = frozenset(failures).union(steering_notes)
+                pending = urgent_keys - previous.urgent_keys if previous else urgent_keys
+                if pending and not snapshot:
+                    updates = []
+                    new_notes = [note for note in steering_notes if note in pending]
+                    new_failures = [f.format_line() for key, f in failures.items() if key in pending]
+                    if new_notes:
+                        updates.append("Steering notes: " + " | ".join(new_notes))
+                    if new_failures:
+                        updates.append(
+                            "Failed actions & avoid zones (do not repeat same failed area):\n" + "\n".join(new_failures)
+                        )
+                    snapshot = "\n".join(updates)
+                if snapshot:
+                    preamble_parts.append(snapshot)
+            elif reopened and hasattr(context, "build_recovery_packet"):
+                snapshot = context.build_recovery_packet()
+                if snapshot:
+                    preamble_parts.append(snapshot)
+
+            if self.live_context:
+                extra = self.live_context()
+                key = hashlib.sha256(extra.encode()).hexdigest() if extra else ""
+                last_key = next(
+                    (t.live_context_key for t in reversed(self._ws_turn_items) if t.live_context_key is not None), ""
+                )
+                if key != last_key:
+                    sent_live_key = key
+                    preamble_parts.append(
+                        "[Current preferences and app notes replace earlier ones.]\n" + (extra or "(none)")
+                    )
+
+            if hasattr(context, "recent_dialogue_block"):
+                dialogue_block = context.recent_dialogue_block()
+                dkey = hashlib.sha256(dialogue_block.encode()).hexdigest() if dialogue_block else ""
+                last_dkey = next(
+                    (t.dialogue_key for t in reversed(self._ws_turn_items) if t.dialogue_key is not None), ""
+                )
+                if dkey and dkey != last_dkey:
+                    sent_dialogue_key = dkey
+                    preamble_parts.append(dialogue_block)
+
+            if hasattr(context, "long_term_memory_block"):
+                ltm_block = context.long_term_memory_block()
+                lkey = hashlib.sha256(ltm_block.encode()).hexdigest() if ltm_block else ""
+                last_lkey = next((t.ltm_key for t in reversed(self._ws_turn_items) if t.ltm_key is not None), "")
+                if lkey and lkey != last_lkey:
+                    sent_ltm_key = lkey
+                    preamble_parts.append(ltm_block)
+
+            if (
+                reopened
+                and (steering or preserve_paused_goal)
+                and not self._active_voice_goal
+                and self._pinned_voice_transcript
+            ):
                 preamble_parts.append(
-                    "[Current preferences and app notes replace earlier ones.]\n" + (extra or "(none)")
+                    f"[Earlier voice goal before interruption/pause (in-memory context): {self._pinned_voice_transcript}]"
                 )
 
-        if hasattr(context, "recent_dialogue_block"):
-            dialogue_block = context.recent_dialogue_block()
-            dkey = hashlib.sha256(dialogue_block.encode()).hexdigest() if dialogue_block else ""
-            last_dkey = next((t.dialogue_key for t in reversed(self._ws_turn_items) if t.dialogue_key is not None), "")
-            if dkey and dkey != last_dkey:
-                sent_dialogue_key = dkey
-                preamble_parts.append(dialogue_block)
+            if extra_text.strip():
+                preamble_parts.append(extra_text.strip())
 
-        if hasattr(context, "long_term_memory_block"):
-            ltm_block = context.long_term_memory_block()
-            lkey = hashlib.sha256(ltm_block.encode()).hexdigest() if ltm_block else ""
-            last_lkey = next((t.ltm_key for t in reversed(self._ws_turn_items) if t.ltm_key is not None), "")
-            if lkey and lkey != last_lkey:
-                sent_ltm_key = lkey
-                preamble_parts.append(ltm_block)
+            if preamble_parts:
+                await self.push_native_vad_text("\n".join(preamble_parts))
 
-        if (
-            reopened
-            and (steering or preserve_paused_goal)
-            and not self._active_voice_goal
-            and self._pinned_voice_transcript
-        ):
-            preamble_parts.append(
-                f"[Earlier voice goal before interruption/pause (in-memory context): {self._pinned_voice_transcript}]"
-            )
-
-        if extra_text.strip():
-            preamble_parts.append(extra_text.strip())
-
-        if preamble_parts:
-            await self.push_native_vad_text("\n".join(preamble_parts))
-
-        return {
-            "ws": ws,
-            "deleting": deleting,
-            "sent_snapshot_key": sent_snapshot_key,
-            "sent_live_key": sent_live_key,
-            "sent_dialogue_key": sent_dialogue_key,
-            "sent_ltm_key": sent_ltm_key,
-            "urgent_keys": urgent_keys,
-            "hydrated_recover": hydrated_recover,
-            "steering": steering,
-            "preserve_paused_goal": preserve_paused_goal,
-        }
+            return {
+                "ws": ws,
+                "deleting": deleting,
+                "sent_snapshot_key": sent_snapshot_key,
+                "sent_live_key": sent_live_key,
+                "sent_dialogue_key": sent_dialogue_key,
+                "sent_ltm_key": sent_ltm_key,
+                "urgent_keys": urgent_keys,
+                "hydrated_recover": hydrated_recover,
+                "steering": steering,
+                "preserve_paused_goal": preserve_paused_goal,
+            }
+        except asyncio.CancelledError:
+            if self._ws is ws:
+                await self._retire_socket(abort=True, preserve_goal=False)
+            raise
+        except Exception as exc:
+            refusal = _refusal(exc, "append") if self.hosted_session is not None else None
+            status = fatal_hosted_status(refusal or exc)
+            preserve_goal = status not in (401, 403)
+            if status in (401, 403):
+                self._authorization = None
+            if self._ws is ws:
+                await self._retire_socket(abort=True, preserve_goal=preserve_goal)
+            if refusal is not None and refusal is not exc:
+                raise refusal from None
+            raise
 
     async def discard_native_output(self, ids: set[str]) -> None:
         """Keep the actual audio, but never condition a retry on a rejected prediction."""
