@@ -5,18 +5,5 @@
     "Unlisted divergences fail immediately.",
     "Every listed (suite, id) MUST still diverge; once a fix lands and the case passes, client_contract.rs fails until the entry is removed."
   ],
-  "cases": [
-    {
-      "suite": "ax_guard_cases",
-      "id": "AXG-07/help-tooltip-risk-requires-confirm",
-      "rule": "R-G4-05",
-      "reason": "Pre-Phase-2 #899 gap: Rust AxTargetSnapshot lacks dedicated help metadata field (Win UIA currently aliases HelpText into label only when empty)."
-    },
-    {
-      "suite": "ax_guard_cases",
-      "id": "AXG-08/identifier-automation-id-risk-requires-confirm",
-      "rule": "R-G4-05",
-      "reason": "Pre-Phase-2 #899 gap: Rust AxTargetSnapshot and Windows UIA probe do not inspect AutomationId / identifier."
-    }
-  ]
+  "cases": []
 }
