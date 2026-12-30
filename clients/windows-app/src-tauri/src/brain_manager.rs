@@ -992,8 +992,8 @@ pub fn probe_listener(addr: SocketAddr, timeout: Duration) -> PortListener {
 
 /// Select the bind address for launching our managed StarDive Brain:
 /// - `Nothing` on `requested`: use `requested` directly.
-/// - `StarDive` on `requested`: refuse to overwrite or adopt an external StarDive Brain.
-/// - `Other` / `Reserved` on `requested`: try up to `fallback_ports` consecutive ports
+/// - `StarDive` / `Other` / `Reserved` on `requested`: never overwrite or adopt an
+///   external listener; roll forward across up to `fallback_ports` consecutive ports
 ///   (`requested + 1 ..= requested + fallback_ports`) until a `Nothing` port is found.
 pub fn select_port(
     ip: IpAddr,
@@ -1008,32 +1008,43 @@ pub fn select_port(
         return Err("无效的 StarDive 服务端口（不能为 0）。".into());
     }
     let primary = SocketAddr::new(ip, requested);
-    match probe(primary) {
+    let primary_listener = probe(primary);
+    match primary_listener {
         PortListener::Nothing => Ok(SelectedPort {
             addr: primary,
             moved_note: None,
         }),
-        PortListener::StarDive => Err(format!(
-            "端口 {requested} 已被外部 StarDive 服务占用，本应用未复用外部服务。请先关闭该服务或更换端口。"
-        )),
-        PortListener::Other | PortListener::Reserved => {
+        PortListener::StarDive | PortListener::Other | PortListener::Reserved => {
             for offset in 1..=fallback_ports {
                 let Some(cand_port) = requested.checked_add(offset) else {
                     break;
                 };
                 let cand = SocketAddr::new(ip, cand_port);
                 if probe(cand) == PortListener::Nothing {
+                    let note = if primary_listener == PortListener::StarDive {
+                        format!(
+                            "端口 {requested} 已被其他 StarDive 服务占用，StarDive 本机服务已自动切换至端口 {cand_port}。"
+                        )
+                    } else {
+                        format!(
+                            "端口 {requested} 已被其他程序占用（非 StarDive 服务），StarDive 本机服务已自动切换至端口 {cand_port}。"
+                        )
+                    };
                     return Ok(SelectedPort {
                         addr: cand,
-                        moved_note: Some(format!(
-                            "端口 {requested} 已被其他程序占用（非 StarDive 服务），StarDive 本机服务已自动切换至端口 {cand_port}。"
-                        )),
+                        moved_note: Some(note),
                     });
                 }
             }
-            Err(format!(
-                "端口 {requested} 及后续 {fallback_ports} 个端口均已被占用，StarDive 本机服务无法启动。"
-            ))
+            if primary_listener == PortListener::StarDive {
+                Err(format!(
+                    "端口 {requested}（被其他 StarDive 服务占用）及后续 {fallback_ports} 个端口均已被占用，本应用未复用外部服务，无法启动。"
+                ))
+            } else {
+                Err(format!(
+                    "端口 {requested} 及后续 {fallback_ports} 个端口均已被占用，StarDive 本机服务无法启动。"
+                ))
+            }
         }
     }
 }
@@ -2595,9 +2606,25 @@ mod tests {
     fn select_port_enforces_ten_port_limit_and_stardive_distinction() {
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-        // External StarDive Brain on primary port -> refused, never overwritten.
+        // External StarDive Brain on primary port -> never reused; rolls forward to first free port.
+        let rolled = select_port(ip, 8765, FALLBACK_PORTS, &|addr| match addr.port() {
+            8765 => PortListener::StarDive,
+            _ => PortListener::Nothing,
+        })
+        .unwrap();
+        assert_eq!(rolled.addr.port(), 8766);
+        let note = rolled.moved_note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("8765") && note.contains("8766") && note.contains("StarDive"),
+            "{note}"
+        );
+
+        // External StarDive Brain occupying primary and all 10 fallback ports -> clear error.
         let err = select_port(ip, 8765, FALLBACK_PORTS, &|_| PortListener::StarDive).unwrap_err();
-        assert!(err.contains("8765") && err.contains("StarDive"), "{err}");
+        assert!(
+            err.contains("8765") && err.contains("StarDive") && err.contains("10"),
+            "{err}"
+        );
 
         // Non-StarDive on 8765, external StarDive on 8766 -> shifts to 8767.
         let sel = select_port(ip, 8765, FALLBACK_PORTS, &|addr| match addr.port() {
