@@ -41,6 +41,7 @@ from ..config import (
     Config,
     split_spec,
 )
+from ..providers._http import WS_CLOSE_TIMEOUT_S
 from ..providers.base import ProviderError
 from freefall.redact import batch_redactor, error_text, proxy_passwords, redact_provider_text
 from ..stardive.adapters.base import ModelSessionAdapter
@@ -641,6 +642,7 @@ class _LiveContext(ContextManager):
         self._revoke_rev = 0
         self._proxy_snapshot: tuple[str, ...] | None = None
         self._disk_executor: ThreadPoolExecutor | None = None
+        self._disk_close: tuple[ColdMemoryStore, asyncio.Future[None]] | None = None
         self._proxy_request = 0
         self._proxy_published = 0
         self._purge_on_exit_prefix: str | None = None
@@ -1007,21 +1009,24 @@ class _LiveContext(ContextManager):
     def _submit_disk(self, operation: Callable[[], _DiskT]) -> asyncio.Future[_DiskT]:
         # A blocked SQLite operation must not take the last shared worker
         # needed to process an answer, or queue behind unrelated speech I/O.
-        # Only the serial queue consumer submits work. A RAM-only session
+        # An early stop may submit only the close. A RAM-only session
         # never starts a thread, including when it is closed.
         if self._disk_executor is None:
             self._disk_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stardive-memory")
         return asyncio.get_running_loop().run_in_executor(self._disk_executor, copy_context().run, operation)
 
     async def close_after_writes(self) -> None:
+        store = self.store
         try:
-            if self.store.path == ":memory:":
-                self.store.close()
+            if store.path == ":memory:":
+                store.close()
                 return
             # A cancelled await does not stop the SQLite call. Queue close
             # behind it and keep the session's retirement task alive until
             # the connection actually closes, even under repeated stops.
-            closing = self._submit_disk(self.store.close)
+            if self._disk_close is None or self._disk_close[0] is not store:
+                self._disk_close = store, self._submit_disk(store.close)
+            closing = self._disk_close[1]
             try:
                 await asyncio.shield(closing)
             except asyncio.CancelledError:
@@ -1037,9 +1042,10 @@ class _LiveContext(ContextManager):
                 with suppress(asyncio.CancelledError):
                     await self._wait_for_retiring_writers()
             self._discard_reservation()
-            executor, self._disk_executor = self._disk_executor, None
-            if executor is not None:
-                executor.shutdown(wait=False)
+            if self.store is store:
+                executor, self._disk_executor = self._disk_executor, None
+                if executor is not None:
+                    executor.shutdown(wait=False)
 
     async def _execute_vfs(self, op: _VfsOp, *, queued: bool) -> None:
         try:
@@ -1368,6 +1374,7 @@ class QwenDirectLiveAgent:
             self._managed_disk_db = False
             resolved_db = ":memory:"
             store = ColdMemoryStore(":memory:", encrypt=False, reuse_frames=True)
+        self._failed_start = False
         self._writer_closing_store = False
         self._retiring_writer: asyncio.Task[None] | None = None
         if self._managed_disk_db and not purge_before_hydration(store, session=session):
@@ -1836,7 +1843,7 @@ class QwenDirectLiveAgent:
             # Session.live is published only after start() succeeds.
             if self.replay:
                 self.replay.detail("end", reason="start_failed", error=type(exc).__name__)
-            await self.close()
+            await self._retire_failed_start(exc)
             raise
         if self.flywheel is not None:
             self.flywheel.start()
@@ -1847,12 +1854,42 @@ class QwenDirectLiveAgent:
             caps=self._diag_caps(),
             model=self.spec or self.model,
         )
-        if self._write_worker is None or self._write_worker.done():
-            self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
+        self._ensure_write_worker()
         if self._worker is None:
             self._worker = asyncio.create_task(self._loop(), name="qwen-direct-live")
 
+    async def _retire_failed_start(self, cause: BaseException) -> None:
+        # The writer hasn't started. Claim cleanup before yielding: Session.live_start
+        # may call close() again, even if this attempt times out.
+        self._failed_start = True
+
+        async def release() -> None:
+            try:
+                await self.stop_stream()
+            except Exception as error:
+                _log.warning("qwen_live_start_cleanup_failed error_type=%s", type(error).__name__)
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WS_CLOSE_TIMEOUT_S
+        cleanup = self._track_bg_task(asyncio.create_task(release(), name="qwen-direct-failed-start-close"))
+        stopped: asyncio.CancelledError | None = None
+        while not cleanup.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                cleanup.cancel()
+                _log.warning("qwen_live_start_cleanup_timeout")
+                break
+            try:
+                await asyncio.wait([cleanup], timeout=remaining)
+            except asyncio.CancelledError as stop:
+                # A second Stop should neither abort the first close nor reset its deadline.
+                stopped = stopped or stop
+        if stopped is not None and not isinstance(cause, asyncio.CancelledError):
+            raise stopped from cause
+
     async def close(self) -> None:
+        if self._failed_start:
+            return
         try:
             await self.stop_stream()
         finally:
@@ -1898,8 +1935,18 @@ class QwenDirectLiveAgent:
         pending_writes: set[asyncio.Task[None]] | None = None,
     ) -> None:
         """Release input and the model socket independently of SQLite contention."""
-        self._cancel_idle_timer()
         writer = self._write_worker
+        try:
+            await self._stop_stream_resources(writer, pending_writes)
+        finally:
+            # A typed job can be cancelled before its writer ever starts.
+            if writer is None:
+                await self.context.close_after_writes()
+
+    async def _stop_stream_resources(
+        self, writer: asyncio.Task[None] | None, pending_writes: set[asyncio.Task[None]] | None
+    ) -> None:
+        self._cancel_idle_timer()
         if pending_writes is not None and writer is not None and not writer.done():
             pending_writes.add(writer)
             writer.add_done_callback(pending_writes.discard)
@@ -1926,7 +1973,7 @@ class QwenDirectLiveAgent:
             if writer is None or writer.done() or self.context.store.path != ":memory:":
                 self.context._proxy_snapshot = None
             if writer is None:
-                self.context.store.close()  # open failed before the writer started
+                self._writer_closing_store = True
             elif not writer.done() and self._retiring_writer is not writer:
                 # A disk close can still be pending after the sentinel was consumed.
                 self._retiring_writer = writer
@@ -1999,6 +2046,19 @@ class QwenDirectLiveAgent:
     def _emit_diag_trace(self, **fields: Any) -> None:
         with suppress(Exception):
             emit_agent_trace(agent="stardive", sid=self._trace_sid, **fields)
+
+    def _ensure_write_worker(self) -> None:
+        if self._write_worker is not None and not self._write_worker.done():
+            return
+
+        def observe(writer: asyncio.Task[None]) -> None:
+            # A retired writer can finish before Session.close collects it.
+            # Reading the exception leaves it available to callers awaiting close().
+            if not writer.cancelled() and (exc := writer.exception()) is not None:
+                _log.warning("qwen_direct_writer_failed exc_type=%s", type(exc).__name__)
+
+        self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
+        self._write_worker.add_done_callback(observe)
 
     async def _drain_writes(self) -> None:
         """One store operation in flight per session, including during shutdown."""
@@ -3372,8 +3432,7 @@ class QwenDirectLiveAgent:
         cleaned = text.strip()
         if not cleaned or self._closed:
             return
-        if self._write_worker is None or self._write_worker.done():
-            self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
+        self._ensure_write_worker()
         authority = self._capture_authority()
         cursor = self._cursor_from_pointer(pointer)
         self._cancel_event.clear()
