@@ -217,6 +217,9 @@ fn brain_payloads_round_trip_with_every_field() {
     check::<UiSurface>(&s, "UISurface");
     check::<UiSurfaceClose>(&s, "UISurfaceClose");
     check::<AppQuit>(&s, "AppQuit");
+    assert!(serde_json::from_value::<AppQuit>(json!({"reason": "other"})).is_err());
+    assert!(serde_json::from_value::<AppQuit>(json!({"reason": "user_request", "extra": 1})).is_err());
+    assert!(ClientEvent::decode("app.quit", json!({})).is_err());
 }
 
 #[test]

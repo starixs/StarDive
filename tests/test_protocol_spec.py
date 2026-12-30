@@ -774,14 +774,51 @@ def test_app_quit_capability_schema_and_owner_gate():
     assert emitted == [("app.quit", {"reason": "user_request"})]
 
     emitted.clear()
-    # Non-owner, missing owner_proof, missing capability, closed, or unknown reason all fail closed.
+    # Non-owner, missing/blank owner_proof, missing/malformed capabilities, closed, local/ws=None,
+    # stopping, or invalid/unhashable reason all fail closed.
+    assert can_quit_self(None) is False
+    assert asyncio.run(emit_app_quit(None)) is False
     for blocked in (
         SimpleNamespace(_closed=False, owner=False, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=1, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit),
         SimpleNamespace(_closed=False, owner=True, owner_proof=None, capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof="   ", capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof=12345, capabilities={CAP_APP_QUIT}, emit=fake_emit),
         SimpleNamespace(_closed=False, owner=True, owner_proof="a" * 64, capabilities=set(), emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof="a" * 64, capabilities="app.quit", emit=fake_emit),
+        SimpleNamespace(_closed=False, owner=True, owner_proof="a" * 64, capabilities=123, emit=fake_emit),
         SimpleNamespace(_closed=True, owner=True, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit),
+        SimpleNamespace(
+            _closed=False, local=True, owner=True, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit
+        ),
+        SimpleNamespace(
+            _closed=False, ws=None, owner=True, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit
+        ),
     ):
         assert can_quit_self(blocked) is False
         assert asyncio.run(emit_app_quit(blocked)) is False
-    assert asyncio.run(emit_app_quit(owner_ok, reason="invalid_reason")) is False
+    stopping_owner = SimpleNamespace(
+        _closed=False, stopping=True, owner=True, owner_proof="a" * 64, capabilities={CAP_APP_QUIT}, emit=fake_emit
+    )
+    assert asyncio.run(emit_app_quit(stopping_owner)) is False
+    for bad_reason in ("invalid_reason", None, 123, ["user_request"], {"reason": "user_request"}):
+        assert asyncio.run(emit_app_quit(owner_ok, reason=bad_reason)) is False  # type: ignore[arg-type]
     assert emitted == []
+
+    # Verify against a real Session wired to FakeWS and validate emitted envelope against SPEC.
+    async def run_real_session():
+        ws = FakeWS()
+        real_s = Session(Config(provider="fake:demo", decider="fake", stt="none"), ws)
+        real_s.owner = True
+        real_s.owner_proof = "b" * 64
+        real_s.capabilities = {CAP_APP_QUIT}
+        assert can_quit_self(real_s) is True
+        assert await emit_app_quit(real_s) is True
+        await real_s.close()
+        return ws.text
+
+    frames = asyncio.run(run_real_session())
+    assert len(frames) == 1
+    assert frames[0]["type"] == "app.quit"
+    assert frames[0]["data"] == {"reason": "user_request"}
+    assert not errors(frames[0]), errors(frames[0])
