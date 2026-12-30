@@ -1,3 +1,4 @@
+// @contract: docs/design/client-contract.md (§2,§4-§6) & protocol/client-contract/error_codes.json,parity_matrix.json — keep macOS/Windows symmetric
 import AppKit
 import Foundation
 import FreefallCore
@@ -131,6 +132,7 @@ public struct SessionEvents {
     public var liveState: (LiveState) -> Void = { _ in }
     public var stardiveStopped: () -> Void = {}
     public var drainingTaskChanged: (Bool) -> Void = { _ in }
+    public var drainingLiveChanged: (Bool) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
@@ -301,11 +303,16 @@ public final class ClientSession {
     public var hasExplicitDrainingTask: Bool { drainingLiveProvider != nil && drainingExplicit }
 
     private func setDraining(provider: String?, explicit: Bool) {
+        let wasDraining = hasDrainingLive
         let wasExplicit = hasExplicitDrainingTask
         drainingLiveProvider = provider
         drainingExplicit = provider != nil && explicit
         syncStarDiveSampling()
+        let isDraining = hasDrainingLive
         let isExplicit = hasExplicitDrainingTask
+        if isDraining != wasDraining {
+            events.drainingLiveChanged(isDraining)
+        }
         if isExplicit != wasExplicit {
             events.drainingTaskChanged(isExplicit)
         }
@@ -381,6 +388,7 @@ public final class ClientSession {
         let line: String
         let globalPoint: CGPoint?
         let dropPoint: CGPoint?
+        let waypoints: [CGPoint]
         let surface: UUID
         let recipient: ProcessIdentity?
         let snapshot: AXTargetSnapshot?
@@ -437,6 +445,10 @@ public final class ClientSession {
                             poster: poster ?? (config.recordInputOnly ? RecordingPoster() : nil), clock: clock)
         connection = BrainConnection(url: config.brainURL)
         _history = FrameHistory(staleMs: config.staleMs)
+        executor.hitsOwnFloatingWindow = { [weak self] pt in
+            guard let self else { return Executor.defaultHitsOwnFloatingWindow(pt) }
+            return self.isOwnFloatingWindowPoint(x: pt.x, y: pt.y)
+        }
         if let s = config.speech { setSpeech(s, key: config.speechKey) }
     }
 
@@ -601,6 +613,7 @@ public final class ClientSession {
         exemptShortcutAwaitingModifierRelease = false
         muteModifierHoldActive = false
         muteModifierSuppressedUntil = 0
+        generationLock.withLock { _ownIslandDragOrigin = .none }
         closed = true
         canDiscardAudio = false
         captureEpoch = UUID()
@@ -2219,9 +2232,15 @@ public final class ClientSession {
                 // ADR 0001: playback-only interruption (interrupted=true, cancel_actions=false)
                 // must only clear audio playback without fencing pending desktop actions.
                 if a.cancel_actions == true || (a.interrupted == true && a.cancel_actions != false) {
-                    // Activity does not carry an epoch. Invalidate old
-                    // captures now and learn the new floor from the wire.
+                    // Invalidate old captures now and advance the epoch floor when
+                    // the activity carries an explicit epoch (1:1 with Rust session.rs).
+                    pendingConfirmApproval = nil
                     finalReviewGate.recordInterrupt(at: clock.now(), advanceEpoch: false)
+                    if let ep = a.epoch, ep >= 0 && ep < Int.max {
+                        _ = finalReviewGate.checkTemporalAndEpoch(
+                            frameTs: nil, capturedTs: nil, epoch: ep, recordEpoch: true
+                        )
+                    }
                 }
                 if seedLive, a.who == "agent" {
                     if a.interrupted == true && a.cancel_actions == false && (config.seedDirect || hostedVoice) {
@@ -2312,16 +2331,7 @@ public final class ClientSession {
     // Only complete, affirmative final utterances. A verb-specific answer must
     // match the pending action. Never strip question marks or negations.
     static func agrees(_ text: String, with summary: String) -> Bool {
-        let phrase = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch phrase {
-        case "允许本次", "同意", "确认", "确定", "可以", "确定执行", "确认执行", "继续吧",
-             "allow once", "yes", "confirm", "go ahead": return true
-        case "删掉吧", "删除吧", "确认删除", "确定删除", "确定，删掉吧", "确定,删掉吧", "确定删掉吧", "delete it":
-            return summary.range(of: "删除|删掉|废纸篓|回收站|delete|trash", options: [.regularExpression, .caseInsensitive]) != nil
-        case "确认支付", "确定支付", "支付吧", "付款吧", "pay now":
-            return summary.range(of: "支付|付款|pay", options: [.regularExpression, .caseInsensitive]) != nil
-        default: return false
-        }
+        BuddyModel.Confirm.parseDialogueReply(text, summary: summary) == true
     }
 
     private func receiveSpokenDecision(_ t: LiveTranscript) {
@@ -2343,20 +2353,17 @@ public final class ClientSession {
         decisionAudio.removeAll()
         if let o = overlay {
             let spoken = r.voice == true && canHearDecision
-            if o.islandMode && !spoken {
-                // No trusted microphone for this request. Never wait for a button
-                // that does not exist or turn a manual-only request into a grant.
-                send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: false))
-                events.confirmationUnavailable()
-                return
-            }
             if spoken {
                 stopSpeaking()
                 flushVoice()
             }
+            // Island supports dialogue-based confirmation for both live voice and typed replies
+            // (zero click buttons). Non-voice typed replies need at least 30 s (capped by countdown_s)
+            // so users can read the summary and type a reply instead of expiring on a 3 s pill timer.
+            let limit = (o.islandMode && !spoken) ? max(confirmCountdown, 30) : confirmCountdown
             events.confirmationShown(r)
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
-                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown), voice: spoken,
+                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: limit), voice: spoken,
                                    requestWindow: r.countdown_s)
         } else {
             let ok = config.autoConfirm ?? false
@@ -2700,7 +2707,11 @@ public final class ClientSession {
                                              mapping: Mapping, history: FrameHistory, afterMove: Bool) -> Bool {
         guard let point = command.point else { return false }
         var targets = [point]
-        if case .drag(_, _, let x, let y, _) = command { targets.append((x, y)) }
+        if case .drag(_, _, let x, let y, let waypoints) = command {
+            for wp in waypoints { targets.append((wp.x, wp.y)) }
+            targets.append((x, y))
+        }
+        let isDrag = command.verb == "drag"
         let entries = history.entries
         guard let first = entries.firstIndex(where: { $0.seq == seq }),
               mapping.shotW > 0, mapping.shotH > 0 else { return false }
@@ -2735,7 +2746,7 @@ public final class ClientSession {
                     let hovered = afterMove && target == point
                     if FinalReviewGate.isROIMutated(
                         source: grid, latest: current, around: location, patchRadius: scaledRadius,
-                        lumaThreshold: scaled || hovered ? 16 : FrameGate().threshold, allowCaretBlink: true,
+                        lumaThreshold: scaled || hovered ? 16 : FrameGate().threshold, allowCaretBlink: !isDrag,
                         allowScaledSameSurface: sameSurface && entries[ref].display == mapping.display
                     ) { return false }
                 }
@@ -2811,6 +2822,21 @@ public final class ClientSession {
         if case .veto(_, let error, _) = gateVerdict {
             finish(cmd, ExecOutcome(ok: false, error: error, via: "none"))
             return
+        }
+        // Single-screen isolation (`R-G2-03` / `ERR-PROBE-03`): validate explicit
+        // `cmd.target.display` against the shared display across ALL acting modes
+        // (both directPixels and non-direct Drive/Background commands).
+        if let targetDisplay = cmd.target?.display,
+           (command.isMutating || command.point != nil) && !command.isShow && command.verb != "inspect"
+        {
+            let expectedDisplay = backend.sharedDisplay?.id ?? activeDisplay?.id ?? mapping?.display.id
+            if expectedDisplay == nil || targetDisplay != expectedDisplay
+                || (mapping != nil && targetDisplay != mapping?.display.id)
+            {
+                finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
         }
         let frameDeadline: Double?
         let surface = surfaceEpoch
@@ -2902,9 +2928,16 @@ public final class ClientSession {
         // own frame: a screen that changed since is not a reason to fail it
         // (public #938).
         let readsItsFrame: Bool = { if case .inspect = command { return true } else { return false } }()
-        if !readsItsFrame, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
-            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
-            return
+        if !readsItsFrame, let pt = command.point {
+            var checkPoints = [pt]
+            if case .drag(_, _, let x2, let y2, let waypoints) = command {
+                for wp in waypoints { checkPoints.append((wp.x, wp.y)) }
+                checkPoints.append((x2, y2))
+            }
+            if checkPoints.contains(where: { history.isStale(seq: cmd.frame_seq, now: clock.now(), point: $0) }) {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
         }
         // Never block the serial input queue (and therefore Stop) on a wait.
         if case .wait(let ms) = command {
@@ -2986,6 +3019,13 @@ public final class ClientSession {
             let g = m.toGlobal(Double(x2), Double(y2))
             return CGPoint(x: g.x, y: g.y)
         }()
+        let dragWaypoints: [CGPoint] = {
+            guard clickTargetCommand, case .drag(_, _, _, _, let wps) = command, let m = mapping else { return [] }
+            return wps.map { wp in
+                let g = m.toGlobal(Double(wp.x), Double(wp.y))
+                return CGPoint(x: g.x, y: g.y)
+            }
+        }()
         let focusPID = sharedFocusPID
         let focusReadAt = lastFocusReadAt
         let knownHighRiskDialog: Bool = {
@@ -3019,7 +3059,11 @@ public final class ClientSession {
                     } else {
                         dropMatches = (dragDropPoint == nil && claimed.dropPoint == nil)
                     }
-                    commandMatches = primaryMatches && dropMatches
+                    let waypointsMatch = dragWaypoints.count == claimed.waypoints.count
+                        && zip(dragWaypoints, claimed.waypoints).allSatisfy { a, b in
+                            hypot(a.x - b.x, a.y - b.y) <= 2.5
+                        }
+                    commandMatches = primaryMatches && dropMatches && waypointsMatch
                 } else {
                     commandMatches = false
                 }
@@ -3033,8 +3077,15 @@ public final class ClientSession {
             }
             preApproved = claimed
         } else {
-            // Any new non-token desktop command supersedes a prior unanswered confirmation token.
-            pendingConfirmApproval = nil
+            // Any new non-token acting desktop command supersedes a prior unanswered
+            // confirmation token, while release cleanup (e.g. turn-end `_release_held_keys`)
+            // and non-acting commands preserve it (1:1 with Rust `preserves_dialogue_confirm`).
+            switch command {
+            case .release, .releaseMouse, .wait, .say, .done, .note, .taskAdd, .taskActivate, .taskDone, .inspect:
+                break
+            default:
+                pendingConfirmApproval = nil
+            }
             preApproved = nil
         }
         if checkPatch {
@@ -3094,40 +3145,58 @@ public final class ClientSession {
             let axOutcome: AXReadOutcome
             // Re-read the target even after an earlier timeout.
             if reviewClick, let point {
+                var allPointerPoints = [point]
+                allPointerPoints.append(contentsOf: dragWaypoints)
+                if let drop = dragDropPoint { allPointerPoints.append(drop) }
                 // Strict single-screen isolation: verify the shared display is still active and
-                // contains the point(s) before querying AX or emitting confirm_summary.
+                // contains all target point(s) before querying AX or emitting confirm_summary.
                 if backend.sharedDisplay != nil || backend.requireSharedDisplay {
-                    let primaryOK = backend.acceptsSharedDisplayPoint(point)
-                    let dropOK = dragDropPoint.map { backend.acceptsSharedDisplayPoint($0) } ?? true
-                    if !(primaryOK && dropOK) {
+                    if !allPointerPoints.allSatisfy({ backend.acceptsSharedDisplayPoint($0) }) {
                         self.onMainIfCurrent(ticket) { session in
                             session.finish(cmd, ExecOutcome(ok: false, error: "off_target_window", via: "none"))
                         }
                         return
                     }
                 }
-                let primaryOutcome = inspectPointer(point)
-                if let dropPoint = dragDropPoint {
-                    let primaryIsRisky: Bool = {
-                        if primaryOutcome.isFailure { return true }
-                        if let snap = primaryOutcome.snapshot,
-                           LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: false) != nil { return true }
-                        return false
-                    }()
-                    if primaryIsRisky {
-                        axOutcome = primaryOutcome
-                    } else {
-                        let dropOutcome = inspectPointer(dropPoint)
-                        let dropIsRisky: Bool = {
-                            if dropOutcome.isFailure { return true }
-                            if let snap = dropOutcome.snapshot,
-                               LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: false) != nil { return true }
-                            return false
-                        }()
-                        axOutcome = dropIsRisky ? dropOutcome : primaryOutcome
+                // Drive own-floating-window safety (`CAP-UX-04` / #419): refuse Drive pointer
+                // actions targeting StarDive's own floating UI before querying AX.
+                if backend.mode == .drive, allPointerPoints.contains(where: { backend.hitsOwnFloatingWindow($0) }) {
+                    self.onMainIfCurrent(ticket) { session in
+                        session.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                        session.finish(cmd, ExecOutcome(ok: false, error: "off_target_window", via: "none"))
                     }
-                } else {
+                    return
+                }
+                func isRiskyOutcome(_ outcome: AXReadOutcome) -> Bool {
+                    if outcome.isFailure { return true }
+                    if let snap = outcome.snapshot,
+                       LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: false) != nil { return true }
+                    return false
+                }
+                let primaryOutcome = inspectPointer(point)
+                if isRiskyOutcome(primaryOutcome) {
                     axOutcome = primaryOutcome
+                } else {
+                    var extras: [CGPoint] = []
+                    if let dropPoint = dragDropPoint { extras.append(dropPoint) }
+                    if dragWaypoints.count <= 8 {
+                        extras.append(contentsOf: dragWaypoints)
+                    } else {
+                        let n = dragWaypoints.count
+                        for i in 0..<8 {
+                            let idx = (i * (n - 1)) / 7
+                            extras.append(dragWaypoints[idx])
+                        }
+                    }
+                    var found: AXReadOutcome?
+                    for extraPt in extras {
+                        let extraOutcome = inspectPointer(extraPt)
+                        if isRiskyOutcome(extraOutcome) {
+                            found = extraOutcome
+                            break
+                        }
+                    }
+                    axOutcome = found ?? primaryOutcome
                 }
             } else if reviewFocusKey || sendChordRisk != nil || keyChordRisk != nil {
                 // Strict single-screen isolation: never query AX or emit confirm_summary from an unshared display.
@@ -3188,6 +3257,7 @@ public final class ClientSession {
                         line: cmd.line,
                         globalPoint: point,
                         dropPoint: dragDropPoint,
+                        waypoints: dragWaypoints,
                         surface: surface,
                         recipient: recipient,
                         snapshot: snapshot,
@@ -3350,6 +3420,8 @@ public final class ClientSession {
                                       afterClickMaxAgeMs: afterClickMaxAgeMs,
                                       folder: folder, reviewedProcess: owner,
                                       frameRecipient: frameRecipient,
+                                      sensitiveIntent: cmd.sensitive_intent == true,
+                                      hasHighRiskDialog: failClosedOnAXFailure,
                                       preDispatchCheck: preDispatchCheck)
                 }
             }
@@ -3522,28 +3594,101 @@ public final class ClientSession {
 
     var isExemptModifierHoldActive: Bool { muteModifierHoldActive }
 
-    private func isOwnIslandWindowPoint(x: Double, y: Double) -> Bool {
+    private enum OwnIslandDragOrigin {
+        case none, inside, outside
+    }
+    private var _ownIslandDragOrigin: OwnIslandDragOrigin = .none
+
+    /// Thread-safe check for whether a global screen point lands on StarDive's own floating
+    /// island or click-taking overlay controls. Reads only `ownWindowCheck` and lock-protected
+    /// `OwnWindows` snapshots (never main-thread `overlay?.model.pillRect`, which is already
+    /// mirrored into `OwnWindows.setTakingClicks` on the main thread).
+    private func isOwnFloatingWindowPoint(x: Double, y: Double) -> Bool {
         let pt = CGPoint(x: x, y: y)
-        if overlay?.model.pillRect?.contains(pt) == true { return true }
         if let ownWindowCheck { return ownWindowCheck(x, y) }
         if let islandRect = cachedIslandRect(), islandRect.contains(pt) { return true }
         if OwnWindows.snapshot().takingClicks.contains(where: { $0.contains(pt) }) { return true }
         return false
     }
 
-    /// Clicking (or nudging the pointer inside) StarDive's own island controls
-    /// such as Mute/Unmute must not count as taking over the target app.
-    /// Moving or clicking outside the island (including Settings/History) still interrupts immediately.
+    /// Clicking, dragging, or nudging the pointer inside StarDive's own island controls
+    /// (including repositioning the floating Agent Island) must not count as taking over
+    /// the target app. A drag initiated on the island remains exempt even if the cursor
+    /// briefly outruns the island edge before SwiftUI repositions the panel, while any
+    /// click, move, or drag initiated outside the island still interrupts immediately.
     func isOwnIslandInteraction(_ decision: InputArbiter.Decision, _ input: ObservedInput) -> Bool {
-        guard decision == .interrupt,
-              (input.kind == .mouseDown || input.kind == .mouseMove),
-              let x = input.x, let y = input.y else { return false }
-        return isOwnIslandWindowPoint(x: x, y: y)
+        guard decision == .interrupt else {
+            if decision == .killAll {
+                generationLock.withLock { _ownIslandDragOrigin = .none }
+            }
+            return false
+        }
+        switch input.kind {
+        case .mouseDown:
+            guard let x = input.x, let y = input.y else {
+                generationLock.withLock { _ownIslandDragOrigin = .none }
+                return false
+            }
+            let inside = isOwnFloatingWindowPoint(x: x, y: y)
+            generationLock.withLock { _ownIslandDragOrigin = inside ? .inside : .outside }
+            return inside
+        case .mouseDrag:
+            let origin = generationLock.withLock { _ownIslandDragOrigin }
+            switch origin {
+            case .inside:
+                return true
+            case .outside:
+                return false
+            case .none:
+                guard let x = input.x, let y = input.y else { return false }
+                return isOwnFloatingWindowPoint(x: x, y: y)
+            }
+        case .mouseMove:
+            generationLock.withLock { _ownIslandDragOrigin = .none }
+            guard let x = input.x, let y = input.y else { return false }
+            return isOwnFloatingWindowPoint(x: x, y: y)
+        case .mouseUp:
+            generationLock.withLock { _ownIslandDragOrigin = .none }
+            return false
+        default:
+            return false
+        }
     }
 
     func handlePhysicalActivity(_ input: ObservedInput) {
-        if let x = input.x, let y = input.y, isOwnIslandWindowPoint(x: x, y: y) {
+        switch input.kind {
+        case .mouseDown:
+            if let x = input.x, let y = input.y {
+                let inside = isOwnFloatingWindowPoint(x: x, y: y)
+                generationLock.withLock { _ownIslandDragOrigin = inside ? .inside : .outside }
+                if inside { return }
+            } else {
+                generationLock.withLock { _ownIslandDragOrigin = .none }
+            }
+        case .mouseDrag:
+            let origin = generationLock.withLock { _ownIslandDragOrigin }
+            switch origin {
+            case .inside:
+                return
+            case .outside:
+                break
+            case .none:
+                if let x = input.x, let y = input.y, isOwnFloatingWindowPoint(x: x, y: y) {
+                    return
+                }
+            }
+        case .mouseUp:
+            generationLock.withLock { _ownIslandDragOrigin = .none }
             return
+        case .mouseMove:
+            generationLock.withLock { _ownIslandDragOrigin = .none }
+            if let x = input.x, let y = input.y, isOwnFloatingWindowPoint(x: x, y: y) {
+                return
+            }
+        default:
+            if let x = input.x, let y = input.y, isOwnFloatingWindowPoint(x: x, y: y) {
+                return
+            }
         }
         if input.kind == .keyDown, let code = input.keyCode, !exemptShortcuts.isEmpty {
             let isExempt = exemptShortcuts.contains { s in
@@ -3801,6 +3946,7 @@ public final class ClientSession {
         exemptShortcutAwaitingModifierRelease = false
         muteModifierHoldActive = false
         muteModifierSuppressedUntil = 0
+        generationLock.withLock { _ownIslandDragOrigin = .none }
         if scope != nil {
             // Preserve exact hardware event timestamp once without speculatively advancing epoch
             // until we confirm an input.nack is actually emitted to the server.

@@ -1,7 +1,10 @@
 # Freefall protocol
 
 `freefall-protocol.v1.json` is the client-brain wire contract as JSON Schema
-(draft 2020-12). One WebSocket per session at `ws://127.0.0.1:8765/v1/session`.
+(draft 2020-12). Behavioral, safety, planning, and bidirectional macOS ↔ Windows
+parity rules live in [`docs/design/client-contract.md`](../docs/design/client-contract.md)
+and executable fixtures in [`protocol/client-contract/`](client-contract/README.md)
+(including [`parity_matrix.json`](client-contract/parity_matrix.json)). One WebSocket per session at `ws://127.0.0.1:8765/v1/session`.
 Each text frame is one JSON envelope `{type, id, session, ts, data}` and
 validates against the schema; binary frames carry media with a 13-byte header
 (`x-media`).

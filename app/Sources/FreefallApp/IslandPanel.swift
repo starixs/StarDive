@@ -187,7 +187,7 @@ final class IslandPanel: NSPanel {
     private var dragStartOrigin: CGPoint?
 
     override var canBecomeMain: Bool { false }
-    override var canBecomeKey: Bool { session.phase == .typing }
+    override var canBecomeKey: Bool { session.pillPhase == .typing }
 
     init(session: IslandSession) {
         self.session = session
@@ -456,7 +456,7 @@ final class IslandPanel: NSPanel {
             animator().setFrame(target, display: true)
             animator().alphaValue = 1
         }
-        if next == .typing { makeKey() }
+        if session.pillPhase == .typing { makeKey() }
         else if isKeyWindow { finishEditing() }
     }
 }

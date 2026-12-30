@@ -229,3 +229,546 @@ def test_cmd_login_returns_session_to_app_keychain_owner(monkeypatch, capsys):
     assert "_raixis_session" in out
     decoded = json.loads(base64.b64decode(out["_raixis_session"]).decode("utf-8"))
     assert decoded["access_token"] == "tok-new-access"
+
+
+# ------------------------------------------------------------------ Phase 2-D security regressions (#896/#901)
+
+
+def test_peer_identity_fails_closed_when_writer_lacks_socket_or_extra_info():
+    """PR #901 regressed _peer_identity to return os.getpid() when get_extra_info was absent.
+    Production _peer_identity must always fail closed to (None, '')."""
+    from types import SimpleNamespace
+
+    assert server._peer_identity(SimpleNamespace()) == (None, "")
+    assert server._peer_identity(SimpleNamespace(get_extra_info=lambda _k: None)) == (None, "")
+
+
+def test_windows_control_enforces_per_process_approval_for_owner_only_hub():
+    """Windows loopback TCP control always binds a per-run token; owner_only hubs must still
+    enforce per-process peer approval rather than bypassing it when token is non-None."""
+
+    async def ask(port: int, payload: dict) -> dict:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write((json.dumps(payload) + "\n").encode("utf-8"))
+            await writer.drain()
+            return json.loads((await reader.readline()).decode("utf-8"))
+        finally:
+            writer.close()
+
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake", external_control=True), owner_token=APP_OWNER_TOKEN)
+        fake_peer = (os.getpid() + 22222, r"C:\tools\other-agent.exe")
+        hub._peer_resolver = lambda _writer: fake_peer
+
+        with socket_dir() as tmp:
+            path = Path(tmp) / "control-win.json"
+            control = await server._start_windows_control(hub, path)
+            endpoint = json.loads(path.read_text(encoding="utf-8"))
+            ctrl_port = endpoint["port"]
+            ctrl_token = endpoint["token"]
+
+            confirm_prompts: list[str] = []
+            allow_next = False
+
+            async def app_responder(ws):
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    if msg.get("type") == "confirm.request":
+                        confirm_prompts.append(msg["data"]["summary"])
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "confirm.reply",
+                                    "data": {"confirm_id": msg["data"]["confirm_id"], "approved": allow_next},
+                                }
+                            )
+                        )
+
+            async with control, ws_connection(hub.websocket, tmp + "/ws") as app:
+                await app.send(json.dumps({"type": "session.create", "data": {"modes": ["drive"], **owner_fields()}}))
+                assert json.loads(await app.recv())["type"] == "session.created"
+                responder = asyncio.create_task(app_responder(app))
+                try:
+                    # 1. Valid token from foreign peer, user denies -> refused.
+                    allow_next = False
+                    denied = await ask(ctrl_port, {"op": "tasks", "token": ctrl_token})
+                    assert denied == {"error": "external control access denied"}
+                    assert len(confirm_prompts) == 1
+                    assert "other-agent.exe" in confirm_prompts[0]
+
+                    # 2. User approves -> succeeds and caches for same (pid, path).
+                    allow_next = True
+                    ok = await ask(ctrl_port, {"op": "tasks", "token": ctrl_token})
+                    assert ok == {"value": []}
+                    assert len(confirm_prompts) == 2
+                    ok_cached = await ask(ctrl_port, {"op": "tasks", "token": ctrl_token})
+                    assert ok_cached == {"value": []}
+                    assert len(confirm_prompts) == 2
+
+                    # 3. Same process PID -> allowed without prompting.
+                    fake_peer = (os.getpid(), r"C:\Program Files\StarDive\python.exe")
+                    allow_next = False
+                    assert await ask(ctrl_port, {"op": "tasks", "token": ctrl_token}) == {"value": []}
+                    assert len(confirm_prompts) == 2
+                finally:
+                    responder.cancel()
+                    await asyncio.gather(responder, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_unresolved_peer_identity_fails_closed_and_never_wildcard_caches():
+    """Unresolved peer identities (None, '') must fail closed immediately without prompting or
+    inserting (None, '') into _approved_control_peers; valid PIDs with empty path must not cache."""
+
+    class _MemWriter:
+        def __init__(self):
+            self.out = b""
+
+        def write(self, data: bytes):
+            self.out += data
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+    async def call_control(hub: Hub, payload: dict, *, token: str | None = None) -> dict:
+        r = asyncio.StreamReader()
+        r.feed_data((json.dumps(payload) + "\n").encode("utf-8"))
+        r.feed_eof()
+        w = _MemWriter()
+        await hub.control(r, w, token=token)
+        return json.loads(w.out.decode("utf-8"))
+
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake", external_control=True), owner_token=APP_OWNER_TOKEN)
+        confirm_prompts: list[str] = []
+
+        async def app_responder(ws):
+            async for raw in ws:
+                msg = json.loads(raw)
+                if msg.get("type") == "confirm.request":
+                    confirm_prompts.append(msg["data"]["summary"])
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "confirm.reply",
+                                "data": {"confirm_id": msg["data"]["confirm_id"], "approved": True},
+                            }
+                        )
+                    )
+
+        with socket_dir() as tmp:
+            async with ws_connection(hub.websocket, tmp + "/ws") as app:
+                await app.send(json.dumps({"type": "session.create", "data": {"modes": ["drive"], **owner_fields()}}))
+                assert json.loads(await app.recv())["type"] == "session.created"
+                responder = asyncio.create_task(app_responder(app))
+                try:
+                    # Default _peer_identity on in-memory writer lacking get_extra_info -> fail closed!
+                    assert await call_control(hub, {"op": "tasks"}) == {"error": "external control access denied"}
+                    assert await call_control(hub, {"op": "tasks", "token": "t"}, token="t") == {
+                        "error": "external control access denied"
+                    }
+                    # Explicit invalid peer values -> all fail closed, zero prompts, zero cache entries.
+                    for bad_peer in [(None, ""), (0, ""), (-5, "/bin/x"), (True, "/bin/x")]:
+                        hub._peer_resolver = lambda _w, p=bad_peer: p
+                        assert await call_control(hub, {"op": "tasks"}) == {"error": "external control access denied"}
+                    assert confirm_prompts == []
+                    assert hub._approved_control_peers == set()
+
+                    # Valid PID with empty path -> prompts every time, never cached under (pid, "").
+                    hub._peer_resolver = lambda _w: (os.getpid() + 33333, "")
+                    assert await call_control(hub, {"op": "tasks"}) == {"value": []}
+                    assert await call_control(hub, {"op": "tasks"}) == {"value": []}
+                    assert len(confirm_prompts) == 2
+                    assert hub._approved_control_peers == set()
+                finally:
+                    responder.cancel()
+                    await asyncio.gather(responder, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_parse_win32_tcp_table_owner_pid_matches_client_tuple():
+    import socket
+    import struct
+
+    c_ip = struct.unpack("=I", socket.inet_aton("127.0.0.1"))[0]
+    s_ip = struct.unpack("=I", socket.inet_aton("127.0.0.1"))[0]
+    # Pack 2 rows: row 0 is the server side, row 1 is the client side.
+    raw = struct.pack("<I", 2)
+    raw += struct.pack("<6I", 5, s_ip, socket.htons(54321), c_ip, socket.htons(60001), 1111)
+    raw += struct.pack("<6I", 5, c_ip, socket.htons(60001), s_ip, socket.htons(54321), 9876)
+    assert server._parse_win32_tcp_table_owner_pid(raw, "127.0.0.1", 60001, "127.0.0.1", 54321) == 9876
+    assert server._parse_win32_tcp_table_owner_pid(raw, "127.0.0.1", 60002, "127.0.0.1", 54321) is None
+
+
+def test_redact_scrubs_secrets_store_values_not_in_environ(monkeypatch):
+    """Non-prefix UUID keys, consumed owner tokens, decoded Raixis tokens, memory keys,
+    and sync tokens stored ONLY in secrets_store must be redacted by redact() and error_text()."""
+    from freefall.redact import MARK, error_text, redact
+
+    monkeypatch.delenv("ARK_API_KEY", raising=False)
+    monkeypatch.delenv("FREEFALL_OWNER_TOKEN", raising=False)
+
+    uuid_key = "550e8400-e29b-41d4-a716-446655440000"
+    raixis_access = "rx-plain-access-no-prefix-12345678"
+    raixis_refresh = "rx-plain-refresh-no-prefix-87654321"
+    sync_tok = "sync-" + "ab" * 24
+    mem_key_b64 = base64.b64encode(b"\x42" * 32).decode("ascii")
+    session_b64 = base64.b64encode(
+        json.dumps(
+            {
+                "access_token": raixis_access,
+                "refresh_token": raixis_refresh,
+                "expires_at": 4_102_444_800.0,
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+
+    secrets_store.apply_payload(
+        {
+            "schema": 1,
+            "owner_token": APP_OWNER_TOKEN,
+            "keys": {"ARK_API_KEY": uuid_key},
+            "raixis_session": session_b64,
+            "memory_key": mem_key_b64,
+            "raixis_sync_socket": "/tmp/fake-sync.sock",
+            "raixis_sync_token": sync_tok,
+        }
+    )
+    # Consume owner_token as server.serve() does at startup — it must STILL be redacted!
+    assert take_owner_token() == APP_OWNER_TOKEN
+    assert take_owner_token() is None
+
+    for secret in (uuid_key, APP_OWNER_TOKEN, raixis_access, raixis_refresh, session_b64, mem_key_b64, sync_tok):
+        redacted = redact(f"upstream failed with {secret} on retry")
+        assert secret not in redacted and MARK in redacted
+        err = error_text(RuntimeError(f"gateway echoed {secret}"))
+        assert secret not in err and MARK in err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="AF_UNIX Keychain sync is macOS/POSIX-only")
+def test_memory_credential_store_persists_rotated_refresh_token_via_sync_socket_and_uses_refresh_lock(monkeypatch):
+    """macOS stardive serve (MemoryCredentialStore) must share a cross-process refresh lock and
+    persist rotated single-use refresh tokens back to the app Keychain owner over the sync socket."""
+    import socket as sock_mod
+    import threading
+
+    import httpx
+
+    monkeypatch.setenv("FREEFALL_KEYCHAIN_OWNER", "app")
+    sync_token = "c" * 64
+    initial = {
+        "access_token": "acc-old-11111111",
+        "refresh_token": "ref-old-11111111",
+        "expires_at": 1.0,  # expired
+    }
+    state = {"saved": base64.b64encode(json.dumps(initial).encode("utf-8")).decode("ascii"), "ops": []}
+
+    with socket_dir() as tmp:
+        sock_path = str(Path(tmp) / "ksync.sock")
+        srv = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(4)
+        srv.settimeout(0.2)
+        stop_ev = threading.Event()
+
+        def serve_sync():
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(2.0)
+                    raw = b""
+                    while not raw.endswith(b"\n"):
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    req = json.loads(raw.decode("utf-8"))
+                    if req.get("token") != sync_token:
+                        conn.sendall(b'{"ok":false,"error":"unauthorized"}\n')
+                        continue
+                    op = req.get("op")
+                    state["ops"].append(op)
+                    if op == "load":
+                        conn.sendall((json.dumps({"ok": True, "raixis_session": state["saved"]}) + "\n").encode())
+                    elif op == "save":
+                        state["saved"] = req["raixis_session"]
+                        conn.sendall(b'{"ok":true}\n')
+                    elif op == "clear":
+                        state["saved"] = None
+                        conn.sendall(b'{"ok":true}\n')
+
+        t = threading.Thread(target=serve_sync, daemon=True)
+        t.start()
+        try:
+            secrets_store.apply_payload(
+                {
+                    "schema": 1,
+                    "raixis_session": state["saved"],
+                    "raixis_sync_socket": sock_path,
+                    "raixis_sync_token": sync_token,
+                }
+            )
+            store = raixis_auth.default_store()
+            assert isinstance(store, raixis_auth.MemoryCredentialStore)
+            # Cross-process refresh lock must match MacOSKeychainStore's lock path.
+            lock_path = raixis_auth._refresh_lock_path(store)
+            assert lock_path is not None
+            assert lock_path == raixis_auth._refresh_lock_path(raixis_auth.MacOSKeychainStore())
+
+            # Refresh rotates single-use refresh_token and persists back to app Keychain via sync socket.
+            transport = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={
+                        "access_token": "acc-new-22222222",
+                        "refresh_token": "ref-new-22222222",
+                        "expires_in": 3600,
+                    },
+                )
+            )
+            token = raixis_auth.get_access_token(
+                store=store,
+                api_base_url="https://api.raixis.example",
+                transport=transport,
+                use_env_token=False,
+            )
+            assert token == "acc-new-22222222"
+            assert "save" in state["ops"]
+            persisted = json.loads(base64.b64decode(state["saved"]).decode("utf-8"))
+            assert persisted["access_token"] == "acc-new-22222222"
+            assert persisted["refresh_token"] == "ref-new-22222222"
+            assert secrets_store.raixis_session_dirty() is False
+
+            # External rotation written to Keychain (e.g. by `stardive whoami`) is visible on next load().
+            ext = {
+                "access_token": "acc-ext-33333333",
+                "refresh_token": "ref-ext-33333333",
+                "expires_at": 4_102_444_800.0,
+            }
+            state["saved"] = base64.b64encode(json.dumps(ext).encode("utf-8")).decode("ascii")
+            reloaded = store.load()
+            assert reloaded is not None and reloaded.refresh_token == "ref-ext-33333333"
+        finally:
+            stop_ev.set()
+            srv.close()
+            t.join(timeout=2.0)
+
+
+def test_launch_windows_cmd_brain_uses_stdin_secrets_and_private_token_file(monkeypatch, tmp_path):
+    """stardive.cmd launcher helper must deliver owner_token via FREEFALL_SECRETS_STDIN=1 stdin JSON
+    and a private token file — never placing FREEFALL_OWNER_TOKEN in env or argv."""
+    import io
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("FREEFALL_OWNER_TOKEN", "stale-" + "0" * 40)
+    monkeypatch.setenv("STARDIVE_BRAIN_CMD", str(tmp_path / "stardive-brain.cmd"))
+
+    captured: dict = {}
+
+    class _FakeProc:
+        def __init__(self):
+            self.stdin = io.BytesIO()
+            self.closed = False
+            orig_close = self.stdin.close
+
+            def track_close():
+                captured["stdin_bytes"] = self.stdin.getvalue()
+                self.closed = True
+                orig_close()
+
+            self.stdin.close = track_close
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return _FakeProc()
+
+    monkeypatch.setattr(server.subprocess, "Popen", fake_popen)
+    token_file = Path(server.launch_windows_cmd_brain())
+    assert token_file.is_file()
+    assert token_file.parent == tmp_path / ".stardive"
+    token = token_file.read_text(encoding="ascii").strip()
+    assert len(token) == 64 and all(c in "0123456789abcdef" for c in token)
+    if sys.platform != "win32":
+        assert (token_file.stat().st_mode & 0o777) == 0o600
+
+    env = captured["kwargs"]["env"]
+    assert env.get("FREEFALL_SECRETS_STDIN") == "1"
+    assert "FREEFALL_OWNER_TOKEN" not in env
+    assert "FREEFALL_OWNER_TOKEN_FILE" not in env
+    assert token not in str(captured["cmd"])
+    payload = json.loads(captured["stdin_bytes"].decode("utf-8"))
+    assert payload == {"schema": 1, "owner_token": token}
+    assert captured["stdin_bytes"].endswith(b"\n")
+
+
+# ------------------------------------------------------------------ Round 1 review hardening regressions
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="AF_UNIX Keychain sync is macOS/POSIX-only")
+def test_memory_credential_store_preserves_session_on_transient_sync_error_and_clears_only_on_not_found(monkeypatch):
+    """Transient Keychain lock errors (ok=false) must NOT wipe the in-memory session;
+    only explicit not-found (ok=true, raixis_session=null) clears it."""
+    import socket as sock_mod
+    import threading
+
+    monkeypatch.setenv("FREEFALL_KEYCHAIN_OWNER", "app")
+    sync_token = "d" * 64
+    initial = {
+        "access_token": "acc-keep-11111111",
+        "refresh_token": "ref-keep-11111111",
+        "expires_at": 4_102_444_800.0,
+    }
+    initial_b64 = base64.b64encode(json.dumps(initial).encode("utf-8")).decode("ascii")
+    reply_mode = {"mode": "transient_error"}
+
+    with socket_dir() as tmp:
+        sock_path = str(Path(tmp) / "ksync-err.sock")
+        srv = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(4)
+        srv.settimeout(0.2)
+        stop_ev = threading.Event()
+
+        def serve_sync():
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(2.0)
+                    raw = b""
+                    while not raw.endswith(b"\n"):
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    if reply_mode["mode"] == "transient_error":
+                        conn.sendall(b'{"ok":false,"error":"keychain_unavailable"}\n')
+                    else:
+                        conn.sendall(b'{"ok":true,"raixis_session":null}\n')
+
+        t = threading.Thread(target=serve_sync, daemon=True)
+        t.start()
+        try:
+            secrets_store.apply_payload(
+                {
+                    "schema": 1,
+                    "raixis_session": initial_b64,
+                    "raixis_sync_socket": sock_path,
+                    "raixis_sync_token": sync_token,
+                }
+            )
+            store = raixis_auth.default_store()
+            assert isinstance(store, raixis_auth.MemoryCredentialStore)
+
+            # Transient Keychain lock -> preserves in-memory fallback!
+            loaded = store.load()
+            assert loaded is not None and loaded.access_token == "acc-keep-11111111"
+            assert secrets_store.get_raixis_session() == initial_b64
+
+            # Explicit not-found (logout) -> clears in-memory session.
+            reply_mode["mode"] = "not_found"
+            assert store.load() is None
+            assert secrets_store.get_raixis_session() is None
+        finally:
+            stop_ev.set()
+            srv.close()
+            t.join(timeout=2.0)
+
+
+def test_launch_windows_cmd_brain_hardens_command_env_and_directory(monkeypatch, tmp_path):
+    """P1-2 & P2-4: reject quotes/newlines/NUL in brain_cmd, strip FREEFALL_EXIT_WITH_APP &
+    FREEFALL_EXTERNAL_CONTROL, avoid `call` double-parsing on Windows, and refuse symlink / insecure dir."""
+    import io
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    # 1. Reject quotes, CR, LF, NUL in brain_cmd before creating any file or spawning.
+    for bad in ('C:\\a"b\\stardive-brain.cmd', "C:\\a\nb\\s.cmd", "C:\\a\rb\\s.cmd", "C:\\a\x00b\\s.cmd"):
+        with pytest.raises(ValueError):
+            server.launch_windows_cmd_brain(bad)
+
+    # 2. Refuse symlink directory and insecure world-writable directory on POSIX.
+    if sys.platform != "win32":
+        real_dir = tmp_path / "real-dir"
+        real_dir.mkdir(mode=0o700)
+        link_dir = tmp_path / "link-dir"
+        link_dir.symlink_to(real_dir)
+        with pytest.raises(PermissionError):
+            server._create_private_owner_token_file(link_dir, "a" * 64)
+
+        wide_dir = tmp_path / "wide-dir"
+        wide_dir.mkdir(mode=0o777)
+        wide_dir.chmod(0o777)
+        with pytest.raises(PermissionError):
+            server._create_private_owner_token_file(wide_dir, "a" * 64)
+
+    # 3. Strip FREEFALL_EXIT_WITH_APP & FREEFALL_EXTERNAL_CONTROL; Windows cmd omits `call`.
+    monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+    monkeypatch.setenv("FREEFALL_EXTERNAL_CONTROL", "1")
+    monkeypatch.setenv("freefall_external_control", "true")
+    captured: dict = {}
+
+    class _FakeProc:
+        def __init__(self):
+            self.stdin = io.BytesIO()
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return _FakeProc()
+
+    monkeypatch.setattr(server.subprocess, "Popen", fake_popen)
+    # Simulate Windows command construction cleanly without invoking win32security.
+    with monkeypatch.context() as win_mp:
+        win_mp.setattr(server.os, "name", "nt")
+        win_mp.setattr(
+            server.subprocess,
+            "STARTUPINFO",
+            lambda: SimpleNamespace(dwFlags=0, wShowWindow=0),
+            raising=False,
+        )
+        win_mp.setattr(server.subprocess, "STARTF_USESHOWWINDOW", 1, raising=False)
+        win_mp.setattr(server.subprocess, "CREATE_NEW_CONSOLE", 0x10, raising=False)
+        # Ensure _create_private_owner_token_file falls back to os.open when win32security is absent.
+        token_file_str = server.launch_windows_cmd_brain(r"C:\Program Files\StarDive\stardive-brain.cmd")
+    token_file = Path(token_file_str)
+    assert token_file.is_file()
+    env = captured["kwargs"]["env"]
+    assert "FREEFALL_EXIT_WITH_APP" not in env
+    assert "FREEFALL_EXTERNAL_CONTROL" not in env
+    assert "freefall_external_control" not in env
+    assert "FREEFALL_OWNER_TOKEN" not in env
+    assert "FREEFALL_OWNER_TOKEN_FILE" not in env
+    assert env["FREEFALL_SECRETS_STDIN"] == "1"
+    assert isinstance(captured["cmd"], str)
+    assert " call " not in captured["cmd"].lower()
+    assert '"%STARDIVE_BRAIN_CMD%" --only-named-hosted >CON 2>&1' in captured["cmd"]
+
+
+def test_legacy_env_owner_token_is_redacted_after_take_owner_token(monkeypatch):
+    """Minor redaction nit: legacy FREEFALL_OWNER_TOKEN popped from os.environ must stay redacted."""
+    from freefall.redact import MARK, redact
+
+    legacy_tok = "e" * 64
+    monkeypatch.setenv("FREEFALL_OWNER_TOKEN", legacy_tok)
+    assert take_owner_token() == legacy_tok
+    assert "FREEFALL_OWNER_TOKEN" not in os.environ
+    scrubbed = redact(f"debug leaked {legacy_tok} end")
+    assert legacy_tok not in scrubbed and MARK in scrubbed

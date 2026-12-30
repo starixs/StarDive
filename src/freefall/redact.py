@@ -168,8 +168,11 @@ def _secret_env_names() -> set[str]:
 
 
 def configured_secrets() -> list[str]:
-    """Values of every key env var that is set, longest first."""
+    """Values of every key env var and in-memory secret store entry, longest first."""
+    from . import secrets_store
+
     values = {os.environ.get(n, "") for n in _secret_env_names()}
+    values.update(secrets_store.all_secret_values())
     # Some callers trim whitespace. A service may echo only the text inside pasted quotes.
     values |= {value.strip() for value in values}
     values |= {value.strip(_PASTE_EDGES) for value in values}

@@ -163,6 +163,7 @@ public enum BrainLaunch {
     public static let appBaseURLsEnv = "FREEFALL_APP_BASE_URLS"
     public static let secretsStdinEnv = "FREEFALL_SECRETS_STDIN"
     public static let keychainOwnerEnv = "FREEFALL_KEYCHAIN_OWNER"
+    public static let externalControlEnv = "FREEFALL_EXTERNAL_CONTROL"
 
     public static func baseURLEnvName(forVendor vendor: String) -> String {
         "FREEFALL_\(vendor.uppercased().replacingOccurrences(of: "-", with: "_"))_BASE_URL"
@@ -180,7 +181,14 @@ public enum BrainLaunch {
     ])
 
     private static func isAllowedInheritedEnv(_ name: String, strict: Bool) -> Bool {
-        guard !isInheritedAPIKeyEnv(name), name != ownerTokenEnv, name != appBaseURLsEnv else {
+        let upper = name.uppercased()
+        guard !isInheritedAPIKeyEnv(name),
+              upper != ownerTokenEnv,
+              upper != appBaseURLsEnv,
+              upper != externalControlEnv,
+              upper != secretsStdinEnv,
+              upper != keychainOwnerEnv
+        else {
             return false
         }
         if strict {
@@ -193,7 +201,6 @@ public enum BrainLaunch {
         // `FREEFALL_*_TOKEN` / `_SECRET` / `_KEY` variables.
         guard name.hasPrefix("FREEFALL_") else { return false }
         if name == "FREEFALL_DEXTER_KEY" { return true }
-        let upper = name.uppercased()
         return !upper.hasSuffix("_TOKEN") && !upper.hasSuffix("_SECRET") && !upper.hasSuffix("_KEY")
     }
 
@@ -242,7 +249,9 @@ public enum BrainLaunch {
         providerSpec: String = "",
         edition: AppEdition = .current,
         raixisSession: String? = nil,
-        memoryKey: String? = nil
+        memoryKey: String? = nil,
+        raixisSyncSocket: String? = nil,
+        raixisSyncToken: String? = nil
     ) -> Data {
         var obj: [String: Any] = ["schema": 1]
         if let ownerToken, !ownerToken.isEmpty {
@@ -257,6 +266,11 @@ public enum BrainLaunch {
         }
         if let memoryKey, !memoryKey.isEmpty {
             obj["memory_key"] = memoryKey
+        }
+        if let raixisSyncSocket, !raixisSyncSocket.isEmpty,
+           let raixisSyncToken, !raixisSyncToken.isEmpty {
+            obj["raixis_sync_socket"] = raixisSyncSocket
+            obj["raixis_sync_token"] = raixisSyncToken
         }
         var data = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data("{\"schema\":1}".utf8)
         data.append(0x0A)
