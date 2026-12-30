@@ -125,11 +125,9 @@
         "tests": ["tests/test_client_contract.py", "tests/test_ax_first_controls.py", "app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/ControlTests.swift", "app/Tests/FreefallClientTests/DriveAXFirstTests.swift"]
       },
       "windows": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["src/freefall/server/dispatch.py", "src/freefall/live/qwen_direct.py", "clients/core/src/session.rs", "clients/core/src/backend.rs", "clients/windows/src/uia.rs", "clients/windows/src/win/ax.rs"],
-        "tests": ["tests/test_client_contract.py", "tests/test_ax_first_controls.py", "clients/core/tests/client_contract.rs", "clients/core/tests/session_fake.rs"],
-        "reason": "Stacked Windows UIA-first execution & clients/core visible-controls slice lands immediately atop this PR in antigravity/ax-first-windows.",
-        "tracking": "ax-first-windows"
+        "tests": ["tests/test_client_contract.py", "tests/test_ax_first_controls.py", "clients/core/tests/client_contract.rs", "clients/core/tests/session_fake.rs", "clients/core/tests/ax_first_session.rs"]
       }
     },
     {
