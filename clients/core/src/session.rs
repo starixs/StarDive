@@ -2400,13 +2400,13 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         // Windows OS-critical chord refusals and held-modifier type guard.
+        // Note: `lines::parse` canonicalizes `backspace`/`bksp` -> `delete` and `del` ->
+        // `forwarddelete` before commands reach here; defensively block both `ctrl+alt+del`
+        // (`forwarddelete`) and `ctrl+alt+delete` (`delete`), matching `background.rs`.
         if self.cfg.platform.as_deref() == Some("windows") {
             let held_now = self.b.input.held();
             let norm_mod = |k: &str| -> String {
                 let lower = k.trim().to_lowercase();
-                if matches!(lower.as_str(), "backspace" | "bksp") {
-                    return "backspace".into();
-                }
                 match plan::canonical_plan_key(&lower).as_str() {
                     "cmd" | "rightcmd" => "cmd".into(),
                     "control" | "rightcontrol" => "control".into(),
@@ -2472,15 +2472,7 @@ impl<T: Transport> Client<T> {
         if has_real_mapping && self.b.capture.display_bounds(self.cfg.scope.display()) != Some(mapping.region) {
             return Err("stale_target".into());
         }
-        let display_scale = self
-            .b
-            .capture
-            .displays()
-            .into_iter()
-            .find(|d| d.id == self.cfg.scope.display())
-            .map(|d| d.scale)
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .unwrap_or(1.0);
+        let display_scale = self.b.capture.display_scale_factor(self.cfg.scope.display());
         let events = plan::plan_with(
             &line,
             &mapping,
@@ -4531,5 +4523,105 @@ mod tests {
         assert_eq!(shifted["ok"], false);
         assert_eq!(shifted["error"], "stale_target");
         assert!(handles2.posted.borrow().is_empty());
+    }
+
+    #[test]
+    fn hidpi_display_scale_factor_scales_drag_steps_even_when_displays_reports_1x() {
+        struct HiDpiCapture;
+        impl crate::backend::Capture for HiDpiCapture {
+            fn displays(&self) -> Vec<crate::protocol::DisplayInfo> {
+                // Mirror WinCapture::displays(): per-monitor DPI aware reports physical pixels with scale=1.0.
+                vec![crate::protocol::DisplayInfo {
+                    id: 1,
+                    width_pt: 2000.0,
+                    height_pt: 2000.0,
+                    scale: 1.0,
+                    origin: [0.0, 0.0],
+                }]
+            }
+            fn display_scale_factor(&self, _display: u32) -> f64 {
+                2.0
+            }
+            fn display_bounds(&self, _display: u32) -> Option<[f64; 4]> {
+                Some([0.0, 0.0, 2000.0, 2000.0])
+            }
+            fn grab(
+                &mut self,
+                _display: u32,
+                _plan: &crate::backend::CapturePlan,
+            ) -> Result<crate::backend::Frame, String> {
+                Ok(crate::backend::Frame {
+                    jpeg: fakes::FIXTURE_JPEG.to_vec(),
+                    width: 2000,
+                    height: 2000,
+                })
+            }
+        }
+
+        let (mut backends, handles) = fakes::backends();
+        backends.capture = Box::new(HiDpiCapture);
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.mode = Mode::Drive;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // 960 physical px drag at 2x DPI = 480 logical pt -> 480 / 24 = 20 steps (21 MouseMoves total), not 32!
+        let r = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([{
+                "cmd_id": "hidpi_drag",
+                "line": "drag 20 40 980 40",
+                "mode": "drive",
+                "seq": 1,
+                "frame_seq": 1,
+                "epoch": 1
+            }]),
+        );
+        assert_eq!(r[0]["ok"], true, "{r:?}");
+        let move_count = handles
+            .posted
+            .borrow()
+            .iter()
+            .filter(|(_, e)| matches!(e, plan::PlannedEvent::MouseMove { .. }))
+            .count();
+        assert_eq!(move_count, 21, "expected 1 start move + 20 logical-point drag steps");
+    }
+
+    #[test]
+    fn windows_ctrl_alt_del_and_ctrl_alt_delete_are_both_refused() {
+        let (backends, handles) = fakes::backends();
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.mode = Mode::Drive;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        for (cid, line) in [
+            ("cad1", "press ctrl+alt+del"),
+            ("cad2", "press ctrl+alt+delete"),
+            ("cad3", "press ctrl+alt+backspace"),
+        ] {
+            let r = send_cmd(
+                &mut c,
+                &mut peer,
+                json!([{
+                    "cmd_id": cid,
+                    "line": line,
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1
+                }]),
+            );
+            assert_eq!(r[0]["ok"], false, "{line} must be refused: {r:?}");
+            assert_eq!(r[0]["error"], "bad_command: system shortcut refused", "{line}: {r:?}");
+        }
+        assert!(handles.posted.borrow().is_empty());
     }
 }

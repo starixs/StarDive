@@ -372,6 +372,7 @@ fn is_known_canonical_key(k: &str) -> bool {
         return true;
     }
     k.strip_prefix('f')
+        .filter(|rest| !rest.is_empty() && !rest.starts_with('0') && rest.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|n| n.parse::<u16>().ok())
         .is_some_and(|n| (1..=24).contains(&n))
 }
@@ -697,6 +698,13 @@ mod tests {
             }
         );
         assert_eq!(parse("hold esc").unwrap(), Line::Hold { key: "escape".into() });
+        assert_eq!(parse("press f1").unwrap(), Line::Press { keys: vec!["f1".into()] });
+        assert_eq!(parse("press f24").unwrap(), Line::Press { keys: vec!["f24".into()] });
+        assert!(parse("press f+1").is_err());
+        assert!(parse("press f01").is_err());
+        assert!(parse("hold f01").is_err());
+        assert!(parse("press f0").is_err());
+        assert!(parse("press f25").is_err());
         assert!(parse("press boguskey").is_err());
         assert!(parse("hold boguskey").is_err());
         assert!(parse("release boguskey").is_err());

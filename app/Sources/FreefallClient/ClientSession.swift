@@ -447,7 +447,7 @@ public final class ClientSession {
         _history = FrameHistory(staleMs: config.staleMs)
         executor.hitsOwnFloatingWindow = { [weak self] pt in
             guard let self else { return Executor.defaultHitsOwnFloatingWindow(pt) }
-            return self.isOwnIslandWindowPoint(x: pt.x, y: pt.y)
+            return self.isOwnFloatingWindowPoint(x: pt.x, y: pt.y)
         }
         if let s = config.speech { setSpeech(s, key: config.speechKey) }
     }
@@ -3599,9 +3599,12 @@ public final class ClientSession {
     }
     private var _ownIslandDragOrigin: OwnIslandDragOrigin = .none
 
-    private func isOwnIslandWindowPoint(x: Double, y: Double) -> Bool {
+    /// Thread-safe check for whether a global screen point lands on StarDive's own floating
+    /// island or click-taking overlay controls. Reads only `ownWindowCheck` and lock-protected
+    /// `OwnWindows` snapshots (never main-thread `overlay?.model.pillRect`, which is already
+    /// mirrored into `OwnWindows.setTakingClicks` on the main thread).
+    private func isOwnFloatingWindowPoint(x: Double, y: Double) -> Bool {
         let pt = CGPoint(x: x, y: y)
-        if overlay?.model.pillRect?.contains(pt) == true { return true }
         if let ownWindowCheck { return ownWindowCheck(x, y) }
         if let islandRect = cachedIslandRect(), islandRect.contains(pt) { return true }
         if OwnWindows.snapshot().takingClicks.contains(where: { $0.contains(pt) }) { return true }
@@ -3626,7 +3629,7 @@ public final class ClientSession {
                 generationLock.withLock { _ownIslandDragOrigin = .none }
                 return false
             }
-            let inside = isOwnIslandWindowPoint(x: x, y: y)
+            let inside = isOwnFloatingWindowPoint(x: x, y: y)
             generationLock.withLock { _ownIslandDragOrigin = inside ? .inside : .outside }
             return inside
         case .mouseDrag:
@@ -3638,12 +3641,12 @@ public final class ClientSession {
                 return false
             case .none:
                 guard let x = input.x, let y = input.y else { return false }
-                return isOwnIslandWindowPoint(x: x, y: y)
+                return isOwnFloatingWindowPoint(x: x, y: y)
             }
         case .mouseMove:
             generationLock.withLock { _ownIslandDragOrigin = .none }
             guard let x = input.x, let y = input.y else { return false }
-            return isOwnIslandWindowPoint(x: x, y: y)
+            return isOwnFloatingWindowPoint(x: x, y: y)
         case .mouseUp:
             generationLock.withLock { _ownIslandDragOrigin = .none }
             return false
@@ -3656,7 +3659,7 @@ public final class ClientSession {
         switch input.kind {
         case .mouseDown:
             if let x = input.x, let y = input.y {
-                let inside = isOwnIslandWindowPoint(x: x, y: y)
+                let inside = isOwnFloatingWindowPoint(x: x, y: y)
                 generationLock.withLock { _ownIslandDragOrigin = inside ? .inside : .outside }
                 if inside { return }
             } else {
@@ -3670,17 +3673,20 @@ public final class ClientSession {
             case .outside:
                 break
             case .none:
-                if let x = input.x, let y = input.y, isOwnIslandWindowPoint(x: x, y: y) {
+                if let x = input.x, let y = input.y, isOwnFloatingWindowPoint(x: x, y: y) {
                     return
                 }
             }
-        case .mouseUp, .mouseMove:
+        case .mouseUp:
             generationLock.withLock { _ownIslandDragOrigin = .none }
-            if let x = input.x, let y = input.y, isOwnIslandWindowPoint(x: x, y: y) {
+            return
+        case .mouseMove:
+            generationLock.withLock { _ownIslandDragOrigin = .none }
+            if let x = input.x, let y = input.y, isOwnFloatingWindowPoint(x: x, y: y) {
                 return
             }
         default:
-            if let x = input.x, let y = input.y, isOwnIslandWindowPoint(x: x, y: y) {
+            if let x = input.x, let y = input.y, isOwnFloatingWindowPoint(x: x, y: y) {
                 return
             }
         }

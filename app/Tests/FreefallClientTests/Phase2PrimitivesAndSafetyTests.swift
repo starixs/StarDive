@@ -279,4 +279,82 @@ struct Phase2PrimitivesAndSafetyTests {
         ], to: s)
         #expect(retry.ok)
     }
+
+    @Test("CAP-UX-04: Real UserInputTap forwards mouseUp to clear own-island drag state without extending takeover cooldown")
+    func userInputTapForwardsMouseUpToResetOwnIslandDragOrigin() throws {
+        // Verify tap mask includes right/other mouseUp and otherMouseDragged.
+        let requiredTypes: [CGEventType] = [.leftMouseUp, .rightMouseUp, .otherMouseUp, .otherMouseDragged]
+        for type in requiredTypes {
+            #expect((UserInputTap.mask & (CGEventMask(1) << type.rawValue)) != 0, "mask missing \(type)")
+        }
+
+        var cfg = SessionConfig()
+        cfg.mode = .drive
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        cfg.takeoverCooldownSeconds = 2.0
+        let s = ClientSession(config: cfg, overlay: nil, poster: RecordingPoster())
+        defer { s.close() }
+
+        let island = CGRect(x: 400, y: 20, width: 320, height: 60)
+        s.cachedIslandRect = { island }
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 1, data: ["label": "Working"]))
+        try #require(s.acceptsTakeover)
+
+        var nacks = 0
+        s.connection.sentTap = { env in if env.type == EventType.inputNack { nacks += 1 } }
+
+        let tap = UserInputTap(clock: s.clock)
+        tap.agentBusy = { s.acceptsTakeover }
+        tap.onDecision = { d, input in
+            s.handleTakeoverDecision(d, input, dispatchAsync: false)
+        }
+        tap.onPhysicalActivity = { input in
+            s.handlePhysicalActivity(input)
+        }
+
+        // 1. Start drag on island -> drag outside island edge -> release outside island.
+        tap.handle(ObservedInput(kind: .mouseDown, time: 10.0, x: 520, y: 40))
+        tap.handle(ObservedInput(kind: .mouseDrag, time: 10.02, x: 850, y: 260))
+        #expect(nacks == 0)
+
+        // mouseUp outside island MUST flow through UserInputTap -> handlePhysicalActivity and reset origin to .none.
+        tap.handle(ObservedInput(kind: .mouseUp, time: 10.05, x: 850, y: 260))
+        #expect(nacks == 0)
+
+        // 2. Next drag outside island (without any mouseMove in between) MUST trigger takeover immediately!
+        tap.handle(ObservedInput(kind: .mouseDrag, time: 10.10, x: 120, y: 500))
+        #expect(nacks == 1)
+
+        // 3. Releasing a drag outside while already in takeover cooldown MUST NOT extend the cooldown window.
+        s.finalReviewGate.setTakeoverCooldown(2.0)
+        s.finalReviewGate.recordInterrupt(at: 20.0, physicalTakeover: true)
+        #expect(s.finalReviewGate.inTakeoverCooldown(at: 21.5))
+        tap.handle(ObservedInput(kind: .mouseUp, time: 21.5, x: 150, y: 500))
+        #expect(!s.finalReviewGate.inTakeoverCooldown(at: 22.1), "mouseUp must not extend takeover cooldown")
+    }
+
+    @Test("CAP-UX-04: executor.hitsOwnFloatingWindow uses lock-protected OwnWindows/cachedIslandRect, not main-thread pillRect")
+    func hitsOwnFloatingWindowDoesNotReadUnsynchronizedPillRect() throws {
+        var cfg = SessionConfig()
+        cfg.mode = .drive
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        let overlay = OverlayController()
+        let s = ClientSession(config: cfg, overlay: overlay, poster: RecordingPoster())
+        defer { s.close() }
+
+        let pillOnlyRect = CGRect(x: 900, y: 600, width: 120, height: 40)
+        overlay.model.pillRect = pillOnlyRect
+        s.cachedIslandRect = { nil }
+        OwnWindows.setTakingClicks([], source: "test-pill-sync")
+        defer { OwnWindows.setTakingClicks([], source: "test-pill-sync") }
+
+        // Reading directly from an unpublished main-thread pillRect must NOT occur:
+        #expect(!s.executor.hitsOwnFloatingWindow(CGPoint(x: 960, y: 620)))
+
+        // Once published through lock-protected OwnWindows, hitsOwnFloatingWindow sees it cleanly:
+        OwnWindows.setTakingClicks([pillOnlyRect], source: "test-pill-sync")
+        #expect(s.executor.hitsOwnFloatingWindow(CGPoint(x: 960, y: 620)))
+    }
 }
