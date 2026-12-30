@@ -600,12 +600,18 @@ class WireGate(SafetyGate):
 
     def _windows_local_task(self):
         s = self.s
+        current = getattr(s, "current", None)
+        # Allow local user tasks and active Live voice turns while blocking MCP tasks
+        # (whose task id is not in user_tasks) and taskless non-live external calls.
+        user_scoped = current in getattr(s, "user_tasks", ()) or (
+            current is None and getattr(s, "live", None) is not None
+        )
         return (
             not self.direct
             and s.owner
             and resolve_platform(s.platform) == "windows"
             and bool(getattr(s, "owner_proof", None))
-            and getattr(s, "current", None) in getattr(s, "user_tasks", ())
+            and user_scoped
             and s.mode in ("drive", "background")
         )
 
