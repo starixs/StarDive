@@ -39,6 +39,7 @@ from ..commands import (
     SHOW_VERBS,
     Command,
     describe_command,
+    element_dialog,
     parse_line,
     quote,
 )
@@ -508,7 +509,12 @@ class WireGate(SafetyGate):
         all_targets = list(targets) if targets else []
         ax_focus = state.get("ax_focus")
         if isinstance(ax_focus, dict):
-            all_targets.append(ax_focus)
+            focus_el = dict(ax_focus)
+            if not element_dialog(focus_el):
+                ctx = focus_el.get("context")
+                if isinstance(ctx, str) and ctx.strip():
+                    focus_el["dialog"] = ctx.strip()
+            all_targets.append(focus_el)
         return is_terminal_context(
             frontmost_bundle=front_bundle if isinstance(front_bundle, str) else None,
             frontmost_app=front_app if isinstance(front_app, str) else None,
@@ -588,6 +594,14 @@ class WireGate(SafetyGate):
         # explicit decision, even if the decider would score it as harmless.
         return Verdict("confirm", "confirm the proposed target and action")
 
+    def _is_user_scoped(self) -> bool:
+        s = self.s
+        current = getattr(s, "current", None)
+        # Allow local TaskStore user tasks and active owner LiveStep turns while
+        # blocking MCP tasks (task id not in user_tasks) and taskless external
+        # calls such as MCP `act` (live_step is None even when Live sits in standby).
+        return current in getattr(s, "user_tasks", ()) or (current is None and isinstance(self.live_step, LiveStep))
+
     def _local_user_task(self):
         s = self.s
         return (
@@ -595,24 +609,18 @@ class WireGate(SafetyGate):
             and s.owner
             and "ax.controls" in getattr(s, "capabilities", ())
             and resolve_platform(s.platform) == "macos"
-            and getattr(s, "current", None) in getattr(s, "user_tasks", ())
+            and self._is_user_scoped()
             and s.mode in ("drive", "background")
         )
 
     def _windows_local_task(self):
         s = self.s
-        current = getattr(s, "current", None)
-        # Allow local user tasks and active Live voice turns while blocking MCP tasks
-        # (whose task id is not in user_tasks) and taskless non-live external calls.
-        user_scoped = current in getattr(s, "user_tasks", ()) or (
-            current is None and getattr(s, "live", None) is not None
-        )
         return (
             not self.direct
             and s.owner
             and resolve_platform(s.platform) == "windows"
             and bool(getattr(s, "owner_proof", None))
-            and user_scoped
+            and self._is_user_scoped()
             and s.mode in ("drive", "background")
         )
 
@@ -620,7 +628,7 @@ class WireGate(SafetyGate):
         return self._local_user_task() or self._windows_local_task()
 
     def _owner_controls(self):
-        return self._local_user_task()
+        return self._local_user_task() and getattr(self.s, "current", None) in getattr(self.s, "user_tasks", ())
 
     def verified_control(self, cmd, held):
         table = self.control_table

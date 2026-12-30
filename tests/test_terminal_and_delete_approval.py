@@ -65,17 +65,31 @@ def _make_gate(
 
 
 @pytest.mark.parametrize(
-    "current,user_tasks,expected_local",
+    "current,user_tasks,has_live,has_live_step,expected_local",
     [
-        (1, {1}, True),
-        (None, set(), False),  # external MCP act (no active user task)
-        (2, {1}, False),  # external MCP run_task or model-added task
-        (1, set(), False),
+        (1, {1}, False, False, True),
+        (None, set(), False, False, False),  # external MCP act (no active user task)
+        (None, set(), True, False, False),  # external MCP act while Live voice is in standby (#901 bypass)
+        (None, {1}, True, False, False),  # taskless call with Live standby and no LiveStep
+        (None, set(), True, True, True),  # active Windows Live voice turn (LiveStep)
+        (None, set(), False, True, True),  # active Windows Live text turn (_qwen_text_agent LiveStep)
+        (2, {1}, False, False, False),  # external MCP run_task or model-added task
+        (2, {1}, True, True, False),  # active non-user task id must fail closed even with LiveStep
+        (1, set(), False, False, False),
     ],
 )
-def test_windows_local_task_requires_current_in_user_tasks(monkeypatch, current, user_tasks, expected_local):
+def test_windows_local_task_requires_user_task_or_active_live_step(
+    monkeypatch, current, user_tasks, has_live, has_live_step, expected_local
+):
     as_brain_host(monkeypatch, "windows")
-    gate = _make_gate(platform="windows", current=current, user_tasks=user_tasks)
+    step = LiveStep(SimpleNamespace(seq=1), "drive") if has_live_step else None
+    gate = _make_gate(
+        platform="windows",
+        current=current,
+        user_tasks=user_tasks,
+        live=SimpleNamespace() if has_live else None,
+        live_step=step,
+    )
     assert gate._windows_local_task() is expected_local
     v = asyncio.run(gate.assess(parse_line("click 10 20"), context="Task: 点一下"))
     if expected_local:
@@ -84,6 +98,27 @@ def test_windows_local_task_requires_current_in_user_tasks(monkeypatch, current,
     else:
         gate.decider.decide.assert_awaited_once()
         assert v.action == "confirm"
+
+
+def test_macos_local_user_task_symmetry_with_live_step_and_mcp_standby(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    # External MCP act while Live voice is in standby must NOT enter local approval policy.
+    gate_mcp = _make_gate(platform="macos", current=None, user_tasks=set(), live=SimpleNamespace(), live_step=None)
+    assert gate_mcp._local_user_task() is False
+    assert gate_mcp._owner_controls() is False
+    v_mcp = asyncio.run(gate_mcp.assess(parse_line("click 10 20"), context="Task: 点一下"))
+    gate_mcp.decider.decide.assert_awaited_once()
+    assert v_mcp.action == "confirm"
+
+    # Active owner LiveStep (without TaskStore current id) enters local approval policy
+    # symmetrically with Windows, while keeping _owner_controls pinned to user_tasks.
+    step = LiveStep(SimpleNamespace(seq=1), "drive")
+    gate_live = _make_gate(platform="macos", current=None, user_tasks=set(), live=SimpleNamespace(), live_step=step)
+    assert gate_live._local_user_task() is True
+    assert gate_live._owner_controls() is False
+    v_live = asyncio.run(gate_live.assess(parse_line("click 10 20"), context="Task: 点一下"))
+    gate_live.decider.decide.assert_not_awaited()
+    assert v_live.action == "allow"
 
 
 # ------------------------------------------------------------------ #8: Backspace inside verified text inputs
@@ -155,9 +190,89 @@ def test_brain_plan_passes_focused_element_for_delete_keys():
     [
         ("macos", {"frontmost_bundle": "com.apple.Terminal", "frontmost_app": "Terminal"}),
         ("macos", {"frontmost_bundle": "com.googlecode.iterm2", "frontmost_app": "iTerm2"}),
+        # Real macOS wire ax_focus puts dialog context under "context" (never "dialog").
+        (
+            "macos",
+            {
+                "frontmost_bundle": "com.apple.finder",
+                "frontmost_app": "Finder",
+                "ax_focus": {"role": "AXTextField", "title": "Open:", "context": "Run"},
+            },
+        ),
+        # Real Windows wire payloads: frontmost_app is None; frontmost_bundle carries .exe or UWP AUMID.
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "WindowsTerminal.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "wt.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "powershell.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "PowerShell.EXE"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "pwsh.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "cmd.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": r"C:\Windows\System32\cmd.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "ConEmu64.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "mintty.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "bash.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "wsl.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "alacritty.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "wezterm-gui.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "Hyper.exe"}),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+                "ax_focus": {"role": "document", "title": "Tab 1"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe!App",
+                "ax_focus": {"role": "document", "title": "PowerShell"},
+            },
+        ),
+        # Real Windows wire Run dialog (STATE-05 + English/Chinese UIA body text) via ax_focus.context.
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "explorer.exe",
+                "ax_focus": {"role": "field", "title": "打开(O):", "context": "运行"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "explorer.exe",
+                "ax_focus": {"role": "field", "title": "Open:", "context": "Run"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "explorer.exe",
+                "ax_focus": {
+                    "role": "field",
+                    "title": "Open:",
+                    "context": "Run Type the name of a program, folder, document, or Internet resource, and Windows will open it for you.",
+                },
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "explorer.exe",
+                "ax_focus": {
+                    "role": "field",
+                    "title": "打开(O):",
+                    "context": "运行 键入程序、文件夹、文档或 Internet 资源的名称，Windows 将为你打开它。",
+                },
+            },
+        ),
+        # Legacy frontmost_app / synthetic dialog forms stay supported.
         ("windows", {"frontmost_app": "WindowsTerminal.exe"}),
-        ("windows", {"frontmost_app": "powershell.exe"}),
-        ("windows", {"frontmost_app": "cmd.exe"}),
         (
             "windows",
             {"frontmost_app": "explorer.exe", "ax_focus": {"role": "field", "title": "打开", "dialog": "运行"}},
@@ -176,6 +291,108 @@ def test_terminal_submission_requires_hard_confirm(monkeypatch, platform, state,
         assert v.action == "confirm", (platform, state, submit_line, direct, v)
         assert v.reason.startswith(TERMINAL_EXEC_REASON)
         assert "echo hello" in v.reason
+
+
+@pytest.mark.parametrize(
+    "platform,state",
+    [
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "notepad.exe",
+                "ax_focus": {"role": "field", "title": "文本编辑器"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+                "ax_focus": {"role": "document", "title": "Text Editor"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "explorer.exe",
+                "ax_focus": {"role": "field", "title": "搜索", "context": "文档"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "msedge.exe",
+                "ax_focus": {"role": "field", "title": "Address and search bar", "context": "Run tests in CI"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "notepad.exe",
+                "ax_focus": {"role": "field", "title": "编辑", "context": "运行日志"},
+            },
+        ),
+        (
+            "macos",
+            {
+                "frontmost_bundle": "com.apple.Safari",
+                "frontmost_app": "Safari",
+                "ax_focus": {"role": "AXTextField", "title": "Search", "context": "Running build status"},
+            },
+        ),
+    ],
+)
+def test_non_terminal_and_non_run_dialog_contexts_do_not_false_positive(monkeypatch, platform, state):
+    as_brain_host(monkeypatch, platform)
+    gate = _make_gate(platform=platform, state=state)
+    assert gate._in_terminal_context() is False
+
+
+def test_windows_ide_integrated_terminal_via_real_wire_bundle(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    # Real Windows wire payload: frontmost_app=None, frontmost_bundle="Code.exe"
+    assert is_terminal_context(
+        frontmost_bundle="Code.exe",
+        frontmost_app=None,
+        targets=[{"role": "document", "title": "Terminal 1, pwsh"}],
+    )
+    assert is_terminal_context(
+        frontmost_bundle="Code.exe",
+        frontmost_app=None,
+        targets=[{"role": "document", "title": "Text Area", "context": "Integrated Terminal"}],
+    )
+    assert not is_terminal_context(
+        frontmost_bundle="Code.exe",
+        frontmost_app=None,
+        targets=[{"role": "document", "title": "Editor content; app.py"}],
+    )
+
+    gate_term = _make_gate(
+        platform="windows",
+        state={
+            "frontmost_app": None,
+            "frontmost_bundle": "Code.exe",
+            "ax_focus": {"role": "document", "title": "Text Area", "context": "Integrated Terminal"},
+        },
+    )
+    v_term = asyncio.run(gate_term.assess(parse_line("press return"), context="Task: 运行测试"))
+    assert v_term.action == "confirm"
+    assert v_term.reason.startswith(TERMINAL_EXEC_REASON)
+
+    gate_editor = _make_gate(
+        platform="windows",
+        state={
+            "frontmost_app": None,
+            "frontmost_bundle": "Code.exe",
+            "ax_focus": {"role": "document", "title": "Editor content; app.py"},
+        },
+    )
+    v_editor = asyncio.run(gate_editor.assess(parse_line("press return"), context="Task: 换行"))
+    assert v_editor.action == "allow"
 
 
 def test_terminal_dialogue_handoff_cannot_downgrade_hard_confirm(monkeypatch):

@@ -1002,10 +1002,11 @@ pub fn match_risk_key_chord(keys: &[String], held: &[String]) -> Option<&'static
     None
 }
 
-/// Returns a human-readable label when a command presses/holds a delete or
-/// backspace key while `sensitive_intent` is active (e.g. deleting text or
-/// items in a document/list where the control may have a non-generic title).
-/// Non-sensitive typo edits never invoke this gate.
+/// Returns a human-readable label when a command presses/holds a modified
+/// Ctrl+Delete or Ctrl+Backspace deletion chord while `sensitive_intent` is
+/// active. Per contract `R-G4-07`, plain `Backspace` / `Delete` / `forwarddelete`
+/// without deletion chord modifiers never triggers client Gate 4 and is decided
+/// by the brain (matching macOS `LocalAXGuard.swift` and `action_approval.py`).
 pub fn match_sensitive_delete_key(line: &Line, held: &[String]) -> Option<&'static str> {
     let keys: Vec<&str> = match line {
         Line::Press { keys } => keys.iter().map(String::as_str).collect(),
@@ -1020,11 +1021,11 @@ pub fn match_sensitive_delete_key(line: &Line, held: &[String]) -> Option<&'stat
     norm.sort();
     norm.dedup();
     let has = |k: &str| norm.iter().any(|x| x == k);
-    if has("forwarddelete") {
-        return Some(if has("control") { "Ctrl+Delete" } else { "Delete" });
+    if has("control") && has("forwarddelete") {
+        return Some("Ctrl+Delete");
     }
-    if has("backspace") {
-        return Some(if has("control") { "Ctrl+Backspace" } else { "Backspace" });
+    if has("control") && has("backspace") {
+        return Some("Ctrl+Backspace");
     }
     None
 }
@@ -1321,25 +1322,23 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_delete_key_triggers_only_for_delete_and_backspace() {
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["backspace".into()]
-                },
-                &[]
-            ),
-            Some("Backspace")
-        );
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["delete".into()]
-                },
-                &[]
-            ),
-            Some("Delete")
-        );
+    fn sensitive_delete_key_allows_plain_backspace_delete_and_keeps_modified_chords() {
+        // Per R-G4-07 / AXG-11: plain Backspace / Delete / forwarddelete never triggers
+        // client Gate 4 even under sensitive_intent; the brain decides text-input safety.
+        for key in ["backspace", "bksp", "delete", "del", "forwarddelete"] {
+            assert_eq!(
+                match_sensitive_delete_key(&Line::Press { keys: vec![key.into()] }, &[]),
+                None,
+                "plain press {key} must not trigger Gate 4"
+            );
+            assert_eq!(
+                match_sensitive_delete_key(&Line::Hold { key: key.into() }, &[]),
+                None,
+                "plain hold {key} must not trigger Gate 4"
+            );
+            assert_eq!(match_risk_key_chord(&[key.into()], &[]), None);
+        }
+        // Modified deletion chords remain guarded.
         assert_eq!(
             match_sensitive_delete_key(
                 &Line::Press {
@@ -1357,6 +1356,23 @@ mod tests {
                 &[]
             ),
             Some("Ctrl+Delete")
+        );
+        assert_eq!(
+            match_sensitive_delete_key(
+                &Line::Press {
+                    keys: vec!["forwarddelete".into()]
+                },
+                &["control".into()]
+            ),
+            Some("Ctrl+Delete")
+        );
+        assert_eq!(
+            match_risk_key_chord(&["cmd".into(), "delete".into()], &[]),
+            Some("⌘Delete")
+        );
+        assert_eq!(
+            match_risk_key_chord(&["shift".into(), "forwarddelete".into()], &[]),
+            Some("Shift+Delete")
         );
         assert_eq!(
             match_sensitive_delete_key(

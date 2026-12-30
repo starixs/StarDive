@@ -1593,6 +1593,14 @@ _TERMINAL_BUNDLES = frozenset(
         "com.termius-dmg.mac",
     }
 )
+_TERMINAL_AUMID_PREFIXES = (
+    "microsoft.windowsterminal",
+    "microsoft.powershell",
+    "microsoftcorporationii.windowssubsystemforlinux",
+    "canonicalgrouplimited.ubuntu",
+    "thedebianproject.debiangnulinux",
+    "kalilinux.",
+)
 _TERMINAL_APPS = frozenset(
     {
         "terminal",
@@ -1625,34 +1633,59 @@ _TERMINAL_APPS = frozenset(
         "命令提示符",
         "powershell",
         "windows powershell",
+        "powershell_ise",
         "pwsh",
         "conhost",
         "openconsole",
+        "conemu",
+        "conemu64",
+        "conemuc",
+        "conemuc64",
+        "cmder",
         "mintty",
         "git bash",
+        "git-bash",
+        "bash",
+        "sh",
+        "zsh",
+        "fish",
         "wsl",
+        "putty",
+        "termius",
     }
 )
 _IDE_APP_NAMES = frozenset(
     {
         "code",
+        "code - insiders",
         "visual studio code",
         "cursor",
         "windsurf",
         "xcode",
         "zed",
+        "devenv",
         "intellij idea",
+        "idea",
+        "idea64",
         "pycharm",
+        "pycharm64",
         "webstorm",
+        "webstorm64",
         "goland",
+        "goland64",
         "clion",
+        "clion64",
         "rustrover",
+        "rustrover64",
         "rider",
+        "rider64",
         "datagrip",
+        "datagrip64",
         "android studio",
+        "studio64",
     }
 )
-_RUN_DIALOG_TITLES = frozenset({"run", "运行"})
+_RUN_DIALOG_TITLES = frozenset({"run", "运行", "執行"})
 _TERMINAL_ELEMENT_ROLES = TEXT_INPUT_ROLES | {"AXGroup", "AXScrollArea", "AXUnknown", "pane", "terminal", ""}
 
 
@@ -1660,11 +1693,48 @@ def _norm_app_token(name: str | None) -> str:
     if not isinstance(name, str):
         return ""
     s = name.strip().lower()
+    if "\\" in s or "/" in s:
+        s = re.split(r"[\\/]", s)[-1]
     if s.endswith(".exe"):
         s = s[:-4]
     elif s.endswith(".app"):
         s = s[:-4]
     return s
+
+
+def _is_terminal_aumid(bundle: str) -> bool:
+    """True for Windows Store / MSIX terminal AppUserModelIDs (e.g.
+    ``Microsoft.WindowsTerminal_8wekyb3d8bbwe!App``)."""
+    if "!" not in bundle:
+        return False
+    pkg_name = bundle.split("!", 1)[0].split("_", 1)[0]
+    if pkg_name.startswith(_TERMINAL_AUMID_PREFIXES):
+        return True
+    tail = pkg_name.rsplit(".", 1)[-1]
+    return len(tail) >= 4 and tail in _TERMINAL_APPS
+
+
+def _target_dialog(el: dict) -> str:
+    dialog = element_dialog(el)
+    if dialog:
+        return dialog
+    ctx = el.get("context")
+    return ctx.strip() if isinstance(ctx, str) else ""
+
+
+def _is_run_dialog(dialog: str, *, is_explorer: bool = False) -> bool:
+    d = dialog.strip().lower()
+    if not d:
+        return False
+    if d in _RUN_DIALOG_TITLES:
+        return True
+    if is_explorer and (d.startswith("run ") or d.startswith("运行 ") or d.startswith("執行 ")):
+        return True
+    return (
+        (d.startswith("run ") and "type the name of a program" in d)
+        or (d.startswith("运行 ") and "键入程序" in d)
+        or (d.startswith("執行 ") and "鍵入程式" in d)
+    )
 
 
 def is_terminal_context(
@@ -1674,19 +1744,24 @@ def is_terminal_context(
 ) -> bool:
     """True when keyboard submission would execute a shell/command line."""
     bundle = (frontmost_bundle or "").strip().lower()
-    if bundle in _TERMINAL_BUNDLES:
+    if bundle in _TERMINAL_BUNDLES or _is_terminal_aumid(bundle):
+        return True
+    bundle_token = _norm_app_token(frontmost_bundle)
+    if bundle_token in _TERMINAL_APPS:
         return True
     app = _norm_app_token(frontmost_app)
     if app in _TERMINAL_APPS:
         return True
-    in_ide = bundle in CODE_EDITOR_APPS or app in _IDE_APP_NAMES
+    in_ide = bundle in CODE_EDITOR_APPS or bundle_token in _IDE_APP_NAMES or app in _IDE_APP_NAMES
+    is_explorer = bundle_token == "explorer" or app == "explorer"
     for el in targets:
         if not isinstance(el, dict):
             continue
-        dialog = element_dialog(el).strip().lower()
-        if dialog in _RUN_DIALOG_TITLES:
+        if _is_run_dialog(_target_dialog(el), is_explorer=is_explorer):
             return True
         role = str(el.get("role") or "")
+        if role.lower() == "terminal":
+            return True
         own_names = [n.replace("_", " ") for n in element_names(el)]
         if role in _TERMINAL_ELEMENT_ROLES and any(TERMINAL_LIKE.search(n) for n in own_names):
             return True
