@@ -471,7 +471,7 @@ struct SettingsView: View {
             if case .unreachable = state.status { return true }
             return false
         }()
-        if state.edition == .openSource || isUnreachable || state.brainNote != nil {
+        if state.edition == .openSource || isUnreachable || state.brainNote != nil || state.endpointIntegrityNote != nil {
             PreferenceGroup(tr("运行服务", "Desktop service"), icon: "network") {
                 PreferenceRow(tr("连接地址", "Service address")) {
                     if state.edition == .openSource {
@@ -492,6 +492,9 @@ struct SettingsView: View {
                         Button(tr("重试", "Retry")) { state.connect() }
                             .buttonStyle(SeedPrimaryButton())
                     }
+                }
+                if let integrityNote = state.endpointIntegrityNote {
+                    PreferenceHint(integrityNote).textSelection(.enabled)
                 }
                 if let note = state.brainNote { PreferenceHint(note).textSelection(.enabled) }
                 if state.edition == .openSource {

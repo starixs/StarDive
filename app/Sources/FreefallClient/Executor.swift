@@ -41,6 +41,9 @@ public struct ExecOutcome: Sendable {
     public var observedJSON: JSONValue {
         var o: [String: JSONValue] = ["via": .string(via)]
         for (k, v) in observed { o[k] = .string(v) }
+        if !ok && via != "none" && via != "noop" && via != "overlay" && o["posted"] == nil {
+            o["posted"] = .string("unknown")
+        }
         return .object(o)
     }
 }
@@ -1495,6 +1498,7 @@ public final class Executor {
         if result == .actionUnsupported { return nil }
         var obs = ["pid": String(target.pid)]
         obs.merge(backgroundTargetMetadata(for: target.pid), uniquingKeysWith: { a, _ in a })
+        if result != .success { obs["posted"] = "1" }
         return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
                            via: "ax-press", postedAt: t, observed: obs,
                            planned: planned, cursor: point)
@@ -1570,8 +1574,10 @@ public final class Executor {
                 let t = clock.now()
                 let result = n.press()
                 if result == .actionUnsupported { return nil }
+                var obs = n.summary()
+                if result != .success { obs["posted"] = "1" }
                 return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
-                                   via: "ax-press", postedAt: t, observed: n.summary(),
+                                   via: "ax-press", postedAt: t, observed: obs,
                                    planned: planned, cursor: cursor)
             }
             guard Self.passiveLeafRoles.contains(n.role) else { break }
@@ -1646,7 +1652,8 @@ public final class Executor {
         if let veto = activePreDispatchCheck?() { return ExecOutcome(ok: false, error: veto, via: "none") }
         guard !cancelled else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
         guard field.setRange(range), field.readRange() == range, !cancelled else {
-            return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-select-all", postedAt: t)
+            return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-select-all", postedAt: t,
+                               observed: ["posted": "1"])
         }
         let newSelection = SelectedAll(pid: pid, field: field, matchesFocus: matchesFocus, range: range, valueHash: value.hashValue)
         let kept = stateLock.withLock { () -> Bool in
@@ -1654,7 +1661,10 @@ public final class Executor {
             _selectedAll = newSelection
             return true
         }
-        guard kept else { return ExecOutcome(ok: false, error: "stale_target", via: "ax-select-all", postedAt: t) }
+        guard kept else {
+            return ExecOutcome(ok: false, error: "stale_target", via: "ax-select-all", postedAt: t,
+                               observed: ["posted": "1"])
+        }
         return ExecOutcome(ok: true, via: "ax-select-all", postedAt: t, planned: planned)
     }
 
@@ -1679,7 +1689,8 @@ public final class Executor {
         let via = attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value"
         guard field.set(attribute, text), waitForAXValue(field, matching: { Self.normalizeAXText($0) == expected }) != nil else {
             // An ambiguous write must never be retried as an append.
-            return ExecOutcome(ok: false, error: "replacement_unverified", via: via, postedAt: t)
+            return ExecOutcome(ok: false, error: "replacement_unverified", via: via, postedAt: t,
+                               observed: ["posted": "1"])
         }
         return ExecOutcome(ok: true, via: via, postedAt: t, observed: field.summary(), planned: planned)
     }
@@ -1788,7 +1799,8 @@ public final class Executor {
         let t = clock.now()
         let append = attribute == kAXValueAttribute
         let via = append ? "ax-value" : "ax-insert"
-        let unverified = ExecOutcome(ok: false, error: "insertion_unverified", via: via, postedAt: t, planned: planned)
+        let unverified = ExecOutcome(ok: false, error: "insertion_unverified", via: via, postedAt: t,
+                                     observed: ["posted": "1"], planned: planned)
         guard field.set(attribute, value) else { return unverified }
         if let original, let expected {
             let before = Self.normalizeAXText(original)
@@ -1831,7 +1843,8 @@ public final class Executor {
         let t = clock.now()
         guard f.pid == app.pid, !cancelled else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
         guard f.perform(action) else {
-            return ExecOutcome(ok: false, error: "press_unverified", via: "ax-confirm", postedAt: t, planned: planned)
+            return ExecOutcome(ok: false, error: "press_unverified", via: "ax-confirm", postedAt: t,
+                               observed: ["posted": "1"], planned: planned)
         }
         return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: f.summary, planned: planned)
     }
@@ -2167,7 +2180,8 @@ public final class Executor {
             } else if node.actions.contains(kAXPressAction) {
                 guard isCurrent(), !cancelled else { return fail("stale_target") }
                 guard node.perform(kAXPressAction) else {
-                    return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t, cursor: center)
+                    return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t,
+                                       observed: ["posted": "1"], cursor: center)
                 }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
             }

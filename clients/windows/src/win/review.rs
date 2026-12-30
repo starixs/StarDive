@@ -8,8 +8,9 @@ use crate::drive_readback::{
     text_insertion_verified,
 };
 use freefall_client_core::privacy::TargetBinding;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
@@ -269,6 +270,62 @@ enum FocusedPasswordCheck {
 const CAPTURE_MASK_TTL: Duration = Duration::from_millis(500);
 const CAPTURE_MASK_FLIGHT_TIMEOUT: Duration = Duration::from_millis(1200);
 const CAPTURE_MASK_MAX_FIELDS: i32 = 128;
+/// Retention window for cached per-PID password masks when focus switches away
+/// (1:1 with macOS `SecureFieldMask.visibleScanRetention`).
+const CAPTURE_MASK_RETENTION: Duration = Duration::from_secs(30);
+/// Bounded wait on frame #1 of a newly visible external app so visible password fields
+/// are masked before the first frame leaves the host (1:1 with macOS `initialScanWait`).
+const CAPTURE_MASK_INITIAL_WAIT: Duration = Duration::from_millis(80);
+/// Maximum initial-scan hold window per newly seen PID so hung apps never stall capture
+/// indefinitely (1:1 with macOS `initialScanGrace`).
+const CAPTURE_MASK_INITIAL_GRACE: Duration = Duration::from_millis(350);
+const CAPTURE_MASK_WORKER_QUEUE: usize = 16;
+const CAPTURE_MASK_WORKER_THREADS: usize = 3;
+
+fn worker_pool(slot: &OnceLock<mpsc::SyncSender<Job>>, cap: usize, threads: usize) -> &mpsc::SyncSender<Job> {
+    slot.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Job>(cap.max(1));
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for idx in 0..threads.max(1) {
+            let rx_clone = Arc::clone(&shared_rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("secure-mask-uia-{idx}"))
+                .spawn(move || {
+                    let Ok(_com) = super::initialize_com() else { return };
+                    // SAFETY: each MTA worker thread owns its COM apartment and UIA client.
+                    let Ok(uia) =
+                        (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+                    else {
+                        return;
+                    };
+                    loop {
+                        let job = {
+                            let Ok(guard) = rx_clone.lock() else { break };
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(job) => job(&uia),
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+        tx
+    })
+}
+
+struct ActiveScanGuard {
+    active: Arc<Mutex<HashSet<u32>>>,
+    pid: u32,
+}
+
+impl Drop for ActiveScanGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(&self.pid);
+        }
+    }
+}
 
 unsafe fn hwnd_bounds_f64(h: HWND) -> Option<[f64; 4]> {
     if h.is_invalid() {
@@ -346,6 +403,36 @@ unsafe fn foreground_disjoint_from_region(
             front_pid,
             !crate::winlist::pid_has_window_on_region(raws, self_pid, front_pid, region),
         )
+    }
+}
+
+/// Classify a focused password control's physical `[left, top, right, bottom]`
+/// bounding rectangle against the shared capture `region`:
+/// - Valid intersecting bounds -> `FocusedPasswordCheck::Rect` (0 ms black-out mask)
+/// - Valid bounds disjoint from `region` -> `FocusedPasswordCheck::None`
+/// - Missing/empty/inverted bounds on an unshared display -> `FocusedPasswordCheck::None`
+/// - Missing/empty/inverted bounds on the shared display -> `FocusedPasswordCheck::Hold` (0 ms full-frame hold)
+fn classify_focused_password_bounds(
+    bounds: Option<[i32; 4]>,
+    region: [f64; 4],
+    enclosing_disjoint: impl FnOnce() -> bool,
+) -> FocusedPasswordCheck {
+    match bounds {
+        Some([left, top, right, bottom]) if right > left && bottom > top => {
+            let rect = [
+                f64::from(left),
+                f64::from(top),
+                f64::from(right) - f64::from(left),
+                f64::from(bottom) - f64::from(top),
+            ];
+            if crate::winlist::rect_intersects_region(rect, region) {
+                FocusedPasswordCheck::Rect(rect)
+            } else {
+                FocusedPasswordCheck::None
+            }
+        }
+        _ if enclosing_disjoint() => FocusedPasswordCheck::None,
+        _ => FocusedPasswordCheck::Hold,
     }
 }
 
@@ -427,22 +514,12 @@ fn probe_focused_password(
             }
             front_disjoint && focused_pid == front_pid
         };
-        let rect_or_hold = |el: &IUIAutomationElement| match el.CurrentBoundingRectangle() {
-            Ok(r) if r.right > r.left && r.bottom > r.top => {
-                let rect = [
-                    r.left as f64,
-                    r.top as f64,
-                    (r.right - r.left) as f64,
-                    (r.bottom - r.top) as f64,
-                ];
-                if crate::winlist::rect_intersects_region(rect, region) {
-                    FocusedPasswordCheck::Rect(rect)
-                } else {
-                    FocusedPasswordCheck::None
-                }
-            }
-            _ if enclosing_disjoint(el) => FocusedPasswordCheck::None,
-            _ => FocusedPasswordCheck::Hold,
+        let rect_or_hold = |el: &IUIAutomationElement| {
+            let bounds = el
+                .CurrentBoundingRectangle()
+                .ok()
+                .map(|r| [r.left, r.top, r.right, r.bottom]);
+            classify_focused_password_bounds(bounds, region, || enclosing_disjoint(el))
         };
         match focused.CurrentIsPassword() {
             Ok(b) if b.as_bool() => return rect_or_hold(&focused),
@@ -476,16 +553,12 @@ fn probe_focused_password(
     }
 }
 
-/// Best-effort async scan of ONLY the selected shared-display application's visible
-/// windows intersecting `region` (1:1 with macOS `SecureFieldMask.scan`), using
-/// `winlist::owner` so Store/UWP apps are covered and off-display windows are skipped.
-fn scan_app_secure_fields(uia: &IUIAutomation, scan_pid: u32, region: [f64; 4]) -> Vec<[f64; 4]> {
+/// Best-effort async scan of one visible application's shared-display windows
+/// intersecting `region` (1:1 with macOS `SecureFieldMask.scan`), using pre-resolved
+/// `winlist::secure_scan_window_roots` so Store/UWP apps are covered and off-display
+/// windows are skipped without re-enumerating `EnumWindows` for every PID.
+fn scan_window_roots_secure_fields(uia: &IUIAutomation, roots: &[isize], region: [f64; 4]) -> Vec<[f64; 4]> {
     let mut rects: Vec<[f64; 4]> = Vec::new();
-    let self_pid = std::process::id();
-    if scan_pid == 0 || scan_pid == self_pid {
-        return rects;
-    }
-    let roots = crate::winlist::secure_scan_window_roots(&probe::raw_windows(), self_pid, scan_pid, region);
     if roots.is_empty() {
         return rects;
     }
@@ -494,7 +567,7 @@ fn scan_app_secure_fields(uia: &IUIAutomation, scan_pid: u32, region: [f64; 4]) 
         let Ok(condition) = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true)) else {
             return rects;
         };
-        for root_hwnd in roots {
+        for &root_hwnd in roots {
             let Ok(root) = uia.ElementFromHandle(probe::hwnd(root_hwnd)) else {
                 continue;
             };
@@ -539,31 +612,170 @@ fn combine_secure_mask(focused: FocusedPasswordCheck, cached_rects: &[[f64; 4]])
     }
 }
 
-/// Non-blocking capture-time password-field tracker (`#699` / `SecureFieldMask` parity).
+/// Non-blocking capture-time password-field tracker (`#699` / `#899` / `#966` `SecureFieldMask` parity).
 ///
 /// Mirrors macOS `SecureFieldMask.swift` 1:1:
 /// - **Focused element check** runs on a dedicated fast MTA worker (single element, never
-///   blocked behind subtree walks) and fails closed (`Hold`) only when a focused password
-///   field has missing/empty bounds.
-/// - **App window scan** runs asynchronously on a separate MTA worker for ONLY the single
-///   foreground/target PID every 500 ms (or on PID switch) and is strictly best-effort —
-///   frames never stall or trip `frame_held` waiting on slow Chromium/Electron UIA subtrees.
-type CaptureMaskFlight = (u32, Instant, mpsc::Receiver<Vec<[f64; 4]>>);
+///   blocked behind subtree walks) and fails closed (`Hold`) when an intersecting foreground
+///   focus check errors or a focused password field lacks valid bounds.
+/// - **Multi-window background scan** scans up to 6 visible window owner PIDs on the shared
+///   display (`winlist::MAX_VISIBLE_SECURE_SCAN_PIDS`) asynchronously every 500 ms and retains
+///   per-PID cached masks for 30 s (`CAPTURE_MASK_RETENTION`) so focus switches never unmask
+///   visible background password fields.
+/// - **First-frame initial scan hold** (`#966`): on frame #1 of a newly visible external PID
+///   during an actual frame grab (`blocking_budget_ms > 0`), waits up to 80 ms for the scan
+///   and holds up to 350 ms grace (`CAPTURE_MASK_INITIAL_GRACE`) so password fields in newly
+///   opened windows are masked before the first frame leaves the host without stalling hung apps.
+type CaptureMaskFlight = (Instant, mpsc::Receiver<Vec<[f64; 4]>>);
 
 #[derive(Default)]
 pub(super) struct CaptureSecureMask {
-    last_completed_pid: u32,
-    last_scan_at: Option<Instant>,
-    cached: Vec<[f64; 4]>,
-    flight: Option<CaptureMaskFlight>,
+    by_pid: HashMap<u32, (Instant, Vec<[f64; 4]>)>,
+    unseen_first_seen: HashMap<u32, Instant>,
+    flights: HashMap<u32, CaptureMaskFlight>,
+    active_worker_pids: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl CaptureSecureMask {
     pub fn reset(&mut self) {
-        self.last_completed_pid = 0;
-        self.last_scan_at = None;
-        self.cached.clear();
-        self.flight = None;
+        self.by_pid.clear();
+        self.unseen_first_seen.clear();
+        self.flights.clear();
+    }
+
+    fn harvest_flights(&mut self, now: Instant) {
+        let mut completed: Vec<(u32, Vec<[f64; 4]>)> = Vec::new();
+        let mut dropped: Vec<u32> = Vec::new();
+        for (&pid, (deadline, rx)) in &self.flights {
+            match rx.try_recv() {
+                Ok(rects) => completed.push((pid, rects)),
+                Err(mpsc::TryRecvError::Empty) if now < *deadline => {}
+                _ => dropped.push(pid),
+            }
+        }
+        for (pid, rects) in completed {
+            self.flights.remove(&pid);
+            self.unseen_first_seen.remove(&pid);
+            self.by_pid.insert(pid, (now, rects));
+        }
+        for pid in dropped {
+            self.flights.remove(&pid);
+        }
+    }
+
+    fn evaluate_multi_pid<F>(
+        &mut self,
+        now: Instant,
+        focused: FocusedPasswordCheck,
+        target_pids: &[u32],
+        self_pid: u32,
+        initial_wait: Duration,
+        mut dispatch: F,
+    ) -> SecureMaskVerdict
+    where
+        F: FnMut(u32) -> Option<mpsc::Receiver<Vec<[f64; 4]>>>,
+    {
+        if focused == FocusedPasswordCheck::Hold {
+            return SecureMaskVerdict::Hold;
+        }
+        self.harvest_flights(now);
+
+        let target_set: HashSet<u32> = target_pids
+            .iter()
+            .copied()
+            .filter(|&pid| pid != 0 && pid != self_pid)
+            .collect();
+        self.by_pid.retain(|pid, (at, _)| {
+            target_set.contains(pid) || now.saturating_duration_since(*at) < CAPTURE_MASK_RETENTION
+        });
+        self.unseen_first_seen
+            .retain(|pid, _| target_set.contains(pid) && !self.by_pid.contains_key(pid));
+
+        let actual_grab = !initial_wait.is_zero();
+        let mut unseen_within_grace: Vec<u32> = Vec::new();
+        for &pid in target_pids {
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let due = match self.by_pid.get(&pid) {
+                Some((at, _)) => now.saturating_duration_since(*at) >= CAPTURE_MASK_TTL,
+                None => {
+                    // Only start the 350 ms first-frame hold clock on an actual frame grab
+                    // (`grab_planned`), never during 30 FPS `sample_change` pre-warming, so
+                    // FramePacer cooldown cannot burn the first-frame grace before frame #1.
+                    if actual_grab {
+                        let started = *self.unseen_first_seen.entry(pid).or_insert(now);
+                        if now.saturating_duration_since(started) < CAPTURE_MASK_INITIAL_GRACE {
+                            unseen_within_grace.push(pid);
+                        }
+                    }
+                    true
+                }
+            };
+            let worker_busy = self
+                .active_worker_pids
+                .lock()
+                .ok()
+                .is_some_and(|set| set.contains(&pid));
+            if due
+                && !worker_busy
+                && !self.flights.contains_key(&pid)
+                && let Some(rx) = dispatch(pid)
+            {
+                self.flights.insert(pid, (now + CAPTURE_MASK_FLIGHT_TIMEOUT, rx));
+            }
+        }
+
+        // Bounded wait ONLY for newly visible unseen PIDs still within their 350 ms first-frame
+        // grace window (never blocking 80 ms/frame once grace has expired for a hung app).
+        if actual_grab && !unseen_within_grace.is_empty() {
+            let wait_deadline = Instant::now() + initial_wait;
+            for &pid in &unseen_within_grace {
+                if self.by_pid.contains_key(&pid) {
+                    continue;
+                }
+                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                let recv_result = self.flights.get(&pid).map(|(_, rx)| {
+                    if rem.is_zero() {
+                        rx.try_recv().map_err(|e| match e {
+                            mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+                            mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+                        })
+                    } else {
+                        rx.recv_timeout(rem)
+                    }
+                });
+                match recv_result {
+                    Some(Ok(rects)) => {
+                        self.flights.remove(&pid);
+                        self.unseen_first_seen.remove(&pid);
+                        self.by_pid.insert(pid, (Instant::now(), rects));
+                    }
+                    Some(Err(mpsc::RecvTimeoutError::Disconnected)) => {
+                        self.flights.remove(&pid);
+                    }
+                    Some(Err(mpsc::RecvTimeoutError::Timeout)) | None => {}
+                }
+            }
+            let after_wait = Instant::now();
+            let hold_for_unseen = unseen_within_grace.iter().any(|pid| {
+                !self.by_pid.contains_key(pid)
+                    && self.unseen_first_seen.get(pid).is_some_and(|started| {
+                        after_wait.saturating_duration_since(*started) < CAPTURE_MASK_INITIAL_GRACE
+                    })
+            });
+            if hold_for_unseen {
+                return SecureMaskVerdict::Hold;
+            }
+        }
+
+        let mut known: Vec<[f64; 4]> = Vec::new();
+        for &pid in target_pids {
+            if let Some((_, rects)) = self.by_pid.get(&pid) {
+                known.extend_from_slice(rects);
+            }
+        }
+        combine_secure_mask(focused, &known)
     }
 
     pub fn rects_for_capture(
@@ -595,52 +807,58 @@ impl CaptureSecureMask {
             return SecureMaskVerdict::Hold;
         }
 
-        // 2. Harvest any completed best-effort per-app background scan.
-        if let Some((scan_pid, deadline, rx)) = &self.flight {
-            match rx.try_recv() {
-                Ok(rects) => {
-                    self.last_completed_pid = *scan_pid;
-                    self.last_scan_at = Some(now);
-                    self.cached = rects;
-                    self.flight = None;
-                }
-                Err(mpsc::TryRecvError::Empty) if now < *deadline => {}
-                _ => {
-                    self.flight = None;
-                }
-            }
-        }
-
-        // 3. Schedule best-effort async scan for the active app on `region` (1:1 with macOS
-        // `SecureFieldMask.verdict`: `front_pid` if it has a window on `region`, otherwise the
-        // topmost visible normal app window on `region` so off-display clicks never unmask).
-        let scan_pid = crate::winlist::resolve_secure_scan_pid(&raws, self_pid, front_pid, target, region);
-        if scan_pid != 0 && scan_pid != self_pid {
-            let pid_changed = scan_pid != self.last_completed_pid;
-            let stale = self
-                .last_scan_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= CAPTURE_MASK_TTL);
-            let need_new_flight = match &self.flight {
-                None => pid_changed || stale,
-                Some((in_flight_pid, _, _)) => *in_flight_pid != scan_pid,
-            };
-            if need_new_flight {
-                let (tx, rx) = mpsc::sync_channel(1);
-                let sent = worker(&CAPTURE_MASK_WORKER).try_send(Box::new(move |uia| {
-                    let _ = tx.send(scan_app_secure_fields(uia, scan_pid, region));
-                }));
-                if sent.is_ok() {
-                    self.flight = Some((scan_pid, now + CAPTURE_MASK_FLIGHT_TIMEOUT, rx));
-                }
-            }
-        }
-
-        let known: &[[f64; 4]] = if scan_pid != 0 && scan_pid == self.last_completed_pid {
-            &self.cached
+        // 2. Resolve up to 6 visible window owner PIDs intersecting `region` and evaluate
+        // cached masks + async background refreshes + frame #1 initial scan hold.
+        let target_pids = crate::winlist::resolve_secure_scan_pids(
+            &raws,
+            self_pid,
+            front_pid,
+            target,
+            region,
+            crate::winlist::MAX_VISIBLE_SECURE_SCAN_PIDS,
+        );
+        let initial_wait = if blocking_budget_ms > 0 {
+            CAPTURE_MASK_INITIAL_WAIT
         } else {
-            &[]
+            Duration::ZERO
         };
-        combine_secure_mask(focused, known)
+        let active_pids = Arc::clone(&self.active_worker_pids);
+        self.evaluate_multi_pid(now, focused, &target_pids, self_pid, initial_wait, |scan_pid| {
+            let roots = crate::winlist::secure_scan_window_roots(&raws, self_pid, scan_pid, region);
+            {
+                let Ok(mut set) = active_pids.lock() else {
+                    return None;
+                };
+                if !set.insert(scan_pid) {
+                    return None;
+                }
+            }
+            let guard_set = Arc::clone(&active_pids);
+            let job_deadline = now + CAPTURE_MASK_FLIGHT_TIMEOUT;
+            let (tx, rx) = mpsc::sync_channel(1);
+            let sent = worker_pool(
+                &CAPTURE_MASK_WORKER,
+                CAPTURE_MASK_WORKER_QUEUE,
+                CAPTURE_MASK_WORKER_THREADS,
+            )
+            .try_send(Box::new(move |uia| {
+                let _guard = ActiveScanGuard {
+                    active: guard_set,
+                    pid: scan_pid,
+                };
+                if Instant::now() >= job_deadline {
+                    return;
+                }
+                let _ = tx.send(scan_window_roots_secure_fields(uia, &roots, region));
+            }));
+            if sent.is_err() {
+                if let Ok(mut set) = active_pids.lock() {
+                    set.remove(&scan_pid);
+                }
+                return None;
+            }
+            Some(rx)
+        })
     }
 }
 
@@ -770,6 +988,495 @@ fn combine_secure_mask_only_holds_on_unbounded_focused_password() {
         combine_secure_mask(FocusedPasswordCheck::Hold, &cached),
         SecureMaskVerdict::Hold
     );
+}
+
+#[test]
+fn focused_password_bounds_mask_known_and_hold_missing_or_invalid() {
+    let region = [0.0, 0.0, 1920.0, 1080.0];
+    // Known intersecting bounds -> 0 ms pixel black-out mask (never full-frame hold).
+    assert_eq!(
+        classify_focused_password_bounds(Some([100, 120, 300, 150]), region, || false),
+        FocusedPasswordCheck::Rect([100.0, 120.0, 200.0, 30.0])
+    );
+    // Known bounds completely on an unshared display -> ignored.
+    assert_eq!(
+        classify_focused_password_bounds(Some([2100, 120, 2300, 150]), region, || false),
+        FocusedPasswordCheck::None
+    );
+    // Missing, zero-sized, or inverted bounds on the shared display -> 0 ms full-frame hold.
+    for bad in [
+        None,
+        Some([100, 120, 100, 150]),
+        Some([100, 120, 300, 120]),
+        Some([300, 150, 100, 120]),
+    ] {
+        assert_eq!(
+            classify_focused_password_bounds(bad, region, || false),
+            FocusedPasswordCheck::Hold
+        );
+    }
+    // Missing bounds when enclosing window is provably on an unshared display -> ignored.
+    assert_eq!(
+        classify_focused_password_bounds(None, region, || true),
+        FocusedPasswordCheck::None
+    );
+    // Negative-coordinate secondary monitor (left of primary) intersects and masks accurately.
+    let left_monitor = [-1920.0, 0.0, 1920.0, 1080.0];
+    assert_eq!(
+        classify_focused_password_bounds(Some([-1800, 200, -1560, 232]), left_monitor, || false),
+        FocusedPasswordCheck::Rect([-1800.0, 200.0, 240.0, 32.0])
+    );
+    assert_eq!(
+        classify_focused_password_bounds(Some([100, 200, 300, 232]), left_monitor, || false),
+        FocusedPasswordCheck::None
+    );
+}
+
+#[test]
+fn focus_leave_and_multi_window_switch_recover_hold_and_retain_up_to_six_pids() {
+    assert_eq!(crate::winlist::MAX_VISIBLE_SECURE_SCAN_PIDS, 6);
+    let mut mask = CaptureSecureMask::default();
+    let t0 = Instant::now();
+    let pids = [11_u32, 12, 13, 14, 15, 16];
+    let focused_pw = [25.0, 35.0, 160.0, 26.0];
+    let rect_for = |pid: u32| [f64::from(pid) * 10.0, 120.0, 140.0, 24.0];
+
+    // 1. Known-bounds focused password + 6 visible window owners -> 0 ms mask with all 7 rects.
+    let v_masked = mask.evaluate_multi_pid(
+        t0,
+        FocusedPasswordCheck::Rect(focused_pw),
+        &pids,
+        999,
+        Duration::from_millis(20),
+        |pid| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(vec![rect_for(pid)]);
+            Some(rx)
+        },
+    );
+    let expected_all: Vec<[f64; 4]> = std::iter::once(focused_pw)
+        .chain(pids.iter().copied().map(rect_for))
+        .collect();
+    assert_eq!(v_masked, SecureMaskVerdict::Mask(expected_all));
+
+    // 2. Missing-bounds / fail-closed focus probe -> 0 ms full-frame hold without scanning.
+    let mut dispatched_on_hold = false;
+    let v_hold = mask.evaluate_multi_pid(
+        t0 + Duration::from_millis(50),
+        FocusedPasswordCheck::Hold,
+        &pids,
+        999,
+        Duration::from_millis(20),
+        |_| {
+            dispatched_on_hold = true;
+            None
+        },
+    );
+    assert_eq!(v_hold, SecureMaskVerdict::Hold);
+    assert!(!dispatched_on_hold);
+
+    // 3. Focus leaves the uncheckable password field onto another window -> hold clears
+    //    immediately while all 6 visible background password rects remain masked.
+    let reordered = [14_u32, 11, 12, 13, 15, 16];
+    let v_recovered = mask.evaluate_multi_pid(
+        t0 + Duration::from_millis(100),
+        FocusedPasswordCheck::None,
+        &reordered,
+        999,
+        Duration::from_millis(20),
+        |_| None,
+    );
+    let expected_reordered: Vec<[f64; 4]> = reordered.iter().copied().map(rect_for).collect();
+    assert_eq!(v_recovered, SecureMaskVerdict::Mask(expected_reordered));
+}
+
+#[test]
+fn roi_cropped_frame_masks_password_pixels_and_holds_on_unbounded_focus() {
+    let surface_region = [1920.0, 0.0, 160.0, 120.0];
+    let focused_pw = [1940.0, 10.0, 40.0, 20.0];
+    let mut mask = CaptureSecureMask::default();
+
+    // 1. Known-bounds focused password overlapping ROI [0, 0, 500, 500] (top-left 80x60 px):
+    //    redacts password pixels to black before cropping while preserving surrounding ROI pixels.
+    let verdict = mask.evaluate_multi_pid(
+        Instant::now(),
+        FocusedPasswordCheck::Rect(focused_pw),
+        &[10],
+        999,
+        Duration::from_millis(20),
+        |_| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(Vec::new());
+            Some(rx)
+        },
+    );
+    let SecureMaskVerdict::Mask(rects) = verdict else {
+        panic!("expected mask verdict for known-bounds focused password, got {verdict:?}");
+    };
+    let mut img = crate::frame::Bgra {
+        width: 160,
+        height: 120,
+        data: vec![255; 160 * 120 * 4],
+    };
+    let masked_count = crate::frame::redact_bgra_rects(&mut img, [surface_region[0], surface_region[1]], &rects);
+    assert_eq!(masked_count, 1);
+
+    let (px, crop_region) =
+        crate::frame::resolve_roi_pixel_bounds(160, 120, surface_region, 96, [0, 0, 500, 500], &[], None).unwrap();
+    assert_eq!(px, [0, 0, 80, 60]);
+    assert_eq!(crop_region, [0.0, 0.0, 500.0, 500.0]);
+    let roi = crate::frame::crop(
+        &img,
+        [surface_region[0], surface_region[1]],
+        [
+            surface_region[0] + px[0] as f64,
+            surface_region[1] + px[1] as f64,
+            px[2] as f64,
+            px[3] as f64,
+        ],
+    )
+    .unwrap();
+    let pixel = |b: &crate::frame::Bgra, x: u32, y: u32| -> [u8; 4] {
+        let i = (y as usize * b.width as usize + x as usize) * 4;
+        [b.data[i], b.data[i + 1], b.data[i + 2], b.data[i + 3]]
+    };
+    assert_eq!(pixel(&roi, 30, 20), [0, 0, 0, 255]);
+    assert_eq!(pixel(&roi, 5, 50), [255, 255, 255, 255]);
+
+    // 2. Unknown/missing bounds on focused password -> 0 ms full-frame hold before ROI encode.
+    let held = mask.evaluate_multi_pid(
+        Instant::now(),
+        FocusedPasswordCheck::Hold,
+        &[10],
+        999,
+        Duration::from_millis(20),
+        |_| None,
+    );
+    assert_eq!(held, SecureMaskVerdict::Hold);
+}
+
+#[test]
+fn session_frames_held_debounces_two_seconds_and_omits_field_on_recovery_including_roi() {
+    use freefall_client_core::backend::{Backends, CAPTURE_FRAME_HELD, Capture, Frame, FrameCaptureTime, GrabOptions};
+    use freefall_client_core::fakes::{FIXTURE_JPEG, FIXTURE_SIZE, FakeAccessibility, FakeInput, FakeProbe};
+    use freefall_client_core::privacy::CapturePlan;
+    use freefall_client_core::protocol::{DisplayInfo, Envelope, Mode, ev};
+    use freefall_client_core::session::{Client, ClientConfig};
+    use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct MaskDrivenCapture {
+        focused: Rc<RefCell<FocusedPasswordCheck>>,
+        mask: CaptureSecureMask,
+        last_crop_region: Option<[f64; 4]>,
+        last_masked_rects: Rc<RefCell<Vec<[f64; 4]>>>,
+    }
+
+    impl Capture for MaskDrivenCapture {
+        fn selected_display(&self) -> Option<u32> {
+            Some(1)
+        }
+
+        fn displays(&self) -> Vec<DisplayInfo> {
+            vec![DisplayInfo {
+                id: 1,
+                width_pt: 1280.0,
+                height_pt: 800.0,
+                scale: 1.0,
+                origin: [0.0, 0.0],
+            }]
+        }
+
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            (display == 1).then_some([0.0, 0.0, 1280.0, 800.0])
+        }
+
+        fn supports_frame_inspect(&self) -> bool {
+            true
+        }
+
+        fn supports_frame_inspect_region(&self) -> bool {
+            true
+        }
+
+        fn take_last_crop_region(&mut self) -> Option<[f64; 4]> {
+            self.last_crop_region.take()
+        }
+
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            self.grab_with_options(display, plan, GrabOptions::default())
+                .map(|(frame, _)| frame)
+        }
+
+        fn grab_with_options(
+            &mut self,
+            _display: u32,
+            _plan: &CapturePlan,
+            opts: GrabOptions,
+        ) -> Result<(Frame, FrameCaptureTime), String> {
+            self.last_crop_region = None;
+            let focused = *self.focused.borrow();
+            let verdict =
+                self.mask
+                    .evaluate_multi_pid(Instant::now(), focused, &[10], 999, Duration::from_millis(20), |_| {
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        let _ = tx.send(Vec::new());
+                        Some(rx)
+                    });
+            match verdict {
+                SecureMaskVerdict::Hold => Err(CAPTURE_FRAME_HELD.into()),
+                SecureMaskVerdict::Mask(rects) => {
+                    *self.last_masked_rects.borrow_mut() = rects;
+                    if let Some([x, y, w, h]) = opts.inspect_region {
+                        self.last_crop_region = Some([x as f64, y as f64, w as f64, h as f64]);
+                    }
+                    Ok((
+                        Frame {
+                            jpeg: FIXTURE_JPEG.to_vec(),
+                            width: FIXTURE_SIZE[0],
+                            height: FIXTURE_SIZE[1],
+                        },
+                        FrameCaptureTime::Unsupported,
+                    ))
+                }
+            }
+        }
+    }
+
+    fn drain_all(peer: &mut MemTransport) -> (usize, Vec<Envelope>) {
+        let mut binaries = 0;
+        let mut texts = Vec::new();
+        while let Ok(Some(msg)) = peer.recv(Duration::ZERO) {
+            match msg {
+                Incoming::Binary(_) => binaries += 1,
+                Incoming::Text(text) => texts.push(serde_json::from_str(&text).unwrap()),
+                Incoming::Closed => break,
+            }
+        }
+        (binaries, texts)
+    }
+
+    let (client_end, mut peer) = mem_pair();
+    let focused = Rc::new(RefCell::new(FocusedPasswordCheck::Rect([40.0, 50.0, 180.0, 28.0])));
+    let last_masked_rects = Rc::new(RefCell::new(Vec::new()));
+    let backends = Backends {
+        capture: Box::new(MaskDrivenCapture {
+            focused: Rc::clone(&focused),
+            mask: CaptureSecureMask::default(),
+            last_crop_region: None,
+            last_masked_rects: Rc::clone(&last_masked_rects),
+        }),
+        ax: Box::new(FakeAccessibility::default()),
+        input: Box::new(FakeInput::default()),
+        probe: Box::new(FakeProbe::default()),
+        overlay: None,
+    };
+    let mut cfg = ClientConfig::new("stardive-windows/0.2");
+    cfg.mode = Mode::Drive;
+    let mut client = Client::new(cfg, client_end, backends);
+    let created = Envelope {
+        kind: ev::SESSION_CREATED.into(),
+        id: None,
+        session: Some("s_hold".into()),
+        ts: 0.0,
+        data: serde_json::json!({"session": "s_hold", "brain": "fake", "provider": "local:fake"}),
+    };
+    peer.send_text(serde_json::to_string(&created).unwrap()).unwrap();
+    client.start(Duration::from_secs(1)).unwrap();
+    let _ = drain_all(&mut peer);
+
+    // 1. Known-bounds focused password -> 0 ms mask, continues streaming full-screen and ROI.
+    assert!(client.capture_once().unwrap());
+    assert_eq!(last_masked_rects.borrow().as_slice(), &[[40.0, 50.0, 180.0, 28.0]]);
+    let (bin_full, txt_full) = drain_all(&mut peer);
+    assert_eq!(bin_full, 1);
+    assert!(txt_full.iter().any(|e| e.kind == ev::FRAME_META));
+    assert!(
+        !txt_full
+            .iter()
+            .any(|e| e.kind == ev::CLIENT_STATE && e.data.get("frames_held").is_some())
+    );
+
+    assert!(client.capture_inspect_region(1280, [0, 0, 500, 500]).unwrap());
+    let (bin_roi, txt_roi) = drain_all(&mut peer);
+    assert_eq!(bin_roi, 1);
+    assert!(
+        txt_roi
+            .iter()
+            .any(|e| e.kind == ev::FRAME_META && e.data.get("crop_region").is_some())
+    );
+
+    // 2. Transient (< 2.0 s) unknown/missing-bounds hold: 0 frames emitted for full-screen & ROI,
+    //    no `frames_held` published yet, and focus-leave recovers cleanly.
+    *focused.borrow_mut() = FocusedPasswordCheck::Hold;
+    assert!(!client.capture_once().unwrap());
+    assert!(!client.capture_inspect_region(1280, [0, 0, 500, 500]).unwrap());
+    let (bin_transient, txt_transient) = drain_all(&mut peer);
+    assert_eq!(bin_transient, 0);
+    assert!(
+        !txt_transient
+            .iter()
+            .any(|e| e.kind == ev::CLIENT_STATE && e.data.get("frames_held").is_some())
+    );
+
+    *focused.borrow_mut() = FocusedPasswordCheck::None;
+    assert!(client.capture_once().unwrap());
+    let (bin_early_rec, txt_early_rec) = drain_all(&mut peer);
+    assert_eq!(bin_early_rec, 1);
+    assert!(
+        !txt_early_rec
+            .iter()
+            .any(|e| e.kind == ev::CLIENT_STATE && e.data.get("frames_held").is_some())
+    );
+
+    // 3. Sustained (>= 2.0 s) hold publishes `frames_held` + `frames_held_since`, holds ROI at
+    //    0 frames, and focus-leave recovery omits both keys from `client.state`.
+    *focused.borrow_mut() = FocusedPasswordCheck::Hold;
+    assert!(!client.capture_once().unwrap());
+    let (bin_start, txt_start) = drain_all(&mut peer);
+    assert_eq!(bin_start, 0);
+    assert!(
+        !txt_start
+            .iter()
+            .any(|e| e.kind == ev::CLIENT_STATE && e.data.get("frames_held").is_some())
+    );
+
+    std::thread::sleep(Duration::from_millis(2050));
+    assert!(!client.capture_once().unwrap());
+    assert!(!client.capture_inspect_region(1280, [0, 0, 500, 500]).unwrap());
+    let (bin_sustained, txt_sustained) = drain_all(&mut peer);
+    assert_eq!(bin_sustained, 0);
+    let held_state = txt_sustained
+        .iter()
+        .rev()
+        .find(|e| e.kind == ev::CLIENT_STATE)
+        .expect("expected client.state after >= 2.0 s hold");
+    assert_eq!(held_state.data["frames_held"], "password");
+    assert!(held_state.data["frames_held_since"].is_f64());
+
+    *focused.borrow_mut() = FocusedPasswordCheck::None;
+    assert!(client.capture_once().unwrap());
+    let (bin_after, txt_after) = drain_all(&mut peer);
+    assert_eq!(bin_after, 1);
+    let recovered_state = txt_after
+        .iter()
+        .rev()
+        .find(|e| e.kind == ev::CLIENT_STATE)
+        .expect("expected recovery client.state");
+    assert!(recovered_state.data.get("frames_held").is_none());
+    assert!(recovered_state.data.get("frames_held_since").is_none());
+}
+
+#[test]
+fn multi_pid_capture_secure_mask_retains_background_masks_and_holds_first_frame() {
+    let mut mask = CaptureSecureMask::default();
+    let t0 = Instant::now();
+    let r_browser = [100.0, 100.0, 200.0, 30.0];
+    let r_vault = [400.0, 150.0, 180.0, 28.0];
+
+    // 1. Frame #1 for a newly visible PID whose scan finishes within initial_wait masks immediately.
+    let v1 = mask.evaluate_multi_pid(
+        t0,
+        FocusedPasswordCheck::None,
+        &[10, 20],
+        999,
+        Duration::from_millis(20),
+        |pid| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let rects = match pid {
+                10 => vec![r_browser],
+                20 => vec![r_vault],
+                _ => vec![],
+            };
+            let _ = tx.send(rects);
+            Some(rx)
+        },
+    );
+    assert_eq!(v1, SecureMaskVerdict::Mask(vec![r_browser, r_vault]));
+
+    // 2. Focus switches to PID 30 (non-password notepad) while PID 10 stays visible behind it:
+    //    both PID 10's cached mask and PID 30's scan combine without dropping PID 10!
+    let t1 = t0 + Duration::from_millis(100);
+    let v2 = mask.evaluate_multi_pid(
+        t1,
+        FocusedPasswordCheck::None,
+        &[30, 10],
+        999,
+        Duration::from_millis(20),
+        |_pid| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(vec![]);
+            Some(rx)
+        },
+    );
+    assert_eq!(v2, SecureMaskVerdict::Mask(vec![r_browser]));
+    // PID 20 is still retained in cache (< 30 s) even though temporarily occluded/unlisted.
+    assert!(mask.by_pid.contains_key(&20));
+
+    // 3. After 31 s without PID 20 visible, retention prunes PID 20 from cache.
+    let t2 = t0 + Duration::from_secs(31);
+    let _ = mask.evaluate_multi_pid(t2, FocusedPasswordCheck::None, &[30], 999, Duration::ZERO, |_| None);
+    assert!(!mask.by_pid.contains_key(&20));
+
+    // 4. Non-blocking sample_change (initial_wait == ZERO) warms scans WITHOUT burning the
+    //    350 ms first-frame hold grace before the first actual grab_planned frame!
+    let (_hold_tx, hold_rx) = mpsc::sync_channel::<Vec<[f64; 4]>>(1);
+    let mut hold_rx_opt = Some(hold_rx);
+    let t_sample = Instant::now();
+    let _ = mask.evaluate_multi_pid(
+        t_sample,
+        FocusedPasswordCheck::None,
+        &[40],
+        999,
+        Duration::ZERO,
+        |pid| if pid == 40 { hold_rx_opt.take() } else { None },
+    );
+    assert!(
+        !mask.unseen_first_seen.contains_key(&40),
+        "sample_change must not start first-frame grace clock"
+    );
+
+    // 5. First actual grab_planned for slow PID 40 holds during initial scan grace (<= 350 ms).
+    let v_hold = mask.evaluate_multi_pid(
+        Instant::now(),
+        FocusedPasswordCheck::None,
+        &[40],
+        999,
+        Duration::from_millis(5),
+        |_| None,
+    );
+    assert_eq!(v_hold, SecureMaskVerdict::Hold);
+
+    // 6. Once initial scan grace (> 350 ms) has elapsed for hung PID 40, fail-open on background scan
+    //    AND wait 0 ms (never stalling 80 ms/frame after grace expired) + never re-dispatch while worker busy.
+    mask.unseen_first_seen.insert(
+        40,
+        Instant::now() - CAPTURE_MASK_INITIAL_GRACE - Duration::from_millis(10),
+    );
+    mask.active_worker_pids.lock().unwrap().insert(40);
+    let mut redispatched = false;
+    let started = Instant::now();
+    let v_after_grace = mask.evaluate_multi_pid(
+        Instant::now(),
+        FocusedPasswordCheck::None,
+        &[40],
+        999,
+        Duration::from_millis(80),
+        |_| {
+            redispatched = true;
+            None
+        },
+    );
+    assert_eq!(v_after_grace, SecureMaskVerdict::Mask(vec![]));
+    assert!(!redispatched, "active hung PID must not be re-enqueued");
+    assert!(
+        started.elapsed() < Duration::from_millis(30),
+        "post-grace frame must not block for initial_wait"
+    );
+
+    mask.reset();
+    assert!(mask.by_pid.is_empty() && mask.unseen_first_seen.is_empty() && mask.flights.is_empty());
 }
 
 #[test]

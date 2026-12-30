@@ -87,7 +87,7 @@ pub struct WinInput {
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
-    move |e| format!("input: {what}: {e}")
+    move |e| format!("event_creation_failed: {what}: {e}")
 }
 
 /// The window is the bound instance's (same pid, same start time).
@@ -676,7 +676,7 @@ impl Physical {
         // SAFETY: the previous context is restored on every return path.
         let old = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         if old.0.is_null() {
-            return Err("input: dpi".into());
+            return Err("event_creation_failed: dpi".into());
         }
         Ok(Self(old))
     }
@@ -796,7 +796,7 @@ impl WinInput {
             )?;
         }
         let _physical = Physical::enter()?;
-        let _ = monitor::motion_epoch().ok_or("input: stopped")?;
+        let _ = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
         let cursor = physical_cursor()?;
         let mut at = cursor;
         let mut down = None;
@@ -895,7 +895,7 @@ impl WinInput {
         let mut refused = None;
         let mut dispatch_err = None;
         let check = || {
-            let (point, expected) = down.ok_or("input: no point")?;
+            let (point, expected) = down.ok_or("bad_command: no click point")?;
             super::interrupt::check()?;
             if screen_and_layout().0 != screen {
                 return Err("stale_target".into());
@@ -993,7 +993,7 @@ impl WinInput {
             let quit_user_input = monitor::user_input_count();
             loop {
                 if monitor::user_input_count() != quit_user_input {
-                    return Err("input: interrupted".into());
+                    return Err("stale_context: user input during quit settle".into());
                 }
                 // SAFETY: plain read-only HWND/process liveness checks.
                 let closed = probe::start_time(pid) != Some(start_time)
@@ -1035,7 +1035,7 @@ impl Input for WinInput {
         let display_spec = self.display_filter.resolve();
         self.activated = super::launch::activate(name, self.supports_open_app(), display_spec.as_deref())?;
         self.posted_at = Some(Instant::now());
-        self.posted_via = Some("windows-app");
+        self.posted_via = Some("workspace");
         Ok(())
     }
 
@@ -1275,7 +1275,6 @@ impl WinInput {
     }
 
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
-        self.posted_at = None;
         if super::interrupt::token_stopped() {
             // The independent release path owns the accepted records.
             let mut names = self.held.names();
@@ -1313,7 +1312,10 @@ impl WinInput {
                 }
                 return Ok(names);
             }
-            return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
+            return Err(format!(
+                "post_permission_denied: Windows blocked releasing {}",
+                names.join(", ")
+            ));
         }
         for n in bg_released {
             if !names.contains(&n) {
@@ -1519,7 +1521,7 @@ mod motion_tests {
             || {
                 ticks += 1;
                 if ticks == 3 {
-                    Err("input: interrupted".into())
+                    Err("stale_context: user input during quit settle".into())
                 } else {
                     Ok(())
                 }
@@ -1527,7 +1529,7 @@ mod motion_tests {
             |_, _| Ok(()),
             |h, up, lp| compensated_int.push((h, up, lp)),
         );
-        assert_eq!(int_err.unwrap_err(), "input: interrupted");
+        assert_eq!(int_err.unwrap_err(), "stale_context: user input during quit settle");
         assert_eq!(compensated_int, vec![(77isize, background::WM_LBUTTONUP, 10isize)]);
 
         // 4. Complete drag clears active_down on WM_LBUTTONUP and posts NO extra compensating release.

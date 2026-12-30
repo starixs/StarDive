@@ -157,28 +157,23 @@ struct QwenLiveReconnectTests {
         #expect(state.answerIsProblem && state.answer?.contains("积分不足") == true)
     }
 
-    @Test func localizeLiveErrorHandlesQwenMessagesInChineseWithoutLeakingLegacyBrand() {
-        guard SeedLanguage.chinese else { return }
-        let missingKey = AppState.localizeLiveError("no Qwen API key (set DASHSCOPE_API_KEY or QWEN_API_KEY)")
-        #expect(missingKey.contains("DASHSCOPE_API_KEY") && !missingKey.lowercased().contains("sky" + "dive"))
+    @Test func liveErrorTextPassesThroughBrainCopyAndFallsBackByStructuredCode() {
+        let samples = [
+            ("missing_key", "config", "请先配置千问 API 密钥（DASHSCOPE_API_KEY）。"),
+            ("realtime_timeout", "network", "ProviderError: Qwen realtime connection timed out"),
+            ("live_connect_failed", "network", "Qwen realtime connection refused (HTTP 503)"),
+            ("insufficient_credits", "credits", "锐识积分不足，请充值后恢复监听。"),
+        ]
+        for (code, cat, message) in samples {
+            #expect(AppState.liveErrorText(reason: message, code: code, category: cat) == message)
+        }
+        // Empty or bare-code live error falls back cleanly by structured code/category without leaking bare code.
+        let bareCredits = AppState.liveErrorText(reason: "insufficient_credits", code: "insufficient_credits", category: "credits")
+        #expect(!bareCredits.isEmpty && bareCredits != "insufficient_credits")
+        #expect(bareCredits.contains(tr("积分", "credits")))
 
-        let timeout = AppState.localizeLiveError("ProviderError: Qwen realtime connection timed out")
-        #expect(timeout.contains("千问实时语音") && timeout.contains("超时"))
-
-        let http503 = AppState.localizeLiveError("Qwen realtime connection refused (HTTP 503)")
-        #expect(http503.contains("千问实时语音") && http503.contains("503"))
-
-        let hosted = AppState.localizeLiveError("锐识积分不足，请充值后恢复监听。")
-        #expect(hosted == "锐识积分不足，请充值后恢复监听。")
-
-        #expect(AppState.localizeLiveError("InvalidApiKey").contains("密钥"))
-        #expect(AppState.localizeLiveError("Arrearage").contains("欠费"))
-        #expect(AppState.localizeLiveError("Throttling.RateQuota").contains("频繁"))
-        #expect(AppState.localizeLiveError("ModelNotFound").contains("模型"))
-        #expect(AppState.localizeLiveError("DataInspectionFailed").contains("安全审核"))
-        #expect(AppState.localizeLiveError("data_inspection_failed").contains("安全审核"))
-        #expect(AppState.localizeLiveError("WebSocket close 4422").contains("安全审核"))
-        #expect(AppState.localizeLiveError("realtime_timeout").contains("超时"))
+        let bareAuth = AppState.liveErrorText(reason: "", code: "auth_expired", category: "auth")
+        #expect(!bareAuth.isEmpty && bareAuth.contains(tr("登录", "expired")))
     }
 
     @Test func transientClassificationHandlesGranularQwenErrorCodes() {
@@ -283,13 +278,48 @@ struct QwenLiveReconnectTests {
         #expect(scheduled.count == 1 && scheduled[0].0 == 1)
     }
 
-    @Test func localizeLiveErrorProvidesDedicatedRaixisCreditsMessageFor402() {
-        guard SeedLanguage.chinese else { return }
-        let seed402 = AppState.localizeLiveError("Seed-Realtime connection refused (HTTP 402)")
-        #expect(seed402.contains("积分不足") && seed402.contains("充值"))
-        #expect(!seed402.contains("检查网络或密钥"))
+    @Test func structuredLiveStateErrorCategoryBlocksTransientRetriesRegardlessOfProse() {
+        let suite = "QwenLiveReconnectTests.structuredCategory.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
 
-        let ws4402 = AppState.localizeLiveError("WebSocket close 4402")
-        #expect(ws4402.contains("积分不足") && ws4402.contains("充值"))
+        let mic = StubMic()
+        let state = AppState(store: store, mic: mic, edition: .official)
+        state.onboarded = true
+        state.raixisStatus = .signedIn(RaixisAccount.Profile(
+            email: "u@example.com", displayName: "User", credits: 100,
+            realtimeAvailable: true, stardiveAvailable: true
+        ))
+        state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+        state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+        state.recordReadiness = { _ in }
+        state.startAudioWatch = { _ in { } }
+        var scheduled = 0
+        state.scheduleReconnect = { _, _ in scheduled += 1 }
+
+        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        client.connection.sentTap = { _ in }
+        client.connection.mediaTap = { _ in }
+        state.session = client
+        state.wire(client)
+        state.status = .connected
+        state.arkFrameReady = true
+
+        state.setLive(true)
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
+        ]))
+        // Even with generic "live session closed" prose, structured error_category="credits" must stop retrying!
+        client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
+            "on": false,
+            "provider": .string(LiveProviders.raixisStarDive),
+            "error": .string("live session closed"),
+            "error_code": .string("insufficient_credits"),
+            "error_category": .string("credits"),
+        ]))
+        #expect(scheduled == 0)
+        #expect(!state.live)
+        #expect(state.answerIsProblem && state.answer == "live session closed")
+        #expect(state.problemSettingsPane == .models)
     }
 }
