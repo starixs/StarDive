@@ -68,8 +68,7 @@ if exist "%HERE%StarDiveDesktop.exe" goto stop
 if defined STARDIVE_DESKTOP_UI goto stop
 echo If you need to sign in to Raixis, run this in Command Prompt and try again.
 echo   "%HERE%brain\python\python.exe" -I -B -m freefall.cli login
-pause
-exit /b 1
+goto stop
 
 :other_freefall
 echo StarDive is already running: its brain serves only the StarDive that

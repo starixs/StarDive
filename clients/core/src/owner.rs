@@ -101,10 +101,7 @@ fn from_parts(brain: &str, url: Option<&str>, token_file: Option<&str>, token_en
     if let Some(path) = token_file.map(str::trim).filter(|p| !p.is_empty()) {
         return read_token_file(std::path::Path::new(path));
     }
-    token_env
-        .map(str::trim)
-        .filter(|t| t.len() >= 32)
-        .map(str::to_string)
+    token_env.map(str::trim).filter(|t| t.len() >= 32).map(str::to_string)
 }
 
 /// The token the launcher gave this client for `brain`, from a private token
@@ -538,12 +535,22 @@ mod tests {
         // Test lookup priority: TOKEN_FILE_ENV takes precedence and fails closed even if TOKEN_ENV is set.
         let fallback = "c".repeat(64);
         assert_eq!(
-            from_parts(brain, Some(brain), Some(good.to_str().unwrap()), Some(fallback.as_str())),
+            from_parts(
+                brain,
+                Some(brain),
+                Some(good.to_str().unwrap()),
+                Some(fallback.as_str())
+            ),
             Some(tok)
         );
         let missing = dir.join("missing.token");
         assert_eq!(
-            from_parts(brain, Some(brain), Some(missing.to_str().unwrap()), Some(fallback.as_str())),
+            from_parts(
+                brain,
+                Some(brain),
+                Some(missing.to_str().unwrap()),
+                Some(fallback.as_str())
+            ),
             None
         );
         assert_eq!(
@@ -551,7 +558,12 @@ mod tests {
             Some(fallback)
         );
         assert_eq!(
-            from_parts(brain, Some("ws://127.0.0.1:9999/v1/session"), Some(good.to_str().unwrap()), None),
+            from_parts(
+                brain,
+                Some("ws://127.0.0.1:9999/v1/session"),
+                Some(good.to_str().unwrap()),
+                None
+            ),
             None
         );
         assert_eq!(TOKEN_FILE_ENV, "FREEFALL_OWNER_TOKEN_FILE");
