@@ -552,18 +552,13 @@ def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
 
 
 def _normalize_dsl_key(name: str, *, platform: str | None = None) -> str | None:
-    """Normalize a DSL key name by explicit client `platform`, never host `sys.platform`."""
+    """Normalize a DSL key name to the cross-platform canonical key name (R-CMD-09)."""
+    _ = platform
     k = name.strip().lower()
     if not k:
         return None
     if len(k) == 1 and k in _KEY_CODES:
         return k
-    is_windows = (platform or "").strip().lower() in {"windows", "win32", "win"}
-    if is_windows:
-        if k == "delete":
-            return "forwarddelete"
-        if k in ("backspace", "bksp"):
-            return "backspace"
     canon = _KEY_ALIASES.get(k, k)
     return canon if canon in _KEY_CODES else None
 

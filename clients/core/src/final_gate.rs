@@ -46,7 +46,7 @@ impl RunInterrupt {
     }
     pub fn check(&self) -> Result<(), String> {
         if self.stopped() {
-            Err("input: stopped".into())
+            Err("mode_unavailable: stopped".into())
         } else {
             Ok(())
         }

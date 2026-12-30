@@ -139,7 +139,7 @@ def test_no_stardive_pace_sleep_after_windows_mutating_command(monkeypatch):
 
 
 def test_dsl_to_stardive_line_uses_session_platform_not_host_sys_platform(monkeypatch):
-    """P3 / R-CMD-09: dsl_to_stardive_line normalizes delete/backspace by client platform, not host OS."""
+    """P3 / R-CMD-09: dsl_to_stardive_line maps delete/backspace/del canonically across macOS and Windows."""
     import sys as real_sys
 
     # 1. Host is macOS ("darwin"), client is Windows ("windows")
@@ -147,15 +147,15 @@ def test_dsl_to_stardive_line_uses_session_platform_not_host_sys_platform(monkey
     monkeypatch.setattr(act_keys, "sys", types.SimpleNamespace(platform="darwin"))
     assert (
         dsl_to_stardive_line(ActionCommand("key", {"combo": "delete"}), 1280, 800, platform="windows")
-        == "press forwarddelete"
+        == "press delete"
     )
     assert (
         dsl_to_stardive_line(ActionCommand("key", {"combo": "shift+delete"}), 1280, 800, platform="windows")
-        == "press shift+forwarddelete"
+        == "press shift+delete"
     )
     assert (
         dsl_to_stardive_line(ActionCommand("key", {"combo": "backspace"}), 1280, 800, platform="windows")
-        == "press backspace"
+        == "press delete"
     )
     assert (
         dsl_to_stardive_line(ActionCommand("key", {"combo": "del"}), 1280, 800, platform="windows")

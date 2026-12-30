@@ -1,0 +1,223 @@
+{
+  "schema": 1,
+  "description": "Shared Brain<->Client structured error-feedback contract (CAP-UX-02 / A8). Verifies that display decisions (show vs silent), settings-pane routing, and non-empty message pass-through depend solely on structured wire fields (terminal, category, code, task_id) and never on localized prose substrings or wording.",
+  "categories": [
+    "auth",
+    "credits",
+    "config",
+    "permission",
+    "voice",
+    "network",
+    "safety",
+    "task"
+  ],
+  "cases": [
+    {
+      "id": "ERR-FB-01/explicit-non-terminal-step-error-stays-silent",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "task",
+        "message": "Step failed: HTTP 401 folder retry in progress",
+        "terminal": false,
+        "task_id": 7,
+        "category": "task"
+      },
+      "task_active": true,
+      "followup_task_state": null,
+      "expect_show": false,
+      "expect_buffer": false,
+      "expect_pane_class": "general",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-02/legacy-non-terminal-warning-code-stays-silent",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "step_failed",
+        "message": "Retrying after target moved"
+      },
+      "task_active": true,
+      "followup_task_state": null,
+      "expect_show": false,
+      "expect_buffer": false,
+      "expect_pane_class": "general",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-03/legacy-active-task-error-buffered-then-cleared-on-done",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "task",
+        "message": "Transient error during step 2"
+      },
+      "task_active": true,
+      "followup_task_state": "done",
+      "expect_show": false,
+      "expect_buffer": true,
+      "expect_pane_class": "general",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-04/legacy-active-task-error-buffered-then-shown-on-stopped",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "task",
+        "message": "Stopped after retries exhausted"
+      },
+      "task_active": true,
+      "followup_task_state": "stopped",
+      "expect_show": true,
+      "expect_buffer": true,
+      "expect_pane_class": "general",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-05/terminal-stopped-command-denied-english-wording",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "stopped",
+        "message": "Task stopped: command failed or denied",
+        "terminal": true,
+        "task_id": 12,
+        "category": "task"
+      },
+      "task_active": true,
+      "followup_task_state": null,
+      "expect_show": true,
+      "expect_buffer": false,
+      "expect_pane_class": "general",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-06/terminal-stopped-same-code-different-chinese-wording",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "stopped",
+        "message": "当前任务已停止，请检查目标窗口。",
+        "terminal": true,
+        "task_id": "12",
+        "category": "task"
+      },
+      "task_active": true,
+      "followup_task_state": null,
+      "expect_show": true,
+      "expect_buffer": false,
+      "expect_pane_class": "general",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-07/terminal-unverified-folder-wording-no-prose-hijack",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "unverified",
+        "message": "Task ended without verification: Could not verify the folder transition after the gesture.",
+        "terminal": true,
+        "task_id": 15,
+        "category": "task"
+      },
+      "task_active": false,
+      "followup_task_state": null,
+      "expect_show": true,
+      "expect_buffer": false,
+      "expect_pane_class": "general",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-08/terminal-unverified-neutral-wording-same-decision",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "unverified",
+        "message": "Widget check could not be confirmed.",
+        "terminal": true,
+        "task_id": 15,
+        "category": "task"
+      },
+      "task_active": false,
+      "followup_task_state": null,
+      "expect_show": true,
+      "expect_buffer": false,
+      "expect_pane_class": "general",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-09/structured-auth-category-routes-account-regardless-of-prose",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "task",
+        "message": "Opaque upstream failure XYZ",
+        "terminal": true,
+        "category": "auth"
+      },
+      "task_active": false,
+      "followup_task_state": null,
+      "expect_show": true,
+      "expect_buffer": false,
+      "expect_pane_class": "account",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-10/structured-credits-category-routes-account-regardless-of-prose",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "insufficient_credits",
+        "message": "Account quota exhausted.",
+        "terminal": true,
+        "category": "credits"
+      },
+      "task_active": true,
+      "followup_task_state": null,
+      "expect_show": true,
+      "expect_buffer": false,
+      "expect_pane_class": "account",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-11/structured-permission-category-routes-privacy-regardless-of-prose",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "task",
+        "message": "OS gate declined the screen.",
+        "terminal": true,
+        "category": "permission"
+      },
+      "task_active": true,
+      "followup_task_state": null,
+      "expect_show": true,
+      "expect_buffer": false,
+      "expect_pane_class": "privacy",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-12/structured-voice-category-routes-voice-regardless-of-prose",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "audio",
+        "message": "Microphone captured silence.",
+        "terminal": true,
+        "category": "voice"
+      },
+      "task_active": false,
+      "followup_task_state": null,
+      "expect_show": true,
+      "expect_buffer": false,
+      "expect_pane_class": "voice",
+      "expect_passthrough_message": true
+    },
+    {
+      "id": "ERR-FB-13/bare-code-message-uses-code-fallback",
+      "rule": "R-PROD-03",
+      "event": {
+        "code": "insufficient_credits",
+        "message": "insufficient_credits",
+        "terminal": true,
+        "category": "credits"
+      },
+      "task_active": false,
+      "followup_task_state": null,
+      "expect_show": true,
+      "expect_buffer": false,
+      "expect_pane_class": "account",
+      "expect_passthrough_message": false
+    }
+  ]
+}
