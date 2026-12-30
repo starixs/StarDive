@@ -710,7 +710,8 @@ mod tests {
                 keys: vec!["f24".into()]
             }
         );
-        assert!(parse("press f+1").is_err());
+        assert!(parse("hold f+1").is_err());
+        assert!(parse("release f+1").is_err());
         assert!(parse("press f01").is_err());
         assert!(parse("hold f01").is_err());
         assert!(parse("press f0").is_err());
