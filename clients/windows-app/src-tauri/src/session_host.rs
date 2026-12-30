@@ -827,11 +827,64 @@ pub(crate) fn is_terminal_live_rejection_code(code: &str) -> bool {
         "auth_expired"
             | "insufficient_credits"
             | "missing_key"
+            | "invalid_model"
+            | "content_filter"
+            | "rate_limited"
             | "another_stardive"
             | "unauthorized"
             | "forbidden"
             | "owner_mismatch"
+            | "raixis_signin"
     )
+}
+
+pub(crate) fn is_non_task_auxiliary_error_code(code: &str) -> bool {
+    matches!(
+        code.trim(),
+        "audio" | "audio_busy" | "audio_empty" | "voice_task" | "insert" | "bad_event"
+    )
+}
+
+fn wire_task_id_key(id: &freefall_client_core::protocol::brain::TaskId) -> Option<String> {
+    match id {
+        freefall_client_core::protocol::brain::TaskId::Int(n) => Some(n.to_string()),
+        freefall_client_core::protocol::brain::TaskId::Str(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+    }
+}
+
+fn json_task_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn error_matches_task(error_task_id: Option<&str>, active_task_id: Option<&str>) -> bool {
+    match (error_task_id, active_task_id) {
+        (Some(err_id), Some(active_id)) => err_id == active_id,
+        _ => true,
+    }
+}
+
+fn take_matching_task_error(
+    slot: &mut Option<BrainErrorDecision>,
+    task_id: Option<&str>,
+) -> Option<BrainErrorDecision> {
+    if slot
+        .as_ref()
+        .is_some_and(|d| d.task_id.is_none() || d.task_id.as_deref() == task_id)
+    {
+        slot.take()
+    } else {
+        None
+    }
 }
 
 pub(crate) fn is_non_terminal_warning_code(code: &str) -> bool {
@@ -842,6 +895,10 @@ pub(crate) fn is_non_terminal_warning_code(code: &str) -> bool {
 }
 
 pub(crate) fn is_non_terminal_error_event(e: &ErrorEvent) -> bool {
+    // Explicit wire `terminal` flag from the brain takes precedence over legacy heuristics.
+    if let Some(terminal) = e.terminal {
+        return !terminal;
+    }
     // Windows has no local on-device speech fallback recognizer, so `audio` errors with
     // `speech_fallback: true` MUST surface as terminal `voice-settings` errors rather than
     // being swallowed silently (1:1 parity with macOS when `config.onDeviceSpeech == nil`).
@@ -859,6 +916,31 @@ pub(crate) fn is_always_terminal_error_code(code: &str) -> bool {
 pub(crate) fn should_abort_task_immediately(code: &str, task_state_known: bool, live_text: bool) -> bool {
     is_always_terminal_error_code(code)
         || (!task_state_known && live_text && matches!(code.trim(), "task" | "live_error"))
+}
+
+pub(crate) fn should_abort_task_event(
+    e: &ErrorEvent,
+    our_task_id: Option<&str>,
+    task_state: Option<&str>,
+    live_text: bool,
+) -> bool {
+    if is_non_terminal_error_event(e) {
+        return false;
+    }
+    let err_tid = e.task_id.as_ref().and_then(wire_task_id_key);
+    if !error_matches_task(err_tid.as_deref(), our_task_id) {
+        return false;
+    }
+    if should_abort_task_immediately(&e.code, task_state.is_some(), live_text) {
+        return true;
+    }
+    if task_state == Some("active") {
+        // Keep pumping while active so trailing TaskUpdated(stopped/failed) and
+        // Label(Paused) frames drain cleanly on the kept-alive socket, and
+        // unrelated auxiliary errors never kill an in-flight task.
+        return false;
+    }
+    task_state.is_none() && e.terminal == Some(true) && !is_non_task_auxiliary_error_code(&e.code)
 }
 
 pub(crate) fn should_suppress_followup_live_error(code: &str, terminal_rejected: bool) -> bool {
@@ -881,6 +963,7 @@ pub(crate) struct BrainErrorDecision {
     pub terminal: bool,
     pub problem_kind: &'static str,
     pub settings_pane: &'static str,
+    pub task_id: Option<String>,
 }
 
 pub(crate) fn problem_routing_for_code(code: &str, provider: &str) -> (&'static str, &'static str) {
@@ -906,11 +989,38 @@ pub(crate) fn problem_routing_for_code(code: &str, provider: &str) -> (&'static 
     }
 }
 
-pub(crate) fn classify_brain_error(code: &str, message: &str, provider: &str, task_active: bool) -> BrainErrorDecision {
-    let norm_code = code.trim();
-    let text = format_brain_error(Some(norm_code), message, provider);
-    let (problem_kind, settings_pane) = problem_routing_for_code(norm_code, provider);
-    let terminal = if is_non_terminal_warning_code(norm_code) {
+pub(crate) fn problem_routing_for_error(
+    code: &str,
+    category: Option<&str>,
+    provider: &str,
+) -> (&'static str, &'static str) {
+    if let Some(cat) = category.map(str::trim).filter(|c| !c.is_empty()) {
+        return match cat {
+            "auth" => {
+                if provider == "raixis" {
+                    ("raixis_signin", "account-settings")
+                } else {
+                    ("generic", "account-settings")
+                }
+            }
+            "credits" | "config" => ("generic", "account-settings"),
+            "permission" => ("needs_target", "privacy-settings"),
+            "voice" => ("generic", "voice-settings"),
+            "network" => ("reconnect", "settings"),
+            "safety" | "task" => ("retry", "settings"),
+            _ => ("generic", "settings"),
+        };
+    }
+    problem_routing_for_code(code, provider)
+}
+
+pub(crate) fn classify_brain_error_event(e: &ErrorEvent, provider: &str, task_active: bool) -> BrainErrorDecision {
+    let norm_code = e.code.trim();
+    let text = format_brain_error_with_category(Some(norm_code), e.category.as_deref(), &e.message, provider);
+    let (problem_kind, settings_pane) = problem_routing_for_error(norm_code, e.category.as_deref(), provider);
+    let terminal = if let Some(explicit) = e.terminal {
+        explicit
+    } else if is_non_terminal_warning_code(norm_code) {
         false
     } else if is_always_terminal_error_code(norm_code) {
         true
@@ -923,7 +1033,21 @@ pub(crate) fn classify_brain_error(code: &str, message: &str, provider: &str, ta
         terminal,
         problem_kind,
         settings_pane,
+        task_id: e.task_id.as_ref().and_then(wire_task_id_key),
     }
+}
+
+pub(crate) fn classify_brain_error(code: &str, message: &str, provider: &str, task_active: bool) -> BrainErrorDecision {
+    let ev = ErrorEvent {
+        code: code.to_string(),
+        message: message.to_string(),
+        speech_fallback: None,
+        audio_end_id: None,
+        terminal: None,
+        task_id: None,
+        category: None,
+    };
+    classify_brain_error_event(&ev, provider, task_active)
 }
 
 fn live_error_event_payload(stream_id: &str, dec: &BrainErrorDecision, terminal: bool) -> Value {
@@ -977,11 +1101,19 @@ fn emit_live_terminal_error(app: &AppHandle, stream_id: &str, code: &str, messag
     let _ = app.emit_to("island", "live", live_error_event_payload(stream_id, &dec, true));
 }
 
-fn take_live_state_terminal_error(
+#[derive(Clone, Copy)]
+struct LiveStateErrorInfo<'a> {
+    message: Option<&'a str>,
+    code: Option<&'a str>,
+    category: Option<&'a str>,
+    provider: &'a str,
+}
+
+fn take_live_state_terminal_error_coded(
     prev_task_active: bool,
     state_task_active: Option<bool>,
     ended: bool,
-    state_error: Option<&str>,
+    state_error: LiveStateErrorInfo<'_>,
     resuming: bool,
     pending_turn_error: &mut Option<BrainErrorDecision>,
     has_emitted_error: bool,
@@ -1001,19 +1133,54 @@ fn take_live_state_terminal_error(
     if has_emitted_error {
         return None;
     }
-    if let Some(err) = state_error.filter(|e| !e.is_empty()) {
-        let formatted = format_brain_error(None, err, "raixis");
-        return Some(classify_brain_error("live_error", &formatted, "raixis", false));
+    if let Some(err) = state_error.message.filter(|e| !e.is_empty()) {
+        let code = state_error.code.unwrap_or("live_error");
+        let ev = ErrorEvent {
+            code: code.to_string(),
+            message: err.to_string(),
+            speech_fallback: None,
+            audio_end_id: None,
+            terminal: Some(true),
+            task_id: None,
+            category: state_error.category.map(String::from),
+        };
+        return Some(classify_brain_error_event(&ev, state_error.provider, false));
     }
     if resuming {
         return Some(classify_brain_error(
             "live_error",
             "任务已结束，请重新开启麦克风。",
-            "raixis",
+            state_error.provider,
             false,
         ));
     }
     None
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn take_live_state_terminal_error(
+    prev_task_active: bool,
+    state_task_active: Option<bool>,
+    ended: bool,
+    state_error: Option<&str>,
+    resuming: bool,
+    pending_turn_error: &mut Option<BrainErrorDecision>,
+    has_emitted_error: bool,
+) -> Option<BrainErrorDecision> {
+    take_live_state_terminal_error_coded(
+        prev_task_active,
+        state_task_active,
+        ended,
+        LiveStateErrorInfo {
+            message: state_error,
+            code: None,
+            category: None,
+            provider: "raixis",
+        },
+        resuming,
+        pending_turn_error,
+        has_emitted_error,
+    )
 }
 
 pub(crate) fn is_non_retryable_live_error(err: &str) -> bool {
@@ -1303,6 +1470,69 @@ impl Drop for LiveIdleReset<'_> {
     }
 }
 
+/// Symmetric 4-flag OS screen/session availability gate (`CAP-LIFE-01`, mirroring
+/// macOS `ClientSession` while separating `display_off` from `system_suspended` so
+/// unattended Windows `PBT_APMRESUMEAUTOMATIC` wakes with the display still off do
+/// not prematurely clear `unavailable`).
+pub(crate) struct ScreenAvailabilityGate {
+    state: Mutex<(bool, bool, bool, bool)>,
+    unavailable: Arc<AtomicBool>,
+}
+
+impl Default for ScreenAvailabilityGate {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new((false, false, false, false)),
+            unavailable: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl ScreenAvailabilityGate {
+    pub(crate) fn apply_event(&self, event: crate::session_lock::SystemAvailabilityEvent) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match event {
+            crate::session_lock::SystemAvailabilityEvent::Unavailable("display_off") => {
+                s.0 = true;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Available("display_on") => {
+                s.0 = false;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Unavailable("system_suspend") => {
+                s.1 = true;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Available("system_resume") => {
+                s.1 = false;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Unavailable("screen_lock") => {
+                s.2 = true;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Available("screen_unlock") => {
+                s.2 = false;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Unavailable("session_disconnect") => {
+                s.3 = true;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Available("session_connect") => {
+                s.3 = false;
+            }
+            _ => {}
+        }
+        let unavailable = s.0 || s.1 || s.2 || s.3;
+        self.unavailable.store(unavailable, Ordering::Release);
+        unavailable
+    }
+
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.unavailable)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_unavailable(&self) -> bool {
+        self.unavailable.load(Ordering::Acquire)
+    }
+}
+
 /// Tauri Managed State hosting the persistent Rust Core WebSocket session.
 pub struct SessionHost {
     official: bool,
@@ -1317,6 +1547,7 @@ pub struct SessionHost {
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
     raixis_profile: Arc<Mutex<Option<RaixisProfile>>>,
+    screen_gate: Arc<ScreenAvailabilityGate>,
 }
 
 impl SessionHost {
@@ -1330,6 +1561,7 @@ impl SessionHost {
         let voice_player = Arc::new(NativeVoicePlayer::new());
         let voice_enabled = Arc::new(AtomicBool::new(false));
         let raixis_profile = Arc::new(Mutex::new(None));
+        let screen_gate = Arc::new(ScreenAvailabilityGate::default());
 
         let (tx, rx) = mpsc::channel::<HostCmd>();
         let shutdown_w = Arc::clone(&shutdown_flag);
@@ -1379,7 +1611,16 @@ impl SessionHost {
             voice_player,
             voice_enabled,
             raixis_profile,
+            screen_gate,
         }
+    }
+
+    pub(crate) fn apply_system_availability(&self, event: crate::session_lock::SystemAvailabilityEvent) -> bool {
+        self.screen_gate.apply_event(event)
+    }
+
+    pub(crate) fn screen_unavailable_flag(&self) -> Arc<AtomicBool> {
+        self.screen_gate.flag()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -1737,6 +1978,7 @@ struct IdleTurnTracker {
     saw_activity: bool,
     busy_seen: bool,
     task_active: bool,
+    active_task_id: Option<String>,
 }
 
 impl IdleTurnTracker {
@@ -1747,6 +1989,7 @@ impl IdleTurnTracker {
             saw_activity: false,
             busy_seen: false,
             task_active: false,
+            active_task_id: None,
         }
     }
 
@@ -1761,6 +2004,7 @@ impl IdleTurnTracker {
         self.saw_activity = false;
         self.busy_seen = false;
         self.task_active = false;
+        self.active_task_id = None;
     }
 
     /// Update state from one incoming `BrainEvent`. Returns `true` when the turn is complete.
@@ -1768,15 +2012,20 @@ impl IdleTurnTracker {
         match event {
             BrainEvent::TaskUpdated(t) => {
                 self.note_activity(now);
+                let tid = json_task_id_key(&t.task_id);
                 match t.state.as_str() {
                     "active" => {
                         self.task_active = true;
+                        self.active_task_id = tid;
                         self.busy_seen = true;
                         false
                     }
                     "done" | "stopped" | "failed" => {
-                        self.task_active = false;
-                        !self.busy_seen
+                        if self.active_task_id.is_none() || self.active_task_id == tid {
+                            self.task_active = false;
+                            self.active_task_id = None;
+                        }
+                        !self.busy_seen && !self.task_active
                     }
                     _ => false,
                 }
@@ -1792,6 +2041,10 @@ impl IdleTurnTracker {
             }
             BrainEvent::Error(e) => {
                 self.note_activity(now);
+                let err_tid = e.task_id.as_ref().and_then(wire_task_id_key);
+                if !error_matches_task(err_tid.as_deref(), self.active_task_id.as_deref()) {
+                    return false;
+                }
                 if is_non_terminal_error_event(e) {
                     false
                 } else if is_always_terminal_error_code(&e.code) {
@@ -2149,27 +2402,38 @@ fn execute_idle_ui_turn(
                         None,
                     );
                 }
-                BrainEvent::TaskUpdated(t) => match t.state.as_str() {
-                    "active" | "done" => {
-                        pending_idle_error = None;
-                    }
-                    "stopped" | "failed" => {
-                        if let Some(dec) = pending_idle_error.take() {
-                            let _ = app.emit("progress", progress_error_event_payload(true, None, &dec, true));
+                BrainEvent::TaskUpdated(t) => {
+                    let tid = json_task_id_key(&t.task_id);
+                    match t.state.as_str() {
+                        "active" => {
+                            pending_idle_error = None;
                         }
+                        "done" => {
+                            let _ = take_matching_task_error(&mut pending_idle_error, tid.as_deref());
+                        }
+                        "stopped" | "failed" => {
+                            if let Some(dec) = take_matching_task_error(&mut pending_idle_error, tid.as_deref()) {
+                                let _ = app.emit("progress", progress_error_event_payload(true, None, &dec, true));
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 BrainEvent::Error(e) => {
-                    let dec = classify_brain_error(&e.code, &e.message, &provider_name, tracker.task_active);
-                    if is_non_terminal_error_event(e) {
-                        crate::log_bridge_note("INFO", "idle_ui_non_terminal_error", Some(&dec.code), None, None);
-                    } else if dec.terminal {
-                        pending_idle_error = None;
-                        let _ = app.emit("progress", progress_error_event_payload(true, None, &dec, true));
+                    let err_tid = e.task_id.as_ref().and_then(wire_task_id_key);
+                    if !error_matches_task(err_tid.as_deref(), tracker.active_task_id.as_deref()) {
+                        crate::log_bridge_note("INFO", "idle_ui_ignored_other_task_error", Some(&e.code), None, None);
                     } else {
-                        crate::log_bridge_note("INFO", "idle_ui_buffered_task_error", Some(&dec.code), None, None);
-                        pending_idle_error = Some(dec);
+                        let dec = classify_brain_error_event(e, &provider_name, tracker.task_active);
+                        if is_non_terminal_error_event(e) {
+                            crate::log_bridge_note("INFO", "idle_ui_non_terminal_error", Some(&dec.code), None, None);
+                        } else if dec.terminal {
+                            pending_idle_error = None;
+                            let _ = app.emit("progress", progress_error_event_payload(true, None, &dec, true));
+                        } else {
+                            crate::log_bridge_note("INFO", "idle_ui_buffered_task_error", Some(&dec.code), None, None);
+                            pending_idle_error = Some(dec);
+                        }
                     }
                 }
                 BrainEvent::Label(l) => {
@@ -3116,8 +3380,7 @@ impl TaskTrace {
     fn record_command_result(&mut self, res: &CommandResult) {
         let via = res
             .observed
-            .as_ref()
-            .and_then(|v| v.get("via"))
+            .get("via")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3430,6 +3693,7 @@ fn ensure_connected_session_coded<'a>(
 
         let mut client = Client::new(cfg, transport, backends);
         client.final_gate().bind_run(run.input.token.clone());
+        client.bind_screen_unavailable(app.state::<SessionHost>().screen_unavailable_flag());
         client.set_voice_output(Box::new(SharedVoiceOutput::new(
             Arc::clone(voice_player),
             Arc::clone(voice_enabled),
@@ -3960,22 +4224,28 @@ fn execute_task(
                     }
                 }
                 BrainEvent::Error(e) => {
-                    if is_auth_or_billing_error(&e.message)
-                        || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
+                    let err_tid = e.task_id.as_ref().and_then(wire_task_id_key);
+                    let our_id_key = our_task_id.as_ref().and_then(json_task_id_key);
+                    if !error_matches_task(err_tid.as_deref(), our_id_key.as_deref()) {
+                        crate::log_bridge_note("INFO", "task_ignored_other_task_error", Some(&e.code), None, None);
+                    } else if is_non_terminal_error_event(e) {
+                        crate::log_bridge_note("INFO", "task_non_terminal_error", Some(&e.code), None, None);
+                    } else if task_state.as_deref() == Some("active")
+                        && err_tid.is_none()
+                        && is_non_task_auxiliary_error_code(&e.code)
                     {
-                        mark_raixis_profile_stale(raixis_profile);
-                    }
-                    let dec = classify_brain_error(
-                        &e.code,
-                        &e.message,
-                        &service.provider,
-                        task_state.as_deref() == Some("active"),
-                    );
-                    if is_non_terminal_error_event(e) {
-                        crate::log_bridge_note("INFO", "task_non_terminal_error", Some(&dec.code), None, None);
+                        crate::log_bridge_note("INFO", "task_ignored_auxiliary_error", Some(&e.code), None, None);
                     } else {
+                        if matches!(e.category.as_deref(), Some("auth" | "credits"))
+                            || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
+                            || (e.category.is_none() && is_auth_or_billing_error(&e.message))
+                        {
+                            mark_raixis_profile_stale(raixis_profile);
+                        }
+                        let dec =
+                            classify_brain_error_event(e, &service.provider, task_state.as_deref() == Some("active"));
                         last_error = Some(dec.clone());
-                        if should_abort_task_immediately(&e.code, task_state.is_some(), live_text) {
+                        if should_abort_task_event(e, our_id_key.as_deref(), task_state.as_deref(), live_text) {
                             let _ = app.emit(
                                 "progress",
                                 progress_error_event_payload(false, Some(&req["journalId"]), &dec, true),
@@ -4358,6 +4628,7 @@ fn execute_live(
     let mut last_sample = started;
     let mut action_armed_at: Option<Instant> = None;
     let mut task_active = false;
+    let mut active_task_id: Option<String> = None;
     let mut busy_label = false;
     let mut turn_starting_until: Option<Instant> = None;
     let mut last_answers: Vec<String> = Vec::new();
@@ -4777,6 +5048,7 @@ fn execute_live(
                             if let Some(active) = st.task_active {
                                 task_active = active;
                                 if !active {
+                                    active_task_id = None;
                                     busy_label = false;
                                 }
                             }
@@ -4820,13 +5092,29 @@ fn execute_live(
                                         json!({"stream": stream_id, "kind": "state", "on": false}),
                                     );
                                     if let Some(err) = st.error.as_deref().filter(|e| !e.is_empty()) {
-                                        if is_non_retryable_live_error(err) {
+                                        if matches!(
+                                            st.error_category.as_deref(),
+                                            Some("auth" | "credits" | "config" | "safety" | "permission" | "voice")
+                                        ) || st.error_code.as_deref().is_some_and(is_terminal_live_rejection_code)
+                                            || (st.error_category.is_none() && is_non_retryable_live_error(err))
+                                        {
                                             terminal_rejected = true;
                                         }
-                                        if is_auth_or_billing_error(err) {
+                                        if matches!(st.error_category.as_deref(), Some("auth" | "credits"))
+                                            || matches!(
+                                                st.error_code.as_deref(),
+                                                Some("insufficient_credits" | "auth_expired")
+                                            )
+                                            || (st.error_category.is_none() && is_auth_or_billing_error(err))
+                                        {
                                             mark_raixis_profile_stale(raixis_profile);
                                         }
-                                        end_error = Some(format_brain_error(None, err, "raixis"));
+                                        end_error = Some(format_brain_error_with_category(
+                                            st.error_code.as_deref(),
+                                            st.error_category.as_deref(),
+                                            err,
+                                            &service.provider,
+                                        ));
                                     } else if resuming {
                                         // The kept job retired before the resume reached the server.
                                         // Do not reuse a socket that may already have a new live.start.
@@ -4834,14 +5122,20 @@ fn execute_live(
                                     } else {
                                         ended_muted = muted;
                                     }
+                                    active_task_id = None;
                                     broke_live = true;
                                 }
                             }
-                            if let Some(dec) = take_live_state_terminal_error(
+                            if let Some(dec) = take_live_state_terminal_error_coded(
                                 prev_task_active,
                                 st.task_active,
                                 ended,
-                                st.error.as_deref(),
+                                LiveStateErrorInfo {
+                                    message: st.error.as_deref(),
+                                    code: st.error_code.as_deref(),
+                                    category: st.error_category.as_deref(),
+                                    provider: &service.provider,
+                                },
                                 resuming_ended,
                                 &mut pending_turn_error,
                                 last_live_emitted_error.is_some(),
@@ -4856,7 +5150,6 @@ fn execute_live(
                             let now = Instant::now();
                             if let Some(card) = &pending_confirm
                                 && now < card.deadline
-                                && (!card.wire_id.starts_with("local-") || session.client.review_active(&card.wire_id))
                                 && bridge.active.load(Ordering::Acquire)
                                 && let Some(approved) = spoken_decision(tr, &card.wire_id, &card.summary, |seq, ok| {
                                     bridge.take_decision_audio(seq, ok)
@@ -4968,16 +5261,28 @@ fn execute_live(
                             if let Some(stage) = crate::funnel::Stage::user_task(&t.state, t.origin.as_deref()) {
                                 report(stage);
                             }
-                            if t.state == "active" || t.state == "done" {
+                            let tid = json_task_id_key(&t.task_id);
+                            if t.state == "active" {
+                                active_task_id = tid.clone();
                                 pending_turn_error = None;
                                 last_live_emitted_error = None;
-                            } else if matches!(t.state.as_str(), "failed" | "stopped")
-                                && let Some(dec) = pending_turn_error.take()
-                            {
-                                if should_suppress_followup_live_error(&dec.code, terminal_rejected) {
-                                    last_live_emitted_error = Some(dec.clone());
+                            } else if t.state == "done" {
+                                if active_task_id == tid {
+                                    active_task_id = None;
                                 }
-                                let _ = app.emit_to("island", "live", live_error_event_payload(&stream_id, &dec, true));
+                                let _ = take_matching_task_error(&mut pending_turn_error, tid.as_deref());
+                                last_live_emitted_error = None;
+                            } else if matches!(t.state.as_str(), "failed" | "stopped") {
+                                if active_task_id == tid {
+                                    active_task_id = None;
+                                }
+                                if let Some(dec) = take_matching_task_error(&mut pending_turn_error, tid.as_deref()) {
+                                    if should_suppress_followup_live_error(&dec.code, terminal_rejected) {
+                                        last_live_emitted_error = Some(dec.clone());
+                                    }
+                                    let _ =
+                                        app.emit_to("island", "live", live_error_event_payload(&stream_id, &dec, true));
+                                }
                             }
                             let fallback_res = if !turn_answers.is_empty() {
                                 turn_answers.join("\n")
@@ -5036,7 +5341,7 @@ fn execute_live(
                                 turn_trace = TaskTrace::default();
                                 turn_answers.clear();
                                 turn_error = None;
-                                pending_turn_error = None;
+                                let _ = take_matching_task_error(&mut pending_turn_error, tid.as_deref());
                             }
                             task_active = t.state == "active";
                             if !task_active {
@@ -5150,32 +5455,54 @@ fn execute_live(
                             }
                         }
                         BrainEvent::Error(e) => {
-                            if is_terminal_live_rejection_code(&e.code) || is_non_retryable_live_error(&e.message) {
-                                terminal_rejected = true;
-                            }
-                            if is_auth_or_billing_error(&e.message)
-                                || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
-                            {
-                                mark_raixis_profile_stale(raixis_profile);
-                            }
-                            let dec = classify_brain_error(&e.code, &e.message, &service.provider, task_active);
-                            if is_non_terminal_error_event(e) {
-                                crate::log_bridge_note("INFO", "live_non_terminal_error", Some(&dec.code), None, None);
-                            } else if !dec.terminal {
-                                // Task is still active; buffer until TaskUpdated confirms stopped/failed.
-                                turn_error = Some(dec.text.clone());
-                                pending_turn_error = Some(dec);
-                                crate::log_bridge_note("INFO", "live_buffered_task_error", Some(&e.code), None, None);
+                            let err_tid = e.task_id.as_ref().and_then(wire_task_id_key);
+                            if !error_matches_task(err_tid.as_deref(), active_task_id.as_deref()) {
+                                crate::log_bridge_note(
+                                    "INFO",
+                                    "live_ignored_other_task_error",
+                                    Some(&e.code),
+                                    None,
+                                    None,
+                                );
+                            } else if is_non_terminal_error_event(e) {
+                                crate::log_bridge_note("INFO", "live_non_terminal_error", Some(&e.code), None, None);
                             } else {
-                                if !task_active {
-                                    busy_label = false;
+                                if is_terminal_live_rejection_code(&e.code)
+                                    || matches!(e.category.as_deref(), Some("auth" | "credits" | "config" | "safety"))
+                                    || (e.category.is_none() && is_non_retryable_live_error(&e.message))
+                                {
+                                    terminal_rejected = true;
                                 }
-                                turn_error = Some(dec.text.clone());
-                                pending_turn_error = None;
-                                if should_suppress_followup_live_error(&dec.code, terminal_rejected) {
-                                    last_live_emitted_error = Some(dec.clone());
+                                if matches!(e.category.as_deref(), Some("auth" | "credits"))
+                                    || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
+                                    || (e.category.is_none() && is_auth_or_billing_error(&e.message))
+                                {
+                                    mark_raixis_profile_stale(raixis_profile);
                                 }
-                                let _ = app.emit_to("island", "live", live_error_event_payload(&stream_id, &dec, true));
+                                let dec = classify_brain_error_event(e, &service.provider, task_active);
+                                if !dec.terminal {
+                                    // Task is still active; buffer until TaskUpdated confirms stopped/failed.
+                                    turn_error = Some(dec.text.clone());
+                                    pending_turn_error = Some(dec);
+                                    crate::log_bridge_note(
+                                        "INFO",
+                                        "live_buffered_task_error",
+                                        Some(&e.code),
+                                        None,
+                                        None,
+                                    );
+                                } else {
+                                    if !task_active {
+                                        busy_label = false;
+                                    }
+                                    turn_error = Some(dec.text.clone());
+                                    pending_turn_error = None;
+                                    if should_suppress_followup_live_error(&dec.code, terminal_rejected) {
+                                        last_live_emitted_error = Some(dec.clone());
+                                    }
+                                    let _ =
+                                        app.emit_to("island", "live", live_error_event_payload(&stream_id, &dec, true));
+                                }
                             }
                         }
                         _ => {}
@@ -5267,6 +5594,7 @@ fn execute_live(
                 );
             }
             task_active = false;
+            active_task_id = None;
             busy_label = false;
             turn_starting_until = None;
             turn_started_at = None;
@@ -5636,12 +5964,13 @@ fn resolve_service_coded(req: &Value, official: bool) -> Result<ResolvedService,
 }
 
 fn resolve_oss_service(provider: &str, req: &Value, service_home: &Path) -> Result<ResolvedService, String> {
-    let base_url = req["baseUrl"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(validate_base_url)
-        .transpose()?;
+    let raw_base_url = req["baseUrl"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw_url) = raw_base_url {
+        // Verify DPAPI-HMAC seal against the exact trimmed Settings value BEFORE
+        // `validate_base_url` strips trailing slashes so legitimate `.../v1/` URLs pass.
+        crate::endpoint_integrity::verify_runtime_base_url(service_home, provider, raw_url)?;
+    }
+    let base_url = raw_base_url.map(validate_base_url).transpose()?;
 
     if provider == "ollama" {
         let raw_model = req["model"]
@@ -5786,7 +6115,12 @@ fn transcribe_recording(
                     return Ok(json!({"text": t.text}));
                 }
                 BrainEvent::Error(e) => {
-                    let msg = format_brain_error(Some(e.code.as_str()), &e.message, &session.provider);
+                    let msg = format_brain_error_with_category(
+                        Some(e.code.as_str()),
+                        e.category.as_deref(),
+                        &e.message,
+                        &session.provider,
+                    );
                     return Err(msg);
                 }
                 _ => {}
@@ -6503,8 +6837,8 @@ fn begin_island_confirm(
         return; // A duplicate cannot extend the original deadline.
     }
     fail_closed_confirm(app, client, pending, trace.as_deref_mut());
-    let local = request.confirm_id.starts_with("local-");
-    if local && !client.review_active(&request.confirm_id) {
+    // Retired legacy `local-` confirmation cards always fail closed immediately.
+    if request.confirm_id.starts_with("local-") {
         if let Some(tr) = trace {
             tr.push_approval(&request.summary, false);
         }
@@ -6549,13 +6883,6 @@ fn begin_island_confirm(
         .unwrap_or_default()
         .as_millis()
         + remaining;
-    if local
-        && shown
-        && let Some(window) = app.get_webview_window("island")
-        && let Ok(hwnd) = window.hwnd()
-    {
-        freefall_windows::win::monitor::set_confirm_window(hwnd.0 as isize);
-    }
     if !shown
         || remaining == 0
         || request.summary.trim().is_empty()
@@ -6572,7 +6899,6 @@ fn begin_island_confirm(
             )
             .is_err()
     {
-        freefall_windows::win::monitor::set_confirm_window(0);
         if let Some(tr) = trace {
             tr.push_approval(&card.summary, false);
         }
@@ -6598,10 +6924,7 @@ fn poll_confirmation(
     let visible = app
         .get_webview_window("island")
         .is_some_and(|w| crate::island::is_hwnd_visible(&w));
-    let cancelled = !visible
-        || (card.wire_id.starts_with("local-") && !client.review_active(&card.wire_id))
-        || client.stopped()
-        || client.final_gate().last_interrupt_ts() > card.interrupt_ts;
+    let cancelled = !visible || client.stopped() || client.final_gate().last_interrupt_ts() > card.interrupt_ts;
     let answer = decision.as_ref().map(|(id, ok)| (id.as_str(), *ok));
     let now = Instant::now();
     if let Some((card, approved)) = Card::decide(pending, answer, now, cancelled) {
@@ -6615,7 +6938,6 @@ fn poll_confirmation(
 }
 
 fn dismiss_card(app: &AppHandle, card: &Card, expired: bool, approved: bool) {
-    freefall_windows::win::monitor::set_confirm_window(0);
     let _ = app.emit_to(
         "island",
         "confirm_dismiss",
@@ -6871,21 +7193,53 @@ fn auth_problem_for_provider(provider: &str) -> String {
 }
 
 /// Pass Brain error copy through cleanly with secret redaction and length bounding
-/// (zero client-side substring rewriting). Only formats from structured `code` when
-/// the Brain message is empty or equals the bare error code.
-fn format_brain_error(code: Option<&str>, message: &str, provider: &str) -> String {
+/// (zero client-side substring rewriting). Only formats from structured `code`/`category`
+/// when the Brain message is empty or equals the bare error code.
+fn format_brain_error_with_category(
+    code: Option<&str>,
+    category: Option<&str>,
+    message: &str,
+    provider: &str,
+) -> String {
     let trimmed = message.trim();
     let norm_code = code.map(str::trim).filter(|c| !c.is_empty());
+    let norm_cat = category.map(str::trim).filter(|c| !c.is_empty());
     let is_empty_or_bare_code = trimmed.is_empty() || norm_code.is_some_and(|c| trimmed.eq_ignore_ascii_case(c));
     if is_empty_or_bare_code {
         return match norm_code {
-            Some("auth_expired") => auth_problem_for_provider(provider),
+            Some("auth_expired" | "unauthorized" | "raixis_signin") => auth_problem_for_provider(provider),
+            Some("forbidden") => {
+                if provider == "raixis" {
+                    "当前锐识账号暂无该服务权限，请核对账号开通状态。".into()
+                } else {
+                    "当前 API Key 无权访问所选模型，请检查模型权限。".into()
+                }
+            }
             Some("insufficient_credits") => "请检查账号积分或余额。".into(),
             Some("missing_key") => "模型密钥未配置，请在「模型与语音」核对 API Key。".into(),
-            Some("capture_start") => "屏幕采集已停止，请检查共享范围与系统权限。".into(),
-            Some("accessibility") => "缺少辅助功能权限，请检查系统权限设置。".into(),
-            Some("audio" | "audio_busy" | "audio_empty") => "未识别到语音，请检查麦克风后重试。".into(),
-            _ => "模型请求未完成，请检查网络和服务状态。".into(),
+            Some("invalid_model") => "所选模型不可用或参数无效，请在「模型与语音」核对模型配置。".into(),
+            Some("content_filter" | "data_inspection_failed") => "当前画面或内容未通过安全审核，请调整后重试。".into(),
+            Some("rate_limited") => "请求过于频繁，请稍后重试。".into(),
+            Some("capture_start" | "screen_unavailable" | "needs_target" | "no_target") => {
+                "屏幕采集已停止，请检查共享范围与系统权限。".into()
+            }
+            Some("accessibility" | "permission") => "缺少辅助功能权限，请检查系统权限设置。".into(),
+            Some("audio" | "audio_busy" | "audio_empty" | "voice_task" | "voice_local") => {
+                "未识别到语音，请检查麦克风后重试。".into()
+            }
+            Some("live_error" | "live_connect_failed" | "realtime_timeout" | "timeout") => {
+                "实时语音连接中断或超时，请稍后重试。".into()
+            }
+            _ => match norm_cat {
+                Some("auth") => auth_problem_for_provider(provider),
+                Some("credits") => "请检查账号积分或余额。".into(),
+                Some("config") => "模型或密钥配置无效，请在「模型与语音」核对设置。".into(),
+                Some("permission") => "缺少系统权限或共享范围不可用，请检查权限设置。".into(),
+                Some("voice") => "语音服务暂时不可用，请检查麦克风设置后重试。".into(),
+                Some("safety") => "当前内容未通过安全审核，请调整后重试。".into(),
+                Some("network") => "网络连接中断或服务暂不可用，请稍后重试。".into(),
+                _ => "模型请求未完成，请检查网络和服务状态。".into(),
+            },
         };
     }
     let scrubbed = redact_problem_secrets(trimmed);
@@ -6897,6 +7251,11 @@ fn format_brain_error(code: Option<&str>, message: &str, provider: &str) -> Stri
         out.push('…');
         out
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn format_brain_error(code: Option<&str>, message: &str, provider: &str) -> String {
+    format_brain_error_with_category(code, None, message, provider)
 }
 
 #[cfg(test)]
@@ -7043,6 +7402,7 @@ mod tests {
             voice_player: Arc::new(NativeVoicePlayer::new()),
             voice_enabled: Default::default(),
             raixis_profile: Default::default(),
+            screen_gate: Default::default(),
         };
         let mut samples = Vec::new();
         thread::scope(|scope| {
@@ -7113,7 +7473,8 @@ mod tests {
         );
         assert!(Card::decide(&mut second, decision, later, next.input.token.stopped()).is_none());
         assert!(second.is_some());
-        assert!(next.check().is_ok());
+        assert!(old.input.token.stopped());
+        assert!(next.input.token.check().is_ok());
     }
 
     #[test]
@@ -7450,15 +7811,35 @@ mod tests {
         assert!(resolved.keys.is_empty());
 
         let temp = std::env::temp_dir().join(format!("stardive-sh-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
         let _ = fs::create_dir_all(&temp);
+        // Unsealed custom baseUrl must fail closed before Settings sealing (`CAP-SEC-02`).
+        assert!(
+            resolve_oss_service(
+                "ollama",
+                &json!({"model": "qwen3-vl:4b-instruct", "baseUrl": "http://127.0.0.1:11434/v1"}),
+                &temp,
+            )
+            .is_err()
+        );
+        crate::endpoint_integrity::seal_from_settings(&temp, &json!({"ollama": "http://127.0.0.1:11434/v1/"})).unwrap();
         let ollama = resolve_oss_service(
             "ollama",
-            &json!({"model": "qwen3-vl:4b-instruct", "baseUrl": "http://127.0.0.1:11434/v1"}),
+            &json!({"model": "qwen3-vl:4b-instruct", "baseUrl": "http://127.0.0.1:11434/v1/"}),
             &temp,
         )
         .unwrap();
         assert_eq!(ollama.spec, "ollama:qwen3-vl:4b-instruct");
         assert_eq!(ollama.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
+        // Tampered baseUrl that differs from the sealed value must fail closed.
+        assert!(
+            resolve_oss_service(
+                "ollama",
+                &json!({"model": "qwen3-vl:4b-instruct", "baseUrl": "http://127.0.0.1:19999/v1"}),
+                &temp,
+            )
+            .is_err()
+        );
         let Err(chatgpt_err) = resolve_oss_service("chatgpt", &json!({}), &temp) else {
             panic!("Windows unexpectedly accepted ChatGPT");
         };
@@ -7493,6 +7874,36 @@ mod tests {
         assert!(validate_base_url("http://example.com/v1").is_err());
         assert!(validate_base_url("https://example.com/v1").is_ok());
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn screen_availability_gate_tracks_four_independent_os_conditions() {
+        use crate::session_lock::SystemAvailabilityEvent::{Available, Unavailable};
+
+        let gate = ScreenAvailabilityGate::default();
+        assert!(!gate.is_unavailable());
+        assert!(gate.apply_event(Unavailable("display_off")));
+        assert!(gate.apply_event(Unavailable("screen_lock")));
+        // Display wakes while screen is still locked -> gate stays unavailable!
+        assert!(gate.apply_event(Available("display_on")));
+        assert!(gate.is_unavailable());
+        // Unlocking clears the last active bit -> screen becomes available.
+        assert!(!gate.apply_event(Available("screen_unlock")));
+        assert!(!gate.is_unavailable());
+        // Unattended Modern Standby wake (`system_resume`) while display is still OFF
+        // must keep `unavailable == true` until `display_on` fires!
+        assert!(gate.apply_event(Unavailable("display_off")));
+        assert!(gate.apply_event(Unavailable("system_suspend")));
+        assert!(gate.apply_event(Available("system_resume")));
+        assert!(gate.is_unavailable());
+        assert!(!gate.apply_event(Available("display_on")));
+        assert!(!gate.is_unavailable());
+        // Session disconnect + system suspend require both to clear.
+        assert!(gate.apply_event(Unavailable("session_disconnect")));
+        assert!(gate.apply_event(Unavailable("system_suspend")));
+        assert!(gate.apply_event(Available("system_resume")));
+        assert!(!gate.apply_event(Available("session_connect")));
+        assert!(!gate.is_unavailable());
     }
 
     #[test]
@@ -7835,6 +8246,9 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             message: "retryable step failure".into(),
             speech_fallback: None,
             audio_end_id: None,
+            terminal: None,
+            task_id: None,
+            category: None,
         };
         assert!(is_non_terminal_error_event(&step_warn));
         assert!(!warn_tracker.on_event(&BrainEvent::Error(step_warn), t0 + Duration::from_millis(50)));
@@ -7846,6 +8260,9 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             message: "voice fallback".into(),
             speech_fallback: Some(true),
             audio_end_id: None,
+            terminal: None,
+            task_id: None,
+            category: None,
         };
         assert!(!is_non_terminal_error_event(&speech_fb));
         let fb_dec = classify_brain_error(&speech_fb.code, &speech_fb.message, "raixis", false);
@@ -7858,8 +8275,39 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             message: "session expired".into(),
             speech_fallback: None,
             audio_end_id: None,
+            terminal: None,
+            task_id: None,
+            category: None,
         });
         assert!(warn_tracker.on_event(&auth_err, t0 + Duration::from_millis(60)));
+
+        // While a task is active, an explicit terminal task error does NOT prematurely exit
+        // IdleTurnTracker before TaskUpdated(stopped) + Label(Listening) drain on the reused socket,
+        // and mismatched task_id errors are ignored completely.
+        let mut active_tracker = IdleTurnTracker::new(t0);
+        assert!(!active_tracker.on_event(&active, t0 + Duration::from_millis(10)));
+        let other_task_err = BrainEvent::Error(ErrorEvent {
+            code: "auth_expired".into(),
+            message: "stale".into(),
+            speech_fallback: None,
+            audio_end_id: None,
+            terminal: Some(true),
+            task_id: Some(freefall_client_core::protocol::brain::TaskId::Int(99)),
+            category: Some("auth".into()),
+        });
+        assert!(!active_tracker.on_event(&other_task_err, t0 + Duration::from_millis(20)));
+        let active_task_err = BrainEvent::Error(ErrorEvent {
+            code: "task".into(),
+            message: "stopped".into(),
+            speech_fallback: None,
+            audio_end_id: None,
+            terminal: Some(true),
+            task_id: Some(freefall_client_core::protocol::brain::TaskId::Int(1)),
+            category: Some("task".into()),
+        });
+        assert!(!active_tracker.on_event(&active_task_err, t0 + Duration::from_millis(30)));
+        assert!(!active_tracker.on_event(&failed, t0 + Duration::from_millis(40)));
+        assert!(active_tracker.on_event(&listening, t0 + Duration::from_millis(50)));
     }
 
     #[test]
@@ -8102,6 +8550,162 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert_eq!(fallback_live.code, "live_error");
         assert_eq!(fallback_live.problem_kind, "reconnect");
 
+        // Structured LiveState error_code + error_category route to account-settings without parsing prose,
+        // respecting the active provider (BYOK qwen must NOT emit raixis_signin).
+        let coded_live = take_live_state_terminal_error_coded(
+            false,
+            None,
+            true,
+            LiveStateErrorInfo {
+                message: Some("live session closed"),
+                code: Some("insufficient_credits"),
+                category: Some("credits"),
+                provider: "raixis",
+            },
+            false,
+            &mut none_p,
+            false,
+        )
+        .expect("expected coded live terminal error");
+        assert_eq!(coded_live.code, "insufficient_credits");
+        assert_eq!(coded_live.settings_pane, "account-settings");
+        assert_eq!(coded_live.text, "live session closed");
+
+        let byok_auth = take_live_state_terminal_error_coded(
+            false,
+            None,
+            true,
+            LiveStateErrorInfo {
+                message: Some("forbidden"),
+                code: Some("forbidden"),
+                category: Some("auth"),
+                provider: "qwen",
+            },
+            false,
+            &mut none_p,
+            false,
+        )
+        .expect("expected BYOK auth live terminal error");
+        assert_eq!(byok_auth.problem_kind, "generic");
+        assert_eq!(byok_auth.settings_pane, "account-settings");
+        assert!(byok_auth.text.contains("API Key"));
+
+        // Task event abort scoping: auxiliary errors and other-task errors never kill active tasks,
+        // and active tasks drain TaskUpdated(stopped)/Label(Paused) on task-scoped terminal errors.
+        let aux_bad_event = ErrorEvent {
+            code: "bad_event".into(),
+            message: "ignored".into(),
+            speech_fallback: None,
+            audio_end_id: None,
+            terminal: Some(true),
+            task_id: None,
+            category: Some("task".into()),
+        };
+        assert!(!should_abort_task_event(
+            &aux_bad_event,
+            Some("7"),
+            Some("active"),
+            false
+        ));
+        assert!(!should_abort_task_event(&aux_bad_event, None, None, false));
+        let other_task_auth = ErrorEvent {
+            code: "auth_expired".into(),
+            message: "stale".into(),
+            speech_fallback: None,
+            audio_end_id: None,
+            terminal: Some(true),
+            task_id: Some(freefall_client_core::protocol::brain::TaskId::Str("6".into())),
+            category: Some("auth".into()),
+        };
+        assert!(!should_abort_task_event(
+            &other_task_auth,
+            Some("7"),
+            Some("active"),
+            false
+        ));
+        let our_task_err = ErrorEvent {
+            code: "task".into(),
+            message: "failed".into(),
+            speech_fallback: None,
+            audio_end_id: None,
+            terminal: Some(true),
+            task_id: Some(freefall_client_core::protocol::brain::TaskId::Int(7)),
+            category: Some("task".into()),
+        };
+        assert!(!should_abort_task_event(
+            &our_task_err,
+            Some("7"),
+            Some("active"),
+            false
+        ));
+        assert!(should_abort_task_event(&our_task_err, None, None, false));
+        assert!(is_terminal_live_rejection_code("rate_limited"));
+        assert!(is_terminal_live_rejection_code("invalid_model"));
+        assert!(is_terminal_live_rejection_code("content_filter"));
+        assert_eq!(
+            format_brain_error_with_category(Some("unknown_code"), Some("config"), "", "qwen"),
+            "模型或密钥配置无效，请在「模型与语音」核对设置。"
+        );
+        // Mismatched TaskUpdated(done/stopped) must preserve another active task's buffered error.
+        let mut buffered_for_7 = Some(classify_brain_error_event(&our_task_err, "raixis", true));
+        assert!(take_matching_task_error(&mut buffered_for_7, Some("6")).is_none());
+        assert!(buffered_for_7.is_some());
+        assert_eq!(
+            take_matching_task_error(&mut buffered_for_7, Some("7")).and_then(|d| d.task_id),
+            Some("7".to_string())
+        );
+        assert!(buffered_for_7.is_none());
+
+        // Verify ALL shared error_feedback_cases.json contract cases against Windows classification.
+        let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../protocol/client-contract/error_feedback_cases.json");
+        let fixture: Value = serde_json::from_str(
+            &std::fs::read_to_string(&fixture_path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", fixture_path.display())),
+        )
+        .unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() >= 12);
+        for c in cases {
+            let cid = c["id"].as_str().unwrap();
+            let ev: ErrorEvent = serde_json::from_value(c["event"].clone())
+                .unwrap_or_else(|e| panic!("{cid}: failed decoding ErrorEvent: {e}"));
+            let task_active = c["task_active"].as_bool().unwrap();
+            let followup = c["followup_task_state"].as_str();
+            let expect_show = c["expect_show"].as_bool().unwrap();
+            let expect_buffer = c["expect_buffer"].as_bool().unwrap();
+            let expect_pane_class = c["expect_pane_class"].as_str().unwrap();
+            let expect_passthrough = c["expect_passthrough_message"].as_bool().unwrap();
+
+            let non_term = is_non_terminal_error_event(&ev);
+            let dec = classify_brain_error_event(&ev, "raixis", task_active);
+            let buffered = !non_term && !dec.terminal;
+            assert_eq!(buffered, expect_buffer, "{cid}: buffered mismatch");
+            let effective_show = if non_term {
+                false
+            } else if buffered {
+                matches!(followup, Some("stopped" | "failed"))
+            } else {
+                dec.terminal
+            };
+            assert_eq!(effective_show, expect_show, "{cid}: effective_show mismatch");
+            let actual_pane_class = match dec.settings_pane {
+                "account-settings" => "account",
+                "privacy-settings" => "privacy",
+                "voice-settings" => "voice",
+                _ => "general",
+            };
+            assert_eq!(actual_pane_class, expect_pane_class, "{cid}: pane class mismatch");
+            if expect_passthrough {
+                assert_eq!(dec.text, ev.message.trim(), "{cid}: must pass through verbatim");
+            } else {
+                assert!(
+                    !dec.text.is_empty() && dec.text != ev.code,
+                    "{cid}: bare-code fallback must not leak raw code"
+                );
+            }
+        }
+
         // Round 2 Finding 1: non-session-ending turn errors (e.g. "task") must never suppress
         // subsequent fatal Live capture/disconnect errors.
         assert!(!should_suppress_followup_live_error("task", false));
@@ -8133,7 +8737,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert_eq!(trace.step_records.len(), 1);
         assert_eq!(trace.step_records[0].status, "failed");
         assert!(!trace.step_records[0].ok);
-        assert_eq!(trace.step_records[0].error.as_deref(), Some("input"));
+        assert_eq!(trace.step_records[0].error.as_deref(), Some("post_permission_denied"));
     }
 
     #[test]
@@ -8145,7 +8749,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             ok: true,
             at: 1.0,
             error: None,
-            observed: Some(json!({"via": "hid-events", "posted": "2"})),
+            observed: json!({"via": "hid-events", "posted": "2"}),
         });
         trace.push_command("c2", "type \"secret-draft\"");
         trace.record_command_result(&CommandResult {
@@ -8153,7 +8757,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             ok: false,
             at: 1.5,
             error: Some("stale_target: roi changed at 200,180".into()),
-            observed: Some(json!({"via": "none", "posted": "0"})),
+            observed: json!({"via": "none", "posted": "0"}),
         });
         // Direct command result without prior Commands entry is also captured safely.
         trace.record_command_result(&CommandResult {
@@ -8161,7 +8765,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             ok: false,
             at: 2.0,
             error: Some("focus_unverified".into()),
-            observed: Some(json!({"via": "ax-focus"})),
+            observed: json!({"via": "ax-focus"}),
         });
 
         assert_eq!(trace.steps, vec!["点击", "失败 · 输入文本", "失败 · 执行操作"]);
@@ -8801,12 +9405,12 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
 #[test]
 fn spoken_authority_is_final_exact_and_bound_to_fresh_microphone_audio() {
     let mut tr: freefall_client_core::protocol::brain::LiveTranscript = serde_json::from_value(
-        json!({"role":"user","text":"确认","final":true,"confirm_id":"local-c1","audio_seq":50}),
+        json!({"role":"user","text":"确认","final":true,"confirm_id":"confirm-c1","audio_seq":50}),
     )
     .unwrap();
     let decide = |t: &freefall_client_core::protocol::brain::LiveTranscript, summary: &str| {
         let mut allowed = HashSet::from([50u32]);
-        spoken_decision(t, "local-c1", summary, |seq, _ok| allowed.remove(&seq))
+        spoken_decision(t, "confirm-c1", summary, |seq, _ok| allowed.remove(&seq))
     };
     assert_eq!(decide(&tr, "发送邮件"), Some(true));
     for yes in ["允许本次", "同意", "确定", "可以", "继续吧", "Yes", "Go Ahead"] {

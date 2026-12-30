@@ -243,13 +243,191 @@ import Testing
     }
 
     @Test func eachFocusedFailureHoldsTheFrame() {
-        let cases: [(SecureFieldMask.FocusedField, SecureFieldMask.Hold)] = [(.unknown, .focusedUnknown), (.noBounds, .noBounds),
-                                                                             (.noAccess, .noAccess)]
+        let cases: [(SecureFieldMask.FocusedField, SecureFieldMask.Hold)] = [
+            (.unknown, .focusedUnknown),
+            (.noBounds, .noBounds),
+            (.noAccess, .noAccess),
+            (.hiddenPage, .webPageHidden),
+        ]
         for (focused, hold) in cases {
             let (m, box) = mask { _ in focused }
             #expect(m.verdict(.screen(front: 42)) == .hold(hold))
             #expect(box.queued.isEmpty)  // nothing else is read for a held frame
         }
+        // Unverified web area also holds at 0 ms until the background page check proves it clean.
+        let (webMask, webBox) = mask { _ in .webArea(page: 77) }
+        webMask.checkPage = { _ in .found }
+        #expect(webMask.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        #expect(!webBox.queued.isEmpty)
+    }
+
+    @Test func knownBoundsFocusedPasswordMasksAtZeroMsWithoutFullFrameHold() throws {
+        var frames = [CapturedFrame]()
+        var holds: [SecureFieldMask.Hold?] = []
+        let (m, _) = mask { _ in .secure(Self.field) }
+        let capture = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { frames.append($0) }
+        capture.onHold = { why, _ in holds.append(why) }
+        capture.secureFields = { m.verdict($0) }
+
+        capture.emit(try Self.white(), width: 160, height: 120, changed: [], area: Self.area)
+        #expect(frames.count == 1)
+        #expect(capture.holdSince == nil && capture.lastHold == nil && holds.isEmpty)
+        let luma = MaskTests.luma(try #require(frames.first).jpeg)
+        #expect(luma.px[20 * 160 + 60] < 10)  // password pixels blacked out at 0 ms
+        #expect(luma.px[96 * 160 + 60] > 240 && luma.px[5 * 160 + 150] > 240)  // surrounding UI remains visible
+    }
+
+    @Test func focusLeaveRecoveryClearsHoldAndExactTwoSecondDebounceOmitsFramesHeld() throws {
+        var frames = [CapturedFrame]()
+        var clock = 10.0
+        var focused: SecureFieldMask.FocusedField = .noBounds
+        let (m, _) = mask { _ in focused }
+        let capture = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { frames.append($0) }
+        capture.now = { clock }
+        capture.secureFields = { m.verdict($0) }
+        var reports: [(SecureFieldMask.Hold?, Double)] = []
+        capture.onHold = { why, since in reports.append((why, since)) }
+
+        // 0 ms full-frame hold when bounds are missing; < 2.0 s does not publish frames_held.
+        capture.emit(try Self.white(), width: 160, height: 120, changed: [], area: Self.area)
+        #expect(frames.isEmpty && capture.holdSince == 10.0 && reports.isEmpty)
+        clock = 11.99
+        capture.emit(try Self.white(), width: 160, height: 120, changed: [], area: Self.area)
+        #expect(frames.isEmpty && reports.isEmpty)
+
+        // Focus leaves before 2.0 s -> hold clears immediately, zero frames_held published.
+        focused = .none
+        clock = 11.995
+        capture.emit(try Self.white(), width: 160, height: 120, changed: [], area: Self.area)
+        #expect(frames.count == 1 && capture.holdSince == nil && capture.lastHold == nil && reports.isEmpty)
+
+        // Sustained >= 2.0 s hold (hidden web view / uncertain focus) publishes once at 2.0 s,
+        // then focus-leave recovery clears it and ClientSession omits frames_held & frames_held_since.
+        focused = .hiddenPage
+        clock = 20.0
+        capture.emit(try Self.white(), width: 160, height: 120, changed: [], area: Self.area)
+        #expect(frames.count == 1 && capture.holdSince == 20.0 && reports.isEmpty)
+        clock = 21.99
+        capture.emit(try Self.white(), width: 160, height: 120, changed: [], area: Self.area)
+        #expect(reports.isEmpty)
+        clock = 22.0
+        capture.emit(try Self.white(), width: 160, height: 120, changed: [], area: Self.area)
+        #expect(reports.count == 1 && reports[0].0 == .webPageHidden && reports[0].1 == 20.0)
+
+        focused = .none
+        clock = 22.5
+        capture.emit(try Self.white(), width: 160, height: 120, changed: [], area: Self.area)
+        #expect(frames.count == 2 && capture.holdSince == nil && capture.lastHold == nil)
+        #expect(reports.count == 2 && reports[1].0 == nil)
+
+        var cfg = SessionConfig()
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        let session = ClientSession(config: cfg)
+        defer { session.close() }
+        var sent: [Envelope] = []
+        session.connection.sentTap = { sent.append($0) }
+        session.heldFrames(.webPageHidden, since: 20.0)
+        let heldEnv = try #require(sent.last { $0.type == EventType.clientState })
+        guard case .object(let heldObj) = heldEnv.data else { Issue.record("missing client.state"); return }
+        #expect(heldObj["frames_held"] == .string(SecureFieldMask.Hold.webPageHidden.rawValue))
+        #expect(heldObj["frames_held_since"] == .number(20.0))
+
+        session.heldFrames(nil, since: 0)
+        let clearedEnv = try #require(sent.last { $0.type == EventType.clientState })
+        let clearedJSON = try #require(String(data: JSONEncoder().encode(clearedEnv), encoding: .utf8))
+        #expect(!clearedJSON.contains("\"frames_held\""))
+        #expect(!clearedJSON.contains("\"frames_held_since\""))
+    }
+
+    @Test func multiWindowVisiblePasswordRectsPersistAcrossFocusSwitchesUpToSixOwners() {
+        let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let focusedRect = CGRect(x: 20, y: 30, width: 140, height: 24)
+        var focusedField: SecureFieldMask.FocusedField = .secure(focusedRect)
+        let (m, box) = mask { _ in focusedField }
+        let visiblePIDs: [pid_t] = [101, 102, 103, 104, 105, 106, 107]
+        m.pidOnDisplay = { pid, _ in visiblePIDs.contains(pid) }
+        m.visibleWindowPIDs = { _ in visiblePIDs }
+        var scannedPIDs: [pid_t] = []
+        m.scan = { pid in
+            scannedPIDs.append(pid)
+            return .init(rects: [CGRect(x: CGFloat(pid) * 10, y: 100, width: 80, height: 20)])
+        }
+
+        // Initial frame masks focused password immediately and schedules scans for up to 6 visible owners.
+        #expect(m.verdict(.screen(front: 101, display: display)) == .mask([focusedRect]))
+        #expect(box.queued.count == SecureFieldMask.maxVisibleScanPIDs)
+        #expect(SecureFieldMask.maxVisibleScanPIDs == 6)
+        while !box.queued.isEmpty { box.queued.removeFirst()() }
+        #expect(scannedPIDs == [101, 102, 103, 104, 105, 106])
+
+        // Next frame merges focused password + all 6 visible background password rects.
+        box.t = 0.1
+        guard case .mask(let merged) = m.verdict(.screen(front: 101, display: display)) else {
+            Issue.record("expected mask verdict"); return
+        }
+        #expect(merged.count == 7)
+        #expect(merged.contains(focusedRect))
+        for pid in [101, 102, 103, 104, 105, 106] as [pid_t] {
+            #expect(merged.contains(CGRect(x: CGFloat(pid) * 10, y: 100, width: 80, height: 20)))
+        }
+
+        // Switching focus to another visible app without a focused password retains all 6 cached masks.
+        focusedField = .none
+        box.t = 0.2
+        guard case .mask(let afterSwitch) = m.verdict(.screen(front: 104, display: display)) else {
+            Issue.record("expected mask verdict after focus switch"); return
+        }
+        #expect(afterSwitch.count == 6)
+        for pid in [101, 102, 103, 104, 105, 106] as [pid_t] {
+            #expect(afterSwitch.contains(CGRect(x: CGFloat(pid) * 10, y: 100, width: 80, height: 20)))
+        }
+    }
+
+    @Test func roiInspectSnapshotHonorsZeroMsMaskAndZeroMsHold() throws {
+        var frames = [CapturedFrame]()
+        let capture = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { frames.append($0) }
+        capture.display = Self.area
+        capture.fullDisplay = Self.area
+        capture.frontmostAppPID = { nil }
+        capture.onScreenWindows = { [] }
+        let pixels = try Self.white(width: 160, height: 120)
+        var snapshotDispatched = DispatchSemaphore(value: 0)
+        capture.snapshot = { _, done in
+            done(pixels)
+            snapshotDispatched.signal()
+        }
+
+        // 1. Known-bounds focused password overlapping ROI [0, 0, 500, 500] (top-left 80x60 px):
+        //    ROI frame emits with password pixels blacked out and surrounding ROI pixels intact.
+        var verdict = SecureFieldMask.Verdict.mask([Self.field])
+        capture.secureFields = { _ in verdict }
+        capture.requestInspectSnapshot(maxEdge: 1280, region: [0, 0, 500, 500], inspectID: 42)
+        #expect(snapshotDispatched.wait(timeout: .now() + 2) == .success)
+        capture.queue.sync {}
+        #expect(frames.count == 1)
+        let roiFrame = try #require(frames.first)
+        #expect(roiFrame.inspectID == 42)
+        #expect(roiFrame.cropRegion != nil)
+        #expect(roiFrame.width == 80 && roiFrame.height == 60)
+        let roiLuma = MaskTests.luma(roiFrame.jpeg)
+        // Self.field (-220, 45, 20x12 pt) inside top-left ROI (-240, 40, 40x30 pt) -> (40, 10, 40x24 px).
+        #expect(roiLuma.px[20 * 80 + 60] < 10)
+        #expect(roiLuma.px[50 * 80 + 10] > 240)
+
+        // 2. Missing-bounds focused password on ROI inspect triggers 0 ms full-frame hold (0 frames emitted).
+        verdict = .hold(.noBounds)
+        snapshotDispatched = DispatchSemaphore(value: 0)
+        capture.requestInspectSnapshot(maxEdge: 1280, region: [0, 0, 500, 500], inspectID: 43)
+        #expect(snapshotDispatched.wait(timeout: .now() + 2) == .success)
+        capture.queue.sync {}
+        #expect(frames.count == 1)
+        #expect(capture.lastHold == .noBounds && capture.holdSince != nil)
+
+        // 3. While already held, subsequent ROI requests are dropped immediately without emitting frames.
+        capture.requestInspectSnapshot(maxEdge: 1280, region: [0, 0, 500, 500], inspectID: 44)
+        capture.queue.sync {}
+        #expect(frames.count == 1)
     }
 
     @Test func withoutAccessibilityEveryFrameIsHeld() {

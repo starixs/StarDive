@@ -533,3 +533,170 @@ def test_windows_roi_mutation_reobserves_then_dispatches_once(monkeypatch):
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("via", ["workspace", "windows-app"])
+def test_windows_open_app_accepts_canonical_workspace_and_legacy_windows_app_and_traces_workspace(monkeypatch, via):
+    """A6: canonical workspace open receipt and legacy windows-app compatibility both record open_cmd_id and trace workspace."""
+    import brain_host
+    from freefall.commands import parse_line
+    from freefall.server.dispatch import LiveStep, WireSink
+    from freefall.types import DisplayGeometry, Frame
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s, app, _peer = setup(monkeypatch)
+        s.platform = "windows"
+        s.desktop = None
+        s.capabilities.update({"ax.query", "input.open_app"})
+        s.owner = True
+        geom = DisplayGeometry(display_id=1, x=0.0, y=0.0, width_pt=640.0, height_pt=400.0, scale=1.0)
+        raw_frame = Frame(jpeg=_jpeg(640, 400, (10, 20, 30)), width=640, height=400, t=1.0, seq=1, display=geom)
+        raw_frame.meta.update({"meta_received": True, "display": 1, "region": [0, 0, 640, 400]})
+        s.ring.push(raw_frame)
+        s.cmd_id = "c_open_1"
+
+        traces: list[dict] = []
+
+        async def fake_request(cmd_id, ev, timeout, *, cmds):
+            assert ev == "computer.commands" and len(cmds) == 1
+            return {
+                "cmd_id": cmd_id,
+                "ok": True,
+                "at": 1.1,
+                "observed": {"via": via, "open": "app", "opened_app": "Notepad"},
+            }
+
+        monkeypatch.setattr(s, "request", fake_request)
+        sink = WireSink(s)
+        sink.trace_receipt = lambda **kw: traces.append(kw)
+        step = LiveStep(raw_frame, "drive")
+        sink.live_step = step
+
+        res = await sink.execute(parse_line('open "Notepad"'), raw_frame)
+        assert res.error is None
+        assert sink.open_receipt is not None
+        assert step.opened == ("Notepad", None)
+        assert step.open_cmd_id == sink.open_receipt
+        assert traces and traces[-1]["via"] == "workspace"
+
+        # Mismatched opened_app still fails closed with focus_unverified.
+        async def bad_request(cmd_id, ev, timeout, *, cmds):
+            return {
+                "cmd_id": cmd_id,
+                "ok": True,
+                "at": 1.2,
+                "observed": {"via": via, "open": "app", "opened_app": "OtherApp"},
+            }
+
+        monkeypatch.setattr(s, "request", bad_request)
+        step2 = LiveStep(raw_frame, "drive")
+        sink.live_step = step2
+        res2 = await sink.execute(parse_line('open "Notepad"'), raw_frame)
+        assert res2.error == "focus_unverified"
+
+        # SeedAction.trace_command also normalizes legacy windows-app -> workspace.
+        from types import SimpleNamespace
+        from freefall.live.seed_agent import SeedAction
+
+        recorded: list[tuple[str, dict]] = []
+        fake_agent = SimpleNamespace(_record=lambda phase, **kw: recorded.append((phase, kw)))
+        fake_sent = SimpleNamespace(frame=raw_frame, view=SimpleNamespace(seq=1))
+        action = SeedAction(fake_agent, fake_sent, reply="r1", step=1)
+        action.trace_command(
+            "ack",
+            parse_line('open "Notepad"'),
+            reply={"ok": True, "observed": {"via": via, "open": "app", "opened_app": "Notepad"}},
+            serial=1,
+        )
+        assert recorded and recorded[-1][1]["via"] == "workspace"
+
+    asyncio.run(run())
+
+
+def test_dispatch_handles_suffixed_canonical_rust_errors(monkeypatch):
+    """P1-5: suffixed ax_focus_failed and mode_unavailable errors trigger exact canonical branches."""
+    from types import SimpleNamespace
+    from freefall.brain.loop import Brain
+    from freefall.clock import SessionClock
+    from freefall.commands import Command, parse_line
+    from freefall.decide.fake import FakeDecider
+    from freefall.providers.fake import FakeProvider
+    from freefall.safety.killswitch import KillSwitch
+    from freefall.server.dispatch import SessionBrain, WireGate, WireSink
+    from freefall.types import DisplayGeometry, Frame
+
+    async def run():
+        s, _app, _peer = setup(monkeypatch)
+        geom = DisplayGeometry(display_id=1, x=0.0, y=0.0, width_pt=640.0, height_pt=400.0, scale=1.0)
+        raw_frame = Frame(jpeg=_jpeg(640, 400, (10, 20, 30)), width=640, height=400, t=1.0, seq=1, display=geom)
+        raw_frame.meta.update({"meta_received": True, "display": 1, "region": [0, 0, 640, 400]})
+        s.ring.push(raw_frame)
+
+        def make_brain(err_text: str) -> SessionBrain:
+            decider = FakeDecider()
+            brain = SessionBrain(
+                provider=FakeProvider(script=[]),
+                decider=decider,
+                ring=s.ring,
+                executor=WireSink(s),
+                gate=WireGate(s, decider),
+                clock=SessionClock(),
+                killswitch=KillSwitch(),
+                printer=lambda msg: None,
+            )
+            brain.task = "test"
+            brain._err_text = err_text
+            return brain
+
+        async def fake_super_dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+            timing.extra["error"] = self._err_text
+
+        monkeypatch.setattr(Brain, "_dispatch", fake_super_dispatch)
+
+        def make_timing():
+            return SimpleNamespace(
+                extra={},
+                clocks=lambda: {
+                    "observation": 0.0,
+                    "transport": 0.0,
+                    "inference": 0.0,
+                    "line": 0.0,
+                    "dispatch": 0.0,
+                    "app_response": 0.0,
+                    "feedback": 0.0,
+                },
+            )
+
+        # 1. Suffixed ax_focus_failed on ui_ visible control recovers visually instead of killing task.
+        b1 = make_brain("ax_focus_failed: uia focus: access denied")
+        el_cmd = Command(
+            "el_press",
+            {"table": "ui_1", "id": 1, "element": {"x": 100, "y": 100, "w": 40, "h": 20}},
+            "el_press ui_1 1",
+        )
+        b1.gate.control_table = "ui_1"
+        b1.gate.control_command = el_cmd
+        await b1._dispatch(el_cmd, make_timing(), raw_frame)
+        assert not b1.killswitch.stopped
+        assert b1._recoveries == 1
+        assert b1.feedback and "ax_focus_failed" in b1.feedback[-1]
+
+        # 2. Suffixed mode_unavailable triggers dedicated paused/mode-mismatch killswitch message.
+        for err in ("mode_unavailable: stopped", "mode_unavailable: input hooks are lost"):
+            b2 = make_brain(err)
+            await b2._dispatch(parse_line("click 100 100"), make_timing(), raw_frame)
+            assert b2.killswitch.stopped
+            assert (
+                "客户端已暂停" in (b2.killswitch.reason or "")
+                or "paused or in a different mode" in (b2.killswitch.reason or "")
+            ), b2.killswitch.reason
+
+        # 3. Brain-internal approval_stale still triggers "approved target changed" (not swallowed by seed_trace.ERRORS).
+        b3 = make_brain("approval_stale")
+        await b3._dispatch(parse_line("click 100 100"), make_timing(), raw_frame)
+        assert b3.killswitch.stopped
+        assert b3.killswitch.reason == "approved target changed", b3.killswitch.reason
+
+    asyncio.run(run())

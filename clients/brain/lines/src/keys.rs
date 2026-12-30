@@ -198,18 +198,16 @@ pub fn is_modifier(k: &str) -> bool {
     MODIFIERS.contains(&k)
 }
 
-/// The canonical key name, or None. `windows_keys`: the brain reads key
-/// names as on Windows, where the literal Delete key is forward delete.
-pub fn normalize_key(name: &str, windows_keys: bool) -> Option<String> {
+/// The canonical key name, or None. Per R-CMD-09, literal `"delete"` always
+/// normalizes to `"delete"` (Backspace) on every platform (`_windows_keys` kept
+/// for API compatibility with existing parity fixtures).
+pub fn normalize_key(name: &str, _windows_keys: bool) -> Option<String> {
     let k = lower(strip(name));
     if k.is_empty() {
         return None;
     }
     if len(&k) == 1 && is_key(&k) {
         return Some(k);
-    }
-    if windows_keys && k == "delete" {
-        return Some("forwarddelete".into());
     }
     let k = ALIASES
         .iter()
@@ -247,8 +245,9 @@ mod tests {
     #[test]
     fn names_aliases_and_combos() {
         assert_eq!(normalize_key(" Ctrl ", false).as_deref(), Some("control"));
-        assert_eq!(normalize_key("delete", true).as_deref(), Some("forwarddelete"));
+        assert_eq!(normalize_key("delete", true).as_deref(), Some("delete"));
         assert_eq!(normalize_key("delete", false).as_deref(), Some("delete"));
+        assert_eq!(normalize_key("del", true).as_deref(), Some("forwarddelete"));
         assert_eq!(normalize_key("\u{212a}", false).as_deref(), Some("k"));
         assert_eq!(parse_combo("cmd+shift+t", false).unwrap(), ["cmd", "shift", "t"]);
         assert_eq!(parse_combo("cmd++", false).unwrap(), ["cmd", "+"]);
