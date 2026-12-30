@@ -155,6 +155,94 @@ fn push_bounded<V>(vec: &mut Vec<V>, item: V) {
     vec.push(item);
 }
 
+fn url_scheme_prefix(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    let b = text.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let colon = 1 + b[1..]
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-'))
+        .count();
+    if b.get(colon) != Some(&b':') {
+        return None;
+    }
+    // Single-letter Windows drive paths (`C:\...` / `C:/...`) are folders/paths, not URL schemes.
+    if colon == 1 && b.get(2).is_some_and(|&c| c == b'\\' || c == b'/') {
+        return None;
+    }
+    Some(text[..colon].to_ascii_lowercase())
+}
+
+fn is_folder_open_query(raw: &str) -> bool {
+    let text = raw.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let low = text.to_lowercase();
+    if matches!(
+        low.as_str(),
+        "home"
+            | "home folder"
+            | "主目录"
+            | "用户目录"
+            | "desktop"
+            | "桌面"
+            | "documents"
+            | "文档"
+            | "downloads"
+            | "下载"
+            | "pictures"
+            | "图片"
+            | "music"
+            | "音乐"
+            | "movies"
+            | "videos"
+            | "视频"
+            | "public"
+            | "公共"
+    ) {
+        return true;
+    }
+    let b = text.as_bytes();
+    text == "~"
+        || text.starts_with("~/")
+        || text.starts_with("~\\")
+        || text.starts_with('/')
+        || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+}
+
+fn open_receipt_kind(raw: &str) -> &'static str {
+    if let Some(scheme) = url_scheme_prefix(raw) {
+        return match scheme.as_str() {
+            "mailto" => "draft",
+            "http" | "https" => "url",
+            _ => "app",
+        };
+    }
+    if is_folder_open_query(raw) {
+        return "folder";
+    }
+    "app"
+}
+
+fn open_diag_query_kind(raw: &str) -> &'static str {
+    if url_scheme_prefix(raw).is_some() {
+        return "url";
+    }
+    if is_folder_open_query(raw) {
+        return "folder";
+    }
+    if matches!(
+        raw.trim().to_lowercase().as_str(),
+        "浏览器" | "browser" | "默认浏览器" | "系统默认浏览器" | "default browser"
+    ) {
+        return "default_browser";
+    }
+    "app"
+}
+
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
 const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
@@ -3171,15 +3259,43 @@ impl<T: Transport> Client<T> {
 
     fn show_pointer(&self, _x: f64, _y: f64) {}
 
-    /// `open "name"`: native app launch in owner-authorized Windows Drive mode.
+    /// `open "name"`: native app / URL / folder launch in owner-authorized Windows Drive mode (`CAP-OPEN-01`).
     fn open(&mut self, name: &str) -> Result<Value, String> {
         if self.cfg.mode == Mode::Drive
             && self.cfg.platform.as_deref() == Some("windows")
             && self.cfg.owner_token.is_some()
             && self.b.input.held().is_empty()
         {
-            self.b.input.open_app(name)?;
-            return Ok(json!({"via":"workspace","open":"app","opened_app":name}));
+            if let Err(err) = self.b.input.open_app(name) {
+                let code = err.split(':').next().unwrap_or(&err).trim();
+                if matches!(
+                    code,
+                    "open_not_found"
+                        | "ambiguous_app"
+                        | "open_scheme_refused"
+                        | "open_invalid_url"
+                        | "open_unavailable"
+                ) {
+                    push_bounded(
+                        &mut self.log,
+                        format!("open_diag code={code} query_kind={}", open_diag_query_kind(name)),
+                    );
+                }
+                return Err(err);
+            }
+            let reported_via = self.b.input.take_posted_via();
+            let kind = match reported_via {
+                Some("workspace:app") => "app",
+                Some("workspace:url") => "url",
+                Some("workspace:draft") => "draft",
+                Some("workspace:folder") => "folder",
+                _ => open_receipt_kind(name),
+            };
+            return if kind == "app" {
+                Ok(json!({"via": "workspace", "open": "app", "opened_app": name}))
+            } else {
+                Ok(json!({"via": "workspace", "open": kind}))
+            };
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }

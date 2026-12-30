@@ -19,6 +19,10 @@ pub const INVALID: &str = "open_invalid_url: check the address and encode spaces
 pub fn link_error(name: &str) -> Option<&'static str> {
     let name = strip(name);
     let colon = scheme_end(name)?;
+    // Single-letter Windows drive paths (`C:\...` / `C:/...`) are local paths, not URL schemes.
+    if colon == 1 && name.as_bytes().get(2).is_some_and(|&b| b == b'\\' || b == b'/') {
+        return None;
+    }
     let scheme = name[..colon].to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "https" | "mailto") {
         return Some(REFUSED);
@@ -300,6 +304,8 @@ mod tests {
         for ok in [
             "Safari",
             "/Applications",
+            r"C:\Users\alice\Desktop",
+            "D:/Projects",
             "https://example.org/a?b=c#d",
             "HTTP://example.org:8080",
             "https://[::1]/",
@@ -315,6 +321,7 @@ mod tests {
         for (bad, why) in [
             ("file:///etc/passwd", REFUSED),
             ("javascript:alert(1)", REFUSED),
+            ("x:foo", REFUSED),
             ("https://a b", INVALID),
             ("https://example.org/%zz", INVALID),
             ("https://example.org/%00", INVALID),

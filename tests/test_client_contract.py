@@ -276,6 +276,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "platform_params.json",
         "budget_params.json",
         "parity_matrix.json",
+        "open_resolution.json",
         "plan_cases.json",
         "ax_guard_cases.json",
         "client_state_cases.json",
@@ -774,7 +775,13 @@ def test_contract_docs_and_fixtures_contain_no_local_paths_or_untracked_decision
     for path in targets:
         rel = path.relative_to(ROOT)
         text = path.read_text(encoding="utf-8")
-        assert "file://" not in text, f"{rel} contains hardcoded file:// URI"
+        if path.name == "open_resolution.json":
+            # Synthetic RFC test input `file:///etc/passwd` is allowed only in open_resolution.json;
+            # local user/repo `file://` URIs remain strictly banned everywhere.
+            scrubbed = text.replace('"file:///etc/passwd"', '""')
+            assert "file://" not in scrubbed, f"{rel} contains disallowed file:// URI"
+        else:
+            assert "file://" not in text, f"{rel} contains hardcoded file:// URI"
         assert "/Users/" not in text, f"{rel} contains hardcoded /Users/ path"
         assert "/home/" not in text, f"{rel} contains hardcoded /home/ path"
         assert not WIN_USER_PATH_RE.search(text), f"{rel} contains Windows user path"
@@ -1494,3 +1501,89 @@ def test_cap_ux_06_no_unilateral_pointer_vfx_contract():
     assert "R-PROD-20" in doc
     session_host = (ROOT / "clients/windows-app/src-tauri/src/session_host.rs").read_text(encoding="utf-8")
     assert "fn pointer_visual_for_request(_req: &Value) -> bool {\n    false\n}" in session_host
+
+
+def test_open_resolution_fixture_and_cap_open_and_prim04_contract_coverage():
+    """CAP-OPEN-01 & CAP-PRIM-04: validate open_resolution.json, parity_matrix entries, and Contract-as-You-Build rules."""
+    from freefall.open_links import instant_link, link_error
+
+    # Windows drive-letter paths pass through link_error and instant_link without open_scheme_refused,
+    # while true unknown single-letter schemes without slash/backslash remain refused.
+    assert link_error(r"C:\Users\alice\Desktop") is None
+    assert link_error("D:/Projects") is None
+    assert instant_link(r"C:\Users\alice\Desktop") is None
+    assert (link_error("x:foo") or "").startswith("open_scheme_refused")
+
+    fixture = _load_json("open_resolution.json")
+    assert isinstance(fixture.get("description"), str) and len(fixture["description"]) >= 20
+
+    # 1. URL validation cases must match Python brain open_links.link_error 1:1.
+    url_cases = fixture["url_cases"]
+    assert len(url_cases) >= 8
+    seen_ids: set[str] = set()
+    for case in url_cases:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate open_resolution id {cid}"
+        seen_ids.add(cid)
+        assert isinstance(case["rule"], str) and case["rule"].startswith("R-OPEN-")
+        raw = case["input"]
+        expect = case["expect"]
+        assert expect in ("url", "draft", "error", "not_url"), cid
+        err = link_error(raw)
+        if expect == "error":
+            assert err is not None, f"{cid}: expected link_error for {raw!r}"
+            got_code = err.split(":", 1)[0].strip()
+            assert got_code == case["expect_error"], f"{cid}: expected {case['expect_error']}, got {got_code}"
+        else:
+            assert err is None, f"{cid}: unexpected link_error for {raw!r}: {err}"
+            if expect in ("url", "draft"):
+                assert raw.lower().startswith(f"{case['expect_scheme']}:"), cid
+
+    # 2. Folder resolution cases schema check.
+    folder_cases = fixture["folder_cases"]
+    assert len(folder_cases) >= 5
+    for case in folder_cases:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate open_resolution id {cid}"
+        seen_ids.add(cid)
+        assert isinstance(case["rule"], str) and case["rule"].startswith("R-OPEN-")
+        assert isinstance(case["input"], str) and case["input"]
+        assert case["expect_subpath"] is None or isinstance(case["expect_subpath"], str), cid
+
+    # 3. App multi-ID matching cases schema check.
+    app_cases = fixture["app_cases"]
+    assert len(app_cases) >= 7
+    for case in app_cases:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate open_resolution id {cid}"
+        seen_ids.add(cid)
+        assert isinstance(case["rule"], str) and case["rule"].startswith("R-OPEN-")
+        assert isinstance(case["query"], str) and case["query"]
+        assert case["expect_outcome"] in ("found", "ambiguous", "not_found"), cid
+        catalog = case["catalog"]
+        assert isinstance(catalog, list) and catalog, cid
+        entry_ids = {e["id"] for e in catalog}
+        assert len(entry_ids) == len(catalog), f"{cid}: duplicate catalog entry id"
+        if case["expect_outcome"] == "found":
+            assert case["expect_winner_id"] in entry_ids, cid
+        else:
+            assert case["expect_winner_id"] is None, cid
+
+    # 4. parity_matrix.json must register CAP-OPEN-01 and CAP-PRIM-04 as implemented on both macOS and Windows.
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {c["id"]: c for c in matrix["capabilities"]}
+    for cap_id in ("CAP-OPEN-01", "CAP-PRIM-04"):
+        assert cap_id in caps_by_id, f"parity_matrix.json missing {cap_id}"
+        cap = caps_by_id[cap_id]
+        for side in ("macos", "windows"):
+            assert cap[side]["status"] == "implemented", f"{cap_id}.{side} must be implemented"
+            assert cap[side].get("code"), f"{cap_id}.{side} must list code paths"
+            assert cap[side].get("tests"), f"{cap_id}.{side} must list test paths"
+
+    # 5. Contract-as-You-Build develop-time discipline must be present across all AI entrypoint docs.
+    for rel in ("AGENTS.md", "CLAUDE.md", ".github/pull_request_template.md", "docs/design/client-contract.md"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "Contract-as-You-Build" in text, f"{rel} must document Contract-as-You-Build develop-time rule"
+    doc_text = (ROOT / DOC_REL).read_text(encoding="utf-8")
+    for required_token in ("CAP-OPEN-01", "CAP-PRIM-04", "open_resolution.json", "MAPVK_VK_TO_VSC"):
+        assert required_token in doc_text, f"{DOC_REL} missing required contract section/token {required_token!r}"

@@ -21,6 +21,8 @@ public enum OpenTarget: Equatable, Sendable {
     /// A refused scheme never falls through to an application lookup.
     public static func linkURL(_ name: String) throws -> URL? {
         let text = name.trimmingCharacters(in: .whitespaces)
+        // Single-letter Windows drive paths (e.g. `C:\Users\alice\Desktop`) are local paths, not URL schemes.
+        if text.range(of: #"^[a-zA-Z]:[\\/]"#, options: .regularExpression) != nil { return nil }
         guard text.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*:"#, options: .regularExpression) != nil else { return nil }
         let scheme = text.prefix { $0 != ":" }.lowercased()
         guard ["http", "https", "mailto"].contains(scheme) else { throw LinkError.scheme }

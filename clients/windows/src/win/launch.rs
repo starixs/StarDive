@@ -1,7 +1,13 @@
-//! Drive-only application activation. Resolve a display name against AppsFolder.
-//! Never execute a model-supplied path, command line, URL or shortcut.
+//! Drive-only target activation (`CAP-OPEN-01`):
+//! 1. Validated `http`/`https`/`mailto` URLs (in last-opened or default browser / registered mail client)
+//! 2. Well-known user folders and verified existing plain directories (via `%SystemRoot%\explorer.exe`)
+//! 3. Multi-ID installed apps (`shell:AppsFolder` + Registry `App Paths` + multi-locale PE metadata)
+//! 4. Visible running desktop window fallback (`Identity` > `Localized`, ties fail closed as `ambiguous_app`)
+//!
+//! Never executes `cmd.exe`, `ShellExecute`, or unverified model-supplied paths/command lines.
 use super::{catalog, input, monitor, probe};
 use crate::catalog as app_catalog;
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -19,6 +25,27 @@ use windows::core::{HSTRING, PCWSTR};
 enum App {
     Desktop(String),
     Packaged(String),
+    Folder(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OpenKind {
+    App,
+    Url,
+    Draft,
+    Folder,
+}
+
+pub(super) enum LastBrowserUpdate {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+pub(super) struct ActivateOutcome {
+    pub(super) activation: Option<Activation>,
+    pub(super) last_browser_update: LastBrowserUpdate,
+    pub(super) kind: OpenKind,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -40,16 +67,155 @@ fn benign_shortcut_args(args: &str) -> bool {
     catalog::benign_shortcut_args(args)
 }
 
-fn find(name: &str) -> Result<App, String> {
-    if !valid_name(name) {
-        return Err("unsupported_app".into());
+fn is_plain_dir(path: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Component, PathBuf};
+    let p = Path::new(path);
+    let mut cur = PathBuf::new();
+    let mut saw_non_root = false;
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => cur.push(comp.as_os_str()),
+            Component::Normal(seg) => {
+                cur.push(seg);
+                saw_non_root = true;
+                let Ok(meta) = cur.symlink_metadata() else {
+                    return false;
+                };
+                if !meta.is_dir() || (meta.file_attributes() & 0x400) != 0 {
+                    return false;
+                }
+            }
+            Component::CurDir | Component::ParentDir => return false,
+        }
     }
+    if !saw_non_root {
+        return p
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && (m.file_attributes() & 0x400) == 0);
+    }
+    true
+}
+
+fn is_explorer_folder_window(h: HWND) -> bool {
+    matches!(probe::class_name(h).as_str(), "CabinetWClass" | "ExploreWClass")
+}
+
+fn is_shell_window_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Progman"
+            | "WorkerW"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+    )
+}
+
+fn find_running_app(
+    name: &str,
+    query_kind: &'static str,
+    entries: &[app_catalog::CatalogEntry],
+    browser: Option<&app_catalog::DefaultBrowser>,
+) -> Result<App, String> {
+    let mut matches: Vec<(String, app_catalog::MatchTier)> = Vec::new();
+    let mut apps_by_key: HashMap<String, App> = HashMap::new();
+    let self_pid = std::process::id();
+    for w in probe::raw_windows() {
+        if !w.visible
+            || w.tool
+            || w.cloaked
+            || w.bounds[2] <= w.bounds[0]
+            || w.bounds[3] <= w.bounds[1]
+            || is_shell_window_class(&w.class)
+        {
+            continue;
+        }
+        let h = probe::hwnd(w.hwnd);
+        let (owner_pid, _) = probe::owner_of(h);
+        if owner_pid == 0 || owner_pid == self_pid {
+            continue;
+        }
+        let Some(image_path) = probe::image_path(owner_pid) else {
+            continue;
+        };
+        let package_app_id = probe::package_app_id(owner_pid);
+        if package_app_id.is_none() && !app_catalog::is_local_exe(&image_path) {
+            continue;
+        }
+        let (product_names, file_descriptions) = catalog::all_version_names_cached(&image_path);
+        let Some(tier) = app_catalog::classify_process_multi(
+            name,
+            &image_path,
+            package_app_id.as_deref(),
+            &product_names,
+            &file_descriptions,
+            browser,
+            entries,
+        ) else {
+            continue;
+        };
+        let key = app_catalog::canonical_app_key(&image_path, package_app_id.as_deref());
+        apps_by_key.entry(key.clone()).or_insert_with(|| match package_app_id {
+            Some(id) => App::Packaged(id),
+            None => App::Desktop(image_path),
+        });
+        matches.push((key, tier));
+    }
+    match app_catalog::decide_unique_app_lookup(matches) {
+        app_catalog::UniqueApp::Found(key) => apps_by_key.remove(&key).ok_or_else(|| "open_not_found".to_string()),
+        app_catalog::UniqueApp::Ambiguous => {
+            input::record_diag_line(&app_catalog::format_open_diag(
+                "ambiguous_app",
+                query_kind,
+                "running",
+                entries.len(),
+                browser.is_some(),
+            ));
+            Err("ambiguous_app".into())
+        }
+        app_catalog::UniqueApp::NotFound => {
+            input::record_diag_line(&app_catalog::format_open_diag(
+                "open_not_found",
+                query_kind,
+                "running",
+                entries.len(),
+                browser.is_some(),
+            ));
+            Err("open_not_found".into())
+        }
+    }
+}
+
+fn find(name: &str) -> Result<App, String> {
+    let query_kind = app_catalog::classify_open_query_kind(name);
     let entries = catalog::apps_folder_cached();
-    match app_catalog::lookup_display_name(name, &entries) {
+    let browser = catalog::default_browser_cached();
+    if !valid_name(name) {
+        input::record_diag_line(&app_catalog::format_open_diag(
+            "open_not_found",
+            query_kind,
+            "validate",
+            entries.len(),
+            browser.is_some(),
+        ));
+        return Err("open_not_found".into());
+    }
+    match app_catalog::lookup_catalog(name, &entries, browser.as_ref()) {
         app_catalog::CatalogLookup::Found(app_catalog::ResolvedTarget::Desktop(path)) => Ok(App::Desktop(path)),
         app_catalog::CatalogLookup::Found(app_catalog::ResolvedTarget::Packaged(id)) => Ok(App::Packaged(id)),
-        app_catalog::CatalogLookup::Ambiguous => Err("ambiguous_app".into()),
-        app_catalog::CatalogLookup::NotFound => Err("open_not_found".into()),
+        app_catalog::CatalogLookup::Ambiguous => {
+            input::record_diag_line(&app_catalog::format_open_diag(
+                "ambiguous_app",
+                query_kind,
+                "catalog",
+                entries.len(),
+                browser.is_some(),
+            ));
+            Err("ambiguous_app".into())
+        }
+        app_catalog::CatalogLookup::NotFound => find_running_app(name, query_kind, &entries, browser.as_ref()),
     }
 }
 
@@ -122,12 +288,20 @@ fn foreground_matches(h: HWND, app: &App, activated: Option<u32>, display_spec: 
     if h.0.is_null() || !input::in_scope_for(h, display_spec) {
         return false;
     }
+    let class = probe::class_name(h);
+    if is_shell_window_class(&class) {
+        return false;
+    }
     let pid = probe::owner_of(h).0;
     match app {
         App::Desktop(path) => probe::image_path(pid).is_some_and(|v| desktop_image(path, &v)),
         App::Packaged(id) => {
             activated.is_some()
                 && (Some(pid) == activated || probe::package_app_id(pid).is_some_and(|s| s.eq_ignore_ascii_case(id)))
+        }
+        App::Folder(explorer) => {
+            matches!(class.as_str(), "CabinetWClass" | "ExploreWClass")
+                && probe::image_path(pid).is_some_and(|v| desktop_image(explorer, &v))
         }
     }
 }
@@ -171,7 +345,25 @@ fn named_main(w: &crate::winlist::RawWindow, name: &str, path: &str) -> bool {
 fn desktop_windows(path: &str) -> Vec<crate::winlist::RawWindow> {
     probe::raw_windows()
         .into_iter()
-        .filter(|w| !w.tool && !w.cloaked && probe::image_path(w.pid).is_some_and(|v| desktop_image(path, &v)))
+        .filter(|w| {
+            !w.tool
+                && !w.cloaked
+                && !is_shell_window_class(&w.class)
+                && probe::image_path(w.pid).is_some_and(|v| desktop_image(path, &v))
+        })
+        .collect()
+}
+
+fn explorer_folder_windows(explorer: &str) -> Vec<crate::winlist::RawWindow> {
+    probe::raw_windows()
+        .into_iter()
+        .filter(|w| {
+            w.visible
+                && !w.tool
+                && !w.cloaked
+                && matches!(w.class.as_str(), "CabinetWClass" | "ExploreWClass")
+                && probe::image_path(w.pid).is_some_and(|v| desktop_image(explorer, &v))
+        })
         .collect()
 }
 
@@ -325,119 +517,80 @@ fn apply_transient_focus_policy(
     }
 }
 
-pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) -> Result<Option<Activation>, String> {
-    if !desktop || display_spec.is_none() {
-        return Err("off_target_window".into());
+fn build_sanitized_command(path: &str) -> Result<std::process::Command, String> {
+    let mut cmd = std::process::Command::new(path);
+    cmd.current_dir(Path::new(path).parent().ok_or("unsupported_app")?)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| {
+            matches!(
+                k.to_string_lossy().to_ascii_uppercase().as_str(),
+                "SYSTEMROOT"
+                    | "WINDIR"
+                    | "USERPROFILE"
+                    | "LOCALAPPDATA"
+                    | "APPDATA"
+                    | "PROGRAMDATA"
+                    | "PATH"
+                    | "TEMP"
+                    | "TMP"
+                    | "USERNAME"
+                    | "USERDOMAIN"
+                    | "PROGRAMFILES"
+                    | "PROGRAMFILES(X86)"
+                    | "PUBLIC"
+            )
+        }))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    Ok(cmd)
+}
+
+fn spawn_desktop_exe_args(path: &str, args: &[&str], epoch: LaunchEpoch) -> Result<(), String> {
+    if !app_catalog::is_local_exe(path) || !catalog::is_plain_local_file(path) {
+        return Err("open_not_found".into());
     }
-    let (input, motion) = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
-    let epoch = LaunchEpoch {
-        input,
-        motion,
-        cursor: current_cursor_pos(),
-    };
-    let app = find(name)?;
+    super::desktop_guard::require_dispatch()?;
     check(epoch)?;
-    let mut activated = None;
-    let mut before = Vec::new();
-    let mut requested = false;
-    let mut spawned = false;
-    let mut restored = None;
-    match &app {
-        App::Desktop(path) => {
-            let windows = desktop_windows(path);
-            let mut in_scope_hits = windows
-                .iter()
-                .filter(|w| w.visible && foreground_matches(probe::hwnd(w.hwnd), &app, None, display_spec));
-            let mut any_visible = windows.iter().filter(|w| w.visible);
-            let mut in_scope_hidden = windows.iter().filter(|w| {
-                !w.visible
-                    && named_main(w, name, path)
-                    && input::on_selected_display_for(probe::hwnd(w.hwnd), None, display_spec)
-                    && probe::pid_of(probe::hwnd(w.hwnd)) == w.pid
-                    && probe::image_path(w.pid).is_some_and(|v| desktop_image(path, &v))
-            });
-            if let Some(w) = in_scope_hits.next() {
-                let h = probe::hwnd(w.hwnd);
-                check(epoch)?;
-                requested = true;
-                // SAFETY: activate topmost Z-order visible window on the shared display (1:1 with macOS NSWorkspace).
-                if unsafe { GetForegroundWindow() } != h || w.iconic {
-                    request_focus(h);
-                }
-            } else if any_visible.next().is_some() {
-                return Err("off_target_window".into());
-            } else if let Some(w) = in_scope_hidden.next() {
-                let h = probe::hwnd(w.hwnd);
-                let start = probe::start_time(w.pid).ok_or("off_target_window")?;
-                check(epoch)?;
-                // SAFETY: catalog-matched main window on the selected monitor.
-                super::interrupt::check()?;
-                if !unsafe { ShowWindowAsync(h, if w.iconic { SW_RESTORE } else { SW_SHOW }) }.as_bool() {
-                    return Err("open_failed".into());
-                }
-                restored = Some((w.pid, start));
-            } else if !crate::catalog::is_default_browser_query(name)
-                && !is_default_browser_path(path)
-                && windows
-                    .iter()
-                    .any(|w| !w.visible && input::on_selected_display_for(probe::hwnd(w.hwnd), None, display_spec))
-                && wake_from_shell(name, epoch, display_spec)?
-            {
-                spawned = true;
-            } else {
-                if !Path::new(path).is_file() {
-                    return Err("open_not_found".into());
-                }
-                check(epoch)?;
-                // Start an installed executable directly with no shell or arguments,
-                // breaking away from StarDive's ChildJob so exiting StarDive never kills it.
-                let mut cmd = std::process::Command::new(path);
-                cmd.current_dir(Path::new(path).parent().ok_or("unsupported_app")?)
-                    .env_clear()
-                    .envs(std::env::vars_os().filter(|(k, _)| {
-                        matches!(
-                            k.to_string_lossy().to_ascii_uppercase().as_str(),
-                            "SYSTEMROOT"
-                                | "WINDIR"
-                                | "USERPROFILE"
-                                | "LOCALAPPDATA"
-                                | "APPDATA"
-                                | "PROGRAMDATA"
-                                | "PATH"
-                                | "TEMP"
-                                | "TMP"
-                                | "USERNAME"
-                                | "USERDOMAIN"
-                                | "PROGRAMFILES"
-                                | "PROGRAMFILES(X86)"
-                                | "PUBLIC"
-                        )
-                    }))
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                super::interrupt::check()?;
-                let _child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
-                spawned = true;
-            }
-        }
-        App::Packaged(id) => {
-            before = probe::raw_windows().into_iter().map(|w| w.hwnd).collect();
-            // SAFETY: activate only the catalog-provided package ID, without arguments.
-            unsafe {
-                let manager: IApplicationActivationManager =
-                    CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
-                        .map_err(|_| "unsupported_app")?;
-                check(epoch)?;
-                super::interrupt::check()?;
-                activated = Some(
-                    manager
-                        .ActivateApplication(&HSTRING::from(id.as_str()), PCWSTR::null(), AO_NONE)
-                        .map_err(|_| "open_failed")?,
-                );
-            }
-        }
+    // Start a verified local executable directly with strictly validated argv
+    // (no shell, no ShellExecute), breaking away from StarDive's ChildJob.
+    let mut cmd = build_sanitized_command(path)?;
+    for arg in args {
+        cmd.arg(arg);
     }
+    super::interrupt::check()?;
+    let _child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
+    Ok(())
+}
+
+fn spawn_explorer_folder(explorer: &str, folder_path: &str, epoch: LaunchEpoch) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if !app_catalog::is_local_exe(explorer) || !catalog::is_plain_local_file(explorer) {
+        return Err("open_unavailable".into());
+    }
+    let raw_arg = app_catalog::format_explorer_folder_arg(folder_path).ok_or_else(|| "open_not_found".to_string())?;
+    super::desktop_guard::require_dispatch()?;
+    check(epoch)?;
+    let mut cmd = build_sanitized_command(explorer)?;
+    // Pass explicitly quoted raw argument so commas in valid folder paths never split Explorer's parser.
+    cmd.raw_arg(raw_arg);
+    super::interrupt::check()?;
+    let _child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_activation(
+    app: App,
+    epoch: LaunchEpoch,
+    display_spec: Option<&str>,
+    activated: Option<u32>,
+    before: Vec<isize>,
+    before_front: Option<isize>,
+    mut requested: bool,
+    spawned: bool,
+    restored: Option<(u32, u64)>,
+) -> Result<Option<Activation>, String> {
     let base_wait = Duration::from_secs(if activated.is_some() { 6 } else { 3 });
     let mut until = Instant::now() + base_wait;
     let mut extended_for_helper = false;
@@ -449,7 +602,11 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
         }
         // SAFETY: read-only query. No launch retry on timeout or focus refusal.
         let front = unsafe { GetForegroundWindow() };
+        let front_raw = front.0 as isize;
+        let folder_window_fresh =
+            !matches!(app, App::Folder(_)) || !before.contains(&front_raw) || before_front != Some(front_raw);
         if foreground_matches(front, &app, activated, display_spec)
+            && folder_window_fresh
             && restored.is_none_or(|(pid, start)| probe::pid_of(front) == pid && probe::start_time(pid) == Some(start))
             && unsafe { !IsIconic(front).as_bool() && GetForegroundWindow() == front }
         {
@@ -458,7 +615,7 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
             }
             let owner = probe::owner_of(front).0;
             return Ok(probe::start_time(owner).map(|start| Activation {
-                hwnd: front.0 as isize,
+                hwnd: front_raw,
                 owner,
                 start,
                 app,
@@ -480,6 +637,26 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
             } else {
                 Err(e.to_owned())
             };
+        }
+        // A newly opened File Explorer folder window (`CabinetWClass`/`ExploreWClass`) may not
+        // automatically steal focus; promote a newly created in-scope folder window, never Taskbar/Desktop.
+        if let App::Folder(explorer) = &app
+            && !requested
+            && Instant::now() >= next_probe
+        {
+            next_probe = Instant::now() + Duration::from_millis(250);
+            if let Some(w) = explorer_folder_windows(explorer).into_iter().find(|w| {
+                !before.contains(&w.hwnd)
+                    && is_explorer_folder_window(probe::hwnd(w.hwnd))
+                    && foreground_matches(probe::hwnd(w.hwnd), &app, None, display_spec)
+            }) {
+                let h = probe::hwnd(w.hwnd);
+                if let Err(e) = check(epoch) {
+                    return if dispatched(requested) { Ok(None) } else { Err(e) };
+                }
+                requested = true;
+                request_focus(h);
+            }
         }
         // A tray restore or launcher can produce a new HWND without taking focus.
         // Re-enumerate, never start a second instance or repeat an activation.
@@ -537,6 +714,207 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
     }
 }
 
+pub(super) fn activate(
+    name: &str,
+    desktop: bool,
+    display_spec: Option<&str>,
+    last_opened_exe: Option<&str>,
+) -> Result<ActivateOutcome, String> {
+    if !desktop || display_spec.is_none() {
+        return Err("off_target_window".into());
+    }
+    super::desktop_guard::require_dispatch()?;
+    let (input, motion) = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
+    let epoch = LaunchEpoch {
+        input,
+        motion,
+        cursor: current_cursor_pos(),
+    };
+
+    // 1. URLs (`http`, `https`, `mailto`): never fall through on refused/invalid schemes.
+    match app_catalog::link_url(name) {
+        Err(code) => return Err(code.into()),
+        Ok(Some(link)) => match link.scheme {
+            app_catalog::OpenLinkScheme::Http | app_catalog::OpenLinkScheme::Https => {
+                let exe = last_opened_exe
+                    .filter(|p| catalog::is_registered_browser_exe(p) && catalog::is_plain_local_file(p))
+                    .map(str::to_string)
+                    .or_else(|| {
+                        catalog::default_browser_cached()
+                            .map(|b| b.exe_path)
+                            .filter(|p| !app_catalog::is_denied_handler_exe(p) && catalog::is_plain_local_file(p))
+                    })
+                    .ok_or_else(|| "open_unavailable".to_string())?;
+                spawn_desktop_exe_args(&exe, &[link.url.as_str()], epoch)?;
+                let activation = wait_activation(
+                    App::Desktop(exe),
+                    epoch,
+                    display_spec,
+                    None,
+                    Vec::new(),
+                    None,
+                    false,
+                    true,
+                    None,
+                )?;
+                return Ok(ActivateOutcome {
+                    activation,
+                    last_browser_update: LastBrowserUpdate::Keep,
+                    kind: OpenKind::Url,
+                });
+            }
+            app_catalog::OpenLinkScheme::Mailto => {
+                let mail = catalog::mailto_handler_command().ok_or_else(|| "open_unavailable".to_string())?;
+                let mut args: Vec<&str> = mail.prefix_args.iter().map(String::as_str).collect();
+                args.push(link.url.as_str());
+                spawn_desktop_exe_args(&mail.exe_path, &args, epoch)?;
+                let activation = wait_activation(
+                    App::Desktop(mail.exe_path),
+                    epoch,
+                    display_spec,
+                    None,
+                    Vec::new(),
+                    None,
+                    false,
+                    true,
+                    None,
+                )?;
+                return Ok(ActivateOutcome {
+                    activation,
+                    last_browser_update: LastBrowserUpdate::Keep,
+                    kind: OpenKind::Draft,
+                });
+            }
+        },
+        Ok(None) => {}
+    }
+
+    // 2. Well-known user folders & verified existing plain directories.
+    let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
+    if let Some(folder_path) = app_catalog::resolve_folder(name, &user_profile, &is_plain_dir) {
+        let root = std::env::var("SystemRoot").map_err(|_| "open_unavailable".to_string())?;
+        let explorer = format!(r"{root}\explorer.exe");
+        if !app_catalog::is_local_exe(&explorer) || !catalog::is_plain_local_file(&explorer) {
+            return Err("open_unavailable".into());
+        }
+        let before: Vec<isize> = explorer_folder_windows(&explorer).into_iter().map(|w| w.hwnd).collect();
+        // SAFETY: read-only foreground query to distinguish newly activated Explorer windows.
+        let before_front = Some(unsafe { GetForegroundWindow() }.0 as isize);
+        spawn_explorer_folder(&explorer, &folder_path, epoch)?;
+        let activation = wait_activation(
+            App::Folder(explorer),
+            epoch,
+            display_spec,
+            None,
+            before,
+            before_front,
+            false,
+            true,
+            None,
+        )?;
+        return Ok(ActivateOutcome {
+            activation,
+            last_browser_update: LastBrowserUpdate::Clear,
+            kind: OpenKind::Folder,
+        });
+    }
+
+    // 3 & 4. Installed multi-ID catalog + visible running desktop window fallback.
+    let app = find(name)?;
+    check(epoch)?;
+    let last_browser_update = match &app {
+        App::Desktop(path) => LastBrowserUpdate::Set(path.clone()),
+        App::Packaged(_) | App::Folder(_) => LastBrowserUpdate::Clear,
+    };
+    let mut activated = None;
+    let mut before = Vec::new();
+    let mut requested = false;
+    let mut spawned = false;
+    let mut restored = None;
+    match &app {
+        App::Desktop(path) => {
+            let windows = desktop_windows(path);
+            let mut in_scope_hits = windows
+                .iter()
+                .filter(|w| w.visible && foreground_matches(probe::hwnd(w.hwnd), &app, None, display_spec));
+            let mut any_visible = windows.iter().filter(|w| w.visible);
+            let mut in_scope_hidden = windows.iter().filter(|w| {
+                !w.visible
+                    && named_main(w, name, path)
+                    && input::on_selected_display_for(probe::hwnd(w.hwnd), None, display_spec)
+                    && probe::pid_of(probe::hwnd(w.hwnd)) == w.pid
+                    && probe::image_path(w.pid).is_some_and(|v| desktop_image(path, &v))
+            });
+            if let Some(w) = in_scope_hits.next() {
+                let h = probe::hwnd(w.hwnd);
+                check(epoch)?;
+                requested = true;
+                // SAFETY: activate topmost Z-order visible window on the shared display (1:1 with macOS NSWorkspace).
+                if unsafe { GetForegroundWindow() } != h || w.iconic {
+                    request_focus(h);
+                }
+            } else if any_visible.next().is_some() {
+                return Err("off_target_window".into());
+            } else if let Some(w) = in_scope_hidden.next() {
+                let h = probe::hwnd(w.hwnd);
+                let start = probe::start_time(w.pid).ok_or("off_target_window")?;
+                check(epoch)?;
+                // SAFETY: catalog-matched main window on the selected monitor.
+                super::interrupt::check()?;
+                if !unsafe { ShowWindowAsync(h, if w.iconic { SW_RESTORE } else { SW_SHOW }) }.as_bool() {
+                    return Err("open_failed".into());
+                }
+                restored = Some((w.pid, start));
+            } else if !crate::catalog::is_default_browser_query(name)
+                && !is_default_browser_path(path)
+                && windows
+                    .iter()
+                    .any(|w| !w.visible && input::on_selected_display_for(probe::hwnd(w.hwnd), None, display_spec))
+                && wake_from_shell(name, epoch, display_spec)?
+            {
+                spawned = true;
+            } else {
+                spawn_desktop_exe_args(path, &[], epoch)?;
+                spawned = true;
+            }
+        }
+        App::Packaged(id) => {
+            before = probe::raw_windows().into_iter().map(|w| w.hwnd).collect();
+            // SAFETY: activate only the catalog-provided package ID, without arguments.
+            unsafe {
+                let manager: IApplicationActivationManager =
+                    CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
+                        .map_err(|_| "unsupported_app")?;
+                super::desktop_guard::require_dispatch()?;
+                check(epoch)?;
+                super::interrupt::check()?;
+                activated = Some(
+                    manager
+                        .ActivateApplication(&HSTRING::from(id.as_str()), PCWSTR::null(), AO_NONE)
+                        .map_err(|_| "open_failed")?,
+                );
+            }
+        }
+        App::Folder(_) => unreachable!("find() only returns Desktop or Packaged"),
+    }
+    let activation = wait_activation(
+        app,
+        epoch,
+        display_spec,
+        activated,
+        before,
+        None,
+        requested,
+        spawned,
+        restored,
+    )?;
+    Ok(ActivateOutcome {
+        activation,
+        last_browser_update,
+        kind: OpenKind::App,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,7 +936,7 @@ mod tests {
         eprintln!("original visible={} minimized={}", main.visible, main.iconic);
         let start = Instant::now();
         let env_display = std::env::var("STARDIVE_DISPLAY").ok();
-        let status = activate(&name, true, env_display.as_deref()).map(|_| ());
+        let status = activate(&name, true, env_display.as_deref(), None).map(|_| ());
         std::thread::sleep(Duration::from_millis(160));
         // SAFETY: read-only verification of the actual foreground process.
         let front = unsafe { GetForegroundWindow() };

@@ -15,7 +15,10 @@
 ## Contract & Bidirectional Parity (macOS ↔ Windows)
 
 <!-- Required whenever touching protocol, brain, safety, security, or macOS/Windows client behavior.
-     Read docs/design/client-contract.md and protocol/client-contract/parity_matrix.json.
+     Contract-as-You-Build: write any new/modified cross-platform capability, OS app/URL/folder `open` rule,
+     OS input synthesis fidelity invariant (hardware keycodes/scancodes), UI/VFX parity rule, or diagnostic
+     observability field directly into docs/design/client-contract.md, protocol/client-contract/parity_matrix.json,
+     shared JSON fixtures, and scripts/ci/check_contract_guard.py in THIS SAME PR — never defer to a follow-up audit.
      If a PR touches contracted files purely for internal refactoring without contract or cross-platform impact,
      uncomment and complete the structured declaration lines below (at least 10 chars of concrete reason):
      Contract-Impact: none — <why no contract/fixture change is needed>
@@ -24,6 +27,7 @@
 
 ## Checklist
 
+- [ ] **Contract-as-You-Build**: Any added/modified/fixed cross-platform capability, `open` rule, OS input synthesis fidelity invariant (hardware keycodes/scancodes), UI/VFX parity rule, or diagnostic observability field is written into `docs/design/client-contract.md`, `protocol/client-contract/parity_matrix.json`, shared JSON fixtures, and `scripts/ci/check_contract_guard.py` in this same PR (never deferred).
 - [ ] Cross-platform contract suites pass locally (`pytest tests/test_client_contract.py`, Swift `ClientContract`, Rust `client_contract`; `docs/design/client-contract.md` and `protocol/client-contract/` updated if behavior/errors/constants changed).
 - [ ] **Bidirectional Parity (Scheme A)**: macOS and Windows stay aligned, or any temporary single-platform gap is explicitly registered in `protocol/client-contract/parity_matrix.json` with `reason` and `tracking`.
 - [ ] `make ci` passes on my machine (CI runs the same checks; see CONTRIBUTING.md).

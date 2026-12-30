@@ -99,6 +99,38 @@
       }
     },
     {
+      "id": "CAP-PRIM-04",
+      "area": "primitives",
+      "rule": "R-PLAN-12",
+      "summary": "OS input synthesis fidelity (real hardware keycodes/scancodes via CGKeyCode on macOS and MapVirtualKeyExW/MapVirtualKeyW MAPVK_VK_TO_VSC + Set-1 fallback wScan on Windows while preserving KEYEVENTF_UNICODE UTF-16 wScan) and secret/PII-free platform-appropriate diagnostics (structured drive_keys/open_diag on Windows; sanitized diagnostic status logs on macOS).",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/EventPoster.swift", "app/Sources/FreefallClient/KeyboardLayout.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows/src/keys.rs", "clients/windows/src/win/input.rs"],
+        "tests": ["clients/windows/src/keys.rs", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
+      "id": "CAP-OPEN-01",
+      "area": "primitives",
+      "rule": "R-OPEN-01",
+      "summary": "Symmetric multi-ID app, URL (http/https/mailto with Windows drive-path exemption), and folder open resolution from live OS metadata (Identity strictly outranks Localized, ties fail closed without guessing or falling through: ambiguous_app on Windows and nil->open_not_found on macOS, running-process fallback, zero hardcoded third-party brand aliases) with sanitized diagnostics.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/OpenTarget.swift", "app/Sources/FreefallClient/ApplicationNames.swift", "app/Sources/FreefallClient/Executor.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows/src/catalog.rs", "clients/windows/src/win/catalog.rs", "clients/windows/src/win/launch.rs", "clients/core/src/session.rs"],
+        "tests": ["clients/windows/src/catalog.rs", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-SAFE-01",
       "area": "safety",
       "rule": "R-G1-01",

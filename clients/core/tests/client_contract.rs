@@ -1745,3 +1745,247 @@ fn error_feedback_and_command_result_schema_cases_match_rust_protocol() {
         );
     }
 }
+
+#[test]
+fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
+    // 1. Validate protocol/client-contract/open_resolution.json schema and coverage.
+    let doc: Value = load_contract_json("open_resolution.json");
+    assert_eq!(doc["schema"], 1);
+    let url_cases = doc["url_cases"].as_array().expect("url_cases must be array");
+    let folder_cases = doc["folder_cases"].as_array().expect("folder_cases must be array");
+    let app_cases = doc["app_cases"].as_array().expect("app_cases must be array");
+    assert!(url_cases.len() >= 8);
+    assert!(folder_cases.len() >= 5);
+    assert!(app_cases.len() >= 7);
+
+    let mut seen_ids = BTreeSet::new();
+    for c in url_cases.iter().chain(folder_cases.iter()).chain(app_cases.iter()) {
+        let cid = c["id"].as_str().expect("case id").to_string();
+        assert!(seen_ids.insert(cid.clone()), "duplicate open_resolution id {cid}");
+        assert!(
+            c["rule"].as_str().is_some_and(|r| r.starts_with("R-OPEN-")),
+            "{cid}: rule must start with R-OPEN-"
+        );
+    }
+
+    // 2. Verify CAP-OPEN-01 and CAP-PRIM-04 are registered as implemented on both macOS and Windows.
+    let matrix: ParityMatrixFile = load_contract_json("parity_matrix.json");
+    for cap_id in ["CAP-OPEN-01", "CAP-PRIM-04"] {
+        let cap = matrix
+            .capabilities
+            .iter()
+            .find(|c| c["id"].as_str() == Some(cap_id))
+            .unwrap_or_else(|| panic!("parity_matrix.json missing {cap_id}"));
+        for side in ["macos", "windows"] {
+            assert_eq!(cap[side]["status"].as_str(), Some("implemented"), "{cap_id}.{side}");
+            for field in ["code", "tests"] {
+                let paths = cap[side][field]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{cap_id}.{side}.{field} missing"));
+                assert!(!paths.is_empty(), "{cap_id}.{side}.{field} must not be empty");
+                for p in paths {
+                    let rel = p.as_str().expect("path string");
+                    assert!(repo_root().join(rel).exists(), "{cap_id}.{side}.{field}: missing {rel}");
+                }
+            }
+        }
+    }
+
+    // 3. Exercise Client `open` receipts (app / url / draft / folder) and secret-free open_diag logs.
+    struct OpenContractInput {
+        last_via: Option<&'static str>,
+    }
+    impl freefall_client_core::backend::Input for OpenContractInput {
+        fn name(&self) -> &'static str {
+            "win32"
+        }
+        fn supports_open_app(&self) -> bool {
+            true
+        }
+        fn open_app(&mut self, name: &str) -> Result<(), String> {
+            self.last_via = None;
+            match name {
+                "Notepad" => Ok(()),
+                // Query "Music" matches a folder alias name, but backend resolves it as an app (`workspace:app`).
+                "Music" => {
+                    self.last_via = Some("workspace:app");
+                    Ok(())
+                }
+                "https://example.com" => {
+                    self.last_via = Some("workspace:url");
+                    Ok(())
+                }
+                "mailto:user@example.com?subject=hi" => {
+                    self.last_via = Some("workspace:draft");
+                    Ok(())
+                }
+                "desktop" => {
+                    self.last_via = Some("workspace:folder");
+                    Ok(())
+                }
+                "SecretMissingApp123" => Err("open_not_found".into()),
+                "SecretAmbiguousApp456" => Err("ambiguous_app".into()),
+                "file:///etc/passwd" => Err("open_scheme_refused".into()),
+                "https://user:pass@example.com" => Err("open_invalid_url".into()),
+                _ => Err("open_not_found".into()),
+            }
+        }
+        fn open_state(&self) -> &'static str {
+            "foreground"
+        }
+        fn take_posted_via(&mut self) -> Option<&'static str> {
+            self.last_via.take()
+        }
+        fn post(
+            &mut self,
+            _events: &[PlannedEvent],
+            _mode: Mode,
+            _target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            Ok("hid-events")
+        }
+        fn held(&self) -> Vec<String> {
+            vec![]
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+    }
+
+    let (client_tx, mut peer) = mem_pair();
+    let (mut backends, _) = fakes::backends();
+    backends.input = Box::new(OpenContractInput { last_via: None });
+    let token = "fedcba9876543210fedcba9876543210";
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.platform = Some("windows".into());
+    cfg.owner_token = Some(token.into());
+    let mut client = Client::new(cfg, client_tx, backends);
+
+    let peer_handle = std::thread::spawn(move || {
+        let mut nonce = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while nonce.is_none() && Instant::now() < deadline {
+            for env in drain_text_envelopes(&mut peer) {
+                if env.kind == ev::SESSION_CREATE {
+                    nonce = env.data["owner_nonce"].as_str().map(String::from);
+                }
+            }
+            if nonce.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let nonce = nonce.expect("expected session.create with owner_nonce");
+        let proof = freefall_client_core::owner::proof(token, freefall_client_core::owner::Role::Brain, &nonce);
+        send_brain_event(
+            &mut peer,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_open_contract", "brain": "freefall/0.2", "owner_proof": proof }),
+        );
+        peer
+    });
+    client.start(Duration::from_secs(2)).unwrap();
+    let mut peer = peer_handle.join().unwrap();
+    let _ = drain_text_envelopes(&mut peer);
+
+    let cases = [
+        ("o_app", "open \"Notepad\"", true, Some("app"), Some("Notepad"), None),
+        // Backend-reported `workspace:app` for "Music" MUST emit `open: "app"` (never guess "folder"),
+        // and internal `"workspace:app"` MUST never leak onto wire `via`.
+        ("o_music_app", "open \"Music\"", true, Some("app"), Some("Music"), None),
+        ("o_url", "open \"https://example.com\"", true, Some("url"), None, None),
+        (
+            "o_draft",
+            "open \"mailto:user@example.com?subject=hi\"",
+            true,
+            Some("draft"),
+            None,
+            None,
+        ),
+        ("o_dir", "open \"desktop\"", true, Some("folder"), None, None),
+        (
+            "o_miss",
+            "open \"SecretMissingApp123\"",
+            false,
+            None,
+            None,
+            Some("open_not_found"),
+        ),
+        (
+            "o_ambig",
+            "open \"SecretAmbiguousApp456\"",
+            false,
+            None,
+            None,
+            Some("ambiguous_app"),
+        ),
+        (
+            "o_scheme",
+            "open \"file:///etc/passwd\"",
+            false,
+            None,
+            None,
+            Some("open_scheme_refused"),
+        ),
+        (
+            "o_invalid",
+            "open \"https://user:pass@example.com\"",
+            false,
+            None,
+            None,
+            Some("open_invalid_url"),
+        ),
+    ];
+
+    for (cmd_id, line, expect_ok, expect_open, expect_app, expect_err) in cases {
+        send_brain_event(
+            &mut peer,
+            ev::COMMANDS,
+            json!({ "cmds": [{ "cmd_id": cmd_id, "line": line, "mode": "drive" }] }),
+        );
+        client.pump(Duration::from_millis(200)).unwrap();
+        let (receipts, nacks) = drain_receipts_and_nacks(&mut peer);
+        assert!(nacks.is_empty(), "{cmd_id}: unexpected NACKs {nacks:?}");
+        assert_eq!(receipts.len(), 1, "{cmd_id}: expected 1 receipt");
+        let r = &receipts[0].1;
+        assert_eq!(r["ok"], expect_ok, "{cmd_id}: {r}");
+        if expect_ok {
+            assert_eq!(r["observed"]["via"], "workspace", "{cmd_id}");
+            assert_eq!(r["observed"]["open"].as_str(), expect_open, "{cmd_id}");
+            assert_eq!(
+                r["observed"].get("opened_app").and_then(Value::as_str),
+                expect_app,
+                "{cmd_id}"
+            );
+        } else {
+            assert_eq!(r["error"].as_str(), expect_err, "{cmd_id}");
+            assert_eq!(r["observed"]["via"], "none", "{cmd_id}");
+            assert_eq!(r["observed"]["posted"], "0", "{cmd_id}");
+        }
+    }
+
+    // Verify sanitized open_diag records were logged WITHOUT leaking raw queries, credentials, or paths.
+    let joined_log = client.log.join("\n");
+    for expected in [
+        "open_diag code=open_not_found query_kind=app",
+        "open_diag code=ambiguous_app query_kind=app",
+        "open_diag code=open_scheme_refused query_kind=url",
+        "open_diag code=open_invalid_url query_kind=url",
+    ] {
+        assert!(
+            joined_log.contains(expected),
+            "client.log missing sanitized diagnostic {expected:?}; log=\n{joined_log}"
+        );
+    }
+    for secret in [
+        "SecretMissingApp123",
+        "SecretAmbiguousApp456",
+        "/etc/passwd",
+        "user:pass",
+    ] {
+        assert!(
+            !joined_log.contains(secret),
+            "client.log leaked sensitive open query token {secret:?}; log=\n{joined_log}"
+        );
+    }
+}

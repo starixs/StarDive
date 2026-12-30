@@ -7,6 +7,8 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
+use std::io::Write;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Input;
@@ -19,8 +21,8 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, GetKeyboardState, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
-    KEYBD_EVENT_FLAGS, KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput,
-    SetKeyboardState, VIRTUAL_KEY, VkKeyScanExW,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyExW, MapVirtualKeyW,
+    SendInput, SetKeyboardState, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, IsWindow,
@@ -71,6 +73,9 @@ pub struct WinInput {
     /// windows never overwrite where a held modifier must be released.
     bg_key_targets: Vec<(String, TargetBinding, Option<isize>)>,
     activated: Option<super::launch::Activation>,
+    /// Verified local `.exe` path of the last desktop app opened in this session
+    /// (for routing subsequent `http`/`https` URLs to a browser the task just opened, 1:1 with macOS).
+    last_opened_exe: Option<String>,
     // Full-screen background typing stays bound to the last successful click.
     clicked: Option<(TargetBinding, isize)>,
     /// Structural executable identity `(exe_name, stem)` of the bound background target.
@@ -670,6 +675,63 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     }
 }
 
+fn scan_fn(layout: HKL) -> impl Fn(u16) -> u16 {
+    move |vk| {
+        // SAFETY: pure virtual-key to hardware scan-code translation (`CAP-PRIM-04`).
+        let mut code = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, Some(layout)) };
+        if code == 0 {
+            code = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) };
+        }
+        let scan = (code & 0xFF) as u16;
+        if scan != 0 { scan } else { keys::set1_fallback_scan(vk) }
+    }
+}
+
+fn diag_log_dir() -> Option<std::path::PathBuf> {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let service_logs = std::path::PathBuf::from(local_app_data)
+            .join("StarDive")
+            .join("Service")
+            .join(".stardive")
+            .join("logs");
+        if service_logs.is_dir() {
+            return Some(service_logs);
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let legacy_logs = std::path::PathBuf::from(profile).join(".stardive").join("logs");
+        if legacy_logs.is_dir() {
+            return Some(legacy_logs);
+        }
+    }
+    None
+}
+
+/// Emit a secret/PII-free structured diagnostic line (`CAP-PRIM-04`) to stderr and,
+/// when StarDive's desktop log directory exists (`%LOCALAPPDATA%\StarDive\Service\.stardive\logs`,
+/// falling back to `%USERPROFILE%\.stardive\logs`), best-effort append it to a dedicated
+/// size-capped `desktop-input.log` (avoiding sharing contention with `desktop-bridge.log`).
+pub(super) fn record_diag_line(line: &str) {
+    static DIAG_LOG_LOCK: Mutex<()> = Mutex::new(());
+    let clean = line.replace(['\r', '\n'], " ");
+    eprintln!("{clean}");
+    let Some(dir) = diag_log_dir() else {
+        return;
+    };
+    let _guard = DIAG_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let log = dir.join("desktop-input.log");
+    if let Ok(meta) = std::fs::metadata(&log)
+        && meta.len() > 262_144
+    {
+        let backup = dir.join("desktop-input.1.log");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&log, &backup);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+        let _ = writeln!(file, "{clean}");
+    }
+}
+
 struct Physical(DPI_AWARENESS_CONTEXT);
 impl Physical {
     fn enter() -> Result<Self, String> {
@@ -919,10 +981,12 @@ impl WinInput {
         let is_drag = is_drag_sequence(events);
         let mut first_posted_at: Option<Instant> = None;
         let mut drop_posted_at: Option<Instant> = None;
-        let driven = keys::drive_checked(
+        let mut key_stats = keys::KeyboardDispatchStats::default();
+        let driven = keys::drive_checked_with_scan(
             events,
             screen,
             &layout_fn(layout),
+            &scan_fn(layout),
             &mut self.held,
             &mut |batch| {
                 guarded_send(
@@ -949,8 +1013,11 @@ impl WinInput {
                         }
                         let pre = Instant::now();
                         let sent = super::interrupt::send(records, self.swapped, send_raw);
-                        if sent > 0 && first_posted_at.is_none() {
-                            first_posted_at = Some(pre);
+                        if sent > 0 {
+                            key_stats.record(&records[..sent.min(records.len())]);
+                            if first_posted_at.is_none() {
+                                first_posted_at = Some(pre);
+                            }
                         }
                         if is_drag
                             && sent > 0
@@ -974,6 +1041,11 @@ impl WinInput {
             },
             &super::interrupt::check,
         );
+        if key_stats.vk_count > 0 || key_stats.unicode_count > 0 {
+            // SAFETY: read-only foreground window class name for sanitized diagnostics (`CAP-PRIM-04`).
+            let fg_class = probe::class_name(unsafe { GetForegroundWindow() });
+            record_diag_line(&keys::format_keyboard_diag(key_stats, &fg_class));
+        }
         self.posted_at = if driven.is_ok() {
             drop_posted_at.or(first_posted_at)
         } else {
@@ -1033,9 +1105,25 @@ impl Input for WinInput {
         self.posted_via = None;
         self.activated = None;
         let display_spec = self.display_filter.resolve();
-        self.activated = super::launch::activate(name, self.supports_open_app(), display_spec.as_deref())?;
+        let outcome = super::launch::activate(
+            name,
+            self.supports_open_app(),
+            display_spec.as_deref(),
+            self.last_opened_exe.as_deref(),
+        )?;
+        self.activated = outcome.activation;
+        match outcome.last_browser_update {
+            super::launch::LastBrowserUpdate::Keep => {}
+            super::launch::LastBrowserUpdate::Set(path) => self.last_opened_exe = Some(path),
+            super::launch::LastBrowserUpdate::Clear => self.last_opened_exe = None,
+        }
         self.posted_at = Some(Instant::now());
-        self.posted_via = Some("workspace");
+        self.posted_via = Some(match outcome.kind {
+            super::launch::OpenKind::App => "workspace:app",
+            super::launch::OpenKind::Url => "workspace:url",
+            super::launch::OpenKind::Draft => "workspace:draft",
+            super::launch::OpenKind::Folder => "workspace:folder",
+        });
         Ok(())
     }
 
@@ -1161,11 +1249,14 @@ impl Input for WinInput {
     }
 
     fn release_all(&mut self) -> Result<Vec<String>, String> {
-        self.release_with(keys::release_records)
+        self.release_with(keys::release_records_with_scan)
     }
 
     fn let_go(&mut self) -> Result<Vec<String>, String> {
-        self.release_with(keys::let_go_records)
+        // Scope `last_opened_exe` strictly to the current task: `session.rs` calls `let_go()`
+        // at every task end / interrupt / stop, while mid-task `release_all()` preserves it.
+        self.last_opened_exe = None;
+        self.release_with(keys::let_go_records_with_scan)
     }
 
     fn take_posted_at(&mut self) -> Option<Instant> {
@@ -1185,7 +1276,7 @@ impl Input for WinInput {
     }
 }
 
-type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;
+type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>, &dyn Fn(u16) -> u16) -> Vec<keys::Record>;
 
 impl WinInput {
     fn record_background_target(&mut self, pid: u32) {
@@ -1298,7 +1389,7 @@ impl WinInput {
         let mut names = self.held.names();
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_release(front_layout);
-        let records = records_for(&self.held, screen, &layout_fn(layout));
+        let records = records_for(&self.held, screen, &layout_fn(layout), &scan_fn(layout));
         // Forget them either way: retrying a blocked release would only repeat.
         self.held.clear();
         // Release unconditionally (1:1 with macOS #699 Executor.releaseAll):
@@ -1329,6 +1420,23 @@ impl WinInput {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn let_go_clears_task_scoped_last_opened_exe_while_release_all_preserves_it() {
+        let mut input = WinInput {
+            last_opened_exe: Some(r"C:\Program Files\SampleBrowser\sbrowser.exe".into()),
+            ..WinInput::default()
+        };
+        // Mid-task `release_all` (no held keys) keeps the current task's opened browser.
+        assert_eq!(input.release_all(), Ok(Vec::new()));
+        assert_eq!(
+            input.last_opened_exe.as_deref(),
+            Some(r"C:\Program Files\SampleBrowser\sbrowser.exe")
+        );
+        // Task-end `let_go` clears `last_opened_exe` so a later task routes URLs to the system default browser.
+        assert_eq!(input.let_go(), Ok(Vec::new()));
+        assert_eq!(input.last_opened_exe, None);
+    }
 
     #[test]
     fn is_drag_sequence_distinguishes_drags_from_clicks() {

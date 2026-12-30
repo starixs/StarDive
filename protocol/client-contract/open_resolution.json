@@ -1,0 +1,358 @@
+{
+  "schema": 1,
+  "description": "Cross-platform CAP-OPEN-01 open target resolution contract cases shared by Python, Swift (macOS), and Rust (Windows): URL validation, well-known and plain folder resolution, and multi-ID application matching (Identity > Localized, ties fail closed as ambiguous, zero hardcoded brand aliases).",
+  "url_cases": [
+    {
+      "id": "OPEN-URL-01/https-basic",
+      "rule": "R-OPEN-01",
+      "input": "https://example.com",
+      "expect": "url",
+      "expect_scheme": "https"
+    },
+    {
+      "id": "OPEN-URL-02/http-localhost-port",
+      "rule": "R-OPEN-01",
+      "input": "http://localhost:8080",
+      "expect": "url",
+      "expect_scheme": "http"
+    },
+    {
+      "id": "OPEN-URL-03/mailto-subject",
+      "rule": "R-OPEN-01",
+      "input": "mailto:user@example.com?subject=hi",
+      "expect": "draft",
+      "expect_scheme": "mailto"
+    },
+    {
+      "id": "OPEN-URL-04/refused-file-scheme",
+      "rule": "R-OPEN-02",
+      "input": "file:///etc/passwd",
+      "expect": "error",
+      "expect_error": "open_scheme_refused"
+    },
+    {
+      "id": "OPEN-URL-05/refused-javascript-scheme",
+      "rule": "R-OPEN-02",
+      "input": "javascript:alert(1)",
+      "expect": "error",
+      "expect_error": "open_scheme_refused"
+    },
+    {
+      "id": "OPEN-URL-06/invalid-userinfo",
+      "rule": "R-OPEN-02",
+      "input": "https://user:pass@example.com",
+      "expect": "error",
+      "expect_error": "open_invalid_url"
+    },
+    {
+      "id": "OPEN-URL-07/invalid-backslash",
+      "rule": "R-OPEN-02",
+      "input": "https://example.com\\bad",
+      "expect": "error",
+      "expect_error": "open_invalid_url"
+    },
+    {
+      "id": "OPEN-URL-08/invalid-control-percent-encoded",
+      "rule": "R-OPEN-02",
+      "input": "https://example.com/%00bad",
+      "expect": "error",
+      "expect_error": "open_invalid_url"
+    },
+    {
+      "id": "OPEN-URL-09/invalid-mailto-extra-param",
+      "rule": "R-OPEN-02",
+      "input": "mailto:user@example.com?cc=other@example.com",
+      "expect": "error",
+      "expect_error": "open_invalid_url"
+    },
+    {
+      "id": "OPEN-URL-10/plain-name-not-url",
+      "rule": "R-OPEN-01",
+      "input": "Notes",
+      "expect": "not_url"
+    },
+    {
+      "id": "OPEN-URL-11/windows-drive-path-not-url",
+      "rule": "R-OPEN-01",
+      "input": "C:\\SyntheticProfile\\tester\\Desktop",
+      "expect": "not_url"
+    }
+  ],
+  "folder_cases": [
+    {
+      "id": "OPEN-DIR-01/desktop",
+      "rule": "R-OPEN-03",
+      "input": "desktop",
+      "expect_subpath": "Desktop"
+    },
+    {
+      "id": "OPEN-DIR-02/downloads",
+      "rule": "R-OPEN-03",
+      "input": "downloads",
+      "expect_subpath": "Downloads"
+    },
+    {
+      "id": "OPEN-DIR-03/documents",
+      "rule": "R-OPEN-03",
+      "input": "documents",
+      "expect_subpath": "Documents"
+    },
+    {
+      "id": "OPEN-DIR-04/home",
+      "rule": "R-OPEN-03",
+      "input": "home",
+      "expect_subpath": ""
+    },
+    {
+      "id": "OPEN-DIR-05/traversal-rejected",
+      "rule": "R-OPEN-03",
+      "input": "../secret",
+      "expect_subpath": null
+    }
+  ],
+  "app_cases": [
+    {
+      "id": "OPEN-APP-01/identity-beats-localized",
+      "rule": "R-OPEN-04",
+      "query": "Notes",
+      "catalog": [
+        {
+          "id": "localized_notes",
+          "display_name": "Notes",
+          "bundle_id": "com.example.localizednotes",
+          "bundle_name": "LocalizedNotes",
+          "localized_display_names": { "en": "Notes" },
+          "exe_path": "C:\\Apps\\LocalizedNotes\\localized_notes.exe",
+          "exe_stem": "localized_notes",
+          "aumid": null,
+          "product_names": ["Localized Notes"],
+          "file_descriptions": ["Localized Notes App"]
+        },
+        {
+          "id": "identity_notes",
+          "display_name": "笔记应用",
+          "bundle_id": "com.example.notes",
+          "bundle_name": "Notes",
+          "localized_display_names": { "zh-Hans": "笔记应用" },
+          "exe_path": "C:\\Apps\\Notes\\Notes.exe",
+          "exe_stem": "notes",
+          "aumid": null,
+          "product_names": ["Notes"],
+          "file_descriptions": ["Notes Application"]
+        }
+      ],
+      "expect_outcome": "found",
+      "expect_winner_id": "identity_notes"
+    },
+    {
+      "id": "OPEN-APP-02/identity-bundle-or-aumid",
+      "rule": "R-OPEN-04",
+      "query": "Example.SampleNotes_8wekyb3d8bbwe!App",
+      "macos_query": "com.example.samplenotes",
+      "windows_query": "Example.SampleNotes_8wekyb3d8bbwe!App",
+      "catalog": [
+        {
+          "id": "sample_notes",
+          "display_name": "样例记事",
+          "bundle_id": "com.example.samplenotes",
+          "bundle_name": "SampleNotes",
+          "localized_display_names": { "zh-Hans": "样例记事" },
+          "exe_path": null,
+          "exe_stem": null,
+          "aumid": "Example.SampleNotes_8wekyb3d8bbwe!App",
+          "product_names": [],
+          "file_descriptions": []
+        }
+      ],
+      "expect_outcome": "found",
+      "expect_winner_id": "sample_notes"
+    },
+    {
+      "id": "OPEN-APP-03/identity-short-package-prefix",
+      "rule": "R-OPEN-04",
+      "query": "Example.SampleCalc",
+      "macos_query": "com.example.samplecalc",
+      "windows_query": "Example.SampleCalc",
+      "catalog": [
+        {
+          "id": "sample_calc",
+          "display_name": "样例计算器",
+          "bundle_id": "com.example.samplecalc",
+          "bundle_name": "SampleCalc",
+          "localized_display_names": { "zh-Hans": "样例计算器" },
+          "exe_path": null,
+          "exe_stem": null,
+          "aumid": "Example.SampleCalc_8wekyb3d8bbwe!App",
+          "product_names": [],
+          "file_descriptions": []
+        }
+      ],
+      "expect_outcome": "found",
+      "expect_winner_id": "sample_calc"
+    },
+    {
+      "id": "OPEN-APP-04/multi-locale-product-en",
+      "rule": "R-OPEN-04",
+      "query": "Sample Chat",
+      "catalog": [
+        {
+          "id": "sample_chat",
+          "display_name": "样例聊天",
+          "bundle_id": "com.example.samplechat",
+          "bundle_name": "Sample Chat",
+          "localized_display_names": { "en": "Sample Chat", "zh-Hans": "样例聊天" },
+          "exe_path": "C:\\Apps\\SampleChat\\SampleChat.exe",
+          "exe_stem": "samplechat",
+          "aumid": null,
+          "product_names": ["Sample Chat", "样例聊天"],
+          "file_descriptions": ["Sample Chat Messenger", "样例聊天客户端"]
+        }
+      ],
+      "expect_outcome": "found",
+      "expect_winner_id": "sample_chat"
+    },
+    {
+      "id": "OPEN-APP-05/multi-locale-product-zh",
+      "rule": "R-OPEN-04",
+      "query": "样例聊天",
+      "catalog": [
+        {
+          "id": "sample_chat",
+          "display_name": "Sample Chat",
+          "bundle_id": "com.example.samplechat",
+          "bundle_name": "Sample Chat",
+          "localized_display_names": { "en": "Sample Chat", "zh-Hans": "样例聊天" },
+          "exe_path": "C:\\Apps\\SampleChat\\SampleChat.exe",
+          "exe_stem": "samplechat",
+          "aumid": null,
+          "product_names": ["Sample Chat", "样例聊天"],
+          "file_descriptions": ["Sample Chat Messenger", "样例聊天客户端"]
+        }
+      ],
+      "expect_outcome": "found",
+      "expect_winner_id": "sample_chat"
+    },
+    {
+      "id": "OPEN-APP-06/identity-tie-ambiguous-no-fallthrough",
+      "rule": "R-OPEN-05",
+      "query": "tool",
+      "catalog": [
+        {
+          "id": "tool_a",
+          "display_name": "Tool A",
+          "bundle_id": "com.example.toola",
+          "bundle_name": "tool",
+          "localized_display_names": { "en": "Tool A" },
+          "exe_path": "C:\\Apps\\ToolA\\tool.exe",
+          "exe_stem": "tool",
+          "aumid": null,
+          "product_names": ["tool"],
+          "file_descriptions": []
+        },
+        {
+          "id": "tool_b",
+          "display_name": "Tool B",
+          "bundle_id": "com.example.toolb",
+          "bundle_name": "tool",
+          "localized_display_names": { "en": "Tool B" },
+          "exe_path": "C:\\Apps\\ToolB\\tool.exe",
+          "exe_stem": "tool",
+          "aumid": null,
+          "product_names": ["tool"],
+          "file_descriptions": []
+        },
+        {
+          "id": "tool_c_localized",
+          "display_name": "tool",
+          "bundle_id": "com.example.other",
+          "bundle_name": "OtherApp",
+          "localized_display_names": { "en": "tool" },
+          "exe_path": "C:\\Apps\\Other\\other.exe",
+          "exe_stem": "other",
+          "aumid": null,
+          "product_names": ["OtherApp"],
+          "file_descriptions": ["tool"]
+        }
+      ],
+      "expect_outcome": "ambiguous",
+      "expect_winner_id": null
+    },
+    {
+      "id": "OPEN-APP-07/localized-tie-ambiguous",
+      "rule": "R-OPEN-05",
+      "query": "工具",
+      "catalog": [
+        {
+          "id": "util_a",
+          "display_name": "工具",
+          "bundle_id": "com.example.utila",
+          "bundle_name": "UtilA",
+          "localized_display_names": { "zh-Hans": "工具" },
+          "exe_path": "C:\\Apps\\UtilA\\util_a.exe",
+          "exe_stem": "util_a",
+          "aumid": null,
+          "product_names": ["UtilA"],
+          "file_descriptions": ["工具"]
+        },
+        {
+          "id": "util_b",
+          "display_name": "工具",
+          "bundle_id": "com.example.utilb",
+          "bundle_name": "UtilB",
+          "localized_display_names": { "zh-Hans": "工具" },
+          "exe_path": "C:\\Apps\\UtilB\\util_b.exe",
+          "exe_stem": "util_b",
+          "aumid": null,
+          "product_names": ["UtilB"],
+          "file_descriptions": ["工具"]
+        }
+      ],
+      "expect_outcome": "ambiguous",
+      "expect_winner_id": null
+    },
+    {
+      "id": "OPEN-APP-08/flags-rejected-not-found",
+      "rule": "R-OPEN-05",
+      "query": "SampleChat --flag",
+      "catalog": [
+        {
+          "id": "sample_chat",
+          "display_name": "样例聊天",
+          "bundle_id": "com.example.samplechat",
+          "bundle_name": "SampleChat",
+          "localized_display_names": { "zh-Hans": "样例聊天" },
+          "exe_path": "C:\\Apps\\SampleChat\\SampleChat.exe",
+          "exe_stem": "samplechat",
+          "aumid": null,
+          "product_names": ["SampleChat"],
+          "file_descriptions": []
+        }
+      ],
+      "expect_outcome": "not_found",
+      "expect_winner_id": null
+    },
+    {
+      "id": "OPEN-APP-09/raw-path-rejected-not-found",
+      "rule": "R-OPEN-05",
+      "query": "C:\\Apps\\SampleChat\\SampleChat.exe",
+      "macos_query": "/Applications/SampleChat.app/Contents/MacOS/SampleChat",
+      "windows_query": "C:\\Apps\\SampleChat\\SampleChat.exe",
+      "catalog": [
+        {
+          "id": "sample_chat",
+          "display_name": "样例聊天",
+          "bundle_id": "com.example.samplechat",
+          "bundle_name": "SampleChat",
+          "localized_display_names": { "zh-Hans": "样例聊天" },
+          "exe_path": "C:\\Apps\\SampleChat\\SampleChat.exe",
+          "exe_stem": "samplechat",
+          "aumid": null,
+          "product_names": ["SampleChat"],
+          "file_descriptions": []
+        }
+      ],
+      "expect_outcome": "not_found",
+      "expect_winner_id": null
+    }
+  ]
+}
