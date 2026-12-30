@@ -10,7 +10,7 @@ use crate::drive_readback::{
 use freefall_client_core::privacy::TargetBinding;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
@@ -280,23 +280,51 @@ const CAPTURE_MASK_INITIAL_WAIT: Duration = Duration::from_millis(80);
 /// indefinitely (1:1 with macOS `initialScanGrace`).
 const CAPTURE_MASK_INITIAL_GRACE: Duration = Duration::from_millis(350);
 const CAPTURE_MASK_WORKER_QUEUE: usize = 16;
+const CAPTURE_MASK_WORKER_THREADS: usize = 3;
 
-fn worker_with_capacity(slot: &OnceLock<mpsc::SyncSender<Job>>, cap: usize) -> &mpsc::SyncSender<Job> {
+fn worker_pool(slot: &OnceLock<mpsc::SyncSender<Job>>, cap: usize, threads: usize) -> &mpsc::SyncSender<Job> {
     slot.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<Job>(cap.max(1));
-        std::thread::spawn(move || {
-            let Ok(_com) = super::initialize_com() else { return };
-            // SAFETY: this MTA owns the client and all returned elements.
-            let Ok(uia) = (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
-            else {
-                return;
-            };
-            for job in rx {
-                job(&uia)
-            }
-        });
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for idx in 0..threads.max(1) {
+            let rx_clone = Arc::clone(&shared_rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("secure-mask-uia-{idx}"))
+                .spawn(move || {
+                    let Ok(_com) = super::initialize_com() else { return };
+                    // SAFETY: each MTA worker thread owns its COM apartment and UIA client.
+                    let Ok(uia) =
+                        (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+                    else {
+                        return;
+                    };
+                    loop {
+                        let job = {
+                            let Ok(guard) = rx_clone.lock() else { break };
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(job) => job(&uia),
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
         tx
     })
+}
+
+struct ActiveScanGuard {
+    active: Arc<Mutex<HashSet<u32>>>,
+    pid: u32,
+}
+
+impl Drop for ActiveScanGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(&self.pid);
+        }
+    }
 }
 
 unsafe fn hwnd_bounds_f64(h: HWND) -> Option<[f64; 4]> {
@@ -585,6 +613,7 @@ pub(super) struct CaptureSecureMask {
     by_pid: HashMap<u32, (Instant, Vec<[f64; 4]>)>,
     unseen_first_seen: HashMap<u32, Instant>,
     flights: HashMap<u32, CaptureMaskFlight>,
+    active_worker_pids: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl CaptureSecureMask {
@@ -642,7 +671,8 @@ impl CaptureSecureMask {
         self.unseen_first_seen
             .retain(|pid, _| target_set.contains(pid) && !self.by_pid.contains_key(pid));
 
-        let mut unseen_pids: Vec<u32> = Vec::new();
+        let actual_grab = !initial_wait.is_zero();
+        let mut unseen_within_grace: Vec<u32> = Vec::new();
         for &pid in target_pids {
             if pid == 0 || pid == self_pid {
                 continue;
@@ -650,12 +680,25 @@ impl CaptureSecureMask {
             let due = match self.by_pid.get(&pid) {
                 Some((at, _)) => now.saturating_duration_since(*at) >= CAPTURE_MASK_TTL,
                 None => {
-                    self.unseen_first_seen.entry(pid).or_insert(now);
-                    unseen_pids.push(pid);
+                    // Only start the 350 ms first-frame hold clock on an actual frame grab
+                    // (`grab_planned`), never during 30 FPS `sample_change` pre-warming, so
+                    // FramePacer cooldown cannot burn the first-frame grace before frame #1.
+                    if actual_grab {
+                        let started = *self.unseen_first_seen.entry(pid).or_insert(now);
+                        if now.saturating_duration_since(started) < CAPTURE_MASK_INITIAL_GRACE {
+                            unseen_within_grace.push(pid);
+                        }
+                    }
                     true
                 }
             };
+            let worker_busy = self
+                .active_worker_pids
+                .lock()
+                .ok()
+                .is_some_and(|set| set.contains(&pid));
             if due
+                && !worker_busy
                 && !self.flights.contains_key(&pid)
                 && let Some(rx) = dispatch(pid)
             {
@@ -663,10 +706,11 @@ impl CaptureSecureMask {
             }
         }
 
-        // Bounded wait on newly visible unseen PIDs during actual frame grabs (1:1 with macOS #966).
-        if !initial_wait.is_zero() && !unseen_pids.is_empty() {
+        // Bounded wait ONLY for newly visible unseen PIDs still within their 350 ms first-frame
+        // grace window (never blocking 80 ms/frame once grace has expired for a hung app).
+        if actual_grab && !unseen_within_grace.is_empty() {
             let wait_deadline = Instant::now() + initial_wait;
-            for &pid in &unseen_pids {
+            for &pid in &unseen_within_grace {
                 if self.by_pid.contains_key(&pid) {
                     continue;
                 }
@@ -694,7 +738,7 @@ impl CaptureSecureMask {
                 }
             }
             let after_wait = Instant::now();
-            let hold_for_unseen = unseen_pids.iter().any(|pid| {
+            let hold_for_unseen = unseen_within_grace.iter().any(|pid| {
                 !self.by_pid.contains_key(pid)
                     && self.unseen_first_seen.get(pid).is_some_and(|started| {
                         after_wait.saturating_duration_since(*started) < CAPTURE_MASK_INITIAL_GRACE
@@ -758,14 +802,42 @@ impl CaptureSecureMask {
         } else {
             Duration::ZERO
         };
+        let active_pids = Arc::clone(&self.active_worker_pids);
         self.evaluate_multi_pid(now, focused, &target_pids, self_pid, initial_wait, |scan_pid| {
             let roots = crate::winlist::secure_scan_window_roots(&raws, self_pid, scan_pid, region);
+            {
+                let Ok(mut set) = active_pids.lock() else {
+                    return None;
+                };
+                if !set.insert(scan_pid) {
+                    return None;
+                }
+            }
+            let guard_set = Arc::clone(&active_pids);
+            let job_deadline = now + CAPTURE_MASK_FLIGHT_TIMEOUT;
             let (tx, rx) = mpsc::sync_channel(1);
-            let sent =
-                worker_with_capacity(&CAPTURE_MASK_WORKER, CAPTURE_MASK_WORKER_QUEUE).try_send(Box::new(move |uia| {
-                    let _ = tx.send(scan_window_roots_secure_fields(uia, &roots, region));
-                }));
-            sent.ok().map(|()| rx)
+            let sent = worker_pool(
+                &CAPTURE_MASK_WORKER,
+                CAPTURE_MASK_WORKER_QUEUE,
+                CAPTURE_MASK_WORKER_THREADS,
+            )
+            .try_send(Box::new(move |uia| {
+                let _guard = ActiveScanGuard {
+                    active: guard_set,
+                    pid: scan_pid,
+                };
+                if Instant::now() >= job_deadline {
+                    return;
+                }
+                let _ = tx.send(scan_window_roots_secure_fields(uia, &roots, region));
+            }));
+            if sent.is_err() {
+                if let Ok(mut set) = active_pids.lock() {
+                    set.remove(&scan_pid);
+                }
+                return None;
+            }
+            Some(rx)
         })
     }
 }
@@ -949,37 +1021,61 @@ fn multi_pid_capture_secure_mask_retains_background_masks_and_holds_first_frame(
     let _ = mask.evaluate_multi_pid(t2, FocusedPasswordCheck::None, &[30], 999, Duration::ZERO, |_| None);
     assert!(!mask.by_pid.contains_key(&20));
 
-    // 4. Newly visible slow PID 40 holds frame #1 during initial scan grace (<= 350 ms).
-    let t3 = Instant::now();
+    // 4. Non-blocking sample_change (initial_wait == ZERO) warms scans WITHOUT burning the
+    //    350 ms first-frame hold grace before the first actual grab_planned frame!
     let (_hold_tx, hold_rx) = mpsc::sync_channel::<Vec<[f64; 4]>>(1);
     let mut hold_rx_opt = Some(hold_rx);
+    let t_sample = Instant::now();
+    let _ = mask.evaluate_multi_pid(
+        t_sample,
+        FocusedPasswordCheck::None,
+        &[40],
+        999,
+        Duration::ZERO,
+        |pid| if pid == 40 { hold_rx_opt.take() } else { None },
+    );
+    assert!(
+        !mask.unseen_first_seen.contains_key(&40),
+        "sample_change must not start first-frame grace clock"
+    );
+
+    // 5. First actual grab_planned for slow PID 40 holds during initial scan grace (<= 350 ms).
     let v_hold = mask.evaluate_multi_pid(
-        t3,
+        Instant::now(),
         FocusedPasswordCheck::None,
         &[40],
         999,
         Duration::from_millis(5),
-        move |pid| {
-            if pid == 40 { hold_rx_opt.take() } else { None }
-        },
+        |_| None,
     );
     assert_eq!(v_hold, SecureMaskVerdict::Hold);
 
-    // 5. Once initial scan grace (> 350 ms) has elapsed for hung PID 40, fail-open on background scan
-    //    so capture never deadlocks permanently.
+    // 6. Once initial scan grace (> 350 ms) has elapsed for hung PID 40, fail-open on background scan
+    //    AND wait 0 ms (never stalling 80 ms/frame after grace expired) + never re-dispatch while worker busy.
     mask.unseen_first_seen.insert(
         40,
         Instant::now() - CAPTURE_MASK_INITIAL_GRACE - Duration::from_millis(10),
     );
+    mask.active_worker_pids.lock().unwrap().insert(40);
+    let mut redispatched = false;
+    let started = Instant::now();
     let v_after_grace = mask.evaluate_multi_pid(
         Instant::now(),
         FocusedPasswordCheck::None,
         &[40],
         999,
-        Duration::from_millis(1),
-        |_| None,
+        Duration::from_millis(80),
+        |_| {
+            redispatched = true;
+            None
+        },
     );
     assert_eq!(v_after_grace, SecureMaskVerdict::Mask(vec![]));
+    assert!(!redispatched, "active hung PID must not be re-enqueued");
+    assert!(
+        started.elapsed() < Duration::from_millis(30),
+        "post-grace frame must not block for initial_wait"
+    );
 
     mask.reset();
     assert!(mask.by_pid.is_empty() && mask.unseen_first_seen.is_empty() && mask.flights.is_empty());

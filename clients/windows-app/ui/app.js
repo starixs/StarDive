@@ -178,8 +178,20 @@ const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
   confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
 let endpointTamperNotice=false;
+let endpointSealError="";
+let endpointSealChain=Promise.resolve();
+let endpointSealRev=0;
+function syncEndpointIntegrityNotice(){
+  const el=$("endpointIntegrityNotice");
+  if(!el)return;
+  const msg=endpointSealError
+    ||(endpointTamperNotice?"检测到自定义接口地址配置异常，已安全重置为默认地址。如需使用自定义服务，请重新填写并保存。":"");
+  el.textContent=msg;
+  el.hidden=!msg;
+}
 async function verifyStoredEndpoints(){
   endpointTamperNotice=false;
+  endpointSealError="";
   if(official)return;
   const raw=localStorage.getItem(prefKey());
   if(raw===null)return;
@@ -188,7 +200,9 @@ async function verifyStoredEndpoints(){
   const sig=typeof saved.endpointIntegrityHMAC==="string"?saved.endpointIntegrityHMAC.trim():"";
   try{
     const res=await invoke("verify_endpoints",{providerBaseUrls:rawUrls,signature:sig||null});
-    if(!res||typeof res!=="object")return;
+    if(!res||typeof res!=="object"){
+      throw new Error("invalid verify_endpoints response");
+    }
     const next={...saved,providerBaseUrls:cleanStringMap(res.providerBaseUrls),endpointIntegrityHMAC:typeof res.signature==="string"?res.signature.trim():""};
     localStorage.setItem(prefKey(),JSON.stringify(next));
     if(res.tampered===true)endpointTamperNotice=true;
@@ -198,20 +212,38 @@ async function verifyStoredEndpoints(){
     endpointTamperNotice=true;
   }
 }
-async function sealEndpoints(p){
-  if(official)return;
+function sealEndpoints(p){
+  if(official)return Promise.resolve(true);
   const cleaned=cleanStringMap(p.providerBaseUrls);
   p.providerBaseUrls=cleaned;
-  try{
-    const res=await invoke("seal_endpoints",{providerBaseUrls:cleaned});
-    if(res&&typeof res==="object"){
-      if(res.providerBaseUrls&&typeof res.providerBaseUrls==="object"){
-        p.providerBaseUrls=cleanStringMap(res.providerBaseUrls);
+  const rev=++endpointSealRev;
+  const snapshot={...cleaned};
+  const run=async()=>{
+    try{
+      const res=await invoke("seal_endpoints",{providerBaseUrls:snapshot});
+      if(!res||typeof res!=="object"||typeof res.signature!=="string"||!res.signature.trim()){
+        throw new Error("invalid seal_endpoints response");
       }
-      if(typeof res.signature==="string")p.endpointIntegrityHMAC=res.signature.trim();
-      save(p);
+      if(rev===endpointSealRev){
+        p.providerBaseUrls=cleanStringMap(res.providerBaseUrls??snapshot);
+        p.endpointIntegrityHMAC=res.signature.trim();
+        endpointTamperNotice=false;
+        endpointSealError="";
+        save(p);
+        syncEndpointIntegrityNotice();
+      }
+      return true;
+    }catch(err){
+      if(rev===endpointSealRev){
+        endpointSealError="自定义接口地址安全封签保存失败，请重试："+String(err?.message||err);
+        syncEndpointIntegrityNotice();
+      }
+      return false;
     }
-  }catch{}
+  };
+  const next=endpointSealChain.then(run,run);
+  endpointSealChain=next.then(()=>{},()=>{});
+  return next;
 }
 function storedPrefs(raw){
   try{
@@ -1310,6 +1342,7 @@ function settings(){
         button.setAttribute("aria-pressed",String(active));
       }
       $("chooseProvider").hidden=!!p.provider;
+      syncEndpointIntegrityNotice();
       $("ollamaPanel").hidden=p.provider!=="ollama";
       $("directPanel").hidden=!isDirect(p.provider);
       const keyless=p.provider==="fake";
@@ -2191,7 +2224,11 @@ function settings(){
       if(m)p.providerModels[provider]=m; else delete p.providerModels[provider];
       if(u)p.providerBaseUrls[provider]=u; else delete p.providerBaseUrls[provider];
       save(p);
-      await sealEndpoints(p);
+      const sealedOk=await sealEndpoints(p);
+      if(!sealedOk){
+        $("keyNote").textContent=endpointSealError||"自定义接口地址封签失败，请重试。";
+        return;
+      }
     }
     keyBusy=true;
     const data=op==="save"
@@ -2998,7 +3035,7 @@ function settings(){
   }
   if($("openGuideFromAbout"))$("openGuideFromAbout").onclick=openQuickGuide;
   if($("openGuideFromShortcuts"))$("openGuideFromShortcuts").onclick=openQuickGuide;
-  $("obNext").onclick=()=>{
+  $("obNext").onclick=async()=>{
     if(obStepIdx===0){
       setupStep(1);
       return;
@@ -3011,7 +3048,9 @@ function settings(){
     Object.assign(p,draftScope,{label:$("obTarget").value==="pointer"?defaults.label:$("obTarget").selectedOptions[0].text});
     const guide=firstRun&&!permissionsOnly;
     if(guide)firstRun=false;
-    save(p);closeSetup();render();
+    save(p);
+    if(!official)await sealEndpoints(p);
+    closeSetup();render();
     if(guide){
       panel("setup-complete").catch(()=>{$("service").textContent="按 Ctrl + Shift + Space 打开指令框";});
     }else if(!permissionsOnly){
@@ -4816,14 +4855,16 @@ function island(){
   globalThis.StarDiveI18n?.applyDocument?.(document,prefs().uiLanguage);
   publishActivity();ready();edit(false);
 }
-invoke("official_build").then(async value=>{
+invoke("official_build").then(value=>{
   official=value!==false;
   globalThis.__STARDIVE_PREF_KEY__=prefKey();
-  if(!official){
-    Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"});
-    await verifyStoredEndpoints();
+  if(!official)Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"});
+  if($("settings")){
+    if(!official)verifyStoredEndpoints().then(()=>settings());
+    else settings();
+  }else{
+    island();
   }
-  if($("settings"))settings();else island();
 },()=>{
   try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
   // Without the edition we cannot safely select a preference store.

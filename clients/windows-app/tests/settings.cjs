@@ -904,6 +904,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click('[data-jump="2"]');
   assert.equal(await page.inputValue("#ollamaBaseUrl"),"");
   assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem("prefs-oss")||"{}").providerBaseUrls),{});
+  assert.equal(await page.isVisible("#endpointIntegrityNotice"),true,"tamper reset must surface a visible warning notice");
+  assert.match(await page.textContent("#endpointIntegrityNotice"),/自定义接口地址配置异常/);
   // Legacy pre-HMAC upgrade (#966 parity): first launch before integrity key existed silently
   // seals existing custom providerBaseUrls without wiping them.
   await page.evaluate(()=>{
@@ -918,6 +920,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.waitForSelector('[data-jump="2"]');
   await page.click('[data-jump="2"]');
   assert.equal(await page.inputValue("#ollamaBaseUrl"),"http://127.0.0.1:18080/v1");
+  assert.equal(await page.isVisible("#endpointIntegrityNotice"),false,"clean legacy upgrade must not show tamper warning");
   assert.equal(await page.evaluate(()=>Boolean(JSON.parse(localStorage.getItem("prefs-oss")||"{}").endpointIntegrityHMAC)),true);
   await page.press("#ollamaBaseUrl","Tab");
   await snap("source-local");

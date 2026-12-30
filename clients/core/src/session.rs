@@ -553,6 +553,18 @@ impl<T: Transport> Client<T> {
         self.review = None;
         self.last_ax_focus = None;
         self.last_high_risk_dialog = None;
+        if !self.queue.is_empty() {
+            let at = self.now();
+            while let Some(skipped) = self.queue.pop_front() {
+                self.finished.push(CommandResult {
+                    cmd_id: skipped.cmd_id,
+                    ok: false,
+                    at,
+                    error: Some("screen_unavailable".into()),
+                    observed: Some(json!({ "via": "none", "posted": "0" })),
+                });
+            }
+        }
         if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
             self.release_input();
         }
@@ -560,6 +572,30 @@ impl<T: Transport> Client<T> {
         if let Some(overlay) = self.b.overlay.as_mut() {
             overlay.clear();
         }
+    }
+
+    fn reject_commands_screen_unavailable(&mut self, cmds: &[WireCommand]) -> Result<(), String> {
+        self.on_screen_unavailable_transition();
+        let at = self.now();
+        for cmd in cmds {
+            if !cmd.cmd_id.is_empty() {
+                if self.seen_cmd_ids.iter().any(|id| id == &cmd.cmd_id) {
+                    continue;
+                }
+                if self.seen_cmd_ids.len() >= 512 {
+                    self.seen_cmd_ids.pop_front();
+                }
+                self.seen_cmd_ids.push_back(cmd.cmd_id.clone());
+            }
+            self.finished.push(CommandResult {
+                cmd_id: cmd.cmd_id.clone(),
+                ok: false,
+                at,
+                error: Some("screen_unavailable".into()),
+                observed: Some(json!({ "via": "none", "posted": "0" })),
+            });
+        }
+        self.send_results()
     }
 
     /// Convenience setter matching macOS `ClientSession.screensAsleep`: setting `true` marks
@@ -648,6 +684,10 @@ impl<T: Transport> Client<T> {
     /// Publish `client.state` with live cursor position, held keys, and scoped
     /// frontmost app on the single shared display (matching macOS `ClientSession.publishState`).
     pub fn sync_state(&mut self) -> Result<(), String> {
+        if self.screens_asleep() {
+            self.last_ax_focus = None;
+            return Ok(());
+        }
         let held = self.b.input.held();
         let held_reason = self.frames_held.as_ref().map(|(why, _)| why.clone());
         let prev_had_state = self
@@ -1625,6 +1665,22 @@ impl<T: Transport> Client<T> {
             Some(text) => Some(Incoming::Text(text)),
             None => self.t.recv(timeout)?,
         };
+        if self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+            if let Some(Incoming::Text(ref t)) = incoming
+                && let Ok(BrainEvent::Commands(ref c)) = BrainEvent::parse(t)
+            {
+                let event = BrainEvent::Commands(c.clone());
+                self.reject_commands_screen_unavailable(&c.cmds)?;
+                if self.final_gate.stopped() {
+                    self.send_user_stop()?;
+                }
+                return Ok(Some(event));
+            }
+        }
+        if !self.finished.is_empty() {
+            self.send_results()?;
+        }
         if self.final_gate.stopped() {
             self.send_user_stop()?;
             return Ok(None);
@@ -1636,6 +1692,7 @@ impl<T: Transport> Client<T> {
                 if let Ok((MediaKind::VoiceOut, ts, seq, payload)) = media::decode(&bytes)
                     && !payload.is_empty()
                     && !self.stopped()
+                    && !self.screens_asleep()
                 {
                     self.voice_frames_received = self.voice_frames_received.saturating_add(1);
                     if let Some(voice) = self.voice_output.as_mut() {
@@ -1728,6 +1785,9 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone()),
             BrainEvent::Error(e) => push_bounded(&mut self.log, format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
+                if self.screens_asleep() {
+                    return self.reject_commands_screen_unavailable(&c.cmds);
+                }
                 let mut fresh: Vec<WireCommand> = Vec::with_capacity(c.cmds.len());
                 for cmd in &c.cmds {
                     if !cmd.cmd_id.is_empty() {
@@ -1743,20 +1803,6 @@ impl<T: Transport> Client<T> {
                 }
                 if fresh.is_empty() {
                     return Ok(());
-                }
-                if self.screens_asleep() {
-                    self.on_screen_unavailable_transition();
-                    let at = self.now();
-                    for cmd in fresh {
-                        self.finished.push(CommandResult {
-                            cmd_id: cmd.cmd_id,
-                            ok: false,
-                            at,
-                            error: Some("screen_unavailable".into()),
-                            observed: Some(json!({ "via": "none", "posted": "0" })),
-                        });
-                    }
-                    return self.send_results();
                 }
                 if let Some(incoming_epoch) = fresh.iter().filter_map(|cmd| cmd.epoch).max() {
                     let prior_epoch = self.final_gate.min_accepted_epoch();
@@ -1795,7 +1841,7 @@ impl<T: Transport> Client<T> {
                     )?;
                 }
             }
-            BrainEvent::AxQuery(_) if self.sharing_stopped()? => return Ok(()),
+            BrainEvent::AxQuery(_) if self.screens_asleep() || self.sharing_stopped()? => return Ok(()),
             BrainEvent::AxQuery(q) => {
                 // A directory query cannot be satisfied by a general AX tree.
                 let directory = q.directory_frame.is_some()
@@ -1880,6 +1926,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::FrameRequest(req) => {
                 if !self.stopped
+                    && !self.screens_asleep()
                     && self.frames_held.is_none()
                     && self.b.capture.supports_frame_inspect()
                     && (1280..=4096).contains(&req.max_edge)
@@ -1967,21 +2014,11 @@ impl<T: Transport> Client<T> {
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
-        let mut had_finished = false;
+        let mut had_finished = !self.finished.is_empty();
         while let Some(c) = self.queue.front().cloned() {
             if self.screens_asleep() {
                 self.on_screen_unavailable_transition();
-                let at = self.now();
-                while let Some(skipped) = self.queue.pop_front() {
-                    self.finished.push(CommandResult {
-                        cmd_id: skipped.cmd_id,
-                        ok: false,
-                        at,
-                        error: Some("screen_unavailable".into()),
-                        observed: Some(json!({ "via": "none", "posted": "0" })),
-                    });
-                    had_finished = true;
-                }
+                had_finished = !self.finished.is_empty();
                 break;
             }
             // The user moves first: a takeover or Esc twice since the last

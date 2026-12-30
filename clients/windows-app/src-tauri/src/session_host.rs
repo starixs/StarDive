@@ -1303,17 +1303,19 @@ impl Drop for LiveIdleReset<'_> {
     }
 }
 
-/// Symmetric 3-flag OS screen/session availability gate (`CAP-LIFE-01`, mirroring
-/// macOS `ClientSession.displayAsleep || screenLocked || sessionInactive`).
+/// Symmetric 4-flag OS screen/session availability gate (`CAP-LIFE-01`, mirroring
+/// macOS `ClientSession` while separating `display_off` from `system_suspended` so
+/// unattended Windows `PBT_APMRESUMEAUTOMATIC` wakes with the display still off do
+/// not prematurely clear `unavailable`).
 pub(crate) struct ScreenAvailabilityGate {
-    state: Mutex<(bool, bool, bool)>,
+    state: Mutex<(bool, bool, bool, bool)>,
     unavailable: Arc<AtomicBool>,
 }
 
 impl Default for ScreenAvailabilityGate {
     fn default() -> Self {
         Self {
-            state: Mutex::new((false, false, false)),
+            state: Mutex::new((false, false, false, false)),
             unavailable: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1323,27 +1325,33 @@ impl ScreenAvailabilityGate {
     pub(crate) fn apply_event(&self, event: crate::session_lock::SystemAvailabilityEvent) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match event {
-            crate::session_lock::SystemAvailabilityEvent::Unavailable("display_off" | "system_suspend") => {
+            crate::session_lock::SystemAvailabilityEvent::Unavailable("display_off") => {
                 s.0 = true;
             }
-            crate::session_lock::SystemAvailabilityEvent::Available("display_on" | "system_resume") => {
+            crate::session_lock::SystemAvailabilityEvent::Available("display_on") => {
                 s.0 = false;
             }
-            crate::session_lock::SystemAvailabilityEvent::Unavailable("screen_lock") => {
+            crate::session_lock::SystemAvailabilityEvent::Unavailable("system_suspend") => {
                 s.1 = true;
             }
-            crate::session_lock::SystemAvailabilityEvent::Available("screen_unlock") => {
+            crate::session_lock::SystemAvailabilityEvent::Available("system_resume") => {
                 s.1 = false;
             }
-            crate::session_lock::SystemAvailabilityEvent::Unavailable("session_disconnect") => {
+            crate::session_lock::SystemAvailabilityEvent::Unavailable("screen_lock") => {
                 s.2 = true;
             }
-            crate::session_lock::SystemAvailabilityEvent::Available("session_connect") => {
+            crate::session_lock::SystemAvailabilityEvent::Available("screen_unlock") => {
                 s.2 = false;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Unavailable("session_disconnect") => {
+                s.3 = true;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Available("session_connect") => {
+                s.3 = false;
             }
             _ => {}
         }
-        let unavailable = s.0 || s.1 || s.2;
+        let unavailable = s.0 || s.1 || s.2 || s.3;
         self.unavailable.store(unavailable, Ordering::Release);
         unavailable
     }
@@ -5703,15 +5711,13 @@ fn resolve_service_coded(req: &Value, official: bool) -> Result<ResolvedService,
 }
 
 fn resolve_oss_service(provider: &str, req: &Value, service_home: &Path) -> Result<ResolvedService, String> {
-    let base_url = req["baseUrl"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(validate_base_url)
-        .transpose()?;
-    if let Some(ref url) = base_url {
-        crate::endpoint_integrity::verify_runtime_base_url(service_home, provider, url)?;
+    let raw_base_url = req["baseUrl"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw_url) = raw_base_url {
+        // Verify DPAPI-HMAC seal against the exact trimmed Settings value BEFORE
+        // `validate_base_url` strips trailing slashes so legitimate `.../v1/` URLs pass.
+        crate::endpoint_integrity::verify_runtime_base_url(service_home, provider, raw_url)?;
     }
+    let base_url = raw_base_url.map(validate_base_url).transpose()?;
 
     if provider == "ollama" {
         let raw_model = req["model"]
@@ -7532,10 +7538,10 @@ mod tests {
             )
             .is_err()
         );
-        crate::endpoint_integrity::seal_from_settings(&temp, &json!({"ollama": "http://127.0.0.1:11434/v1"})).unwrap();
+        crate::endpoint_integrity::seal_from_settings(&temp, &json!({"ollama": "http://127.0.0.1:11434/v1/"})).unwrap();
         let ollama = resolve_oss_service(
             "ollama",
-            &json!({"model": "qwen3-vl:4b-instruct", "baseUrl": "http://127.0.0.1:11434/v1"}),
+            &json!({"model": "qwen3-vl:4b-instruct", "baseUrl": "http://127.0.0.1:11434/v1/"}),
             &temp,
         )
         .unwrap();
@@ -7587,7 +7593,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_availability_gate_tracks_three_independent_os_conditions() {
+    fn screen_availability_gate_tracks_four_independent_os_conditions() {
         use crate::session_lock::SystemAvailabilityEvent::{Available, Unavailable};
 
         let gate = ScreenAvailabilityGate::default();
@@ -7599,6 +7605,14 @@ mod tests {
         assert!(gate.is_unavailable());
         // Unlocking clears the last active bit -> screen becomes available.
         assert!(!gate.apply_event(Available("screen_unlock")));
+        assert!(!gate.is_unavailable());
+        // Unattended Modern Standby wake (`system_resume`) while display is still OFF
+        // must keep `unavailable == true` until `display_on` fires!
+        assert!(gate.apply_event(Unavailable("display_off")));
+        assert!(gate.apply_event(Unavailable("system_suspend")));
+        assert!(gate.apply_event(Available("system_resume")));
+        assert!(gate.is_unavailable());
+        assert!(!gate.apply_event(Available("display_on")));
         assert!(!gate.is_unavailable());
         // Session disconnect + system suspend require both to clear.
         assert!(gate.apply_event(Unavailable("session_disconnect")));

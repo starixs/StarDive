@@ -2004,6 +2004,64 @@ fn screens_asleep_rejects_late_commands_with_screen_unavailable_and_zero_deliver
         .map(|(_, ev)| ev.to_string())
         .collect();
     assert_eq!(new_events, vec!["key_up shift".to_string()]);
+
+    // 3. Clearing external flag restores normal execution; queuing `[wait 5000, click]` and
+    //    flickering `set_screen_locked(true)` -> `set_screen_locked(false)` MUST drain the
+    //    pre-lock queue immediately so stale clicks NEVER execute after unlock!
+    external.store(false, Ordering::Release);
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [
+            {"cmd_id": "pre_w", "line": "wait 5000", "frame_seq": 2, "mode": "drive"},
+            {"cmd_id": "pre_click", "line": "click 300 300", "frame_seq": 2, "mode": "drive"}
+        ]}),
+    );
+    c.pump(Duration::from_millis(10)).unwrap();
+    let posted_before_flicker = h.posted.borrow().len();
+    c.set_screen_locked(true);
+    c.set_screen_locked(false);
+    c.pump(Duration::from_millis(10)).unwrap();
+    let flicker_drained = brain.expect("computer.command.results")["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(flicker_drained.len(), 2, "{flicker_drained:?}");
+    assert_eq!(flicker_drained[0]["cmd_id"], json!("pre_w"));
+    assert_eq!(flicker_drained[0]["error"], json!("screen_unavailable"));
+    assert_eq!(flicker_drained[1]["cmd_id"], json!("pre_click"));
+    assert_eq!(flicker_drained[1]["error"], json!("screen_unavailable"));
+    assert_eq!(h.posted.borrow().len(), posted_before_flicker);
+
+    // 4. Side channels (AxQuery, FrameRequest, sync_state, VoiceOut) are gated while asleep.
+    c.set_display_asleep(true);
+    brain.say("ax.query", json!({"query_id": "q_asleep"}));
+    c.pump(Duration::from_millis(10)).unwrap();
+    brain.say(ev::FRAME_REQUEST, json!({"max_edge": 1920}));
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert!(!c.has_pending_inspect());
+    c.sync_state().unwrap();
+    let voice_frame = media::encode(media::MediaKind::VoiceOut, 1.0, 1, &[1u8; 32]);
+    brain.0.send_binary(voice_frame).unwrap();
+    c.pump(Duration::from_millis(10)).unwrap();
+    assert_eq!(c.voice_frames_received(), 0);
+    assert!(brain.idle(), "no ax.result or client.state while asleep");
+
+    // 5. Race between `screens_asleep` and `final_gate.stopped()` (Tauri `session_lock` stop):
+    //    buffered late `computer.commands` STILL emit canonical `screen_unavailable` before NACK!
+    let token = freefall_client_core::final_gate::RunInterrupt::default();
+    c.final_gate().bind_run(token.clone());
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [{"cmd_id": "late_race", "line": "click 50 50", "frame_seq": 2, "mode": "drive"}]}),
+    );
+    token.stop();
+    c.pump(Duration::from_millis(10)).unwrap();
+    let (k1, d1) = brain.next();
+    assert_eq!(k1, "computer.command.results");
+    assert_eq!(d1["results"][0]["cmd_id"], json!("late_race"));
+    assert_eq!(d1["results"][0]["error"], json!("screen_unavailable"));
+    assert_eq!(d1["results"][0]["observed"], json!({"via": "none", "posted": "0"}));
+    assert_eq!(h.posted.borrow().len(), posted_before_flicker);
 }
 
 #[test]

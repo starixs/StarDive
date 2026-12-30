@@ -421,7 +421,6 @@ fn extract_snapshot(
         && is_actionable_child_text_type(ct)
         && title.is_empty()
         && help.is_empty()
-        && identifier.is_empty()
     {
         label = child_action_label(w, cache, elem, deadline);
     }
@@ -442,6 +441,14 @@ fn extract_snapshot(
             let Ok(parent) = (unsafe { walker.GetParentElementBuildCache(&cur, cache) }) else {
                 break;
             };
+            let p_pid = unsafe { parent.CachedProcessId() }.unwrap_or(0) as u32;
+            let p_class = unsafe { parent.CachedClassName() }
+                .ok()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if p_class == "#32769" || (p_pid != 0 && p_pid != pid) {
+                break;
+            }
             let p_ct = unsafe { parent.CachedControlType() }.unwrap_or_default();
             let is_dialog_prop = unsafe { parent.GetCachedPropertyValue(UIA_IsDialogPropertyId) }
                 .ok()
@@ -451,10 +458,6 @@ fn extract_snapshot(
                 .ok()
                 .and_then(|v| bool::try_from(&v).ok())
                 .unwrap_or(false);
-            let p_class = unsafe { parent.CachedClassName() }
-                .ok()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
             let is_dialog =
                 is_dialog_prop || is_modal || (p_ct == UIA_WindowControlTypeId && p_class == crate::uia::DIALOG_CLASS);
             if is_dialog || p_ct == UIA_WindowControlTypeId {
@@ -495,17 +498,17 @@ fn extract_snapshot(
                     if !parts.is_empty() {
                         dialog = parts.join(" ").chars().take(120).collect();
                     }
+                    if include_default_button
+                        && Instant::now() < deadline
+                        && let Ok(hwnd) = (unsafe { parent.CachedNativeWindowHandle() })
+                    {
+                        default_button = query_dialog_default_button(hwnd);
+                    }
+                    break;
                 } else if !p_name.is_empty() {
                     window_title = p_name.chars().take(120).collect();
+                    break;
                 }
-                if include_default_button
-                    && is_dialog
-                    && Instant::now() < deadline
-                    && let Ok(hwnd) = (unsafe { parent.CachedNativeWindowHandle() })
-                {
-                    default_button = query_dialog_default_button(hwnd);
-                }
-                break;
             }
             cur = parent;
         }

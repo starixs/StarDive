@@ -2535,7 +2535,7 @@ fn verify_endpoints(
     provider_base_urls: Value,
     signature: Option<String>,
 ) -> Result<Value, String> {
-    if !matches!(window.label(), "main" | "island") {
+    if window.label() != "main" {
         return Err("拒绝请求".into());
     }
     if official_build() {
