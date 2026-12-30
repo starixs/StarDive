@@ -4668,7 +4668,9 @@ class QwenDirectLiveAgent:
                     break
                 continue
             if kind == "text":
-                text_cmd, cursor, authority, spoken_fallback, utterance_started_at = payload
+                text_cmd, cursor, authority, *extras = payload
+                spoken_fallback = bool(extras[0]) if extras else False
+                utterance_started_at = extras[1] if len(extras) > 1 else None
                 if self._active_turn is not None and not self._active_turn.done():
                     self._cancel_event.set()
                     self._active_turn.cancel()
