@@ -3105,6 +3105,16 @@ final class AppState: ObservableObject {
             } else {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
+            if !l.on,
+               let reason = l.error?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !reason.isEmpty,
+               self.usesRaixis,
+               self.raixisStatus.isSignedIn,
+               self.testRun == nil,
+               Self.isAuthOrCreditError(code: l.error_code ?? "", category: l.error_category) {
+                self.lastTaskCreditRefreshAt = self.creditRefreshClock()
+                self.refreshRaixisAccount(showError: false)
+            }
             if !l.on && self.live {
                 let exhausted = self.voiceRetryCount >= Self.maxVoiceRetries
                 if self.retryLiveStream(l, client: s, wasReady: wasReady) { return }
@@ -3319,10 +3329,6 @@ final class AppState: ObservableObject {
                 self.screenFailureNotice = true
                 return
             }
-            if self.usesSeedModel {
-                if e.code == "capture_start" { self.arkCaptureIssue = e.message }
-                self.barDetail = CompanionNotice.error(code: e.code, message: e.message, category: e.category).short
-            }
             self.onSessionError(e)
         }
         s.events.clock = { [weak self, weak s] c in
@@ -3339,11 +3345,6 @@ final class AppState: ObservableObject {
         case .voice: return .voice
         case .general: return nil
         }
-    }
-
-    func voiceErrorNotice(for e: ErrorEvent, chineseUI: Bool = SeedLanguage.chinese) -> CompanionNotice? {
-        guard CompanionNotice.paneClass(code: e.code, category: e.category) == .voice else { return nil }
-        return CompanionNotice.error(code: e.code, message: e.message, category: e.category)
     }
 
     private var pendingTaskError: CompanionNotice.ErrorDecision?
@@ -3363,6 +3364,7 @@ final class AppState: ObservableObject {
 
     private func presentTerminalError(_ decision: CompanionNotice.ErrorDecision) {
         let pane = Self.settingsPane(for: decision.paneClass)
+        if usesSeedModel { barDetail = decision.notice.short }
         if overlay.model.confirm == nil {
             overlay.model.showError(decision.notice.short)
         }
@@ -3370,17 +3372,26 @@ final class AppState: ObservableObject {
     }
 
     private func onSessionError(_ e: ErrorEvent) {
+        if e.code == "insert" || e.code == "bad_event" { self.insertFinished(ok: false) }
+        if let errTaskID = e.task_id, let activeRun = current?.run,
+           TaskBook.run(session: brainSession, task: errTaskID) != activeRun {
+            return
+        }
+        let decision = CompanionNotice.classify(e, taskActive: current != nil)
+        if !decision.showNow && !decision.shouldBuffer {
+            return
+        }
         if usesRaixis && raixisStatus.isSignedIn && testRun == nil && Self.isAuthOrCreditError(code: e.code, category: e.category) {
             lastTaskCreditRefreshAt = creditRefreshClock()
             refreshRaixisAccount(showError: false)
         }
-        if e.code == "insert" || e.code == "bad_event" { self.insertFinished(ok: false) }
-        let decision = CompanionNotice.classify(e, taskActive: current != nil)
+        if usesSeedModel && e.code == "capture_start" {
+            arkCaptureIssue = e.message
+        }
         if decision.shouldBuffer {
             pendingTaskError = decision
             return
         }
-        guard decision.showNow else { return }
         pendingTaskError = nil
         presentTerminalError(decision)
     }
@@ -4109,6 +4120,11 @@ final class AppState: ObservableObject {
            ["auth", "credits", "config", "safety", "permission", "voice"].contains(cat) {
             return false
         }
+        if let code = state.error_code,
+           ["rate_limited", "another_stardive", "auth_expired", "insufficient_credits",
+            "missing_key", "invalid_model", "forbidden", "unauthorized", "content_filter"].contains(code) {
+            return false
+        }
         guard usesSeedRealtime || usesStarDive, state.provider == selectedLiveProvider,
               let reason = state.error, wasReady || voiceRetryCount > 0,
               Self.isTransientLiveError(reason) else { return false }
@@ -4515,7 +4531,8 @@ final class AppState: ObservableObject {
             let wasUserStop = userInitiatedStop
             userInitiatedStop = false
             progress(.idle)
-            if !wasUserStop, let buffered {
+            if !wasUserStop, let buffered,
+               buffered.taskID == nil || buffered.taskID == t.task_id {
                 presentTerminalError(buffered)
             }
         } else if t.state == "queued" && current == nil {

@@ -929,10 +929,20 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
         speech_fallback = try c.decodeIfPresent(Bool.self, forKey: .speech_fallback)
         audio_end_id = try c.decodeIfPresent(String.self, forKey: .audio_end_id)
         terminal = try c.decodeIfPresent(Bool.self, forKey: .terminal)
-        if let s = try? c.decodeIfPresent(String.self, forKey: .task_id) {
-            task_id = s
-        } else if let n = try? c.decodeIfPresent(Int.self, forKey: .task_id) {
-            task_id = String(n)
+        if c.contains(.task_id), try !c.decodeNil(forKey: .task_id) {
+            if let s = try? c.decode(String.self, forKey: .task_id) {
+                task_id = s
+            } else if let n = try? c.decode(Int.self, forKey: .task_id) {
+                task_id = String(n)
+            } else {
+                throw DecodingError.typeMismatch(
+                    String.self,
+                    DecodingError.Context(
+                        codingPath: c.codingPath + [CodingKeys.task_id],
+                        debugDescription: "ErrorEvent.task_id must be a string or integer"
+                    )
+                )
+            }
         } else {
             task_id = nil
         }

@@ -20,7 +20,7 @@ Run the three contract test suites directly from the repo root:
 | `budget_params.json` | Canonical per-task token budget defaults, presets (`0 / 1M / 2M / 5M`), soft-checkpoint defaults (`0`), and untrusted CWD keys | Python (live), Swift (schema), Rust (schema) |
 | `platform_params.json` | Shared invariant constants & sanctioned OS adaptations — 100% live-asserted against production code | Python (live), Swift (live), Rust (live) |
 | `error_codes.json` | Canonical wire error code catalog (aligned 1:1 with `seed_trace.ERRORS` and `protocol/freefall-protocol.v1.json`), `CommandResult` schema cases, `WireSink` zero-delivery cases, and end-to-end client receipt probes | Python, Swift (`FreefallClientTests`), Rust |
-| `error_feedback_cases.json` | Structured `ErrorEvent` display-decision, settings-pane routing, and non-rewriting pass-through cases (`CAP-UX-02` / `A8`) | Python, Swift, Rust |
+| `error_feedback_cases.json` | Structured `ErrorEvent` display-decision, settings-pane routing, and non-rewriting pass-through cases (`CAP-UX-02` / `A8`) | Python, Swift, Rust (`client_contract.rs` wire decode + `session_host.rs` routing) |
 | `gate1_cases.json` | Gate 1 temporal/epoch/takeover-cooldown & Gate 2–5 `FinalReviewGate` traces | Python (schema), Swift, Rust |
 | `arbiter_cases.json` | Physical takeover `InputArbiter` & double-Esc `KillSwitch` traces | Python (schema), Swift, Rust |
 | `keys_cases.json` | Key alias normalization & combo parsing (`press`, `hold`, `release`) | Python (`darwin` + `win32`), Swift, Rust |

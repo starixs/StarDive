@@ -91,7 +91,9 @@ NON_TERMINAL_ERROR_CODES = frozenset(
 )
 _HTTP_401_RE = re.compile(r"\b(?:http\s+)?401\b|\b4401\b", re.IGNORECASE)
 _HTTP_402_RE = re.compile(r"\b(?:http\s+)?402\b|\b4402\b", re.IGNORECASE)
-_HTTP_429_RE = re.compile(r"\b(?:http\s+)?429\b", re.IGNORECASE)
+_HTTP_403_RE = re.compile(r"\b(?:http\s+)?403\b|\b4403\b|\b4510\b", re.IGNORECASE)
+_HTTP_422_RE = re.compile(r"\b(?:http\s+)?422\b|\b4422\b", re.IGNORECASE)
+_HTTP_429_RE = re.compile(r"\b(?:http\s+)?429\b|\b4429\b", re.IGNORECASE)
 _API_KEY_ENV_RE = re.compile(r"\b[A-Z][A-Z0-9_]*_API_KEY\b")
 
 
@@ -107,12 +109,16 @@ def classify_live_error(reason: str) -> tuple[str, str]:
         return ("live_error", "network")
     if lower == "live session closed":
         return ("live_closed", "network")
+    if "another_stardive" in lower or "only the app that started it" in lower:
+        return ("another_stardive", "auth")
     if (
         _HTTP_402_RE.search(text)
         or "insufficient_credits" in lower
         or "arrearage" in lower
         or "insufficientbalance" in lower
         or "积分不足" in text
+        or "余额不足" in text
+        or "额度不足" in text
         or "欠费" in text
     ):
         return ("insufficient_credits", "credits")
@@ -123,6 +129,9 @@ def classify_live_error(reason: str) -> tuple[str, str]:
         or "unauthorized" in lower
         or "auth_expired" in lower
         or "登录已过期" in text
+        or "未登录" in text
+        or "密钥无效" in text
+        or "鉴权失败" in text
         or "请在本机 stardive 中登录锐识账号" in lower
     ):
         return ("auth_expired", "auth")
@@ -130,26 +139,67 @@ def classify_live_error(reason: str) -> tuple[str, str]:
         "no qwen api key" in lower
         or "dashscope_api_key" in lower
         or "qwen_api_key" in lower
+        or "missing_key" in lower
+        or "缺少锐识语音会话" in text
+        or "密钥未配置" in text
         or (_API_KEY_ENV_RE.search(text) and ("add " in lower or "missing" in lower or "set " in lower))
     ):
         return ("missing_key", "config")
-    if "modelnotfound" in lower or "model_not_found" in lower or "invalid_model" in lower:
+    if (
+        "modelnotfound" in lower
+        or "model_not_found" in lower
+        or "invalid_model" in lower
+        or "invalidparameter" in lower
+        or "模型不存在" in text
+        or "模型不可用" in text
+        or "参数无效" in text
+        or "请求无效" in text
+        or "4400" in lower
+    ):
         return ("invalid_model", "config")
+    if (
+        _HTTP_403_RE.search(text)
+        or "forbidden" in lower
+        or "accessdenied" in lower
+        or "无权访问" in text
+        or "未开通" in text
+        or "已开通" in text
+        or "暂无语音权限" in text
+        or "拒绝了请求" in text
+    ):
+        return ("forbidden", "auth")
     if (
         "data_inspection" in lower
         or "datainspection" in lower
         or "content_filter" in lower
-        or "4422" in lower
+        or _HTTP_422_RE.search(text)
         or "安全审核" in text
     ):
         return ("content_filter", "safety")
-    if "throttling" in lower or "ratelimit" in lower or "rate_limit" in lower or _HTTP_429_RE.search(text):
+    if (
+        "throttling" in lower
+        or "ratelimit" in lower
+        or "rate_limit" in lower
+        or _HTTP_429_RE.search(text)
+        or "连接过多" in text
+        or "请求过多" in text
+        or "过于频繁" in text
+        or "并发超限" in text
+    ):
         return ("rate_limited", "network")
-    if lower == "realtime_timeout" or "timed out" in lower or "timeout" in lower:
+    if lower == "realtime_timeout" or "timed out" in lower or "timeout" in lower or "超时" in text:
         return ("realtime_timeout", "network")
     if "voice stays on this mac" in lower or "local speech" in lower or "is in use on this mac" in lower:
         return ("voice_local", "voice")
-    if "could not connect" in lower or "refused" in lower or "connection" in lower or "network" in lower:
+    if (
+        "could not connect" in lower
+        or "refused" in lower
+        or "connection" in lower
+        or "network" in lower
+        or "连接失败" in text
+        or "连接已断开" in text
+        or "服务暂不可用" in text
+    ):
         return ("live_connect_failed", "network")
     return ("live_error", "network")
 
@@ -163,9 +213,9 @@ def classify_error_category(code: str, message: str = "") -> str:
         return "permission"
     if norm == "insufficient_credits":
         return "credits"
-    if norm in ("auth_expired", "unauthorized", "forbidden", "owner_mismatch", "raixis_signin"):
+    if norm in ("auth_expired", "unauthorized", "forbidden", "owner_mismatch", "raixis_signin", "another_stardive"):
         return "auth"
-    if norm == "missing_key":
+    if norm in ("missing_key", "invalid_model"):
         return "config"
     if norm in (
         "accessibility",
@@ -178,9 +228,39 @@ def classify_error_category(code: str, message: str = "") -> str:
         "acting_lock",
     ):
         return "permission"
-    if norm in ("audio", "audio_busy", "audio_empty", "voice_task", "speech_fallback", "voice_fallback"):
+    if norm == "audio" and msg:
+        if (
+            _HTTP_402_RE.search(msg)
+            or "insufficient_credits" in lower
+            or "积分不足" in msg
+            or "余额不足" in msg
+            or "欠费" in msg
+        ):
+            return "credits"
+        if (
+            _HTTP_401_RE.search(msg)
+            or _HTTP_403_RE.search(msg)
+            or "unauthorized" in lower
+            or "forbidden" in lower
+            or "登录已过期" in msg
+            or "鉴权失败" in msg
+            or "密钥无效" in msg
+        ):
+            return "auth"
+    if norm in ("audio", "audio_busy", "audio_empty", "voice_task", "speech_fallback", "voice_fallback", "voice_local"):
         return "voice"
-    if norm in ("timeout", "network", "disconnected", "reconnect", "transport", "live_error"):
+    if norm in (
+        "timeout",
+        "realtime_timeout",
+        "network",
+        "disconnected",
+        "reconnect",
+        "transport",
+        "live_error",
+        "live_connect_failed",
+        "live_closed",
+        "rate_limited",
+    ):
         return "network"
     if norm in ("safety", "content_filter", "data_inspection_failed"):
         return "safety"
@@ -189,41 +269,72 @@ def classify_error_category(code: str, message: str = "") -> str:
             _HTTP_402_RE.search(msg)
             or "insufficient_credits" in lower
             or "arrearage" in lower
+            or "insufficientbalance" in lower
             or "积分不足" in msg
+            or "余额不足" in msg
+            or "额度不足" in msg
             or "欠费" in msg
         ):
             return "credits"
         if (
+            "modelnotfound" in lower
+            or "model_not_found" in lower
+            or "invalid_model" in lower
+            or "invalidparameter" in lower
+            or "模型不存在" in msg
+            or "模型不可用" in msg
+            or "参数无效" in msg
+            or "请求无效" in msg
+            or "密钥未配置" in msg
+            or "4400" in lower
+        ):
+            return "config"
+        if (
             _HTTP_401_RE.search(msg)
+            or _HTTP_403_RE.search(msg)
             or "invalidapikey" in lower
             or "invalid_api_key" in lower
             or "unauthorized" in lower
+            or "forbidden" in lower
+            or "accessdenied" in lower
+            or "another_stardive" in lower
+            or "only the app that started it" in lower
             or "登录已过期" in msg
+            or "密钥无效" in msg
+            or "鉴权失败" in msg
+            or "无权访问" in msg
+            or "未开通" in msg
+            or "已开通" in msg
+            or "拒绝了请求" in msg
         ):
             return "auth"
-        if (
-            "api key" in lower
-            or _API_KEY_ENV_RE.search(msg)
-            or "modelnotfound" in lower
-            or "model_not_found" in lower
-        ):
+        if "api key" in lower or "api_key" in lower or _API_KEY_ENV_RE.search(msg):
             return "config"
         if (
             "data_inspection" in lower
             or "datainspection" in lower
             or "content_filter" in lower
-            or "4422" in lower
+            or _HTTP_422_RE.search(msg)
             or "安全审核" in msg
         ):
             return "safety"
         if (
             "timed out" in lower
             or "timeout" in lower
+            or "超时" in msg
             or "connecterror" in lower
             or "could not connect" in lower
             or "connection refused" in lower
             or "network" in lower
             or "offline" in lower
+            or _HTTP_429_RE.search(msg)
+            or "连接过多" in msg
+            or "请求过多" in msg
+            or "过于频繁" in msg
+            or "并发超限" in msg
+            or "连接失败" in msg
+            or "连接已断开" in msg
+            or "服务暂不可用" in msg
         ):
             return "network"
     return "task"
@@ -912,16 +1023,25 @@ class Session:
         if kind == "error":
             code_str = str(data.get("code") or "")
             msg_str = str(data.get("message") or "")
-            if "terminal" not in data:
+            if not isinstance(data.get("terminal"), bool):
                 data["terminal"] = not is_non_terminal_error_code(code_str)
-            if "category" not in data or data["category"] not in ERROR_CATEGORIES:
+            if data.get("category") not in ERROR_CATEGORIES:
                 data["category"] = classify_error_category(code_str, msg_str)
+            if "task_id" in data and data["task_id"] is None:
+                del data["task_id"]
         elif kind == "live.state" and data.get("on") is False:
             err_str = data.get("error")
             if isinstance(err_str, str) and err_str.strip():
                 ec, ecat = classify_live_error(err_str)
-                data.setdefault("error_code", ec)
-                data.setdefault("error_category", ecat)
+                if not isinstance(data.get("error_code"), str) or not data["error_code"].strip():
+                    data["error_code"] = ec
+                if data.get("error_category") not in ERROR_CATEGORIES:
+                    data["error_category"] = ecat
+            else:
+                if data.get("error_code") is None:
+                    data.pop("error_code", None)
+                if data.get("error_category") is None:
+                    data.pop("error_category", None)
         if kind == "say" and isinstance(self.live, ArkConversation):
             self.live.spoken(data["text"])
         if self.ws is not None:

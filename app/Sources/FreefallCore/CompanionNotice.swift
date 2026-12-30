@@ -51,12 +51,15 @@ public struct CompanionNotice: Equatable, Sendable {
         public let shouldBuffer: Bool
         public let paneClass: ErrorPaneClass
         public let notice: CompanionNotice
+        public let taskID: String?
 
-        public init(showNow: Bool, shouldBuffer: Bool, paneClass: ErrorPaneClass, notice: CompanionNotice) {
+        public init(showNow: Bool, shouldBuffer: Bool, paneClass: ErrorPaneClass,
+                    notice: CompanionNotice, taskID: String? = nil) {
             self.showNow = showNow
             self.shouldBuffer = shouldBuffer
             self.paneClass = paneClass
             self.notice = notice
+            self.taskID = taskID
         }
     }
 
@@ -71,7 +74,7 @@ public struct CompanionNotice: Equatable, Sendable {
 
     public static func isAlwaysTerminalErrorCode(_ code: String) -> Bool {
         switch code.trimmingCharacters(in: .whitespacesAndNewlines) {
-        case "auth_expired", "insufficient_credits", "missing_key", "another_stardive",
+        case "auth_expired", "insufficient_credits", "missing_key", "invalid_model", "another_stardive",
              "unauthorized", "forbidden", "owner_mismatch", "raixis_signin",
              "live_error", "capture_start", "accessibility", "screen_unavailable",
              "needs_target", "no_target":
@@ -115,15 +118,15 @@ public struct CompanionNotice: Equatable, Sendable {
         let pane = paneClass(code: event.code, category: event.category)
         let notice = error(code: event.code, message: event.message, category: event.category)
         if let terminal = event.terminal {
-            return ErrorDecision(showNow: terminal, shouldBuffer: false, paneClass: pane, notice: notice)
+            return ErrorDecision(showNow: terminal, shouldBuffer: false, paneClass: pane, notice: notice, taskID: event.task_id)
         }
         if isNonTerminalWarningCode(event.code) {
-            return ErrorDecision(showNow: false, shouldBuffer: false, paneClass: pane, notice: notice)
+            return ErrorDecision(showNow: false, shouldBuffer: false, paneClass: pane, notice: notice, taskID: event.task_id)
         }
         if isAlwaysTerminalErrorCode(event.code) || !taskActive {
-            return ErrorDecision(showNow: true, shouldBuffer: false, paneClass: pane, notice: notice)
+            return ErrorDecision(showNow: true, shouldBuffer: false, paneClass: pane, notice: notice, taskID: event.task_id)
         }
-        return ErrorDecision(showNow: false, shouldBuffer: true, paneClass: pane, notice: notice)
+        return ErrorDecision(showNow: false, shouldBuffer: true, paneClass: pane, notice: notice, taskID: event.task_id)
     }
 
     /// Display only fixed descriptions of the capture state. The wire reason is free text.
@@ -207,24 +210,6 @@ public struct CompanionNotice: Equatable, Sendable {
         }
         let matched = message[range]
         return matched.split(whereSeparator: { !$0.isNumber }).last.map(String.init)
-    }
-
-    /// Parses actual turn counts (and any automatic extension turns) from a
-    /// brain `max_turns` message like `"Stopped after 16 turns (extended 6) without finishing"`.
-    public static func maxTurnsCounts(from message: String) -> (turns: Int, extended: Int?)? {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"\bStopped after (\d+) turns?\b(?:\s*\(extended (\d+)\))?"#,
-            options: [.caseInsensitive]
-        ) else { return nil }
-        let ns = message as NSString
-        guard let match = regex.firstMatch(in: message, range: NSRange(location: 0, length: ns.length)),
-              match.range(at: 1).location != NSNotFound,
-              let turns = Int(ns.substring(with: match.range(at: 1))) else {
-            return nil
-        }
-        let extRange = match.range(at: 2)
-        let extended = extRange.location != NSNotFound ? Int(ns.substring(with: extRange)) : nil
-        return (turns, extended)
     }
 
     /// A plain line for an `error` event. Non-empty brain copy passes through

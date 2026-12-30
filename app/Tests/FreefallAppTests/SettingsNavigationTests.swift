@@ -33,15 +33,19 @@ import Testing
 
     state.speechModel = "sensevoice:small"
     state.voiceLanguage = ""
-    let zhNotice = try #require(state.voiceErrorNotice(for: ErrorEvent(code: "audio", message: "No speech heard", terminal: true, category: "voice"), chineseUI: true))
-    #expect(zhNotice.short == "No speech heard")
-    #expect(zhNotice.full == "No speech heard")
+    let audioDecision = CompanionNotice.classify(
+        ErrorEvent(code: "audio", message: "No speech heard", terminal: true, category: "voice"),
+        taskActive: false
+    )
+    #expect(audioDecision.paneClass == .voice)
+    #expect(audioDecision.notice.short == "No speech heard")
+    #expect(audioDecision.notice.full == "No speech heard")
 
-    let bareAudio = try #require(state.voiceErrorNotice(for: ErrorEvent(code: "audio", message: "", terminal: true, category: "voice"), chineseUI: false))
+    let bareAudio = CompanionNotice.error(code: "audio", message: "", category: "voice")
     #expect(bareAudio.short == tr("未能识别语音", "I could not hear that"))
 
     // Receiving the brain's audio error routes Settings to Voice and updates overlay + card regardless of prose wording.
-    let session = ClientSession(config: SessionConfig())
+    let session = ClientSession(config: SessionConfig(), overlay: state.overlay)
     state.session = session
     state.wire(session)
     session.handle(try Envelope(type: EventType.error, ts: 0,

@@ -130,7 +130,7 @@ fn retired_legacy_local_review_never_mints_local_card_or_retries_same_cmd_id() {
         let refusal = c.execute(&a);
         assert!(!refusal.ok, "{line}");
         assert_eq!(refusal.error.as_deref(), Some(expected_err), "{line}");
-        assert_eq!(refusal.observed, Some(json!({"via": "none", "posted": "0"})), "{line}");
+        assert_eq!(refusal.observed, json!({"via": "none", "posted": "0"}), "{line}");
         assert!(c.dialogue_confirm.is_none());
         assert!(h.posted.borrow().is_empty());
     }
@@ -399,7 +399,7 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
         assert!(!c.execute(&cmd(bad)).ok, "{bad}");
     }
     assert!(d.copied.get().is_none());
-    let receipt = c.execute(&copy).observed.unwrap();
+    let receipt = c.execute(&copy).observed;
     assert_eq!(receipt["copied"], "picture");
     assert_eq!(receipt["highlighted"], true);
     assert_eq!(d.copied.get(), Some([1, 2, 40, 30]));
@@ -412,7 +412,7 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
         width: Some(40),
         height: Some(30),
     });
-    let img_receipt = c.execute(&copy_with_img).observed.unwrap();
+    let img_receipt = c.execute(&copy_with_img).observed;
     assert_eq!(img_receipt["copied"], "picture");
     assert_eq!(img_receipt["highlighted"], false);
     assert!(d.copied.get().is_none());
@@ -433,7 +433,7 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
     d.secure.set(true);
     assert_eq!(c.execute(&roi_copy).error.as_deref(), Some("secure_input"));
     d.secure.set(false);
-    let roi_receipt = c.execute(&roi_copy).observed.unwrap();
+    let roi_receipt = c.execute(&roi_copy).observed;
     assert_eq!(roi_receipt["copied"], "picture");
     assert_eq!(roi_receipt["highlighted"], false);
     assert_eq!(d.copied_png.borrow().as_deref(), Some("Uk9J"));
@@ -443,7 +443,7 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
         width: Some(20),
         height: Some(20),
     });
-    let edge_receipt = c.execute(&edge_copy).observed.unwrap();
+    let edge_receipt = c.execute(&edge_copy).observed;
     assert_eq!(edge_receipt["copied"], "picture");
     assert_eq!(edge_receipt["highlighted"], true);
     assert_eq!(d.copied_png.borrow().as_deref(), Some("RURHRQ=="));
@@ -940,14 +940,7 @@ fn gate1_epoch_floor_advances_only_when_live_or_epoch_observed_and_nack_sent() {
     let stale_res = c.execute(&cmd);
     assert!(!stale_res.ok);
     assert_eq!(stale_res.error.as_deref(), Some("stale_context"));
-    assert_eq!(
-        stale_res
-            .observed
-            .as_ref()
-            .and_then(|v| v.get("posted"))
-            .and_then(|v| v.as_str()),
-        Some("0")
-    );
+    assert_eq!(stale_res.observed.get("posted").and_then(|v| v.as_str()), Some("0"));
     assert_eq!(h.posted.borrow().len(), posted_after_t1);
 
     cmd.cmd_id = "t3_ok".into();
@@ -1074,7 +1067,7 @@ fn gate3_covers_all_pointer_verbs_and_drag_drop_target_with_zero_delivery_receip
         assert_eq!(res.error.as_deref(), Some("stale_target"), "{line}");
         assert_eq!(
             res.observed,
-            Some(json!({"via": "none", "posted": "0"})),
+            json!({"via": "none", "posted": "0"}),
             "{line} must include zero-delivery proof so fastbrain can replan"
         );
         assert_eq!(*checked.borrow(), expected_checks, "{line} ROI check points");
@@ -1360,7 +1353,7 @@ fn dialogue_consent_handoff_survives_missing_review_stamp_new_cmd_id_epoch_and_s
     let refusal = c.execute(&first);
     assert!(!refusal.ok);
     assert_eq!(refusal.error.as_deref(), Some("local_ax_guard_confirm"));
-    let obs = refusal.observed.expect("confirm handoff receipt");
+    let obs = refusal.observed;
     assert_eq!(obs["via"], "none");
     assert_eq!(obs["posted"], "0");
     let token = obs["confirm_token"].as_str().expect("confirm_token");
@@ -1447,7 +1440,7 @@ fn dialogue_consent_sensitive_delete_key_prompts_then_executes_with_token() {
     let ask = c.execute(&chord);
     assert!(!ask.ok);
     assert_eq!(ask.error.as_deref(), Some("local_ax_guard_confirm"));
-    let obs = ask.observed.expect("confirm handoff receipt");
+    let obs = ask.observed;
     assert_eq!(obs["via"], "none");
     assert_eq!(obs["posted"], "0");
     let token = obs["confirm_token"].as_str().unwrap().to_string();
@@ -1496,7 +1489,7 @@ fn dialogue_consent_rejects_process_switch_ax_mutation_takeover_and_wrong_token(
         first.sensitive_intent = Some(true);
         let ask = c.execute(&first);
         assert_eq!(ask.error.as_deref(), Some("local_ax_guard_confirm"), "{case}");
-        let token = ask.observed.unwrap()["confirm_token"].as_str().unwrap().to_string();
+        let token = ask.observed["confirm_token"].as_str().unwrap().to_string();
 
         let mut retry = cmd("click 500 500");
         retry.cmd_id = "c-retry".into();
@@ -1631,7 +1624,7 @@ fn dialogue_consent_uses_extended_uia_budget_and_emits_zero_pii_diagnostics() {
     let ask_res = c.execute(&ask);
     assert_eq!(ask_res.error.as_deref(), Some("local_ax_guard_confirm"));
     assert_eq!(d.last_budget_ms.get(), ax_guard::APPROVED_QUERY_BUDGET_MS);
-    let token = ask_res.observed.unwrap()["confirm_token"].as_str().unwrap().to_string();
+    let token = ask_res.observed["confirm_token"].as_str().unwrap().to_string();
     let diag1 = c.drain_dialogue_diagnostics();
     assert_eq!(diag1, vec![("dialogue_confirm_issued", Some("click"), Some(11))]);
 
@@ -1653,10 +1646,7 @@ fn dialogue_consent_uses_extended_uia_budget_and_emits_zero_pii_diagnostics() {
     ask.cmd_id = "ask-2".into();
     ask.epoch = Some(4);
     let ask_res2 = c.execute(&ask);
-    let token2 = ask_res2.observed.unwrap()["confirm_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let token2 = ask_res2.observed["confirm_token"].as_str().unwrap().to_string();
     let _ = c.drain_dialogue_diagnostics();
     d.roi_mutated.set(true);
     retry.cmd_id = "retry-2".into();
@@ -1682,7 +1672,7 @@ fn dialogue_consent_survives_listening_label_and_clears_on_paused_or_confirm_req
         let res = c.execute(&ask);
         assert_eq!(res.error.as_deref(), Some("local_ax_guard_confirm"));
         let _ = c.drain_dialogue_diagnostics();
-        res.observed.unwrap()["confirm_token"].as_str().unwrap().to_string()
+        res.observed["confirm_token"].as_str().unwrap().to_string()
     };
 
     // 1. Live turn returns to "Listening" while waiting for user's spoken "确认",
@@ -1918,7 +1908,7 @@ fn round1_pr1_batch_flush_dedup_and_send_chord_guards() {
     assert!(!preserves_dialogue_confirm("open \"Notepad\""));
 
     // Confirm token minted for `click 500 500` MUST NOT authorize an unrelated `open "App"` or `wait`.
-    let tok = res.observed.unwrap()["confirm_token"].as_str().unwrap().to_string();
+    let tok = res.observed["confirm_token"].as_str().unwrap().to_string();
     let mut hijack = cmd("open \"Notepad\"");
     hijack.cmd_id = "hijack-open".into();
     hijack.epoch = Some(2);

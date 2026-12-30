@@ -247,8 +247,7 @@ pub struct CommandResult {
     pub at: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub observed: Option<Value>,
+    pub observed: Value,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

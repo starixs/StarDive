@@ -1676,3 +1676,72 @@ fn windows_open_app_emits_canonical_workspace_receipt_and_run_interrupt_uses_can
     assert_eq!(ax_res.data["query_id"], "ax_open_1");
     assert_eq!(ax_res.data["open_state"], "foreground");
 }
+
+#[test]
+fn error_feedback_and_command_result_schema_cases_match_rust_protocol() {
+    use freefall_protocol::{BrainEvent, brain::ClientEvent};
+
+    // 1. Validate all shared error_feedback_cases.json fixtures decode via BrainEvent::parse.
+    let fb: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_root().join("protocol/client-contract/error_feedback_cases.json")).unwrap(),
+    )
+    .unwrap();
+    let allowed_cats: std::collections::BTreeSet<&str> = fb["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let cases = fb["cases"].as_array().unwrap();
+    assert!(cases.len() >= 12);
+    for c in cases {
+        let cid = c["id"].as_str().unwrap();
+        let envelope = json!({ "type": "error", "data": c["event"] }).to_string();
+        let parsed = BrainEvent::parse(&envelope).unwrap_or_else(|e| panic!("{cid}: BrainEvent::parse failed: {e}"));
+        let BrainEvent::Error(ev) = parsed else {
+            panic!("{cid}: expected BrainEvent::Error, got {parsed:?}");
+        };
+        assert_eq!(ev.code, c["event"]["code"].as_str().unwrap(), "{cid}");
+        assert_eq!(ev.message, c["event"]["message"].as_str().unwrap(), "{cid}");
+        assert_eq!(
+            ev.terminal,
+            c["event"].get("terminal").and_then(Value::as_bool),
+            "{cid}"
+        );
+        if let Some(cat) = ev.category.as_deref() {
+            assert!(allowed_cats.contains(cat), "{cid}: invalid category {cat:?}");
+        }
+        match c["event"].get("task_id") {
+            Some(Value::Number(n)) => assert_eq!(
+                ev.task_id,
+                Some(freefall_protocol::brain::TaskId::Int(n.as_i64().unwrap())),
+                "{cid}"
+            ),
+            Some(Value::String(s)) => assert_eq!(
+                ev.task_id,
+                Some(freefall_protocol::brain::TaskId::Str(s.clone())),
+                "{cid}"
+            ),
+            None | Some(Value::Null) => assert_eq!(ev.task_id, None, "{cid}"),
+            other => panic!("{cid}: unexpected task_id {other:?}"),
+        }
+    }
+
+    // 2. Validate all command_result_schema_cases in error_codes.json through Rust ClientEvent::decode.
+    let err_codes: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_root().join("protocol/client-contract/error_codes.json")).unwrap(),
+    )
+    .unwrap();
+    let schema_cases = err_codes["command_result_schema_cases"].as_array().unwrap();
+    assert!(schema_cases.len() >= 10);
+    for sc in schema_cases {
+        let scid = sc["id"].as_str().unwrap();
+        let expect_valid = sc["expect_valid"].as_bool().unwrap();
+        let decoded = ClientEvent::decode("computer.command.results", json!({ "results": [sc["result"]] }));
+        assert_eq!(
+            decoded.is_ok(),
+            expect_valid,
+            "{scid}: Rust ClientEvent::decode mismatch: {decoded:?}"
+        );
+    }
+}

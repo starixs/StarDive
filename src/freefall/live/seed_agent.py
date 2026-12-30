@@ -278,6 +278,8 @@ class SeedAction:
             if not isinstance(observed, dict):
                 observed = {}
             via = observed.get("via")
+            if via == "windows-app":
+                via = "workspace"
             if click and phase == "ack" and via == "hid-events":
                 fields.update(screen_x=observed.get("screen_x"), screen_y=observed.get("screen_y"))
             fields["via"] = via if isinstance(via, str) and via in CHANNELS else "other"

@@ -406,7 +406,7 @@ impl Accessibility for WinAx {
         unsafe {
             let invoke = live
                 .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                .map_err(|_| "folder_unsupported")?;
+                .map_err(|_| "stale_target")?;
             if live.CurrentName().map_err(|_| "stale_target")? != found.name
                 || live.CurrentProcessId().map_err(|_| "stale_target")? as u32 != target.pid
                 || monitor::motion_epoch() != Some(epoch)
@@ -415,7 +415,7 @@ impl Accessibility for WinAx {
             }
             super::interrupt::check()?;
             let posted_at = Instant::now();
-            invoke.Invoke().map_err(|_| "folder_unverified")?;
+            invoke.Invoke().map_err(|_| "press_unverified")?;
             super::interrupt::check()?;
             self.posted_at = Some(posted_at);
         }
@@ -458,7 +458,7 @@ impl Accessibility for WinAx {
                 UiaAct::Invoke => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                        .map_err(uia_act_err("press_unverified", "uia act"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     super::interrupt::check()?;
                     let at = Instant::now();
                     p.Invoke().map_err(uia_act_err("press_unverified", "uia act"))?;
@@ -467,7 +467,7 @@ impl Accessibility for WinAx {
                 UiaAct::Toggle => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                        .map_err(uia_act_err("press_unverified", "uia act"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     super::interrupt::check()?;
                     let at = Instant::now();
                     p.Toggle().map_err(uia_act_err("press_unverified", "uia act"))?;
@@ -476,7 +476,7 @@ impl Accessibility for WinAx {
                 UiaAct::Select => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                        .map_err(uia_act_err("press_unverified", "uia act"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     super::interrupt::check()?;
                     let at = Instant::now();
                     p.Select().map_err(uia_act_err("press_unverified", "uia act"))?;
@@ -485,7 +485,7 @@ impl Accessibility for WinAx {
                 UiaAct::Expand => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                        .map_err(uia_act_err("press_unverified", "uia act"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     super::interrupt::check()?;
                     let at = Instant::now();
                     p.Expand().map_err(uia_act_err("press_unverified", "uia act"))?;
@@ -494,7 +494,7 @@ impl Accessibility for WinAx {
                 UiaAct::DefaultAction => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
-                        .map_err(uia_act_err("press_unverified", "uia act"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     super::interrupt::check()?;
                     let at = Instant::now();
                     p.DoDefaultAction()
@@ -510,7 +510,7 @@ impl Accessibility for WinAx {
                 UiaAct::SetValue(v) => {
                     let p = live
                         .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                        .map_err(uia_act_err("insertion_unverified", "uia set_value"))?;
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
                     let value = BSTR::from(v.as_str());
                     super::interrupt::check()?;
                     let at = Instant::now();

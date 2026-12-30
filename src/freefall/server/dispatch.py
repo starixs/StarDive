@@ -2169,7 +2169,7 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if error == "approval_stale":
+            if error_code(error) == "approval_stale":
                 self.killswitch.trigger("approved target changed")
             elif error == "stale_target":
                 if self.executor.live_action or self.executor.live_step or one_shot:
@@ -2177,7 +2177,7 @@ class SessionBrain(Brain):
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (
-                error == AX_FOCUS_FAILED
+                error_code(error) == AX_FOCUS_FAILED
                 and cmd.verb in ("el_type", "el_press")
                 and str(cmd.args.get("table") or "").startswith("ui_")
                 and self._recoveries < MAX_RECOVERIES
@@ -2193,14 +2193,14 @@ class SessionBrain(Brain):
                     f"{cmd.raw} did not run ({AX_FOCUS_FAILED}): the control refused accessibility focus "
                     "and no input was posted. Click the target on screen and continue directly."
                 )
-            elif error == "mode_unavailable":
+            elif error_code(error) == "mode_unavailable":
                 # A remote request must never lift a local stop.
                 self.killswitch.trigger(
                     "客户端已暂停或操作模式不匹配。请检查模式，再从小岛输入新指令。"
                     if self.cfg.language.startswith("zh")
                     else "The client is paused or in a different mode. Check the mode and enter a new request in the island."
                 )
-            elif error == "type_target_mismatch":
+            elif error_code(error) == "type_target_mismatch":
                 self.killswitch.trigger("the client reported typing into another field")
             elif (
                 error == "bad_command: element takes no text"

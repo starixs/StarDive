@@ -54,8 +54,9 @@ MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 BANNED_LEGACY_NAME = "sky" + "dive"
 SWIFT_WIRE_ERR_RE = re.compile(r'(?:\b(?:fail|refuse)\(\s*|error:\s*)"([a-z][a-z0-9_]*)(?::|"|\s[^"]*")')
 RUST_WIRE_ERR_RE = re.compile(
-    r'(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*)"([a-z][a-z0-9_]*)(?::|")'
-    r'|(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*)"([a-z][a-z0-9_]*_[a-z0-9_]+)\s',
+    r'(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*|uia_act_err\(\s*|\.map_err\(\s*\|[^|]*\|\s*(?:format!\(\s*)?)"([a-z][a-z0-9_]*)(?::|")'
+    r'|(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*)"([a-z][a-z0-9_]*_[a-z0-9_]+)\s'
+    r'|move\s*\|[^|]+\|\s*format!\(\s*"([a-z][a-z0-9_]*):',
     re.S,
 )
 RUST_WIRE_ERR_FILES = (
@@ -862,7 +863,7 @@ def test_error_codes_catalog_protocol_schema_live_activity_and_static_client_sca
         # truncate production code in session.rs or win/input.rs.
         prod_text = re.split(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{", text, maxsplit=1)[0]
         for m in RUST_WIRE_ERR_RE.finditer(prod_text):
-            code = m.group(1) or m.group(2)
+            code = m.group(1) or m.group(2) or m.group(3)
             rust_matched.add(code)
             assert code in seen_codes or code in known_unregistered_codes, (
                 f"{rel}: uncataloged Rust wire error code {code!r}"
@@ -1397,20 +1398,40 @@ def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
     assert classify_error_category("timeout", "") == "network"
     assert classify_error_category("task", "HTTP 402 payment required") == "credits"
     assert classify_error_category("task", "HTTP 401 unauthorized") == "auth"
+    assert classify_error_category("task", "千问 API 密钥无效或已过期，请检查密钥设置。") == "auth"
+    assert classify_error_category("task", "所选千问实时模型不存在或未开通，请检查模型名称。") == "config"
+    assert classify_error_category("task", "所选千问实时模型不可用，请检查模型配置。") == "config"
+    assert classify_live_error("所选千问实时模型不存在或未开通，请检查模型名称。") == ("invalid_model", "config")
+    assert classify_error_category("audio", "锐识积分不足，请充值后重试。") == "credits"
+    assert classify_error_category("audio", "锐识登录已过期，请重新登录。") == "auth"
+    assert classify_error_category("audio", "语音服务鉴权失败（HTTP 401），请检查密钥。") == "auth"
+    assert classify_error_category("audio", "No speech heard") == "voice"
     assert classify_error_category("stopped", "Task stopped: command failed or denied") == "task"
 
-    # Brain helper classifies live.state startup/disconnect errors structurally.
+    # Brain helper classifies real fatal & transient live.state startup/disconnect errors structurally.
     assert classify_live_error("WebSocket close 4402") == ("insufficient_credits", "credits")
     assert classify_live_error("Seed-Realtime connection refused (HTTP 402)") == ("insufficient_credits", "credits")
+    assert classify_live_error("WebSocket close 4403") == ("forbidden", "auth")
+    assert classify_live_error("HTTP 403 Forbidden") == ("forbidden", "auth")
+    assert classify_live_error("请确认锐识账号已开通千问实时语音。") == ("forbidden", "auth")
+    assert classify_live_error("锐识实时语音未开通") == ("forbidden", "auth")
+    assert classify_live_error("当前千问 API 密钥无权访问所选实时模型，请检查模型权限。") == ("forbidden", "auth")
+    assert classify_live_error("千问 API 密钥无效或已过期，请检查密钥设置。") == ("auth_expired", "auth")
     assert classify_live_error("no Qwen API key (set DASHSCOPE_API_KEY)") == ("missing_key", "config")
+    assert classify_live_error("所选千问实时模型不可用，请检查模型配置。") == ("invalid_model", "config")
+    assert classify_live_error("千问实时请求参数无效，请检查模型配置。") == ("invalid_model", "config")
     assert classify_live_error("InvalidApiKey") == ("auth_expired", "auth")
     assert classify_live_error("Arrearage") == ("insufficient_credits", "credits")
     assert classify_live_error("DataInspectionFailed") == ("content_filter", "safety")
     assert classify_live_error("WebSocket close 4422") == ("content_filter", "safety")
+    assert classify_live_error("WebSocket close 4429") == ("rate_limited", "network")
+    assert classify_live_error("锐识实时连接过多，请关闭其他监听后重试。") == ("rate_limited", "network")
+    assert classify_live_error("千问实时请求过于频繁或并发超限，请稍后重试。") == ("rate_limited", "network")
+    assert classify_live_error("another_stardive: only the app that started it") == ("another_stardive", "auth")
     assert classify_live_error("realtime_timeout") == ("realtime_timeout", "network")
     assert classify_live_error("live session closed") == ("live_closed", "network")
 
-    # Live Session.emit enriches error and live.state frames with structured fields.
+    # Live Session.emit enriches error and live.state frames and sanitizes None/invalid values.
     sent: list[dict] = []
 
     class _CaptureWS:
@@ -1423,15 +1444,28 @@ def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
         await s.emit("error", code="step_failed", message="Retrying")
         await s.emit("error", code="insufficient_credits", message="out of credits", task_id=9)
         await s.emit("live.state", on=False, provider="raixis-realtime:qwen", error="WebSocket close 4402")
+        await s.emit("error", code="task", message="Sanitize None", terminal=None, task_id=None, category="bogus")
+        await s.emit(
+            "live.state",
+            on=False,
+            provider="raixis-realtime:qwen",
+            error="HTTP 403 Forbidden",
+            error_code=None,
+            error_category="bogus",
+        )
 
     asyncio.run(_exercise())
-    assert len(sent) == 4
+    assert len(sent) == 6
     assert sent[0]["data"]["terminal"] is True and sent[0]["data"]["category"] == "task"
     assert sent[1]["data"]["terminal"] is False and sent[1]["data"]["category"] == "task"
     assert sent[2]["data"]["terminal"] is True and sent[2]["data"]["category"] == "credits"
     assert sent[2]["data"]["task_id"] == 9
     assert sent[3]["data"]["error_code"] == "insufficient_credits"
     assert sent[3]["data"]["error_category"] == "credits"
+    assert sent[4]["data"]["terminal"] is True and sent[4]["data"]["category"] == "task"
+    assert "task_id" not in sent[4]["data"]
+    assert sent[5]["data"]["error_code"] == "forbidden"
+    assert sent[5]["data"]["error_category"] == "auth"
     spec_validator = Draft202012Validator(SPEC)
     for frame in sent:
         assert not list(spec_validator.iter_errors(frame)), frame

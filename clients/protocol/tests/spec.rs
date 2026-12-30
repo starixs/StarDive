@@ -544,5 +544,50 @@ fn client_types_match_mac_protocol_parity() {
     let clock = BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c1","obs":12.0,"net":34.0,"inf":56.0}}"#)
         .unwrap();
     assert!(matches!(clock, BrainEvent::ClockReport(r) if r.cmd_id == "c1" && r.obs == Some(12.0)));
-    let _ = s;
+
+    // OBSERVED_VIA stays aligned 1:1 with protocol/freefall-protocol.v1.json x-observed-via.
+    let spec_vias: Vec<&str> = s["x-observed-via"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(OBSERVED_VIA, spec_vias.as_slice());
+
+    // ClientEvent::decode enforces tightened CommandResult schema constraints.
+    assert!(
+        ClientEvent::decode(
+            "computer.command.results",
+            json!({"results": [{"cmd_id": "c1", "ok": true, "at": 1.0, "observed": {"via": "workspace", "open": "app", "opened_app": "Notepad"}}]})
+        )
+        .is_ok()
+    );
+    assert!(
+        ClientEvent::decode(
+            "computer.command.results",
+            json!({"results": [{"cmd_id": "c2", "ok": false, "at": 1.0, "error": "stale_target", "observed": {"via": "none", "posted": "0"}}]})
+        )
+        .is_ok()
+    );
+    assert!(
+        ClientEvent::decode(
+            "computer.command.results",
+            json!({"results": [{"cmd_id": "c3", "ok": false, "at": 1.0, "error": "stale_target", "observed": {"via": "none"}}]})
+        )
+        .is_ok()
+    );
+    // Reject missing observed, legacy windows-app via, or via=none with non-"0" posted.
+    for bad in [
+        json!({"results": [{"cmd_id": "b1", "ok": true, "at": 1.0}]}),
+        json!({"results": [{"cmd_id": "b2", "ok": true, "at": 1.0, "observed": {"via": "windows-app"}}]}),
+        json!({"results": [{"cmd_id": "b3", "ok": false, "at": 1.0, "observed": {"via": "none", "posted": "1"}}]}),
+        json!({"results": [{"cmd_id": "b4", "ok": false, "at": 1.0, "observed": {"via": "none", "posted": "unknown"}}]}),
+        json!({"results": [{"cmd_id": "b5", "ok": false, "at": 1.0, "observed": {"via": "none", "posted": 0}}]}),
+        json!({"results": [{"cmd_id": "b6", "ok": false, "at": 1.0, "observed": {"via": "none", "posted": null}}]}),
+    ] {
+        assert!(
+            ClientEvent::decode("computer.command.results", bad.clone()).is_err(),
+            "expected decode rejection for {bad}"
+        );
+    }
 }

@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import FreefallCore
 
@@ -154,13 +155,7 @@ import Testing
         #expect(p.delay(before: 6) == nil && p.delay(before: 0) == nil && p.tries == 5)
     }
 
-    @Test func maxTurnsNoticePreservesActualTurnCountAndExtensions() {
-        #expect(CompanionNotice.maxTurnsCounts(from: "Stopped after 10 turns without finishing")?.turns == 10)
-        #expect(CompanionNotice.maxTurnsCounts(from: "Stopped after 10 turns without finishing")?.extended == nil)
-        #expect(CompanionNotice.maxTurnsCounts(from: "Stopped after 1 turn without finishing")?.turns == 1)
-        let ext = CompanionNotice.maxTurnsCounts(from: "Stopped after 16 turns (extended 6) without finishing")
-        #expect(ext?.turns == 16 && ext?.extended == 6)
-
+    @Test func maxTurnsNoticePreservesActualTurnCountAndExtensions() throws {
         let plain = CompanionNotice.error(code: "max_turns", message: "Stopped after 10 turns without finishing")
         #expect(plain.short.count <= CompanionNotice.limit)
         #expect(plain.full == "Stopped after 10 turns without finishing")
@@ -171,6 +166,17 @@ import Testing
 
         let fallback = CompanionNotice.error(code: "max_turns", message: "")
         #expect(fallback.short == tr("已达最大步数，任务停止", "Ran out of steps before finishing"))
+
+        // ErrorEvent.task_id accepts string/int/null and rejects schema-invalid nested objects.
+        let intEvent = try JSONDecoder().decode(ErrorEvent.self, from: Data(#"{"code":"task","message":"x","task_id":7}"#.utf8))
+        #expect(intEvent.task_id == "7")
+        let strEvent = try JSONDecoder().decode(ErrorEvent.self, from: Data(#"{"code":"task","message":"x","task_id":"7"}"#.utf8))
+        #expect(strEvent.task_id == "7")
+        let nullEvent = try JSONDecoder().decode(ErrorEvent.self, from: Data(#"{"code":"task","message":"x","task_id":null}"#.utf8))
+        #expect(nullEvent.task_id == nil)
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(ErrorEvent.self, from: Data(#"{"code":"task","message":"x","task_id":{"nested":1}}"#.utf8))
+        }
     }
 
     @Test func listeningGuidanceStaysConciseWithoutTokenOrCreditNagging() {

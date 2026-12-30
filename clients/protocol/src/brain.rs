@@ -100,6 +100,24 @@ pub struct LiveStop {
     pub keep_task: Option<bool>,
 }
 
+/// Canonical `CommandResult.observed.via` channels (aligned 1:1 with `x-observed-via`).
+pub const OBSERVED_VIA: &[&str] = &[
+    "ax-press",
+    "ax-focus",
+    "ax-insert",
+    "ax-read",
+    "ax-select-all",
+    "ax-value",
+    "ax-confirm",
+    "clipboard",
+    "pid-events",
+    "hid-events",
+    "none",
+    "noop",
+    "overlay",
+    "workspace",
+];
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CommandResult {
@@ -108,8 +126,7 @@ pub struct CommandResult {
     pub at: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observed: Option<Map<String, Value>>,
+    pub observed: Map<String, Value>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -477,7 +494,28 @@ impl ClientEvent {
                 }
                 ClientEvent::InputAudioEnd(end)
             }
-            ev::COMMAND_RESULTS => ClientEvent::CommandResults(d(kind, data)?),
+            ev::COMMAND_RESULTS => {
+                let results: CommandResults = d(kind, data)?;
+                for r in &results.results {
+                    let via = r.observed.get("via").and_then(Value::as_str).ok_or_else(|| {
+                        "bad computer.command.results data: observed.via must be a string".to_string()
+                    })?;
+                    if !OBSERVED_VIA.contains(&via) {
+                        return Err(format!(
+                            "bad computer.command.results data: unknown observed.via {via:?}"
+                        ));
+                    }
+                    if via == "none"
+                        && let Some(posted) = r.observed.get("posted")
+                        && posted.as_str() != Some("0")
+                    {
+                        return Err(
+                            "bad computer.command.results data: observed.via \"none\" forbids non-\"0\" posted".into(),
+                        );
+                    }
+                }
+                ClientEvent::CommandResults(results)
+            }
             ev::INPUT_NACK => ClientEvent::InputNack(d(kind, data)?),
             ev::TASK_ACTIVATE => ClientEvent::TaskActivate(d(kind, data)?),
             ev::TASK_DISMISS => ClientEvent::TaskDismiss(d(kind, data)?),

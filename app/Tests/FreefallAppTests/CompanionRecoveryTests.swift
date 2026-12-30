@@ -29,9 +29,9 @@ struct CompanionRecoveryTests {
         return (state, { starts }, { delays })
     }
 
-    /// A session that is wired like a real one but never started.
+    /// A session that is wired like a real one (including overlay) but never started.
     func session(_ state: AppState) -> ClientSession {
-        let s = ClientSession(config: SessionConfig())
+        let s = ClientSession(config: SessionConfig(), overlay: state.overlay)
         state.session = s
         state.wire(s)
         return s
@@ -125,29 +125,61 @@ extension CompanionRecoveryTests {
         #expect(!state.answerIsProblem && state.answer == nil)
         #expect(state.overlay.model.state != .error)
 
-        // 2. Legacy unflagged error during an active task is buffered and cleared silently if task succeeds.
+        // 2. Legacy unflagged error during an active task is buffered without flashing Island `.error`
+        //    or poisoning `barDetail`, and clears silently if the task succeeds.
         state.status = .connected
         state.brainSession = "s1"
-        state.taskUpdated(TaskUpdated(taskID: "2", state: "active", title: "Open app", origin: "user"))
+        state.barDetail = "Working smoothly"
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 1.5,
+            data: JSONValue.from(TaskUpdated(taskID: "2", state: "active", title: "Open app", origin: "user"))
+        ))
         s.handle(try Envelope(
             type: EventType.error,
             ts: 2,
             data: JSONValue.from(ErrorEvent(code: "task", message: "Transient step hiccup"))
         ))
         #expect(!state.answerIsProblem && state.answer == nil)
-        state.taskUpdated(TaskUpdated(taskID: "2", state: "done", title: "Open app", origin: "user"))
+        #expect(state.overlay.model.state != .error)
+        #expect(state.barDetail == "Working smoothly")
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 2.5,
+            data: JSONValue.from(TaskUpdated(taskID: "2", state: "done", title: "Open app", origin: "user"))
+        ))
         #expect(!state.answerIsProblem && state.answer == nil)
+        #expect(state.overlay.model.state == .done)
+        #expect(state.barDetail == "Working smoothly")
 
-        // 3. Legacy unflagged error during an active task flushes to Corner Answer when task stops.
-        state.taskUpdated(TaskUpdated(taskID: "3", state: "active", title: "Delete file", origin: "user"))
+        // 3. Legacy unflagged error during an active task flushes to Corner Answer when task stops,
+        //    while mismatched task_id errors from an older task are ignored completely.
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 2.8,
+            data: JSONValue.from(TaskUpdated(taskID: "3", state: "active", title: "Delete file", origin: "user"))
+        ))
+        s.handle(try Envelope(
+            type: EventType.error,
+            ts: 2.9,
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Stale error from task 2", terminal: true, task_id: "2", category: "task"))
+        ))
+        #expect(!state.answerIsProblem && state.answer == nil)
+        #expect(state.overlay.model.state != .error)
         s.handle(try Envelope(
             type: EventType.error,
             ts: 3,
-            data: JSONValue.from(ErrorEvent(code: "task", message: "Target vanished"))
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Target vanished", task_id: "3"))
         ))
         #expect(!state.answerIsProblem)
-        state.taskUpdated(TaskUpdated(taskID: "3", state: "stopped", title: "Delete file", origin: "user"))
+        #expect(state.overlay.model.state != .error)
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 3.5,
+            data: JSONValue.from(TaskUpdated(taskID: "3", state: "stopped", title: "Delete file", origin: "user"))
+        ))
         #expect(state.answerIsProblem && state.answer == "Target vanished")
+        #expect(state.overlay.model.state == .error)
 
         // 4. Same error code with folder/command/widget wording yields identical Corner Answer display (no prose hijacking).
         for (code, message) in [

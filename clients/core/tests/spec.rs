@@ -138,7 +138,7 @@ fn client_payloads_fit_the_spec() {
             ok: false,
             at: 1.0,
             error: Some("stale_target".into()),
-            observed: Some(json!({"via": "none", "posted": "0"})),
+            observed: json!({"via": "none", "posted": "0"}),
         },
     );
     keys_fit(
