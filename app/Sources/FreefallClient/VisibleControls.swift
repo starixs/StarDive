@@ -29,7 +29,8 @@ struct VisibleControls {
 
     static func label(_ item: AXElementInfo) -> AXElementInfo? {
         guard ["AXButton", "AXLink", "AXTab", "AXDisclosureTriangle", "AXSearchField", "AXTextField", "AXTextArea",
-               "AXMenuButton", "AXPopUpButton"].contains(item.role),
+               "AXMenuButton", "AXPopUpButton", "AXSwitch", "AXCheckBox", "AXRadioButton", "AXComboBox",
+               "AXMenuItem"].contains(item.role),
               item.enabled != false, item.dialog == nil, item.layer == nil,
               let name = [item.title, item.label, item.placeholder, item.help].compactMap({ $0 })
                 .first(where: { !$0.isEmpty && $0.count <= 100 && !$0.contains(where: \.isNewline) }) else { return nil }
@@ -40,9 +41,17 @@ struct VisibleControls {
     }
 
     static func visible(_ ref: AXNode, _ snapshot: ElementSnapshot) -> Bool {
-        guard let c = snapshot.center, !ref.isSecure,
-              var hit = AXNode.systemWide.element(at: CGPoint(x: c.x, y: c.y)) else { return false }
+        guard let c = snapshot.center else { return false }
+        let pt = CGPoint(x: c.x, y: c.y)
+        guard !Executor.defaultHitsOwnFloatingWindow(pt) else { return false }
+        if !CFEqual(ref.element, AXNode.systemWide.element) {
+            AXUIElementSetMessagingTimeout(ref.element, 0.05)
+        }
+        guard !ref.isSecure, var hit = AXNode.systemWide.element(at: pt) else { return false }
         for _ in 0..<4 {
+            if !CFEqual(hit.element, AXNode.systemWide.element) {
+                AXUIElementSetMessagingTimeout(hit.element, 0.05)
+            }
             guard hit.pid == snapshot.pid else { return false }
             if CFEqual(hit.element, ref.element) { return true }
             guard !hit.isPressable, !hit.isText, let parent = hit.parent else { return false }

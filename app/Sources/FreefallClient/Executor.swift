@@ -103,23 +103,42 @@ public final class Executor {
     /// Checks whether a Quartz global point lands on StarDive's own interactive floating UI.
     /// Replaceable in tests for isolation; wired by `ClientSession` to its own-island check.
     var hitsOwnFloatingWindow: (CGPoint) -> Bool = Executor.defaultHitsOwnFloatingWindow
+    /// Resolves the owner PID of the topmost click-receiving window at a Quartz global point
+    /// (catches StarDive's non-floating interactive windows such as Settings, PermissionGuide, Update, and NSAlert).
+    var clickReceivingWindowOwnerPID: (CGPoint) -> pid_t?
+
+    static func liveClickReceivingWindowOwnerPID(at pt: CGPoint) -> pid_t? {
+        let number = NSWindow.windowNumber(at: Displays.toAppKit(pt), belowWindowWithWindowNumber: 0)
+        guard number > 0, let id = CGWindowID(exactly: number),
+              let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+              let row = info.first(where: { ($0[kCGWindowNumber as String] as? Int) == number }),
+              let owner = (row[kCGWindowOwnerPID as String] as? pid_t)
+                  ?? (row[kCGWindowOwnerPID as String] as? Int).map(pid_t.init) else {
+            return nil
+        }
+        return owner
+    }
+
+    private func hitsOwnInteractiveWindow(_ pt: CGPoint) -> Bool {
+        hitsOwnFloatingWindow(pt) || clickReceivingWindowOwnerPID(pt) == ownPID
+    }
 
     private func driveHitsOwnFloatingWindow(_ cmd: Command, cursor: CGPoint?, mapping: Mapping?) -> Bool {
         switch cmd {
         case .holdMouse:
             let current = pointerLocation()
-            return hitsOwnFloatingWindow(CGPoint(x: current.x, y: current.y))
+            return hitsOwnInteractiveWindow(CGPoint(x: current.x, y: current.y))
         case .click, .double, .scroll:
-            return cursor.map(hitsOwnFloatingWindow) == true
+            return cursor.map(hitsOwnInteractiveWindow) == true
         case .drag(_, _, let x2, let y2, let waypoints):
-            if let cursor, hitsOwnFloatingWindow(cursor) { return true }
+            if let cursor, hitsOwnInteractiveWindow(cursor) { return true }
             if let m = mapping {
                 for wp in waypoints {
                     let g = m.toGlobal(Double(wp.x), Double(wp.y))
-                    if hitsOwnFloatingWindow(CGPoint(x: g.x, y: g.y)) { return true }
+                    if hitsOwnInteractiveWindow(CGPoint(x: g.x, y: g.y)) { return true }
                 }
                 let drop = m.toGlobal(Double(x2), Double(y2))
-                if hitsOwnFloatingWindow(CGPoint(x: drop.x, y: drop.y)) { return true }
+                if hitsOwnInteractiveWindow(CGPoint(x: drop.x, y: drop.y)) { return true }
             }
             return false
         default:
@@ -396,9 +415,7 @@ public final class Executor {
     /// The process instance is still the one running under its pid.
     public var targetAlive: (ProcessIdentity) -> Bool = { ProcessIdentity.stillBound($0, current: ProcessIdentity.of($0.pid)) }
 
-    lazy var screenClickProcess: (CGPoint) -> ProcessIdentity? = { [unowned self] point in
-        Apps.pidAt(point, excluding: [self.ownPID]).flatMap { ProcessIdentity.of($0) }
-    }
+    var screenClickProcess: (CGPoint) -> ProcessIdentity?
 
     func clickProcess(at point: CGPoint) -> ProcessIdentity? {
         guard let process = screenClickProcess(point), process.pid != ownPID, targetAlive(process) else { return nil }
@@ -592,6 +609,10 @@ public final class Executor {
     /// Character ceiling for foreground `drive` AX text readback to avoid large-document IPC/copy stalls.
     static let driveTypeMaxAXChars = 32_768
     var readDriveFocusedText: (pid_t) -> DriveFocusedTextSnapshot?
+    /// Activates a non-frontmost process before invoking foreground `drive` native AXPress.
+    var activateProcess: (pid_t) -> Bool
+    /// Resolves the focused writable AX text field in foreground `drive` mode for native `ax-insert` / `ax-value`.
+    var driveFocusedTextField: (pid_t) -> AXTextField?
     /// Bounded read-only recheck window for Finder's File -> Open (⌘O) menu item
     /// after selecting a row from an initially empty selection (G8). Never replays input.
     public var folderMenuSettleTimeout: Double = 0.8
@@ -611,9 +632,82 @@ public final class Executor {
         self.systemFocusedPID = isLivePoster ? { Self.liveSystemFocusedPID() } : { nil }
         self.isSecureInputEnabled = secureCheck
         self.periodSubstitutionGuard = isLivePoster ? PeriodSubstitutionGuard.shared : nil
+        let own = self.ownPID
+        self.clickReceivingWindowOwnerPID = isLivePoster
+            ? { Self.liveClickReceivingWindowOwnerPID(at: $0) }
+            : { _ in nil }
+        self.screenClickProcess = isLivePoster
+            ? { point in Apps.pidAt(point, excluding: [own]).flatMap { ProcessIdentity.of($0) } }
+            : { _ in nil }
         self.readDriveFocusedText = isLivePoster
             ? { pid in Self.defaultReadDriveFocusedText(pid: pid, isSecureInputEnabled: secureCheck) }
             : { _ in nil }
+        self.activateProcess = isLivePoster
+            ? { Self.defaultActivateProcess($0) }
+            : { _ in false }
+        self.driveFocusedTextField = isLivePoster
+            ? { pid in Self.defaultDriveFocusedTextField(pid: pid, isSecureInputEnabled: secureCheck) }
+            : { _ in nil }
+    }
+
+    private static func defaultActivateProcess(_ pid: pid_t) -> Bool {
+        guard pid > 0, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+            return false
+        }
+        return app.activate()
+    }
+
+    private static func defaultDriveFocusedTextField(
+        pid: pid_t,
+        isSecureInputEnabled: @escaping () -> Bool
+    ) -> AXTextField? {
+        guard AXPermission.trusted, !isSecureInputEnabled() else { return nil }
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ 50_000_000
+        let app = AXNode.application(pid: pid)
+        guard LocalAXGuard.prepare(app, until: deadline),
+              let focused = app.focused,
+              focused.pid == pid,
+              LocalAXGuard.prepare(focused, until: deadline) else { return nil }
+        let meta = focused.attributes(
+            [kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXNumberOfCharactersAttribute],
+            beforeRead: { LocalAXGuard.prepare(focused, until: deadline) }
+        )
+        let role = meta.string(kAXRoleAttribute) ?? ""
+        let subrole = meta.string(kAXSubroleAttribute) ?? ""
+        guard AXNode.textRoles.contains(role),
+              meta.enabled,
+              !AXSearch.isSecure(role: role, subrole: subrole) else { return nil }
+        if let count = (meta.values[kAXNumberOfCharactersAttribute] as? NSNumber)?.intValue,
+           count > driveTypeMaxAXChars {
+            return nil
+        }
+        // Exclude WebKit / Chromium DOM inputs (AXWebArea descendants / AXDOMClassList):
+        // web DOM fields can accept AXSelectedText without firing JS input events or editing state.
+        if LocalAXGuard.prepare(focused, until: deadline), focused.attr("AXDOMClassList") != nil {
+            return nil
+        }
+        var ancestor = focused.parent
+        for _ in 0..<12 {
+            guard let cur = ancestor else { break }
+            guard cur.pid == pid, LocalAXGuard.prepare(cur, until: deadline) else { return nil }
+            let aRole = cur.role
+            if aRole == "AXWebArea" { return nil }
+            if aRole == "AXWindow" || aRole == "AXApplication" { break }
+            ancestor = cur.parent
+        }
+        guard LocalAXGuard.prepare(focused, until: deadline),
+              !isSecureInputEnabled(),
+              let current = focused.value,
+              current.utf16.count <= driveTypeMaxAXChars else { return nil }
+        var field = AXTextField(focused)
+        let baseRead = field.readValue
+        field.readValue = {
+            guard !isSecureInputEnabled() else { return nil }
+            return baseRead()
+        }
+        guard field.readRange() != nil else { return nil }
+        AXUIElementSetMessagingTimeout(focused.element, 0.1)
+        return field
     }
 
     /// Reads ONLY role, subrole, and character count BEFORE ever touching `kAXValueAttribute`
@@ -778,7 +872,7 @@ public final class Executor {
                     return ExecOutcome(ok: false, error: "off_target_window", via: "none")
                 }
             }
-            if mode == .drive, let p, hitsOwnFloatingWindow(p) {
+            if mode == .drive, let p, hitsOwnInteractiveWindow(p) {
                 return ExecOutcome(
                     ok: false,
                     error: "off_target_window",
@@ -947,6 +1041,14 @@ public final class Executor {
                         && self.frontmostPID() == capture.pid && !self.cancelled
                 }
             }
+            if folder == nil,
+               case .click(_, _, .left, 1) = cmd,
+               preferAX, held.isEmpty,
+               (poster is CGEventPoster || hasCustomPixelHit),
+               let cursor,
+               let axOutcome = tryDriveAXClick(at: cursor, planned: planned, commandID: commandID) {
+                return axOutcome
+            }
             // Whole-display shortcuts use the source frame recipient when known.
             var keyGuard: (() -> Bool)?
             var keysTo: PostTarget?
@@ -993,6 +1095,9 @@ public final class Executor {
                let pid = keyPID ?? effectiveDriveFocusPID(), pid > 0, pid != ownPID {
                 if (sharedDisplay != nil || requireSharedDisplay), !acceptsSharedDisplayKey(pid) {
                     return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                }
+                if let axOutcome = tryDriveAXType(text, pid: pid, planned: planned) {
+                    return axOutcome
                 }
                 driveTextSnapshot = readDriveFocusedText(pid)
             } else {
@@ -1414,6 +1519,9 @@ public final class Executor {
         let enabled: Bool
         var insert: ((Executor, String) -> ExecOutcome?)? = nil
         let press: (() -> AXError)?
+        var sameTarget: ((PixelHit) -> Bool)? = nil
+        var raiseWindow: (() -> Void)? = nil
+        var elementRef: AXUIElement? = nil
     }
 
     /// Pure resolution for `pixelHit`: presses a pressable control at the exact
@@ -1432,17 +1540,45 @@ public final class Executor {
             if AXNode.pressRoles.contains(node.role), node.canPress() {
                 let frame = node.frame()
                 if depth > 0, frame?.contains(point) != true { return nil }
-                return PixelHit(pid: node.pid, frame: frame, enabled: node.enabled(), press: node.press)
+                return PixelHit(
+                    pid: node.pid,
+                    frame: frame,
+                    enabled: node.enabled(),
+                    press: node.press,
+                    sameTarget: node.elementRef.map { expected in
+                        { other in
+                            guard let actual = other.elementRef else { return false }
+                            return CFEqual(expected, actual)
+                        }
+                    },
+                    raiseWindow: node.raiseWindow,
+                    elementRef: node.elementRef
+                )
             }
             guard Self.passiveLeafRoles.contains(node.role) else { return nil }
         }
         return nil
     }
 
-    var pixelHit: (pid_t, CGPoint) -> PixelHit? = { pid, point in
+    private var hasCustomPixelHit = false
+    var pixelHit: (pid_t, CGPoint) -> PixelHit? = Executor.livePixelHit {
+        didSet { hasCustomPixelHit = true }
+    }
+
+    private static func makeRaiseWindow(_ node: AXNode) -> (() -> Void)? {
+        guard let win = node.node(kAXWindowAttribute) else { return nil }
+        return {
+            AXUIElementSetMessagingTimeout(win.element, 0.05)
+            _ = win.perform(kAXRaiseAction)
+            _ = win.set(kAXMainAttribute, kCFBooleanTrue)
+        }
+    }
+
+    private static func livePixelHit(pid: pid_t, point: CGPoint) -> PixelHit? {
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.1)
-        guard let hit = app.element(at: point) else { return nil }
+        let initial = app.element(at: point)
+        guard let hit = app.refinedHit(at: point, initial: initial) else { return nil }
         let owner = hit.pid
         guard owner == pid else { return PixelHit(pid: owner, frame: nil, enabled: false, press: nil) }
         AXUIElementSetMessagingTimeout(hit.element, 0.1)
@@ -1455,7 +1591,7 @@ public final class Executor {
                       CFEqual(current.element, window.element),
                       let atPoint = app.element(at: point), CFEqual(atPoint.element, hit.element) else { return nil }
                 return executor.axType(text, app: app, planned: [], expected: hit, bound: true)
-            }, press: nil)
+            }, press: nil, elementRef: hit.element)
         }
         var chain: [AXClickCandidate] = [
             AXClickCandidate(
@@ -1465,7 +1601,9 @@ public final class Executor {
                 enabled: { attrs.enabled },
                 canPress: { hit.actions.contains(kAXPressAction) },
                 summary: { [:] },
-                press: { AXUIElementPerformAction(hit.element, kAXPressAction as CFString) }
+                press: { AXUIElementPerformAction(hit.element, kAXPressAction as CFString) },
+                elementRef: hit.element,
+                raiseWindow: makeRaiseWindow(hit)
             )
         ]
         if Executor.passiveLeafRoles.contains(role) {
@@ -1482,13 +1620,137 @@ public final class Executor {
                     enabled: { pAttrs.enabled },
                     canPress: { n.actions.contains(kAXPressAction) },
                     summary: { [:] },
-                    press: { AXUIElementPerformAction(n.element, kAXPressAction as CFString) }
+                    press: { AXUIElementPerformAction(n.element, kAXPressAction as CFString) },
+                    elementRef: n.element,
+                    raiseWindow: makeRaiseWindow(n)
                 ))
                 guard Executor.passiveLeafRoles.contains(pRole) else { break }
                 parent = n.parent
             }
         }
         return Executor.resolvePixelHitChain(pid: pid, point: point, chain: chain)
+    }
+
+    private static func pixelHitsMatch(_ before: PixelHit, _ after: PixelHit) -> Bool {
+        if let custom = before.sameTarget {
+            return custom(after)
+        }
+        if let a = before.elementRef, let b = after.elementRef {
+            return CFEqual(a, b)
+        }
+        return before.pid == after.pid && before.frame == after.frame
+    }
+
+    private func tryDriveAXClick(at cursor: CGPoint, planned: [OSEvent], commandID: String?) -> ExecOutcome? {
+        guard let target = clickProcess(at: cursor) else { return nil }
+        guard var hit = pixelHit(target.pid, cursor),
+              hit.pid == target.pid,
+              hit.enabled,
+              hit.frame?.contains(cursor) == true,
+              hit.press != nil else {
+            // R-ERR-05: foreground Drive coordinate clicks never refuse disabled,
+            // non-pressable, or missing AX controls; fall back to physical mouse.
+            return nil
+        }
+        if let veto = activePreDispatchCheck?() {
+            return ExecOutcome(ok: false, error: veto, via: "none", planned: planned, cursor: cursor)
+        }
+        if cancelled {
+            return ExecOutcome(ok: false, error: "stale_context", via: "none", planned: planned, cursor: cursor)
+        }
+        if !targetAlive(target) {
+            return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
+        }
+        if frontmostPID() != target.pid {
+            let activated = activateProcess(target.pid)
+            if cancelled {
+                return ExecOutcome(ok: false, error: "stale_context", via: "none", planned: planned, cursor: cursor)
+            }
+            if let veto = activePreDispatchCheck?() {
+                return ExecOutcome(ok: false, error: veto, via: "none", planned: planned, cursor: cursor)
+            }
+            if !targetAlive(target)
+                || TransientFocusPolicy.classify(bundleID: frontmostBundleID()) == .securityPrompt
+                || clickProcess(at: cursor) != target {
+                return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
+            }
+            if !activated {
+                guard let unactivated = pixelHit(target.pid, cursor),
+                      Self.pixelHitsMatch(hit, unactivated) else {
+                    return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
+                }
+                return nil
+            }
+            hit.raiseWindow?()
+            let becameFront = waitFrontmost(target.pid, timeout: min(frontmostWait, 0.35))
+            if cancelled {
+                return ExecOutcome(ok: false, error: "stale_context", via: "none", planned: planned, cursor: cursor)
+            }
+            if let veto = activePreDispatchCheck?() {
+                return ExecOutcome(ok: false, error: veto, via: "none", planned: planned, cursor: cursor)
+            }
+            if !targetAlive(target)
+                || TransientFocusPolicy.classify(bundleID: frontmostBundleID()) == .securityPrompt
+                || clickProcess(at: cursor) != target {
+                return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
+            }
+            guard let refreshed = pixelHit(target.pid, cursor),
+                  refreshed.pid == target.pid,
+                  refreshed.enabled,
+                  refreshed.frame?.contains(cursor) == true,
+                  refreshed.press != nil,
+                  Self.pixelHitsMatch(hit, refreshed) else {
+                return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
+            }
+            if !becameFront {
+                return nil
+            }
+            hit = refreshed
+        }
+        guard let press = hit.press else { return nil }
+        if let veto = activePreDispatchCheck?() {
+            return ExecOutcome(ok: false, error: veto, via: "none", planned: planned, cursor: cursor)
+        }
+        if cancelled {
+            return ExecOutcome(ok: false, error: "stale_context", via: "none", planned: planned, cursor: cursor)
+        }
+        if !targetAlive(target) {
+            return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
+        }
+        let t = clock.now()
+        let result = press()
+        if result == .actionUnsupported || result == .notImplemented {
+            return nil
+        }
+        if result != .success {
+            return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t,
+                               observed: ["posted": "1"], planned: planned, cursor: cursor)
+        }
+        lastPID = target.pid
+        launchingPath = nil
+        var observed: [String: String] = [:]
+        if commandID != nil {
+            let down = planned.first(where: { $0.kind == .mouseDown })
+            let sx = down?.x ?? Double(cursor.x)
+            let sy = down?.y ?? Double(cursor.y)
+            observed["screen_x"] = String(sx)
+            observed["screen_y"] = String(sy)
+        }
+        return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: observed,
+                           planned: planned, cursor: cursor)
+    }
+
+    private func tryDriveAXType(_ text: String, pid: pid_t, planned: [OSEvent]) -> ExecOutcome? {
+        guard !isSecureInputEnabled(),
+              !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }),
+              let field = driveFocusedTextField(pid),
+              !field.isSecure,
+              field.readRange() != nil,
+              field.readValue() != nil else {
+            return nil
+        }
+        return axType(text, field: field, planned: planned, bound: true,
+                      contentFreeObserved: true, allowZeroChangeFallback: true)
     }
 
     /// A live frame identifies an exact point. Never walk up to an ancestor
@@ -1539,6 +1801,8 @@ public final class Executor {
         let canPress: () -> Bool
         let summary: () -> [String: String]
         let press: () -> AXError
+        var elementRef: AXUIElement? = nil
+        var raiseWindow: (() -> Void)? = nil
     }
 
     /// Press a button-like element only when the hit itself (or the immediate
@@ -1741,11 +2005,15 @@ public final class Executor {
         waitForAXValue(field) { Self.didAXInsert(text, before: before, after: $0, requireCountIncrease: requireCountIncrease) }
     }
 
-    func waitForAXValue(_ field: AXTextField, matching accept: (String) -> Bool) -> String? {
+    func waitForAXValue(
+        _ field: AXTextField,
+        abortOnSecureInput: Bool = false,
+        matching accept: (String) -> Bool
+    ) -> String? {
         let stepUs: useconds_t = 10_000  // 10 ms
         let maxPolls = max(0, Int((axTypeSettleTimeout * 1000 / 10).rounded()))
         for attempt in 0...maxPolls {
-            if cancelled { return nil }
+            if cancelled || (abortOnSecureInput && isSecureInputEnabled()) { return nil }
             if let after = field.readValue(), accept(after) { return after }
             if attempt < maxPolls { axTypeSleep(stepUs) }
         }
@@ -1753,7 +2021,15 @@ public final class Executor {
     }
 
     /// Insert text into the focused text element of the app.
-    func axType(_ text: String, app: AXNode, planned: [OSEvent], expected: AXNode? = nil, bound: Bool = false) -> ExecOutcome? {
+    func axType(
+        _ text: String,
+        app: AXNode,
+        planned: [OSEvent],
+        expected: AXNode? = nil,
+        bound: Bool = false,
+        contentFreeObserved: Bool = false,
+        allowZeroChangeFallback: Bool = false
+    ) -> ExecOutcome? {
         let focus = app.focused
         if let expected, focus.map({ CFEqual($0.element, expected.element) }) != true {
             return ExecOutcome(ok: false, error: "focus_unverified", via: "none")
@@ -1762,12 +2038,22 @@ public final class Executor {
         guard node.pid == app.pid else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
         guard node.isText else { return nil }
         guard node.enabled else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
-        return axType(text, field: AXTextField(node), planned: planned, bound: bound)
+        return axType(text, field: AXTextField(node), planned: planned, bound: bound,
+                      contentFreeObserved: contentFreeObserved,
+                      allowZeroChangeFallback: allowZeroChangeFallback)
     }
 
-    func axType(_ text: String, field: AXTextField, planned: [OSEvent], bound: Bool = false) -> ExecOutcome? {
+    func axType(
+        _ text: String,
+        field: AXTextField,
+        planned: [OSEvent],
+        bound: Bool = false,
+        contentFreeObserved: Bool = false,
+        allowZeroChangeFallback: Bool = false
+    ) -> ExecOutcome? {
         guard !text.isEmpty else { return nil }
         let original = field.isSecure ? nil : field.readValue()
+        let initialRange = field.isSecure ? nil : field.readRange()
         let attribute: String
         let value: String
         var expected: String?
@@ -1777,7 +2063,7 @@ public final class Executor {
             if bound, let original {
                 // AX ranges use UTF-16 offsets. A substring that was already
                 // elsewhere in the draft cannot prove this particular edit.
-                if let range = field.readRange() {
+                if let range = initialRange {
                     let count = original.utf16.count
                     guard (0...count).contains(range.location), (0...(count - range.location)).contains(range.length),
                           let selection = Range(range, in: original),
@@ -1790,7 +2076,11 @@ public final class Executor {
             }
         } else if let original, field.isSettable(kAXValueAttribute) {
             // An append cannot stand in for typing over a selection or in the middle of a draft.
-            if let range = field.readRange(), range.length != 0 || range.location != original.utf16.count {
+            if let range = initialRange {
+                if range.length != 0 || range.location != original.utf16.count {
+                    return nil
+                }
+            } else if contentFreeObserved {
                 return nil
             }
             // Chromium reports an empty editable block as a lone newline.
@@ -1811,26 +2101,40 @@ public final class Executor {
         let via = append ? "ax-value" : "ax-insert"
         let unverified = ExecOutcome(ok: false, error: "insertion_unverified", via: via, postedAt: t,
                                      observed: ["posted": "1"], planned: planned)
-        guard field.set(attribute, value) else { return unverified }
+        if !field.set(attribute, value) {
+            if allowZeroChangeFallback, let original, field.readValue() == original {
+                return nil
+            }
+            return unverified
+        }
         if let original, let expected {
             let before = Self.normalizeAXText(original)
             let edit = Self.normalizeAXText(expected)
-            let matched = waitForAXValue(field) { after in
+            let hadSelection = (initialRange?.length ?? 0) > 0
+            let matched = waitForAXValue(field, abortOnSecureInput: contentFreeObserved) { after in
                 let result = Self.normalizeAXText(after)
-                return result != before && (result == edit ||
-                    ((before.isEmpty || before == "\n") && result == edit + "\n"))
+                if result != before {
+                    return result == edit || ((before.isEmpty || before == "\n") && result == edit + "\n")
+                }
+                // Replacing a non-empty selection with identical text leaves value equal while collapsing selection.
+                return hadSelection && result == edit && (field.readRange()?.length ?? 1) == 0
             }
             guard matched != nil else { return unverified }
             return ExecOutcome(ok: true, via: via, postedAt: t,
                                observed: ["ax_result": "insertion_verified"], planned: planned)
         }
         if field.isSecure {
-            return ExecOutcome(ok: true, via: via, postedAt: t, observed: field.summary(), planned: planned)
+            return ExecOutcome(ok: true, via: via, postedAt: t,
+                               observed: contentFreeObserved ? [:] : field.summary(), planned: planned)
         }
         // Without the original value, a match could be text that was already there.
         guard let original,
               let after = waitForAXInsert(text, before: original, field: field, requireCountIncrease: append)
         else { return unverified }
+        if contentFreeObserved {
+            return ExecOutcome(ok: true, via: via, postedAt: t,
+                               observed: ["ax_result": "insertion_verified"], planned: planned)
+        }
         var obs = field.summary()
         obs["value"] = String(after.prefix(200))
         return ExecOutcome(ok: true, via: via, postedAt: t, observed: obs, planned: planned)
@@ -2088,10 +2392,17 @@ public final class Executor {
     /// the normal way before it is sent again.
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
                                axOnly: Bool = false, visibleOnly: Bool = false, isCurrent: @escaping () -> Bool = { true }) -> ExecOutcome {
-        cancelled = false
         let outerCheck = activePreDispatchCheck
-        activePreDispatchCheck = { isCurrent() ? outerCheck?() : "stale_target" }
+        let elementCheck: () -> String? = { isCurrent() ? outerCheck?() : "stale_target" }
+        if let veto = elementCheck() {
+            return ExecOutcome(ok: false, error: veto, via: "none")
+        }
+        cancelled = false
+        activePreDispatchCheck = elementCheck
         defer { activePreDispatchCheck = outerCheck }
+        if !CFEqual(node.element, AXNode.systemWide.element) {
+            AXUIElementSetMessagingTimeout(node.element, 0.25)
+        }
         _ = takeFileRowSelection()
         injected.begin()
         defer { injected.end() }
@@ -2103,13 +2414,14 @@ public final class Executor {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
         let pid: pid_t
+        let resolvedFrontPID = hasCustomFrontmostPID ? frontmostPID() : Apps.frontmost?.processIdentifier
         if visibleOnly {
-            guard axOnly, held.isEmpty, selection == nil, isCurrent(), !node.isSecure else { return fail("stale_target") }
-            guard let front = Apps.frontmost else { return fail("stale_target") }
-            pid = front.processIdentifier
+            guard held.isEmpty, selection == nil, isCurrent(), !node.isSecure else { return fail("stale_target") }
+            guard let frontPID = resolvedFrontPID else { return fail("stale_target") }
+            pid = frontPID
         } else {
-            guard let front = Apps.frontmost else { return fail("no_target_app") }
-            pid = front.processIdentifier
+            guard let frontPID = resolvedFrontPID else { return fail("no_target_app") }
+            pid = frontPID
         }
         if sharedDisplay != nil || requireSharedDisplay {
             let elementOnShared: Bool
@@ -2159,14 +2471,19 @@ public final class Executor {
             guard VisibleControls.visible(node, expected), isCurrent(), !cancelled else { return fail("stale_target") }
         }
         let center = now.center.map { CGPoint(x: $0.x, y: $0.y) }
+        let contentFree = mode == .drive || visibleOnly
+        let elementObserved: () -> [String: String] = {
+            contentFree ? ["role": now.role] : node.summary
+        }
         if cmd.isShow {
             // Re-read and checked like any element line; then only shown.
-            var out = ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), observed: node.summary, cursor: center)
+            var out = ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), observed: elementObserved(), cursor: center)
             if now.frame.count == 4 { out.area = CGRect(x: now.frame[0], y: now.frame[1], width: now.frame[2], height: now.frame[3]) }
             return out
         }
         lastPID = pid
         let app = AXNode.application(pid: pid)
+        AXUIElementSetMessagingTimeout(app.element, 0.25)
         let t = clock.now()
 
         func focus() -> Bool {
@@ -2188,27 +2505,35 @@ public final class Executor {
         switch cmd {
         case .pressElement:
             if node.isText {
-                if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
+                if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: elementObserved(), cursor: center) }
             } else if node.actions.contains(kAXPressAction) {
                 guard isCurrent(), !cancelled else { return fail("stale_target") }
                 guard node.perform(kAXPressAction) else {
                     return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t,
                                        observed: ["posted": "1"], cursor: center)
                 }
-                return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
+                return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: elementObserved(), cursor: center)
             }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
         case .focusElement:
-            if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
+            if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: elementObserved(), cursor: center) }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
         case .typeElement(_, let text):
+            guard !isSecureInputEnabled() else {
+                return ExecOutcome(ok: false, error: "stale_target", via: "none",
+                                   observed: ["reason": "secure_input_active"])
+            }
             if let selection {
                 var out = replaceSelection(selection, text: text, pid: pid, requested: node, planned: [])
                 if out.ok { out.cursor = center }
                 return out
             }
             var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
-                                      axInsert: { self.axType(text, app: app, planned: [], expected: node) },
+                                      axInsert: {
+                                          self.axType(text, app: app, planned: [], expected: node,
+                                                      bound: contentFree,
+                                                      contentFreeObserved: contentFree)
+                                      },
                                       clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) })
             if out.ok { out.cursor = center }
             return out
@@ -2269,8 +2594,9 @@ public final class Executor {
     var waitNow: () -> Date = { Date() }
     var waitSleep: (useconds_t) -> Void = { usleep($0) }
 
-    func waitFrontmost(_ pid: pid_t) -> Bool {
-        var deadline = waitNow().addingTimeInterval(frontmostWait)
+    func waitFrontmost(_ pid: pid_t, timeout: Double? = nil) -> Bool {
+        let limit = timeout ?? frontmostWait
+        var deadline = waitNow().addingTimeInterval(limit)
         var extendedForHelper = false
         while true {
             if cancelled { return false }
@@ -2278,9 +2604,9 @@ public final class Executor {
             switch TransientFocusPolicy.classify(bundleID: frontmostBundleID()) {
             case .securityPrompt:
                 return false
-            case .benignHelper where !extendedForHelper && frontmostWait > 0:
+            case .benignHelper where !extendedForHelper && limit > 0:
                 extendedForHelper = true
-                deadline = deadline.addingTimeInterval(min(frontmostWait, 0.25))
+                deadline = deadline.addingTimeInterval(min(limit, 0.25))
             default:
                 break
             }
