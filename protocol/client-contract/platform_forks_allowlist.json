@@ -19,27 +19,5 @@
     "src/freefall/brain/loop.py": 7,
     "src/freefall/brain/prompt.py": 3
   },
-  "known_unregistered_client_errors": [
-    {
-      "file": "clients/core/src/final_gate.rs",
-      "code": "input",
-      "token": "input: stopped",
-      "rule": "R-ERR-01",
-      "reason": "Pre-Phase-2 Rust backend prefix 'input: ...' (also emitted in win/input.rs, win/ax.rs, keys.rs) not yet canonicalized into error_codes.json."
-    },
-    {
-      "file": "clients/windows/src/win/ax.rs",
-      "code": "uia",
-      "token": "uia: ",
-      "rule": "R-ERR-01",
-      "reason": "Pre-Phase-2 Windows UIA error prefix 'uia: ...' not yet mapped to canonical client error codes."
-    },
-    {
-      "file": "clients/windows/src/keys.rs",
-      "code": "interrupted",
-      "token": "interrupted: ",
-      "rule": "R-ERR-01",
-      "reason": "Pre-Phase-2 Windows typing interruption prefix 'interrupted: ...' not yet mapped to canonical stale_context/mode_unavailable."
-    }
-  ]
+  "known_unregistered_client_errors": []
 }

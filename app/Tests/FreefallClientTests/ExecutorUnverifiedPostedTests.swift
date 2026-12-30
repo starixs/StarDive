@@ -219,13 +219,13 @@ import Testing
         #expect(!closeRes.ok)
         #expect(closeRes.error == "effect_unknown")
         #expect(closeRes.at == postedTime)
-        #expect(closeRes.observed?.object?["via"] == .string("pid-events"))
-        #expect(closeRes.observed?.object?["posted"] == .string("4"))
-        #expect(closeRes.observed?.object?["quit"] == .string("unverified"))
+        #expect(closeRes.observed.object?["via"] == .string("pid-events"))
+        #expect(closeRes.observed.object?["posted"] == .string("4"))
+        #expect(closeRes.observed.object?["quit"] == .string("unverified"))
 
         #expect(!flushedRes.ok)
         #expect(flushedRes.error == "stale_target")
-        #expect(flushedRes.observed?.object?["via"] == .string("none"))
+        #expect(flushedRes.observed.object?["via"] == .string("none"))
     }
 
     @MainActor

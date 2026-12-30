@@ -842,6 +842,10 @@ pub(crate) fn is_non_terminal_warning_code(code: &str) -> bool {
 }
 
 pub(crate) fn is_non_terminal_error_event(e: &ErrorEvent) -> bool {
+    // Explicit wire `terminal` flag from the brain takes precedence over legacy heuristics.
+    if let Some(terminal) = e.terminal {
+        return !terminal;
+    }
     // Windows has no local on-device speech fallback recognizer, so `audio` errors with
     // `speech_fallback: true` MUST surface as terminal `voice-settings` errors rather than
     // being swallowed silently (1:1 parity with macOS when `config.onDeviceSpeech == nil`).
@@ -906,11 +910,38 @@ pub(crate) fn problem_routing_for_code(code: &str, provider: &str) -> (&'static 
     }
 }
 
-pub(crate) fn classify_brain_error(code: &str, message: &str, provider: &str, task_active: bool) -> BrainErrorDecision {
-    let norm_code = code.trim();
-    let text = format_brain_error(Some(norm_code), message, provider);
-    let (problem_kind, settings_pane) = problem_routing_for_code(norm_code, provider);
-    let terminal = if is_non_terminal_warning_code(norm_code) {
+pub(crate) fn problem_routing_for_error(
+    code: &str,
+    category: Option<&str>,
+    provider: &str,
+) -> (&'static str, &'static str) {
+    if let Some(cat) = category.map(str::trim).filter(|c| !c.is_empty()) {
+        return match cat {
+            "auth" => {
+                if provider == "raixis" {
+                    ("raixis_signin", "account-settings")
+                } else {
+                    ("generic", "account-settings")
+                }
+            }
+            "credits" | "config" => ("generic", "account-settings"),
+            "permission" => ("needs_target", "privacy-settings"),
+            "voice" => ("generic", "voice-settings"),
+            "network" => ("reconnect", "settings"),
+            "safety" | "task" => ("retry", "settings"),
+            _ => ("generic", "settings"),
+        };
+    }
+    problem_routing_for_code(code, provider)
+}
+
+pub(crate) fn classify_brain_error_event(e: &ErrorEvent, provider: &str, task_active: bool) -> BrainErrorDecision {
+    let norm_code = e.code.trim();
+    let text = format_brain_error(Some(norm_code), &e.message, provider);
+    let (problem_kind, settings_pane) = problem_routing_for_error(norm_code, e.category.as_deref(), provider);
+    let terminal = if let Some(explicit) = e.terminal {
+        explicit
+    } else if is_non_terminal_warning_code(norm_code) {
         false
     } else if is_always_terminal_error_code(norm_code) {
         true
@@ -924,6 +955,19 @@ pub(crate) fn classify_brain_error(code: &str, message: &str, provider: &str, ta
         problem_kind,
         settings_pane,
     }
+}
+
+pub(crate) fn classify_brain_error(code: &str, message: &str, provider: &str, task_active: bool) -> BrainErrorDecision {
+    let ev = ErrorEvent {
+        code: code.to_string(),
+        message: message.to_string(),
+        speech_fallback: None,
+        audio_end_id: None,
+        terminal: None,
+        task_id: None,
+        category: None,
+    };
+    classify_brain_error_event(&ev, provider, task_active)
 }
 
 fn live_error_event_payload(stream_id: &str, dec: &BrainErrorDecision, terminal: bool) -> Value {
@@ -977,11 +1021,18 @@ fn emit_live_terminal_error(app: &AppHandle, stream_id: &str, code: &str, messag
     let _ = app.emit_to("island", "live", live_error_event_payload(stream_id, &dec, true));
 }
 
-fn take_live_state_terminal_error(
+#[derive(Clone, Copy, Default)]
+struct LiveStateErrorInfo<'a> {
+    message: Option<&'a str>,
+    code: Option<&'a str>,
+    category: Option<&'a str>,
+}
+
+fn take_live_state_terminal_error_coded(
     prev_task_active: bool,
     state_task_active: Option<bool>,
     ended: bool,
-    state_error: Option<&str>,
+    state_error: LiveStateErrorInfo<'_>,
     resuming: bool,
     pending_turn_error: &mut Option<BrainErrorDecision>,
     has_emitted_error: bool,
@@ -1001,9 +1052,18 @@ fn take_live_state_terminal_error(
     if has_emitted_error {
         return None;
     }
-    if let Some(err) = state_error.filter(|e| !e.is_empty()) {
-        let formatted = format_brain_error(None, err, "raixis");
-        return Some(classify_brain_error("live_error", &formatted, "raixis", false));
+    if let Some(err) = state_error.message.filter(|e| !e.is_empty()) {
+        let code = state_error.code.unwrap_or("live_error");
+        let ev = ErrorEvent {
+            code: code.to_string(),
+            message: err.to_string(),
+            speech_fallback: None,
+            audio_end_id: None,
+            terminal: Some(true),
+            task_id: None,
+            category: state_error.category.map(String::from),
+        };
+        return Some(classify_brain_error_event(&ev, "raixis", false));
     }
     if resuming {
         return Some(classify_brain_error(
@@ -1014,6 +1074,31 @@ fn take_live_state_terminal_error(
         ));
     }
     None
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn take_live_state_terminal_error(
+    prev_task_active: bool,
+    state_task_active: Option<bool>,
+    ended: bool,
+    state_error: Option<&str>,
+    resuming: bool,
+    pending_turn_error: &mut Option<BrainErrorDecision>,
+    has_emitted_error: bool,
+) -> Option<BrainErrorDecision> {
+    take_live_state_terminal_error_coded(
+        prev_task_active,
+        state_task_active,
+        ended,
+        LiveStateErrorInfo {
+            message: state_error,
+            code: None,
+            category: None,
+        },
+        resuming,
+        pending_turn_error,
+        has_emitted_error,
+    )
 }
 
 pub(crate) fn is_non_retryable_live_error(err: &str) -> bool {
@@ -1866,7 +1951,9 @@ impl IdleTurnTracker {
             }
             BrainEvent::Error(e) => {
                 self.note_activity(now);
-                if is_non_terminal_error_event(e) {
+                if let Some(terminal) = e.terminal {
+                    terminal
+                } else if is_non_terminal_error_event(e) {
                     false
                 } else if is_always_terminal_error_code(&e.code) {
                     true
@@ -2235,7 +2322,7 @@ fn execute_idle_ui_turn(
                     _ => {}
                 },
                 BrainEvent::Error(e) => {
-                    let dec = classify_brain_error(&e.code, &e.message, &provider_name, tracker.task_active);
+                    let dec = classify_brain_error_event(e, &provider_name, tracker.task_active);
                     if is_non_terminal_error_event(e) {
                         crate::log_bridge_note("INFO", "idle_ui_non_terminal_error", Some(&dec.code), None, None);
                     } else if dec.terminal {
@@ -4035,22 +4122,20 @@ fn execute_task(
                     }
                 }
                 BrainEvent::Error(e) => {
-                    if is_auth_or_billing_error(&e.message)
+                    if matches!(e.category.as_deref(), Some("auth" | "credits"))
                         || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
+                        || (e.category.is_none() && is_auth_or_billing_error(&e.message))
                     {
                         mark_raixis_profile_stale(raixis_profile);
                     }
-                    let dec = classify_brain_error(
-                        &e.code,
-                        &e.message,
-                        &service.provider,
-                        task_state.as_deref() == Some("active"),
-                    );
+                    let dec = classify_brain_error_event(e, &service.provider, task_state.as_deref() == Some("active"));
                     if is_non_terminal_error_event(e) {
                         crate::log_bridge_note("INFO", "task_non_terminal_error", Some(&dec.code), None, None);
                     } else {
                         last_error = Some(dec.clone());
-                        if should_abort_task_immediately(&e.code, task_state.is_some(), live_text) {
+                        if e.terminal == Some(true)
+                            || should_abort_task_immediately(&e.code, task_state.is_some(), live_text)
+                        {
                             let _ = app.emit(
                                 "progress",
                                 progress_error_event_payload(false, Some(&req["journalId"]), &dec, true),
@@ -4895,13 +4980,24 @@ fn execute_live(
                                         json!({"stream": stream_id, "kind": "state", "on": false}),
                                     );
                                     if let Some(err) = st.error.as_deref().filter(|e| !e.is_empty()) {
-                                        if is_non_retryable_live_error(err) {
+                                        if matches!(
+                                            st.error_category.as_deref(),
+                                            Some("auth" | "credits" | "config" | "safety" | "permission" | "voice")
+                                        ) || st.error_code.as_deref().is_some_and(is_terminal_live_rejection_code)
+                                            || (st.error_category.is_none() && is_non_retryable_live_error(err))
+                                        {
                                             terminal_rejected = true;
                                         }
-                                        if is_auth_or_billing_error(err) {
+                                        if matches!(st.error_category.as_deref(), Some("auth" | "credits"))
+                                            || matches!(
+                                                st.error_code.as_deref(),
+                                                Some("insufficient_credits" | "auth_expired")
+                                            )
+                                            || (st.error_category.is_none() && is_auth_or_billing_error(err))
+                                        {
                                             mark_raixis_profile_stale(raixis_profile);
                                         }
-                                        end_error = Some(format_brain_error(None, err, "raixis"));
+                                        end_error = Some(format_brain_error(st.error_code.as_deref(), err, "raixis"));
                                     } else if resuming {
                                         // The kept job retired before the resume reached the server.
                                         // Do not reuse a socket that may already have a new live.start.
@@ -4912,11 +5008,15 @@ fn execute_live(
                                     broke_live = true;
                                 }
                             }
-                            if let Some(dec) = take_live_state_terminal_error(
+                            if let Some(dec) = take_live_state_terminal_error_coded(
                                 prev_task_active,
                                 st.task_active,
                                 ended,
-                                st.error.as_deref(),
+                                LiveStateErrorInfo {
+                                    message: st.error.as_deref(),
+                                    code: st.error_code.as_deref(),
+                                    category: st.error_category.as_deref(),
+                                },
                                 resuming_ended,
                                 &mut pending_turn_error,
                                 last_live_emitted_error.is_some(),
@@ -5224,15 +5324,19 @@ fn execute_live(
                             }
                         }
                         BrainEvent::Error(e) => {
-                            if is_terminal_live_rejection_code(&e.code) || is_non_retryable_live_error(&e.message) {
+                            if is_terminal_live_rejection_code(&e.code)
+                                || matches!(e.category.as_deref(), Some("auth" | "credits" | "config" | "safety"))
+                                || (e.category.is_none() && is_non_retryable_live_error(&e.message))
+                            {
                                 terminal_rejected = true;
                             }
-                            if is_auth_or_billing_error(&e.message)
+                            if matches!(e.category.as_deref(), Some("auth" | "credits"))
                                 || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
+                                || (e.category.is_none() && is_auth_or_billing_error(&e.message))
                             {
                                 mark_raixis_profile_stale(raixis_profile);
                             }
-                            let dec = classify_brain_error(&e.code, &e.message, &service.provider, task_active);
+                            let dec = classify_brain_error_event(e, &service.provider, task_active);
                             if is_non_terminal_error_event(e) {
                                 crate::log_bridge_note("INFO", "live_non_terminal_error", Some(&dec.code), None, None);
                             } else if !dec.terminal {
@@ -7950,6 +8054,9 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             message: "retryable step failure".into(),
             speech_fallback: None,
             audio_end_id: None,
+            terminal: None,
+            task_id: None,
+            category: None,
         };
         assert!(is_non_terminal_error_event(&step_warn));
         assert!(!warn_tracker.on_event(&BrainEvent::Error(step_warn), t0 + Duration::from_millis(50)));
@@ -7961,6 +8068,9 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             message: "voice fallback".into(),
             speech_fallback: Some(true),
             audio_end_id: None,
+            terminal: None,
+            task_id: None,
+            category: None,
         };
         assert!(!is_non_terminal_error_event(&speech_fb));
         let fb_dec = classify_brain_error(&speech_fb.code, &speech_fb.message, "raixis", false);
@@ -7973,6 +8083,9 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             message: "session expired".into(),
             speech_fallback: None,
             audio_end_id: None,
+            terminal: None,
+            task_id: None,
+            category: None,
         });
         assert!(warn_tracker.on_event(&auth_err, t0 + Duration::from_millis(60)));
     }
@@ -8217,6 +8330,75 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert_eq!(fallback_live.code, "live_error");
         assert_eq!(fallback_live.problem_kind, "reconnect");
 
+        // Structured LiveState error_code + error_category route to account-settings without parsing prose.
+        let coded_live = take_live_state_terminal_error_coded(
+            false,
+            None,
+            true,
+            LiveStateErrorInfo {
+                message: Some("live session closed"),
+                code: Some("insufficient_credits"),
+                category: Some("credits"),
+            },
+            false,
+            &mut none_p,
+            false,
+        )
+        .expect("expected coded live terminal error");
+        assert_eq!(coded_live.code, "insufficient_credits");
+        assert_eq!(coded_live.settings_pane, "account-settings");
+        assert_eq!(coded_live.text, "live session closed");
+
+        // Verify ALL shared error_feedback_cases.json contract cases against Windows classification.
+        let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../protocol/client-contract/error_feedback_cases.json");
+        let fixture: Value = serde_json::from_str(
+            &std::fs::read_to_string(&fixture_path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", fixture_path.display())),
+        )
+        .unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() >= 12);
+        for c in cases {
+            let cid = c["id"].as_str().unwrap();
+            let ev: ErrorEvent = serde_json::from_value(c["event"].clone())
+                .unwrap_or_else(|e| panic!("{cid}: failed decoding ErrorEvent: {e}"));
+            let task_active = c["task_active"].as_bool().unwrap();
+            let followup = c["followup_task_state"].as_str();
+            let expect_show = c["expect_show"].as_bool().unwrap();
+            let expect_buffer = c["expect_buffer"].as_bool().unwrap();
+            let expect_pane_class = c["expect_pane_class"].as_str().unwrap();
+            let expect_passthrough = c["expect_passthrough_message"].as_bool().unwrap();
+
+            let non_term = is_non_terminal_error_event(&ev);
+            let dec = classify_brain_error_event(&ev, "raixis", task_active);
+            let buffered = !non_term && !dec.terminal;
+            assert_eq!(buffered, expect_buffer, "{cid}: buffered mismatch");
+            let effective_show = if non_term {
+                false
+            } else if buffered {
+                matches!(followup, Some("stopped" | "failed"))
+            } else {
+                dec.terminal
+            };
+            assert_eq!(effective_show, expect_show, "{cid}: effective_show mismatch");
+            let actual_pane_class = match dec.settings_pane {
+                "account-settings" => "account",
+                "privacy-settings" => "privacy",
+                "voice-settings" => "voice",
+                _ => "general",
+            };
+            assert_eq!(actual_pane_class, expect_pane_class, "{cid}: pane class mismatch");
+            if expect_passthrough {
+                assert_eq!(dec.text, ev.message.trim(), "{cid}: must pass through verbatim");
+            } else {
+                assert!(
+                    !dec.text.is_empty() && dec.text != ev.code,
+                    "{cid}: bare-code fallback must not leak raw code"
+                );
+            }
+        }
+
         // Round 2 Finding 1: non-session-ending turn errors (e.g. "task") must never suppress
         // subsequent fatal Live capture/disconnect errors.
         assert!(!should_suppress_followup_live_error("task", false));
@@ -8248,7 +8430,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert_eq!(trace.step_records.len(), 1);
         assert_eq!(trace.step_records[0].status, "failed");
         assert!(!trace.step_records[0].ok);
-        assert_eq!(trace.step_records[0].error.as_deref(), Some("input"));
+        assert_eq!(trace.step_records[0].error.as_deref(), Some("post_permission_denied"));
     }
 
     #[test]

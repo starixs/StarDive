@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::ax_guard::{self, AxReadOutcome, AxTargetSnapshot, LocalRiskDecision};
 use freefall_client_core::backend::{Accessibility, AxAction};
@@ -1540,4 +1540,139 @@ fn rust_client_live_sync_state_produces_all_client_state_contract_cases() {
             sc.id
         );
     }
+}
+
+#[test]
+fn windows_open_app_emits_canonical_workspace_receipt_and_run_interrupt_uses_canonical_code() {
+    // RunInterrupt::check() must return canonical `mode_unavailable` (zero legacy `input: stopped`).
+    let run = freefall_client_core::final_gate::RunInterrupt::default();
+    assert!(run.check().is_ok());
+    run.stop();
+    let err = run.check().unwrap_err();
+    assert!(
+        err.starts_with("mode_unavailable"),
+        "RunInterrupt::check() must emit canonical mode_unavailable, got {err:?}"
+    );
+
+    // Windows owner-authorized Drive `open "Notepad"` must emit canonical `via: "workspace"`
+    // (never legacy `windows-app`) and retain `open_cmd_id` for `ax.query`.
+    let spec: Value =
+        serde_json::from_str(&std::fs::read_to_string(repo_root().join("protocol/freefall-protocol.v1.json")).unwrap())
+            .unwrap();
+    let allowed_vias: std::collections::BTreeSet<&str> = spec["x-observed-via"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    struct OpenAppInput;
+    impl freefall_client_core::backend::Input for OpenAppInput {
+        fn name(&self) -> &'static str {
+            "win32"
+        }
+        fn supports_open_app(&self) -> bool {
+            true
+        }
+        fn open_app(&mut self, name: &str) -> Result<(), String> {
+            if name == "Notepad" {
+                Ok(())
+            } else {
+                Err("open_not_found".into())
+            }
+        }
+        fn open_state(&self) -> &'static str {
+            "foreground"
+        }
+        fn post(
+            &mut self,
+            _events: &[PlannedEvent],
+            _mode: Mode,
+            _target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            Ok("hid-events")
+        }
+        fn held(&self) -> Vec<String> {
+            vec![]
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+    }
+
+    let (client_tx2, mut peer2) = mem_pair();
+    let (mut backends2, _) = fakes::backends();
+    backends2.input = Box::new(OpenAppInput);
+    let token = "0123456789abcdef0123456789abcdef";
+    let mut cfg2 = ClientConfig::new("stardive-windows/0.1");
+    cfg2.mode = Mode::Drive;
+    cfg2.platform = Some("windows".into());
+    cfg2.owner_token = Some(token.into());
+    let mut client2 = Client::new(cfg2, client_tx2, backends2);
+
+    let peer_handle = std::thread::spawn(move || {
+        // Read session.create from peer2 to get owner_nonce and reply with valid owner_proof.
+        let mut nonce = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while nonce.is_none() && Instant::now() < deadline {
+            for env in drain_text_envelopes(&mut peer2) {
+                if env.kind == ev::SESSION_CREATE {
+                    nonce = env.data["owner_nonce"].as_str().map(String::from);
+                }
+            }
+            if nonce.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let nonce = nonce.expect("expected session.create with owner_nonce");
+        let proof = freefall_client_core::owner::proof(token, freefall_client_core::owner::Role::Brain, &nonce);
+        send_brain_event(
+            &mut peer2,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_open", "brain": "freefall/0.2", "owner_proof": proof }),
+        );
+        peer2
+    });
+    client2.start(Duration::from_secs(2)).unwrap();
+    let mut peer2 = peer_handle.join().unwrap();
+    let _ = drain_text_envelopes(&mut peer2);
+
+    send_brain_event(
+        &mut peer2,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_open_1", "line": "open \"Notepad\"", "mode": "drive" }] }),
+    );
+    client2.pump(Duration::from_millis(200)).unwrap();
+
+    let mut receipts = Vec::new();
+    for env in drain_text_envelopes(&mut peer2) {
+        if env.kind == ev::COMMAND_RESULTS {
+            if let Some(arr) = env.data["results"].as_array() {
+                receipts.extend(arr.iter().cloned());
+            }
+        }
+    }
+    assert_eq!(receipts.len(), 1, "expected 1 open receipt, got {receipts:?}");
+    let r = &receipts[0];
+    assert_eq!(r["cmd_id"], "c_open_1");
+    assert_eq!(r["ok"], true);
+    let via = r["observed"]["via"].as_str().expect("observed.via must be string");
+    assert_eq!(via, "workspace", "Windows open_app must emit canonical via=workspace");
+    assert!(allowed_vias.contains(via), "via={via:?} must be in x-observed-via");
+    assert_eq!(r["observed"]["open"], "app");
+    assert_eq!(r["observed"]["opened_app"], "Notepad");
+
+    // Follow-up ax.query(open_cmd_id) must still match last_open_id after workspace migration.
+    send_brain_event(
+        &mut peer2,
+        ev::AX_QUERY,
+        json!({ "query_id": "ax_open_1", "open_cmd_id": "c_open_1" }),
+    );
+    client2.pump(Duration::from_millis(200)).unwrap();
+    let ax_res = drain_text_envelopes(&mut peer2)
+        .into_iter()
+        .find(|e| e.kind == ev::AX_RESULT)
+        .expect("expected ax.result for open_cmd_id");
+    assert_eq!(ax_res.data["query_id"], "ax_open_1");
+    assert_eq!(ax_res.data["open_state"], "foreground");
 }

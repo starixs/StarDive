@@ -2558,6 +2558,7 @@ final class AppState: ObservableObject {
     func connect() {
         if usesSeedRealtime && live { endLive(notify: true) }
         cancelLiveStart()
+        pendingTaskError = nil
         arkFrameReady = false
         liveReady = false
         if answerIsProblem && (screenFailureNotice || answer == Self.screenPermissionMessage || answer == Self.screenStoppedMessage ||
@@ -3108,19 +3109,27 @@ final class AppState: ObservableObject {
                 let exhausted = self.voiceRetryCount >= Self.maxVoiceRetries
                 if self.retryLiveStream(l, client: s, wasReady: wasReady) { return }
                 let startup = (!wasReady || exhausted) && !self.usesDoubaoLive && !self.hostedStarDive && l.provider == self.selectedLiveProvider
-                self.endLive(notify: false, startupError: startup ? l.error : nil)
+                self.endLive(
+                    notify: false,
+                    startupError: startup ? l.error : nil,
+                    startupErrorCode: startup ? l.error_code : nil,
+                    startupErrorCategory: startup ? l.error_category : nil
+                )
                 // Account streams and Doubao clips report refusals under Voice.
                 if self.usesDoubaoLive || self.hostedStarDive, let reason = l.error, !reason.isEmpty {
                     let short = self.usesRaixis ? tr("连续语音已关闭", "Hands-free voice is off") : "Doubao Live is off"
-                    let full = self.hostedStarDive ? Self.localizeLiveError(reason) : reason
-                    self.notify(CompanionNotice(short: short, full: full), state: .error, pane: .voice)
+                    let full = Self.liveErrorText(reason: reason, code: l.error_code, category: l.error_category)
+                    let pane = Self.settingsPane(for: CompanionNotice.paneClass(code: l.error_code ?? "voice_task", category: l.error_category ?? "voice")) ?? .voice
+                    self.notify(CompanionNotice(short: short, full: full), state: .error, pane: pane)
                 }
             } else if !l.on && !self.live, let reason = l.error?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
                 // Unexpected disconnect while draining an audio-paused live task:
                 // clear stuck working state and surface the error.
                 if self.label == .working || self.label == .thinking { self.label = .idle }
                 self.progress(.idle)
-                if self.answer == nil { self.showProblem(Self.localizeLiveError(reason), pane: .models) }
+                let full = Self.liveErrorText(reason: reason, code: l.error_code, category: l.error_category)
+                let pane = Self.settingsPane(for: CompanionNotice.paneClass(code: l.error_code ?? "live_error", category: l.error_category)) ?? .models
+                if self.answer == nil { self.showProblem(full, pane: pane) }
             }
             self.flushPendingTaskTokenLimitApply()
         }
@@ -3182,7 +3191,6 @@ final class AppState: ObservableObject {
                 guard listeningReady else { return }
                 if (self.hostedVoice || self.usesStarDive), line.final == true, line.after_reply != true {
                     partialReply = nil
-                    if line.acting != true { self.clearTaskFeedback() }
                     self.answer = nil
                     self.questionOptions = []
                     self.surfaceStore.dismissEphemeral()
@@ -3212,7 +3220,6 @@ final class AppState: ObservableObject {
                     if self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
                     if !self.questionOptions.isEmpty { self.questionOptions = [] }
                     if self.usesStarDive && !self.answerIsProblem {
-                        if !activity.active { self.clearTaskFeedback() }
                         partialReply = nil
                         self.answer = nil
                         if self.turnProgress == .question {
@@ -3291,6 +3298,10 @@ final class AppState: ObservableObject {
         }
         s.events.error = { [weak self, weak s] e in
             guard let self, let s, self.session === s else { return }
+            if CompanionNotice.isNonTerminal(e) {
+                NSLog("StarDive: non-terminal error (%@)", e.code)
+                return
+            }
             if e.code == "accessibility", e.message == ScreenCapturer.needsAccessibility {
                 self.showProblem(e.message, pane: .privacy)
                 return
@@ -3310,7 +3321,7 @@ final class AppState: ObservableObject {
             }
             if self.usesSeedModel {
                 if e.code == "capture_start" { self.arkCaptureIssue = e.message }
-                self.barDetail = self.voiceErrorNotice(for: e)?.short ?? e.message
+                self.barDetail = CompanionNotice.error(code: e.code, message: e.message, category: e.category).short
             }
             self.onSessionError(e)
         }
@@ -3321,78 +3332,57 @@ final class AppState: ObservableObject {
         s.events.log = { NSLog("StarDive: %@", $0) }
     }
 
-    private static let voiceErrorCodes: Set<String> = ["audio", "audio_busy", "audio_empty"]
+    static func settingsPane(for paneClass: CompanionNotice.ErrorPaneClass) -> SettingsView.Pane? {
+        switch paneClass {
+        case .account: return .models
+        case .privacy: return .privacy
+        case .voice: return .voice
+        case .general: return nil
+        }
+    }
 
     func voiceErrorNotice(for e: ErrorEvent, chineseUI: Bool = SeedLanguage.chinese) -> CompanionNotice? {
-        guard e.code == "audio" else { return nil }
-        let msg = e.message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard msg.caseInsensitiveCompare("No speech heard") == .orderedSame else { return nil }
-        let short = chineseUI ? "未识别到语音" : "No speech heard"
-        let full = chineseUI
-            ? "未识别到语音。请靠近麦克风重试，或在「设置 → 语音」中检查麦克风与转写模型。"
-            : "No speech heard. Speak closer to the mic, or check your microphone and speech model in Settings > Voice."
-        return CompanionNotice(short: short, full: full)
+        guard CompanionNotice.paneClass(code: e.code, category: e.category) == .voice else { return nil }
+        return CompanionNotice.error(code: e.code, message: e.message, category: e.category)
     }
 
-    private var taskFeedbackText: String?
-    private func clearTaskFeedback() {
-        guard let text = taskFeedbackText else { return }
-        taskFeedbackID = nil
-        taskFeedbackText = nil
-        if barDetail == text { barDetail = "" }
-        if overlay.model.confirm == nil, overlay.model.state == .error, overlay.model.labelText == text {
-            overlay.model.set(state: live ? .listening : .idle)
-        }
-    }
+    private var pendingTaskError: CompanionNotice.ErrorDecision?
 
-    static func isAuthOrCreditError(code: String, message: String) -> Bool {
-        if code == "insufficient_credits" || code == "auth_expired" { return true }
-        let lower = message.lowercased()
-        if CompanionNotice.extractHTTPStatus(from: message) == "402"
-            || CompanionNotice.extractHTTPStatus(from: message) == "401" {
+    static func isAuthOrCreditError(code: String, category: String? = nil) -> Bool {
+        if let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines),
+           cat == "auth" || cat == "credits" {
             return true
         }
-        return lower.contains("4401") || lower.contains("4402")
-            || lower.contains("insufficient_credits")
-            || message.contains("积分") || message.contains("欠费")
-            || message.contains("登录已过期") || message.contains("重新登录")
+        switch code.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "insufficient_credits", "auth_expired", "unauthorized", "forbidden", "raixis_signin":
+            return true
+        default:
+            return false
+        }
     }
 
-    private var taskFeedbackID: UUID?
+    private func presentTerminalError(_ decision: CompanionNotice.ErrorDecision) {
+        let pane = Self.settingsPane(for: decision.paneClass)
+        if overlay.model.confirm == nil {
+            overlay.model.showError(decision.notice.short)
+        }
+        showProblem(decision.notice.full, pane: pane)
+    }
+
     private func onSessionError(_ e: ErrorEvent) {
-        taskFeedbackID = nil
-        if usesRaixis && raixisStatus.isSignedIn && testRun == nil && Self.isAuthOrCreditError(code: e.code, message: e.message) {
+        if usesRaixis && raixisStatus.isSignedIn && testRun == nil && Self.isAuthOrCreditError(code: e.code, category: e.category) {
             lastTaskCreditRefreshAt = creditRefreshClock()
             refreshRaixisAccount(showError: false)
         }
-        if let text = CompanionNotice.taskFeedback(code: e.code, message: e.message) {
-            guard overlay.model.confirm == nil, !waitingForDecision, !answerIsProblem else { return }
-            let ticket = UUID()
-            taskFeedbackID = ticket
-            taskFeedbackText = text
-            if usesSeedModel { barDetail = text }
-            overlay.model.showError(text)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-                guard let self, self.taskFeedbackID == ticket else { return }
-                self.clearTaskFeedback()
-            }
-            return
-        }
         if e.code == "insert" || e.code == "bad_event" { self.insertFinished(ok: false) }
-        let pane: SettingsView.Pane? = Self.voiceErrorCodes.contains(e.code) ? .voice : nil
-        if let notice = voiceErrorNotice(for: e) {
-            overlay.model.showError(notice.short)
-            showProblem(notice.full, pane: .voice)
+        let decision = CompanionNotice.classify(e, taskActive: current != nil)
+        if decision.shouldBuffer {
+            pendingTaskError = decision
             return
         }
-        // A brief notice can temporarily cover a previous answer via the
-        // observed overlay state. Preserve that answer for copying afterwards.
-        let n = CompanionNotice.error(code: e.code, message: e.message)
-        if n.full != n.short || answer == nil {
-            showProblem(n.full, pane: pane)
-        } else {
-            problemPane = pane
-        }
+        guard decision.showNow else { return }
+        pendingTaskError = nil
+        presentTerminalError(decision)
     }
 
     /// `replay`: History replay. The title may have been written by the model
@@ -4115,6 +4105,10 @@ final class AppState: ObservableObject {
     /// realtime stream (Qwen Live or Seed-Realtime). A retry reuses the desktop
     /// session and never replays audio captured while disconnected.
     private func retryLiveStream(_ state: LiveState, client: ClientSession, wasReady: Bool) -> Bool {
+        if let cat = state.error_category,
+           ["auth", "credits", "config", "safety", "permission", "voice"].contains(cat) {
+            return false
+        }
         guard usesSeedRealtime || usesStarDive, state.provider == selectedLiveProvider,
               let reason = state.error, wasReady || voiceRetryCount > 0,
               Self.isTransientLiveError(reason) else { return false }
@@ -4145,7 +4139,8 @@ final class AppState: ObservableObject {
         return true
     }
 
-    func endLive(notify: Bool, startupError: String? = nil, keepTask: Bool = false, discardAudioFirst: Bool = false) {
+    func endLive(notify: Bool, startupError: String? = nil, startupErrorCode: String? = nil,
+                 startupErrorCategory: String? = nil, keepTask: Bool = false, discardAudioFirst: Bool = false) {
         let draining = !keepTask && session?.hasDrainingLive == true
         guard live || draining else { return }
         if !live && draining {
@@ -4182,68 +4177,18 @@ final class AppState: ObservableObject {
         // ClientSession already showed the short error. Keep it while closing the
         // mic and offer the full reason without replacing a previous answer.
         if let reason = startupError?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
-            if answer == nil { showProblem(Self.localizeLiveError(reason), pane: .models) }
+            let full = Self.liveErrorText(reason: reason, code: startupErrorCode, category: startupErrorCategory)
+            let pane = Self.settingsPane(for: CompanionNotice.paneClass(code: startupErrorCode ?? "live_error", category: startupErrorCategory)) ?? .models
+            if answer == nil { showProblem(full, pane: pane) }
         } else if !preserveTask {
             overlay.model.set(state: .idle)
         }
     }
 
-    static func localizeLiveError(_ reason: String) -> String {
-        guard SeedLanguage.chinese else { return reason }
-        let lower = reason.lowercased()
-        if lower == "live session closed" {
-            return "实时语音会话已断开。"
-        }
-        if !reason.contains("积分") && !reason.contains("欠费")
-            && (CompanionNotice.extractHTTPStatus(from: reason) == "402" || lower.contains("4402")) {
-            return "锐识积分不足，请充值后恢复监听。"
-        }
-        if lower.contains("no qwen api key") || lower.contains("dashscope_api_key") || lower.contains("qwen_api_key") {
-            return "请先在「设置 → 模型与语音 → API 密钥」配置千问 API 密钥（DASHSCOPE_API_KEY），再重新开启实时语音。"
-        }
-        if let range = reason.range(of: #"\b([A-Z][A-Z0-9_]*_API_KEY)\b"#, options: .regularExpression),
-           lower.contains("add ") || lower.contains("missing") {
-            let keyName = String(reason[range])
-            return "请先在「设置 → 模型与语音 → API 密钥」配置 \(keyName)，再重新开启连续语音。"
-        }
-        if lower.contains("seed-realtime") && (lower.contains("timed out") || lower.contains("timeout")) {
-            return "豆包实时语音连接超时，请稍后重试。"
-        }
-        if lower.contains("seed-realtime") && (lower.contains("could not connect") || lower.contains("refused")) {
-            if let code = CompanionNotice.extractHTTPStatus(from: reason) {
-                return "豆包实时语音连接失败（HTTP \(code)），请检查网络或密钥后重试。"
-            }
-            return "无法连接豆包实时语音，请检查网络或密钥后重试。"
-        }
-        if lower.contains("invalidapikey") || lower.contains("invalid_api_key") {
-            return "千问 API 密钥无效或已过期，请检查密钥设置。"
-        }
-        if lower.contains("arrearage") || lower.contains("insufficientbalance") {
-            return "千问账户欠费或额度不足，请充值后再试。"
-        }
-        if lower.contains("throttling") || lower.contains("ratelimit") || lower.contains("rate_limit") {
-            return "千问实时请求过于频繁，请稍后重试。"
-        }
-        if lower.contains("modelnotfound") || lower.contains("model_not_found") || lower.contains("invalid_model") {
-            return "所选千问实时模型不可用，请检查模型配置。"
-        }
-        if lower.contains("data_inspection") || lower.contains("datainspection") || lower.contains("content_filter") || lower.contains("4422") {
-            return "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"
-        }
-        if lower == "realtime_timeout" {
-            return "千问实时响应超时，请稍后重试。"
-        }
-        if (lower.contains("qwen") || lower.contains("dashscope")) && (lower.contains("timed out") || lower.contains("timeout")) {
-            return "千问实时语音连接超时，请稍后重试。"
-        }
-        if (lower.contains("qwen") || lower.contains("dashscope"))
-            && (lower.contains("could not connect") || lower.contains("refused") || lower.contains("connection")) {
-            if let code = CompanionNotice.extractHTTPStatus(from: reason) {
-                return "千问实时语音连接失败（HTTP \(code)），请检查网络或密钥后重试。"
-            }
-            return "无法连接千问实时语音，请检查网络或密钥后重试。"
-        }
-        return CompanionNotice.error(code: "live", message: reason).full
+    /// Pass non-empty brain live errors through verbatim without prose-substring rewriting
+    /// (1:1 with Windows `format_brain_error`); fall back only by structured code/category.
+    static func liveErrorText(reason: String, code: String? = nil, category: String? = nil) -> String {
+        CompanionNotice.error(code: code ?? "live_error", message: reason, category: category).full
     }
 
     /// Push to talk: hold ⌃Space (open-source non-Qwen-Live modes only).
@@ -4552,20 +4497,27 @@ final class AppState: ObservableObject {
         let key = TaskBook.run(session: brainSession, task: t.task_id)
         let wasCurrent = current?.run == key
         if t.state == "active" && !wasCurrent {
-            clearTaskFeedback()
+            pendingTaskError = nil
             questionOptions = []
             if (hostedVoice || usesStarDive) && t.startedByUser && !answerIsProblem { answer = nil }
             userInitiatedStop = false
             if turnProgress != .working { progress(.thinking) }
         } else if t.state == "done" && wasCurrent {
+            pendingTaskError = nil
             lastFailedRequest = nil
             progress(t.needs_input == true ? .question : .done)
         } else if t.state == "stopped" && wasCurrent {
+            let buffered = pendingTaskError
+            pendingTaskError = nil
             if !userInitiatedStop && t.startedByUser && !t.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 lastFailedRequest = t.title
             }
+            let wasUserStop = userInitiatedStop
             userInitiatedStop = false
             progress(.idle)
+            if !wasUserStop, let buffered {
+                presentTerminalError(buffered)
+            }
         } else if t.state == "queued" && current == nil {
             progress(.waiting)
         }

@@ -84,6 +84,149 @@ CLOSE_DRAIN_WRITES_TIMEOUT_S = 3.0
 LOOP_LAG_INTERVAL_S = 0.5
 LOOP_LAG_WARN_THRESHOLD_S = 0.25
 LOOP_LAG_THROTTLE_S = 5.0
+
+ERROR_CATEGORIES = frozenset({"auth", "credits", "config", "permission", "voice", "network", "safety", "task"})
+NON_TERMINAL_ERROR_CODES = frozenset(
+    {"speech_fallback", "voice_fallback", "step_failed", "command_failed", "retry", "warning"}
+)
+_HTTP_401_RE = re.compile(r"\b(?:http\s+)?401\b|\b4401\b", re.IGNORECASE)
+_HTTP_402_RE = re.compile(r"\b(?:http\s+)?402\b|\b4402\b", re.IGNORECASE)
+_HTTP_429_RE = re.compile(r"\b(?:http\s+)?429\b", re.IGNORECASE)
+_API_KEY_ENV_RE = re.compile(r"\b[A-Z][A-Z0-9_]*_API_KEY\b")
+
+
+def is_non_terminal_error_code(code: str) -> bool:
+    return (code or "").strip() in NON_TERMINAL_ERROR_CODES
+
+
+def classify_live_error(reason: str) -> tuple[str, str]:
+    """Classify a live.state error string ONCE in the shared brain into (error_code, error_category)."""
+    text = (reason or "").strip()
+    lower = text.lower()
+    if not lower:
+        return ("live_error", "network")
+    if lower == "live session closed":
+        return ("live_closed", "network")
+    if (
+        _HTTP_402_RE.search(text)
+        or "insufficient_credits" in lower
+        or "arrearage" in lower
+        or "insufficientbalance" in lower
+        or "积分不足" in text
+        or "欠费" in text
+    ):
+        return ("insufficient_credits", "credits")
+    if (
+        _HTTP_401_RE.search(text)
+        or "invalidapikey" in lower
+        or "invalid_api_key" in lower
+        or "unauthorized" in lower
+        or "auth_expired" in lower
+        or "登录已过期" in text
+        or "请在本机 stardive 中登录锐识账号" in lower
+    ):
+        return ("auth_expired", "auth")
+    if (
+        "no qwen api key" in lower
+        or "dashscope_api_key" in lower
+        or "qwen_api_key" in lower
+        or (_API_KEY_ENV_RE.search(text) and ("add " in lower or "missing" in lower or "set " in lower))
+    ):
+        return ("missing_key", "config")
+    if "modelnotfound" in lower or "model_not_found" in lower or "invalid_model" in lower:
+        return ("invalid_model", "config")
+    if (
+        "data_inspection" in lower
+        or "datainspection" in lower
+        or "content_filter" in lower
+        or "4422" in lower
+        or "安全审核" in text
+    ):
+        return ("content_filter", "safety")
+    if "throttling" in lower or "ratelimit" in lower or "rate_limit" in lower or _HTTP_429_RE.search(text):
+        return ("rate_limited", "network")
+    if lower == "realtime_timeout" or "timed out" in lower or "timeout" in lower:
+        return ("realtime_timeout", "network")
+    if "voice stays on this mac" in lower or "local speech" in lower or "is in use on this mac" in lower:
+        return ("voice_local", "voice")
+    if "could not connect" in lower or "refused" in lower or "connection" in lower or "network" in lower:
+        return ("live_connect_failed", "network")
+    return ("live_error", "network")
+
+
+def classify_error_category(code: str, message: str = "") -> str:
+    """Classify an error event ONCE in the shared brain into one of the 8 protocol categories."""
+    norm = (code or "").strip()
+    msg = (message or "").strip()
+    lower = msg.lower()
+    if "the app stopped sending the screen:" in lower or "the app held the screen until the deadline" in lower:
+        return "permission"
+    if norm == "insufficient_credits":
+        return "credits"
+    if norm in ("auth_expired", "unauthorized", "forbidden", "owner_mismatch", "raixis_signin"):
+        return "auth"
+    if norm == "missing_key":
+        return "config"
+    if norm in (
+        "accessibility",
+        "capture_start",
+        "screen_unavailable",
+        "needs_target",
+        "no_target",
+        "permission",
+        "agent_acting",
+        "acting_lock",
+    ):
+        return "permission"
+    if norm in ("audio", "audio_busy", "audio_empty", "voice_task", "speech_fallback", "voice_fallback"):
+        return "voice"
+    if norm in ("timeout", "network", "disconnected", "reconnect", "transport", "live_error"):
+        return "network"
+    if norm in ("safety", "content_filter", "data_inspection_failed"):
+        return "safety"
+    if norm in ("task", "error", "live") and msg:
+        if (
+            _HTTP_402_RE.search(msg)
+            or "insufficient_credits" in lower
+            or "arrearage" in lower
+            or "积分不足" in msg
+            or "欠费" in msg
+        ):
+            return "credits"
+        if (
+            _HTTP_401_RE.search(msg)
+            or "invalidapikey" in lower
+            or "invalid_api_key" in lower
+            or "unauthorized" in lower
+            or "登录已过期" in msg
+        ):
+            return "auth"
+        if (
+            "api key" in lower
+            or _API_KEY_ENV_RE.search(msg)
+            or "modelnotfound" in lower
+            or "model_not_found" in lower
+        ):
+            return "config"
+        if (
+            "data_inspection" in lower
+            or "datainspection" in lower
+            or "content_filter" in lower
+            or "4422" in lower
+            or "安全审核" in msg
+        ):
+            return "safety"
+        if (
+            "timed out" in lower
+            or "timeout" in lower
+            or "connecterror" in lower
+            or "could not connect" in lower
+            or "connection refused" in lower
+            or "network" in lower
+            or "offline" in lower
+        ):
+            return "network"
+    return "task"
 _CALL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
     "observe": frozenset(),
     "tasks": frozenset(),
@@ -766,6 +909,19 @@ class Session:
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
     async def emit(self, kind, /, **data):
+        if kind == "error":
+            code_str = str(data.get("code") or "")
+            msg_str = str(data.get("message") or "")
+            if "terminal" not in data:
+                data["terminal"] = not is_non_terminal_error_code(code_str)
+            if "category" not in data or data["category"] not in ERROR_CATEGORIES:
+                data["category"] = classify_error_category(code_str, msg_str)
+        elif kind == "live.state" and data.get("on") is False:
+            err_str = data.get("error")
+            if isinstance(err_str, str) and err_str.strip():
+                ec, ecat = classify_live_error(err_str)
+                data.setdefault("error_code", ec)
+                data.setdefault("error_category", ecat)
         if kind == "say" and isinstance(self.live, ArkConversation):
             self.live.spoken(data["text"])
         if self.ws is not None:
@@ -3282,7 +3438,7 @@ class Session:
                 self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
-                await self.emit("error", code=result.status, message=message)
+                await self.emit("error", code=result.status, message=message, task_id=t.id)
             outcome = result.status
         except TimeoutError:
             outcome = "timeout"
@@ -3292,7 +3448,7 @@ class Session:
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             log(f"task {t.id} timeout: {message}")
-            await self.emit("error", code="timeout", message=message)
+            await self.emit("error", code="timeout", message=message, task_id=t.id)
         except asyncio.CancelledError:
             outcome = "cancelled"
             await self._cancelled_job(t)
@@ -3305,7 +3461,7 @@ class Session:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             log(f"task {t.id} refused: {acting_code(exc)}")
-            await self.emit("error", code=acting_code(exc), message=str(exc))
+            await self.emit("error", code=acting_code(exc), message=str(exc), task_id=t.id)
         except Exception as exc:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
@@ -3328,7 +3484,7 @@ class Session:
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
         log(f"task {t.id} failed: {message}")
-        await self.emit("error", code="task", message=message)
+        await self.emit("error", code="task", message=message, task_id=t.id)
 
     # ------------------------------------------------------- instant commands
     INSTANT_ERRORS = {
@@ -3486,7 +3642,7 @@ class Session:
                 status = "no_change" if moved is False else "unchecked"
                 reason = why = self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300], task_id=t.id)
             elif not ran:
                 self.stopped.add(t.id)
                 why = (
@@ -3502,23 +3658,23 @@ class Session:
                 )
                 reason = self.INSTANT_ERRORS.get(why.split(":")[0], reason)
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300], task_id=t.id)
             else:
                 status = "done"
         except AgentActing as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
-            await self.emit("error", code=acting_code(exc), message=str(exc))
+            await self.emit("error", code=acting_code(exc), message=str(exc), task_id=t.id)
         except instant.InstantError as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
-            await self.emit("error", code="instant", message=str(exc))
+            await self.emit("error", code="instant", message=str(exc), task_id=t.id)
         except TimeoutError:
             status = "timeout"
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
-            await self.emit("error", code="timeout", message=message)
+            await self.emit("error", code="timeout", message=message, task_id=t.id)
         except asyncio.CancelledError:
             await self._cancelled_job(t)
             raise

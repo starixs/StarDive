@@ -1803,6 +1803,8 @@ fn dialogue_consent_survives_listening_label_and_clears_on_paused_or_confirm_req
         audio_rate: None,
         replay_id: None,
         error: None,
+        error_code: None,
+        error_category: None,
     }))
     .unwrap();
     retry.cmd_id = "retry-after-live-off".into();

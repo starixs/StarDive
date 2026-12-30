@@ -286,7 +286,7 @@
     },
     "CommandResult": {
       "x-swift": "CommandResult", "x-direction": "client-to-brain",
-      "type": "object", "required": ["cmd_id", "ok", "at"], "additionalProperties": false,
+      "type": "object", "required": ["cmd_id", "ok", "at", "observed"], "additionalProperties": false,
       "properties": {
         "cmd_id": {"type": "string"},
         "ok": {"type": "boolean"},
@@ -294,15 +294,34 @@
         "error": {"type": "string"},
         "observed": {
           "type": "object",
-          "description": "Optional client evidence. For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown. For a background type bound by after_click, insertion_verified means the client read back the expected edit from that field. The field contents stay local.",
-          "if": {"required": ["ax_result"], "properties": {"ax_result": {"const": "insertion_verified"}}},
-          "then": {
-            "required": ["via"], "additionalProperties": false,
-            "properties": {"via": {"enum": ["ax-insert", "ax-value"]}, "ax_result": {"const": "insertion_verified"}}
-          }
+          "required": ["via"],
+          "properties": {
+            "via": {
+              "enum": ["ax-press", "ax-focus", "ax-insert", "ax-read", "ax-select-all", "ax-value", "ax-confirm", "clipboard", "pid-events", "hid-events", "none", "noop", "overlay", "workspace"]
+            }
+          },
+          "description": "Mandatory client evidence carrying canonical channel `via` from x-observed-via. Zero-delivery refusals use `via: \"none\"` with `posted: \"0\"` or omitted (never non-zero). For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown. For a background type bound by after_click, insertion_verified means the client read back the expected edit from that field. The field contents stay local.",
+          "allOf": [
+            {
+              "if": {"required": ["ax_result"], "properties": {"ax_result": {"const": "insertion_verified"}}},
+              "then": {
+                "required": ["via"], "additionalProperties": false,
+                "properties": {"via": {"enum": ["ax-insert", "ax-value"]}, "ax_result": {"const": "insertion_verified"}}
+              }
+            },
+            {
+              "if": {"properties": {"via": {"const": "none"}}},
+              "then": {
+                "properties": {"posted": {"const": "0"}}
+              }
+            }
+          ]
         }
       },
-      "examples": [{"cmd_id": "0002", "ok": false, "at": 2.5, "error": "stale_target"}]
+      "examples": [
+        {"cmd_id": "0002", "ok": false, "at": 2.5, "error": "stale_target", "observed": {"via": "none", "posted": "0"}},
+        {"cmd_id": "0004", "ok": true, "at": 3.0, "observed": {"via": "workspace", "open": "app", "opened_app": "Notepad"}}
+      ]
     },
     "InputNack": {
       "x-events": ["computer.input.nack"], "x-direction": "client-to-brain", "x-swift": "InputNack",
@@ -628,12 +647,20 @@
         "code": {"type": "string"},
         "message": {"type": "string"},
         "speech_fallback": {"type": "boolean"},
-        "audio_end_id": {"type": "string", "minLength": 1, "maxLength": 128, "not": {"pattern": "[^A-Za-z0-9_.:-]"}, "description": "The envelope id of the failed input.audio.end in this session."}
+        "audio_end_id": {"type": "string", "minLength": 1, "maxLength": 128, "not": {"pattern": "[^A-Za-z0-9_.:-]"}, "description": "The envelope id of the failed input.audio.end in this session."},
+        "terminal": {"type": "boolean", "description": "True when this error stopped or aborted the active task/request (or prevented it from starting) and must be surfaced to the user; false when the task continues/retries so clients keep it silent on the Island/Corner Answer and record it only in logs/history. Omitted by older brains."},
+        "task_id": {"type": ["integer", "string"], "description": "Optional identifier of the task this error belongs to (matching task.updated.task_id), when task-scoped."},
+        "category": {"enum": ["auth", "credits", "config", "permission", "voice", "network", "safety", "task"], "description": "Optional structured error category for client settings-pane routing and handling without parsing localized prose."}
       },
       "if": {"required": ["audio_end_id"]},
       "then": {"required": ["speech_fallback"], "properties": {"code": {"const": "audio"}, "speech_fallback": {"const": true}}},
-      "examples": [{"code": "missing_key", "message": "Set OPENAI_API_KEY or pick another model."}, {"code": "audio", "message": "No key for OpenAI speech. See Settings.", "speech_fallback": true},
-                   {"code": "audio", "message": "Transcription failed. Try typing.", "speech_fallback": true, "audio_end_id": "evt_talk1"}]
+      "examples": [
+        {"code": "missing_key", "message": "Set OPENAI_API_KEY or pick another model.", "terminal": true, "category": "config"},
+        {"code": "audio", "message": "No key for OpenAI speech. See Settings.", "speech_fallback": true, "terminal": true, "category": "voice"},
+        {"code": "audio", "message": "Transcription failed. Try typing.", "speech_fallback": true, "audio_end_id": "evt_talk1", "terminal": true, "category": "voice"},
+        {"code": "task", "message": "Task stopped after failing to connect.", "terminal": true, "task_id": 1, "category": "network"},
+        {"code": "step_failed", "message": "Retrying after target moved.", "terminal": false, "task_id": "1", "category": "task"}
+      ]
     },
     "LiveState": {
       "x-events": ["live.state"], "x-direction": "brain-to-client", "x-swift": "LiveState",
@@ -646,9 +673,18 @@
         "fps": {"type": ["number", "null"]},
         "audio_rate": {"type": "integer"},
         "replay_id": {"type": "string", "description": "Opaque local episode identifier for a requested private StarDive recording. Never a file path."},
-        "error": {"type": "string"}
+        "error": {"type": "string"},
+        "error_code": {"type": "string", "description": "Optional structured machine-readable error code accompanying live.state.error so clients route and classify failures without parsing localized prose."},
+        "error_category": {"enum": ["auth", "credits", "config", "permission", "voice", "network", "safety", "task"], "description": "Optional structured category accompanying live.state.error for settings-pane routing without prose substring matching."}
       },
-      "examples": [{"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}, {"on": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime", "replay_id": "ep-20261223T043615Z-0123456789abcdef0123456789abcdef"}, {"on": true, "provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "fps": 4, "audio_rate": 24000}, {"on": false, "audio_on": false, "task_active": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"}, {"on": false, "audio_on": false, "task_active": false, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"}]
+      "examples": [
+        {"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000},
+        {"on": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime", "replay_id": "ep-20261223T043615Z-0123456789abcdef0123456789abcdef"},
+        {"on": true, "provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "fps": 4, "audio_rate": 24000},
+        {"on": false, "audio_on": false, "task_active": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"},
+        {"on": false, "audio_on": false, "task_active": false, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"},
+        {"on": false, "provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "error": "锐识积分不足，请充值后恢复监听。", "error_code": "insufficient_credits", "error_category": "credits"}
+      ]
     },
     "LiveTranscript": {
       "x-events": ["live.transcript"], "x-direction": "brain-to-client", "x-swift": "LiveTranscript",

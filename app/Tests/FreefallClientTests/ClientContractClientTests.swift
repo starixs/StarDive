@@ -222,7 +222,7 @@ struct ClientContractClientTests {
         let gotCode = Self.errorCodePrefix(res.error)
         let gotVia: String?
         let gotPosted: String?
-        if case .object(let obs)? = res.observed {
+        if case .object(let obs) = res.observed {
             if case .string(let v)? = obs["via"] { gotVia = v } else { gotVia = nil }
             if case .string(let p)? = obs["posted"] { gotPosted = p } else { gotPosted = nil }
         } else {
@@ -539,5 +539,32 @@ struct ClientContractClientTests {
         #expect(unknown.isEmpty, "Unknown ax_guard_cases pending_swift entries: \(unknown)")
         #expect(stale.isEmpty, "Stale ax_guard_cases pending_swift entries: \(stale)")
         #expect(failures.isEmpty, "Swift LocalAXGuard contract failures:\n\(failures.joined(separator: "\n"))")
+    }
+
+    @MainActor
+    @Test("Swift ClientSession suppresses overlay error on non-terminal ErrorEvent and surfaces terminal errors")
+    func swiftClientSessionRespectsStructuredTerminalErrorFlag() throws {
+        var config = SessionConfig()
+        config.mode = .drive
+        config.captureEnabled = false
+        config.inputTap = false
+        config.confirmations = false
+        let overlay = OverlayController()
+        let session = ClientSession(config: config, overlay: overlay, poster: RecordingPoster())
+
+        var received: [ErrorEvent] = []
+        session.events.error = { received.append($0) }
+
+        // Non-terminal step/retry error must NEVER flash the Island overlay error state.
+        let nonTerm = ErrorEvent(code: "task", message: "Retrying step 1", terminal: false, task_id: "7", category: "task")
+        session.handle(try Envelope(type: EventType.error, ts: 1, data: JSONValue.from(nonTerm)))
+        #expect(received.count == 1 && received[0].terminal == false && received[0].task_id == "7")
+        #expect(overlay.model.state != .error)
+
+        // Explicit terminal error DOES update overlay and passes structured fields through.
+        let term = ErrorEvent(code: "stopped", message: "Task stopped: command failed or denied", terminal: true, task_id: "7", category: "task")
+        session.handle(try Envelope(type: EventType.error, ts: 2, data: JSONValue.from(term)))
+        #expect(received.count == 2 && received[1].terminal == true && received[1].category == "task")
+        #expect(overlay.model.state == .error)
     }
 }

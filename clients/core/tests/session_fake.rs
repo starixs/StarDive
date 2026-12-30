@@ -1180,7 +1180,11 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
             Mode::Background,
             "off_target_window: the target app is not in front",
         ),
-        (windows, Mode::Background, "input: blocked part way (fake)"),
+        (
+            windows,
+            Mode::Background,
+            "post_permission_denied: blocked part way (fake)",
+        ),
     ] {
         let (mut c, mut brain, _) = off_target_session(client, mode, error);
         let r = command(

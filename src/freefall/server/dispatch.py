@@ -994,7 +994,7 @@ class LiveStep:
                 name if isinstance(name, str) and name else None,
                 bundle if isinstance(bundle, str) and bundle else None,
             )
-            if observed.get("via") == "windows-app":
+            if observed.get("via") in ("workspace", "windows-app"):
                 cmd_id = (item or {}).get("cmd_id") or (reply or {}).get("cmd_id")
                 self.open_cmd_id = cmd_id if isinstance(cmd_id, str) and cmd_id else None
 
@@ -1446,9 +1446,10 @@ class WireSink(Executor):
             observed = (reply or {}).get("observed")
             via = observed.get("via") if isinstance(observed, dict) else None
             receipt = "no_ack" if not reply else "ack" if reply.get("ok") is True else error_code(reply.get("error"))
+            trace_via = "workspace" if via == "windows-app" else via
             self.trace_receipt(
                 receipt=receipt,
-                via=via if isinstance(via, str) and via in CHANNELS else "unknown",
+                via=trace_via if isinstance(trace_via, str) and trace_via in CHANNELS else "unknown",
                 verb=cmd.verb,
                 serial=s.serial,
                 **input_diagnostics(observed),
@@ -1509,7 +1510,7 @@ class WireSink(Executor):
         if native_open:
             if not (
                 isinstance(observed, dict)
-                and observed.get("via") == "windows-app"
+                and observed.get("via") in ("workspace", "windows-app")
                 and observed.get("open") == "app"
                 and observed.get("opened_app") == cmd.args["text"]
             ):

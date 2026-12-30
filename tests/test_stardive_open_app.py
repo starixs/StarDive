@@ -533,3 +533,67 @@ def test_windows_roi_mutation_reobserves_then_dispatches_once(monkeypatch):
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("via", ["workspace", "windows-app"])
+def test_windows_open_app_accepts_canonical_workspace_and_legacy_windows_app_and_traces_workspace(monkeypatch, via):
+    """A6: canonical workspace open receipt and legacy windows-app compatibility both record open_cmd_id and trace workspace."""
+    import brain_host
+    from freefall.commands import parse_line
+    from freefall.server.dispatch import LiveStep, WireSink
+    from freefall.types import DisplayGeometry, Frame
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s, app, _peer = setup(monkeypatch)
+        s.platform = "windows"
+        s.desktop = None
+        s.capabilities.update({"ax.query", "input.open_app"})
+        s.owner = True
+        geom = DisplayGeometry(display_id=1, x=0.0, y=0.0, width_pt=640.0, height_pt=400.0, scale=1.0)
+        raw_frame = Frame(jpeg=_jpeg(640, 400, (10, 20, 30)), width=640, height=400, t=1.0, seq=1, display=geom)
+        raw_frame.meta.update({"meta_received": True, "display": 1, "region": [0, 0, 640, 400]})
+        s.ring.push(raw_frame)
+        s.cmd_id = "c_open_1"
+
+        traces: list[dict] = []
+
+        async def fake_request(cmd_id, ev, timeout, *, cmds):
+            assert ev == "computer.commands" and len(cmds) == 1
+            return {
+                "cmd_id": cmd_id,
+                "ok": True,
+                "at": 1.1,
+                "observed": {"via": via, "open": "app", "opened_app": "Notepad"},
+            }
+
+        monkeypatch.setattr(s, "request", fake_request)
+        sink = WireSink(s)
+        sink.trace_receipt = lambda **kw: traces.append(kw)
+        step = LiveStep(raw_frame, "drive")
+        sink.live_step = step
+
+        res = await sink.execute(parse_line('open "Notepad"'), raw_frame)
+        assert res.error is None
+        assert sink.open_receipt is not None
+        assert step.opened == ("Notepad", None)
+        assert step.open_cmd_id == sink.open_receipt
+        assert traces and traces[-1]["via"] == "workspace"
+
+        # Mismatched opened_app still fails closed with focus_unverified.
+        async def bad_request(cmd_id, ev, timeout, *, cmds):
+            return {
+                "cmd_id": cmd_id,
+                "ok": True,
+                "at": 1.2,
+                "observed": {"via": via, "open": "app", "opened_app": "OtherApp"},
+            }
+
+        monkeypatch.setattr(s, "request", bad_request)
+        step2 = LiveStep(raw_frame, "drive")
+        sink.live_step = step2
+        res2 = await sink.execute(parse_line('open "Notepad"'), raw_frame)
+        assert res2.error == "focus_unverified"
+
+    asyncio.run(run())

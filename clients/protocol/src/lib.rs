@@ -537,6 +537,16 @@ pub struct ErrorEvent {
     pub speech_fallback: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_end_id: Option<String>,
+    /// True when the error stopped or prevented the task/request and must surface;
+    /// false when the task continues/retries so clients keep it silent in UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<bool>,
+    /// Optional task identifier (integer or string) matching `task.updated.task_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<brain::TaskId>,
+    /// Optional structured category (auth|credits|config|permission|voice|network|safety|task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

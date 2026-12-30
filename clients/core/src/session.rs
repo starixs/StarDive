@@ -1090,7 +1090,7 @@ impl<T: Transport> Client<T> {
         // does not prove it; one that does not answer is no more ours.
         while Instant::now() < deadline {
             if self.final_gate.stopped() {
-                return Err("input: stopped".into());
+                return Err("mode_unavailable: stopped".into());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let wait = if self.final_gate.run().is_some() {
@@ -1201,7 +1201,7 @@ impl<T: Transport> Client<T> {
     /// Answer a pending `confirm.request` (used when `ConfirmPolicy::Defer` is active).
     pub fn send_confirm_reply(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
         if approved && self.stopped() {
-            return Err("input: stopped".into());
+            return Err("mode_unavailable: stopped".into());
         }
         self.send(
             ev::CONFIRM_REPLY,
@@ -2579,7 +2579,9 @@ impl<T: Transport> Client<T> {
         if let Line::Open { target } = &line {
             self.last_open_id = None;
             let receipt = self.open(target)?;
-            if receipt.get("via").and_then(Value::as_str) == Some("windows-app") {
+            if receipt.get("via").and_then(Value::as_str) == Some("workspace")
+                && receipt.get("open").and_then(Value::as_str) == Some("app")
+            {
                 self.last_open_id = Some(c.cmd_id.clone());
             }
             return Ok(receipt);
@@ -3177,7 +3179,7 @@ impl<T: Transport> Client<T> {
             && self.b.input.held().is_empty()
         {
             self.b.input.open_app(name)?;
-            return Ok(json!({"via":"windows-app","open":"app","opened_app":name}));
+            return Ok(json!({"via":"workspace","open":"app","opened_app":name}));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
