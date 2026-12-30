@@ -16,21 +16,28 @@ struct ClientContractClientTests {
         private var _receipts: [(cmdId: String, result: CommandResult)] = []
         private var _nacks: [String] = []
         private var _doneCounts: [String: Int] = [:]
+        private var _decodeErrors: [String] = []
 
         func recordEnvelope(_ env: Envelope) {
-            if env.type == EventType.commandResults,
-               let batch = try? env.payload(CommandResults.self)
-            {
-                lock.withLock {
-                    for res in batch.results {
-                        _receipts.append((cmdId: res.cmd_id, result: res))
+            if env.type == EventType.commandResults {
+                do {
+                    let batch = try env.payload(CommandResults.self)
+                    lock.withLock {
+                        for res in batch.results {
+                            _receipts.append((cmdId: res.cmd_id, result: res))
+                        }
                     }
+                } catch {
+                    lock.withLock { _decodeErrors.append("commandResults decode failed: \(error)") }
                 }
-            } else if env.type == EventType.inputNack,
-                      let nack = try? env.payload(InputNack.self)
-            {
-                lock.withLock {
-                    _nacks.append(contentsOf: nack.cmd_ids)
+            } else if env.type == EventType.inputNack {
+                do {
+                    let nack = try env.payload(InputNack.self)
+                    lock.withLock {
+                        _nacks.append(contentsOf: nack.cmd_ids)
+                    }
+                } catch {
+                    lock.withLock { _decodeErrors.append("inputNack decode failed: \(error)") }
                 }
             }
         }
@@ -41,8 +48,13 @@ struct ClientContractClientTests {
             }
         }
 
-        func snapshot() -> (receipts: [(cmdId: String, result: CommandResult)], nacks: [String], doneCounts: [String: Int]) {
-            lock.withLock { (_receipts, _nacks, _doneCounts) }
+        func snapshot() -> (
+            receipts: [(cmdId: String, result: CommandResult)],
+            nacks: [String],
+            doneCounts: [String: Int],
+            decodeErrors: [String]
+        ) {
+            lock.withLock { (_receipts, _nacks, _doneCounts, _decodeErrors) }
         }
     }
 
@@ -185,6 +197,9 @@ struct ClientContractClientTests {
         while session.inputUnfinished && ContinuousClock.now < deadline { await Task.yield() }
 
         let snap = recorder.snapshot()
+        if !snap.decodeErrors.isEmpty {
+            return "wire envelope decode errors: \(snap.decodeErrors.joined(separator: "; "))"
+        }
         let receiptIds = Set(snap.receipts.map(\.cmdId))
         let nackIds = Set(snap.nacks)
         let overlap = receiptIds.intersection(nackIds).sorted()
@@ -291,8 +306,18 @@ struct ClientContractClientTests {
         while session.inputUnfinished && ContinuousClock.now < settle {
             await Task.yield()
         }
+        // Drain `session.work` then `DispatchQueue.main` so any late receipt emitted by
+        // the cancelled `wait 5000` async `onMainIfCurrent` callback would be observed.
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            session.work.async {
+                DispatchQueue.main.async {
+                    cont.resume()
+                }
+            }
+        }
 
         let snap = recorder.snapshot()
+        #expect(snap.decodeErrors.isEmpty, "unexpected wire decode errors: \(snap.decodeErrors)")
         let doneReceipts = snap.receipts.filter { $0.cmdId == "c_done" }
         let doneNacks = snap.nacks.filter { $0 == "c_done" }
         let nackReceipts = snap.receipts.filter { $0.cmdId == "c_nack" }
@@ -379,13 +404,15 @@ struct ClientContractClientTests {
             #expect(decodedState == exp, "\(c.id): round-trip decoded ClientState mismatch")
         }
 
-        // Verify live publishState(force: true) path on frames_held suppresses frontmost_bundle & ax_focus.
+        // Verify live publishState(force: true) path on frames_held suppresses non-nil ax_focus & frontmost_bundle.
         var holdCfg = SessionConfig()
         holdCfg.mode = .drive
         holdCfg.captureEnabled = false
         holdCfg.inputTap = false
         let holdSession = ClientSession(config: holdCfg, overlay: nil, poster: RecordingPoster())
-        holdSession.pinnedDisplay = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 1)
+        // Suppress live background AX probing so seeded `lastFocus` stays deterministic.
+        holdSession.readingFocus = true
+        holdSession.lastFocus = (role: "AXTextField", title: "Secret", context: "Login")
         var holdPayloads: [[String: Any]] = []
         holdSession.connection.sentTap = { env in
             if env.type == EventType.clientState,
@@ -396,12 +423,32 @@ struct ClientContractClientTests {
                 holdPayloads.append(data)
             }
         }
+
+        // Before frames_held (unscoped session): seeded non-nil `lastFocus` IS serialized on the wire.
+        holdSession.publishState(force: true)
+        let beforeHoldData = try #require(holdPayloads.last)
+        let beforeFocus = try #require(beforeHoldData["ax_focus"] as? [String: Any],
+                                       "expected seeded non-nil ax_focus to be published prior to frames_held")
+        #expect(beforeFocus["role"] as? String == "AXTextField")
+        #expect(beforeFocus["title"] as? String == "Secret")
+        #expect(beforeFocus["context"] as? String == "Login")
+        #expect(beforeHoldData["frames_held"] == nil)
+
+        // Under active single-screen sharing + frames_held: non-nil `lastFocus` and `frontmost_bundle` MUST be suppressed.
+        holdSession.pinnedDisplay = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 1)
+        holdSession.executor.requireSharedDisplay = true
+        #expect(holdSession.lastFocus != nil, "lastFocus must still be seeded before testing frames_held suppression")
         holdSession.heldFrames(.noBounds, since: 12.5)
         let heldData = try #require(holdPayloads.last)
         #expect(heldData["frames_held"] as? String == SecureFieldMask.Hold.noBounds.rawValue)
         #expect(heldData["frames_held_since"] as? Double == 12.5)
         #expect(heldData["frontmost_bundle"] == nil)
         #expect(heldData["ax_focus"] == nil)
+
+        // Clearing frames_held drops `frames_held` from wire state.
+        holdSession.heldFrames(nil, since: 0)
+        let afterClearData = try #require(holdPayloads.last)
+        #expect(afterClearData["frames_held"] == nil)
     }
 
     @Test("Swift LocalAXGuard matches all shared ax_guard_cases.json fixtures")

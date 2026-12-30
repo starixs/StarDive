@@ -629,11 +629,7 @@ fn drain_receipts_and_nacks(peer: &mut MemTransport) -> (Vec<(String, Value)>, V
             && let Some(arr) = env.data.get("results").and_then(Value::as_array)
         {
             for item in arr {
-                let cmd_id = item
-                    .get("cmd_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let cmd_id = item.get("cmd_id").and_then(Value::as_str).unwrap_or("").to_string();
                 receipts.push((cmd_id, item.clone()));
             }
         } else if env.kind == ev::INPUT_NACK
@@ -673,15 +669,10 @@ fn evaluate_rust_client_probe(probe: &RustClientProbe) -> Option<String> {
         send_brain_event(&mut peer, ev::COMMANDS, json!({ "cmds": [setup] }));
         client.pump(Duration::from_millis(200)).unwrap();
         let (setup_receipts, setup_nacks) = drain_receipts_and_nacks(&mut peer);
-        let setup_matches: Vec<&Value> = setup_receipts
-            .iter()
-            .filter(|(id, _)| id == setup_id)
-            .map(|(_, v)| v)
-            .collect();
-        if setup_matches.len() != 1 || setup_nacks.iter().any(|id| id == setup_id) {
+        let setup_count = setup_receipts.iter().filter(|(id, _)| id == setup_id).count();
+        if setup_count != 1 || setup_nacks.iter().any(|id| id == setup_id) {
             return Some(format!(
-                "setup_cmd {setup_id:?} expected 1 receipt and 0 NACKs, got {} receipts / {setup_nacks:?} NACKs",
-                setup_matches.len()
+                "setup_cmd {setup_id:?} expected 1 receipt and 0 NACKs, got {setup_count} receipts / {setup_nacks:?} NACKs"
             ));
         }
     }
@@ -705,15 +696,10 @@ fn evaluate_rust_client_probe(probe: &RustClientProbe) -> Option<String> {
         .filter(|(id, _)| id == probe_cmd_id)
         .map(|(_, v)| v)
         .collect();
-    let matching_nacks: Vec<&str> = nacks
-        .iter()
-        .filter(|id| id.as_str() == probe_cmd_id)
-        .map(String::as_str)
-        .collect();
-    if !matching_nacks.is_empty() {
+    let matching_nack_count = nacks.iter().filter(|id| id.as_str() == probe_cmd_id).count();
+    if matching_nack_count > 0 {
         return Some(format!(
-            "expected 0 NACKs for {probe_cmd_id:?}, got {}",
-            matching_nacks.len()
+            "expected 0 NACKs for {probe_cmd_id:?}, got {matching_nack_count}"
         ));
     }
     if matching_receipts.len() != 1 {

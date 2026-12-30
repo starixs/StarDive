@@ -495,10 +495,19 @@ def test_rule2_capability_level_diff_rejects_noop_and_unrelated_matrix_edits(gua
 
     pr_body = "Contract-Impact: none — Internal refactor without changing wire behavior."
 
-    # 1. No-op / description-only / whitespace-padding edit to parity_matrix.json fails Rule 2.
+    # 1. No-op / description-only / whitespace-padding / list-reordering edit to parity_matrix.json fails Rule 2.
+    (tmp_path / "app" / "Sources" / "FreefallClient" / "Executor.swift").write_text("", encoding="utf-8")
+    base_matrix["capabilities"][-1]["macos"]["code"] = [
+        "app/Sources/FreefallClient/ClientSession.swift",
+        "app/Sources/FreefallClient/Executor.swift",
+    ]
     noop_head = json.loads(json.dumps(base_matrix))
     noop_head["description"] = "Cosmetic top-level description tweak only"
     noop_head["capabilities"][-1]["summary"] = "Single terminal receipt semantics.   "
+    noop_head["capabilities"][-1]["macos"]["code"] = [
+        "app/Sources/FreefallClient/Executor.swift",
+        "app/Sources/FreefallClient/ClientSession.swift",
+    ]
     _write_matrix(tmp_path, noop_head)
     res_noop = guard.evaluate_guard(
         files=[

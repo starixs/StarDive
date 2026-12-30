@@ -187,11 +187,12 @@ class PendingTracker:
                 self.mismatched_pending.append(
                     f"{suite}::{cid}: divergence drifted from expected_error={expected_error!r} (got {mismatch!r})"
                 )
-            elif expected_actual is not None and str(expected_actual) not in mismatch:
+            if expected_actual is not None and str(expected_actual) not in mismatch:
                 self.mismatched_pending.append(
                     f"{suite}::{cid}: divergence drifted from expected_actual={expected_actual!r} (got {mismatch!r})"
                 )
-            elif expected_error is None and _UNEXPECTED_EXCEPTION_RE.search(mismatch):
+            allows_exception = expected_error is not None and bool(_UNEXPECTED_EXCEPTION_RE.search(expected_error))
+            if not allows_exception and _UNEXPECTED_EXCEPTION_RE.search(mismatch):
                 self.mismatched_pending.append(
                     f"{suite}::{cid}: unexpected runtime exception must not be masked by {self._source_name}: {mismatch!r}"
                 )
@@ -572,20 +573,38 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
         and 'if ch == " ", chunk.last == " "' in swift_event_plan
     )
     assert adapt["typing"]["macos"]["crlf_pair_atomic"] is True and "crlf_pair =" in py_events
+    # Live macOS CRLF atomicity check: 19 ASCII chars + CRLF keeps "\r\n" intact in chunk 2 instead of splitting CR/LF.
+    crlf_evs = plan_events(Command("type", {"text": "a" * 19 + "\r\n"}, raw=""), drag_map, HeldState())
+    assert [e.text for e in crlf_evs if e.kind == "unicode"] == ["a" * 19, "\r\n"]
     assert adapt["typing"]["windows"]["chunk_unit"] == "unicode_scalar"
     assert adapt["typing"]["windows"]["chunk_size"] == 1
     assert "for (i, ch) in text.chars().enumerate()" in win_keys
     assert "out.push(PlannedEvent::Unicode { text: ch.to_string() });" in win_keys
     assert f"TYPE_GAP_MS: u64 = {adapt['typing']['windows']['inter_chunk_gap_ms']}" in win_keys
-    assert f"pub const {adapt['typing']['windows']['newline_vk']}:" in win_keys
-    assert f"pub const {adapt['typing']['windows']['tab_vk']}:" in win_keys
+    newline_vk = adapt["typing"]["windows"]["newline_vk"]
+    tab_vk = adapt["typing"]["windows"]["tab_vk"]
+    assert f"pub const {newline_vk}:" in win_keys
+    assert f"pub const {tab_vk}:" in win_keys
+    assert f"'\\n' | '\\r' => out.push(Typed::Key({newline_vk}))" in win_keys
+    assert f"'\\t' => out.push(Typed::Key({tab_vk}))" in win_keys
     assert (
-        adapt["typing"]["windows"]["crlf_pair_atomic"] is True
-        and "'\\n' | '\\r' => out.push(Typed::Key(VK_RETURN))" in win_keys
+        adapt["typing"]["windows"]["crlf_pair_atomic"] is True and win_keys.count('text.replace("\\r\\n", "\\n")') >= 2
     )
     assert f"waitCancelable(ms: {adapt['double_click_gap_ms']['macos_background_pid']})" in swift_executor
-    assert adapt["double_click_gap_ms"]["macos_drive"] == 0 and "case .double(let x, let y):" in swift_event_plan
-    assert adapt["double_click_gap_ms"]["windows_drive"] == 0 and "Line::Double { x, y } =>" in rust_plan
+    assert (
+        adapt["double_click_gap_ms"]["macos_drive"] == 0
+        and "return try plan(.click(x: x, y: y, button: .left, count: 2), mapping: mapping, held: &held)"
+        in swift_event_plan
+    )
+    assert (
+        adapt["double_click_gap_ms"]["windows_drive"] == 0
+        and "Line::Double { x, y } => std::iter::once(at(*x, *y)?).chain(click(Button::Left, 2)).collect(),"
+        in rust_plan
+    )
+    # Live zero-gap double-click check: Drive double click emits 0 sleep events between the two clicks.
+    dbl_evs = plan_events(parse_line("double 10 10"), drag_map, HeldState())
+    assert [e for e in dbl_evs if e.kind == "sleep"] == []
+    assert [e.kind for e in dbl_evs] == ["mouse_move", "mouse_down", "mouse_up", "mouse_down", "mouse_up"]
     assert f"totalBudgetNanos: UInt64 = {adapt['ax_query_budget_ms']['macos']['normal']}_000_000" in swift_ax_guard
     assert f"totalBudgetNanos: UInt64 = {adapt['ax_query_budget_ms']['macos']['sensitive']}_000_000" in swift_ax_guard
     assert (
@@ -1234,6 +1253,21 @@ def test_pending_tracker_binds_divergence_reasons_and_rejects_unrelated_exceptio
                 "rule": "R-CMD-09",
                 "reason": "unrelated runtime exception must not be swallowed",
             },
+            {
+                "suite": "keys_cases_win32",
+                "id": "expected_error_does_not_mask_keyerror",
+                "rule": "R-CMD-09",
+                "reason": "expected_error substring must not mask KeyError",
+                "expected_error": "forwarddelete",
+            },
+            {
+                "suite": "keys_cases_win32",
+                "id": "both_expected_fields_checked",
+                "rule": "R-CMD-09",
+                "reason": "both expected_error and expected_actual must be enforced independently",
+                "expected_error": "forwarddelete",
+                "expected_actual": "['control', 'forwarddelete']",
+            },
         ],
     }
     tracker = PendingTracker(synthetic, {"keys_cases_win32"})
@@ -1254,17 +1288,25 @@ def test_pending_tracker_binds_divergence_reasons_and_rejects_unrelated_exceptio
     )
     tracker.record("keys_cases_win32", "blank_mismatch", "   ")
     tracker.record("keys_cases_win32", "swallowed_keyerror", "KeyError: 'unexpected_key'")
+    tracker.record("keys_cases_win32", "expected_error_does_not_mask_keyerror", "KeyError: 'forwarddelete'")
+    tracker.record(
+        "keys_cases_win32",
+        "both_expected_fields_checked",
+        "act_keys.parse_combo('ctrl+delete') got 'forwarddelete' instead of list",
+    )
 
     assert not tracker.unknown_keys()
     assert not tracker.stale_pending
     assert not tracker.unlisted_divergences
     assert ("keys_cases_win32", "expected_error_match") in tracker.recorded_divergences
     joined = "\n".join(tracker.mismatched_pending)
-    assert len(tracker.mismatched_pending) == 4, tracker.mismatched_pending
+    assert len(tracker.mismatched_pending) == 6, tracker.mismatched_pending
     assert "expected_error_drift" in joined
     assert "expected_actual_drift" in joined
     assert "blank_mismatch" in joined
     assert "swallowed_keyerror" in joined
+    assert "expected_error_does_not_mask_keyerror" in joined
+    assert "both_expected_fields_checked" in joined
 
     # Empty pending list (0 entries, post-PR 3-B state) passes cleanly.
     empty_tracker = PendingTracker({"schema": 1, "about": ["empty"], "cases": []}, {"keys_cases_win32"})

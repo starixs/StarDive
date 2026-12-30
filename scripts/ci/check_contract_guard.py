@@ -457,11 +457,17 @@ def validate_parity_matrix(repo_root: Path) -> list[str]:
     return errors
 
 
-def _canonicalize_json(obj: object) -> object:
+_UNORDERED_PATH_LIST_KEYS: frozenset[str] = frozenset({"code", "tests"})
+
+
+def _canonicalize_json(obj: object, *, key: str | None = None) -> object:
     if isinstance(obj, dict):
-        return {k: _canonicalize_json(v) for k, v in obj.items()}
+        return {k: _canonicalize_json(v, key=k) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [_canonicalize_json(v) for v in obj]
+        items = [_canonicalize_json(v) for v in obj]
+        if key in _UNORDERED_PATH_LIST_KEYS and all(isinstance(item, str) for item in items):
+            return sorted(items)
+        return items
     if isinstance(obj, str):
         return obj.strip()
     return obj
@@ -690,17 +696,19 @@ def load_parity_matrix_at_rev(repo_root: Path, rev: str, *, missing_as_empty: bo
     return data if isinstance(data, dict) else None
 
 
-def changed_paths_from_git(repo_root: Path, base: str | None = None, head: str | None = None) -> list[str]:
-    base_cmd = ["git", "diff", "-z", "--no-renames", "--name-only"]
-    diff_args, _, _ = _resolve_git_diff_spec(repo_root, base=base, head=head)
-    cmd = [*base_cmd, *diff_args]
-
+def _changed_paths_from_diff_args(repo_root: Path, diff_args: list[str]) -> list[str]:
+    cmd = ["git", "diff", "-z", "--no-renames", "--name-only", *diff_args]
     diff = subprocess.run(
         cmd, cwd=repo_root, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape"
     )
     if diff.returncode != 0:
         raise RuntimeError(f"git diff failed ({' '.join(cmd)}): {diff.stderr.strip()}")
     return [normalize_path(entry, strip_whitespace=False) for entry in diff.stdout.split("\0") if entry]
+
+
+def changed_paths_from_git(repo_root: Path, base: str | None = None, head: str | None = None) -> list[str]:
+    diff_args, _, _ = _resolve_git_diff_spec(repo_root, base=base, head=head)
+    return _changed_paths_from_diff_args(repo_root, diff_args)
 
 
 def _parse_explicit_files(
@@ -793,8 +801,8 @@ def main(argv: list[str] | None = None) -> int:
     head_matrix: dict | None = None
     if not has_explicit_files:
         try:
-            _, rev_base, rev_head = _resolve_git_diff_spec(repo_root, base=args.base, head=args.head)
-            files = changed_paths_from_git(repo_root, base=args.base, head=args.head)
+            diff_args, rev_base, rev_head = _resolve_git_diff_spec(repo_root, base=args.base, head=args.head)
+            files = _changed_paths_from_diff_args(repo_root, diff_args)
         except RuntimeError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
