@@ -1422,9 +1422,19 @@ fn command_event(
     args: &serde_json::Value,
     m: freefall_client_core::plan::Mapping,
 ) -> Result<crate::draw::RawDrawEvent, String> {
-    crate::draw::RawDrawEvent::from_desktop(&serde_json::json!({
+    let mut event = crate::draw::RawDrawEvent::from_desktop(&serde_json::json!({
         "shape":shape,"args":args,"region":m.region,"width":m.frame[0],"height":m.frame[1]
-    }))
+    }))?;
+    // Command points are screenshot pixel indices. The board scales continuous
+    // coordinates, so center the pixel here, without shifting elements or ink.draw.
+    if event.shape == "point" && event.args.get("element").is_none() {
+        for key in ["x", "y"] {
+            if let Some(pixel) = event.args[key].as_i64() {
+                event.args[key] = (pixel as f64 + 0.5).into();
+            }
+        }
+    }
+    Ok(event)
 }
 
 #[cfg(feature = "client-core")]
@@ -1859,6 +1869,26 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "client-core")]
+    #[test]
+    fn command_points_follow_pixel_centers_on_a_scaled_secondary_display() {
+        let m = freefall_client_core::plan::Mapping {
+            region: [-1600., 96., 1600., 900.],
+            frame: [800, 300],
+        };
+        let mut board = DrawBoard::new(m.region.map(|v| v as f32));
+        for (x, y) in [(0, 0), (317, 54), (799, 299)] {
+            let args = serde_json::json!({"x": x, "y": y, "label": "保存"});
+            board.apply(&command_event("point", &args, m).unwrap());
+            let item = board.items.last().unwrap();
+            let expected = m.to_global(x, y).unwrap();
+            assert_eq!(m.region[0] + f64::from(item.anchor.x), expected.0);
+            assert_eq!(m.region[1] + f64::from(item.anchor.y), expected.1);
+            assert_eq!(item.label.as_deref(), Some("保存"));
+            assert!(!item.keep);
+        }
+    }
 
     #[cfg(feature = "client-core")]
     #[test]

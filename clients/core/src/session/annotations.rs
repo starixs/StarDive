@@ -18,8 +18,13 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    pub(super) fn annotation(&mut self, c: &WireCommand, original: String) -> Result<Value, String> {
-        if c.confirm_token.is_some() || c.open_folder.is_some() || c.line.len() > 32768 {
+    pub(super) fn annotation(
+        &mut self,
+        c: &WireCommand,
+        original: String,
+        parsed_point: bool,
+    ) -> Result<Value, String> {
+        if c.confirm_token.is_some() || c.open_folder.is_some() || c.line.len() > lines::MAX_ANNOTATION_BYTES {
             return Err(original);
         }
         let has_draw_overlay = self.b.overlay.as_ref().is_some_and(|o| o.supports_draw());
@@ -41,7 +46,9 @@ impl<T: Transport> Client<T> {
         if c.element.is_some() {
             return Err("no_target_app".into());
         }
-        if verb != "copy" && !draw::is_draw_verb(&draw::alias(&verb)) {
+        // Only the Windows coordinate path can ask the shared parser for a point.
+        let coordinate_point = parsed_point && verb == "point";
+        if !coordinate_point && verb != "copy" && !draw::is_draw_verb(&draw::alias(&verb)) {
             return Err(original);
         }
         if c.target
@@ -188,11 +195,13 @@ impl<T: Transport> Client<T> {
                 .is_some_and(|overlay| overlay.annotate("box", args, mapping).is_ok());
             return Ok(json!({"via":"clipboard","copied":"picture","highlighted":highlighted}));
         }
-        if !draw::is_any_draw_verb(&cmd.verb) {
-            return Err(original);
-        }
+        let shape = match cmd.verb.as_str() {
+            "point_at" if coordinate_point => "point",
+            verb if draw::is_any_draw_verb(verb) => draw::base_verb(verb),
+            _ => return Err(original),
+        };
         let overlay = self.b.overlay.as_mut().ok_or(original)?;
-        overlay.annotate(draw::base_verb(&cmd.verb), Value::Object(cmd.args), mapping)?;
+        overlay.annotate(shape, Value::Object(cmd.args), mapping)?;
         Ok(json!({"via":"overlay"}))
     }
 }

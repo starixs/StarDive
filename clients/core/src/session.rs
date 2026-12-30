@@ -2306,7 +2306,7 @@ impl<T: Transport> Client<T> {
                     self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
                     return Err("stale_target".into());
                 }
-                return self.annotation(c, format!("bad_command: {e}"));
+                return self.annotation(c, format!("bad_command: {e}"), false);
             }
         };
         // Validate Dialogue Consent command binding BEFORE any early return
@@ -2338,6 +2338,12 @@ impl<T: Transport> Client<T> {
             return Err("readonly_mode".into());
         }
         if !line.posts_input() {
+            if self.cfg.platform.as_deref() == Some("windows")
+                && matches!(&line, Line::NoInput { verb } if verb == "point")
+                && !lines::point_instruction(&c.line)
+            {
+                return self.annotation(c, "bad_command: invalid or unsupported point annotation".into(), true);
+            }
             if let Line::Wait { ms } = line {
                 let _ = self.final_gate.evaluate_action(&ActionReviewContext {
                     is_mutating: false,

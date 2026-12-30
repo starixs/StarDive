@@ -14,6 +14,7 @@ struct Desktop {
     copied: Rc<Cell<Option<[u32; 4]>>>,
     copied_png: Rc<RefCell<Option<String>>>,
     drawn: Rc<RefCell<Vec<String>>>,
+    args: Rc<RefCell<Value>>,
     secure: Rc<Cell<bool>>,
 }
 impl Capture for Desktop {
@@ -75,6 +76,7 @@ impl Overlay for Desktop {
     fn annotate(&mut self, shape: &str, args: Value, m: Mapping) -> Result<(), String> {
         self.check_area(shape, &args, m)?;
         self.drawn.borrow_mut().push(shape.into());
+        *self.args.borrow_mut() = args;
         Ok(())
     }
     fn draw(&mut self, _: &InkDraw, _: [f64; 4], _: Option<[u32; 2]>) {}
@@ -109,6 +111,81 @@ fn fixture() -> (Client<MemTransport>, MemTransport, Desktop, FakeHandles) {
 
 fn cmd(line: &str) -> WireCommand {
     serde_json::from_value(json!({"cmd_id":"c1","line":line,"seq":1,"frame_seq":1,"mode":"drive"})).unwrap()
+}
+
+#[test]
+fn point_coordinates_use_the_overlay_and_text_stays_noop() {
+    let (mut c, _, d, h) = fixture();
+    for line in [
+        r#"point 60 35 "Sample""#,
+        r#"point 60.5,35.4 "Sample""#,
+        r#"point ６０ ３５ "Sample""#,
+    ] {
+        let mut p = cmd(line);
+        p.readonly_mode = Some(true);
+        let result = c.execute(&p);
+        assert!(result.ok, "{line}: {result:?}");
+        assert_eq!(result.observed.unwrap()["via"], "overlay");
+        assert!(c.take_action_posted_at().is_none());
+        assert!(preserves_dialogue_confirm(line));
+        assert_eq!(&*d.drawn.borrow(), &["point"]);
+        assert_eq!(*d.args.borrow(), json!({"x":60,"y":35,"label":"Sample"}));
+        d.drawn.borrow_mut().clear();
+    }
+    for line in [r#"point "Find Save""#, r#"point "60 35""#] {
+        assert_eq!(c.execute(&cmd(line)).observed.unwrap()["via"], "noop");
+    }
+    assert!(d.drawn.borrow().is_empty());
+    assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty());
+}
+
+#[test]
+fn point_refusals_are_not_successful_noops() {
+    let (mut c, _, d, h) = fixture();
+    for line in ["point 800 10", "point 0 -1", "point 10", "point 10 20 7", "point #1"] {
+        assert!(!c.execute(&cmd(line)).ok, "{line}");
+    }
+    let mut element = cmd("point #1");
+    element.element = Some(ElementRef {
+        table: "t1".into(),
+        n: 1,
+    });
+    assert_eq!(c.execute(&element).error.as_deref(), Some("no_target_app"));
+    let mut lost = cmd("point 0 0");
+    lost.frame_seq = Some(99);
+    // Conflicting sequence numbers and evicted mappings are stale, not a missing first frame.
+    assert_eq!(c.execute(&lost).error.as_deref(), Some("stale_target"));
+    lost.seq = None;
+    let stale = c.execute(&lost);
+    assert_eq!(stale.error.as_deref(), Some("stale_target"));
+    assert_eq!(stale.observed, Some(json!({"via":"none","posted":"0"})));
+    let frames = std::mem::take(&mut c.frames);
+    let missing = c.execute(&lost);
+    assert_eq!(missing.error.as_deref(), Some("no_frame_mapping"));
+    assert_eq!(missing.observed, Some(json!({"via":"none","posted":"0"})));
+    c.frames = frames;
+    c.frames_held = Some(("password".into(), c.now()));
+    assert_eq!(c.execute(&cmd("point 0 0")).error.as_deref(), Some("stale_target"));
+    c.frames_held = None;
+    d.secure.set(true);
+    assert_eq!(c.execute(&cmd("point 0 0")).error.as_deref(), Some("secure_input"));
+    assert!(d.drawn.borrow().is_empty());
+    c.b.overlay = None;
+    assert!(!c.execute(&cmd("point 0 0")).ok);
+    assert_eq!(c.execute(&cmd(r#"point "Find Save""#)).observed.unwrap()["via"], "noop");
+    assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty());
+}
+
+#[test]
+fn point_routing_does_not_change_other_clients() {
+    let (mut c, _, d, h) = fixture();
+    for platform in [Some("linux".to_owned()), None] {
+        c.cfg.platform = platform;
+        let result = c.execute(&cmd("point 60 35"));
+        assert_eq!(result.observed.unwrap()["via"], "noop");
+    }
+    assert!(d.drawn.borrow().is_empty());
+    assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty());
 }
 
 #[test]
@@ -237,6 +314,7 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
         "arrow 1 2 3 4",
         "stroke 1 2 3 4",
         "pen 1 2 3 4",
+        "point 60 35",
         "step 2 20 30",
         "label 20 30 \"hi\"",
         "card 20 30 \"hi\"",
