@@ -611,3 +611,164 @@ def test_launch_windows_cmd_brain_uses_stdin_secrets_and_private_token_file(monk
     payload = json.loads(captured["stdin_bytes"].decode("utf-8"))
     assert payload == {"schema": 1, "owner_token": token}
     assert captured["stdin_bytes"].endswith(b"\n")
+
+
+# ------------------------------------------------------------------ Round 1 review hardening regressions
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="AF_UNIX Keychain sync is macOS/POSIX-only")
+def test_memory_credential_store_preserves_session_on_transient_sync_error_and_clears_only_on_not_found(monkeypatch):
+    """Transient Keychain lock errors (ok=false) must NOT wipe the in-memory session;
+    only explicit not-found (ok=true, raixis_session=null) clears it."""
+    import socket as sock_mod
+    import threading
+
+    monkeypatch.setenv("FREEFALL_KEYCHAIN_OWNER", "app")
+    sync_token = "d" * 64
+    initial = {
+        "access_token": "acc-keep-11111111",
+        "refresh_token": "ref-keep-11111111",
+        "expires_at": 4_102_444_800.0,
+    }
+    initial_b64 = base64.b64encode(json.dumps(initial).encode("utf-8")).decode("ascii")
+    reply_mode = {"mode": "transient_error"}
+
+    with socket_dir() as tmp:
+        sock_path = str(Path(tmp) / "ksync-err.sock")
+        srv = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(4)
+        srv.settimeout(0.2)
+        stop_ev = threading.Event()
+
+        def serve_sync():
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(2.0)
+                    raw = b""
+                    while not raw.endswith(b"\n"):
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    if reply_mode["mode"] == "transient_error":
+                        conn.sendall(b'{"ok":false,"error":"keychain_unavailable"}\n')
+                    else:
+                        conn.sendall(b'{"ok":true,"raixis_session":null}\n')
+
+        t = threading.Thread(target=serve_sync, daemon=True)
+        t.start()
+        try:
+            secrets_store.apply_payload(
+                {
+                    "schema": 1,
+                    "raixis_session": initial_b64,
+                    "raixis_sync_socket": sock_path,
+                    "raixis_sync_token": sync_token,
+                }
+            )
+            store = raixis_auth.default_store()
+            assert isinstance(store, raixis_auth.MemoryCredentialStore)
+
+            # Transient Keychain lock -> preserves in-memory fallback!
+            loaded = store.load()
+            assert loaded is not None and loaded.access_token == "acc-keep-11111111"
+            assert secrets_store.get_raixis_session() == initial_b64
+
+            # Explicit not-found (logout) -> clears in-memory session.
+            reply_mode["mode"] = "not_found"
+            assert store.load() is None
+            assert secrets_store.get_raixis_session() is None
+        finally:
+            stop_ev.set()
+            srv.close()
+            t.join(timeout=2.0)
+
+
+def test_launch_windows_cmd_brain_hardens_command_env_and_directory(monkeypatch, tmp_path):
+    """P1-2 & P2-4: reject quotes/newlines/NUL in brain_cmd, strip FREEFALL_EXIT_WITH_APP &
+    FREEFALL_EXTERNAL_CONTROL, avoid `call` double-parsing on Windows, and refuse symlink / insecure dir."""
+    import io
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    # 1. Reject quotes, CR, LF, NUL in brain_cmd before creating any file or spawning.
+    for bad in ('C:\\a"b\\stardive-brain.cmd', "C:\\a\nb\\s.cmd", "C:\\a\rb\\s.cmd", "C:\\a\x00b\\s.cmd"):
+        with pytest.raises(ValueError):
+            server.launch_windows_cmd_brain(bad)
+
+    # 2. Refuse symlink directory and insecure world-writable directory on POSIX.
+    if sys.platform != "win32":
+        real_dir = tmp_path / "real-dir"
+        real_dir.mkdir(mode=0o700)
+        link_dir = tmp_path / "link-dir"
+        link_dir.symlink_to(real_dir)
+        with pytest.raises(PermissionError):
+            server._create_private_owner_token_file(link_dir, "a" * 64)
+
+        wide_dir = tmp_path / "wide-dir"
+        wide_dir.mkdir(mode=0o777)
+        wide_dir.chmod(0o777)
+        with pytest.raises(PermissionError):
+            server._create_private_owner_token_file(wide_dir, "a" * 64)
+
+    # 3. Strip FREEFALL_EXIT_WITH_APP & FREEFALL_EXTERNAL_CONTROL; Windows cmd omits `call`.
+    monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+    monkeypatch.setenv("FREEFALL_EXTERNAL_CONTROL", "1")
+    monkeypatch.setenv("freefall_external_control", "true")
+    captured: dict = {}
+
+    class _FakeProc:
+        def __init__(self):
+            self.stdin = io.BytesIO()
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return _FakeProc()
+
+    monkeypatch.setattr(server.subprocess, "Popen", fake_popen)
+    # Simulate Windows command construction cleanly without invoking win32security.
+    with monkeypatch.context() as win_mp:
+        win_mp.setattr(server.os, "name", "nt")
+        win_mp.setattr(
+            server.subprocess,
+            "STARTUPINFO",
+            lambda: SimpleNamespace(dwFlags=0, wShowWindow=0),
+            raising=False,
+        )
+        win_mp.setattr(server.subprocess, "STARTF_USESHOWWINDOW", 1, raising=False)
+        win_mp.setattr(server.subprocess, "CREATE_NEW_CONSOLE", 0x10, raising=False)
+        # Ensure _create_private_owner_token_file falls back to os.open when win32security is absent.
+        token_file_str = server.launch_windows_cmd_brain(r"C:\Program Files\StarDive\stardive-brain.cmd")
+    token_file = Path(token_file_str)
+    assert token_file.is_file()
+    env = captured["kwargs"]["env"]
+    assert "FREEFALL_EXIT_WITH_APP" not in env
+    assert "FREEFALL_EXTERNAL_CONTROL" not in env
+    assert "freefall_external_control" not in env
+    assert "FREEFALL_OWNER_TOKEN" not in env
+    assert "FREEFALL_OWNER_TOKEN_FILE" not in env
+    assert env["FREEFALL_SECRETS_STDIN"] == "1"
+    assert isinstance(captured["cmd"], str)
+    assert " call " not in captured["cmd"].lower()
+    assert '"%STARDIVE_BRAIN_CMD%" --only-named-hosted >CON 2>&1' in captured["cmd"]
+
+
+def test_legacy_env_owner_token_is_redacted_after_take_owner_token(monkeypatch):
+    """Minor redaction nit: legacy FREEFALL_OWNER_TOKEN popped from os.environ must stay redacted."""
+    from freefall.redact import MARK, redact
+
+    legacy_tok = "e" * 64
+    monkeypatch.setenv("FREEFALL_OWNER_TOKEN", legacy_tok)
+    assert take_owner_token() == legacy_tok
+    assert "FREEFALL_OWNER_TOKEN" not in os.environ
+    scrubbed = redact(f"debug leaked {legacy_tok} end")
+    assert legacy_tok not in scrubbed and MARK in scrubbed

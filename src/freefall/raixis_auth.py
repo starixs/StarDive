@@ -774,6 +774,8 @@ class MemoryCredentialStore(CredentialStore):
             if synced is None:
                 secrets_store.clear_raixis_session()
                 return None
+        elif used:
+            _log.warning("raixis_keychain_sync_load_unavailable")
         raw = secrets_store.get_raixis_session()
         if not raw:
             return None

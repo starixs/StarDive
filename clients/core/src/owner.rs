@@ -65,7 +65,8 @@ pub fn matches(a: &str, b: &str) -> bool {
 }
 
 /// Read a private launcher owner token file cleanly, failing closed on
-/// symlinks, non-regular files, oversized files, or malformed contents.
+/// symlinks, Windows reparse points, non-regular files, oversized files, or
+/// malformed contents (without TOCTOU between metadata check and open).
 fn read_token_file(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
 
@@ -80,8 +81,30 @@ fn read_token_file(path: &std::path::Path) -> Option<String> {
     if !meta.file_type().is_file() || meta.len() > MAX_TOKEN_FILE_BYTES {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: refuse traversing a reparse point planted after symlink_metadata.
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path).ok()?;
     let fmeta = file.metadata().ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if fmeta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (fmeta.dev(), fmeta.ino()) {
+            return None;
+        }
+    }
     if !fmeta.is_file() || fmeta.len() > MAX_TOKEN_FILE_BYTES {
         return None;
     }

@@ -209,6 +209,14 @@ def take_owner_token() -> str | None:
         return token if token and len(token) >= 32 else None
 
 
+def remember_owner_token_for_redaction(token: str) -> None:
+    """Record a consumed legacy env owner token strictly for redaction."""
+    global _REDACT_OWNER_TOKEN
+    if isinstance(token, str) and len(token.strip()) >= 32:
+        with _LOCK:
+            _REDACT_OWNER_TOKEN = token.strip()
+
+
 def get_api_key(name: str) -> str | None:
     with _LOCK:
         val = _API_KEYS.get(name)

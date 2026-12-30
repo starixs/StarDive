@@ -389,13 +389,22 @@ import Testing
         final class SyncBox: @unchecked Sendable {
             private let lock = NSLock()
             private var value: String? = "aW5pdGlhbA=="
+            private var transientError: OSStatus? = nil
             func get() -> String? { lock.withLock { value } }
             func set(_ v: String?) { lock.withLock { value = v } }
+            func setTransientError(_ status: OSStatus?) { lock.withLock { transientError = status } }
+            func loadResult() -> KeychainStore.ReadResult {
+                lock.withLock {
+                    if let err = transientError { return .error(err) }
+                    if let v = value { return .found(v) }
+                    return .notFound
+                }
+            }
         }
         let box = SyncBox()
         let handlers = BrainProcess.RaixisSessionSyncHandlers(
             account: "RAIXIS_SESSION",
-            load: { box.get() },
+            load: { box.loadResult() },
             save: { box.set($0); return true },
             delete: { box.set(nil); return true }
         )
@@ -480,22 +489,214 @@ import Testing
         #expect((loaded?["ok"] as? Bool) == true)
         #expect(loaded?["raixis_session"] as? String == "aW5pdGlhbA==")
 
+        // 4b. Transient Keychain error -> returns ok:false (distinct from notFound!).
+        box.setTransientError(errSecInteractionNotAllowed)
+        let locked = sendRPC(["op": "load", "token": server.token, "account": "RAIXIS_SESSION"])
+        #expect((locked?["ok"] as? Bool) == false)
+        #expect(locked?["error"] as? String == "keychain_unavailable")
+        box.setTransientError(nil)
+
         // 5. Authorized save -> persists rotated session.
         let rotated = Data(#"{"access_token":"a2","refresh_token":"r2","expires_at":9999999999}"#.utf8).base64EncodedString()
         let saved = sendRPC(["op": "save", "token": server.token, "account": "RAIXIS_SESSION", "raixis_session": rotated])
         #expect((saved?["ok"] as? Bool) == true)
         #expect(box.get() == rotated)
 
-        // 6. Authorized clear -> removes session.
+        // 6. Authorized clear -> removes session; second clear stays idempotently ok:true; load returns null.
         let cleared = sendRPC(["op": "clear", "token": server.token, "account": "RAIXIS_SESSION"])
         #expect((cleared?["ok"] as? Bool) == true)
         #expect(box.get() == nil)
+        let clearedAgain = sendRPC(["op": "clear", "token": server.token, "account": "RAIXIS_SESSION"])
+        #expect((clearedAgain?["ok"] as? Bool) == true)
+        let notFoundLoad = sendRPC(["op": "load", "token": server.token, "account": "RAIXIS_SESSION"])
+        #expect((notFoundLoad?["ok"] as? Bool) == true)
+        #expect(notFoundLoad?["raixis_session"] is NSNull)
 
         // 7. Stop removes socket and private temp dir cleanly.
         let dirPath = sockURL.deletingLastPathComponent().path
         server.stop()
         #expect(!FileManager.default.fileExists(atPath: server.socketPath))
         #expect(!FileManager.default.fileExists(atPath: dirPath))
+    }
+
+    @Test func raixisSessionSyncServerSerializesConcurrentLoadAndSave() throws {
+        // Simulates a non-atomic two-step save (clear then set) to verify RaixisSessionSyncServer's
+        // internal handlerLock prevents any concurrent load from ever observing a nil gap.
+        final class GapStore: @unchecked Sendable {
+            var value: String? = "c3RhcnQ="
+        }
+        let store = GapStore()
+        let handlers = BrainProcess.RaixisSessionSyncHandlers(
+            account: "RAIXIS_SESSION",
+            load: {
+                if let v = store.value { return .found(v) }
+                return .notFound
+            },
+            save: { next in
+                store.value = nil
+                Thread.sleep(forTimeInterval: 0.002)
+                store.value = next
+                return true
+            },
+            delete: { store.value = nil; return true }
+        )
+        let server = try BrainProcess.RaixisSessionSyncServer(handlers: handlers)
+        defer { server.stop() }
+        server.authorizedPID = getpid()
+
+        func connectAndSend(_ payload: [String: Any]) -> [String: Any]? {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = Array(server.socketPath.utf8CString)
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: bytes.count) { dst in
+                    for i in 0..<bytes.count { dst[i] = bytes[i] }
+                }
+            }
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard rc == 0, var data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+            data.append(0x0A)
+            _ = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
+            var resp = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n <= 0 { break }
+                resp.append(buf, count: n)
+                if resp.contains(0x0A) { break }
+            }
+            return (try? JSONSerialization.jsonObject(with: resp)) as? [String: Any]
+        }
+
+        let rotated = Data(#"{"access_token":"a3","refresh_token":"r3","expires_at":9999999999}"#.utf8).base64EncodedString()
+        let group = DispatchGroup()
+        let sawNilLock = NSLock()
+        var sawNil = false
+        for i in 0..<8 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                if i % 2 == 0 {
+                    _ = connectAndSend(["op": "save", "token": server.token, "account": "RAIXIS_SESSION", "raixis_session": rotated])
+                } else {
+                    let r = connectAndSend(["op": "load", "token": server.token, "account": "RAIXIS_SESSION"])
+                    if r?["raixis_session"] is NSNull {
+                        sawNilLock.withLock { sawNil = true }
+                    }
+                }
+            }
+        }
+        group.wait()
+        #expect(!sawNil, "concurrent load must never observe a mid-save gap")
+    }
+
+    @Test func raixisSessionSyncServerEnforcesSlowlorisDeadlineAndWorkerCap() throws {
+        let handlers = BrainProcess.RaixisSessionSyncHandlers(
+            account: "RAIXIS_SESSION",
+            load: { .found("aW5pdA==") },
+            save: { _ in true },
+            delete: { true }
+        )
+        let server = try BrainProcess.RaixisSessionSyncServer(handlers: handlers, requestDeadlineSeconds: 0.25)
+        defer { server.stop() }
+        server.authorizedPID = getpid()
+
+        func openConn() -> Int32 {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { return -1 }
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = Array(server.socketPath.utf8CString)
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: bytes.count) { dst in
+                    for i in 0..<bytes.count { dst[i] = bytes[i] }
+                }
+            }
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            if rc != 0 { close(fd); return -1 }
+            return fd
+        }
+
+        // Slowloris trickle without newline must hit the overall deadline quickly.
+        let slowFD = openConn()
+        #expect(slowFD >= 0)
+        defer { if slowFD >= 0 { close(slowFD) } }
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(slowFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let start = Date()
+        let byte: [UInt8] = [0x7B]
+        _ = Darwin.write(slowFD, byte, 1)
+        Thread.sleep(forTimeInterval: 0.12)
+        _ = Darwin.write(slowFD, byte, 1)
+        var respBuf = [UInt8](repeating: 0, count: 512)
+        var total = Data()
+        while true {
+            let n = Darwin.read(slowFD, &respBuf, respBuf.count)
+            if n <= 0 { break }
+            total.append(respBuf, count: n)
+        }
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(elapsed < 1.5, "slowloris connection must terminate at overall deadline (took \(elapsed)s)")
+        if !total.isEmpty, let obj = (try? JSONSerialization.jsonObject(with: total)) as? [String: Any] {
+            #expect((obj["ok"] as? Bool) == false)
+        }
+
+        // Saturate maxConcurrentWorkers (8) -> 9th connection is dropped immediately without stalling.
+        var held: [Int32] = []
+        defer { for fd in held { close(fd) } }
+        for _ in 0..<BrainProcess.RaixisSessionSyncServer.maxConcurrentWorkers {
+            let fd = openConn()
+            #expect(fd >= 0)
+            held.append(fd)
+        }
+        // Let acceptQueue dispatch all 8 sockets onto workers.
+        Thread.sleep(forTimeInterval: 0.05)
+        let extra = openConn()
+        if extra >= 0 {
+            defer { close(extra) }
+            var etv = timeval(tv_sec: 1, tv_usec: 0)
+            setsockopt(extra, SOL_SOCKET, SO_RCVTIMEO, &etv, socklen_t(MemoryLayout<timeval>.size))
+            var b = [UInt8](repeating: 0, count: 64)
+            let n = Darwin.read(extra, &b, b.count)
+            #expect(n == 0, "saturated sync server must close excess connections immediately")
+        }
+    }
+
+    @Test func startupRedactionSecretsScrubsRaixisSessionDecodedTokensAndMemoryKey() {
+        let access = "rx-plain-access-no-prefix-12345678"
+        let refresh = "rx-plain-refresh-no-prefix-87654321"
+        let sessionB64 = Data(#"{"access_token":"\#(access)","refresh_token":"\#(refresh)","expires_at":9999999999}"#.utf8)
+            .base64EncodedString()
+        let memKey = Data(repeating: 0x5A, count: 32).base64EncodedString()
+        let ownerTok = String(repeating: "a", count: 64)
+        let syncTok = String(repeating: "b", count: 64)
+        let apiKey = "550e8400-e29b-41d4-a716-446655440000"
+
+        let secrets = BrainProcess.startupRedactionSecrets(
+            keys: ["ARK_API_KEY": apiKey],
+            ownerToken: ownerTok,
+            syncToken: syncTok,
+            raixisSession: sessionB64,
+            memoryKey: memKey
+        )
+        let raw = "err \(apiKey) \(ownerTok) \(syncTok) \(sessionB64) \(access) \(refresh) \(memKey)"
+        let redacted = BrainLaunch.redact(raw, secrets: secrets)
+        for s in [apiKey, ownerTok, syncTok, sessionB64, access, refresh, memKey] {
+            #expect(!redacted.contains(s), "failed to redact \(s)")
+        }
     }
 }
 

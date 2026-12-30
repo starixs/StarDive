@@ -165,7 +165,10 @@ def take_owner_token() -> str | None:
     if token is not None:
         return token
     token = os.environ.pop(OWNER_TOKEN_ENV, None)
-    return token if token and len(token) >= 32 else None
+    if token and len(token) >= 32:
+        secrets_store.remember_owner_token_for_redaction(token)
+        return token
+    return None
 
 
 def _proc_path_for_pid(pid: int) -> str:
@@ -816,19 +819,48 @@ async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None 
                     _remove_if_ours(path, ours)
 
 
-def _create_private_owner_token_file(directory: Path, token: str) -> Path:
-    """Create a fresh per-launch private owner-token file with user-only permissions."""
+def _ensure_private_token_dir(directory: Path) -> None:
+    """Validate and create the private directory holding launcher owner-token files."""
+    try:
+        existing = directory.lstat()
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        if (
+            stat.S_ISLNK(existing.st_mode)
+            or (getattr(existing, "st_file_attributes", 0) & 0x400)
+            or not stat.S_ISDIR(existing.st_mode)
+        ):
+            raise PermissionError(f"refusing unsafe token directory: {directory}")
     if os.name == "nt":
         directory.mkdir(parents=True, exist_ok=True)
     else:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 0x400) or not stat.S_ISDIR(info.st_mode):
+        raise PermissionError(f"refusing unsafe token directory: {directory}")
+    if os.name != "nt":
+        if info.st_uid == os.getuid() and info.st_mode & 0o077 and not info.st_mode & 0o022:
+            directory.chmod(0o700)
+            info = directory.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError("~/.stardive must be private (0700)")
+
+
+def _create_private_owner_token_file(directory: Path, token: str) -> Path:
+    """Create a fresh per-launch private owner-token file with user-only permissions."""
+    _ensure_private_token_dir(directory)
     # Best-effort cleanup of stale launcher token files older than 24 hours.
     try:
         cutoff = time.time() - 86400.0
         for stale in directory.glob("launcher-owner-*.token"):
             with contextlib.suppress(OSError):
                 st = stale.lstat()
-                if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and not (getattr(st, "st_file_attributes", 0) & 0x400)
+                    and st.st_mtime < cutoff
+                ):
                     stale.unlink(missing_ok=True)
     except OSError:
         pass
@@ -894,11 +926,17 @@ def launch_windows_cmd_brain(brain_cmd: str | None = None) -> str:
     stdin, and ``stardive-windows.exe`` reads it via ``FREEFALL_OWNER_TOKEN_FILE``.
     """
     target = (brain_cmd if brain_cmd is not None else os.environ.get("STARDIVE_BRAIN_CMD", "")).strip()
-    if not target:
-        raise ValueError("STARDIVE_BRAIN_CMD is required")
+    if not target or any(ch in target for ch in ('"', "\r", "\n", "\x00")):
+        raise ValueError("STARDIVE_BRAIN_CMD must be a valid path without quotes or control characters")
     token = secrets.token_hex(32)
     token_path = _create_private_owner_token_file(Path.home() / ".stardive", token)
-    child_env = {k: v for k, v in os.environ.items() if k.upper() not in {OWNER_TOKEN_ENV, "FREEFALL_OWNER_TOKEN_FILE"}}
+    blocked_env = {
+        OWNER_TOKEN_ENV,
+        "FREEFALL_OWNER_TOKEN_FILE",
+        "FREEFALL_EXIT_WITH_APP",
+        "FREEFALL_EXTERNAL_CONTROL",
+    }
+    child_env = {k: v for k, v in os.environ.items() if k.upper() not in blocked_env}
     child_env[secrets_store.SECRETS_STDIN_ENV] = "1"
     child_env["STARDIVE_BRAIN_CMD"] = target
     popen_kwargs: dict = {
@@ -915,7 +953,7 @@ def launch_windows_cmd_brain(brain_cmd: str | None = None) -> str:
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
         popen_kwargs["startupinfo"] = si
         cmd: str | list[str] = (
-            'cmd.exe /d /c title StarDive brain & call "%STARDIVE_BRAIN_CMD%" --only-named-hosted >CON 2>&1'
+            'cmd.exe /d /c title StarDive brain & "%STARDIVE_BRAIN_CMD%" --only-named-hosted >CON 2>&1'
         )
     else:
         cmd = [target, "--only-named-hosted"]

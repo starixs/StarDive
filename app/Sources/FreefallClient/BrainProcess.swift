@@ -446,13 +446,13 @@ public final class BrainProcess {
     /// back into the app-owned Keychain item without calling `/usr/bin/security`).
     public struct RaixisSessionSyncHandlers: Sendable {
         public let account: String
-        public let load: @Sendable () -> String?
+        public let load: @Sendable () -> KeychainStore.ReadResult
         public let save: @Sendable (String) -> Bool
         public let delete: @Sendable () -> Bool
 
         public init(
             account: String,
-            load: @escaping @Sendable () -> String?,
+            load: @escaping @Sendable () -> KeychainStore.ReadResult,
             save: @escaping @Sendable (String) -> Bool,
             delete: @escaping @Sendable () -> Bool
         ) {
@@ -472,10 +472,45 @@ public final class BrainProcess {
         let account = RaixisAccount.testGateway ? "RAIXIS_TEST_SESSION" : "RAIXIS_SESSION"
         return RaixisSessionSyncHandlers(
             account: account,
-            load: { KeychainStore.read(account: account) },
-            save: { KeychainStore.replaceWithAppOwnedACL($0, account: account) },
-            delete: { KeychainStore.delete(account: account) }
+            load: { KeychainStore.readWithStatus(account: account) },
+            save: { KeychainStore.saveAppOwned($0, account: account) },
+            delete: { KeychainStore.deleteIdempotent(account: account) }
         )
+    }
+
+    /// Collect all secrets passed to a spawned brain process (including raw and
+    /// decoded Raixis session tokens and the memory key) so startup-failure logs
+    /// never leak credentials.
+    static func startupRedactionSecrets(
+        keys: [String: String],
+        ownerToken: String,
+        syncToken: String?,
+        raixisSession: String?,
+        memoryKey: String?
+    ) -> [String] {
+        var out = Array(keys.values)
+        out.append(ownerToken)
+        if let syncToken, !syncToken.isEmpty { out.append(syncToken) }
+        if let memoryKey, !memoryKey.isEmpty {
+            let clean = memoryKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { out.append(clean) }
+        }
+        if let raixisSession, !raixisSession.isEmpty {
+            let clean = raixisSession.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                out.append(clean)
+                let decodedData = Data(base64Encoded: clean) ?? Data(clean.utf8)
+                if let obj = (try? JSONSerialization.jsonObject(with: decodedData)) as? [String: Any] {
+                    for field in ["access_token", "refresh_token"] {
+                        if let tok = obj[field] as? String {
+                            let trimmed = tok.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty { out.append(trimmed) }
+                        }
+                    }
+                }
+            }
+        }
+        return out
     }
 
     /// Private `0700`-dir / `0600`-socket `AF_UNIX` server that lets only the
@@ -489,6 +524,7 @@ public final class BrainProcess {
         }
 
         public static let allowedAccounts: Set<String> = ["RAIXIS_SESSION", "RAIXIS_TEST_SESSION"]
+        static let maxConcurrentWorkers = 8
         private static let solLocal: Int32 = 0
         private static let localPeerPID: Int32 = 0x002
         private static let maxRequestBytes = 64 * 1024 + 4096
@@ -498,11 +534,14 @@ public final class BrainProcess {
         public let token: String
         private let dirPath: String
         private let handlers: RaixisSessionSyncHandlers
+        private let requestDeadlineSeconds: TimeInterval
         private let listenFD: Int32
         private let acceptQueue = DispatchQueue(label: "com.starixs.StarDive.raixis-sync.accept")
         private let workerQueue = DispatchQueue(label: "com.starixs.StarDive.raixis-sync.worker", attributes: .concurrent)
         private let stateLock = NSLock()
+        private let handlerLock = NSLock()
         private var _authorizedPID: pid_t = -1
+        private var _activeWorkers = 0
         private var _stopped = false
         private var source: DispatchSourceRead?
 
@@ -511,11 +550,12 @@ public final class BrainProcess {
             set { stateLock.withLock { _authorizedPID = newValue } }
         }
 
-        public init(handlers: RaixisSessionSyncHandlers) throws {
+        public init(handlers: RaixisSessionSyncHandlers, requestDeadlineSeconds: TimeInterval = 5.0) throws {
             guard Self.allowedAccounts.contains(handlers.account) else {
                 throw SyncError.invalidAccount
             }
             self.handlers = handlers
+            self.requestDeadlineSeconds = max(0.05, requestDeadlineSeconds)
             self.token = BrainLaunch.newOwnerToken()
 
             let suffix = String(BrainLaunch.newOwnerToken().prefix(16))
@@ -615,6 +655,16 @@ public final class BrainProcess {
             try? FileManager.default.removeItem(atPath: dirPath)
         }
 
+        private func isAuthorizedPeer(_ fd: Int32) -> Bool {
+            var peerPID: pid_t = 0
+            var pidLen = socklen_t(MemoryLayout<pid_t>.size)
+            let gotPeer = getsockopt(fd, Self.solLocal, Self.localPeerPID, &peerPID, &pidLen) == 0
+                && pidLen == socklen_t(MemoryLayout<pid_t>.size)
+                && peerPID > 0
+            let expectedPID = authorizedPID
+            return gotPeer && expectedPID > 0 && peerPID == expectedPID
+        }
+
         private func acceptPending() {
             while true {
                 let clientFD = accept(listenFD, nil, nil)
@@ -629,12 +679,35 @@ public final class BrainProcess {
                 if cflags >= 0 && (cflags & O_NONBLOCK) != 0 {
                     _ = fcntl(clientFD, F_SETFL, cflags & ~O_NONBLOCK)
                 }
+                // Check kernel peer PID before occupying any worker slot so unauthorized peers
+                // cannot starve the worker pool.
+                guard isAuthorizedPeer(clientFD) else {
+                    var fastTV = timeval(tv_sec: 0, tv_usec: 100_000)
+                    _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &fastTV, socklen_t(MemoryLayout<timeval>.size))
+                    Self.writeJSON(["ok": false, "error": "unauthorized"], to: clientFD)
+                    close(clientFD)
+                    continue
+                }
+                let admitted = stateLock.withLock { () -> Bool in
+                    guard !_stopped, _activeWorkers < Self.maxConcurrentWorkers else { return false }
+                    _activeWorkers += 1
+                    return true
+                }
+                guard admitted else {
+                    close(clientFD)
+                    continue
+                }
                 var tv = timeval(tv_sec: 2, tv_usec: 0)
                 _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
                 workerQueue.async { [weak self] in
-                    defer { close(clientFD) }
+                    defer {
+                        close(clientFD)
+                        if let self {
+                            self.stateLock.withLock { self._activeWorkers -= 1 }
+                        }
+                    }
                     self?.handleConnection(clientFD)
                 }
             }
@@ -674,21 +747,25 @@ public final class BrainProcess {
         }
 
         private func handleConnection(_ fd: Int32) {
-            var peerPID: pid_t = 0
-            var pidLen = socklen_t(MemoryLayout<pid_t>.size)
-            let gotPeer = getsockopt(fd, Self.solLocal, Self.localPeerPID, &peerPID, &pidLen) == 0
-                && pidLen == socklen_t(MemoryLayout<pid_t>.size)
-                && peerPID > 0
-            let expectedPID = authorizedPID
-            guard gotPeer, expectedPID > 0, peerPID == expectedPID else {
+            guard isAuthorizedPeer(fd) else {
                 Self.writeJSON(["ok": false, "error": "unauthorized"], to: fd)
                 return
             }
 
+            // Enforce a monotonic overall request read deadline so slowloris trickling cannot
+            // hold a worker slot past `requestDeadlineSeconds`.
+            let deadlineNanos = DispatchTime.now().uptimeNanoseconds
+                &+ UInt64(requestDeadlineSeconds * 1_000_000_000)
             var buf = Data()
             var chunk = [UInt8](repeating: 0, count: 4096)
             var foundNewline = false
             while buf.count < Self.maxRequestBytes {
+                let nowNanos = DispatchTime.now().uptimeNanoseconds
+                if nowNanos >= deadlineNanos { break }
+                let remUsec = max(UInt64(1_000), min(UInt64(2_000_000), (deadlineNanos - nowNanos) / 1_000))
+                var rcvTV = timeval(tv_sec: Int(remUsec / 1_000_000), tv_usec: Int32(remUsec % 1_000_000))
+                _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
+
                 let n = Darwin.read(fd, &chunk, min(chunk.count, Self.maxRequestBytes - buf.count))
                 if n > 0 {
                     if let nl = chunk[0..<n].firstIndex(of: 0x0A) {
@@ -721,8 +798,15 @@ public final class BrainProcess {
             }
             switch op {
             case "load":
-                let current = handlers.load()
-                Self.writeJSON(["ok": true, "raixis_session": current ?? NSNull()], to: fd)
+                let result = handlerLock.withLock { handlers.load() }
+                switch result {
+                case .found(let current):
+                    Self.writeJSON(["ok": true, "raixis_session": current], to: fd)
+                case .notFound:
+                    Self.writeJSON(["ok": true, "raixis_session": NSNull()], to: fd)
+                case .error:
+                    Self.writeJSON(["ok": false, "error": "keychain_unavailable"], to: fd)
+                }
             case "save":
                 guard let encoded = req["raixis_session"] as? String,
                       Self.isValidEncodedSession(encoded)
@@ -730,10 +814,11 @@ public final class BrainProcess {
                     Self.writeJSON(["ok": false, "error": "invalid_session"], to: fd)
                     return
                 }
-                let ok = handlers.save(encoded.trimmingCharacters(in: .whitespacesAndNewlines))
+                let clean = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                let ok = handlerLock.withLock { handlers.save(clean) }
                 Self.writeJSON(["ok": ok], to: fd)
             case "clear":
-                let ok = handlers.delete()
+                let ok = handlerLock.withLock { handlers.delete() }
                 Self.writeJSON(["ok": ok], to: fd)
             default:
                 Self.writeJSON(["ok": false, "error": "unsupported_op"], to: fd)
@@ -839,8 +924,13 @@ public final class BrainProcess {
         if p.isRunning {
             logger.log(.brain, level: .error, "local brain startup timed out after \(Int(startTimeout))s pid=\(p.processIdentifier) port=\(port)")
         }
-        var redactSecrets = Array(keys.values) + [token]
-        if let syncTok = syncServer?.token { redactSecrets.append(syncTok) }
+        let redactSecrets = Self.startupRedactionSecrets(
+            keys: keys,
+            ownerToken: token,
+            syncToken: syncServer?.token,
+            raixisSession: appSecrets?.raixisSession,
+            memoryKey: appSecrets?.memoryKey
+        )
         let tail = BrainLaunch.redact(logTail(), secrets: redactSecrets)
         stopNow(reason: "start_failed")
         return .failed(BrainLaunch.explain(logTail: tail, port: port, bundled: cmd.bundled))
