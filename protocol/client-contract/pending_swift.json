@@ -1,9 +1,22 @@
 {
   "schema": 1,
   "about": [
-    "Known divergences between Swift FreefallCore on baseline 2ad94b32 and protocol/client-contract/ fixtures.",
+    "Known divergences between Swift FreefallCore / FreefallClient on baseline dcec4cbd and protocol/client-contract/ fixtures.",
     "Unlisted divergences fail immediately.",
-    "Every listed (suite, id) MUST still diverge; once a fix lands and the case passes, ClientContractTests fails until the entry is removed."
+    "Every listed (suite, id) MUST still diverge; once a fix lands and the case passes, Swift contract tests fail until the entry is removed."
   ],
-  "cases": []
+  "cases": [
+    {
+      "suite": "plan_cases",
+      "id": "PLAN-08/drag-polyline-background-17ms-settle-8ms-step",
+      "rule": "R-PLAN-03",
+      "reason": "Pre-Phase-2 #886 drift: EventPlan.swift uses 6 ms per background polyline step instead of contract 8 ms."
+    },
+    {
+      "suite": "error_codes",
+      "id": "ERR-PROBE-03/stale-target-unshared-display",
+      "rule": "R-G2-03",
+      "reason": "Real macOS gap caught by Swift ClientSession probe: ClientSession.swift only checks cmd.target.display when directPixels is true, ignoring target.display mismatches on non-direct Drive clicks."
+    }
+  ]
 }

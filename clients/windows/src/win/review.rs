@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§4.2 R-HOLD) & protocol/client-contract/parity_matrix.json — keep Windows/macOS symmetric (`make test-contract`)
 //! Local confirmation evidence, capture-time secure-field geometry masking,
 //! and bounded content-free foreground drive typing readback.
 use super::probe;

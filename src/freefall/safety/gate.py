@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§4.1 Gate 4) & protocol/client-contract/client_state_cases.json,platform_forks_allowlist.json — run `make test-contract`
 """Safety gate: allow / confirm / deny every command before it runs.
 
 Order of checks:

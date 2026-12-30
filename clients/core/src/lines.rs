@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§3.1-§3.2 R-CMD) & protocol/client-contract/keys_cases.json — keep Windows/macOS symmetric (`make test-contract`)
 //! The command lines the brain sends in `computer.commands`, the same grammar
 //! as the Python and Swift parsers:
 //!

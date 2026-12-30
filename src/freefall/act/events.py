@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§3.3 R-PLAN) & protocol/client-contract/plan_cases.json,platform_params.json — run `make test-contract`
 """Command -> list of OS input events. Pure, so offline recorders and tests see exactly
 what live mode would post."""
 

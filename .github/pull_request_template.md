@@ -12,8 +12,20 @@
 <!-- What you ran and on which platform (macOS / Windows / Linux).
      Note anything you could not test. CI runs the same checks. -->
 
+## Contract & Bidirectional Parity (macOS ↔ Windows)
+
+<!-- Required whenever touching protocol, brain, safety, security, or macOS/Windows client behavior.
+     Read docs/design/client-contract.md and protocol/client-contract/parity_matrix.json.
+     If a PR touches contracted files purely for internal refactoring without contract or cross-platform impact,
+     uncomment and complete the structured declaration lines below (at least 10 chars of concrete reason):
+     Contract-Impact: none — <why no contract/fixture change is needed>
+     Parity-Impact: none — <why macOS/Windows parity is unaffected>
+-->
+
 ## Checklist
 
+- [ ] `make test-contract` passes locally (`docs/design/client-contract.md` and `protocol/client-contract/` updated if behavior/errors/constants changed).
+- [ ] **Bidirectional Parity (Scheme A)**: macOS and Windows stay aligned, or any temporary single-platform gap is explicitly registered in `protocol/client-contract/parity_matrix.json` with `reason` and `tracking`.
 - [ ] `make ci` passes on my machine (CI runs the same checks; see CONTRIBUTING.md).
 - [ ] Tests cover the change, offline: fake provider, synthetic frames, no network, no real input.
 - [ ] No new dependency, or it is pinned to an exact version and the reason is in the PR.

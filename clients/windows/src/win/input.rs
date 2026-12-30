@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§2,§3.3,§4.1) & protocol/client-contract/error_codes.json,parity_matrix.json — keep Windows/macOS symmetric (`make test-contract`)
 //! Input. Background mode: window messages posted to the bound target only
 //! (the window under the point, or the target's focused window), checked
 //! against the target's pid and start time; the pointer never moves.

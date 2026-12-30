@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§1.2,§6) & protocol/client-contract/budget_params.json — run `make test-contract`
 """Typed configuration from TOML + environment + CLI overrides.
 
 Lookup order (later wins): defaults, ~/.config/stardive/config.toml,

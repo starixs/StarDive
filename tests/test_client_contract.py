@@ -1,17 +1,21 @@
-"""Cross-platform Brain<->Client contract fixture & parity tests.
+"""Cross-platform Brain<->Client contract fixture, static guard & parity tests.
 
 Validates:
 - JSON structure & schemas of all `protocol/client-contract/*.json` files;
-- absence of local absolute file URIs (`file://`, `/Users/`, `/home/`, `C:\\Users\\`)
-  and untracked `decisions/*.json` citations across contract docs and fixtures;
-- `seed_trace.ERRORS` and `protocol/freefall-protocol.v1.json` `x-client-errors`
-  parity against `error_codes.json`, `WireCommand` probe validation, plus `WireSink`
-  zero-delivery (`not_executed`) receipt classification;
-- `freefall.act.keys` & `freefall.commands.parse_line` (`press`, `hold`, `release`)
-  against `keys_cases.json` under both `darwin` and `win32` via bidirectional
-  `PendingTracker` (`pending_python.json`);
-- `pending_python.json`, `pending_swift.json`, and `pending_rust.json` referential
-  integrity and naming hygiene.
+- bidirectional macOS <-> Windows `parity_matrix.json` integrity and disk path checks;
+- AI discoverability entrypoints (`AGENTS.md`, `CLAUDE.md`, PR template, READMEs)
+  and `@contract:` header anchors across core boundary source files;
+- 100% live-constant assertions against `platform_params.json` and `budget_params.json`
+  across Python, Swift, and Rust sources;
+- strict wire schema parity (`x-observed-via == seed_trace.CHANNELS`, complete
+  `x-client-errors`, `LiveActivity` cross-language field parity) plus static Swift/Rust
+  wire error-code scanning and `WireSink` zero-delivery receipt classification;
+- `platform_forks_allowlist.json` ceiling preventing new platform policy forks in
+  `src/freefall/{server,live,safety,brain}/`;
+- `freefall.act.keys`, `freefall.commands.parse_line`, `freefall.act.events.plan_events`,
+  real-wire `client_state_cases.json` (`WireGate._in_terminal_context`), and README
+  naming/default-mode guards via bidirectional `PendingTracker`;
+- referential integrity and path/hygiene checks across all contract docs & pending files.
 """
 
 from __future__ import annotations
@@ -25,9 +29,19 @@ from types import SimpleNamespace
 from jsonschema import Draft202012Validator
 
 from freefall.act import keys as act_keys
+from freefall.act.events import SCROLL_PX_PER_LINE, TYPE_CHUNK, HeldState, Mapping, plan_events
 from freefall.commands import MAX_TYPE_CHARS, MAX_WAIT_MS, Command, parse_line
+from freefall.config import (
+    CWD_CONFIG_UNTRUSTED,
+    LIVE_DEFAULT_CHECKPOINT_SECONDS,
+    LIVE_DEFAULT_CHECKPOINT_TOKENS,
+    LIVE_DEFAULT_MAX_SECONDS,
+    LIVE_DEFAULT_MAX_STEPS,
+    LIVE_DEFAULT_MAX_TOKENS,
+    Config,
+)
 from freefall.live import seed_trace
-from freefall.server.dispatch import FOCUS_REPORT_LAG_S, LiveStep, WireSink
+from freefall.server.dispatch import FOCUS_REPORT_LAG_S, WINDOWS_DRIVE_TYPE_CHARS, LiveStep, WireGate, WireSink
 from freefall.types import DisplayGeometry, Frame
 
 CONTRACT_REL = Path("protocol/client-contract")
@@ -38,6 +52,44 @@ WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:\\Users\\", re.IGNORECASE)
 DECISIONS_JSON_RE = re.compile(r"decisions/[^\s)`\"']*\.json", re.IGNORECASE)
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 BANNED_LEGACY_NAME = "sky" + "dive"
+SWIFT_WIRE_ERR_RE = re.compile(
+    r'(?:ExecOutcome\([^)]*error:\s*|CommandResult\([^)]*error:\s*)"([a-z][a-z0-9_]*)(?:[:\s"][^"]*)?"'
+)
+RUST_WIRE_ERR_RE = re.compile(r'(?:fail\(|refusal_error:\s*)"([a-z][a-z0-9_]*)(?:[:\s"][^"]*)?"')
+
+CORE_CONTRACT_ANCHOR_FILES = (
+    "src/freefall/commands.py",
+    "src/freefall/act/events.py",
+    "src/freefall/config.py",
+    "src/freefall/safety/gate.py",
+    "src/freefall/server/dispatch.py",
+    "src/freefall/live/qwen_direct.py",
+    "app/Sources/FreefallCore/Commands.swift",
+    "app/Sources/FreefallCore/EventPlan.swift",
+    "app/Sources/FreefallClient/ClientSession.swift",
+    "app/Sources/FreefallClient/LocalAXGuard.swift",
+    "app/Sources/FreefallClient/SecureFieldMask.swift",
+    "clients/core/src/lines.rs",
+    "clients/core/src/plan.rs",
+    "clients/core/src/session.rs",
+    "clients/core/src/ax_guard.rs",
+    "clients/core/src/final_gate.rs",
+    "clients/windows/src/win/review.rs",
+    "clients/windows/src/win/ax_guard.rs",
+    "clients/windows/src/win/input.rs",
+    "clients/windows-app/src-tauri/src/session_host.rs",
+)
+
+AI_DISCOVERABILITY_DOCS = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CONTRIBUTING.md",
+    ".github/pull_request_template.md",
+    "protocol/README.md",
+    "docs/design/README.md",
+    "clients/MONOREPO.md",
+    "clients/README.md",
+)
 
 
 def _repo_root() -> Path:
@@ -51,6 +103,7 @@ ROOT = _repo_root()
 CONTRACT_DIR = ROOT / CONTRACT_REL
 SPEC = json.loads((ROOT / SPEC_REL).read_text(encoding="utf-8"))
 WIRE_CMD_VALIDATOR = Draft202012Validator({"$defs": SPEC["$defs"], "$ref": "#/$defs/WireCommand"})
+CLIENT_STATE_VALIDATOR = Draft202012Validator({"$defs": SPEC["$defs"], "$ref": "#/$defs/ClientState"})
 
 
 def _load_json(name: str) -> dict:
@@ -75,7 +128,8 @@ class PendingTracker:
         self.stale_pending: list[str] = []
         for entry in pending_doc["cases"]:
             suite, cid = entry["suite"], entry["id"]
-            assert suite in allowed_suites, f"{source_name}: unexpected suite {suite!r}"
+            if suite not in allowed_suites:
+                continue
             assert entry.get("rule") and entry.get("reason")
             key = (suite, cid)
             assert key not in self._entries, f"{source_name}: duplicate entry {key}"
@@ -92,6 +146,12 @@ class PendingTracker:
 
     def unknown_keys(self) -> list[tuple[str, str]]:
         return sorted(k for k in self._entries if k not in self._seen)
+
+    def assert_clean(self) -> None:
+        unknown = self.unknown_keys()
+        assert not unknown, f"{self._source_name} references unknown fixture cases: {unknown}"
+        assert not self.stale_pending, f"stale {self._source_name} entries:\n" + "\n".join(self.stale_pending)
+        assert not self.unlisted_divergences, "unlisted contract divergences:\n" + "\n".join(self.unlisted_divergences)
 
 
 class _FakeClock:
@@ -153,6 +213,12 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "arbiter_cases.json",
         "keys_cases.json",
         "platform_params.json",
+        "budget_params.json",
+        "parity_matrix.json",
+        "plan_cases.json",
+        "ax_guard_cases.json",
+        "client_state_cases.json",
+        "platform_forks_allowlist.json",
         "pending_python.json",
         "pending_swift.json",
         "pending_rust.json",
@@ -228,14 +294,169 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
             assert isinstance(ev["busy"], bool) and isinstance(ev["ours"], bool)
             assert dec in valid_decisions
 
+    ax_cases = _load_json("ax_guard_cases.json")
+    assert len(ax_cases["cases"]) >= 10
+    ax_ids = set()
+    for case in ax_cases["cases"]:
+        cid = case["id"]
+        assert cid not in ax_ids, f"duplicate ax_guard_cases id {cid}"
+        ax_ids.add(cid)
+        assert case["kind"] in ("target", "chord", "send_chord", "outcome")
+
+
+def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     params = _load_json("platform_params.json")
     inv = params["shared_invariants"]
-    assert inv["max_type_chars"] == MAX_TYPE_CHARS == 2000
-    assert inv["max_wait_ms"] == MAX_WAIT_MS == 10000
-    assert inv["focus_report_lag_s"] == FOCUS_REPORT_LAG_S == 1.2
-    assert inv["takeover_cooldown_s"] == 0.45
+    adapt = params["platform_adaptations"]
+
+    # Python runtime constant bindings
+    assert inv["max_type_chars"] == MAX_TYPE_CHARS
+    assert inv["max_wait_ms"] == MAX_WAIT_MS
+    assert inv["scroll_px_per_line"] == SCROLL_PX_PER_LINE
+    assert inv["focus_report_lag_s"] == FOCUS_REPORT_LAG_S
+    assert adapt["typing"]["macos"]["chunk_size"] == TYPE_CHUNK
+    assert adapt["typing"]["windows"]["brain_drive_max_chars"] == WINDOWS_DRIVE_TYPE_CHARS
+
+    # Live source constant checks across Swift and Rust (closing dead-JSON loophole)
+    swift_safety = (ROOT / "app/Sources/FreefallCore/Safety.swift").read_text(encoding="utf-8")
+    swift_event_plan = (ROOT / "app/Sources/FreefallCore/EventPlan.swift").read_text(encoding="utf-8")
+    swift_client_session = (ROOT / "app/Sources/FreefallClient/ClientSession.swift").read_text(encoding="utf-8")
+    swift_app_state = (ROOT / "app/Sources/FreefallApp/AppState.swift").read_text(encoding="utf-8")
+    rust_final_gate = (ROOT / "clients/core/src/final_gate.rs").read_text(encoding="utf-8")
+    rust_ax_guard = (ROOT / "clients/core/src/ax_guard.rs").read_text(encoding="utf-8")
+    rust_lines = (ROOT / "clients/core/src/lines.rs").read_text(encoding="utf-8")
+    rust_plan = (ROOT / "clients/core/src/plan.rs").read_text(encoding="utf-8")
+    win_session_host = (ROOT / "clients/windows-app/src-tauri/src/session_host.rs").read_text(encoding="utf-8")
+
+    assert f"window: Double = {inv['double_esc_window_s']}" in swift_safety
+    assert (
+        f"staleMs: Double = {int(inv['frame_stale_ms'])}, capacity: Int = {inv['min_frame_ring_capacity']}"
+        in swift_safety
+    )
+    assert f"public static let typeChunk = {adapt['typing']['macos']['chunk_size']}" in swift_event_plan
+    assert (
+        f"min({inv['drag_max_steps']}, max({inv['drag_min_steps']}, Int(dist / {float(inv['drag_px_per_step'])})))"
+        in swift_event_plan
+    )
+    assert f"backgroundPixels ? {inv['drag_background_settle_ms']} : {inv['drag_drive_settle_ms']}" in swift_event_plan
+    assert f"let substeps = {inv['drag_polyline_substeps']}" in swift_event_plan
+    assert (
+        f"takeoverCooldownSeconds: {inv['takeover_cooldown_s']}" in swift_client_session
+        or f"{inv['takeover_cooldown_s']}" in rust_final_gate
+    )
+    assert f"QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['normal']}" in rust_ax_guard
+    assert f"APPROVED_QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['sensitive']}" in rust_ax_guard
+    assert inv["ax_query_budget_max_ms"] == max(
+        adapt["ax_query_budget_ms"]["macos"]["sensitive"],
+        adapt["ax_query_budget_ms"]["windows"]["sensitive"],
+    )
+    assert f"MAX_OPEN_CHARS: usize = {inv['max_open_chars']}" in rust_lines
+    assert f"SCROLL_PX_PER_LINE: i64 = {inv['scroll_px_per_line']}" in rust_plan
+    assert f"LINES_PER_NOTCH: i64 = {inv['lines_per_notch']}" in rust_plan
+    assert f".clamp({inv['drag_min_steps']}, {inv['drag_max_steps']})" in rust_plan
+    assert f"/ {float(inv['drag_px_per_step'])}" in rust_plan
+    assert f"Sleep {{ ms: {inv['drag_drive_settle_ms']} }}" in rust_plan
+    assert (
+        f"if steps > {inv['drag_min_steps']} {{ {inv['drag_drive_long_step_ms']} }} else {{ {inv['drag_drive_step_ms']} }}"
+        in rust_plan
+    )
+    assert f"let substeps = {inv['drag_polyline_substeps']};" in rust_plan
+    assert f"Sleep {{ ms: {inv['drag_polyline_drive_step_ms']} }}" in rust_plan
     assert inv["secure_hold_pixel_delay_ms"] == 0
-    assert inv["secure_hold_report_debounce_s"] == 2.0
+    assert f"{inv['secure_hold_report_debounce_s']}" in swift_client_session
+    assert f"{inv['confirm_token_ttl_s']}" in swift_client_session
+    assert f"{inv['confirm_point_tolerance_px']}" in swift_client_session
+    assert f"{inv['high_risk_dialog_ttl_s']}" in swift_client_session
+    assert inv["frame_stale_radius_px"] > inv["roi_patch_radius_px"] > 0
+    assert inv["drag_polyline_max_points"] == 40
+    assert adapt["typing"]["macos"]["crlf_pair_atomic"] is True
+    assert adapt["typing"]["windows"]["crlf_pair_atomic"] is True
+    assert adapt["double_click_gap_ms"]["macos_drive"] == 0
+    assert adapt["double_click_gap_ms"]["windows_drive"] == 0
+    assert adapt["double_click_gap_ms"]["macos_background_pid"] == 40
+
+    # Budget params contract binding across Python, macOS Swift, and Windows Rust
+    budget = _load_json("budget_params.json")["token_budget"]
+    assert LIVE_DEFAULT_MAX_TOKENS == budget["default_max_tokens"]
+    assert LIVE_DEFAULT_MAX_STEPS == budget["default_max_steps"]
+    assert LIVE_DEFAULT_MAX_SECONDS == budget["default_max_seconds"]
+    assert set(budget["cwd_config_untrusted_keys"]) <= set(CWD_CONFIG_UNTRUSTED)
+
+    presets_swift = ", ".join(f"{v:_}" for v in budget["allowed_presets"])
+    assert f"static let defaultTaskTokenLimit = {budget['default_max_tokens']}" in swift_app_state
+    assert f"static let validTaskTokenLimits: [Int] = [{presets_swift}]" in swift_app_state
+    assert f"[{presets_swift}]" in win_session_host
+
+    pending = _load_json("pending_python.json")
+    tracker = PendingTracker(pending, {"budget_params"}, "pending_python.json")
+    tracker.record(
+        "budget_params",
+        "BUDGET-01/default-checkpoint-tokens-disabled",
+        None
+        if LIVE_DEFAULT_CHECKPOINT_TOKENS == budget["default_checkpoint_tokens"]
+        else f"LIVE_DEFAULT_CHECKPOINT_TOKENS={LIVE_DEFAULT_CHECKPOINT_TOKENS} != {budget['default_checkpoint_tokens']}",
+    )
+    tracker.record(
+        "budget_params",
+        "BUDGET-02/default-checkpoint-seconds-disabled",
+        None
+        if LIVE_DEFAULT_CHECKPOINT_SECONDS == budget["default_checkpoint_seconds"]
+        else f"LIVE_DEFAULT_CHECKPOINT_SECONDS={LIVE_DEFAULT_CHECKPOINT_SECONDS} != {budget['default_checkpoint_seconds']}",
+    )
+    tracker.assert_clean()
+
+
+def test_parity_matrix_enforces_bidirectional_macos_windows_integrity():
+    matrix = _load_json("parity_matrix.json")
+    caps = matrix["capabilities"]
+    assert isinstance(caps, list) and len(caps) >= 15
+
+    valid_areas = {"protocol", "primitives", "safety", "security", "lifecycle", "budget", "ux"}
+    valid_statuses = {"implemented", "pending", "platform_na"}
+    seen_ids: set[str] = set()
+
+    for cap in caps:
+        cid = cap["id"]
+        assert cid not in seen_ids, f"duplicate parity_matrix id {cid}"
+        seen_ids.add(cid)
+        assert cap["area"] in valid_areas, f"{cid}: invalid area {cap['area']}"
+        assert isinstance(cap["rule"], str) and cap["rule"].startswith("R-"), f"{cid}: bad rule"
+        assert isinstance(cap["summary"], str) and len(cap["summary"]) >= 12, f"{cid}: short summary"
+
+        for side in ("macos", "windows"):
+            entry = cap[side]
+            status = entry["status"]
+            assert status in valid_statuses, f"{cid}.{side}: invalid status {status}"
+            for field in ("code", "tests"):
+                paths = entry.get(field, [])
+                assert isinstance(paths, list), f"{cid}.{side}.{field} must be a list"
+                if status == "implemented":
+                    assert paths, f"{cid}.{side} is implemented but {field} is empty"
+                for rel in paths:
+                    resolved = (ROOT / rel).resolve()
+                    assert resolved.exists(), f"{cid}.{side}.{field}: path does not exist: {rel}"
+                    assert resolved.is_relative_to(ROOT), f"{cid}.{side}.{field}: path escapes repo: {rel}"
+            if status == "pending":
+                reason = entry.get("reason", "")
+                tracking = entry.get("tracking", "")
+                assert isinstance(reason, str) and len(reason.strip()) >= 15, f"{cid}.{side}: pending needs reason"
+                assert isinstance(tracking, str) and len(tracking.strip()) >= 4, f"{cid}.{side}: pending needs tracking"
+
+
+def test_ai_discoverability_entrypoints_and_contract_source_anchors():
+    for rel in AI_DISCOVERABILITY_DOCS:
+        p = ROOT / rel
+        assert p.is_file(), f"missing AI discoverability doc {rel}"
+        text = p.read_text(encoding="utf-8")
+        assert "client-contract" in text, (
+            f"{rel} must reference docs/design/client-contract.md or protocol/client-contract/"
+        )
+
+    for rel in CORE_CONTRACT_ANCHOR_FILES:
+        p = ROOT / rel
+        assert p.is_file(), f"missing core boundary file {rel}"
+        first_line = p.read_text(encoding="utf-8").splitlines()[0]
+        assert "@contract:" in first_line, f"{rel}: line 1 must declare `@contract:` anchor"
 
 
 def test_contract_docs_and_fixtures_contain_no_local_paths_or_untracked_decisions():
@@ -259,8 +480,9 @@ def test_contract_docs_and_fixtures_contain_no_local_paths_or_untracked_decision
                 assert resolved.is_relative_to(ROOT), f"{rel} link escapes repo root: {raw_target!r}"
 
 
-def test_error_codes_catalog_matches_seed_trace_protocol_and_zero_delivery_rules():
+def test_error_codes_catalog_protocol_schema_live_activity_and_static_client_scan():
     data = _load_json("error_codes.json")
+    allowlist = _load_json("platform_forks_allowlist.json")
     seen_codes: set[str] = set()
     seed_errors_from_catalog: set[str] = set()
     protocol_errors_from_catalog: set[str] = set()
@@ -276,6 +498,9 @@ def test_error_codes_catalog_matches_seed_trace_protocol_and_zero_delivery_rules
         assert isinstance(entry["in_protocol_x_client_errors"], bool)
         assert entry["requires_confirm_token"] is (code == "local_ax_guard_confirm")
         assert isinstance(entry["summary"], str) and entry["summary"].isascii()
+        if entry["origin"] in ("client", "shared"):
+            assert entry["in_seed_trace_errors"], f"client/shared code {code} must be in seed_trace.ERRORS"
+            assert entry["in_protocol_x_client_errors"], f"client/shared code {code} must be in v1.json x-client-errors"
         if entry["in_seed_trace_errors"]:
             seed_errors_from_catalog.add(code)
         if entry["in_protocol_x_client_errors"]:
@@ -283,6 +508,43 @@ def test_error_codes_catalog_matches_seed_trace_protocol_and_zero_delivery_rules
 
     assert seed_errors_from_catalog == set(seed_trace.ERRORS)
     assert protocol_errors_from_catalog == set(SPEC["x-client-errors"])
+    assert set(SPEC["x-observed-via"]) == set(seed_trace.CHANNELS)
+
+    # LiveActivity cross-language field parity (v1.json == brain.rs == lib.rs == Protocol.swift)
+    spec_la_fields = set(SPEC["$defs"]["LiveActivity"]["properties"])
+    assert spec_la_fields == {"who", "active", "interrupted", "cancel_actions", "manual_input", "epoch"}
+    for rel, pat in (
+        ("clients/protocol/src/brain.rs", r"pub struct LiveActivity\s*\{([^}]+)\}"),
+        ("clients/protocol/src/lib.rs", r"pub struct LiveActivity\s*\{([^}]+)\}"),
+        ("app/Sources/FreefallCore/Protocol.swift", r"public struct LiveActivity[^{]*\{([^}]+)\}"),
+    ):
+        body = re.search(pat, (ROOT / rel).read_text(encoding="utf-8"), re.S)
+        assert body is not None, f"LiveActivity struct not found in {rel}"
+        for field in spec_la_fields:
+            assert re.search(rf"\b{field}\b", body.group(1)), f"{rel}: LiveActivity missing field {field}"
+
+    # Static wire error-code scan across Swift and Rust sources (blocks uncataloged codes like screen_unavailable)
+    for swift_root in ("app/Sources/FreefallCore", "app/Sources/FreefallClient"):
+        for p in sorted((ROOT / swift_root).rglob("*.swift")):
+            for m in SWIFT_WIRE_ERR_RE.finditer(p.read_text(encoding="utf-8")):
+                code = m.group(1)
+                assert code in seen_codes, f"{p.relative_to(ROOT)}: uncataloged Swift wire error code {code!r}"
+
+    for rust_root in ("clients/core/src", "clients/windows/src"):
+        for p in sorted((ROOT / rust_root).rglob("*.rs")):
+            text = p.read_text(encoding="utf-8")
+            # Strip unit test blocks so test-only fixture labels do not trigger false positives
+            prod_text = text.split("#[cfg(test)]", 1)[0]
+            for m in RUST_WIRE_ERR_RE.finditer(prod_text):
+                code = m.group(1)
+                assert code in seen_codes, f"{p.relative_to(ROOT)}: uncataloged Rust wire error code {code!r}"
+
+    # Verify known_unregistered_client_errors entries still exist (bidirectional burn-down)
+    for item in allowlist["known_unregistered_client_errors"]:
+        target_text = (ROOT / item["file"]).read_text(encoding="utf-8")
+        assert item["token"] in target_text, (
+            f"stale known_unregistered_client_errors entry {item['token']!r} in {item['file']}; remove it!"
+        )
 
     probe_ids: set[str] = set()
     for probe in data["rust_client_probes"]:
@@ -317,6 +579,154 @@ def test_error_codes_catalog_matches_seed_trace_protocol_and_zero_delivery_rules
         asyncio.run(sink.execute(cmd, frame))
         assert step.error == case["expect_code"], cid
         assert step.not_executed is case["expect_not_executed"], cid
+
+
+def test_platform_forks_allowlist_blocks_new_platform_branches():
+    allowlist = _load_json("platform_forks_allowlist.json")
+    pattern = re.compile(allowlist["pattern"])
+    ceilings: dict[str, int] = allowlist["file_max_counts"]
+
+    actual: dict[str, int] = {}
+    for root_rel in allowlist["scanned_roots"]:
+        for p in sorted((ROOT / root_rel).rglob("*.py")):
+            rel = p.relative_to(ROOT).as_posix()
+            n = sum(1 for line in p.read_text(encoding="utf-8").splitlines() if pattern.search(line))
+            if n > 0:
+                actual[rel] = n
+
+    violations: list[str] = []
+    for rel, count in sorted(actual.items()):
+        limit = ceilings.get(rel, 0)
+        if count > limit:
+            violations.append(
+                f"{rel}: {count} platform-branch site(s) exceed allowlist ceiling {limit}. "
+                "Branch on capabilities instead of platform, or justify in platform_forks_allowlist.json."
+            )
+    assert not violations, "\n".join(violations)
+
+
+def _evaluate_python_plan_case(case: dict, mapping: Mapping) -> str | None:
+    held = HeldState()
+    all_events = []
+    if "type_text" in case:
+        all_events.extend(plan_events(Command("type", {"text": case["type_text"]}, raw=""), mapping, held))
+    else:
+        for raw in case["lines"]:
+            cmd = parse_line(raw)
+            if not isinstance(cmd, Command):
+                return f"failed to parse {raw!r}: {cmd!r}"
+            all_events.extend(plan_events(cmd, mapping, held))
+
+    if "expect_type_chunks" in case:
+        actual_chunks = [e.text for e in all_events if e.kind == "unicode"]
+        if actual_chunks != case["expect_type_chunks"]:
+            return f"expected chunks {case['expect_type_chunks']!r}, got {actual_chunks!r}"
+        return None
+
+    if "expect_drag" in case:
+        exp = case["expect_drag"]
+        if len(all_events) < 4:
+            return f"too few drag events: {len(all_events)}"
+        if all_events[0].kind != "mouse_move" or [all_events[0].x, all_events[0].y] != exp["start"]:
+            return f"drag start mismatch: {all_events[0]}"
+        if all_events[1].kind != "mouse_down":
+            return f"expected mouse_down at index 1, got {all_events[1]}"
+        if all_events[2].kind != "sleep" or all_events[2].ms != exp["settle_ms"]:
+            return f"expected settle sleep {exp['settle_ms']} ms, got {all_events[2]}"
+        if all_events[-1].kind != "mouse_up" or [all_events[-1].x, all_events[-1].y] != exp["end"]:
+            return f"drag end mismatch: {all_events[-1]}"
+        mid = all_events[3:-1]
+        moves = [e for e in mid if e.kind in ("mouse_drag", "mouse_move")]
+        sleeps = [e for e in mid if e.kind == "sleep"]
+        if len(moves) != exp["move_steps"] or len(sleeps) != exp["move_steps"]:
+            return f"expected {exp['move_steps']} steps, got {len(moves)} moves / {len(sleeps)} sleeps"
+        bad_sleep = [s.ms for s in sleeps if s.ms != exp["step_ms"]]
+        if bad_sleep:
+            return f"expected step_ms={exp['step_ms']}, got {bad_sleep}"
+        return None
+
+    exp_evs = case["expect_events"]
+    if len(all_events) != len(exp_evs):
+        return f"expected {len(exp_evs)} events, got {len(all_events)}: {all_events}"
+    for actual, exp in zip(all_events, exp_evs, strict=True):
+        if actual.kind != exp["kind"]:
+            return f"expected kind {exp['kind']}, got {actual.kind}"
+        for attr in ("x", "y", "button", "key", "dx", "dy", "ms", "text"):
+            if attr in exp and getattr(actual, attr) != exp[attr]:
+                return f"expected {attr}={exp[attr]!r}, got {getattr(actual, attr)!r}"
+    return None
+
+
+def test_python_plan_cases_match_contract_with_bidirectional_pending():
+    data = _load_json("plan_cases.json")
+    pending = _load_json("pending_python.json")
+    m = data["mapping"]
+    mapping = Mapping(m["shot_w"], m["shot_h"], m["display_x"], m["display_y"], m["display_w"], m["display_h"])
+    tracker = PendingTracker(pending, {"plan_cases"}, "pending_python.json")
+
+    for case in data["cases"]:
+        tracker.record("plan_cases", case["id"], _evaluate_python_plan_case(case, mapping))
+    tracker.assert_clean()
+
+
+def test_client_state_cases_validate_real_wire_shapes_and_terminal_gate(monkeypatch):
+    import brain_host
+
+    data = _load_json("client_state_cases.json")
+    pending = _load_json("pending_python.json")
+    tracker = PendingTracker(pending, {"client_state_cases"}, "pending_python.json")
+
+    for case in data["cases"]:
+        state = case["client_state"]
+        errs = list(CLIENT_STATE_VALIDATOR.iter_errors(state))
+        assert not errs, f"{case['id']}: client_state violates freefall-protocol.v1.json: {errs}"
+
+        with monkeypatch.context() as m:
+            brain_host.as_brain_host(m, case["platform"])
+            fake_session = SimpleNamespace(
+                platform=case["platform"],
+                state=state,
+                cfg=Config(),
+                confirmations=True,
+                held=set(),
+                typed_line="",
+            )
+            gate = WireGate(fake_session, None, direct=False)
+            actual = gate._in_terminal_context()
+        mismatch = (
+            None
+            if actual is case["expect_terminal_context"]
+            else f"WireGate._in_terminal_context() expected {case['expect_terminal_context']}, got {actual}"
+        )
+        tracker.record("client_state_cases", case["id"], mismatch)
+    tracker.assert_clean()
+
+
+def test_readme_canonical_naming_and_default_mode_guard():
+    pending = _load_json("pending_python.json")
+    tracker = PendingTracker(pending, {"readme_guard"}, "pending_python.json")
+
+    en = (ROOT / "README.md").read_text(encoding="utf-8")
+    zh = (ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
+    combined = en + "\n" + zh
+
+    legacy_hits = [ln.strip() for ln in combined.splitlines() if BANNED_LEGACY_NAME in ln.lower()]
+    tracker.record(
+        "readme_guard",
+        "README-01/no-banned-legacy-product-identity",
+        f"found {len(legacy_hits)} banned legacy name line(s) in README" if legacy_hits else None,
+    )
+
+    assert SPEC.get("x-default-mode") == "drive"
+    bad_mode = (
+        "defaults to silent **Background**" in en or "defaults to silent Background" in en or "默认后台静默执行" in zh
+    )
+    tracker.record(
+        "readme_guard",
+        "README-02/default-mode-matches-drive-spec",
+        "README claims default silent Background mode, contradicting x-default-mode='drive'" if bad_mode else None,
+    )
+    tracker.assert_clean()
 
 
 def _evaluate_python_keys_case(case: dict) -> str | None:
@@ -374,12 +784,7 @@ def test_python_act_keys_and_commands_match_keys_cases_with_bidirectional_pendin
             for case in data["cases"]:
                 tracker.record(suite_name, case["id"], _evaluate_python_keys_case(case))
 
-    unknown = tracker.unknown_keys()
-    assert not unknown, f"pending_python.json references unknown fixture cases: {unknown}"
-    assert not tracker.stale_pending, "stale pending_python.json entries:\n" + "\n".join(tracker.stale_pending)
-    assert not tracker.unlisted_divergences, "unlisted Python contract divergences:\n" + "\n".join(
-        tracker.unlisted_divergences
-    )
+    tracker.assert_clean()
 
 
 def test_pending_files_have_strict_referential_integrity():
@@ -391,11 +796,43 @@ def test_pending_files_have_strict_referential_integrity():
         "keys_cases_darwin": keys_ids,
         "keys_cases_win32": keys_ids,
         "error_codes": {c["id"] for c in _load_json("error_codes.json")["rust_client_probes"]},
+        "plan_cases": {c["id"] for c in _load_json("plan_cases.json")["cases"]},
+        "ax_guard_cases": {c["id"] for c in _load_json("ax_guard_cases.json")["cases"]},
+        "client_state_cases": {c["id"] for c in _load_json("client_state_cases.json")["cases"]},
+        "budget_params": {
+            "BUDGET-01/default-checkpoint-tokens-disabled",
+            "BUDGET-02/default-checkpoint-seconds-disabled",
+        },
+        "readme_guard": {
+            "README-01/no-banned-legacy-product-identity",
+            "README-02/default-mode-matches-drive-spec",
+        },
     }
     allowed_by_file = {
-        "pending_python.json": {"keys_cases_darwin", "keys_cases_win32"},
-        "pending_swift.json": {"gate1_cases", "arbiter_cases", "keys_cases"},
-        "pending_rust.json": {"gate1_cases", "arbiter_cases", "keys_cases", "error_codes"},
+        "pending_python.json": {
+            "keys_cases_darwin",
+            "keys_cases_win32",
+            "plan_cases",
+            "client_state_cases",
+            "budget_params",
+            "readme_guard",
+        },
+        "pending_swift.json": {
+            "gate1_cases",
+            "arbiter_cases",
+            "keys_cases",
+            "plan_cases",
+            "ax_guard_cases",
+            "error_codes",
+        },
+        "pending_rust.json": {
+            "gate1_cases",
+            "arbiter_cases",
+            "keys_cases",
+            "error_codes",
+            "plan_cases",
+            "ax_guard_cases",
+        },
     }
 
     for filename, allowed_suites in allowed_by_file.items():

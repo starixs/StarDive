@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "description": "Real wire-shape client.state payloads serialized by macOS and Windows clients, validated against freefall-protocol.v1.json and evaluated by Python WireGate/is_terminal_context.",
+  "cases": [
+    {
+      "id": "STATE-01/macos-terminal-app-detected",
+      "rule": "R-STATE-02",
+      "platform": "macos",
+      "client_state": {
+        "held": [],
+        "frontmost_app": "Terminal",
+        "frontmost_bundle": "com.apple.Terminal",
+        "ax_focus": { "role": "AXTextArea", "title": "zsh" }
+      },
+      "expect_terminal_context": true
+    },
+    {
+      "id": "STATE-02/macos-safari-not-terminal",
+      "rule": "R-STATE-02",
+      "platform": "macos",
+      "client_state": {
+        "held": [],
+        "frontmost_app": "Safari",
+        "frontmost_bundle": "com.apple.Safari",
+        "ax_focus": { "role": "AXTextField", "title": "Address" }
+      },
+      "expect_terminal_context": false
+    },
+    {
+      "id": "STATE-03/windows-real-wire-powershell-detected",
+      "rule": "R-STATE-02",
+      "platform": "windows",
+      "client_state": {
+        "held": [],
+        "frontmost_app": null,
+        "frontmost_bundle": "powershell.exe",
+        "ax_focus": { "role": "Document", "title": "Windows PowerShell" }
+      },
+      "expect_terminal_context": true
+    },
+    {
+      "id": "STATE-04/windows-real-wire-wt-uwp-aumid-detected",
+      "rule": "R-STATE-02",
+      "platform": "windows",
+      "client_state": {
+        "held": [],
+        "frontmost_app": null,
+        "frontmost_bundle": "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+        "ax_focus": { "role": "Document", "title": "PowerShell" }
+      },
+      "expect_terminal_context": true
+    },
+    {
+      "id": "STATE-05/windows-real-wire-run-dialog-via-ax-focus-context",
+      "rule": "R-STATE-03",
+      "platform": "windows",
+      "client_state": {
+        "held": [],
+        "frontmost_app": null,
+        "frontmost_bundle": "explorer.exe",
+        "ax_focus": { "role": "Edit", "title": "打开(O):", "context": "运行" }
+      },
+      "expect_terminal_context": true
+    },
+    {
+      "id": "STATE-06/windows-real-wire-notepad-not-terminal",
+      "rule": "R-STATE-02",
+      "platform": "windows",
+      "client_state": {
+        "held": [],
+        "frontmost_app": null,
+        "frontmost_bundle": "notepad.exe",
+        "ax_focus": { "role": "Edit", "title": "文本编辑器" }
+      },
+      "expect_terminal_context": false
+    }
+  ]
+}

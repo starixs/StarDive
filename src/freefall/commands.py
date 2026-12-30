@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§3.1-§3.2 R-CMD) & protocol/client-contract/keys_cases.json,platform_params.json — run `make test-contract`
 """Line-command grammar, incremental parser and validation.
 
 One command per line; a line is executed as soon as its newline arrives.

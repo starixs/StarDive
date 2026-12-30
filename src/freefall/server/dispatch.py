@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§2,§4.1) & protocol/client-contract/error_codes.json,client_state_cases.json,platform_forks_allowlist.json — run `make test-contract`
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
 import asyncio

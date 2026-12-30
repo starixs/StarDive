@@ -24,8 +24,8 @@
   "x-modes": ["drive", "background"],
   "x-default-mode": "drive",
   "x-capabilities": ["ax.query", "ax.controls", "ax.controls.confirm", "ax.directory", "ax.directory.local", "ax.directory.window", "frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid", "live", "voice.out", "draw", "draw.visible", "ink.norm1000", "seed.direct", "seed.jev", "input.open_app", "input.local_confirm", "audio.fallback_id", "ui.surface.v1", "ui.pinned.v1"],
-  "x-client-errors": ["stale_target", "stale_context", "readonly_mode", "local_ax_guard_cancelled", "local_ax_guard_timeout", "local_ax_guard_confirm", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
-  "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "noop", "overlay"],
+  "x-client-errors": ["stale_target", "stale_context", "readonly_mode", "read_only_display", "mode_unavailable", "local_ax_guard_confirm", "local_ax_guard_cancelled", "local_ax_guard_timeout", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_app", "off_target_element", "target_not_front", "target_changed", "opened_app_not_at_target", "element_disabled", "ax_focus_failed", "focus_unverified", "selection_unverified", "replacement_unverified", "insertion_unverified", "press_unverified", "effect_unknown", "post_permission_denied", "event_creation_failed", "bad_command", "background_focus", "open_not_found", "open_needs_location", "open_invalid_url", "open_scheme_refused", "open_failed", "open_timeout", "ambiguous_app", "unsupported_app", "copy_failed", "user_modifier_held", "screen_unavailable", "open_unavailable", "strategy_frame_advanced", "draw_limit", "draw_secure_field", "draw_paused"],
+  "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-read", "ax-select-all", "ax-value", "ax-confirm", "clipboard", "pid-events", "hid-events", "none", "noop", "overlay", "workspace"],
   "x-draw": {
     "description": "Drawing on the user's screen: shapes, ink and the written answer card, sent as ordinary computer.commands lines (acknowledged with observed.via overlay, never posting input) in both drive and background modes. The brain sends the lines below only to clients whose session.create capabilities include draw; without it only point and the four v1 lines (circle X Y R, arrow X1 Y1 X2 Y2, highlight X Y W H, clear) go out. draw.visible: the client lets its drawing layer into the frames it sends, so the model sees its own marks. Coordinates are frame pixels; #N is an element of the named table (WireCommand.element) and the drawing follows that element. The macOS client implements all of it.",
     "lines": [
@@ -333,7 +333,7 @@
       "properties": {
         "held": {"type": "array", "items": {"type": "string"}},
         "frontmost_app": {"type": ["string", "null"]},
-        "frontmost_bundle": {"type": ["string", "null"], "maxLength": 255, "description": "The macOS bundle id of the app frontmost_app names on the shared display, and only while key lines go to that app (in Background mode keys go to the app last acted on, which may be behind). The safety gate lets Return in a text area run without asking only in a short list of document and editor apps it names. Absent: unknown."},
+        "frontmost_bundle": {"type": ["string", "null"], "maxLength": 255, "description": "Identifier of the active app on the shared display while key lines route to that app (macOS bundle ID on macOS; executable name or UWP AUMID on Windows). Absent when unknown or on an unshared display."},
         "pointer": {"type": ["object", "null"], "required": ["x", "y"], "additionalProperties": false,
                     "properties": {"x": {"type": "number"}, "y": {"type": "number"}}},
         "ax_focus": {"type": ["object", "null"], "required": ["role", "title"], "additionalProperties": false,
@@ -505,7 +505,7 @@
         "elapsed_credit_ms": {"type": "number", "minimum": 0, "description": "Elapsed milliseconds already credited since frame capture toward a wait command."},
         "readonly_mode": {"type": "boolean", "description": "True when the command originates from a read-only turn; clients must refuse mutating desktop input."},
         "sensitive_intent": {"type": "boolean", "description": "True when the active user instruction involves spending/payment or deletion; clients may require manual confirmation for icon-only or generic targets."},
-        "confirm_handoff": {"type": "boolean", "description": "True when the live orchestrator supports Codex-style pause-and-ask confirmation (voice or click) so clients may return local_ax_guard_confirm with a single-use confirm_token instead of blocking computer.commands on a short modal timer. Windows input.local_confirm requires a mutually verified screen Drive session. A zero-posted refusal opens confirm.request for up to 30 seconds. A final microphone transcript only proposes an answer. The client must approve via confirm.reply before the exact command can be resubmitted."},
+        "confirm_handoff": {"type": "boolean", "description": "True when the live orchestrator supports verbal pause-and-ask confirmation through Corner Answer and Agent Island so clients return local_ax_guard_confirm with observed.posted='0' and a single-use confirm_token. There is no interactive confirmation card, no click approve/reject buttons, and no countdown. Once the user approves verbally, the brain resubmits the exact command with confirm_token."},
         "confirm_token": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Single-use client-issued confirmation token proving the user explicitly approved this exact paused high-risk command (via voice or click). Clients verify and consume it once alongside process/surface/AX TOCTOU checks."},
         "mode": {"enum": ["drive", "background"]},
         "target": {"type": "object", "required": ["x", "y"], "additionalProperties": false,
@@ -518,7 +518,7 @@
                         "type": "object", "required": ["table", "n"], "additionalProperties": false,
                         "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
         "after_click": {"description": "Background type only, following a click whose observed.text_target was bound. Require the same focused text element retained by the client for this command id. Refuse if unavailable. Never fall back to keystrokes.", "type": "string"},
-        "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard. Windows crops its retained shared frame locally and ignores supplied image bytes.",
+        "image": {"description": "Only with a `copy X Y W H` line: that region of frame `frame_seq`, cut by the brain, for the client to put on the clipboard. Both macOS and Windows write supplied image bytes directly to the OS clipboard and fall back to cropping a retained local frame only when `image` is omitted.",
                   "type": "object", "required": ["png"], "additionalProperties": false,
                   "properties": {"png": {"type": "string", "description": "base64 PNG"}, "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}}}
       },
@@ -699,7 +699,8 @@
       "type": "object", "required": ["who", "active"], "additionalProperties": false,
       "properties": {"who": {"enum": ["user", "agent"]}, "active": {"type": "boolean"}, "interrupted": {"type": "boolean"},
         "manual_input": {"type": "boolean", "description": "Ordered acknowledgement of an explicit text or insert request on a Seed-Realtime session. Does not resume old voice output or approve an action."},
-        "cancel_actions": {"type": "boolean", "description": "True cancels desktop input. With interrupted=true, explicitly false flushes only playback while an accepted batch waits for speech classification. Omission keeps the full interrupt."}},
+        "cancel_actions": {"type": "boolean", "description": "True cancels desktop input. With interrupted=true, explicitly false flushes only playback while an accepted batch waits for speech classification. Omission keeps the full interrupt."},
+        "epoch": {"type": "integer", "minimum": 0, "description": "Optional monotonic arbitration epoch advanced by the brain on interruption or turn boundary."}},
       "examples": [{"who": "agent", "active": false, "interrupted": true}, {"who": "agent", "active": false, "interrupted": true, "cancel_actions": false}, {"who": "agent", "active": true, "cancel_actions": true}, {"who": "user", "active": false, "manual_input": true}]
     },
     "AXQuery": {

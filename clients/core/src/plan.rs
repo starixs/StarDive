@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§3.3 R-PLAN) & protocol/client-contract/plan_cases.json,platform_params.json — keep Windows/macOS symmetric (`make test-contract`)
 //! Frame pixels to global points, and a parsed line to the OS-neutral events
 //! an input backend posts. Dry-run reports these as `observed.planned`.
 

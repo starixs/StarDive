@@ -1,0 +1,400 @@
+{
+  "schema": 1,
+  "description": "Bidirectional macOS <-> Windows product, UX, safety, and security capability matrix (Scheme A). Neither macOS nor Windows may unilaterally ship or drop a user-facing or security capability without aligning both platforms or registering a tracked pending gap here.",
+  "capabilities": [
+    {
+      "id": "CAP-PROTO-01",
+      "area": "protocol",
+      "rule": "R-RCPT-01",
+      "summary": "Single terminal receipt (computer.command.results XOR computer.input.nack) with canonical error codes and zero-delivery observed.via='none'.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallClient/Executor.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/session.rs", "clients/windows/src/win/input.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
+      "id": "CAP-PROTO-02",
+      "area": "protocol",
+      "rule": "R-SESS-01",
+      "summary": "Strict single-screen-only isolation (max 1 display, drive/background only, unshared display pointer/frontmost/AX isolation and target.display validation).",
+      "macos": {
+        "status": "pending",
+        "code": ["app/Sources/FreefallCore/Protocol.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ProtocolSpecTests.swift", "app/Tests/FreefallClientTests/ClientContractClientTests.swift"],
+        "reason": "Caught by ERR-PROBE-03 Swift ClientSession probe: ClientSession.swift checks cmd.target.display only in directPixels mode, skipping target.display validation on non-direct Drive clicks.",
+        "tracking": "phase2-align-macos-target-display"
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/session.rs", "clients/windows/src/win/monitor.rs"],
+        "tests": ["clients/core/tests/single_screen_only.rs", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
+      "id": "CAP-PROTO-03",
+      "area": "protocol",
+      "rule": "R-SESS-13",
+      "summary": "Unified persistent WebSocket session across text and Live voice, with seed.direct gated by provider!=raixis || qwen_realtime and explicit opt-in seed.jev.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallAppTests/QwenDirectEntryTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/session_host.rs"],
+        "tests": ["tests/test_brain_contract_deplatform.py"]
+      }
+    },
+    {
+      "id": "CAP-PRIM-01",
+      "area": "primitives",
+      "rule": "R-PLAN-03",
+      "summary": "Adaptive 2-point drag and multi-point polyline drag with consistent cross-platform step/timing semantics and Gate 3/Gate 4 waypoint protection.",
+      "macos": {
+        "status": "pending",
+        "code": ["app/Sources/FreefallCore/EventPlan.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"],
+        "reason": "PR #886 background polyline step is 6 ms instead of 8 ms, Gate 3 ROI and Gate 4 confirm_token ignore intermediate waypoints, and _release_held_keys clears confirm_token on turn end.",
+        "tracking": "phase2-fix-primitives-886"
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/core/src/plan.rs", "clients/windows/src/background.rs", "clients/windows/src/win/input.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"],
+        "reason": "PR #886 Windows Background drops intermediate MouseMove events, plan.rs lacks background drag timing and uses physical pixels vs logical points for dist/24, and WinInput::drive reports at at drag start instead of mouse_up.",
+        "tracking": "phase2-fix-primitives-886"
+      }
+    },
+    {
+      "id": "CAP-PRIM-02",
+      "area": "primitives",
+      "rule": "R-PLAN-10",
+      "summary": "Idempotent hold_key/release_key modifiers in Drive and Background with canonical error handling and confirm_token preservation.",
+      "macos": {
+        "status": "pending",
+        "code": ["app/Sources/FreefallCore/EventPlan.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"],
+        "reason": "PR #886 brain turn-end _release_held_keys dispatches release <key>, wiping pending Gate 4 confirm_token before user verbal approval.",
+        "tracking": "phase2-fix-primitives-886"
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/core/src/plan.rs", "clients/windows/src/background.rs", "clients/windows/src/keys.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"],
+        "reason": "PR #886 Windows Background rejects hold/release with bad_command (killing tasks), plan.rs hold/release is non-idempotent, and hold_key fn returns non-canonical 'unsupported Windows key: fn'.",
+        "tracking": "phase2-fix-primitives-886"
+      }
+    },
+    {
+      "id": "CAP-PRIM-03",
+      "area": "primitives",
+      "rule": "R-CMD-09",
+      "summary": "Parse-time canonical key alias normalization (delete=Backspace, forwarddelete=Del) and unknown-key rejection.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/Commands.swift", "app/Sources/FreefallCore/Keys.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/core/src/lines.rs", "clients/windows/src/keys.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"],
+        "reason": "12 parse-time key alias and unknown-key cases (KEY-14..25 in pending_rust.json) remain deferred to dispatch-time lookup in clients/windows/src/keys.rs.",
+        "tracking": "phase2-burndown-pending-rust-keys"
+      }
+    },
+    {
+      "id": "CAP-SAFE-01",
+      "area": "safety",
+      "rule": "R-G1-01",
+      "summary": "Five-gate FinalReviewGate temporal/epoch/takeover-cooldown fence and InputArbiter double-Esc kill switch.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/FinalReviewGate.swift", "app/Sources/FreefallCore/Safety.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/final_gate.rs", "clients/core/src/safety.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
+      "id": "CAP-SAFE-02",
+      "area": "safety",
+      "rule": "R-G4-05",
+      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, and risky top-level window title promotion.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/LocalAXGuard.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/core/src/ax_guard.rs", "clients/windows/src/win/ax_guard.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"],
+        "reason": "PR #899 landed macOS-only AX help/identifier matching, child icon-button label recovery, and high-risk top-level window title promotion; Windows AxTargetSnapshot and UIA probe still lack AutomationId, child text recovery, and window-title promotion.",
+        "tracking": "phase2-align-security-899-windows"
+      }
+    },
+    {
+      "id": "CAP-SAFE-03",
+      "area": "safety",
+      "rule": "R-G4-07",
+      "summary": "Terminal command hard confirmation (including Run dialogs) via real wire client.state, and uniform text-input plain Backspace exemption.",
+      "macos": {
+        "status": "pending",
+        "code": ["src/freefall/safety/gate.py", "src/freefall/server/dispatch.py", "app/Sources/FreefallClient/LocalAXGuard.swift"],
+        "tests": ["tests/test_client_contract.py", "tests/test_terminal_and_delete_approval.py"],
+        "reason": "PR #894 WireGate._in_terminal_context passes wire ax_focus.context instead of dialog, breaking Run-dialog detection on both OSes.",
+        "tracking": "phase2-fix-safety-894"
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["src/freefall/safety/gate.py", "src/freefall/server/dispatch.py", "clients/core/src/ax_guard.rs", "clients/core/src/privacy.rs"],
+        "tests": ["tests/test_client_contract.py", "clients/core/tests/client_contract.rs"],
+        "reason": "PR #894 terminal hard confirmation misses Windows .exe/UWP AUMID in frontmost_bundle (frontmost_app is None on Windows) and ax_focus.context; Windows ax_guard.rs also keeps match_sensitive_delete_key on plain Backspace contradicting R-G4-07.",
+        "tracking": "phase2-fix-safety-894"
+      }
+    },
+    {
+      "id": "CAP-SAFE-04",
+      "area": "safety",
+      "rule": "R-ERR-05",
+      "summary": "Fact-only foreground Drive pixel clicks (never client-refusing disabled controls or multi-window open ambiguity).",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/Executor.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/session.rs", "clients/windows/src/win/input.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
+      "id": "CAP-SEC-01",
+      "area": "security",
+      "rule": "R-HOLD-08",
+      "summary": "Capture-time 0 ms password-field frame hold (2.0 s wire debounce) plus multi-window visible background password-field masking (up to 6 visible PIDs).",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/SecureFieldMask.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/windows/src/win/review.rs"],
+        "tests": ["clients/core/tests/session_fake.rs"],
+        "reason": "PR #899 upgraded macOS SecureFieldMask to scan up to 6 visible PIDs with cached retention; Windows CaptureSecureMask still scans only 1 active PID and drops masks on focus switch.",
+        "tracking": "phase2-align-security-899-windows"
+      }
+    },
+    {
+      "id": "CAP-SEC-02",
+      "area": "security",
+      "rule": "R-SEC-02",
+      "summary": "Tamper-evident integrity sealing (Keychain HMAC / DPAPI-HMAC) for persisted custom API/brain endpoints.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/EndpointIntegrity.swift", "app/Sources/FreefallClient/KeychainWrite.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/EndpointIntegrityAndDisclosureTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/windows-app/ui/app.js", "clients/windows-app/src-tauri/src/session_host.rs"],
+        "tests": ["clients/windows-app/tests/settings.cjs"],
+        "reason": "PR #899 added Keychain HMAC-SHA256 sealing for macOS persisted endpoints; Windows still persists custom providerBaseUrls in unsealed WebView2 localStorage.",
+        "tracking": "phase2-align-security-899-windows"
+      }
+    },
+    {
+      "id": "CAP-SEC-03",
+      "area": "security",
+      "rule": "R-SEC-03",
+      "summary": "Default-off external control channel with fail-closed per-process peer identity approval on both OSes.",
+      "macos": {
+        "status": "pending",
+        "code": ["src/freefall/server/__init__.py", "app/Sources/FreefallCore/BrainLaunch.swift"],
+        "tests": ["tests/test_control_and_secrets.py"],
+        "reason": "PR #901 made _peer_identity fail-open to os.getpid() when writer lacks get_extra_info, and BrainLaunch.swift allows inheriting FREEFALL_EXTERNAL_CONTROL in non-strict OSS profiles.",
+        "tracking": "phase2-fix-security-896-901"
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["src/freefall/server/__init__.py", "clients/windows-app/src-tauri/src/brain_manager.rs"],
+        "tests": ["tests/test_control_and_secrets.py"],
+        "reason": "PR #896 Hub.control skips per-process approval on Windows because _start_windows_control always passes non-None token, and (None, '') unresolved peers would be wildcard-cached.",
+        "tracking": "phase2-fix-security-896-901"
+      }
+    },
+    {
+      "id": "CAP-SEC-04",
+      "area": "security",
+      "rule": "R-SEC-04",
+      "summary": "Stdin secret delivery (FREEFALL_SECRETS_STDIN=1), exact-value redaction of in-memory secrets, and persistent Raixis token refresh writeback.",
+      "macos": {
+        "status": "pending",
+        "code": ["app/Sources/FreefallClient/BrainProcess.swift", "src/freefall/secrets_store.py", "src/freefall/redact.py", "src/freefall/raixis_auth.py"],
+        "tests": ["tests/test_control_and_secrets.py"],
+        "reason": "PR #896 broke redact.configured_secrets() for secrets moved out of os.environ, and macOS MemoryCredentialStore in stardive serve does not persist rotated Raixis refresh tokens back to Keychain.",
+        "tracking": "phase2-fix-security-896-901"
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/windows-app/src-tauri/src/brain_manager.rs", "src/freefall/secrets_store.py", "src/freefall/redact.py"],
+        "tests": ["tests/test_control_and_secrets.py"],
+        "reason": "PR #896 broke redact.configured_secrets() for secrets moved out of os.environ on both OSes, and stardive.cmd still passes FREEFALL_OWNER_TOKEN in env.",
+        "tracking": "phase2-fix-security-896-901"
+      }
+    },
+    {
+      "id": "CAP-SEC-05",
+      "area": "security",
+      "rule": "R-SEC-05",
+      "summary": "Boot-time Ed25519 signature and full-tree SHA-256 verification of hotfix overlays and official Raixis endpoint locking.",
+      "macos": {
+        "status": "implemented",
+        "code": ["scripts/brain_boot.py", "src/freefall/hotfix.py", "src/freefall/config.py"],
+        "tests": ["tests/test_hotfix.py"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["scripts/brain_boot.py", "src/freefall/hotfix.py", "clients/windows-app/src-tauri/src/brain_manager.rs"],
+        "tests": ["tests/test_hotfix.py"]
+      }
+    },
+    {
+      "id": "CAP-LIFE-01",
+      "area": "lifecycle",
+      "rule": "R-LIFE-01",
+      "summary": "Automatic stop/mute on OS sleep, display-off, or screen lock, rejecting late commands with canonical zero-delivery screen_unavailable.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallAppTests/EndpointAndSleepHardeningTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/windows-app/src-tauri/src/session_lock.rs", "clients/core/src/session.rs"],
+        "tests": ["clients/core/tests/session_fake.rs"],
+        "reason": "Windows Tauri session_lock.rs stops tasks on lock/suspend/display-off, but clients/core::Client lacks a symmetric screens_asleep gate emitting canonical screen_unavailable.",
+        "tracking": "phase2-align-security-899-windows"
+      }
+    },
+    {
+      "id": "CAP-BUDGET-01",
+      "area": "budget",
+      "rule": "R-PROD-04",
+      "summary": "Single configurable per-task token limit (default 0 unlimited; presets 0 / 1M / 2M / 5M; no hidden wall-clock or checkpoint inversion; deferred apply without killing idle Live).",
+      "macos": {
+        "status": "pending",
+        "code": ["src/freefall/config.py", "src/freefall/live/qwen_direct.py", "app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["tests/test_configurable_token_limit.py", "app/Tests/FreefallAppTests/TaskTokenLimitTests.swift"],
+        "reason": "PR #893 default soft checkpoints (1M tokens / 900s) invert Unlimited mode below 2M/5M and reintroduce 15-min pauses; AppState.canApplyTaskTokenLimitNow misses active continuous Live.",
+        "tracking": "phase2-fix-budget-893-820-884"
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["src/freefall/config.py", "clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js"],
+        "tests": ["tests/test_configurable_token_limit.py", "clients/windows-app/tests/settings.cjs"],
+        "reason": "PR #893 soft checkpoints invert Unlimited mode; PR #884 kills active Live listening via panel('stop'), unconditionally exports FREEFALL_LIVE_MAX_TOKENS=0 overriding config.toml, and can leave task-token-limit-busy stuck after crash.",
+        "tracking": "phase2-fix-budget-893-820-884"
+      }
+    },
+    {
+      "id": "CAP-UX-01",
+      "area": "ux",
+      "rule": "R-PROD-12",
+      "summary": "Verbal confirmation handoff through read-only Corner Answer and black Agent Island (zero approve/reject buttons, zero countdown).",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallApp/AgentIsland.swift", "app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["app/Tests/FreefallAppTests/CornerOutputTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/ui/island.js", "clients/windows-app/ui/app.js"],
+        "tests": ["clients/windows-app/tests/confirmation.cjs"]
+      }
+    },
+    {
+      "id": "CAP-UX-02",
+      "area": "ux",
+      "rule": "R-PROD-02",
+      "summary": "Terminal-only frontend error feedback (no client substring rewriting; non-terminal step errors stay silent on Island/Corner Answer and record in task history).",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallApp/IslandProgress.swift", "app/Sources/FreefallApp/IslandSession.swift"],
+        "tests": ["app/Tests/FreefallAppTests/StepFailureFeedbackTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js", "clients/windows-app/ui/island.js"],
+        "tests": ["tests/test_windows_parity_frontend_ux.py"],
+        "reason": "PR #884 retired failed_step in island.js, but session_host.rs and app.js still surface all BrainEvent::Error as Corner Answer problem cards, retain friendly_problem_with_code/classifyProblem substring matching, and omit failed steps from task-history.json.",
+        "tracking": "phase2-fix-windows-ux-884"
+      }
+    },
+    {
+      "id": "CAP-UX-03",
+      "area": "ux",
+      "rule": "R-PROD-14",
+      "summary": "Three decoupled stop controls (Mic Toggle LeftShift+Z keep_task, Stop Task LeftShift+X/red button, Double-Esc emergency kill) and 3-step onboarding Quick Guide.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallApp/AgentIsland.swift", "app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["app/Tests/FreefallAppTests/IslandSessionTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/ui/app.js", "clients/windows-app/ui/island.js"],
+        "tests": ["clients/windows-app/tests/settings.cjs", "clients/windows-app/tests/answer.cjs"]
+      }
+    },
+    {
+      "id": "CAP-UX-04",
+      "area": "ux",
+      "rule": "R-PROD-19",
+      "summary": "Draggable Agent Island with per-display persistence, center-top anchoring, live clamp, 8pt snap-back, double-click/menu reset, and symmetric Drive own-window safety.",
+      "macos": {
+        "status": "pending",
+        "code": ["app/Sources/FreefallApp/IslandPanel.swift", "app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallClient/Executor.swift"],
+        "tests": ["app/Tests/FreefallAppTests/IslandDragRepositionTests.swift"],
+        "reason": "PR #419 triggers Drive physical takeover on island drag (.mouseDrag missing from isOwnIslandInteraction) and silently swallows Drive clicks over a dragged island as ok:true instead of off_target_window.",
+        "tracking": "phase2-align-island-drag-419"
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/ui/island.js"],
+        "tests": ["clients/windows-app/tests/answer.cjs", "tests/test_windows_parity_frontend_ux.py"],
+        "reason": "Windows island drag stores raw top-left pixels keyed by work-area geometry rather than centerX+topInset by stable display ID, lacks live clamp/8pt snap-back, and leaves drag enabled during typing.",
+        "tracking": "phase2-align-island-drag-419"
+      }
+    },
+    {
+      "id": "CAP-UX-05",
+      "area": "ux",
+      "rule": "R-PROD-08",
+      "summary": "Single global per-user companion memory store (disabling pauses read/write without wiping; explicit clear button purges) and unified task history.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["tests/test_memory_protocol_convergence.py"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/session_host.rs", "src/freefall/server/windows_memory.py"],
+        "tests": ["tests/test_brain_contract_deplatform.py", "tests/test_memory_protocol_convergence.py"]
+      }
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "about": [
-    "Known divergences between Rust freefall-client-core on the post-#843/#844/#842 baseline and protocol/client-contract/ fixtures.",
+    "Known divergences between Rust freefall-client-core on baseline dcec4cbd and protocol/client-contract/ fixtures.",
     "Unlisted divergences fail immediately.",
     "Every listed (suite, id) MUST still diverge; once a fix lands and the case passes, client_contract.rs fails until the entry is removed."
   ],
@@ -77,6 +77,42 @@
       "id": "KEY-25/combo-unknown-key-rejected",
       "rule": "R-CMD-07",
       "reason": "clients/core/src/lines.rs accepts unknown key 'nope' in press combo until OS dispatch."
+    },
+    {
+      "suite": "plan_cases",
+      "id": "PLAN-07/drag-short-2pt-background-17ms-settle-8ms-step",
+      "rule": "R-PLAN-03",
+      "reason": "Pre-Phase-2 #886 drift: clients/core/src/plan.rs lacks background drag timing and always emits 50 ms settle / 12 ms step."
+    },
+    {
+      "suite": "plan_cases",
+      "id": "PLAN-08/drag-polyline-background-17ms-settle-8ms-step",
+      "rule": "R-PLAN-03",
+      "reason": "Pre-Phase-2 #886 drift: clients/core/src/plan.rs lacks background drag timing and always emits 50 ms settle."
+    },
+    {
+      "suite": "plan_cases",
+      "id": "PLAN-12/hold-and-release-are-idempotent",
+      "rule": "R-PLAN-10",
+      "reason": "Pre-Phase-2 #886 drift: stateless clients/core/src/plan.rs emits duplicate KeyDown/KeyUp events on repeated hold/release instead of tracking held state."
+    },
+    {
+      "suite": "ax_guard_cases",
+      "id": "AXG-07/help-tooltip-risk-requires-confirm",
+      "rule": "R-G4-05",
+      "reason": "Pre-Phase-2 #899 gap: Rust AxTargetSnapshot lacks dedicated help metadata field (Win UIA currently aliases HelpText into label only when empty)."
+    },
+    {
+      "suite": "ax_guard_cases",
+      "id": "AXG-08/identifier-automation-id-risk-requires-confirm",
+      "rule": "R-G4-05",
+      "reason": "Pre-Phase-2 #899 gap: Rust AxTargetSnapshot and Windows UIA probe do not inspect AutomationId / identifier."
+    },
+    {
+      "suite": "ax_guard_cases",
+      "id": "AXG-11/plain-backspace-not-a-client-gate4-risk-chord",
+      "rule": "R-G4-07",
+      "reason": "Pre-Phase-2 #894 gap: clients/core/src/ax_guard.rs match_sensitive_delete_key still flags plain Backspace/Delete under sensitive_intent."
     }
   ]
 }

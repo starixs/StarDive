@@ -10,12 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use freefall_client_core::ax_guard::{self, AxReadOutcome, AxTargetSnapshot, LocalRiskDecision};
 use freefall_client_core::fakes;
 use freefall_client_core::final_gate::{ActionReviewContext, FinalReviewGate, FinalReviewStats, FinalReviewVerdict};
 use freefall_client_core::lines::{self, Line};
-use freefall_client_core::plan;
-use freefall_client_core::protocol::{Envelope, Mode, ev};
-use freefall_client_core::safety::{Decision, EVENT_TAG, InputArbiter, PointerTolerance, UserEvent, UserEventKind};
+use freefall_client_core::plan::{self, Mapping, PlannedEvent};
+use freefall_client_core::protocol::{ClientState, Envelope, Mode, ev};
+use freefall_client_core::safety::{
+    Decision, EVENT_TAG, InputArbiter, KillSwitch, PointerTolerance, UserEvent, UserEventKind,
+};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use freefall_client_core::{Client, ClientConfig};
 use serde::Deserialize;
@@ -651,25 +654,377 @@ fn evaluate_rust_client_probe(probe: &RustClientProbe) -> Option<String> {
     None
 }
 
+#[derive(Deserialize)]
+struct PlanFile {
+    schema: u32,
+    description: String,
+    mapping: PlanMapping,
+    cases: Vec<PlanCase>,
+}
+
+#[derive(Deserialize)]
+struct PlanMapping {
+    shot_w: u32,
+    shot_h: u32,
+    display_x: f64,
+    display_y: f64,
+    display_w: f64,
+    display_h: f64,
+}
+
+#[derive(Deserialize)]
+struct PlanCase {
+    id: String,
+    #[allow(dead_code)]
+    rule: String,
+    mode: String,
+    utf16_chunk_only: Option<bool>,
+    lines: Option<Vec<String>>,
+    expect_events: Option<Vec<ExpectedPlanEvent>>,
+    expect_drag: Option<ExpectedDrag>,
+}
+
+#[derive(Deserialize)]
+struct ExpectedPlanEvent {
+    kind: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    button: Option<String>,
+    key: Option<String>,
+    dx: Option<i64>,
+    dy: Option<i64>,
+    ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ExpectedDrag {
+    settle_ms: u64,
+    move_steps: usize,
+    step_ms: u64,
+    start: [f64; 2],
+    end: [f64; 2],
+}
+
+#[derive(Deserialize)]
+struct AxGuardFile {
+    schema: u32,
+    description: String,
+    cases: Vec<AxGuardCase>,
+}
+
+#[derive(Deserialize)]
+struct AxGuardSnapshotFixture {
+    role: Option<String>,
+    title: Option<String>,
+    label: Option<String>,
+    value: Option<String>,
+    help: Option<String>,
+    identifier: Option<String>,
+    dialog: Option<String>,
+    default_button: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AxGuardCase {
+    id: String,
+    #[allow(dead_code)]
+    rule: String,
+    kind: String,
+    snapshot: Option<AxGuardSnapshotFixture>,
+    for_return_submit: Option<bool>,
+    keys: Option<Vec<String>>,
+    held: Option<Vec<String>>,
+    sensitive_intent: Option<bool>,
+    outcome: Option<String>,
+    expect_risk: Option<bool>,
+    expect_send_chord: Option<bool>,
+    expect_review: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ClientStateFile {
+    schema: u32,
+    cases: Vec<ClientStateCase>,
+}
+
+#[derive(Deserialize)]
+struct ClientStateCase {
+    id: String,
+    client_state: ClientState,
+}
+
+#[derive(Deserialize)]
+struct ParityMatrixFile {
+    schema: u32,
+    capabilities: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct BudgetParamsFile {
+    schema: u32,
+    token_budget: Value,
+}
+
+fn evaluate_plan_case(c: &PlanCase, map: &Mapping) -> Option<String> {
+    if c.utf16_chunk_only == Some(true) {
+        // Rust core passes unchunked Unicode to WindowsBackend pace_typing (tested separately).
+        return None;
+    }
+    let Some(raw_lines) = c.lines.as_ref() else {
+        return Some("missing lines".into());
+    };
+    let mut events = Vec::new();
+    for raw in raw_lines {
+        let parsed = match lines::parse(raw) {
+            Ok(line) => line,
+            Err(err) => return Some(format!("lines::parse({raw:?}) failed: {err}")),
+        };
+        match plan::plan(&parsed, map) {
+            Ok(evs) => events.extend(evs),
+            Err(e) => return Some(format!("plan::plan({raw:?}) failed: {e}")),
+        }
+    }
+    let _ = &c.mode;
+
+    if let Some(exp) = &c.expect_drag {
+        if events.len() < 4 {
+            return Some(format!("too few drag events: {}", events.len()));
+        }
+        match events[0] {
+            PlannedEvent::MouseMove { x, y } if (x - exp.start[0]).abs() < 1e-6 && (y - exp.start[1]).abs() < 1e-6 => {}
+            ref other => return Some(format!("drag start mismatch: {other:?}")),
+        }
+        if !matches!(events[1], PlannedEvent::MouseDown { .. }) {
+            return Some(format!("expected MouseDown at 1, got {:?}", events[1]));
+        }
+        if !matches!(events[2], PlannedEvent::Sleep { ms } if ms == exp.settle_ms) {
+            return Some(format!("expected settle_ms={}, got {:?}", exp.settle_ms, events[2]));
+        }
+        if !matches!(events.last(), Some(PlannedEvent::MouseUp { .. })) {
+            return Some(format!("expected MouseUp at end, got {:?}", events.last()));
+        }
+        let mid = &events[3..events.len() - 1];
+        let mut moves = Vec::new();
+        let mut sleeps = Vec::new();
+        for ev in mid {
+            match ev {
+                PlannedEvent::MouseMove { x, y } => moves.push((*x, *y)),
+                PlannedEvent::Sleep { ms } => sleeps.push(*ms),
+                _ => {}
+            }
+        }
+        if moves.len() != exp.move_steps || sleeps.len() != exp.move_steps {
+            return Some(format!(
+                "expected {} drag steps, got {} moves / {} sleeps",
+                exp.move_steps,
+                moves.len(),
+                sleeps.len()
+            ));
+        }
+        if let Some(&(ex, ey)) = moves.last()
+            && ((ex - exp.end[0]).abs() > 1e-6 || (ey - exp.end[1]).abs() > 1e-6)
+        {
+            return Some(format!("drag end mismatch: expected {:?}, got ({ex}, {ey})", exp.end));
+        }
+        let bad: Vec<u64> = sleeps.into_iter().filter(|&ms| ms != exp.step_ms).collect();
+        if !bad.is_empty() {
+            return Some(format!("expected step_ms={}, got {:?}", exp.step_ms, bad));
+        }
+        return None;
+    }
+
+    let Some(expected) = &c.expect_events else {
+        return Some("plan case missing expectation".into());
+    };
+    if events.len() != expected.len() {
+        return Some(format!(
+            "expected {} events, got {}: {:?}",
+            expected.len(),
+            events.len(),
+            events
+        ));
+    }
+    for (actual, exp) in events.iter().zip(expected.iter()) {
+        let (kind, x, y, btn, key, dx, dy, ms) = match actual {
+            PlannedEvent::MouseMove { x, y } => ("mouse_move", Some(*x), Some(*y), None, None, None, None, None),
+            PlannedEvent::MouseDown { button } => (
+                "mouse_down",
+                None,
+                None,
+                Some(format!("{button:?}").to_lowercase()),
+                None,
+                None,
+                None,
+                None,
+            ),
+            PlannedEvent::MouseUp { button } => (
+                "mouse_up",
+                None,
+                None,
+                Some(format!("{button:?}").to_lowercase()),
+                None,
+                None,
+                None,
+                None,
+            ),
+            PlannedEvent::Scroll { dx, dy } => ("scroll", None, None, None, None, Some(*dx), Some(*dy), None),
+            PlannedEvent::KeyDown { key } => ("key_down", None, None, None, Some(key.as_str()), None, None, None),
+            PlannedEvent::KeyUp { key } => ("key_up", None, None, None, Some(key.as_str()), None, None, None),
+            PlannedEvent::Unicode { .. } => ("unicode", None, None, None, None, None, None, None),
+            PlannedEvent::Sleep { ms } => ("sleep", None, None, None, None, None, None, Some(*ms)),
+        };
+        if kind != exp.kind {
+            return Some(format!("expected kind {}, got {kind}", exp.kind));
+        }
+        if let Some(ex) = exp.x
+            && x.is_none_or(|v| (v - ex).abs() > 1e-6)
+        {
+            return Some(format!("expected x={ex}, got {x:?}"));
+        }
+        if let Some(ey) = exp.y
+            && y.is_none_or(|v| (v - ey).abs() > 1e-6)
+        {
+            return Some(format!("expected y={ey}, got {y:?}"));
+        }
+        if let Some(eb) = &exp.button
+            && btn.as_deref() != Some(eb.as_str())
+        {
+            return Some(format!("expected button={eb}, got {btn:?}"));
+        }
+        if let Some(ek) = &exp.key
+            && key != Some(ek.as_str())
+        {
+            return Some(format!("expected key={ek}, got {key:?}"));
+        }
+        if let Some(edx) = exp.dx
+            && dx != Some(edx)
+        {
+            return Some(format!("expected dx={edx}, got {dx:?}"));
+        }
+        if let Some(edy) = exp.dy
+            && dy != Some(edy)
+        {
+            return Some(format!("expected dy={edy}, got {dy:?}"));
+        }
+        if let Some(ems) = exp.ms
+            && ms != Some(ems)
+        {
+            return Some(format!("expected ms={ems}, got {ms:?}"));
+        }
+    }
+    None
+}
+
+fn evaluate_ax_guard_case(c: &AxGuardCase) -> Option<String> {
+    match c.kind.as_str() {
+        "target" => {
+            let s = c.snapshot.as_ref()?;
+            // Notice: AxTargetSnapshot currently has no `help` or `identifier` fields —
+            // cases relying on them fail until Phase 2 ports #899 to Rust (tracked in pending_rust.json).
+            let _ = (&s.help, &s.identifier);
+            let snap = AxTargetSnapshot {
+                role: s.role.clone().unwrap_or_default(),
+                title: s.title.clone().unwrap_or_default(),
+                label: s.label.clone().unwrap_or_default(),
+                value: s.value.clone().unwrap_or_default(),
+                dialog: s.dialog.clone().unwrap_or_default(),
+                default_button: s.default_button.clone().unwrap_or_default(),
+            };
+            let matched = ax_guard::match_risk_keyword(&snap, c.for_return_submit.unwrap_or(false));
+            let actual = matched.is_some();
+            let expected = c.expect_risk.unwrap_or(false);
+            if actual != expected {
+                return Some(format!("expected risk={expected}, got {actual} (matched={matched:?})"));
+            }
+            None
+        }
+        "chord" => {
+            let keys = c.keys.clone().unwrap_or_default();
+            let held = c.held.clone().unwrap_or_default();
+            let sensitive = c.sensitive_intent.unwrap_or(false);
+            let line = Line::Press { keys: keys.clone() };
+            let matched = ax_guard::match_risk_key_chord(&keys, &held).or_else(|| {
+                if sensitive {
+                    ax_guard::match_sensitive_delete_key(&line, &held)
+                } else {
+                    None
+                }
+            });
+            let actual = matched.is_some();
+            let expected = c.expect_risk.unwrap_or(false);
+            if actual != expected {
+                return Some(format!(
+                    "expected chord risk={expected}, got {actual} (matched={matched:?})"
+                ));
+            }
+            None
+        }
+        "send_chord" => {
+            let keys = c.keys.clone().unwrap_or_default();
+            let held = c.held.clone().unwrap_or_default();
+            let actual = ax_guard::match_send_key_chord(&keys, &held).is_some();
+            let expected = c.expect_send_chord.unwrap_or(false);
+            if actual != expected {
+                return Some(format!("expected send_chord={expected}, got {actual}"));
+            }
+            None
+        }
+        "outcome" => {
+            let outcome = match c.outcome.as_deref() {
+                Some("timed_out") => AxReadOutcome::TimedOut,
+                _ => AxReadOutcome::Unavailable(-1),
+            };
+            let decision = ax_guard::evaluate_outcome(&outcome, true, false, c.sensitive_intent.unwrap_or(false));
+            let actual = !matches!(decision, LocalRiskDecision::Allow);
+            let expected = c.expect_review.unwrap_or(false);
+            if actual != expected {
+                return Some(format!("expected review={expected}, got decision={decision:?}"));
+            }
+            None
+        }
+        other => Some(format!("unknown ax_guard_cases kind {other}")),
+    }
+}
+
 #[test]
 fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
     let pending: PendingFile = load_contract_json("pending_rust.json");
     let gate1: Gate1File = load_contract_json("gate1_cases.json");
     let arbiter: ArbiterFile = load_contract_json("arbiter_cases.json");
     let keys: KeysFile = load_contract_json("keys_cases.json");
+    let plan_file: PlanFile = load_contract_json("plan_cases.json");
+    let ax_file: AxGuardFile = load_contract_json("ax_guard_cases.json");
+    let state_file: ClientStateFile = load_contract_json("client_state_cases.json");
+    let parity_matrix: ParityMatrixFile = load_contract_json("parity_matrix.json");
+    let budget_file: BudgetParamsFile = load_contract_json("budget_params.json");
     let error_codes: ErrorCodesFile = load_contract_json("error_codes.json");
     let params: PlatformParamsFile = load_contract_json("platform_params.json");
 
     assert_eq!(gate1.schema, 1);
     assert_eq!(arbiter.schema, 1);
     assert_eq!(keys.schema, 1);
+    assert_eq!(plan_file.schema, 1);
+    assert_eq!(ax_file.schema, 1);
+    assert_eq!(state_file.schema, 1);
+    assert_eq!(parity_matrix.schema, 1);
+    assert_eq!(budget_file.schema, 1);
     assert_eq!(error_codes.schema, 1);
     assert_eq!(params.schema, 1);
     assert!(!gate1.description.is_empty() && !arbiter.description.is_empty());
-    assert!(!keys.description.is_empty() && !error_codes.description.is_empty() && !params.description.is_empty());
+    assert!(!keys.description.is_empty() && !plan_file.description.is_empty() && !ax_file.description.is_empty());
+    assert!(!error_codes.description.is_empty() && !params.description.is_empty());
     assert!(gate1.cases.len() >= 12);
     assert!(arbiter.cases.len() >= 10);
     assert!(keys.cases.len() >= 20);
+    assert!(plan_file.cases.len() >= 12);
+    assert!(ax_file.cases.len() >= 10);
+    assert!(state_file.cases.len() >= 6);
+    assert!(parity_matrix.capabilities.len() >= 15);
+    assert_eq!(budget_file.token_budget["default_max_tokens"], 0);
+    for sc in &state_file.cases {
+        assert!(!sc.id.is_empty());
+        let _ = &sc.client_state;
+    }
 
     // Cross-check shared protocol constants against freefall_client_core public constants.
     assert_eq!(lines::MAX_TYPE_CHARS, params.shared_invariants.max_type_chars);
@@ -681,8 +1036,13 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
         FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
         params.shared_invariants.roi_patch_radius_px
     );
+    assert_eq!(ax_guard::QUERY_BUDGET_MS, 50);
+    assert_eq!(ax_guard::APPROVED_QUERY_BUDGET_MS, 200);
+    let mut ks = KillSwitch::new();
+    assert!(!ks.on_escape(0.0));
+    assert!(ks.on_escape(1.0));
 
-    // Cross-check error_codes.json against protocol/freefall-protocol.v1.json x-client-errors.
+    // Cross-check error_codes.json against protocol/freefall-protocol.v1.json x-client-errors & x-observed-via.
     let spec_path = repo_root().join("protocol/freefall-protocol.v1.json");
     let spec: Value = serde_json::from_str(&std::fs::read_to_string(spec_path).unwrap()).unwrap();
     let spec_client_errors: BTreeSet<String> = spec["x-client-errors"]
@@ -691,6 +1051,16 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
         .iter()
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
+    let spec_observed_via: BTreeSet<String> = spec["x-observed-via"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(spec_observed_via.len(), 14);
+    for ch in ["none", "clipboard", "workspace", "ax-read", "ax-select-all"] {
+        assert!(spec_observed_via.contains(ch), "x-observed-via missing {ch}");
+    }
     let mut catalog_x_client_errors = BTreeSet::new();
     for entry in &error_codes.codes {
         assert!(
@@ -716,7 +1086,17 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
     }
     assert_eq!(catalog_x_client_errors, spec_client_errors);
 
-    let mut tracker = PendingTracker::new(pending, &["gate1_cases", "arbiter_cases", "keys_cases", "error_codes"]);
+    let mut tracker = PendingTracker::new(
+        pending,
+        &[
+            "gate1_cases",
+            "arbiter_cases",
+            "keys_cases",
+            "error_codes",
+            "plan_cases",
+            "ax_guard_cases",
+        ],
+    );
 
     for c in &gate1.cases {
         tracker.record("gate1_cases", &c.id, evaluate_gate1_case(c));
@@ -729,6 +1109,17 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
     }
     for probe in &error_codes.rust_client_probes {
         tracker.record("error_codes", &probe.id, evaluate_rust_client_probe(probe));
+    }
+    let pm = &plan_file.mapping;
+    let plan_map = Mapping {
+        region: [pm.display_x, pm.display_y, pm.display_w, pm.display_h],
+        frame: [pm.shot_w, pm.shot_h],
+    };
+    for c in &plan_file.cases {
+        tracker.record("plan_cases", &c.id, evaluate_plan_case(c, &plan_map));
+    }
+    for c in &ax_file.cases {
+        tracker.record("ax_guard_cases", &c.id, evaluate_ax_guard_case(c));
     }
 
     let unknown = tracker.unknown_keys();

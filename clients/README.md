@@ -1,6 +1,7 @@
 # StarDive command-line clients for Windows and Linux
 
 For voice control on Windows, see the [desktop app on main](windows-app/README.md).
+For cross-platform behavioral rules and bidirectional macOS ↔ Windows parity, see [`docs/design/client-contract.md`](../docs/design/client-contract.md) and [`protocol/client-contract/parity_matrix.json`](../protocol/client-contract/parity_matrix.json) (`make test-contract`).
 
 Rust workspace: `core` (shared, OS-neutral), `windows`, `linux`. The macOS app is the Swift package in `app/`. Cargo package names keep the upstream prefix. Built executables use the StarDive name.
 

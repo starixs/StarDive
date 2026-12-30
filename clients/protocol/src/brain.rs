@@ -711,6 +711,8 @@ pub struct LiveActivity {
     pub cancel_actions: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
