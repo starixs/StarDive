@@ -87,6 +87,42 @@ def test_unknown_ui_preset_raises_explicit_error_and_recovers_with_observe():
     assert any("已改为桌面操作完成" in t for t in ws.says)
 
 
+def test_compaction_avoids_scanning_completed_receipts_for_unrelated_suffixes(monkeypatch):
+    from types import SimpleNamespace
+    from freefall.stardive import context
+
+    def unexpected_scan(line):
+        raise AssertionError(f"ordinary receipt rescanned: {line!r}")
+
+    monkeypatch.setattr(context, "_EMPTY_COMPACTED_LINE_RE", SimpleNamespace(match=unexpected_scan))
+    monkeypatch.setattr(context, "_SCHEDULED_INSPECT_LINE_RE", SimpleNamespace(search=unexpected_scan))
+    rows = [f"- step {i}: act=click {400 + i} 500 | receipt=click->ok" for i in range(1, 15)]
+    assert context.sanitize_compacted_summary("\n".join(rows)) == "\n".join(rows)
+
+
+def test_compaction_keeps_line_and_receipt_rules_on_both_sides_of_budget():
+    from freefall.stardive.context import sanitize_compacted_summary
+
+    first = "- step 1: act=点击 | receipt=ok"
+    last = "- step 5: act=check | receipt=not_scheduled_inspect"
+    raw = (
+        f"orphan\r\n\t{first}  \u2028...\n"
+        "- step 2: act=none | receipt=\u3000\n"
+        "- step 3: act=check | receipt=scheduled_inspect\t\n"
+        "- step 4: act=check | receipt=inspect->scheduled_inspect\u00a0\n"
+        f"{last}"
+    )
+    assert sanitize_compacted_summary(raw, max_chars=len(raw)) == f"{first}\n{last}"
+    assert sanitize_compacted_summary(raw, max_chars=len(last) + 4) == f"...\n{last}"
+    assert sanitize_compacted_summary(raw, max_chars=len(last)) == last
+    assert sanitize_compacted_summary(raw, max_chars=len(last) - 1) == last[:-1]
+    # The old suffix search accepts both a joined legacy prefix and a separator.
+    for prefix in ("", "|", " | ", "legacy", "\t| \u3000"):
+        row = f"- step 7: act=save{prefix}receipt=click->scheduled_inspect"
+        assert sanitize_compacted_summary(row) == ""
+        assert sanitize_compacted_summary(row + "_done") == row + "_done"
+
+
 def test_memory_compacted_summary_hygiene_and_active_goal_failure_isolation(tmp_path):
     """#5:
     - Corrupted leading fragment ('ge') & empty '- step 8: act=none | receipt=' are stripped from Compacted summary.
