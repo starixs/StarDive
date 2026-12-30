@@ -227,6 +227,7 @@ extension Executor {
         diagnostics["ax_result"] = label
         diagnostics["ax_code"] = String(result.rawValue)
         diagnostics["ax_action"] = "AXPressMenu"
+        if result != .success { diagnostics["posted"] = "1" }
         // Even an AX success needs fresh evidence in the original window.
         return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
                            via: "ax-press", postedAt: time, observed: diagnostics,

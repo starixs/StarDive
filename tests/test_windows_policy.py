@@ -24,7 +24,7 @@ def windows_platform(monkeypatch):
         monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
 
 
-@pytest.mark.parametrize("combo", ["shift+delete", "rightshift+del", "shift+forwarddelete", "ctrl+shift+delete"])
+@pytest.mark.parametrize("combo", ["shift+del", "rightshift+del", "shift+forwarddelete", "ctrl+shift+del"])
 def test_permanent_delete_confirms_before_the_decider(combo):
     cmd = parse_line(f"press {combo}")
     decider = FakeDecider({"risk": 0})
@@ -32,6 +32,13 @@ def test_permanent_delete_confirms_before_the_decider(combo):
     assert asyncio.run(gate.SafetyGate(mode="off", live=True).check(cmd)).action == "deny"
     assert asyncio.run(gate.SafetyGate(mode="off", confirmations=False).check(cmd)).action == "allow"
     assert not decider.calls
+
+
+def test_canonical_delete_is_backspace_even_on_windows_host():
+    # Per R-CMD-09, literal "delete" is Backspace (not Forward Delete), so shift+delete
+    # is Shift+Backspace rather than permanent file-delete (shift+forwarddelete / shift+del).
+    assert parse_line("press shift+delete").args["keys"] == ["shift", "delete"]
+    assert gate.SafetyGate().rule_check(parse_line("press shift+delete")) is None
 
 
 @pytest.mark.parametrize("combo", ["win+l", "win+r", "rightwin+r", "win+shift+r", "ctrl+win+l"])
@@ -300,7 +307,8 @@ def test_ordinary_text_with_variables_and_separators_is_not_hard_denied(text):
 
 
 def test_windows_delete_and_backspace_are_distinct():
-    for key, vk in [("delete", 0x2E), ("backspace", 0x08)]:
+    # Per R-CMD-09: del/forwarddelete -> VK_DELETE (0x2E); delete/backspace -> VK_BACK (0x08).
+    for key, vk in [("del", 0x2E), ("forwarddelete", 0x2E), ("delete", 0x08), ("backspace", 0x08)]:
         events = plan_events(parse_line(f"press {key}"), None, HeldState())
         assert [windows.VK_NAMES[e.key] for e in events] == [vk, vk]
 

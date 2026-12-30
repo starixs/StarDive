@@ -5,7 +5,7 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
-function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,...options},op) {
+function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,endpointIntegrityHMAC,...options},op) {
   if(op==="task")options.confirmTimeout=confirmTimeout;
   if(op==="live")options.read=!official&&read===true;
   if(externalControl===true)options.externalControl=true;
@@ -176,7 +176,75 @@ let official=true;
 const voiceSectionTitle=()=>official?"账号与语音":"模型与语音";
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
+  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
+let endpointTamperNotice=false;
+let endpointSealError="";
+let endpointSealChain=Promise.resolve();
+let endpointSealRev=0;
+function syncEndpointIntegrityNotice(){
+  const el=$("endpointIntegrityNotice");
+  if(!el)return;
+  const msg=endpointSealError
+    ||(endpointTamperNotice?"检测到自定义接口地址配置异常，已安全重置为默认地址。如需使用自定义服务，请重新填写并保存。":"");
+  el.textContent=msg;
+  el.hidden=!msg;
+}
+async function verifyStoredEndpoints(){
+  endpointTamperNotice=false;
+  endpointSealError="";
+  if(official)return;
+  const raw=localStorage.getItem(prefKey());
+  if(raw===null)return;
+  const saved=storedPrefs(raw);
+  const rawUrls=cleanStringMap(saved.providerBaseUrls);
+  const sig=typeof saved.endpointIntegrityHMAC==="string"?saved.endpointIntegrityHMAC.trim():"";
+  try{
+    const res=await invoke("verify_endpoints",{providerBaseUrls:rawUrls,signature:sig||null});
+    if(!res||typeof res!=="object"){
+      throw new Error("invalid verify_endpoints response");
+    }
+    const next={...saved,providerBaseUrls:cleanStringMap(res.providerBaseUrls),endpointIntegrityHMAC:typeof res.signature==="string"?res.signature.trim():""};
+    localStorage.setItem(prefKey(),JSON.stringify(next));
+    if(res.tampered===true)endpointTamperNotice=true;
+  }catch{
+    const next={...saved,providerBaseUrls:{},endpointIntegrityHMAC:""};
+    try{localStorage.setItem(prefKey(),JSON.stringify(next));}catch{}
+    endpointTamperNotice=true;
+  }
+}
+function sealEndpoints(p){
+  if(official)return Promise.resolve(true);
+  const cleaned=cleanStringMap(p.providerBaseUrls);
+  p.providerBaseUrls=cleaned;
+  const rev=++endpointSealRev;
+  const snapshot={...cleaned};
+  const run=async()=>{
+    try{
+      const res=await invoke("seal_endpoints",{providerBaseUrls:snapshot});
+      if(!res||typeof res!=="object"||typeof res.signature!=="string"||!res.signature.trim()){
+        throw new Error("invalid seal_endpoints response");
+      }
+      if(rev===endpointSealRev){
+        p.providerBaseUrls=cleanStringMap(res.providerBaseUrls??snapshot);
+        p.endpointIntegrityHMAC=res.signature.trim();
+        endpointTamperNotice=false;
+        endpointSealError="";
+        save(p);
+        syncEndpointIntegrityNotice();
+      }
+      return true;
+    }catch(err){
+      if(rev===endpointSealRev){
+        endpointSealError="自定义接口地址安全封签保存失败，请重试："+String(err?.message||err);
+        syncEndpointIntegrityNotice();
+      }
+      return false;
+    }
+  };
+  const next=endpointSealChain.then(run,run);
+  endpointSealChain=next.then(()=>{},()=>{});
+  return next;
+}
 function storedPrefs(raw){
   try{
     const value=JSON.parse((raw===undefined?localStorage.getItem(prefKey()):raw)||"{}");
@@ -217,6 +285,7 @@ function prefs(raw) {
   p.voiceRate=Number.isFinite(p.voiceRate)?Math.max(.5,Math.min(1.5,p.voiceRate)):1;
   p.providerModels=cleanStringMap(p.providerModels);
   p.providerBaseUrls=cleanStringMap(p.providerBaseUrls);
+  p.endpointIntegrityHMAC=typeof saved.endpointIntegrityHMAC==="string"?saved.endpointIntegrityHMAC.trim():"";
   if(typeof p.ollamaModel==="string"&&p.ollamaModel.trim()&&!p.providerModels.ollama){
     p.providerModels.ollama=p.ollamaModel.trim();
   }
@@ -225,6 +294,7 @@ function prefs(raw) {
     p.provider="raixis";
     p.providerModels={};
     p.providerBaseUrls={};
+    p.endpointIntegrityHMAC="";
     p.speech="raixis-live";
     p.speechLanguage="";
     p.read=false;
@@ -1272,6 +1342,7 @@ function settings(){
         button.setAttribute("aria-pressed",String(active));
       }
       $("chooseProvider").hidden=!!p.provider;
+      syncEndpointIntegrityNotice();
       $("ollamaPanel").hidden=p.provider!=="ollama";
       $("directPanel").hidden=!isDirect(p.provider);
       const keyless=p.provider==="fake";
@@ -2153,6 +2224,11 @@ function settings(){
       if(m)p.providerModels[provider]=m; else delete p.providerModels[provider];
       if(u)p.providerBaseUrls[provider]=u; else delete p.providerBaseUrls[provider];
       save(p);
+      const sealedOk=await sealEndpoints(p);
+      if(!sealedOk){
+        $("keyNote").textContent=endpointSealError||"自定义接口地址封签失败，请重试。";
+        return;
+      }
     }
     keyBusy=true;
     const data=op==="save"
@@ -2209,7 +2285,9 @@ function settings(){
       if(trimmed)p[mapName][key]=trimmed;
       else delete p[mapName][key];
       if(mapName==="providerModels"&&key==="ollama")p.ollamaModel=trimmed;
-      save(p);render();
+      save(p);
+      if(mapName==="providerBaseUrls")void sealEndpoints(p);
+      render();
     };
     $("ollamaModel").value=p.providerModels.ollama||p.ollamaModel||"";
     $("ollamaModel").onchange=()=>syncCustomField("ollama",$("ollamaModel").value,"providerModels");
@@ -2957,7 +3035,7 @@ function settings(){
   }
   if($("openGuideFromAbout"))$("openGuideFromAbout").onclick=openQuickGuide;
   if($("openGuideFromShortcuts"))$("openGuideFromShortcuts").onclick=openQuickGuide;
-  $("obNext").onclick=()=>{
+  $("obNext").onclick=async()=>{
     if(obStepIdx===0){
       setupStep(1);
       return;
@@ -2970,7 +3048,9 @@ function settings(){
     Object.assign(p,draftScope,{label:$("obTarget").value==="pointer"?defaults.label:$("obTarget").selectedOptions[0].text});
     const guide=firstRun&&!permissionsOnly;
     if(guide)firstRun=false;
-    save(p);closeSetup();render();
+    save(p);
+    if(!official)await sealEndpoints(p);
+    closeSetup();render();
     if(guide){
       panel("setup-complete").catch(()=>{$("service").textContent="按 Ctrl + Shift + Space 打开指令框";});
     }else if(!permissionsOnly){
@@ -4779,7 +4859,12 @@ invoke("official_build").then(value=>{
   official=value!==false;
   globalThis.__STARDIVE_PREF_KEY__=prefKey();
   if(!official)Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"});
-  if($("settings"))settings();else island();
+  if($("settings")){
+    if(!official)verifyStoredEndpoints().then(()=>settings());
+    else settings();
+  }else{
+    island();
+  }
 },()=>{
   try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
   // Without the edition we cannot safely select a preference store.

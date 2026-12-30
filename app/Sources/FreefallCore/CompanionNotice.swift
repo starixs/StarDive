@@ -35,31 +35,98 @@ public struct CompanionNotice: Equatable, Sendable {
 
     // MARK: - Errors from the brain (`error` events)
 
-    /// Task feedback expires with the overlay. It does not require a settings
-    /// change, and must not replace a pending permission or approval card.
-    public static func taskFeedback(code: String, message: String) -> String? {
-        if code == "stopped", message.contains("command failed or denied") {
-            return "操作未能执行或被拒绝，任务已停止。请核对当前窗口。"
+    /// Structured cross-platform settings pane routing class (1:1 with Windows `session_host.rs`).
+    public enum ErrorPaneClass: String, Equatable, Sendable {
+        case account
+        case privacy
+        case voice
+        case general
+    }
+
+    /// Pure structured display & routing decision for an `ErrorEvent` (CAP-UX-02 / A8).
+    /// Decisions depend strictly on `terminal`, `category`, `code`, and `taskActive` —
+    /// never on localized prose substrings, wording, or message length.
+    public struct ErrorDecision: Equatable, Sendable {
+        public let showNow: Bool
+        public let shouldBuffer: Bool
+        public let paneClass: ErrorPaneClass
+        public let notice: CompanionNotice
+        public let taskID: String?
+
+        public init(showNow: Bool, shouldBuffer: Bool, paneClass: ErrorPaneClass,
+                    notice: CompanionNotice, taskID: String? = nil) {
+            self.showNow = showNow
+            self.shouldBuffer = shouldBuffer
+            self.paneClass = paneClass
+            self.notice = notice
+            self.taskID = taskID
         }
-        if code == "voice_task" {
-            return message.range(of: "[一-鿿]", options: .regularExpression) != nil
-                ? fit(message) : "本次语音请求未提交，请核对当前任务。"
+    }
+
+    public static func isNonTerminalWarningCode(_ code: String) -> Bool {
+        switch code.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "speech_fallback", "voice_fallback", "step_failed", "command_failed", "retry", "warning":
+            return true
+        default:
+            return false
         }
-        guard code == "unverified" else { return nil }
-        if message.contains("No new screen frame after the input")
-            || message.contains("No visible navigation after the input")
-            || message.contains("No new evidence of navigation while waiting") {
-            return "暂时无法从新画面确认操作结果，请核对当前窗口。"
+    }
+
+    public static func isAlwaysTerminalErrorCode(_ code: String) -> Bool {
+        switch code.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "auth_expired", "insufficient_credits", "missing_key", "invalid_model", "another_stardive",
+             "unauthorized", "forbidden", "owner_mismatch", "raixis_signin",
+             "live_error", "capture_start", "accessibility", "screen_unavailable",
+             "needs_target", "no_target":
+            return true
+        default:
+            return false
         }
-        if message.contains("folder transition after the gesture") || message.contains("已发出双击") {
-            return "已发出双击，暂时无法确认文件夹是否打开。"
+    }
+
+    public static func isNonTerminal(_ event: ErrorEvent) -> Bool {
+        if let terminal = event.terminal { return !terminal }
+        return isNonTerminalWarningCode(event.code)
+    }
+
+    public static func paneClass(code: String, category: String? = nil) -> ErrorPaneClass {
+        if let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines), !cat.isEmpty {
+            switch cat {
+            case "auth", "credits", "config":
+                return .account
+            case "permission":
+                return .privacy
+            case "voice":
+                return .voice
+            default:
+                return .general
+            }
         }
-        if message.contains("已执行打开操作") { return "已执行打开操作，暂时无法确认文件夹是否打开。" }
-        if message.contains("folder demonstration") { return "暂时无法确认文件夹操作演示是否完成。" }
-        if message.contains("folder") || message.contains("directory") {
-            return "暂时无法确认文件夹是否打开，请核对当前窗口。"
+        switch code.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "auth_expired", "unauthorized", "forbidden", "raixis_signin", "insufficient_credits", "missing_key", "invalid_model":
+            return .account
+        case "needs_target", "no_target", "capture_start", "accessibility", "screen_unavailable", "permission":
+            return .privacy
+        case "audio", "audio_busy", "audio_empty", "voice_task", "voice_local":
+            return .voice
+        default:
+            return .general
         }
-        return nil
+    }
+
+    public static func classify(_ event: ErrorEvent, taskActive: Bool) -> ErrorDecision {
+        let pane = paneClass(code: event.code, category: event.category)
+        let notice = error(code: event.code, message: event.message, category: event.category)
+        if let terminal = event.terminal {
+            return ErrorDecision(showNow: terminal, shouldBuffer: false, paneClass: pane, notice: notice, taskID: event.task_id)
+        }
+        if isNonTerminalWarningCode(event.code) {
+            return ErrorDecision(showNow: false, shouldBuffer: false, paneClass: pane, notice: notice, taskID: event.task_id)
+        }
+        if isAlwaysTerminalErrorCode(event.code) || !taskActive {
+            return ErrorDecision(showNow: true, shouldBuffer: false, paneClass: pane, notice: notice, taskID: event.task_id)
+        }
+        return ErrorDecision(showNow: false, shouldBuffer: true, paneClass: pane, notice: notice, taskID: event.task_id)
     }
 
     /// Display only fixed descriptions of the capture state. The wire reason is free text.
@@ -145,171 +212,98 @@ public struct CompanionNotice: Equatable, Sendable {
         return matched.split(whereSeparator: { !$0.isNumber }).last.map(String.init)
     }
 
-    /// Parses actual turn counts (and any automatic extension turns) from a
-    /// brain `max_turns` message like `"Stopped after 16 turns (extended 6) without finishing"`.
-    public static func maxTurnsCounts(from message: String) -> (turns: Int, extended: Int?)? {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"\bStopped after (\d+) turns?\b(?:\s*\(extended (\d+)\))?"#,
-            options: [.caseInsensitive]
-        ) else { return nil }
-        let ns = message as NSString
-        guard let match = regex.firstMatch(in: message, range: NSRange(location: 0, length: ns.length)),
-              match.range(at: 1).location != NSNotFound,
-              let turns = Int(ns.substring(with: match.range(at: 1))) else {
-            return nil
-        }
-        let extRange = match.range(at: 2)
-        let extended = extRange.location != NSNotFound ? Int(ns.substring(with: extRange)) : nil
-        return (turns, extended)
-    }
-
-    /// A plain line for an `error` event. Short messages pass as they are;
-    /// long ones get a plain summary by code, and the card keeps the message.
-    public static func error(code: String, message: String) -> CompanionNotice {
+    /// A plain line for an `error` event. Non-empty brain copy passes through
+    /// verbatim without prose-substring rewriting (1:1 with Windows `format_brain_error`);
+    /// empty or bare-code messages fall back purely by structured `code`/`category`.
+    public static func error(code: String, message: String, category: String? = nil) -> CompanionNotice {
         if let pause = screenFailure(code: code, message: message) { return pause }
-        if let text = taskFeedback(code: code, message: message) {
-            return CompanionNotice(short: text, full: text)
-        }
+        let normCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        if code == "max_turns", let counts = maxTurnsCounts(from: msg) {
-            if let ext = counts.extended, ext > 0 {
-                return CompanionNotice(
-                    short: tr("已执行 \(counts.turns) 步（延长 \(ext) 步）未完成",
-                              "Stopped after \(counts.turns) steps (+\(ext) ext)"),
-                    full: tr("已执行 \(counts.turns) 步（已自动延长 \(ext) 步），任务仍未完成。请先核对当前画面，再决定是否继续。",
-                             "Stopped after \(counts.turns) steps (extended \(ext)) before finishing. Check the current screen before continuing.")
-                )
-            }
-            return CompanionNotice(
-                short: tr("已执行 \(counts.turns) 步，达到步数上限",
-                          "Stopped after \(counts.turns) steps (limit)"),
-                full: tr("已执行 \(counts.turns) 步，已达当前步数上限。请先核对当前画面，再决定是否继续。",
-                         "Stopped after \(counts.turns) steps without finishing. Check the current screen before continuing.")
-            )
-        }
-        let lower = msg.lowercased()
-        let model = modelProblem(lower)
-        let named = ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "agent_acting", "acting_lock",
-                     "audio", "audio_busy", "audio_empty", "capture_start"]
+        let bareCode = msg.isEmpty || (!normCode.isEmpty && msg.caseInsensitiveCompare(normCode) == .orderedSame)
 
-        // A missing account message can arrive as the event code itself.
-        let bareAccountCode = (code == "insufficient_credits" || code == "auth_expired")
-            && (msg.isEmpty || lower == code)
-        if !SeedLanguage.chinese && !bareAccountCode && msg.count <= limit && !msg.isEmpty {
-            return CompanionNotice(short: msg, full: withNextStep(msg, code: code))
-        }
-        if SeedLanguage.chinese && !msg.isEmpty && msg.range(of: "[一-鿿]", options: .regularExpression) != nil && msg.count <= limit {
-            return CompanionNotice(short: msg, full: withNextStep(msg, code: code))
-        }
-
-        let short: String
-        switch code {
-        case "timeout":
-            short = tr("耗时过长，已停止", "Took too long, so I stopped")
+        let codeShort: String
+        switch normCode {
+        case "timeout", "realtime_timeout":
+            codeShort = tr("耗时过长，已停止", "Took too long, so I stopped")
         case "stuck":
-            short = tr("连续卡在同一操作，已停止", "Stuck on the same step, so I stopped")
+            codeShort = tr("连续卡在同一操作，已停止", "Stuck on the same step, so I stopped")
         case "max_turns":
-            short = tr("已达最大步数，任务停止", "Ran out of steps before finishing")
+            codeShort = tr("已达最大步数，任务停止", "Ran out of steps before finishing")
         case "unverified":
-            short = tr("已执行，但暂无法确认结果", "Done, but I could not confirm it")
+            codeShort = tr("已执行，但暂无法确认结果", "Done, but I could not confirm it")
         case "instant":
-            short = tr("指令未能执行", "That command did not run")
+            codeShort = tr("指令未能执行", "That command did not run")
         case "insert":
-            short = tr("插入未执行", "Insert did not run")
+            codeShort = tr("插入未执行", "Insert did not run")
         case "agent_acting":
-            short = tr("已有任务正在执行", "Another agent is acting")
+            codeShort = tr("已有任务正在执行", "Another agent is acting")
         case "acting_lock":
-            short = tr("无法获取操作锁", "Cannot create the acting lock")
-        case "audio", "audio_busy", "audio_empty":
-            short = tr("未能识别语音", "I could not hear that")
+            codeShort = tr("无法获取操作锁", "Cannot create the acting lock")
+        case "audio", "audio_busy", "audio_empty", "voice_task":
+            codeShort = tr("未能识别语音", "I could not hear that")
         case "capture_start":
-            short = tr("屏幕采集已停止", "Screen capture stopped")
+            codeShort = tr("屏幕采集已停止", "Screen capture stopped")
+        case "accessibility":
+            codeShort = tr("缺少辅助功能权限", "Accessibility permission required")
+        case "screen_unavailable":
+            codeShort = tr("屏幕共享暂不可用", "Screen unavailable")
         case "insufficient_credits":
-            short = tr("锐识积分不足", "Insufficient Raixis credits")
-        case "auth_expired":
-            short = tr("锐识登录已过期", "Raixis session expired")
+            codeShort = tr("锐识积分不足", "Insufficient Raixis credits")
+        case "auth_expired", "unauthorized", "forbidden", "raixis_signin":
+            codeShort = tr("锐识登录已过期", "Raixis session expired")
+        case "missing_key":
+            codeShort = tr("模型密钥未配置", "Model API key is missing")
+        case "invalid_model":
+            codeShort = tr("所选模型不可用", "Selected model is unavailable")
+        case "content_filter", "data_inspection_failed":
+            codeShort = tr("未通过安全审核", "Blocked by safety filter")
+        case "rate_limited":
+            codeShort = tr("请求过于频繁", "Too many requests")
+        case "live_closed", "live_connect_failed", "live_error":
+            codeShort = tr("实时语音连接中断", "Live voice connection interrupted")
         default:
-            short = model?.short ?? tr("执行未成功", "That did not work")
-        }
-
-        if bareAccountCode {
-            let step = code == "insufficient_credits"
-                ? creditsStep
-                : tr("请重新登录锐识后重试。", "Sign in to Raixis again and try again.")
-            return CompanionNotice(short: short, full: short + (SeedLanguage.chinese ? "。" : ". ") + step)
-        }
-
-        if SeedLanguage.chinese {
-            if !named.contains(code), let model {
-                let statusSuffix = extractHTTPStatus(from: msg).map { "（HTTP \($0)）" } ?? ""
-                let full = model.short == model.step
-                    ? "\(model.short)\(statusSuffix)。"
-                    : "\(model.short)\(statusSuffix)。\(model.step)"
-                return CompanionNotice(short: short, full: full)
-            }
-            if msg.isEmpty || msg.range(of: "[一-鿿]", options: .regularExpression) == nil {
-                if let status = extractHTTPStatus(from: msg) {
-                    return CompanionNotice(short: short, full: "\(short)（HTTP \(status)）。")
-                }
-                if named.contains(code) {
-                    return CompanionNotice(short: short, full: short)
-                }
-                if msg.count <= limit && !msg.isEmpty {
-                    return CompanionNotice(short: msg, full: msg)
-                }
-                return CompanionNotice(short: short, full: short)
+            switch category?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "credits":
+                codeShort = tr("锐识积分不足", "Insufficient Raixis credits")
+            case "auth":
+                codeShort = tr("锐识登录已过期", "Raixis session expired")
+            case "config":
+                codeShort = tr("模型配置有误", "Check model configuration")
+            case "permission":
+                codeShort = tr("权限不足或屏幕不可用", "Permission or screen unavailable")
+            case "voice":
+                codeShort = tr("未能识别语音", "I could not hear that")
+            case "network":
+                codeShort = tr("网络连接失败", "Network connection failed")
+            case "safety":
+                codeShort = tr("未通过安全审核", "Blocked by safety filter")
+            default:
+                codeShort = tr("执行未成功", "That did not work")
             }
         }
-        return CompanionNotice(short: short, full: withNextStep(msg.isEmpty ? short : msg, code: code))
+
+        if bareCode {
+            let full: String
+            switch normCode {
+            case "insufficient_credits":
+                full = codeShort + (SeedLanguage.chinese ? "。" : ". ") + creditsStep
+            case "auth_expired", "unauthorized", "forbidden", "raixis_signin":
+                full = codeShort + (SeedLanguage.chinese ? "。" : ". ") + tr("请重新登录锐识后重试。", "Sign in to Raixis again and try again.")
+            case "missing_key":
+                full = codeShort + (SeedLanguage.chinese ? "。" : ". ") + keyStep
+            default:
+                full = codeShort
+            }
+            return CompanionNotice(short: codeShort, full: full)
+        }
+
+        let short = msg.count <= limit ? msg : codeShort
+        return CompanionNotice(short: short, full: msg)
     }
 
-    /// The next step for each model failure, in the words the brain uses
-    /// (providers/base.py `next_step`).
+    /// Standard guidance phrases used only for empty/bare-code fallbacks.
     static let keyStep = tr("请在「设置 → 模型与语音」重新检查密钥。", "Re-enter the key in Settings > Models.")
     static let creditsStep = tr("请前往锐识充值后重试。", "Top up your Raixis credits and try again.")
-    static let quotaStep = tr("请稍等片刻或切换其他模型。", "Wait a minute or pick another model.")
-    static let slowStep = tr("请重试，或切换更快的模型。", "Try again, or pick a faster model.")
-    static let networkStep = tr("请检查网络或代理设置后重试。", "Check your connection or proxy, then try again.")
-
-    static func modelProblem(_ lower: String) -> (short: String, step: String)? {
-        // Only the reason describes the error. Model tags can contain dates
-        // like 20240401, which would otherwise look like an HTTP 401.
-        var lower = lower[...]
-        if lower.hasPrefix("model call failed (") {
-            guard let end = lower.range(of: "): ") else { return nil }
-            lower = lower[end.upperBound...]
-            let start = "Start your local model server"
-            if lower.hasPrefix(start.lowercased() + " ") {
-                let text = tr("请先启动本地模型服务", start)
-                return (text, text)
-            }
-        }
-        if lower.contains("402") || lower.contains("积分") || lower.contains("insufficient_credits") || lower.contains("欠费") {
-            return (tr("锐识积分不足", "Insufficient Raixis credits"), creditsStep)
-        } else if lower.contains("401") || lower.contains("403") || lower.contains("api key") || lower.contains("unauthorized") {
-            return (tr("模型拒绝了当前密钥", "The model refused the key"), keyStep)
-        } else if lower.contains("429") || lower.contains("quota") || lower.contains("rate limit") {
-            return (tr("模型繁忙或额度不足", "The model is busy or out of quota"), quotaStep)
-        } else if lower.contains("timed out") || lower.contains("took longer") || lower.contains("timeout") {
-            return (tr("模型响应超时", "The model took too long"), slowStep)
-        } else if lower.contains("connect") || lower.contains("network") || lower.contains("offline") {
-            return (tr("无法连接到模型服务", "Could not reach the model"), networkStep)
-        }
-        return nil
-    }
-
-    /// The card says what to do next for a model failure, unless the brain
-    /// already did (it leads its message with the step).
-    static func withNextStep(_ full: String, code: String) -> String {
-        let named = ["timeout", "stuck", "max_turns", "unverified", "instant", "insert", "agent_acting", "acting_lock",
-                     "audio", "audio_busy", "audio_empty", "capture_start"]
-        guard !named.contains(code), let step = modelProblem(full.lowercased())?.step else { return full }
-        let known = [step, keyStep, creditsStep, quotaStep, slowStep, networkStep, "Re-enter the key", "Wait a minute",
-                     "Try again in a minute", "Check your connection", "Top up", "重新检查密钥", "切换其他模型", "检查网络", "充值"]
-        if known.contains(where: { full.contains($0) }) { return full }
-        let sep = SeedLanguage.chinese ? (full.hasSuffix("。") ? "" : "。") : (full.hasSuffix(".") ? " " : ". ")
-        return full + sep + step
-    }
 
     // MARK: - The connection to the brain
 

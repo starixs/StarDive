@@ -190,8 +190,21 @@ commands must omit them so their minimal wire proofs stay intact.
 
 Windows desktop clients advertise `input.open_app` for native activation by
 exact installed display name in owner-authenticated, full-screen Drive sessions.
-After `open`, check the matching `windows-app` receipt and query `open_cmd_id`
-on a fresh frame to confirm foreground focus before continuing.
+After `open`, check the matching canonical `workspace` receipt (`open: "app"`
+and `opened_app`; legacy `windows-app` receipts remain accepted on read during
+transition) and query `open_cmd_id` on a fresh frame to confirm foreground focus
+before continuing. Every `CommandResult` requires `observed.via` from
+`x-observed-via` and forbids contradictory zero-delivery pairs (`via: "none"`
+with non-`"0"` `posted`).
+
+`error` events carry optional structured `terminal` (`true` when the error
+stopped or prevented the task/request and must be surfaced; `false` when the
+task continues/retries and must stay silent in UI), `task_id`, and `category`
+(`auth`, `credits`, `config`, `permission`, `voice`, `network`, `safety`,
+`task`). `live.state` carries optional structured `error_code` and
+`error_category` alongside `error` so clients route settings panes and display
+decisions without parsing localized error prose. Older brains may omit these
+optional fields.
 
 Clients that advertise `ink.norm1000` accept `ink.draw` payloads with
 `coord_space: "norm_1000"` (plus optional `frame_ts` and `epoch`), mapping the
