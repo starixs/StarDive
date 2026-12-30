@@ -2860,7 +2860,7 @@ fn main() {
                     }
                     tauri::WindowEvent::ScaleFactorChanged { .. } => {
                         let handle = window.app_handle().clone();
-                        let _ = handle.run_on_main_thread(move || {
+                        let _ = window.app_handle().run_on_main_thread(move || {
                             reapply_island_placement(&handle);
                         });
                     }

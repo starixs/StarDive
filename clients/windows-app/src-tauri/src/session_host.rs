@@ -957,13 +957,7 @@ fn progress_error_event_payload(
     payload
 }
 
-fn emit_task_terminal_error(
-    app: &AppHandle,
-    journal_id: Option<&Value>,
-    code: &str,
-    message: &str,
-    provider: &str,
-) {
+fn emit_task_terminal_error(app: &AppHandle, journal_id: Option<&Value>, code: &str, message: &str, provider: &str) {
     if is_stop_notice_message(message) {
         return;
     }
@@ -5211,13 +5205,7 @@ fn execute_live(
                                 *slot = None;
                                 let msg = format!("画面捕获中断：{err}");
                                 if last_live_emitted_error.is_none() {
-                                    emit_live_terminal_error(
-                                        app,
-                                        &stream_id,
-                                        "capture_start",
-                                        &msg,
-                                        &service.provider,
-                                    );
+                                    emit_live_terminal_error(app, &stream_id, "capture_start", &msg, &service.provider);
                                 }
                                 return Err(msg);
                             }
@@ -8054,9 +8042,21 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert_eq!(voice.settings_pane, "voice-settings");
 
         // Finding 8: always-terminal error codes abort execute_task immediately even while task_state is known/active.
-        for code in ["auth_expired", "insufficient_credits", "missing_key", "capture_start", "live_error"] {
-            assert!(should_abort_task_immediately(code, true, false), "{code} must abort when active");
-            assert!(should_abort_task_immediately(code, false, false), "{code} must abort when unknown");
+        for code in [
+            "auth_expired",
+            "insufficient_credits",
+            "missing_key",
+            "capture_start",
+            "live_error",
+        ] {
+            assert!(
+                should_abort_task_immediately(code, true, false),
+                "{code} must abort when active"
+            );
+            assert!(
+                should_abort_task_immediately(code, false, false),
+                "{code} must abort when unknown"
+            );
         }
         assert!(!should_abort_task_immediately("task", true, false));
         assert!(!should_abort_task_immediately("task", true, true));
@@ -8066,7 +8066,10 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         let unsigned = RaixisProfile::from_bridge_value(&json!({"signed": false, "expired": true}));
         assert_eq!(unsigned.validate_for_run_code().unwrap_err().0, "auth_expired");
         let low_credit = RaixisProfile::from_bridge_value(&json!({"signed": true, "credits": 0, "debt": 0}));
-        assert_eq!(low_credit.validate_for_run_code().unwrap_err().0, "insufficient_credits");
+        assert_eq!(
+            low_credit.validate_for_run_code().unwrap_err().0,
+            "insufficient_credits"
+        );
 
         // Finding 3: LiveState flushes pending_turn_error on task_active true->false and on live end,
         // while preserving an already-emitted structured error (e.g. auth_expired) over generic live_error.
