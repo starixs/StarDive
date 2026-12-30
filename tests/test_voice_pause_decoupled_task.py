@@ -544,7 +544,8 @@ def test_mid_task_keep_task_pause_discards_new_duplex_speech_and_finishes_runnin
             assert agent.duplex.gate.state == "closed"
             assert agent.duplex.current is None
             await client.ack_all()
-            await _until(lambda: client.session.live is None)
+            await _until_retired(client)
+            assert client.states[-1]["on"] is False and client.states[-1]["audio_on"] is False
             assert client.commands == ["click 320 200"]
             assert any("原任务已完成" in ans for ans in client.answers)
             assert agent.stats["turns"] == 1

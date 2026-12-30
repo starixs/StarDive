@@ -6725,12 +6725,16 @@ mod tests {
         .unwrap();
         assert_eq!(ollama.spec, "ollama:qwen3-vl:4b-instruct");
         assert_eq!(ollama.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
-        let chatgpt_err = resolve_oss_service("chatgpt", &json!({}), &temp).unwrap_err();
+        let Err(chatgpt_err) = resolve_oss_service("chatgpt", &json!({}), &temp) else {
+            panic!("Windows unexpectedly accepted ChatGPT");
+        };
         assert!(
             chatgpt_err.contains("Windows") && chatgpt_err.contains("ChatGPT"),
             "{chatgpt_err}"
         );
-        let chatgpt_custom_err = resolve_oss_service("chatgpt", &json!({"model": "gpt-5.4"}), &temp).unwrap_err();
+        let Err(chatgpt_custom_err) = resolve_oss_service("chatgpt", &json!({"model": "gpt-5.4"}), &temp) else {
+            panic!("Windows unexpectedly accepted ChatGPT with a custom model");
+        };
         assert!(chatgpt_custom_err.contains("ChatGPT"), "{chatgpt_custom_err}");
         let fake = resolve_oss_service("fake", &json!({}), &temp).unwrap();
         assert_eq!(fake.spec, "fake");

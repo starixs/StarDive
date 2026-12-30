@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::AxAction;
+use freefall_client_core::backend::{AxAction, CAPTURE_FRAME_HELD, Capture, Frame};
 use freefall_client_core::privacy::{self, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::safety::{Decision, InputArbiter};
@@ -137,6 +137,24 @@ fn desktop_guard_blocks_native_writes_and_frames_after_input_desktop_loss_backgr
     check_desktop_loss(true);
 }
 
+// A healthy guard can temporarily withhold the fixture's first frame.
+// Retry only that response on the same monitor. A lost desktop must
+// still reject the very first grab in the negative check below.
+fn fixture_frame(capture: &mut dyn Capture, plan: &privacy::CapturePlan) -> Result<Frame, String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let result = capture.grab(1, plan);
+        if !matches!(&result, Err(reason) if reason == CAPTURE_FRAME_HELD) {
+            return result;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(16)));
+        if Instant::now() >= deadline {
+            return result;
+        }
+    }
+}
+
 fn check_desktop_loss(background: bool) {
     if !enabled() {
         return;
@@ -155,7 +173,7 @@ fn check_desktop_loss(background: bool) {
     let monitor = Monitor::start().unwrap();
     let guard = monitor.guard();
     guard.check().unwrap();
-    let frame = b.capture.grab(1, &plan).unwrap();
+    let frame = fixture_frame(b.capture.as_mut(), &plan).unwrap();
     assert_eq!(&frame.jpeg[..2], &[0xFF, 0xD8]);
     let size = [frame.width, frame.height];
     let tree = b.ax.tree(target, plan.region, size).unwrap();
@@ -199,7 +217,8 @@ fn check_desktop_loss(background: bool) {
     b.ax.act(target, button, &AxAction::Press).unwrap();
     assert_eq!(receive(), "pressed name=safe-new");
     assert!(fx.out.try_recv().is_err());
-    assert_eq!(&b.capture.grab(1, &plan).unwrap().jpeg[..2], &[0xFF, 0xD8]);
+    let restored = fixture_frame(b.capture.as_mut(), &plan).unwrap();
+    assert_eq!(&restored.jpeg[..2], &[0xFF, 0xD8]);
     eprintln!(
         "pid={} background={background} initial=safe stopped=Desktop late_writes=0 late_grabs=0 fresh=safe-new",
         fx.pid
