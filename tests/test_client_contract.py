@@ -1384,9 +1384,9 @@ def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
         errs = list(err_validator.iter_errors(ev))
         assert not errs, f"{cid}: invalid Error fixture: {errs}"
         if ev.get("terminal") is None:
-            assert is_non_terminal_error_code(ev["code"]) is (
-                not case["expect_show"] and not case["expect_buffer"]
-            ), cid
+            assert is_non_terminal_error_code(ev["code"]) is (not case["expect_show"] and not case["expect_buffer"]), (
+                cid
+            )
 
     # Brain helper categorizes errors structurally across languages/codes.
     assert classify_error_category("insufficient_credits", "") == "credits"

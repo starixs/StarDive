@@ -212,7 +212,8 @@ struct ContinuityTests {
             "final": true,
             "acting": true,
         ]))
-        #expect(state.answer == nil)
+        #expect(state.answerIsProblem)
+        #expect(state.answer == "目标按钮暂不可点，正在核对窗口。")
         #expect(state.questionOptions.isEmpty)
         #expect(state.barDetail == "目标按钮暂不可点，正在核对窗口。")
 

@@ -86,6 +86,7 @@ from freefall.stardive.context import (
     CompactionPolicy,
     ContextManager,
     KeychainUnavailableError,
+    PrimaryGoal,
     TurnRecord,
     classify_utterance,
     compact_lines_budget,
@@ -757,7 +758,9 @@ class _LiveContext(ContextManager):
         if safe:
             note = f"[step {self._step_counter}] {safe}"
             self._scoped_note_lines.append(note)
-            self._scoped_notes = compact_lines_budget("\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True)
+            self._scoped_notes = compact_lines_budget(
+                "\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True
+            )
 
     def vfs_patch(
         self,
@@ -852,7 +855,11 @@ class _LiveContext(ContextManager):
     def snapshot_durable_key(self, snapshot: str | None = None) -> str:
         if self.voice_floor is None:
             return super().snapshot_durable_key(snapshot)
-        text = self.live_snapshot(include_compacted=True, include_goal=True, include_history_index=True) if snapshot is None else snapshot
+        text = (
+            self.live_snapshot(include_compacted=True, include_goal=True, include_history_index=True)
+            if snapshot is None
+            else snapshot
+        )
         if not text:
             return ""
         return "scoped:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
@@ -946,7 +953,9 @@ class _LiveContext(ContextManager):
         self._note_log_tail.append((self._notes_seq, note))
         self._live_notes = compact_lines_budget(f"{self._live_notes}\n{note}", max_chars=1200, leading_newline=True)
         self._scoped_note_lines.append(note)
-        self._scoped_notes = compact_lines_budget("\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True)
+        self._scoped_notes = compact_lines_budget(
+            "\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True
+        )
         self._durable_rev += 1
         self._enqueue_write(
             None,

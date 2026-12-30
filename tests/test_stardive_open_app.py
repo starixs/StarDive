@@ -688,9 +688,8 @@ def test_dispatch_handles_suffixed_canonical_rust_errors(monkeypatch):
             b2 = make_brain(err)
             await b2._dispatch(parse_line("click 100 100"), make_timing(), raw_frame)
             assert b2.killswitch.stopped
-            assert (
-                "客户端已暂停" in (b2.killswitch.reason or "")
-                or "paused or in a different mode" in (b2.killswitch.reason or "")
+            assert "客户端已暂停" in (b2.killswitch.reason or "") or "paused or in a different mode" in (
+                b2.killswitch.reason or ""
             ), b2.killswitch.reason
 
         # 3. Brain-internal approval_stale still triggers "approved target changed" (not swallowed by seed_trace.ERRORS).

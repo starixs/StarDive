@@ -3196,18 +3196,28 @@ final class AppState: ObservableObject {
                 self.reportActivationFunnel("first_command_sent", mode: self.mode.rawValue)
                 if self.usesStarDive { pendingLiveVoiceTurn = true }
             }
-            guard (self.usesSeedRealtime || self.usesStarDive), !self.answerIsProblem else { return }
+            guard self.usesSeedRealtime || self.usesStarDive else { return }
             if line.role == "user" {
                 guard listeningReady else { return }
                 if (self.hostedVoice || self.usesStarDive), line.final == true, line.after_reply != true {
                     partialReply = nil
-                    self.answer = nil
                     self.questionOptions = []
                     self.surfaceStore.dismissEphemeral()
+                    if line.acting != true {
+                        self.barDetail = ""
+                        if self.answerIsProblem {
+                            self.answerIsProblem = false
+                            self.problemPane = nil
+                        }
+                        self.answer = nil
+                    } else if !self.answerIsProblem {
+                        self.answer = nil
+                    }
                     if self.turnProgress == .question { self.progress(.thinking) }
                 }
                 return
             }
+            guard !self.answerIsProblem else { return }
             guard line.role == "agent", listeningReady || self.hasActiveTask || s.hasDrainingLive else { return }
             let isQuestion = line.kind == "question"
             self.showAnswer(line.text, question: isQuestion, options: line.options ?? [])

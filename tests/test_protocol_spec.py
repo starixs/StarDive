@@ -663,10 +663,21 @@ def test_inspect_id_is_a_positive_uint32_for_region_frames_only():
 def test_command_result_schema_requires_canonical_via_and_forbids_zero_delivery_contradiction():
     # Valid canonical receipts (including Windows workspace open-app and zero-delivery refusals)
     for valid in (
-        {"cmd_id": "c1", "ok": True, "at": 1.0, "observed": {"via": "workspace", "open": "app", "opened_app": "Notepad"}},
+        {
+            "cmd_id": "c1",
+            "ok": True,
+            "at": 1.0,
+            "observed": {"via": "workspace", "open": "app", "opened_app": "Notepad"},
+        },
         {"cmd_id": "c2", "ok": False, "at": 1.0, "error": "stale_target", "observed": {"via": "none", "posted": "0"}},
         {"cmd_id": "c3", "ok": False, "at": 1.0, "error": "screen_unavailable", "observed": {"via": "none"}},
-        {"cmd_id": "c4", "ok": False, "at": 1.0, "error": "effect_unknown", "observed": {"via": "hid-events", "posted": "unknown"}},
+        {
+            "cmd_id": "c4",
+            "ok": False,
+            "at": 1.0,
+            "error": "effect_unknown",
+            "observed": {"via": "hid-events", "posted": "unknown"},
+        },
     ):
         assert not errors(envelope("computer.command.results", {"results": [valid]})), valid
 
@@ -674,10 +685,21 @@ def test_command_result_schema_requires_canonical_via_and_forbids_zero_delivery_
     for invalid in (
         {"cmd_id": "b1", "ok": False, "at": 1.0, "error": "stale_target"},
         {"cmd_id": "b2", "ok": True, "at": 1.0, "observed": {}},
-        {"cmd_id": "b3", "ok": True, "at": 1.0, "observed": {"via": "windows-app", "open": "app", "opened_app": "Notepad"}},
+        {
+            "cmd_id": "b3",
+            "ok": True,
+            "at": 1.0,
+            "observed": {"via": "windows-app", "open": "app", "opened_app": "Notepad"},
+        },
         {"cmd_id": "b4", "ok": True, "at": 1.0, "observed": {"via": "unknown-channel"}},
         {"cmd_id": "b5", "ok": False, "at": 1.0, "error": "stale_target", "observed": {"via": "none", "posted": "1"}},
-        {"cmd_id": "b6", "ok": False, "at": 1.0, "error": "effect_unknown", "observed": {"via": "none", "posted": "unknown"}},
+        {
+            "cmd_id": "b6",
+            "ok": False,
+            "at": 1.0,
+            "error": "effect_unknown",
+            "observed": {"via": "none", "posted": "unknown"},
+        },
     ):
         assert errors(envelope("computer.command.results", {"results": [invalid]})), invalid
 
@@ -709,6 +731,4 @@ def test_structured_error_and_live_state_fields_validate_against_spec():
             },
         )
     )
-    assert errors(
-        envelope("live.state", {"on": False, "error": "x", "error_category": "unknown_category"})
-    )
+    assert errors(envelope("live.state", {"on": False, "error": "x", "error_category": "unknown_category"}))
