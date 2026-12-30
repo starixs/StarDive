@@ -5,24 +5,5 @@
     "Unlisted divergences fail immediately.",
     "Every listed (suite, id) MUST still diverge; once a fix lands and the case passes, Swift contract tests fail until the entry is removed."
   ],
-  "cases": [
-    {
-      "suite": "plan_cases",
-      "id": "PLAN-08/drag-polyline-background-17ms-settle-8ms-step",
-      "rule": "R-PLAN-03",
-      "reason": "Pre-Phase-2 #886 drift: EventPlan.swift uses 6 ms per background polyline step instead of contract 8 ms."
-    },
-    {
-      "suite": "plan_cases",
-      "id": "PLAN-11b/scroll-100px-half-to-even-rounds-to-2",
-      "rule": "R-PLAN-08",
-      "reason": "Real Swift rounding divergence: EventPlan.swift:146 calls .rounded() (.toNearestOrAwayFromZero) instead of .rounded(.toNearestOrEven), producing -3 instead of -2 for 100/40=2.5."
-    },
-    {
-      "suite": "error_codes",
-      "id": "ERR-PROBE-03/stale-target-unshared-display",
-      "rule": "R-G2-03",
-      "reason": "Real macOS gap caught by Swift ClientSession probe: ClientSession.swift only checks cmd.target.display when directPixels is true, ignoring target.display mismatches on non-direct Drive clicks."
-    }
-  ]
+  "cases": []
 }

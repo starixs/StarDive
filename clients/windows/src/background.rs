@@ -23,6 +23,7 @@ pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
 pub const WM_SYSKEYDOWN: u32 = 0x0104;
 pub const WM_SYSKEYUP: u32 = 0x0105;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
@@ -291,6 +292,36 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
 /// The messages for planned events, resolving layout-dependent chord keys
 /// (such as `ctrl+-` or `ctrl+/`) through `layout` (VkKeyScanExW).
 pub fn messages_with(events: &[PlannedEvent], layout: &dyn Fn(char) -> Option<i16>) -> Result<Vec<Msg>, String> {
+    // Standalone modifier hold/release (`hold shift`, `release control`, etc.):
+    // emit WM_KEYDOWN / WM_KEYUP directly for safe modifiers (Ctrl/Shift/Alt),
+    // while keeping system modifiers (win/cmd/fn) and dangling multi-event chords refused.
+    if let [ev] = events {
+        if let PlannedEvent::KeyDown { key } | PlannedEvent::KeyUp { key } = ev {
+            if let Some(kind) = classify_modifier(key) {
+                if matches!(kind, ModifierKind::System) {
+                    if key.trim().eq_ignore_ascii_case("fn") {
+                        if let Err(err) = keys::virtual_key(key) {
+                            return Err(err);
+                        }
+                    }
+                    return Err(
+                        "bad_command: system modifier shortcuts (win/cmd/fn) need drive mode on Windows".into(),
+                    );
+                }
+                let vk = match keys::virtual_key(key)? {
+                    Vk::Code(vk) => vk,
+                    Vk::NeedsLayout(_) => return Err(format!("bad_command: unsupported Windows key: {key}")),
+                };
+                let msg = if matches!(ev, PlannedEvent::KeyDown { .. }) {
+                    WM_KEYDOWN
+                } else {
+                    WM_KEYUP
+                };
+                return Ok(vec![Msg::Key { msg, vk }]);
+            }
+        }
+    }
+
     let mut out = Vec::new();
     let mut at: Option<(f64, f64)> = None;
     let mut buttons = 0usize;
@@ -306,6 +337,14 @@ pub fn messages_with(events: &[PlannedEvent], layout: &dyn Fn(char) -> Option<i1
                     return Err("bad_command: modifier+mouse combinations need drive mode on Windows".into());
                 }
                 at = Some((*x, *y));
+                if buttons != 0 {
+                    out.push(Msg::Mouse {
+                        msg: WM_MOUSEMOVE,
+                        x: *x,
+                        y: *y,
+                        wparam: buttons,
+                    });
+                }
             }
             PlannedEvent::MouseDown { button } | PlannedEvent::MouseUp { button } => {
                 if !mods.is_empty() {
@@ -801,6 +840,86 @@ mod tests {
         assert_eq!(key_lparam(WM_KEYUP, 0x1C, false) as u32, 0xC01C_0001);
         assert_eq!(chord_key_lparam(WM_SYSKEYDOWN, 0x21, false, true) as u32, 0x2021_0001);
         assert_eq!(chord_key_lparam(WM_SYSKEYUP, 0x21, false, true) as u32, 0xE021_0001);
+    }
+
+    #[test]
+    fn drag_emits_intermediate_wm_mousemove_with_button_flag() {
+        let ev = [
+            PlannedEvent::MouseMove { x: 10.5, y: 20.5 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::Sleep { ms: 17 },
+            PlannedEvent::MouseMove { x: 60.5, y: 20.5 },
+            PlannedEvent::Sleep { ms: 8 },
+            PlannedEvent::MouseMove { x: 110.5, y: 20.5 },
+            PlannedEvent::Sleep { ms: 8 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        assert_eq!(
+            messages(&ev).unwrap(),
+            vec![
+                Msg::Mouse {
+                    msg: WM_LBUTTONDOWN,
+                    x: 10.5,
+                    y: 20.5,
+                    wparam: MK_LBUTTON
+                },
+                Msg::Sleep { ms: 17 },
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 60.5,
+                    y: 20.5,
+                    wparam: MK_LBUTTON
+                },
+                Msg::Sleep { ms: 8 },
+                Msg::Mouse {
+                    msg: WM_MOUSEMOVE,
+                    x: 110.5,
+                    y: 20.5,
+                    wparam: MK_LBUTTON
+                },
+                Msg::Sleep { ms: 8 },
+                Msg::Mouse {
+                    msg: WM_LBUTTONUP,
+                    x: 110.5,
+                    y: 20.5,
+                    wparam: 0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn standalone_safe_modifier_hold_and_release_work_in_background() {
+        assert_eq!(
+            messages(&[PlannedEvent::KeyDown { key: "shift".into() }]).unwrap(),
+            vec![Msg::Key {
+                msg: WM_KEYDOWN,
+                vk: VK_LSHIFT
+            }]
+        );
+        assert_eq!(
+            messages(&[PlannedEvent::KeyUp { key: "shift".into() }]).unwrap(),
+            vec![Msg::Key {
+                msg: WM_KEYUP,
+                vk: VK_LSHIFT
+            }]
+        );
+        assert_eq!(
+            messages(&[PlannedEvent::KeyDown { key: "control".into() }]).unwrap(),
+            vec![Msg::Key {
+                msg: WM_KEYDOWN,
+                vk: VK_LCONTROL
+            }]
+        );
+        assert_eq!(
+            messages(&[PlannedEvent::KeyUp { key: "option".into() }]).unwrap(),
+            vec![Msg::Key {
+                msg: WM_KEYUP,
+                vk: VK_LMENU
+            }]
+        );
+        let fn_err = messages(&[PlannedEvent::KeyDown { key: "fn".into() }]).unwrap_err();
+        assert!(fn_err.starts_with("bad_command: unsupported Windows key:"), "{fn_err}");
     }
 
     #[test]

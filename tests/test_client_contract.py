@@ -697,14 +697,17 @@ def test_platform_forks_allowlist_blocks_new_platform_branches():
 def _evaluate_python_plan_case(case: dict, mapping: Mapping) -> str | None:
     held = HeldState()
     all_events = []
+    bg = case.get("mode") == "background"
     if "type_text" in case:
-        all_events.extend(plan_events(Command("type", {"text": case["type_text"]}, raw=""), mapping, held))
+        all_events.extend(
+            plan_events(Command("type", {"text": case["type_text"]}, raw=""), mapping, held, background=bg)
+        )
     else:
         for raw in case["lines"]:
             cmd = parse_line(raw)
             if not isinstance(cmd, Command):
                 return f"failed to parse {raw!r}: {cmd!r}"
-            all_events.extend(plan_events(cmd, mapping, held))
+            all_events.extend(plan_events(cmd, mapping, held, background=bg))
 
     if "expect_type_chunks" in case:
         actual_chunks = [e.text for e in all_events if e.kind == "unicode"]

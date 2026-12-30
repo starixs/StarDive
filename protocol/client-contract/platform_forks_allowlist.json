@@ -21,12 +21,6 @@
   },
   "known_unregistered_client_errors": [
     {
-      "file": "clients/windows/src/keys.rs",
-      "token": "unsupported Windows key",
-      "rule": "R-ERR-01",
-      "reason": "Pre-Phase-2 #886 defect: virtual_key returns raw 'unsupported Windows key: <k>' without canonical bad_command prefix (e.g. hold_key fn)."
-    },
-    {
       "file": "clients/core/src/final_gate.rs",
       "code": "input",
       "token": "input: stopped",

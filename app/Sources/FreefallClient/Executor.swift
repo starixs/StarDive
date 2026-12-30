@@ -90,6 +90,40 @@ public final class Executor {
     var resolveFolderReceiver: (CGPoint, pid_t) -> Int? = { Executor.folderReceiver($0, target: $1) }
     var areFolderModifiersClear: () -> Bool = { FolderMenu.modifiersClear() }
 
+    /// Default check for whether a Quartz global point lands on StarDive's own interactive floating UI
+    /// (such as the Agent Island or Corner Answer).
+    static func defaultHitsOwnFloatingWindow(_ pt: CGPoint) -> Bool {
+        if let island = OwnWindows.islandFrameSnapshot, island.contains(pt) { return true }
+        return OwnWindows.snapshot().takingClicks.contains(where: { $0.contains(pt) })
+    }
+
+    /// Checks whether a Quartz global point lands on StarDive's own interactive floating UI.
+    /// Replaceable in tests for isolation; wired by `ClientSession` to its own-island check.
+    var hitsOwnFloatingWindow: (CGPoint) -> Bool = Executor.defaultHitsOwnFloatingWindow
+
+    private func driveHitsOwnFloatingWindow(_ cmd: Command, cursor: CGPoint?, mapping: Mapping?) -> Bool {
+        switch cmd {
+        case .holdMouse:
+            let current = pointerLocation()
+            return hitsOwnFloatingWindow(CGPoint(x: current.x, y: current.y))
+        case .click, .double, .scroll:
+            return cursor.map(hitsOwnFloatingWindow) == true
+        case .drag(_, _, let x2, let y2, let waypoints):
+            if let cursor, hitsOwnFloatingWindow(cursor) { return true }
+            if let m = mapping {
+                for wp in waypoints {
+                    let g = m.toGlobal(Double(wp.x), Double(wp.y))
+                    if hitsOwnFloatingWindow(CGPoint(x: g.x, y: g.y)) { return true }
+                }
+                let drop = m.toGlobal(Double(x2), Double(y2))
+                if hitsOwnFloatingWindow(CGPoint(x: drop.x, y: drop.y)) { return true }
+            }
+            return false
+        default:
+            return false
+        }
+    }
+
     static func isValidBounds(_ rect: CGRect) -> Bool {
         [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height].allSatisfy(\.isFinite)
             && !rect.isEmpty && !rect.isInfinite && !rect.isNull
@@ -733,10 +767,15 @@ public final class Executor {
         // path (AX, pid or HID), including keys held earlier. Where keys go only
         // to the shared app, no system shortcut either. Text typed while cmd or
         // control is held would be shortcuts too.
-        if case .holdMouse = cmd, sharedDisplay != nil || requireSharedDisplay {
+        if case .holdMouse = cmd {
             let current = pointerLocation()
             let p = mode == .drive ? CGPoint(x: current.x, y: current.y) : lastPoint
-            guard acceptsSharedDisplayPoint(p) else {
+            if sharedDisplay != nil || requireSharedDisplay {
+                guard acceptsSharedDisplayPoint(p) else {
+                    return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                }
+            }
+            if mode == .drive, let p, hitsOwnFloatingWindow(p) {
                 return ExecOutcome(ok: false, error: "off_target_window", via: "none")
             }
         }
@@ -822,6 +861,12 @@ public final class Executor {
                 break
             }
         }
+        // Drive own-floating-window safety (`CAP-UX-04` / #419): refuse Drive pointer actions
+        // landing on StarDive's own floating UI (including a dragged Agent Island) with
+        // zero-delivery `off_target_window` rather than letting `IslandPanel.sendEvent` swallow them.
+        if mode == .drive, driveHitsOwnFloatingWindow(cmd, cursor: cursor, mapping: mapping) {
+            return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+        }
         if case .wait(let ms) = cmd {
             guard waitCancelable(ms: ms) else {
                 return ExecOutcome(ok: false, error: "stale_context", via: "none", planned: planned)
@@ -836,7 +881,11 @@ public final class Executor {
                 if let pt { reviewPoints.append(pt) }
             } else {
                 if let pt = cursor { reviewPoints.append(pt) }
-                if case .drag(_, _, let x2, let y2, _) = cmd, let m = mapping {
+                if case .drag(_, _, let x2, let y2, let waypoints) = cmd, let m = mapping {
+                    for wp in waypoints {
+                        let g = m.toGlobal(Double(wp.x), Double(wp.y))
+                        reviewPoints.append(CGPoint(x: g.x, y: g.y))
+                    }
                     let drop = m.toGlobal(Double(x2), Double(y2))
                     reviewPoints.append(CGPoint(x: drop.x, y: drop.y))
                 }

@@ -24,11 +24,9 @@
       "rule": "R-SESS-01",
       "summary": "Strict single-screen-only isolation (max 1 display, drive/background only, unshared display pointer/frontmost/AX isolation and target.display validation).",
       "macos": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["app/Sources/FreefallCore/Protocol.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallCoreTests/ProtocolSpecTests.swift", "app/Tests/FreefallClientTests/ClientContractClientTests.swift"],
-        "reason": "Caught by ERR-PROBE-03 Swift ClientSession probe: ClientSession.swift checks cmd.target.display only in directPixels mode, skipping target.display validation on non-direct Drive clicks.",
-        "tracking": "phase2-align-macos-target-display"
+        "tests": ["app/Tests/FreefallCoreTests/ProtocolSpecTests.swift", "app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
       },
       "windows": {
         "status": "implemented",
@@ -58,18 +56,14 @@
       "rule": "R-PLAN-03",
       "summary": "Adaptive 2-point drag and multi-point polyline drag with consistent cross-platform step/timing semantics and Gate 3/Gate 4 waypoint protection.",
       "macos": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["app/Sources/FreefallCore/EventPlan.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"],
-        "reason": "PR #886 background polyline step is 6 ms instead of 8 ms, EventPlan.swift scroll rounding uses .toNearestOrAwayFromZero instead of half-to-even (PLAN-11b), Gate 3 ROI and Gate 4 confirm_token ignore intermediate waypoints, and _release_held_keys clears confirm_token on turn end.",
-        "tracking": "phase2-fix-primitives-886"
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "app/Tests/FreefallClientTests/Phase2PrimitivesAndSafetyTests.swift"]
       },
       "windows": {
-        "status": "pending",
-        "code": ["clients/core/src/plan.rs", "clients/windows/src/background.rs", "clients/windows/src/win/input.rs"],
-        "tests": ["clients/core/tests/client_contract.rs"],
-        "reason": "PR #886 Windows Background drops intermediate MouseMove events, plan.rs lacks background drag timing and uses physical pixels vs logical points for dist/24, and WinInput::drive reports at at drag start instead of mouse_up.",
-        "tracking": "phase2-fix-primitives-886"
+        "status": "implemented",
+        "code": ["clients/core/src/plan.rs", "clients/core/src/session.rs", "clients/windows/src/background.rs", "clients/windows/src/win/input.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"]
       }
     },
     {
@@ -78,18 +72,14 @@
       "rule": "R-PLAN-10",
       "summary": "Idempotent hold_key/release_key modifiers in Drive and Background with canonical error handling and confirm_token preservation.",
       "macos": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["app/Sources/FreefallCore/EventPlan.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"],
-        "reason": "PR #886 brain turn-end _release_held_keys dispatches release <key>, wiping pending Gate 4 confirm_token before user verbal approval.",
-        "tracking": "phase2-fix-primitives-886"
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "app/Tests/FreefallClientTests/Phase2PrimitivesAndSafetyTests.swift"]
       },
       "windows": {
-        "status": "pending",
-        "code": ["clients/core/src/plan.rs", "clients/windows/src/background.rs", "clients/windows/src/keys.rs"],
-        "tests": ["clients/core/tests/client_contract.rs"],
-        "reason": "PR #886 Windows Background rejects hold/release with bad_command (killing tasks), plan.rs hold/release is non-idempotent, and hold_key fn returns non-canonical 'unsupported Windows key: fn'.",
-        "tracking": "phase2-fix-primitives-886"
+        "status": "implemented",
+        "code": ["clients/core/src/plan.rs", "clients/core/src/session.rs", "clients/windows/src/background.rs", "clients/windows/src/keys.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"]
       }
     },
     {
@@ -103,11 +93,9 @@
         "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"]
       },
       "windows": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["clients/core/src/lines.rs", "clients/windows/src/keys.rs"],
-        "tests": ["clients/core/tests/client_contract.rs"],
-        "reason": "12 parse-time key alias and unknown-key cases (KEY-14..25 in pending_rust.json) remain deferred to dispatch-time lookup in clients/windows/src/keys.rs.",
-        "tracking": "phase2-burndown-pending-rust-keys"
+        "tests": ["clients/core/tests/client_contract.rs"]
       }
     },
     {
@@ -116,11 +104,9 @@
       "rule": "R-G1-01",
       "summary": "Five-gate FinalReviewGate temporal/epoch/takeover-cooldown fence and InputArbiter double-Esc kill switch.",
       "macos": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["app/Sources/FreefallCore/FinalReviewGate.swift", "app/Sources/FreefallCore/Safety.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"],
-        "reason": "ClientSession.swift:2223 ignores optional LiveActivity.epoch when advancing FinalReviewGate's epoch floor, unlike Rust clients/core/src/session.rs:1814.",
-        "tracking": "phase2-align-macos-live-activity-epoch"
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "app/Tests/FreefallClientTests/Phase2PrimitivesAndSafetyTests.swift"]
       },
       "windows": {
         "status": "implemented",
@@ -352,11 +338,9 @@
       "rule": "R-PROD-19",
       "summary": "Draggable Agent Island with per-display persistence, center-top anchoring, live clamp, 8pt snap-back, double-click/menu reset, and symmetric Drive own-window safety.",
       "macos": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["app/Sources/FreefallApp/IslandPanel.swift", "app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallClient/Executor.swift"],
-        "tests": ["app/Tests/FreefallAppTests/IslandDragRepositionTests.swift"],
-        "reason": "PR #419 triggers Drive physical takeover on island drag (.mouseDrag missing from isOwnIslandInteraction) and silently swallows Drive clicks over a dragged island as ok:true instead of off_target_window.",
-        "tracking": "phase2-align-island-drag-419"
+        "tests": ["app/Tests/FreefallAppTests/IslandDragRepositionTests.swift", "app/Tests/FreefallClientTests/Phase2PrimitivesAndSafetyTests.swift"]
       },
       "windows": {
         "status": "pending",

@@ -793,17 +793,21 @@ fn evaluate_plan_case(c: &PlanCase, map: &Mapping) -> Option<String> {
         return Some("missing lines".into());
     };
     let mut events = Vec::new();
+    let mut held = plan::Held::default();
+    let opts = plan::PlanOptions {
+        background: c.mode == "background",
+        scale: 1.0,
+    };
     for raw in raw_lines {
         let parsed = match lines::parse(raw) {
             Ok(line) => line,
             Err(err) => return Some(format!("lines::parse({raw:?}) failed: {err}")),
         };
-        match plan::plan(&parsed, map) {
+        match plan::plan_with(&parsed, map, Some(&mut held), opts) {
             Ok(evs) => events.extend(evs),
-            Err(e) => return Some(format!("plan::plan({raw:?}) failed: {e}")),
+            Err(e) => return Some(format!("plan::plan_with({raw:?}) failed: {e}")),
         }
     }
-    let _ = &c.mode;
 
     if let Some(exp) = &c.expect_drag {
         if events.len() < 4 {

@@ -1868,6 +1868,17 @@ class QwenDirectLiveAgent:
             return
         from ..server.dispatch import LiveStep
 
+        if self._pending_confirm is not None:
+            # Release stuck modifiers via `release all` while a Gate 4 confirm_token is
+            # awaiting user verbal approval so client confirmation state is never wiped.
+            parsed = parse_line("release all", width=frame.width, height=frame.height)
+            if isinstance(parsed, Command):
+                with suppress(Exception):
+                    step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
+                    async with asyncio.timeout(1.5):
+                        await self.s.dispatch(parsed, step)
+            return
+
         for k in keys:
             parsed = parse_line(f"release {k}", width=frame.width, height=frame.height)
             if not isinstance(parsed, Command):

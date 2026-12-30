@@ -81,7 +81,7 @@ SCROLL_PX_PER_LINE = 40
 TYPE_CHUNK = 20  # CGEventKeyboardSetUnicodeString handles up to 20 UTF-16 units
 
 
-def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[OSEvent]:
+def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState, *, background: bool = False) -> list[OSEvent]:
     """Translate one command. Mutates `held` for hold/release."""
     a = cmd.args
     f = held.flags
@@ -106,6 +106,7 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
         return evs
 
     if v == "drag":
+        settle_ms = 17 if background else 50
         pts = a.get("points")
         if isinstance(pts, list) and len(pts) > 2:
             gpts = [mapping.to_global(p[0], p[1]) for p in pts]
@@ -113,7 +114,7 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
             evs = [
                 OSEvent("mouse_move", x0, y0, flags=f),
                 OSEvent("mouse_down", x0, y0, flags=f),
-                OSEvent("sleep", ms=50),
+                OSEvent("sleep", ms=settle_ms),
             ]
             substeps = 2
             for idx in range(len(gpts) - 1):
@@ -128,9 +129,13 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
             return evs
         x1, y1 = mapping.to_global(a["x1"], a["y1"])
         x2, y2 = mapping.to_global(a["x2"], a["y2"])
-        evs = [OSEvent("mouse_move", x1, y1, flags=f), OSEvent("mouse_down", x1, y1, flags=f), OSEvent("sleep", ms=50)]
+        evs = [
+            OSEvent("mouse_move", x1, y1, flags=f),
+            OSEvent("mouse_down", x1, y1, flags=f),
+            OSEvent("sleep", ms=settle_ms),
+        ]
         steps = max(8, min(32, int(math.hypot(x2 - x1, y2 - y1) / 24.0)))
-        step_ms = 8 if steps > 8 else 12
+        step_ms = 8 if (background or steps > 8) else 12
         for i in range(1, steps + 1):
             evs.append(OSEvent("mouse_drag", x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, flags=f))
             evs.append(OSEvent("sleep", ms=step_ms))

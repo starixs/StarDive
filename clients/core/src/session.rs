@@ -232,6 +232,7 @@ struct PendingDialogueConfirm {
     display: u32,
     point: Option<(f64, f64)>,
     drop_point: Option<(f64, f64)>,
+    waypoints: Vec<(f64, f64)>,
     is_click: bool,
     is_focus_key: bool,
     is_return_submit: bool,
@@ -262,12 +263,13 @@ fn dialogue_verb_tag(line: &Line) -> &'static str {
 }
 
 /// True for non-acting commands (`wait`, `say`/`done`/`note`/`task`/`inspect`/`point`,
-/// `release all`, and overlay draw/clear/copy annotations) that must NOT wipe an issued
-/// Dialogue Consent token (`dialogue_confirm`), matching macOS `ClientSession.pump()`.
+/// `release <key>`/`release all`, and overlay draw/clear/copy annotations) that must NOT wipe
+/// an issued Dialogue Consent token (`dialogue_confirm`), matching macOS `ClientSession.pump()`.
 fn preserves_dialogue_confirm(line: &str) -> bool {
-    if matches!(lines::parse(line), Ok(Line::Wait { .. } | Line::NoInput { .. }))
-        || matches!(lines::parse(line), Ok(Line::Release { key }) if key == "all")
-    {
+    if matches!(
+        lines::parse(line),
+        Ok(Line::Wait { .. } | Line::NoInput { .. } | Line::Release { .. })
+    ) {
         return true;
     }
     let trimmed = line.trim();
@@ -299,6 +301,13 @@ fn points_within_px(a: Option<(f64, f64)>, b: Option<(f64, f64)>, max_px: f64) -
         (None, None) => true,
         _ => false,
     }
+}
+
+fn waypoints_within_px(a: &[(f64, f64)], b: &[(f64, f64)], max_px: f64) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&(ax, ay), &(bx, by))| (ax - bx).hypot(ay - by) <= max_px)
 }
 
 pub struct Client<T: Transport> {
@@ -2248,23 +2257,36 @@ impl<T: Transport> Client<T> {
         &mut self,
         point: (f64, f64),
         drop_point: Option<(f64, f64)>,
+        waypoints: &[(f64, f64)],
         budget_ms: u64,
     ) -> ax_guard::AxReadOutcome {
-        let primary = self.b.ax.review_point_with_budget(point.0, point.1, None, budget_ms);
-        if let Some((dx, dy)) = drop_point {
-            let primary_risky = primary.is_failure()
-                || primary
+        let is_risky = |out: &ax_guard::AxReadOutcome| {
+            out.is_failure()
+                || out
                     .snapshot()
-                    .is_some_and(|s| ax_guard::match_risk_keyword(s, false).is_some());
-            if !primary_risky {
-                let drop_out = self.b.ax.review_point_with_budget(dx, dy, None, budget_ms);
-                let drop_risky = drop_out.is_failure()
-                    || drop_out
-                        .snapshot()
-                        .is_some_and(|s| ax_guard::match_risk_keyword(s, false).is_some());
-                if drop_risky {
-                    return drop_out;
-                }
+                    .is_some_and(|s| ax_guard::match_risk_keyword(s, false).is_some())
+        };
+        let primary = self.b.ax.review_point_with_budget(point.0, point.1, None, budget_ms);
+        if is_risky(&primary) {
+            return primary;
+        }
+        let mut extras: Vec<(f64, f64)> = Vec::new();
+        if let Some(dp) = drop_point {
+            extras.push(dp);
+        }
+        if waypoints.len() <= 8 {
+            extras.extend_from_slice(waypoints);
+        } else {
+            let n = waypoints.len();
+            for i in 0..8 {
+                let idx = (i * (n - 1)) / 7;
+                extras.push(waypoints[idx]);
+            }
+        }
+        for (wx, wy) in extras {
+            let extra_out = self.b.ax.review_point_with_budget(wx, wy, None, budget_ms);
+            if is_risky(&extra_out) {
+                return extra_out;
             }
         }
         primary
@@ -2450,7 +2472,24 @@ impl<T: Transport> Client<T> {
         if has_real_mapping && self.b.capture.display_bounds(self.cfg.scope.display()) != Some(mapping.region) {
             return Err("stale_target".into());
         }
-        let events = plan::plan(&line, &mapping)?;
+        let display_scale = self
+            .b
+            .capture
+            .displays()
+            .into_iter()
+            .find(|d| d.id == self.cfg.scope.display())
+            .map(|d| d.scale)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+        let events = plan::plan_with(
+            &line,
+            &mapping,
+            None,
+            plan::PlanOptions {
+                background: self.cfg.mode == Mode::Background,
+                scale: display_scale,
+            },
+        )?;
         let mut cursor = self.b.probe.pointer();
         for ev in &events {
             match ev {
@@ -2474,18 +2513,29 @@ impl<T: Transport> Client<T> {
         let direct_review =
             self.seed_live || c.epoch.is_some() || c.sensitive_intent == Some(true) || c.confirm_handoff == Some(true);
         // Gate 3 (<0.5 ms): 64x64 local ROI mutation check before pointer actions
-        // (ADR 0001: check both start and drop target for drags, plus scroll and move;
-        // gated on `direct_review`, matching macOS).
+        // (ADR 0001: check start, all polyline waypoints, and drop target for drags,
+        // plus scroll and move; gated on `direct_review`, matching macOS).
         if direct_review {
-            let (roi_first, roi_second) = match &line {
+            let mut roi_points: Vec<(i64, i64)> = Vec::new();
+            match &line {
                 Line::Click { x, y, .. } | Line::Double { x, y } | Line::Scroll { x, y, .. } | Line::Move { x, y } => {
-                    (Some((*x, *y)), None)
+                    roi_points.push((*x, *y));
                 }
-                Line::Drag { x1, y1, x2, y2, .. } => (Some((*x1, *y1)), Some((*x2, *y2))),
-                _ => (None, None),
-            };
+                Line::Drag {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    waypoints,
+                } => {
+                    roi_points.push((*x1, *y1));
+                    roi_points.extend(waypoints.iter().copied());
+                    roi_points.push((*x2, *y2));
+                }
+                _ => {}
+            }
             if let Some(seq) = seq_opt {
-                for (fx, fy) in [roi_first, roi_second].into_iter().flatten() {
+                for (fx, fy) in roi_points {
                     if self.b.capture.check_roi_mutated(
                         seq,
                         fx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
@@ -2541,6 +2591,13 @@ impl<T: Transport> Client<T> {
             } else {
                 None
             };
+            let drag_waypoints_f: Vec<(f64, f64)> = match &line {
+                Line::Drag { waypoints, .. } => waypoints
+                    .iter()
+                    .filter_map(|&(wx, wy)| mapping.to_global(wx, wy).ok())
+                    .collect(),
+                _ => Vec::new(),
+            };
             let point = point_f.map(|(x, y)| (x.round() as i32, y.round() as i32));
             if let Some(approved_review) = approved {
                 match approved_review {
@@ -2554,6 +2611,7 @@ impl<T: Transport> Client<T> {
                             dialogue_verb_tag(&line) == d.verb
                                 && points_within_px(point_f, d.point, 2.5)
                                 && points_within_px(drop_point_f, d.drop_point, 2.5)
+                                && waypoints_within_px(&drag_waypoints_f, &d.waypoints, 2.5)
                         } else {
                             c.line == d.line
                         };
@@ -2578,7 +2636,7 @@ impl<T: Transport> Client<T> {
                         if d.is_click || d.is_focus_key {
                             let budget = ax_guard::APPROVED_QUERY_BUDGET_MS;
                             let current_ax = if let Some(pt) = point_f {
-                                self.inspect_pointer_outcome(pt, drop_point_f, budget)
+                                self.inspect_pointer_outcome(pt, drop_point_f, &drag_waypoints_f, budget)
                             } else {
                                 self.b.ax.review_focused_with_budget(None, budget)
                             };
@@ -2623,7 +2681,7 @@ impl<T: Transport> Client<T> {
                     ax_guard::QUERY_BUDGET_MS
                 };
                 let outcome = if let Some(pt) = point_f {
-                    Some(self.inspect_pointer_outcome(pt, drop_point_f, ax_budget))
+                    Some(self.inspect_pointer_outcome(pt, drop_point_f, &drag_waypoints_f, ax_budget))
                 } else if pointer_review {
                     // Pointer press without readable coordinates (e.g. `hold mouse` with no probe):
                     // fail closed on sensitive turns rather than skipping Gate 4.
@@ -2701,6 +2759,7 @@ impl<T: Transport> Client<T> {
                             display: self.cfg.scope.display(),
                             point: point_f,
                             drop_point: drop_point_f,
+                            waypoints: drag_waypoints_f,
                             is_click: pointer_review,
                             is_focus_key,
                             is_return_submit,
@@ -2775,6 +2834,31 @@ impl<T: Transport> Client<T> {
         } else {
             events
         };
+        // Idempotent hold/release (`R-PLAN-10`): suppress duplicate hold on an already-held
+        // key/button or release on an unheld key.
+        match events.as_slice() {
+            [plan::PlannedEvent::KeyDown { key }] => {
+                let canon = plan::canonical_plan_key(key);
+                if self.b.input.held().iter().any(|h| plan::canonical_plan_key(h) == canon) {
+                    return Ok(json!({ "via": "noop" }));
+                }
+            }
+            [plan::PlannedEvent::KeyUp { key }] => {
+                let canon = plan::canonical_plan_key(key);
+                if !self.b.input.held().iter().any(|h| plan::canonical_plan_key(h) == canon) {
+                    return Ok(json!({ "via": "noop" }));
+                }
+            }
+            [plan::PlannedEvent::MouseDown { button }] => {
+                let held_names = self
+                    .button_report()
+                    .unwrap_or_else(|| self.unreported_buttons.names());
+                if held_names.iter().any(|h| plan::mouse_button(h) == Some(*button)) {
+                    return Ok(json!({ "via": "noop" }));
+                }
+            }
+            _ => {}
+        }
         if let Some((x, y)) = events.iter().rev().find_map(|event| match event {
             plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
             _ => None,
@@ -4168,5 +4252,286 @@ mod tests {
         assert_eq!(r["ok"], false);
         assert_eq!(r["error"], "off_target_window");
         assert!(handles.posted.borrow().is_empty());
+    }
+
+    #[test]
+    fn release_key_preserves_dialogue_confirm_and_idempotent_hold_release_are_noop() {
+        assert!(preserves_dialogue_confirm("release shift"));
+        assert!(preserves_dialogue_confirm("release control"));
+        assert!(preserves_dialogue_confirm("release all"));
+        assert!(preserves_dialogue_confirm("release mouse"));
+
+        let (mut backends, handles) = fakes::backends();
+        struct RiskyClickAx;
+        impl crate::backend::Accessibility for RiskyClickAx {
+            fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _t: TargetBinding,
+                _e: &crate::protocol::AxElement,
+                _a: &crate::backend::AxAction,
+            ) -> Result<&'static str, String> {
+                Ok("ax")
+            }
+            fn review_point(&mut self, _x: f64, _y: f64, _t: Option<TargetBinding>) -> crate::ax_guard::AxReadOutcome {
+                crate::ax_guard::AxReadOutcome::Resolved(crate::ax_guard::AxTargetSnapshot {
+                    role: "Button".into(),
+                    title: "永久删除".into(),
+                    ..Default::default()
+                })
+            }
+        }
+        backends.ax = Box::new(RiskyClickAx);
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.confirm_risky = true;
+        cfg.confirm = ConfirmPolicy::Defer;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Idempotent hold / duplicate hold / release / duplicate release.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "cmds": [
+                    {"cmd_id": "h1", "line": "hold shift", "mode": "drive", "seq": 1, "frame_seq": 1},
+                    {"cmd_id": "h2", "line": "hold shift", "mode": "drive", "seq": 1, "frame_seq": 1}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let msgs = drain(&mut peer);
+        assert_eq!(msgs[0]["data"]["results"][0]["observed"]["via"], "hid-events");
+        assert_eq!(msgs[0]["data"]["results"][1]["observed"]["via"], "noop");
+        assert_eq!(handles.posted.borrow().len(), 1);
+
+        // Trigger Gate 4 confirmation handoff while shift is held.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.1,
+            2,
+            &json!({
+                "cmds": [{
+                    "cmd_id": "c1",
+                    "line": "click 500 300",
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1,
+                    "confirm_handoff": true
+                }]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let ask_msgs = drain(&mut peer);
+        let ask = &ask_msgs[0]["data"]["results"][0];
+        assert_eq!(ask["ok"], false);
+        assert_eq!(ask["error"], "local_ax_guard_confirm");
+        let token = ask["observed"]["confirm_token"].as_str().unwrap().to_string();
+
+        // Turn-end `release shift` + duplicate `release shift` must preserve confirm_token!
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.2,
+            3,
+            &json!({
+                "cmds": [
+                    {"cmd_id": "r1", "line": "release shift", "mode": "drive", "seq": 1, "frame_seq": 1, "epoch": 1},
+                    {"cmd_id": "r2", "line": "release shift", "mode": "drive", "seq": 1, "frame_seq": 1, "epoch": 1}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let rels = drain(&mut peer);
+        assert_eq!(rels[0]["data"]["results"][0]["observed"]["via"], "hid-events");
+        assert_eq!(rels[0]["data"]["results"][1]["observed"]["via"], "noop");
+
+        // Retry with confirm_token still succeeds cleanly.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.3,
+            4,
+            &json!({
+                "cmds": [{
+                    "cmd_id": "c2",
+                    "line": "click 500 300",
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1,
+                    "confirm_token": token
+                }]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let ok_msgs = drain(&mut peer);
+        let ok = &ok_msgs[0]["data"]["results"][0];
+        assert_eq!(ok["ok"], true, "confirm_token must survive release <key>: {ok:?}");
+    }
+
+    #[test]
+    fn polyline_drag_checks_intermediate_waypoints_in_gate3_and_gate4() {
+        struct WaypointRoiCapture {
+            inner: fakes::FakeCapture,
+            mutated_at: (i32, i32),
+        }
+        impl crate::backend::Capture for WaypointRoiCapture {
+            fn displays(&self) -> Vec<crate::protocol::DisplayInfo> {
+                self.inner.displays()
+            }
+            fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+                self.inner.display_bounds(display)
+            }
+            fn grab(&mut self, display: u32, plan: &privacy::CapturePlan) -> Result<crate::backend::Frame, String> {
+                self.inner.grab(display, plan)
+            }
+            fn check_roi_mutated(&mut self, _source_seq: u32, x: i32, y: i32, _radius: u32) -> bool {
+                (x, y) == self.mutated_at
+            }
+        }
+        struct WaypointRiskAx;
+        impl crate::backend::Accessibility for WaypointRiskAx {
+            fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _t: TargetBinding,
+                _e: &crate::protocol::AxElement,
+                _a: &crate::backend::AxAction,
+            ) -> Result<&'static str, String> {
+                Ok("ax")
+            }
+            fn review_point(&mut self, x: f64, y: f64, _t: Option<TargetBinding>) -> crate::ax_guard::AxReadOutcome {
+                if (x - 640.5).abs() <= 5.0 && (y - 400.5).abs() <= 5.0 {
+                    crate::ax_guard::AxReadOutcome::Resolved(crate::ax_guard::AxTargetSnapshot {
+                        role: "Button".into(),
+                        title: "永久删除".into(),
+                        ..Default::default()
+                    })
+                } else {
+                    crate::ax_guard::AxReadOutcome::Resolved(crate::ax_guard::AxTargetSnapshot {
+                        role: "Button".into(),
+                        title: "Safe".into(),
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+
+        // 1. Gate 3 ROI vetoes when only intermediate waypoint (300, 300) mutated.
+        let (mut backends, handles) = fakes::backends();
+        backends.capture = Box::new(WaypointRoiCapture {
+            inner: fakes::FakeCapture::new(),
+            mutated_at: (300, 300),
+        });
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.confirm_risky = false;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "cmds": [{
+                    "cmd_id": "g3wp",
+                    "line": "drag 100 100 300 300 100 200",
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1
+                }]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let r_msgs = drain(&mut peer);
+        let r = &r_msgs[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "stale_target");
+        assert!(handles.posted.borrow().is_empty());
+
+        // 2. Gate 4 inspects intermediate waypoint (640, 400) and rejects shifted waypoint on retry.
+        let (mut backends2, handles2) = fakes::backends();
+        backends2.ax = Box::new(WaypointRiskAx);
+        let mut cfg2 = ClientConfig::new("stardive-windows/0.1");
+        cfg2.platform = Some("windows".into());
+        cfg2.confirm_risky = true;
+        cfg2.confirm = ConfirmPolicy::Defer;
+        let (end2, mut peer2) = mem_pair();
+        let mut c2 = Client::new(cfg2, end2, backends2);
+        assert!(c2.capture_once().unwrap());
+        drain(&mut peer2);
+        peer2
+            .send_text(encode(
+                ev::COMMANDS,
+                Some("s1"),
+                1.0,
+                1,
+                &json!({
+                    "cmds": [{
+                        "cmd_id": "g4wp1",
+                        "line": "drag 100 100 640 400 100 200",
+                        "mode": "drive",
+                        "seq": 1,
+                        "frame_seq": 1,
+                        "epoch": 1,
+                        "confirm_handoff": true
+                    }]
+                }),
+            ))
+            .unwrap();
+        c2.pump(Duration::from_millis(50)).unwrap();
+        let ask_msgs = drain(&mut peer2);
+        let ask = &ask_msgs[0]["data"]["results"][0];
+        assert_eq!(ask["ok"], false);
+        assert_eq!(ask["error"], "local_ax_guard_confirm");
+        let token = ask["observed"]["confirm_token"].as_str().unwrap().to_string();
+
+        // Retry with shifted intermediate waypoint -> stale_target!
+        peer2
+            .send_text(encode(
+                ev::COMMANDS,
+                Some("s1"),
+                1.1,
+                2,
+                &json!({
+                    "cmds": [{
+                        "cmd_id": "g4wp2",
+                        "line": "drag 100 100 700 400 100 200",
+                        "mode": "drive",
+                        "seq": 1,
+                        "frame_seq": 1,
+                        "epoch": 1,
+                        "confirm_token": token
+                    }]
+                }),
+            ))
+            .unwrap();
+        c2.pump(Duration::from_millis(50)).unwrap();
+        let shifted_msgs = drain(&mut peer2);
+        let shifted = &shifted_msgs[0]["data"]["results"][0];
+        assert_eq!(shifted["ok"], false);
+        assert_eq!(shifted["error"], "stale_target");
+        assert!(handles2.posted.borrow().is_empty());
     }
 }

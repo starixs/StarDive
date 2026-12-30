@@ -19,18 +19,6 @@
       "reason": "src/freefall/act/keys.py maps 'delete' inside press combos to 'forwarddelete' when sys.platform == 'win32'."
     },
     {
-      "suite": "plan_cases",
-      "id": "PLAN-07/drag-short-2pt-background-17ms-settle-8ms-step",
-      "rule": "R-PLAN-03",
-      "reason": "src/freefall/act/events.py plan_events does not take a background mode parameter and always emits 50 ms settle / 12 ms step."
-    },
-    {
-      "suite": "plan_cases",
-      "id": "PLAN-08/drag-polyline-background-17ms-settle-8ms-step",
-      "rule": "R-PLAN-03",
-      "reason": "src/freefall/act/events.py plan_events does not take a background mode parameter and always emits 50 ms settle for polyline drags."
-    },
-    {
       "suite": "readme_guard",
       "id": "README-01/no-banned-legacy-product-identity",
       "rule": "R-NAMING-01",

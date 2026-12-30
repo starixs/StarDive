@@ -305,14 +305,23 @@ def stale(cmd, frame, latest, now):
         return True
     if now - frame.t <= 1.5 or frame.jpeg == latest.jpeg:
         return False
-    x, y = point["x"], point["y"]
-    u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
-    x0 = max(0, min(x, u) - 8)
-    y0 = max(0, min(y, v) - 8)
-    x1 = min(frame.width, max(x, u) + 9)
-    y1 = min(frame.height, max(y, v) + 9)
+    xs = [point["x"]]
+    ys = [point["y"]]
+    if "x2" in cmd.args and "y2" in cmd.args:
+        xs.append(cmd.args["x2"])
+        ys.append(cmd.args["y2"])
+    pts = cmd.args.get("points")
+    if cmd.verb == "drag" and isinstance(pts, list):
+        for p in pts:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                xs.append(p[0])
+                ys.append(p[1])
+    x0 = max(0, min(xs) - 8)
+    y0 = max(0, min(ys) - 8)
+    x1 = min(frame.width, max(xs) + 9)
+    y1 = min(frame.height, max(ys) + 9)
     box = (x0, y0, x1, y1)
-    single_point = x == u and y == v
+    single_point = cmd.verb != "drag" and min(xs) == max(xs) and min(ys) == max(ys)
 
     with Image.open(BytesIO(frame.jpeg)) as im_a, Image.open(BytesIO(latest.jpeg)) as im_b:
         return _patch_changed(im_a.crop(box), im_b.crop(box), single_point=single_point)

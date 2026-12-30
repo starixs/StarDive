@@ -63,6 +63,10 @@ pub struct WinInput {
     desktop: bool,
     display_filter: DisplayFilter,
     held: Held,
+    /// Keys held via background `WM_KEYDOWN` messages (kept separate from global Drive `held`
+    /// so `modifier_guard` and `SendInput` release never confuse background and hardware state).
+    bg_held: Held,
+    bg_target: Option<(TargetBinding, Option<isize>)>,
     activated: Option<super::launch::Activation>,
     // Full-screen background typing stays bound to the last successful click.
     clicked: Option<(TargetBinding, isize)>,
@@ -537,6 +541,20 @@ fn is_release_only(records: &[Record]) -> bool {
         })
 }
 
+fn is_drag_sequence(events: &[PlannedEvent]) -> bool {
+    let mut saw_down = false;
+    let mut saw_move_after_down = false;
+    for e in events {
+        match e {
+            PlannedEvent::MouseDown { .. } => saw_down = true,
+            PlannedEvent::MouseMove { .. } if saw_down => saw_move_after_down = true,
+            PlannedEvent::MouseUp { .. } if saw_move_after_down => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Unconditional release path (1:1 with macOS #699 `Executor.releaseAll`):
 /// never gated by `desktop_guard` or `RunInterrupt` so held keys/buttons are
 /// always released on stop or focus shift.
@@ -825,7 +843,11 @@ impl WinInput {
         // Record the exact pre-dispatch instant only once Windows actually accepts
         // at least one non-release record (`sent > 0`), so blocked/UIPI SendInput(0)
         // never masquerades as posted input for post-action verification.
+        // For drags, update `drop_posted_at` when the final mouse-up completes
+        // (matching macOS `Executor.swift` postAll `droppedAt`).
+        let is_drag = is_drag_sequence(events);
         let mut first_posted_at: Option<Instant> = None;
+        let mut drop_posted_at: Option<Instant> = None;
         let driven = keys::drive_checked(
             events,
             screen,
@@ -836,7 +858,17 @@ impl WinInput {
                     batch,
                     |records| {
                         if is_release_only(records) {
-                            return super::interrupt::send(records, self.swapped, send_release_raw);
+                            let sent = super::interrupt::send(records, self.swapped, send_release_raw);
+                            if is_drag
+                                && sent > 0
+                                && first_posted_at.is_some()
+                                && records.iter().any(|r| {
+                                    matches!(r, Record::Mouse { flags, .. } if flags & (0x04 | 0x10 | 0x40) != 0)
+                                })
+                            {
+                                drop_posted_at = Some(Instant::now());
+                            }
+                            return sent;
                         }
                         if let Err(err) = super::desktop_guard::require_dispatch() {
                             if dispatch_err.is_none() {
@@ -848,6 +880,14 @@ impl WinInput {
                         let sent = super::interrupt::send(records, self.swapped, send_raw);
                         if sent > 0 && first_posted_at.is_none() {
                             first_posted_at = Some(pre);
+                        }
+                        if is_drag
+                            && sent > 0
+                            && records.iter().any(|r| {
+                                matches!(r, Record::Mouse { flags, .. } if flags & (0x04 | 0x10 | 0x40) != 0)
+                            })
+                        {
+                            drop_posted_at = Some(Instant::now());
                         }
                         sent
                     },
@@ -863,8 +903,12 @@ impl WinInput {
             },
             &super::interrupt::check,
         );
-        self.posted_at = first_posted_at;
-        if first_posted_at.is_some() {
+        self.posted_at = if driven.is_ok() {
+            drop_posted_at.or(first_posted_at)
+        } else {
+            first_posted_at
+        };
+        if self.posted_at.is_some() {
             self.posted_via = Some("hid-events");
         }
         self.held_layout.after_batch(&self.held, layout);
@@ -955,6 +999,7 @@ impl Input for WinInput {
                 &mut self.posted_via,
             )?;
             self.record_background_target(target.pid);
+            self.note_bg_held(events, target, None);
             return Ok(res);
         }
         match mode {
@@ -1005,7 +1050,9 @@ impl Input for WinInput {
                         (TargetBinding { pid, start_time }, owner_hwnd, wheel)
                     }
                     None => {
-                        let (b, id) = previous.ok_or("off_target_window")?;
+                        let (b, id) = previous
+                            .or_else(|| self.bg_target.and_then(|(b, h)| h.map(|id| (b, id))))
+                            .ok_or("off_target_window")?;
                         (b, id, false)
                     }
                 };
@@ -1017,6 +1064,7 @@ impl Input for WinInput {
                     &mut self.posted_at,
                     &mut self.posted_via,
                 )?;
+                self.note_bg_held(events, binding, Some(id));
                 if !is_wheel {
                     self.clicked = Some((binding, id));
                 }
@@ -1028,7 +1076,13 @@ impl Input for WinInput {
     }
 
     fn held(&self) -> Vec<String> {
-        self.held.names()
+        let mut names = self.held.names();
+        for name in self.bg_held.names() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
     }
 
     fn release_all(&mut self) -> Result<Vec<String>, String> {
@@ -1073,21 +1127,68 @@ impl WinInput {
         });
     }
 
+    fn note_bg_held(&mut self, events: &[PlannedEvent], target: TargetBinding, clicked: Option<isize>) {
+        for e in events {
+            if matches!(e, PlannedEvent::KeyDown { .. } | PlannedEvent::KeyUp { .. }) {
+                self.bg_held.apply(e);
+            }
+        }
+        if self.bg_held.is_empty() {
+            self.bg_target = None;
+        } else {
+            self.bg_target = Some((target, clicked));
+        }
+    }
+
+    fn release_bg_held(&mut self) -> Vec<String> {
+        if self.bg_held.is_empty() {
+            self.bg_target = None;
+            return Vec::new();
+        }
+        let names = self.bg_held.names();
+        let ups = self.bg_held.release_events();
+        self.bg_held.clear();
+        if let Some((target, clicked)) = self.bg_target.take() {
+            let display_spec = self.display_filter.resolve();
+            let mut at = None;
+            let mut via = None;
+            for up in &ups {
+                let _ = background(
+                    std::slice::from_ref(up),
+                    target,
+                    clicked,
+                    display_spec.as_deref(),
+                    &mut at,
+                    &mut via,
+                );
+            }
+        }
+        names
+    }
+
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
         self.posted_at = None;
         if super::interrupt::token_stopped() {
             // The independent release path owns the accepted records.
-            let names = self.held.names();
+            let mut names = self.held.names();
+            for n in self.bg_held.names() {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
             self.held.clear();
+            self.bg_held.clear();
+            self.bg_target = None;
             self.held_layout = Default::default();
             self.clicked = None;
             self.last_bg_target = None;
             return Ok(names);
         }
+        let bg_released = self.release_bg_held();
         if self.held.is_empty() {
-            return Ok(Vec::new());
+            return Ok(bg_released);
         }
-        let names = self.held.names();
+        let mut names = self.held.names();
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_release(front_layout);
         let records = records_for(&self.held, screen, &layout_fn(layout));
@@ -1097,9 +1198,19 @@ impl WinInput {
         // never block key-up/button-up on desktop_guard.
         if super::interrupt::send(&records, self.swapped, send_release_raw) < records.len() {
             if super::interrupt::token_stopped() {
+                for n in bg_released {
+                    if !names.contains(&n) {
+                        names.push(n);
+                    }
+                }
                 return Ok(names);
             }
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
+        }
+        for n in bg_released {
+            if !names.contains(&n) {
+                names.push(n);
+            }
         }
         Ok(names)
     }
@@ -1108,6 +1219,23 @@ impl WinInput {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn is_drag_sequence_distinguishes_drags_from_clicks() {
+        use freefall_client_core::lines::Button;
+        assert!(!is_drag_sequence(&[
+            PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ]));
+        assert!(is_drag_sequence(&[
+            PlannedEvent::MouseMove { x: 10.0, y: 10.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::Sleep { ms: 50 },
+            PlannedEvent::MouseMove { x: 50.0, y: 10.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ]));
+    }
 
     #[test]
     fn release_only_classifier_only_matches_pure_key_and_button_ups() {
