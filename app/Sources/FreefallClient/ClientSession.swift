@@ -2319,16 +2319,7 @@ public final class ClientSession {
     // Only complete, affirmative final utterances. A verb-specific answer must
     // match the pending action. Never strip question marks or negations.
     static func agrees(_ text: String, with summary: String) -> Bool {
-        let phrase = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch phrase {
-        case "允许本次", "同意", "确认", "确定", "可以", "确定执行", "确认执行", "继续吧",
-             "allow once", "yes", "confirm", "go ahead": return true
-        case "删掉吧", "删除吧", "确认删除", "确定删除", "确定，删掉吧", "确定,删掉吧", "确定删掉吧", "delete it":
-            return summary.range(of: "删除|删掉|废纸篓|回收站|delete|trash", options: [.regularExpression, .caseInsensitive]) != nil
-        case "确认支付", "确定支付", "支付吧", "付款吧", "pay now":
-            return summary.range(of: "支付|付款|pay", options: [.regularExpression, .caseInsensitive]) != nil
-        default: return false
-        }
+        BuddyModel.Confirm.parseDialogueReply(text, summary: summary) == true
     }
 
     private func receiveSpokenDecision(_ t: LiveTranscript) {
@@ -2350,20 +2341,17 @@ public final class ClientSession {
         decisionAudio.removeAll()
         if let o = overlay {
             let spoken = r.voice == true && canHearDecision
-            if o.islandMode && !spoken {
-                // No trusted microphone for this request. Never wait for a button
-                // that does not exist or turn a manual-only request into a grant.
-                send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: false))
-                events.confirmationUnavailable()
-                return
-            }
             if spoken {
                 stopSpeaking()
                 flushVoice()
             }
+            // Island supports dialogue-based confirmation for both live voice and typed replies
+            // (zero click buttons). Non-voice typed replies need at least 30 s (capped by countdown_s)
+            // so users can read the summary and type a reply instead of expiring on a 3 s pill timer.
+            let limit = (o.islandMode && !spoken) ? max(confirmCountdown, 30) : confirmCountdown
             events.confirmationShown(r)
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
-                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown), voice: spoken,
+                                   countdown: Self.confirmWait(requested: r.countdown_s, limit: limit), voice: spoken,
                                    requestWindow: r.countdown_s)
         } else {
             let ok = config.autoConfirm ?? false
@@ -3357,6 +3345,8 @@ public final class ClientSession {
                                       afterClickMaxAgeMs: afterClickMaxAgeMs,
                                       folder: folder, reviewedProcess: owner,
                                       frameRecipient: frameRecipient,
+                                      sensitiveIntent: cmd.sensitive_intent == true,
+                                      hasHighRiskDialog: failClosedOnAXFailure,
                                       preDispatchCheck: preDispatchCheck)
                 }
             }

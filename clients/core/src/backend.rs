@@ -334,6 +334,11 @@ pub trait Input {
     fn take_drive_type_verified(&mut self) -> bool {
         false
     }
+    /// Structural target app identity `(target_bundle, target_app)` of the last
+    /// Background mode dispatch (executable basename / AUMID, never field text).
+    fn last_background_target(&self) -> Option<(String, String)> {
+        None
+    }
 }
 
 /// Optional client-side screen annotation overlay (`ink.draw` / `ink.norm1000`).

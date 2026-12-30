@@ -2808,6 +2808,18 @@ impl<T: Transport> Client<T> {
         {
             obj.insert("ax_result".into(), Value::String("insertion_verified".into()));
         }
+        if self.cfg.mode == Mode::Background
+            && let Some((bundle, app)) = self.b.input.last_background_target()
+            && let Some(obj) = receipt.as_object_mut()
+            && obj.get("ax_result").and_then(Value::as_str) != Some("insertion_verified")
+        {
+            if !bundle.is_empty() {
+                obj.insert("target_bundle".into(), Value::String(bundle));
+            }
+            if !app.is_empty() {
+                obj.insert("target_app".into(), Value::String(app));
+            }
+        }
         Ok(receipt)
     }
 

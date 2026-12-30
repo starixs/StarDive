@@ -50,6 +50,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         case webFieldUnknown = "frame held: the focused field in a web page could not be checked"
         case webPageTooLarge = "frame held: the web page is too large to check for password fields"
         case webPageHidden = "frame held: the web page shows no content to Accessibility"
+        case windowScanPending = "frame held: scanning a newly visible window for password fields"
 
         /// What the overlay says: "a password field" only when one is focused.
         public var overlayText: String {
@@ -60,6 +61,7 @@ public final class SecureFieldMask: @unchecked Sendable {
             case .webFieldUnknown: return "StarDive can't check this page for password fields. Click into the page to continue."
             case .webPageTooLarge: return "This page is too large to check for password fields. Click into a field to continue."
             case .webPageHidden: return "StarDive can't see this page's content, so it can't check it for password fields."
+            case .windowScanPending: return "Checking a newly visible window for password fields…"
             }
         }
     }
@@ -90,7 +92,17 @@ public final class SecureFieldMask: @unchecked Sendable {
     }
     private var cappedLogged = Set<pid_t>()
     var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
-    var background: (@escaping () -> Void) -> Void = { DispatchQueue.global(qos: .utility).async(execute: $0) }
+    private var customBackground = false
+    var background: (@escaping () -> Void) -> Void = { DispatchQueue.global(qos: .utility).async(execute: $0) } {
+        didSet { customBackground = true }
+    }
+    /// Bounded wait on frame #1 of a newly visible non-own app so password fields are masked
+    /// before the first frame leaves the host. Deferred-queue unit tests automatically skip
+    /// synchronous waiting unless they opt in via `waitForUnseen = true`.
+    var initialScanWait: TimeInterval = 0.08
+    /// Maximum initial-scan hold window per newly seen PID so hung apps never stall capture.
+    var initialScanGrace: TimeInterval = 0.35
+    var waitForUnseen: Bool? = nil
     let ttl = 0.5
     /// Maximum distinct visible window owners scanned per shared display.
     static let maxVisibleScanPIDs = 6
@@ -105,6 +117,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// The last scans keyed by process id so visible background windows keep
     /// their masked password fields when focus moves across apps.
     private var lastByPID: [pid_t: (at: Double, rects: [CGRect])] = [:]
+    private var unseenFirstSeenByPID: [pid_t: Double] = [:]
     private var scanningPIDs = Set<pid_t>()
     private var pageChecks: [Int: (at: Double, result: PageCheck)] = [:]
     private var pageChecking = Set<Int>()
@@ -154,11 +167,15 @@ public final class SecureFieldMask: @unchecked Sendable {
         let pageHold = webPage.flatMap { self.pageHold($0) }
         guard !targetPIDs.isEmpty else { return pageHold.map { .hold($0) } ?? .mask(out) }
         let targetSet = Set(targetPIDs)
+        let ownPID = getpid()
+        let shouldWaitUnseen = waitForUnseen ?? (!customBackground && initialScanWait > 0)
         var known: [CGRect] = []
         var duePIDs: [pid_t] = []
+        var unseenPIDs: [pid_t] = []
         lock.lock()
         let t = now()
         lastByPID = lastByPID.filter { targetSet.contains($0.key) || t - $0.value.at < Self.visibleScanRetention }
+        unseenFirstSeenByPID = unseenFirstSeenByPID.filter { targetSet.contains($0.key) && lastByPID[$0.key] == nil }
         for pid in targetPIDs {
             if let cached = lastByPID[pid] {
                 known += cached.rects
@@ -166,17 +183,29 @@ public final class SecureFieldMask: @unchecked Sendable {
                     scanningPIDs.insert(pid)
                     duePIDs.append(pid)
                 }
-            } else if !scanningPIDs.contains(pid) {
-                scanningPIDs.insert(pid)
-                duePIDs.append(pid)
+            } else {
+                if pid != ownPID {
+                    if unseenFirstSeenByPID[pid] == nil { unseenFirstSeenByPID[pid] = t }
+                    unseenPIDs.append(pid)
+                }
+                if !scanningPIDs.contains(pid) {
+                    scanningPIDs.insert(pid)
+                    duePIDs.append(pid)
+                }
             }
         }
         lock.unlock()
+        let unseenSet = Set(unseenPIDs)
+        let initialGroup = shouldWaitUnseen && !unseenPIDs.isEmpty ? DispatchGroup() : nil
         for pid in duePIDs {
+            let trackInitial = initialGroup != nil && unseenSet.contains(pid)
+            if trackInitial { initialGroup?.enter() }
             let refresh: @Sendable () -> Void = { [self] in
+                defer { if trackInitial { initialGroup?.leave() } }
                 let found = scan(pid)
                 lock.lock()
                 lastByPID[pid] = (now(), found.rects)
+                unseenFirstSeenByPID.removeValue(forKey: pid)
                 scanningPIDs.remove(pid)
                 let first = found.capped && cappedLogged.insert(pid).inserted
                 lock.unlock()
@@ -190,11 +219,26 @@ public final class SecureFieldMask: @unchecked Sendable {
             // check needs, so capture stalled on "may be a password field".
             // Our own windows are scanned on main; other apps stay in the
             // background. The focus check, the mask and every hold are unchanged.
-            if pid == getpid() {
+            if pid == ownPID {
                 DispatchQueue.main.async(execute: refresh)
             } else {
                 background(refresh)
             }
+        }
+        if let initialGroup {
+            _ = initialGroup.wait(timeout: .now() + max(0, initialScanWait))
+            var holdForUnseen = false
+            lock.lock()
+            let afterT = now()
+            for pid in unseenPIDs {
+                if let fresh = lastByPID[pid] {
+                    known += fresh.rects
+                } else if let started = unseenFirstSeenByPID[pid], afterT - started < initialScanGrace {
+                    holdForUnseen = true
+                }
+            }
+            lock.unlock()
+            if holdForUnseen { return .hold(.windowScanPending) }
         }
         if let pageHold { return .hold(pageHold) }
         out += known

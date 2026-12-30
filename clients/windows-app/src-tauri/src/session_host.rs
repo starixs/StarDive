@@ -733,6 +733,11 @@ enum HostCmd {
         confirm_id: String,
         approved: bool,
     },
+    ConfirmText {
+        confirm_id: String,
+        text: String,
+        reply: mpsc::SyncSender<Result<&'static str, String>>,
+    },
     UiAction {
         app: AppHandle,
         action: freefall_client_core::protocol::UiAction,
@@ -979,6 +984,10 @@ fn process_pre_reconnect_cmd(
         }
         HostCmd::Disconnect => Err(PreReconnectAbort::Disconnect),
         HostCmd::Shutdown => Err(PreReconnectAbort::Shutdown),
+        HostCmd::ConfirmText { reply, .. } => {
+            let _ = reply.send(Err("当前没有待确认操作".into()));
+            Ok(())
+        }
         HostCmd::ConfirmDecision { .. } | HostCmd::RunTask { .. } | HostCmd::RunLive { .. } => Ok(()),
     }
 }
@@ -1424,7 +1433,7 @@ impl SessionHost {
 
     /// Submit a user decline decision from the island overlay over the WS control lane.
     /// Dialogue Consent (macOS parity): UI click approval is disabled; only `approved == false`
-    /// (e.g. Esc decline) is accepted here, while approvals come exclusively from live speech.
+    /// (e.g. Esc decline) is accepted here, while approvals come from live speech or typed dialogue text.
     pub fn reply_confirm(&self, confirm_id: String, approved: bool) -> Result<(), String> {
         if !accept_ui_confirm_decision(approved) {
             return Err("拒绝请求".into());
@@ -1433,6 +1442,22 @@ impl SessionHost {
             confirm_id,
             approved: false,
         })
+    }
+
+    /// Resolve a user-typed confirmation dialogue reply in Rust (macOS `BuddyModel.answerConfirmText` parity).
+    /// Returns `"approved"`, `"declined"`, `"unrecognized"`, or `"settling"`.
+    pub fn reply_confirm_text(&self, confirm_id: String, text: String) -> Result<String, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_cmd(HostCmd::ConfirmText {
+            confirm_id,
+            text,
+            reply: tx,
+        })?;
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(status)) => Ok(status.to_owned()),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("确认状态已过期".into()),
+        }
     }
 
     /// Submit a structured `ui.action` emitted from an island or pinned micro-surface.
@@ -1765,6 +1790,17 @@ fn execute_idle_ui_turn(
                         decision = Some((confirm_id, false));
                     }
                 }
+                Ok(HostCmd::ConfirmText {
+                    confirm_id,
+                    text,
+                    reply,
+                }) => {
+                    let (resolved, status) = resolve_confirm_text(&pending_confirm, &confirm_id, &text, Instant::now());
+                    if let Some(dec) = resolved {
+                        decision = Some(dec);
+                    }
+                    let _ = reply.send(status);
+                }
                 Ok(HostCmd::MemorySync {
                     provider,
                     text: m,
@@ -1933,7 +1969,6 @@ fn execute_idle_ui_turn(
                         r,
                         confirmation::LIVE_LIMIT,
                         false,
-                        None,
                         None,
                     );
                 }
@@ -2152,6 +2187,9 @@ fn run_session_worker(
                         crate::log_bridge_note("WARNING", "idle_answer_insert_reserve_failed", None, None, None);
                     }
                 }
+            }
+            Ok(HostCmd::ConfirmText { reply, .. }) => {
+                let _ = reply.send(Err("当前没有待确认操作".into()));
             }
             Ok(HostCmd::LiveAudio { .. })
             | Ok(HostCmd::LiveText { .. })
@@ -2889,6 +2927,7 @@ fn ensure_connected_session<'a>(
     let mut fp = BrainFingerprint::new(service.spec.clone(), official);
     fp.base_url = service.base_url.clone();
     fp.extra_args = vec!["--stt".into(), "off".into()];
+    populate_external_control_arg(&mut fp, req);
     // Populate mic env on both `live` and single-shot `voice` turns so per-mic calibration
     // and per-mic DPAPI speaker verification work in OSS/single-shot mode too, while typed
     // turns (`op == "task"`) omit them and `BrainFingerprint::can_serve()` reuses the Brain.
@@ -3092,6 +3131,12 @@ fn normalized_task_token_limit(raw: Option<&Value>) -> Option<u64> {
     ALLOWED_TASK_TOKEN_LIMITS.contains(&parsed).then_some(parsed)
 }
 
+fn populate_external_control_arg(fp: &mut BrainFingerprint, req: &Value) {
+    if req["externalControl"].as_bool().unwrap_or(false) {
+        fp.extra_args.push("--external-control".into());
+    }
+}
+
 fn populate_task_token_limit_env(fp: &mut BrainFingerprint, req: &Value) {
     let Some(limit) = normalized_task_token_limit(req.get("taskTokenLimit")) else {
         return;
@@ -3263,6 +3308,17 @@ fn execute_task(
                     if !approved && pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
                         decision = Some((confirm_id, false));
                     }
+                }
+                Ok(HostCmd::ConfirmText {
+                    confirm_id,
+                    text,
+                    reply,
+                }) => {
+                    let (resolved, status) = resolve_confirm_text(&pending_confirm, &confirm_id, &text, Instant::now());
+                    if let Some(dec) = resolved {
+                        decision = Some(dec);
+                    }
+                    let _ = reply.send(status);
                 }
                 Ok(HostCmd::MemorySync {
                     provider,
@@ -3452,9 +3508,8 @@ fn execute_task(
                         &req["journalId"],
                         &scope.description,
                         r,
-                        confirmation::task_limit(req),
+                        confirmation::task_limit(req).max(confirmation::LIVE_LIMIT),
                         false,
-                        None,
                         Some(trace),
                     );
                 }
@@ -3969,6 +4024,19 @@ fn execute_live(
                             bridge.clear_decision_audio();
                             decision = Some((confirm_id, false));
                         }
+                    }
+                    Ok(HostCmd::ConfirmText {
+                        confirm_id,
+                        text,
+                        reply,
+                    }) => {
+                        let (resolved, status) =
+                            resolve_confirm_text(&pending_confirm, &confirm_id, &text, Instant::now());
+                        if let Some(dec) = resolved {
+                            bridge.clear_decision_audio();
+                            decision = Some(dec);
+                        }
+                        let _ = reply.send(status);
                     }
                     Ok(HostCmd::MemorySync {
                         provider,
@@ -4498,7 +4566,6 @@ fn execute_live(
                                 r,
                                 confirmation::LIVE_LIMIT,
                                 can_hear,
-                                Some(&stream_id),
                                 Some(&mut turn_trace),
                             );
                             // Arm exact post-visibility non-zero audio set only after the island is visible.
@@ -5710,9 +5777,8 @@ fn wait_for_island(rx: &mpsc::Receiver<bool>, deadline: Instant, run: &RunInterr
     false
 }
 
-const CONFIRM_UNAVAILABLE_NOTICE: &str = "当前无法通过语音确认，这一步没有执行。请在原应用中手动完成。";
-
-/// Dialogue Consent (macOS parity): the UI may only decline (`approved == false`).
+/// Dialogue Consent (macOS parity): raw boolean UI approval is forbidden;
+/// UI buttons may only decline (`approved == false`).
 pub(crate) fn accept_ui_confirm_decision(approved: bool) -> bool {
     !approved
 }
@@ -5735,6 +5801,61 @@ fn summary_mentions_payment(summary: &str) -> bool {
     ["支付", "付款", "pay"].iter().any(|kw| lower.contains(kw))
 }
 
+/// Shared strict dialogue confirmation parser (1:1 with Python `spoken_decision.decide_confirmation`
+/// and macOS `BuddyModel.Confirm.parseDialogueReply`). Strips at most one trailing sentence mark;
+/// never strips question marks or negations.
+pub(crate) fn dialogue_confirm_decision(text: &str, summary: &str) -> Option<bool> {
+    let trimmed = text.trim();
+    let without_punct = trimmed
+        .strip_suffix('。')
+        .or_else(|| trimmed.strip_suffix('！'))
+        .or_else(|| trimmed.strip_suffix('.'))
+        .or_else(|| trimmed.strip_suffix('!'))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+    match without_punct.as_str() {
+        "允许" | "允许本次" | "同意" | "确认" | "确定" | "可以" | "好的" | "继续" | "继续吧" | "确定执行"
+        | "确认执行" | "allow" | "allow once" | "approve" | "yes" | "confirm" | "ok" | "go ahead" => Some(true),
+        "删掉吧" | "删除吧" | "确认删除" | "确定删除" | "确定，删掉吧" | "确定,删掉吧" | "确定删掉吧" | "delete it" => {
+            summary_mentions_delete(summary).then_some(true)
+        }
+        "确认支付" | "确定支付" | "支付吧" | "付款吧" | "pay now" => {
+            summary_mentions_payment(summary).then_some(true)
+        }
+        "取消" | "拒绝" | "不同意" | "不允许" | "不要" | "不用" | "不用了" | "算了" | "停止" | "拒绝执行" | "别删"
+        | "别删了" | "不要删" | "不要删了" | "别付" | "别付了" | "不支付" | "no" | "cancel" | "reject" | "deny"
+        | "decline" | "stop" => Some(false),
+        _ => None,
+    }
+}
+
+/// Evaluate a typed dialogue confirmation reply against the active `Card`, enforcing
+/// `confirm_id` match and the 500 ms post-visibility `allow_from` settle floor.
+pub(crate) fn resolve_confirm_text(
+    pending_confirm: &Option<Card>,
+    confirm_id: &str,
+    text: &str,
+    now: Instant,
+) -> (Option<(String, bool)>, Result<&'static str, String>) {
+    let Some(card) = pending_confirm.as_ref().filter(|c| c.id == confirm_id) else {
+        return (None, Err("当前没有待确认操作".into()));
+    };
+    match dialogue_confirm_decision(text, &card.summary) {
+        None => (None, Ok("unrecognized")),
+        Some(false) => (Some((confirm_id.to_owned(), false)), Ok("declined")),
+        Some(true) => {
+            if now >= card.deadline {
+                (Some((confirm_id.to_owned(), false)), Ok("declined"))
+            } else if !card.is_allow_ready(now) {
+                (None, Ok("settling"))
+            } else {
+                (Some((confirm_id.to_owned(), true)), Ok("approved"))
+            }
+        }
+    }
+}
+
 /// Mirror macOS `ClientSession.agrees(_:with:)` + explicit spoken declines,
 /// verifying exact post-settle non-zero audio packet membership (`consume_audio`).
 fn spoken_decision(
@@ -5746,26 +5867,7 @@ fn spoken_decision(
     if tr.role != Speaker::User || tr.is_final != Some(true) || tr.confirm_id.as_deref() != Some(id) {
         return None;
     }
-    let phrase = tr.text.trim().to_ascii_lowercase();
-    let decision = match phrase.as_str() {
-        "允许本次" | "同意" | "确认" | "确定" | "可以" | "确定执行" | "确认执行" | "继续吧" | "allow once" | "yes"
-        | "confirm" | "go ahead" => true,
-        "删掉吧" | "删除吧" | "确认删除" | "确定删除" | "确定，删掉吧" | "确定,删掉吧" | "确定删掉吧" | "delete it" =>
-        {
-            if !summary_mentions_delete(summary) {
-                return None;
-            }
-            true
-        }
-        "确认支付" | "确定支付" | "支付吧" | "付款吧" | "pay now" => {
-            if !summary_mentions_payment(summary) {
-                return None;
-            }
-            true
-        }
-        "取消" | "拒绝" | "cancel" | "decline" => false,
-        _ => return None,
-    };
+    let decision = dialogue_confirm_decision(&tr.text, summary)?;
     tr.audio_seq
         .is_some_and(|seq| consume_audio(seq, decision))
         .then_some(decision)
@@ -5781,7 +5883,6 @@ fn begin_island_confirm(
     request: &freefall_client_core::protocol::ConfirmRequest,
     limit: Duration,
     can_hear_decision: bool,
-    live_stream: Option<&str>,
     mut trace: Option<&mut TaskTrace>,
 ) {
     let Some(run) = client.final_gate().run() else { return };
@@ -5801,39 +5902,7 @@ fn begin_island_confirm(
         let _ = client.send_confirm_reply(&request.confirm_id, false);
         return;
     }
-    if !can_hear_voice_confirm(request.voice, can_hear_decision) {
-        // Dialogue Consent fail-closed (1:1 with macOS ClientSession.swift):
-        // no trusted live microphone can answer this request, and there are no click buttons.
-        freefall_windows::win::monitor::set_confirm_window(0);
-        if let Some(tr) = trace {
-            tr.push_approval(&request.summary, false);
-        }
-        let _ = client.send_confirm_reply(&request.confirm_id, false);
-        if let Some(stream_id) = live_stream {
-            let _ = app.emit_to(
-                "island",
-                "live",
-                json!({
-                    "stream": stream_id,
-                    "kind": "transcript",
-                    "role": "agent",
-                    "final": true,
-                    "text": CONFIRM_UNAVAILABLE_NOTICE,
-                }),
-            );
-        } else {
-            let mut payload = json!({
-                "journalId": journal_id,
-                "event": "answer",
-                "text": CONFIRM_UNAVAILABLE_NOTICE,
-            });
-            if journal_id.is_null() {
-                payload["idleUi"] = json!(true);
-            }
-            let _ = app.emit("progress", payload);
-        }
-        return;
-    }
+    let voice_confirm = can_hear_voice_confirm(request.voice, can_hear_decision);
     let interrupt_ts = client.final_gate().last_interrupt_ts();
     let Some(mut card) = Card::new(&request.confirm_id, request.countdown_s, limit, now)
         .map(|c| c.with_summary(&request.summary).with_interrupt_ts(interrupt_ts))
@@ -5889,6 +5958,7 @@ fn begin_island_confirm(
                 json!({
                     "journalId": journal_id, "confirmId": card.id, "scope": scope_note, "summary": request.summary,
                     "expiresAtMs": expires, "remainingMs": remaining,
+                    "voice": voice_confirm, "dialogue": true,
                 }),
             )
             .is_err()
@@ -6590,6 +6660,27 @@ mod tests {
         );
         assert!(!fp_task_capped.can_serve(&fp_task_explicit_zero));
         assert!(!fp_live_default.can_serve(&fp_task_explicit_zero));
+    }
+
+    #[test]
+    fn external_control_defaults_off_and_restarts_brain_when_toggled() {
+        let mut fp_default = BrainFingerprint::new(RAIXIS_SEED, true);
+        fp_default.extra_args = vec!["--stt".into(), "off".into()];
+        populate_external_control_arg(&mut fp_default, &json!({}));
+        assert!(!fp_default.extra_args.iter().any(|a| a == "--external-control"));
+
+        let mut fp_non_bool = BrainFingerprint::new(RAIXIS_SEED, true);
+        fp_non_bool.extra_args = vec!["--stt".into(), "off".into()];
+        populate_external_control_arg(&mut fp_non_bool, &json!({"externalControl": "true"}));
+        assert!(!fp_non_bool.extra_args.iter().any(|a| a == "--external-control"));
+        assert!(fp_default.can_serve(&fp_non_bool));
+
+        let mut fp_enabled = BrainFingerprint::new(RAIXIS_SEED, true);
+        fp_enabled.extra_args = vec!["--stt".into(), "off".into()];
+        populate_external_control_arg(&mut fp_enabled, &json!({"externalControl": true}));
+        assert!(fp_enabled.extra_args.iter().any(|a| a == "--external-control"));
+        assert!(!fp_default.can_serve(&fp_enabled));
+        assert!(!fp_enabled.can_serve(&fp_default));
     }
 
     #[test]
@@ -8002,4 +8093,43 @@ fn dialogue_consent_requires_voice_request_and_live_mic_and_forbids_ui_approval(
 
     assert!(accept_ui_confirm_decision(false));
     assert!(!accept_ui_confirm_decision(true));
+
+    assert_eq!(
+        dialogue_confirm_decision("同意", "确认在终端执行命令：npm install？"),
+        Some(true)
+    );
+    assert_eq!(
+        dialogue_confirm_decision("允许！", "确认在终端执行命令：npm install？"),
+        Some(true)
+    );
+    assert_eq!(
+        dialogue_confirm_decision("取消", "确认在终端执行命令：npm install？"),
+        Some(false)
+    );
+    assert_eq!(
+        dialogue_confirm_decision("确认吗？", "确认在终端执行命令：npm install？"),
+        None
+    );
+    assert_eq!(dialogue_confirm_decision("删掉吧", "确认支付 100 元？"), None);
+    assert_eq!(dialogue_confirm_decision("删掉吧", "确认删除该文件？"), Some(true));
+
+    let start = Instant::now();
+    let card = Card::new("c1", 30.0, confirmation::LIVE_LIMIT, start)
+        .unwrap()
+        .with_summary("确认在终端执行命令：npm install？");
+    let cid = card.id.clone();
+    let pending = Some(card);
+    // Settling floor (500 ms) blocks early approvals while allowing declines.
+    let (early_dec, early_status) = resolve_confirm_text(&pending, &cid, "同意", start + Duration::from_millis(100));
+    assert_eq!(early_dec, None);
+    assert_eq!(early_status.unwrap(), "settling");
+    let (ok_dec, ok_status) = resolve_confirm_text(&pending, &cid, "同意", start + Duration::from_millis(600));
+    assert_eq!(ok_dec, Some((cid.clone(), true)));
+    assert_eq!(ok_status.unwrap(), "approved");
+    let (bad_dec, bad_status) = resolve_confirm_text(&pending, &cid, "再想想", start + Duration::from_millis(600));
+    assert_eq!(bad_dec, None);
+    assert_eq!(bad_status.unwrap(), "unrecognized");
+    let (no_dec, no_status) = resolve_confirm_text(&pending, &cid, "取消", start + Duration::from_millis(100));
+    assert_eq!(no_dec, Some((cid, false)));
+    assert_eq!(no_status.unwrap(), "declined");
 }

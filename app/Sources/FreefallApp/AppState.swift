@@ -334,6 +334,13 @@ final class AppState: ObservableObject {
     var pickingFirstModel = false
     /// Ask before spending money or deleting in local Mac user tasks.
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
+    /// Opt-in local MCP / CLI external control channel for the app-managed brain (off by default).
+    @Published var externalControlEnabled: Bool {
+        didSet {
+            defaults.set(externalControlEnabled, forKey: "externalControlEnabled")
+            if oldValue != externalControlEnabled { brainSettingsChanged() }
+        }
+    }
     @Published var countdown: Int {
         didSet {
             let clamped = min(10, max(1, countdown))
@@ -1341,14 +1348,38 @@ final class AppState: ObservableObject {
         connect()
     }
     @Published private(set) var pendingDecision: BuddyModel.Confirm? {
-        didSet { flushPendingTaskTokenLimitApply() }
+        didSet {
+            if oldValue?.id != pendingDecision?.id || oldValue?.start != pendingDecision?.start {
+                confirmDraft = ""
+                confirmInputHint = nil
+            }
+            flushPendingTaskTokenLimitApply()
+        }
     }
+    @Published var confirmDraft = ""
+    @Published var confirmInputHint: String? = nil
     private var confirmObservation: AnyCancellable?
 
     func decline(_ displayed: BuddyModel.Confirm) {
         guard let current = overlay.model.confirm, current.id == displayed.id,
               current.start == displayed.start else { return }
         overlay.model.answerConfirm(false)
+    }
+
+    @discardableResult
+    func submitConfirmReply(_ text: String) -> BuddyModel.ConfirmTextOutcome {
+        let outcome = overlay.model.answerConfirmText(text)
+        switch outcome {
+        case .approved, .declined:
+            confirmDraft = ""
+            confirmInputHint = nil
+        case .unrecognized:
+            confirmDraft = ""
+            confirmInputHint = tr("请输入「同意」确认，或「取消」拒绝", "Type \"yes\" to approve or \"cancel\" to decline")
+        case .settling:
+            break
+        }
+        return outcome
     }
 
     var canStop: Bool {
@@ -1362,7 +1393,10 @@ final class AppState: ObservableObject {
 
     // A task label alone never authorizes an action.
     var decisionHint: String {
-        tr("等你回答", "Waiting for your answer")
+        if pendingDecision?.voice == true {
+            return tr("请说「同意」或点键盘输入回复", "Say \"yes\" or type a reply")
+        }
+        return tr("请输入「同意」确认，或「取消」拒绝", "Type \"yes\" to approve or \"cancel\" to decline")
     }
 
     func useReplyAsDraft() {
@@ -1711,7 +1745,8 @@ final class AppState: ObservableObject {
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs(),
          mic: any MicrophoneStreaming = MicStreamer(), edition: AppEdition = .current,
-         endpointIntegrityKey: (() -> Data?)? = nil) {
+         endpointIntegrityKey: (() -> Data?)? = nil,
+         endpointIntegrityKeyWithOrigin: (() -> KeychainStore.EndpointIntegrityKeyResult?)? = nil) {
         self.defaults = store
         self.edition = edition
         self.brain = BrainProcess(edition: edition)
@@ -1720,9 +1755,17 @@ final class AppState: ObservableObject {
                 AppState.readAppOwnedKeychainSecrets()
             }
         }
-        self.endpointIntegrityKeyProvider = endpointIntegrityKey
-            ?? (store === UserDefaults.standard && !Self.isRunningUnderTests
-                ? { KeychainStore.ensureEndpointIntegrityKey() } : nil)
+        let resolvedKeyWithOrigin: (() -> KeychainStore.EndpointIntegrityKeyResult?)?
+        if let withOrigin = endpointIntegrityKeyWithOrigin {
+            resolvedKeyWithOrigin = withOrigin
+        } else if let plain = endpointIntegrityKey {
+            resolvedKeyWithOrigin = { plain().map { KeychainStore.EndpointIntegrityKeyResult(key: $0, createdFresh: false) } }
+        } else if store === UserDefaults.standard && !Self.isRunningUnderTests {
+            resolvedKeyWithOrigin = { KeychainStore.ensureEndpointIntegrityKeyWithOrigin() }
+        } else {
+            resolvedKeyWithOrigin = nil
+        }
+        self.endpointIntegrityKeyProvider = resolvedKeyWithOrigin.map { provider in { provider()?.key } }
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
@@ -1749,7 +1792,8 @@ final class AppState: ObservableObject {
             : [:]
         var loadedAutoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
         var endpointTamperReset = false
-        if edition == .openSource, let integrityKey = self.endpointIntegrityKeyProvider?() {
+        if edition == .openSource, let keyResult = resolvedKeyWithOrigin?() {
+            let integrityKey = keyResult.key
             let storedSig = d.string(forKey: EndpointIntegrity.defaultsKey)
             let valid = EndpointIntegrity.verify(
                 signature: storedSig,
@@ -1767,7 +1811,11 @@ final class AppState: ObservableObject {
                     customBaseURLs: loadedCustomBaseURLs,
                     autoStartBrain: loadedAutoStartBrain
                 )
-                if hasSig || hasNonDefault {
+                // First-launch migration from a pre-HMAC release: neither the signature
+                // nor the Keychain integrity key existed before this launch, so silently
+                // trust and seal the user's existing custom endpoints without resetting them.
+                let isLegacyFirstUpgrade = !hasSig && keyResult.createdFresh
+                if !isLegacyFirstUpgrade && (hasSig || hasNonDefault) {
                     loadedBrainURL = StarDive.defaultBrainURL
                     loadedLocalModelBaseURL = ""
                     loadedCustomBaseURLs = [:]
@@ -1837,6 +1885,7 @@ final class AppState: ObservableObject {
         }
         storedProviderName = initialProvider
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
+        externalControlEnabled = d.bool(forKey: "externalControlEnabled")
         let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
         countdown = min(10, max(1, storedCountdown))
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
@@ -1953,8 +2002,10 @@ final class AppState: ObservableObject {
         let local = edition == .official ? false : voiceLocal
         let model = edition == .official ? "" : speechModel
         let language = edition == .official ? "" : voiceLanguage
-        let args = BrainLaunch.Voice(local: local, language: language, model: model).serveArguments
-        return (selfTestDemo || firstLook) ? args + ["--self-test"] : args
+        var args = BrainLaunch.Voice(local: local, language: language, model: model).serveArguments
+        if externalControlEnabled { args.append("--external-control") }
+        if selfTestDemo || firstLook { args.append("--self-test") }
+        return args
     }
 
     /// What the connected brain says about its speech-to-text

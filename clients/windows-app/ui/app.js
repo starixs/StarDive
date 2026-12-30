@@ -5,9 +5,10 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
-function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,...options},op) {
+function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,...options},op) {
   if(op==="task")options.confirmTimeout=confirmTimeout;
   if(op==="live")options.read=!official&&read===true;
+  if(externalControl===true)options.externalControl=true;
   const limit=normalizeTaskTokenLimit(taskTokenLimit);
   if(limit>0){
     options.taskTokenLimit=limit;
@@ -175,7 +176,7 @@ let official=true;
 const voiceSectionTitle=()=>official?"账号与语音":"模型与语音";
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:true,confirmTimeout:3,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
+  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
 function storedPrefs(raw){
   try{
     const value=JSON.parse((raw===undefined?localStorage.getItem(prefKey()):raw)||"{}");
@@ -197,6 +198,7 @@ function prefs(raw) {
     p.label=defaults.label;
   }
   p.read=p.read===true;
+  p.externalControl=saved.externalControl===true;
   p.dailyUpdates=p.dailyUpdates===true;
   p.overlayVisible=p.overlayVisible===true;
   p.voiceShortcut=normalizeVoiceShortcut(p.voiceShortcut, DEFAULT_VOICE_SHORTCUT);
@@ -1353,6 +1355,7 @@ function settings(){
     }
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
     $("confirmRisky").checked=p.confirmRisky;
+    if($("externalControl"))$("externalControl").checked=!!p.externalControl;
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
     $("countdownMinus").disabled=p.confirmTimeout<=1;
     $("countdownPlus").disabled=p.confirmTimeout>=10;
@@ -1458,6 +1461,26 @@ function settings(){
   $("confirmRisky").onchange=()=>saveConfirmation({
     confirmRisky:$("confirmRisky").checked,confirmReviewed:true,reviewPending:false
   });
+  if($("externalControl")){
+    $("externalControl").onchange=()=>{
+      const prev=p.externalControl;
+      const next=$("externalControl").checked;
+      try{
+        const updated={...p,externalControl:next};
+        save(updated);
+        Object.assign(p,updated);
+        $("externalControl").setCustomValidity("");
+      }catch{
+        p.externalControl=prev;
+        $("externalControl").checked=prev;
+        $("externalControl").setCustomValidity("设置未保存，请检查本机存储后重试。");
+        $("externalControl").reportValidity();
+        return;
+      }
+      if(!next)Promise.resolve(panel("reset-brain")).catch(()=>{});
+      render();
+    };
+  }
   $("countdownMinus").onclick=()=>{if(p.confirmTimeout>1)saveConfirmation({confirmTimeout:p.confirmTimeout-1});};
   $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10)saveConfirmation({confirmTimeout:p.confirmTimeout+1});};
   $("dailyUpdates").onchange=()=>{
@@ -2996,9 +3019,10 @@ function settings(){
   addEventListener("storage",e=>{
     if(e.key===TASK_TOKEN_LIMIT_BUSY_KEY){busyStorageGeneration++;render();return;}
     if(e.key!==prefKey())return;
-    const {mode,taskTokenLimit,taskTokenLimitExplicit}=prefs();
+    const {mode,taskTokenLimit,taskTokenLimitExplicit,externalControl}=prefs();
     let changed=false;
     if(p.mode!==mode){p.mode=mode;changed=true;}
+    if(p.externalControl!==externalControl){p.externalControl=externalControl;changed=true;}
     if(p.taskTokenLimit!==taskTokenLimit||p.taskTokenLimitExplicit!==taskTokenLimitExplicit){
       p.taskTokenLimit=taskTokenLimit;
       p.taskTokenLimitExplicit=taskTokenLimitExplicit;
@@ -3095,7 +3119,13 @@ function island(){
   let view;
   const pill=caption.closest(".pill");
   let journalId="", paint=0, draftId="";
-  let activeConfirmId="";
+  let activeConfirmId="", activeConfirmVoice=false, savedDraftBeforeConfirm="", confirmInputMode=false;
+  const confirmPromptPlaceholder=()=>globalThis.StarDiveI18n?.resolveLang?.(prefs().uiLanguage)==="en"
+    ?'Type "yes" to confirm or "cancel"'
+    :"输入「同意」确认，或「取消」拒绝";
+  const defaultPromptPlaceholder=()=>globalThis.StarDiveI18n?.resolveLang?.(prefs().uiLanguage)==="en"
+    ?"Type a command"
+    :"输入指令";
   function stamp(stage,id=journalId,seq=0){
     if(!id)return;
     invoke("journal_ui",{id,stage,timestamp:Date.now(),seq}).catch(()=>{});
@@ -3371,7 +3401,7 @@ function island(){
     else dismissOutput();
   });
   addEventListener("keydown",e=>{
-    if(e.key==="Escape"&&!e.repeat&&activeConfirmId&&!editing){
+    if(e.key==="Escape"&&!e.repeat&&activeConfirmId){
       e.stopImmediatePropagation?.();
       e.stopPropagation?.();
       declineActiveConfirm(activeConfirmId);
@@ -3503,6 +3533,10 @@ function island(){
     if(matchId&&activeConfirmId&&activeConfirmId!==matchId)return;
     try{
       activeConfirmId="";
+      activeConfirmVoice=false;
+      if(confirmInputMode){
+        edit(false);
+      }
       if(corner?.kind==="approval"){
         present(underApproval?.kind==="surface"?null:underApproval);
         underApproval=null;
@@ -3529,13 +3563,13 @@ function island(){
     clearConfirm();
     if(editing)edit(false);
     // Dialogue Consent (macOS CornerAnswer.swift + BuddyModel.swift 1:1 parity):
-    // no click buttons, no scope prefix, localized question in CornerAnswer.
+    // no click buttons, no scope prefix, localized question in CornerAnswer;
+    // non-voice requests (typing tasks, Qwen mode, MCP, muted mic) open the dialogue text box.
     const en=globalThis.StarDiveI18n?.resolveLang?.(prefs().uiLanguage)==="en";
     const trimmedBase=summary.replace(/[.!。！]+$/,"");
     const question=/[?？]$/.test(summary)?summary:(en?trimmedBase+". Should I continue?":trimmedBase+"。确定要继续吗？");
     activeConfirmId=id;
-    view?.render();
-    syncTaskTokenLimitBusy();
+    activeConfirmVoice=Boolean(m?.voice);
     if(cornerEnabled||!cornerChecked){
       underApproval=corner?.question?null:corner;
       present({kind:"approval",text:question,id:crypto.randomUUID()});
@@ -3543,6 +3577,12 @@ function island(){
       heading.textContent="等待确认";
       caption.lastElementChild.textContent=question;
     }
+    if(!activeConfirmVoice){
+      edit(true,{forConfirm:true});
+    }else{
+      view?.render();
+    }
+    syncTaskTokenLimitBusy();
     if(islandSurfaceStore?.ephemeral)renderIslandSurface();
   }
   const destination=p=>{
@@ -4135,8 +4175,24 @@ function island(){
       try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
     }
   });
-  function edit(open){
+  function edit(open,{forConfirm=false}={}){
     if(open&&!cornerEnabled)clearChoices();
+    if(open&&(forConfirm||activeConfirmId)){
+      if(!confirmInputMode){
+        savedDraftBeforeConfirm=input.value||"";
+        confirmInputMode=true;
+        input.value="";
+      }
+      input.placeholder=confirmPromptPlaceholder();
+    }else if(!open&&confirmInputMode){
+      confirmInputMode=false;
+      input.value=savedDraftBeforeConfirm;
+      savedDraftBeforeConfirm="";
+      input.placeholder=defaultPromptPlaceholder();
+      input.setCustomValidity?.("");
+    }else if(open){
+      input.placeholder=defaultPromptPlaceholder();
+    }
     editing=open?prefs():null;
     $("editor").hidden=input.hidden=!open; caption.hidden=open;
     if(open){const dest=$("destination");if(dest)dest.textContent=destination(editing);}
@@ -4147,9 +4203,9 @@ function island(){
     live?.rescheduleIdlePause?.();
     view?.render();
     Promise.resolve(invoke("island_focus",{focusable:Boolean(open)}))
-      .then(()=>{if(open&&editing)input.focus();})
+      .then(()=>{if(open&&editing)input.focus?.();})
       .catch(()=>{});
-    if(open)input.focus();
+    if(open)input.focus?.();
   }
   function isTaskTokenLimitBusy(){
     return Boolean(
@@ -4190,7 +4246,12 @@ function island(){
     publishActivity();
   }
   function openInput(){
-    if(activeConfirmId||live?.working||live?.planning||busy&&!live?.connected||recording)return;
+    if(activeConfirmId){
+      view?.wake?.();
+      edit(!editing,{forConfirm:true});
+      return;
+    }
+    if(live?.working||live?.planning||busy&&!live?.connected||recording)return;
     view?.wake?.();
     edit(true);
   }
@@ -4281,7 +4342,27 @@ function island(){
   }
   async function send(event){
     const text=input.value.trim(), p=prefs();
-    if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||busy&&!live?.connected||recording||activeConfirmId)return;
+    if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||recording)return;
+    if(activeConfirmId){
+      const cid=activeConfirmId;
+      try{
+        const res=await invoke("confirm_text_reply",{confirmId:cid,text});
+        if(res==="approved"||res==="declined"){
+          input.value="";
+        }else if(res==="unrecognized"&&activeConfirmId===cid){
+          input.value="";
+          input.setCustomValidity?.(confirmPromptPlaceholder());
+          input.reportValidity?.();
+        }
+      }catch(e){
+        if(activeConfirmId===cid){
+          input.setCustomValidity?.(String(e||"确认提交失败"));
+          input.reportValidity?.();
+        }
+      }
+      return;
+    }
+    if(busy&&!live?.connected)return;
     if(["scope","target","provider","ollamaModel","mode","confirmRisky"].some(k=>editing[k]!==p[k])
       || effectiveModel(editing)!==effectiveModel(p) || effectiveBaseUrl(editing)!==effectiveBaseUrl(p)){
       edit(false);

@@ -509,7 +509,7 @@ class Hub:
                                         "confirm.request",
                                         60,
                                         confirm_id=confirm_id,
-                                        cmd_id=getattr(session, "cmd_id", 0),
+                                        cmd_id=getattr(session, "cmd_id", None),
                                         summary=f"允许本机外部进程「{peer_label}」通过控制通道调用 {op_label} 吗？",
                                         countdown_s=60,
                                     )

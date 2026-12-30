@@ -1226,6 +1226,15 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
                 notify(&app, json!({"action":"clear"}));
             }
         }
+        "reset-brain" => {
+            app.state::<session_host::SessionHost>().disconnect();
+            let app_bg = app.clone();
+            std::thread::spawn(move || {
+                app_bg
+                    .state::<brain_manager::BrainManager>()
+                    .stop_resident_if_external_control();
+            });
+        }
         "quit" => {
             begin_quit(&app);
         }
@@ -1257,6 +1266,28 @@ fn confirm_reply(app: AppHandle, window: WebviewWindow, confirm_id: String, appr
     }
     app.state::<session_host::SessionHost>()
         .reply_confirm(confirm_id, false)
+}
+
+#[tauri::command]
+fn confirm_text_reply(
+    app: AppHandle,
+    window: WebviewWindow,
+    confirm_id: String,
+    text: String,
+) -> Result<String, String> {
+    // Dialogue Consent (macOS parity): typed confirmation text is validated in Rust against
+    // the active pending confirmation card and post-visibility settle window (no raw bool approve).
+    let trimmed = text.trim();
+    if window.label() != "island"
+        || confirm_id.is_empty()
+        || confirm_id.len() > 128
+        || trimmed.is_empty()
+        || trimmed.chars().count() > 200
+    {
+        return Err("拒绝请求".into());
+    }
+    app.state::<session_host::SessionHost>()
+        .reply_confirm_text(confirm_id, trimmed.to_owned())
 }
 
 #[tauri::command]
@@ -2375,6 +2406,7 @@ fn main() {
             journal_enabled,
             panel,
             confirm_reply,
+            confirm_text_reply,
             ui_action,
             answer_insert,
             island_resize,

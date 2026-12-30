@@ -285,14 +285,32 @@ def test_zero_usage_adapter_uses_conservative_token_estimate_unless_unlimited(mo
 
 
 def test_animated_screen_halts_repeated_wait_and_repeated_key_loops(monkeypatch):
-    """动态画面（如视频播放每帧像素变化）下反复 wait 或反复同按键也必须在有限步内熔断。"""
+    """动态画面下反复 wait、同按键或交替动作循环在有限步内熔断，但不误停正常翻页与进度条等待。"""
     from freefall.stardive.progress import TaskProgress
 
-    # 1) TaskProgress 单元验证：每步画面完全变化时，连续 wait 第 5 步触发 wait_loop
-    prog_wait = TaskProgress(stall_limit=5.0)
-    frames = [_distinct_jpeg(i) for i in range(12)]
-    halted_at = None
+    frames = [_distinct_jpeg(i) for i in range(30)]
+
+    # 1a) 静止画面或循环转圈（A <-> B 震荡）等待在第 5 步触发熔断
+    prog_spin = TaskProgress(stall_limit=5.0)
+    prog_spin.seed_initial_state(frames[0])
+    halted_spin = None
     for i in range(10):
+        v = prog_spin.evaluate_step(
+            verbs=["wait"],
+            receipts=["wait 300->waited(300ms)"],
+            before_jpeg=frames[i % 2],
+            after_jpeg=frames[(i + 1) % 2],
+            had_failure=False,
+        )
+        if v.should_halt:
+            halted_spin = (i + 1, v.halt_reason)
+            break
+    assert halted_spin == (5, "wait_loop")
+
+    # 1b) 持续推进的新画面（下载/构建进度条）可越过 5 步，但最终在 15 步兜底熔断
+    prog_wait = TaskProgress(stall_limit=5.0)
+    halted_at = None
+    for i in range(20):
         v = prog_wait.evaluate_step(
             verbs=["wait"],
             receipts=["wait 300->waited(300ms)"],
@@ -303,15 +321,33 @@ def test_animated_screen_halts_repeated_wait_and_repeated_key_loops(monkeypatch)
         if v.should_halt:
             halted_at = (i + 1, v.halt_reason)
             break
-    assert halted_at == (5, "wait_loop")
+    assert halted_at == (15, "wait_loop")
 
-    # 2) 动态画面下反复按同一按键无实质进展，第 6 步触发 repeat_action_loop
+    # 2a) 背景动画下点击同一处且动作未生效（dispatched_no_visual_change），第 6 步快速触发 repeat_action_loop
+    prog_bg_click = TaskProgress(stall_limit=5.0)
+    halted_bg_click = None
+    for i in range(10):
+        v = prog_bg_click.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_no_visual_change"],
+            click_points=[(300, 300)],
+            click_frame_size=(640, 400),
+            before_jpeg=frames[i],
+            after_jpeg=frames[i + 1],
+            had_failure=False,
+        )
+        if v.should_halt:
+            halted_bg_click = (i + 1, v.halt_reason)
+            break
+    assert halted_bg_click == (6, "repeat_action_loop")
+
+    # 2b) 每页画面确实不同时，20 页翻页可顺利完成，无限重复则在 24 步兜底熔断
     prog_key = TaskProgress(stall_limit=5.0)
     halted_key = None
-    for i in range(10):
+    for i in range(28):
         v = prog_key.evaluate_step(
             verbs=["key"],
-            receipts=["key tab->ok"],
+            receipts=["key pagedown->ok"],
             before_jpeg=frames[i],
             after_jpeg=frames[i + 1],
             had_failure=False,
@@ -319,7 +355,7 @@ def test_animated_screen_halts_repeated_wait_and_repeated_key_loops(monkeypatch)
         if v.should_halt:
             halted_key = (i + 1, v.halt_reason)
             break
-    assert halted_key == (6, "repeat_action_loop")
+    assert halted_key == (24, "repeat_action_loop")
 
     # 3) 连续 replan（如 skipped_roi_mutated）不能无限清零，第 10 步触发 replan_loop
     prog_replan = TaskProgress(stall_limit=5.0)
@@ -336,6 +372,62 @@ def test_animated_screen_halts_repeated_wait_and_repeated_key_loops(monkeypatch)
             halted_replan = (i + 1, v.halt_reason)
             break
     assert halted_replan == (10, "replan_loop")
+
+
+def test_normal_20_page_pagination_and_form_filling_do_not_false_stop(monkeypatch):
+    """连续翻页 20 页、连点「下一页」20 次、连续填表 10 字段均不得在第 6 步误停。"""
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run_case(replies: list[str], expected_cmds: int, done_marker: str) -> None:
+        ws = _SteppingWS(_distinct_jpeg)
+        s = _make_session(ws, Config(stt="off", live_max_tokens=0))
+        adapter = _TokenStepAdapter(replies, input_tokens=2000, output_tokens=40)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, milestone_interval=0)
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "执行正常多步任务", text_input=True)
+            assert agent.stats["stall_halts"] == 0
+            assert len(ws.commands) == expected_cmds
+            say_texts = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
+            assert any(done_marker in t for t in say_texts)
+        finally:
+            await agent.close()
+
+    # 1) 连续 20 次 key pagedown 翻页
+    asyncio.run(run_case(["key pagedown\n"] * 20 + ["done 翻完20页\n"], 20, "翻完20页"))
+    # 2) 连续 20 次点击同一「下一页」按钮
+    asyncio.run(run_case(["click 820 500\n"] * 20 + ["done 点完20页\n"], 20, "点完20页"))
+    # 3) 连续填表（10 个不同字段，key tab + type 不同内容交替）
+    form_replies: list[str] = []
+    for i in range(10):
+        form_replies.append(f'type "field-value-{i}"\n')
+        form_replies.append("key tab\n")
+    form_replies.append("done 填表完成\n")
+    asyncio.run(run_case(form_replies, 20, "填表完成"))
+
+
+def test_alternating_action_loop_halts_in_bounded_steps_under_unlimited_tokens(monkeypatch):
+    """两步交替动作（click <-> key escape）即使每帧画面变化也必须在有限步内熔断，不再跑满 300 步。"""
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        ws = _SteppingWS(_distinct_jpeg)
+        s = _make_session(ws, Config(stt="off", live_max_tokens=0))
+        replies = ["click 500 500\n" if i % 2 == 0 else "key escape\n" for i in range(60)]
+        adapter = _TokenStepAdapter(replies, input_tokens=2000, output_tokens=40)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, milestone_interval=0)
+        await agent.start()
+        try:
+            await agent._run_utterance(None, "模拟交替死循环", text_input=True)
+            assert agent.stats["stall_halts"] == 1
+            assert adapter.calls <= 12
+            assert len(ws.commands) <= 12
+            say_texts = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
+            assert any("停滞" in t and "交替" in t for t in say_texts)
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
 
 
 def test_unlimited_mode_pauses_at_soft_checkpoint_and_can_resume(monkeypatch):

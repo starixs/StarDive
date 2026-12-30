@@ -372,6 +372,16 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   };
   await security();
   assert.equal(await page.isVisible(".prefCard #confirmRisky"),true);
+  assert.equal(await page.isVisible(".prefCard #externalControl"),true);
+  assert.equal(await page.isChecked("#externalControl"),false);
+  await page.check("#externalControl");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).externalControl),true);
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#externalControl"),true);
+  await page.uncheck("#externalControl");
+  assert.equal(await page.isChecked("#externalControl"),false);
+  assert.equal(await page.evaluate(()=>(window.panelCalls||[]).includes("reset-brain")),true);
   for(const [button,count] of [["Minus",2],["Plus",9]]){
     for(let i=0;i<count;i++)await page.click("#countdown"+button);
     assert.equal(await page.isDisabled("#countdown"+button),true);

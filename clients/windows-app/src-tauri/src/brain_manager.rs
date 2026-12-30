@@ -624,6 +624,20 @@ impl BrainManager {
         self.stop_locked(&mut inner);
     }
 
+    /// Stop the resident Brain only when it was launched with `--external-control`.
+    /// Used when the user disables the external MCP toggle so external processes lose
+    /// access immediately without racing against a newly started non-MCP Brain.
+    pub fn stop_resident_if_external_control(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let has_flag = inner
+            .running
+            .as_ref()
+            .is_some_and(|r| r.fingerprint.extra_args.iter().any(|a| a == "--external-control"));
+        if has_flag {
+            self.stop_locked(&mut inner);
+        }
+    }
+
     /// Lock-free shutdown request that immediately aborts any in-flight startup wait loop
     /// without contending on `self.inner`. Call before joining `SessionHost` on app exit.
     pub fn request_shutdown(&self) {

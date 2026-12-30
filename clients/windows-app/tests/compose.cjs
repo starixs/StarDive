@@ -957,4 +957,29 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await new Promise(resolve=>setImmediate(resolve));
   }
   console.log("PASS settings startup stale signing_in cleanup and login preempting whoami");
+
+  // External MCP control toggle defaults off (omitted), rejects non-bool, and passes true when explicitly enabled.
+  {
+    const def=island(p);
+    def.ids.keyboard.onclick();
+    def.ids.prompt.value="检查默认 MCP 关闭";
+    def.ids.prompt.onkeydown(enter);
+    assert.equal(def.tasks.length,1);
+    assert.equal(def.tasks[0].externalControl,undefined);
+
+    const nonBool=island({...p,externalControl:"true"});
+    nonBool.ids.keyboard.onclick();
+    nonBool.ids.prompt.value="检查非布尔值";
+    nonBool.ids.prompt.onkeydown(enter);
+    assert.equal(nonBool.tasks.length,1);
+    assert.equal(nonBool.tasks[0].externalControl,undefined);
+
+    const enabled=island({...p,externalControl:true});
+    enabled.ids.keyboard.onclick();
+    enabled.ids.prompt.value="检查显式开启 MCP";
+    enabled.ids.prompt.onkeydown(enter);
+    assert.equal(enabled.tasks.length,1);
+    assert.equal(enabled.tasks[0].externalControl,true);
+  }
+  console.log("PASS external MCP control preference normalization");
 })().catch(error=>{console.error(error);process.exitCode=1});

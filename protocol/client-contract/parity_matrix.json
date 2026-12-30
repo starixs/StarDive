@@ -218,16 +218,16 @@
       "id": "CAP-SEC-03",
       "area": "security",
       "rule": "R-SEC-03",
-      "summary": "Default-off external control channel with fail-closed per-process peer identity approval on both OSes.",
+      "summary": "Default-off external control channel with symmetric Settings opt-in (--external-control) and fail-closed per-process peer identity approval on both OSes.",
       "macos": {
         "status": "implemented",
-        "code": ["src/freefall/server/__init__.py", "app/Sources/FreefallCore/BrainLaunch.swift"],
-        "tests": ["tests/test_control_and_secrets.py", "app/Tests/FreefallCoreTests/BrainLaunchTests.swift"]
+        "code": ["src/freefall/server/__init__.py", "app/Sources/FreefallCore/BrainLaunch.swift", "app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallApp/SettingsView.swift"],
+        "tests": ["tests/test_control_and_secrets.py", "app/Tests/FreefallCoreTests/BrainLaunchTests.swift", "app/Tests/FreefallAppTests/EndpointAndSleepHardeningTests.swift"]
       },
       "windows": {
         "status": "implemented",
-        "code": ["src/freefall/server/__init__.py", "clients/windows-app/src-tauri/src/brain_manager.rs"],
-        "tests": ["tests/test_control_and_secrets.py"]
+        "code": ["src/freefall/server/__init__.py", "clients/windows-app/src-tauri/src/brain_manager.rs", "clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/ui/app.js", "clients/windows-app/ui/index.html"],
+        "tests": ["tests/test_control_and_secrets.py", "clients/windows-app/tests/compose.cjs", "clients/windows-app/tests/settings.cjs"]
       }
     },
     {
