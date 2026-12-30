@@ -337,55 +337,6 @@ def _local_review_enabled(s):
     )
 
 
-async def _local_review(s, item, reply, frame, step, stopping):
-    """Keep the original dispatch suspended. Only a zero-delivery refusal may be retried."""
-    refused = {"ok": False, "error": "local_ax_guard_cancelled", "observed": {"via": "none", "posted": "0"}}
-    obs = reply.get("observed")
-    if not isinstance(obs, dict) or obs.get("via") != "none" or obs.get("posted") != "0":
-        return {"ok": False, "error": "bad_command: invalid confirmation receipt"}
-    token, summary = obs.get("confirm_token"), obs.get("confirm_summary")
-    if (
-        not isinstance(token, str)
-        or not re.fullmatch(r"[0-9a-f]{64}", token)
-        or not isinstance(summary, str)
-        or not 0 < len(summary) <= 80
-        or not summary.isprintable()
-        or stopping()
-    ):
-        return refused
-    key = "local-" + item["cmd_id"]
-    await s.label("Waiting for you")
-    try:
-        approved = await s.request(
-            key, "confirm.request", 30, confirm_id=key, cmd_id=item["cmd_id"], summary=summary, countdown_s=30
-        )
-    finally:
-        await s.label("Working")
-    latest = s.ring.newest()
-    if (
-        approved is not True
-        or stopping()
-        or s.stopping
-        or s.guard_tripped()
-        or s.cmd_id != item["cmd_id"]
-        or not _local_review_enabled(s)
-        or _approval_mismatch(frame, latest, s.clock.now()) not in (None, "pixels")
-        or s.frame_hold(latest) is not None
-        or (step and step.target_valid and not step.target_valid())
-    ):
-        return refused
-    # Same line, epoch, mode and geometry. Windows checks the original physical ROI
-    # and focus again even when the original frame has rotated out of the ring.
-    retry = dict(item, seq=latest.seq, frame_seq=latest.seq, confirm_token=token)
-    retry.pop("confirm_handoff")
-    retry.pop("frame_ts", None)  # client uses its own monotonic captured time for this sequence
-    retry_verb = str(retry.get("line", "")).split(" ", 1)[0]
-    result = await s.request(s.cmd_id, "computer.commands", command_ack_timeout_s(retry_verb), cmds=[retry])
-    if result and result.get("ok") is False and result.get("error") == "local_ax_guard_confirm":
-        return refused
-    return result
-
-
 def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False):
     if (
         frame is None
@@ -1043,7 +994,7 @@ class LiveStep:
                 name if isinstance(name, str) and name else None,
                 bundle if isinstance(bundle, str) and bundle else None,
             )
-            if observed.get("via") == "windows-app":
+            if observed.get("via") in ("workspace", "windows-app"):
                 cmd_id = (item or {}).get("cmd_id") or (reply or {}).get("cmd_id")
                 self.open_cmd_id = cmd_id if isinstance(cmd_id, str) and cmd_id else None
 
@@ -1468,10 +1419,7 @@ class WireSink(Executor):
             step.record_command(item, None)
         handoff = (
             _local_review_enabled(s)
-            and (
-                bool(step and step.confirm_handoff)
-                or (step is None and action is None and getattr(s, "live", None) is None)
-            )
+            and bool(step and step.confirm_handoff)
             and cmd.verb in {"click", "double", "press", "hold", "type"}
             and not item.get("readonly_mode")
             and not item.get("confirm_token")
@@ -1486,14 +1434,6 @@ class WireSink(Executor):
         pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
         ack_timeout = command_ack_timeout_s(cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None)
         reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
-        if (
-            handoff
-            and not (step and step.confirm_handoff)
-            and reply
-            and reply.get("ok") is False
-            and reply.get("error") == "local_ax_guard_confirm"
-        ):
-            reply = await _local_review(s, item, reply, frame, step, self.stopping)
         if step and step.record_command:
             step.record_command(None, reply)
             step.record_confirmation(item, reply)
@@ -1506,9 +1446,10 @@ class WireSink(Executor):
             observed = (reply or {}).get("observed")
             via = observed.get("via") if isinstance(observed, dict) else None
             receipt = "no_ack" if not reply else "ack" if reply.get("ok") is True else error_code(reply.get("error"))
+            trace_via = "workspace" if via == "windows-app" else via
             self.trace_receipt(
                 receipt=receipt,
-                via=via if isinstance(via, str) and via in CHANNELS else "unknown",
+                via=trace_via if isinstance(trace_via, str) and trace_via in CHANNELS else "unknown",
                 verb=cmd.verb,
                 serial=s.serial,
                 **input_diagnostics(observed),
@@ -1569,7 +1510,7 @@ class WireSink(Executor):
         if native_open:
             if not (
                 isinstance(observed, dict)
-                and observed.get("via") == "windows-app"
+                and observed.get("via") in ("workspace", "windows-app")
                 and observed.get("open") == "app"
                 and observed.get("opened_app") == cmd.args["text"]
             ):
@@ -2236,7 +2177,7 @@ class SessionBrain(Brain):
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (
-                error == AX_FOCUS_FAILED
+                error_code(error) == AX_FOCUS_FAILED
                 and cmd.verb in ("el_type", "el_press")
                 and str(cmd.args.get("table") or "").startswith("ui_")
                 and self._recoveries < MAX_RECOVERIES
@@ -2252,14 +2193,14 @@ class SessionBrain(Brain):
                     f"{cmd.raw} did not run ({AX_FOCUS_FAILED}): the control refused accessibility focus "
                     "and no input was posted. Click the target on screen and continue directly."
                 )
-            elif error == "mode_unavailable":
+            elif error_code(error) == "mode_unavailable":
                 # A remote request must never lift a local stop.
                 self.killswitch.trigger(
                     "客户端已暂停或操作模式不匹配。请检查模式，再从小岛输入新指令。"
                     if self.cfg.language.startswith("zh")
                     else "The client is paused or in a different mode. Check the mode and enter a new request in the island."
                 )
-            elif error == "type_target_mismatch":
+            elif error_code(error) == "type_target_mismatch":
                 self.killswitch.trigger("the client reported typing into another field")
             elif (
                 error == "bad_command: element takes no text"
