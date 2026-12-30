@@ -18,7 +18,6 @@
     "min_frame_ring_capacity": 64,
     "confirm_token_ttl_s": 300,
     "confirm_point_tolerance_px": 2.5,
-    "high_risk_dialog_ttl_s": 0.75,
     "ax_query_budget_max_ms": 200,
     "drag_min_steps": 8,
     "drag_max_steps": 32,
@@ -66,6 +65,10 @@
         "normal": 50,
         "sensitive": 200
       }
+    },
+    "dialog_hint_ttl_s": {
+      "macos_focus_hint_s": 0.75,
+      "windows_dialog_ttl_s": 5.0
     }
   }
 }

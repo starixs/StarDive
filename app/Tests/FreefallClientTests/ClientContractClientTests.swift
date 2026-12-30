@@ -159,11 +159,16 @@ struct ClientContractClientTests {
     func swiftClientSessionExecutesAllReceiptProbes() async throws {
         let errorCodes = try Self.load("error_codes.json", as: ErrorCodesFile.self)
         let pending = try Self.load("pending_swift.json", as: PendingFile.self)
-        let pendingErrorProbes = Set(pending.cases.filter { $0.suite == "error_codes" }.map(\.id))
+        var pendingErrorProbes: Set<String> = []
+        for entry in pending.cases where entry.suite == "error_codes" {
+            #expect(pendingErrorProbes.insert(entry.id).inserted, "Duplicate pending_swift error_codes entry: \(entry.id)")
+        }
 
+        var seenIds: Set<String> = []
         var failures: [String] = []
         var stale: [String] = []
         for probe in errorCodes.rust_client_probes {
+            seenIds.insert(probe.id)
             let mismatch = try await runProbe(probe)
             if pendingErrorProbes.contains(probe.id) {
                 if mismatch == nil { stale.append(probe.id) }
@@ -171,6 +176,8 @@ struct ClientContractClientTests {
                 failures.append("\(probe.id): \(mismatch)")
             }
         }
+        let unknown = pendingErrorProbes.subtracting(seenIds).sorted()
+        #expect(unknown.isEmpty, "Unknown error_codes pending_swift entries: \(unknown)")
         #expect(stale.isEmpty, "Stale error_codes pending_swift entries: \(stale)")
         #expect(failures.isEmpty, "Swift ClientSession receipt probe failures:\n\(failures.joined(separator: "\n"))")
     }
@@ -179,46 +186,66 @@ struct ClientContractClientTests {
     func swiftLocalAXGuardMatchesSharedCases() throws {
         let axFile = try Self.load("ax_guard_cases.json", as: AxGuardFile.self)
         let pending = try Self.load("pending_swift.json", as: PendingFile.self)
-        let pendingAx = Set(pending.cases.filter { $0.suite == "ax_guard_cases" }.map(\.id))
+        var pendingAx: Set<String> = []
+        for entry in pending.cases where entry.suite == "ax_guard_cases" {
+            #expect(pendingAx.insert(entry.id).inserted, "Duplicate pending_swift ax_guard_cases entry: \(entry.id)")
+        }
 
         let guardImpl = LocalAXGuard(prompt: { _ in .cancelled("test") })
+        var seenIds: Set<String> = []
         var failures: [String] = []
         var stale: [String] = []
 
         for c in axFile.cases {
+            seenIds.insert(c.id)
             var mismatch: String?
             switch c.kind {
             case "target":
-                let s = c.snapshot
+                guard let s = c.snapshot, let expectedRisk = c.expect_risk else {
+                    mismatch = "target case missing required snapshot or expect_risk"
+                    break
+                }
                 let snap = AXTargetSnapshot(
-                    role: s?.role ?? "",
-                    title: s?.title ?? "",
-                    label: s?.label ?? "",
-                    value: s?.value ?? "",
-                    help: s?.help ?? "",
-                    identifier: s?.identifier ?? "",
-                    dialog: s?.dialog ?? "",
-                    defaultButton: s?.default_button ?? ""
+                    role: s.role ?? "",
+                    title: s.title ?? "",
+                    label: s.label ?? "",
+                    value: s.value ?? "",
+                    help: s.help ?? "",
+                    identifier: s.identifier ?? "",
+                    dialog: s.dialog ?? "",
+                    defaultButton: s.default_button ?? ""
                 )
                 let matched = guardImpl.matchRiskKeyword(in: snap, forReturnSubmit: c.for_return_submit ?? false)
                 let actualRisk = matched != nil
-                if actualRisk != (c.expect_risk ?? false) {
-                    mismatch = "expected risk=\(c.expect_risk ?? false), got \(actualRisk) (matched=\(String(describing: matched)))"
+                if actualRisk != expectedRisk {
+                    mismatch = "expected risk=\(expectedRisk), got \(actualRisk) (matched=\(String(describing: matched)))"
                 }
             case "chord":
-                let matched = LocalAXGuard.matchRiskKeyChord(keys: c.keys ?? [], held: Set(c.held ?? []))
+                guard let keys = c.keys, let expectedRisk = c.expect_risk else {
+                    mismatch = "chord case missing required keys or expect_risk"
+                    break
+                }
+                let matched = LocalAXGuard.matchRiskKeyChord(keys: keys, held: Set(c.held ?? []))
                 let actualRisk = matched != nil
-                if actualRisk != (c.expect_risk ?? false) {
-                    mismatch = "expected chord risk=\(c.expect_risk ?? false), got \(actualRisk) (matched=\(String(describing: matched)))"
+                if actualRisk != expectedRisk {
+                    mismatch = "expected chord risk=\(expectedRisk), got \(actualRisk) (matched=\(String(describing: matched)))"
                 }
             case "send_chord":
-                let matched = LocalAXGuard.matchSendKeyChord(keys: c.keys ?? [], held: Set(c.held ?? []))
+                guard let keys = c.keys, let expectedSend = c.expect_send_chord else {
+                    mismatch = "send_chord case missing required keys or expect_send_chord"
+                    break
+                }
+                let matched = LocalAXGuard.matchSendKeyChord(keys: keys, held: Set(c.held ?? []))
                 let actualSend = matched != nil
-                if actualSend != (c.expect_send_chord ?? false) {
-                    mismatch = "expected send_chord=\(c.expect_send_chord ?? false), got \(actualSend)"
+                if actualSend != expectedSend {
+                    mismatch = "expected send_chord=\(expectedSend), got \(actualSend)"
                 }
             case "outcome":
-                let outcome: AXReadOutcome = c.outcome == "timed_out" ? .timedOut : .unavailable(-25204)
+                guard let rawOutcome = c.outcome, let expectedReview = c.expect_review else {
+                    mismatch = "outcome case missing required outcome or expect_review"
+                    break
+                }
+                let outcome: AXReadOutcome = rawOutcome == "timed_out" ? .timedOut : .unavailable(-25204)
                 let decision = guardImpl.reviewOutcome(
                     outcome,
                     point: CGPoint(x: 10, y: 10),
@@ -226,8 +253,8 @@ struct ClientContractClientTests {
                     sensitiveIntent: c.sensitive_intent ?? false
                 )
                 let actualReview = decision != .proceed
-                if actualReview != (c.expect_review ?? false) {
-                    mismatch = "expected review=\(c.expect_review ?? false), got decision=\(decision)"
+                if actualReview != expectedReview {
+                    mismatch = "expected review=\(expectedReview), got decision=\(decision)"
                 }
             default:
                 mismatch = "unknown ax_guard_cases kind \(c.kind)"
@@ -239,6 +266,8 @@ struct ClientContractClientTests {
                 failures.append("\(c.id): \(mismatch)")
             }
         }
+        let unknown = pendingAx.subtracting(seenIds).sorted()
+        #expect(unknown.isEmpty, "Unknown ax_guard_cases pending_swift entries: \(unknown)")
         #expect(stale.isEmpty, "Stale ax_guard_cases pending_swift entries: \(stale)")
         #expect(failures.isEmpty, "Swift LocalAXGuard contract failures:\n\(failures.joined(separator: "\n"))")
     }

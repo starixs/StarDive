@@ -6,7 +6,7 @@ Thanks for helping. A few rules keep this project safe to run on people's machin
 
 ## Brain↔Client Contract & Bidirectional Parity (macOS ↔ Windows)
 
-Before modifying brain policy, protocol messages, safety/security gates, or macOS/Windows client behavior, read [`docs/design/client-contract.md`](docs/design/client-contract.md) and [`protocol/client-contract/parity_matrix.json`](protocol/client-contract/parity_matrix.json). macOS and Windows are bidirectionally bound: neither platform may ship or drop a product/security capability without aligning both platforms or registering the opposite platform as `"pending"` in `parity_matrix.json`. Run `make test-contract` locally; every PR is also checked automatically on Ubuntu by `.github/workflows/contract-guard.yml`.
+Before modifying brain policy, protocol messages, safety/security gates, or macOS/Windows client behavior, read [`docs/design/client-contract.md`](docs/design/client-contract.md) and [`protocol/client-contract/parity_matrix.json`](protocol/client-contract/parity_matrix.json). macOS and Windows are bidirectionally bound: neither platform may ship or drop a product/security capability without aligning both platforms or registering the opposite platform as `"pending"` in `parity_matrix.json`. Verify changes with the Python, Swift, and Rust contract suites listed in [`protocol/client-contract/README.md`](protocol/client-contract/README.md).
 
 ## Setup
 

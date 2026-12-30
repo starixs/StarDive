@@ -30,7 +30,7 @@ from jsonschema import Draft202012Validator
 
 from freefall.act import keys as act_keys
 from freefall.act.events import SCROLL_PX_PER_LINE, TYPE_CHUNK, HeldState, Mapping, plan_events
-from freefall.commands import MAX_TYPE_CHARS, MAX_WAIT_MS, Command, parse_line
+from freefall.commands import MAX_STROKE_POINTS, MAX_TYPE_CHARS, MAX_WAIT_MS, Command, parse_line
 from freefall.config import (
     CWD_CONFIG_UNTRUSTED,
     LIVE_DEFAULT_CHECKPOINT_SECONDS,
@@ -52,10 +52,30 @@ WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:\\Users\\", re.IGNORECASE)
 DECISIONS_JSON_RE = re.compile(r"decisions/[^\s)`\"']*\.json", re.IGNORECASE)
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 BANNED_LEGACY_NAME = "sky" + "dive"
-SWIFT_WIRE_ERR_RE = re.compile(
-    r'(?:ExecOutcome\([^)]*error:\s*|CommandResult\([^)]*error:\s*)"([a-z][a-z0-9_]*)(?:[:\s"][^"]*)?"'
+SWIFT_WIRE_ERR_RE = re.compile(r'(?:\b(?:fail|refuse)\(\s*|error:\s*)"([a-z][a-z0-9_]*)(?::|"|\s[^"]*")')
+RUST_WIRE_ERR_RE = re.compile(
+    r'(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*)"([a-z][a-z0-9_]*)(?::|")'
+    r'|(?:error:\s*Some\(\s*|Err\(\s*(?:format!\(\s*)?|\.ok_or(?:_else)?\(\s*(?:\|\|\s*)?|refusal_error:\s*|target_refusal_error:\s*)"([a-z][a-z0-9_]*_[a-z0-9_]+)\s',
+    re.S,
 )
-RUST_WIRE_ERR_RE = re.compile(r'(?:fail\(|refusal_error:\s*)"([a-z][a-z0-9_]*)(?:[:\s"][^"]*)?"')
+RUST_WIRE_ERR_FILES = (
+    "clients/core/src/session.rs",
+    "clients/core/src/session/annotations.rs",
+    "clients/core/src/backend.rs",
+    "clients/core/src/safety.rs",
+    "clients/core/src/ax_guard.rs",
+    "clients/core/src/final_gate.rs",
+    "clients/core/src/plan.rs",
+    "clients/windows/src/win/input.rs",
+    "clients/windows/src/win/ax.rs",
+    "clients/windows/src/win/ax_guard.rs",
+    "clients/windows/src/win/clipboard.rs",
+    "clients/windows/src/win/overlay.rs",
+    "clients/windows/src/win/review.rs",
+    "clients/windows/src/background.rs",
+    "clients/windows/src/uia.rs",
+    "clients/windows/src/keys.rs",
+)
 
 CORE_CONTRACT_ANCHOR_FILES = (
     "src/freefall/commands.py",
@@ -301,7 +321,22 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         cid = case["id"]
         assert cid not in ax_ids, f"duplicate ax_guard_cases id {cid}"
         ax_ids.add(cid)
-        assert case["kind"] in ("target", "chord", "send_chord", "outcome")
+        kind = case["kind"]
+        assert kind in ("target", "chord", "send_chord", "outcome")
+        if kind == "target":
+            assert isinstance(case.get("snapshot"), dict), f"{cid}: target case missing snapshot dict"
+            assert isinstance(case.get("expect_risk"), bool), f"{cid}: target case missing bool expect_risk"
+        elif kind == "chord":
+            assert isinstance(case.get("keys"), list) and case["keys"], f"{cid}: chord case missing keys list"
+            assert isinstance(case.get("expect_risk"), bool), f"{cid}: chord case missing bool expect_risk"
+        elif kind == "send_chord":
+            assert isinstance(case.get("keys"), list) and case["keys"], f"{cid}: send_chord case missing keys list"
+            assert isinstance(case.get("expect_send_chord"), bool), (
+                f"{cid}: send_chord case missing bool expect_send_chord"
+            )
+        elif kind == "outcome":
+            assert case.get("outcome") in ("timed_out", "unavailable"), f"{cid}: outcome case invalid outcome"
+            assert isinstance(case.get("expect_review"), bool), f"{cid}: outcome case missing bool expect_review"
 
 
 def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
@@ -314,25 +349,40 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     assert inv["max_wait_ms"] == MAX_WAIT_MS
     assert inv["scroll_px_per_line"] == SCROLL_PX_PER_LINE
     assert inv["focus_report_lag_s"] == FOCUS_REPORT_LAG_S
+    assert inv["drag_polyline_max_points"] == MAX_STROKE_POINTS
     assert adapt["typing"]["macos"]["chunk_size"] == TYPE_CHUNK
     assert adapt["typing"]["windows"]["brain_drive_max_chars"] == WINDOWS_DRIVE_TYPE_CHARS
 
-    # Live source constant checks across Swift and Rust (closing dead-JSON loophole)
+    # Live source constant checks across Swift and Rust (no `or` loopholes, no bare-number matches)
+    swift_commands = (ROOT / "app/Sources/FreefallCore/Commands.swift").read_text(encoding="utf-8")
     swift_safety = (ROOT / "app/Sources/FreefallCore/Safety.swift").read_text(encoding="utf-8")
+    swift_final_gate = (ROOT / "app/Sources/FreefallCore/FinalReviewGate.swift").read_text(encoding="utf-8")
     swift_event_plan = (ROOT / "app/Sources/FreefallCore/EventPlan.swift").read_text(encoding="utf-8")
     swift_client_session = (ROOT / "app/Sources/FreefallClient/ClientSession.swift").read_text(encoding="utf-8")
+    swift_capture = (ROOT / "app/Sources/FreefallClient/Capture.swift").read_text(encoding="utf-8")
+    swift_executor = (ROOT / "app/Sources/FreefallClient/Executor.swift").read_text(encoding="utf-8")
+    swift_ax_guard = (ROOT / "app/Sources/FreefallClient/LocalAXGuard.swift").read_text(encoding="utf-8")
     swift_app_state = (ROOT / "app/Sources/FreefallApp/AppState.swift").read_text(encoding="utf-8")
     rust_final_gate = (ROOT / "clients/core/src/final_gate.rs").read_text(encoding="utf-8")
     rust_ax_guard = (ROOT / "clients/core/src/ax_guard.rs").read_text(encoding="utf-8")
     rust_lines = (ROOT / "clients/core/src/lines.rs").read_text(encoding="utf-8")
     rust_plan = (ROOT / "clients/core/src/plan.rs").read_text(encoding="utf-8")
+    rust_session = (ROOT / "clients/core/src/session.rs").read_text(encoding="utf-8")
+    win_keys = (ROOT / "clients/windows/src/keys.rs").read_text(encoding="utf-8")
+    win_review = (ROOT / "clients/windows/src/win/review.rs").read_text(encoding="utf-8")
     win_session_host = (ROOT / "clients/windows-app/src-tauri/src/session_host.rs").read_text(encoding="utf-8")
 
+    # Shared invariants live-bound on BOTH macOS (Swift) and Windows (Rust)
     assert f"window: Double = {inv['double_esc_window_s']}" in swift_safety
     assert (
         f"staleMs: Double = {int(inv['frame_stale_ms'])}, capacity: Int = {inv['min_frame_ring_capacity']}"
         in swift_safety
     )
+    assert f"radius: Int = {inv['frame_stale_radius_px']}" in swift_safety
+    assert f"defaultROIPatchRadius: Int = {inv['roi_patch_radius_px']}" in swift_final_gate
+    assert f"DEFAULT_ROI_PATCH_RADIUS: u32 = {inv['roi_patch_radius_px']}" in rust_final_gate
+    assert f"lead <= {inv['drag_polyline_max_points'] * 2}" in swift_commands
+    assert f"vals.len() > {inv['drag_polyline_max_points'] * 2}" in rust_lines
     assert f"public static let typeChunk = {adapt['typing']['macos']['chunk_size']}" in swift_event_plan
     assert (
         f"min({inv['drag_max_steps']}, max({inv['drag_min_steps']}, Int(dist / {float(inv['drag_px_per_step'])})))"
@@ -340,16 +390,14 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     )
     assert f"backgroundPixels ? {inv['drag_background_settle_ms']} : {inv['drag_drive_settle_ms']}" in swift_event_plan
     assert f"let substeps = {inv['drag_polyline_substeps']}" in swift_event_plan
-    assert (
-        f"takeoverCooldownSeconds: {inv['takeover_cooldown_s']}" in swift_client_session
-        or f"{inv['takeover_cooldown_s']}" in rust_final_gate
-    )
-    assert f"QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['normal']}" in rust_ax_guard
-    assert f"APPROVED_QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['sensitive']}" in rust_ax_guard
-    assert inv["ax_query_budget_max_ms"] == max(
-        adapt["ax_query_budget_ms"]["macos"]["sensitive"],
-        adapt["ax_query_budget_ms"]["windows"]["sensitive"],
-    )
+    assert f"cfg.takeoverCooldownSeconds = {inv['takeover_cooldown_s']}" in swift_app_state
+    assert f"cfg.takeover_cooldown_secs = {inv['takeover_cooldown_s']}" in win_session_host
+    assert f"var holdReportAfter = {inv['secure_hold_report_debounce_s']}" in swift_capture
+    assert f"now - since >= {inv['secure_hold_report_debounce_s']}" in rust_session
+    assert f"<= {float(inv['confirm_token_ttl_s'])}" in swift_client_session
+    assert f"Duration::from_secs({inv['confirm_token_ttl_s']})" in rust_session
+    assert f"<= {inv['confirm_point_tolerance_px']}" in swift_client_session
+    assert f"points_within_px(point_f, d.point, {inv['confirm_point_tolerance_px']})" in rust_session
     assert f"MAX_OPEN_CHARS: usize = {inv['max_open_chars']}" in rust_lines
     assert f"SCROLL_PX_PER_LINE: i64 = {inv['scroll_px_per_line']}" in rust_plan
     assert f"LINES_PER_NOTCH: i64 = {inv['lines_per_notch']}" in rust_plan
@@ -363,17 +411,34 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     assert f"let substeps = {inv['drag_polyline_substeps']};" in rust_plan
     assert f"Sleep {{ ms: {inv['drag_polyline_drive_step_ms']} }}" in rust_plan
     assert inv["secure_hold_pixel_delay_ms"] == 0
-    assert f"{inv['secure_hold_report_debounce_s']}" in swift_client_session
-    assert f"{inv['confirm_token_ttl_s']}" in swift_client_session
-    assert f"{inv['confirm_point_tolerance_px']}" in swift_client_session
-    assert f"{inv['high_risk_dialog_ttl_s']}" in swift_client_session
-    assert inv["frame_stale_radius_px"] > inv["roi_patch_radius_px"] > 0
-    assert inv["drag_polyline_max_points"] == 40
+    assert "SecureFieldMask.shared.verdict" in swift_capture and "pub(super) fn safe_area" in win_review
+    assert inv["ax_query_budget_max_ms"] == max(
+        adapt["ax_query_budget_ms"]["macos"]["sensitive"],
+        adapt["ax_query_budget_ms"]["windows"]["sensitive"],
+    )
+
+    # Platform adaptations live-bound to actual OS sources
+    assert f"usleep({adapt['typing']['macos']['inter_chunk_gap_ms']}_000)" in swift_executor
+    assert (
+        adapt["typing"]["macos"]["carry_trailing_space_run"] is True
+        and 'if ch == " ", chunk.last == " "' in swift_event_plan
+    )
     assert adapt["typing"]["macos"]["crlf_pair_atomic"] is True
-    assert adapt["typing"]["windows"]["crlf_pair_atomic"] is True
+    assert f"TYPE_GAP_MS: u64 = {adapt['typing']['windows']['inter_chunk_gap_ms']}" in win_keys
+    assert f"pub const {adapt['typing']['windows']['newline_vk']}:" in win_keys
+    assert f"pub const {adapt['typing']['windows']['tab_vk']}:" in win_keys
+    assert (
+        adapt["typing"]["windows"]["crlf_pair_atomic"] is True
+        and "'\\n' | '\\r' => out.push(Typed::Key(VK_RETURN))" in win_keys
+    )
+    assert f"waitCancelable(ms: {adapt['double_click_gap_ms']['macos_background_pid']})" in swift_executor
     assert adapt["double_click_gap_ms"]["macos_drive"] == 0
     assert adapt["double_click_gap_ms"]["windows_drive"] == 0
-    assert adapt["double_click_gap_ms"]["macos_background_pid"] == 40
+    assert f"totalBudgetNanos: UInt64 = {adapt['ax_query_budget_ms']['macos']['normal']}_000_000" in swift_ax_guard
+    assert f"QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['normal']}" in rust_ax_guard
+    assert f"APPROVED_QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['sensitive']}" in rust_ax_guard
+    assert f"static let focusHintLifetime = {adapt['dialog_hint_ttl_s']['macos_focus_hint_s']}" in swift_client_session
+    assert f"Duration::from_secs({int(adapt['dialog_hint_ttl_s']['windows_dialog_ttl_s'])})" in rust_session
 
     # Budget params contract binding across Python, macOS Swift, and Windows Rust
     budget = _load_json("budget_params.json")["token_budget"]
@@ -479,6 +544,13 @@ def test_contract_docs_and_fixtures_contain_no_local_paths_or_untracked_decision
                 assert resolved.exists(), f"{rel} has broken relative link {raw_target!r} -> {resolved}"
                 assert resolved.is_relative_to(ROOT), f"{rel} link escapes repo root: {raw_target!r}"
 
+    # Verify protocol/client-contract/README.md does not advertise phantom backticked files.
+    readme_text = (CONTRACT_DIR / "README.md").read_text(encoding="utf-8")
+    for token in re.findall(r"`([A-Za-z0-9_./-]+\.(?:json|md))`", readme_text):
+        assert (CONTRACT_DIR / token).exists() or (ROOT / token).exists(), (
+            f"protocol/client-contract/README.md references nonexistent file `{token}`"
+        )
+
 
 def test_error_codes_catalog_protocol_schema_live_activity_and_static_client_scan():
     data = _load_json("error_codes.json")
@@ -524,20 +596,32 @@ def test_error_codes_catalog_protocol_schema_live_activity_and_static_client_sca
             assert re.search(rf"\b{field}\b", body.group(1)), f"{rel}: LiveActivity missing field {field}"
 
     # Static wire error-code scan across Swift and Rust sources (blocks uncataloged codes like screen_unavailable)
+    known_unregistered_codes = {
+        item["code"] for item in allowlist["known_unregistered_client_errors"] if isinstance(item.get("code"), str)
+    }
+    swift_matched: set[str] = set()
     for swift_root in ("app/Sources/FreefallCore", "app/Sources/FreefallClient"):
         for p in sorted((ROOT / swift_root).rglob("*.swift")):
             for m in SWIFT_WIRE_ERR_RE.finditer(p.read_text(encoding="utf-8")):
                 code = m.group(1)
+                swift_matched.add(code)
                 assert code in seen_codes, f"{p.relative_to(ROOT)}: uncataloged Swift wire error code {code!r}"
+    assert len(swift_matched) >= 20, f"Swift static wire error scanner matched unexpectedly few codes: {swift_matched}"
 
-    for rust_root in ("clients/core/src", "clients/windows/src"):
-        for p in sorted((ROOT / rust_root).rglob("*.rs")):
-            text = p.read_text(encoding="utf-8")
-            # Strip unit test blocks so test-only fixture labels do not trigger false positives
-            prod_text = text.split("#[cfg(test)]", 1)[0]
-            for m in RUST_WIRE_ERR_RE.finditer(prod_text):
-                code = m.group(1)
-                assert code in seen_codes, f"{p.relative_to(ROOT)}: uncataloged Rust wire error code {code!r}"
+    rust_matched: set[str] = set()
+    for rel in RUST_WIRE_ERR_FILES:
+        p = ROOT / rel
+        assert p.is_file(), f"missing Rust wire-error source file {rel}"
+        text = p.read_text(encoding="utf-8")
+        # Strip unit test blocks so test-only fixture labels do not trigger false positives
+        prod_text = text.split("#[cfg(test)]", 1)[0]
+        for m in RUST_WIRE_ERR_RE.finditer(prod_text):
+            code = m.group(1) or m.group(2)
+            rust_matched.add(code)
+            assert code in seen_codes or code in known_unregistered_codes, (
+                f"{rel}: uncataloged Rust wire error code {code!r}"
+            )
+    assert len(rust_matched) >= 20, f"Rust static wire error scanner matched unexpectedly few codes: {rust_matched}"
 
     # Verify known_unregistered_client_errors entries still exist (bidirectional burn-down)
     for item in allowlist["known_unregistered_client_errors"]:
@@ -643,6 +727,9 @@ def _evaluate_python_plan_case(case: dict, mapping: Mapping) -> str | None:
         bad_sleep = [s.ms for s in sleeps if s.ms != exp["step_ms"]]
         if bad_sleep:
             return f"expected step_ms={exp['step_ms']}, got {bad_sleep}"
+        for wp in exp.get("waypoints", []):
+            if not any(abs(m.x - wp[0]) <= 1e-6 and abs(m.y - wp[1]) <= 1e-6 for m in moves):
+                return f"drag polyline missing waypoint {wp} in moves {[(m.x, m.y) for m in moves]}"
         return None
 
     exp_evs = case["expect_events"]

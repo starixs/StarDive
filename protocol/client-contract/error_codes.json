@@ -399,6 +399,42 @@
       "summary": "Overlay annotations are currently paused by the user."
     },
     {
+      "code": "drawing_unavailable",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Client drawing overlay is unavailable or does not support annotations."
+    },
+    {
+      "code": "secure_target",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Refused action targeting a password or secure-input UIA/AX control."
+    },
+    {
+      "code": "background_shortcut_refused",
+      "origin": "client",
+      "delivery": "zero",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Refused background keyboard shortcut on a multi-host window; switch to drive mode."
+    },
+    {
+      "code": "background_shortcut_failed",
+      "origin": "client",
+      "delivery": "zero_or_partial",
+      "in_seed_trace_errors": true,
+      "in_protocol_x_client_errors": true,
+      "requires_confirm_token": false,
+      "summary": "Failed to attach or dispatch a background keyboard shortcut to the target window."
+    },
+    {
       "code": "app_not_in_front",
       "origin": "brain",
       "delivery": "brain_internal",

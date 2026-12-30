@@ -1,4 +1,4 @@
-//! @contract: docs/design/client-contract.md (§1.2,§5-§6) & protocol/client-contract/budget_params.json,parity_matrix.json — keep Windows/macOS symmetric (`make test-contract`)
+//! @contract: docs/design/client-contract.md (§1.2,§5-§6) & protocol/client-contract/budget_params.json,parity_matrix.json — keep Windows/macOS symmetric
 //! Embedded Rust Core session host for Windows Tauri (`StarDiveDesktop.exe`).
 //!
 //! Runs `Client<PrioritizedWsTransport>` on a dedicated worker thread connected

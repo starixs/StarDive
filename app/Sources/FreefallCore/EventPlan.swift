@@ -1,4 +1,4 @@
-// @contract: docs/design/client-contract.md (§3.3 R-PLAN) & protocol/client-contract/plan_cases.json,platform_params.json — keep macOS/Windows symmetric (`make test-contract`)
+// @contract: docs/design/client-contract.md (§3.3 R-PLAN) & protocol/client-contract/plan_cases.json,platform_params.json — keep macOS/Windows symmetric
 import Foundation
 
 /// One OS input event. Pure value, so recording tests and live backends see

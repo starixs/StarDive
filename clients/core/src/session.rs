@@ -1,4 +1,4 @@
-//! @contract: docs/design/client-contract.md (§2,§4-§6) & protocol/client-contract/error_codes.json,parity_matrix.json — keep Windows/macOS symmetric (`make test-contract`)
+//! @contract: docs/design/client-contract.md (§2,§4-§6) & protocol/client-contract/error_codes.json,parity_matrix.json — keep Windows/macOS symmetric
 //! One client session with the brain: send single-screen frames, run the
 //! brain's commands through the mode gate, answer confirmations and queries.
 //!

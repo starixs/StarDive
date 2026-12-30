@@ -24,7 +24,7 @@
 
 ## Checklist
 
-- [ ] `make test-contract` passes locally (`docs/design/client-contract.md` and `protocol/client-contract/` updated if behavior/errors/constants changed).
+- [ ] Cross-platform contract suites pass locally (`pytest tests/test_client_contract.py`, Swift `ClientContract`, Rust `client_contract`; `docs/design/client-contract.md` and `protocol/client-contract/` updated if behavior/errors/constants changed).
 - [ ] **Bidirectional Parity (Scheme A)**: macOS and Windows stay aligned, or any temporary single-platform gap is explicitly registered in `protocol/client-contract/parity_matrix.json` with `reason` and `tracking`.
 - [ ] `make ci` passes on my machine (CI runs the same checks; see CONTRIBUTING.md).
 - [ ] Tests cover the change, offline: fake provider, synthetic frames, no network, no real input.

@@ -34,7 +34,7 @@
         "held": [],
         "frontmost_app": null,
         "frontmost_bundle": "powershell.exe",
-        "ax_focus": { "role": "Document", "title": "Windows PowerShell" }
+        "ax_focus": { "role": "document", "title": "Text Area" }
       },
       "expect_terminal_context": true
     },
@@ -46,7 +46,7 @@
         "held": [],
         "frontmost_app": null,
         "frontmost_bundle": "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
-        "ax_focus": { "role": "Document", "title": "PowerShell" }
+        "ax_focus": { "role": "document", "title": "Tab 1" }
       },
       "expect_terminal_context": true
     },
@@ -58,7 +58,7 @@
         "held": [],
         "frontmost_app": null,
         "frontmost_bundle": "explorer.exe",
-        "ax_focus": { "role": "Edit", "title": "打开(O):", "context": "运行" }
+        "ax_focus": { "role": "field", "title": "打开(O):", "context": "运行" }
       },
       "expect_terminal_context": true
     },
@@ -70,7 +70,7 @@
         "held": [],
         "frontmost_app": null,
         "frontmost_bundle": "notepad.exe",
-        "ax_focus": { "role": "Edit", "title": "文本编辑器" }
+        "ax_focus": { "role": "field", "title": "文本编辑器" }
       },
       "expect_terminal_context": false
     }

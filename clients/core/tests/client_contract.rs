@@ -1,10 +1,11 @@
 //! Cross-platform Brain<->Client contract verification against `protocol/client-contract/`.
 //!
 //! Consumes `gate1_cases.json`, `arbiter_cases.json`, `keys_cases.json`, `error_codes.json`,
-//! `platform_params.json`, and `pending_rust.json` using only `freefall_client_core` public
-//! exports. Enforces the same bidirectional differential invariant as `freefall-gate`:
-//! unlisted divergences fail immediately, and listed `pending_rust.json` entries MUST still
-//! diverge (failing once fixed so stale entries are promptly removed).
+//! `plan_cases.json`, `ax_guard_cases.json`, `client_state_cases.json`, `parity_matrix.json`,
+//! `budget_params.json`, `platform_params.json`, and `pending_rust.json` using only
+//! `freefall_client_core` public exports. Enforces the same bidirectional differential invariant
+//! as `freefall-gate`: unlisted divergences fail immediately, and listed `pending_rust.json`
+//! entries MUST still diverge (failing once fixed so stale entries are promptly removed).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -220,6 +221,23 @@ struct PlatformParamsFile {
     schema: u32,
     description: String,
     shared_invariants: SharedInvariants,
+    platform_adaptations: PlatformAdaptations,
+}
+
+#[derive(Deserialize)]
+struct PlatformAdaptations {
+    ax_query_budget_ms: AxQueryBudgetByPlatform,
+}
+
+#[derive(Deserialize)]
+struct AxQueryBudgetByPlatform {
+    windows: AxQueryBudgetWindows,
+}
+
+#[derive(Deserialize)]
+struct AxQueryBudgetWindows {
+    normal: u64,
+    sensitive: u64,
 }
 
 #[derive(Deserialize)]
@@ -702,6 +720,7 @@ struct ExpectedDrag {
     move_steps: usize,
     step_ms: u64,
     start: [f64; 2],
+    waypoints: Option<Vec<[f64; 2]>>,
     end: [f64; 2],
 }
 
@@ -826,6 +845,16 @@ fn evaluate_plan_case(c: &PlanCase, map: &Mapping) -> Option<String> {
         {
             return Some(format!("drag end mismatch: expected {:?}, got ({ex}, {ey})", exp.end));
         }
+        if let Some(waypoints) = &exp.waypoints {
+            for wp in waypoints {
+                let hit = moves
+                    .iter()
+                    .any(|&(mx, my)| (mx - wp[0]).abs() <= 1e-6 && (my - wp[1]).abs() <= 1e-6);
+                if !hit {
+                    return Some(format!("drag polyline missing waypoint {wp:?} in moves {moves:?}"));
+                }
+            }
+        }
         let bad: Vec<u64> = sleeps.into_iter().filter(|&ms| ms != exp.step_ms).collect();
         if !bad.is_empty() {
             return Some(format!("expected step_ms={}, got {:?}", exp.step_ms, bad));
@@ -918,7 +947,12 @@ fn evaluate_plan_case(c: &PlanCase, map: &Mapping) -> Option<String> {
 fn evaluate_ax_guard_case(c: &AxGuardCase) -> Option<String> {
     match c.kind.as_str() {
         "target" => {
-            let s = c.snapshot.as_ref()?;
+            let Some(s) = c.snapshot.as_ref() else {
+                return Some("missing snapshot".into());
+            };
+            let Some(expected) = c.expect_risk else {
+                return Some("missing expect_risk".into());
+            };
             // Notice: AxTargetSnapshot currently has no `help` or `identifier` fields —
             // cases relying on them fail until Phase 2 ports #899 to Rust (tracked in pending_rust.json).
             let _ = (&s.help, &s.identifier);
@@ -932,14 +966,18 @@ fn evaluate_ax_guard_case(c: &AxGuardCase) -> Option<String> {
             };
             let matched = ax_guard::match_risk_keyword(&snap, c.for_return_submit.unwrap_or(false));
             let actual = matched.is_some();
-            let expected = c.expect_risk.unwrap_or(false);
             if actual != expected {
                 return Some(format!("expected risk={expected}, got {actual} (matched={matched:?})"));
             }
             None
         }
         "chord" => {
-            let keys = c.keys.clone().unwrap_or_default();
+            let Some(keys) = c.keys.clone() else {
+                return Some("missing keys".into());
+            };
+            let Some(expected) = c.expect_risk else {
+                return Some("missing expect_risk".into());
+            };
             let held = c.held.clone().unwrap_or_default();
             let sensitive = c.sensitive_intent.unwrap_or(false);
             let line = Line::Press { keys: keys.clone() };
@@ -951,7 +989,6 @@ fn evaluate_ax_guard_case(c: &AxGuardCase) -> Option<String> {
                 }
             });
             let actual = matched.is_some();
-            let expected = c.expect_risk.unwrap_or(false);
             if actual != expected {
                 return Some(format!(
                     "expected chord risk={expected}, got {actual} (matched={matched:?})"
@@ -960,23 +997,32 @@ fn evaluate_ax_guard_case(c: &AxGuardCase) -> Option<String> {
             None
         }
         "send_chord" => {
-            let keys = c.keys.clone().unwrap_or_default();
+            let Some(keys) = c.keys.clone() else {
+                return Some("missing keys".into());
+            };
+            let Some(expected) = c.expect_send_chord else {
+                return Some("missing expect_send_chord".into());
+            };
             let held = c.held.clone().unwrap_or_default();
             let actual = ax_guard::match_send_key_chord(&keys, &held).is_some();
-            let expected = c.expect_send_chord.unwrap_or(false);
             if actual != expected {
                 return Some(format!("expected send_chord={expected}, got {actual}"));
             }
             None
         }
         "outcome" => {
-            let outcome = match c.outcome.as_deref() {
-                Some("timed_out") => AxReadOutcome::TimedOut,
+            let Some(raw_outcome) = c.outcome.as_deref() else {
+                return Some("missing outcome".into());
+            };
+            let Some(expected) = c.expect_review else {
+                return Some("missing expect_review".into());
+            };
+            let outcome = match raw_outcome {
+                "timed_out" => AxReadOutcome::TimedOut,
                 _ => AxReadOutcome::Unavailable(-1),
             };
             let decision = ax_guard::evaluate_outcome(&outcome, true, false, c.sensitive_intent.unwrap_or(false));
             let actual = !matches!(decision, LocalRiskDecision::Allow);
-            let expected = c.expect_review.unwrap_or(false);
             if actual != expected {
                 return Some(format!("expected review={expected}, got decision={decision:?}"));
             }
@@ -1036,8 +1082,14 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
         FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
         params.shared_invariants.roi_patch_radius_px
     );
-    assert_eq!(ax_guard::QUERY_BUDGET_MS, 50);
-    assert_eq!(ax_guard::APPROVED_QUERY_BUDGET_MS, 200);
+    assert_eq!(
+        ax_guard::QUERY_BUDGET_MS,
+        params.platform_adaptations.ax_query_budget_ms.windows.normal
+    );
+    assert_eq!(
+        ax_guard::APPROVED_QUERY_BUDGET_MS,
+        params.platform_adaptations.ax_query_budget_ms.windows.sensitive
+    );
     let mut ks = KillSwitch::new();
     assert!(!ks.on_escape(0.0));
     assert!(ks.on_escape(1.0));

@@ -15,7 +15,7 @@
 | 规划、实时语音、MCP | [规划](src/freefall/brain/)、[实时语音](src/freefall/live/)、[MCP](src/freefall/mcp/) | 入口把请求转成动作序列。共享脑保持单一策略，禁止新增 `session.platform` / `sys.platform` 业务分叉（受 `protocol/client-contract/platform_forks_allowlist.json` 守卫）。 |
 | 会话、审批、接管 | [会话](src/freefall/server/session.py)、[派发](src/freefall/server/dispatch.py)、[安全策略](src/freefall/safety/) | 会话协调执行顺序，逐条检查目标和权限。新画面、焦点变化或用户接管可能让排队中的动作失效；消费 `client.state` 须按真实线协议夹具（`client_state_cases.json`）验证。 |
 | macOS 输入与安全 | [ClientSession](app/Sources/FreefallClient/ClientSession.swift) → [Executor](app/Sources/FreefallClient/Executor.swift) → [EventPoster](app/Sources/FreefallClient/EventPoster.swift) | 客户端核对共享范围和目标进程，且不得单边自造未入册错误码或脱离 Windows 的产品/安全策略（须同步更新 `parity_matrix.json` 与 `error_codes.json`）。 |
-| 跨端契约与双端行为 | [双端契约](docs/design/client-contract.md)、[契约夹具](protocol/client-contract/README.md)、[协议](protocol/README.md)、[Windows 和 Linux 客户端](clients/README.md) | 涉及指令、规划、回执、错误码、门禁阈值、Token 上限、安全加固或 UX 变更时，先同步契约与共享 JSON 夹具，再对齐 Python、Swift、Rust 三端，并跑 `make test-contract`。 |
+| 跨端契约与双端行为 | [双端契约](docs/design/client-contract.md)、[契约夹具](protocol/client-contract/README.md)、[协议](protocol/README.md)、[Windows 和 Linux 客户端](clients/README.md) | 涉及指令、规划、回执、错误码、门禁阈值、Token 上限、安全加固或 UX 变更时，先同步契约与共享 JSON 夹具，再对齐 Python、Swift、Rust 三端并运行三端契约测试。 |
 | 界面、权限、数据 | [设计规范](docs/design/README.md)、[安全与隐私](SECURITY.md) | 用户能看清共享对象、是否正在操作、如何停止。默认模式为 `drive`；仅在任务因错停止时弹右上角报错，未停任务单步失败保持静默并记入历史。 |
 
 ## 新增或修复动作
@@ -29,7 +29,7 @@
 ## 验收与维护
 
 - 修故障先用脱敏样本复现，改行为补回归。检查模型实际收到的接口、目标进程、执行次数和中断释放。测试等待明确的状态变化，避免靠延长等待或反复重跑掩盖失败。
-- 按影响范围选检查。跨端契约统一跑 `make test-contract`（PR 阶段由 `.github/workflows/contract-guard.yml` 自动阻断绕过）。在项目虚拟环境里，实时动作跑 `python -m pytest tests/test_seed_control.py`，macOS 输入跑 `app/scripts/test.sh --filter FreefallClientTests`。协议、命令解析和安全规则分别对应 `make test-protocol`、`make test-lines-parity`、`make test-gate-parity`。环境准备和合入检查见[贡献指南](CONTRIBUTING.md)。
+- 按影响范围选检查。跨端契约分别跑 `python -m pytest tests/test_client_contract.py`、`app/scripts/test.sh --filter ClientContract`（macOS）与 `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core --test client_contract`。在项目虚拟环境里，实时动作跑 `python -m pytest tests/test_seed_control.py`，macOS 输入跑 `app/scripts/test.sh --filter FreefallClientTests`。协议、命令解析和安全规则分别对应 `make test-protocol`、`make test-lines-parity`、`make test-gate-parity`。环境准备和合入检查见[贡献指南](CONTRIBUTING.md)。
 - 自动测试保持离线。改了界面，用模拟数据运行应用并只检查应用窗口。离线通过和真实应用验证分开报告。
 - 当前行为查代码、测试和提交历史，设计意图查[架构决策](docs/adr/)。两者冲突时先查明偏差。新增或修改决策时链接能验证它的检查，写清尚未覆盖的部分。
 - 本文件只保留跨任务、难从附近代码看出且违反代价高的约定。局部故障留在回归测试里。提交前逐文件核对差异，只提交本次改动。

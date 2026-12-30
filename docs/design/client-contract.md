@@ -3,7 +3,7 @@
 > Baseline: `origin/main` @ `dcec4cbd` (Bidirectional macOS ↔ Windows Contract v2).
 > Wire schema: [`protocol/freefall-protocol.v1.json`](../../protocol/freefall-protocol.v1.json) (v1).
 > Executable fixtures & parity ledger: [`protocol/client-contract/`](../../protocol/client-contract/README.md).
-> Local check: `make test-contract` · Automatic PR gate: `.github/workflows/contract-guard.yml`.
+> Local checks: `pytest tests/test_client_contract.py` · `app/scripts/test.sh --filter ClientContract` · `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core --test client_contract`.
 
 ---
 
@@ -189,6 +189,5 @@ All executable contract artifacts live in [`protocol/client-contract/`](../../pr
 - **Python**: [`tests/test_client_contract.py`](../../tests/test_client_contract.py) (`pending_python.json`, `platform_forks_allowlist.json`)
 - **Swift**: [`app/Tests/FreefallCoreTests/ClientContractTests.swift`](../../app/Tests/FreefallCoreTests/ClientContractTests.swift) + [`app/Tests/FreefallClientTests/ClientContractClientTests.swift`](../../app/Tests/FreefallClientTests/ClientContractClientTests.swift) (`pending_swift.json`)
 - **Rust**: [`clients/core/tests/client_contract.rs`](../../clients/core/tests/client_contract.rs) (`pending_rust.json`)
-- **PR Guard**: `.github/workflows/contract-guard.yml` + `scripts/ci/check_contract_guard.py` (Ubuntu-only, runs automatically on every PR to enforce Scheme A bidirectional parity via `parity_matrix.json` and contract-sync discipline).
 
 All current cross-platform gaps and Phase 2 burn-down items are tracked directly in [`parity_matrix.json`](../../protocol/client-contract/parity_matrix.json) and `pending_{python,swift,rust}.json` rather than prose lists so CI fails the moment any entry drifts or becomes stale.

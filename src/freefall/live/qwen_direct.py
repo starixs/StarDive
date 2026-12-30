@@ -1,4 +1,4 @@
-# @contract: docs/design/client-contract.md (§1.2,§5) & protocol/client-contract/budget_params.json,parity_matrix.json — run `make test-contract`
+# @contract: docs/design/client-contract.md (§1.2,§5) & protocol/client-contract/budget_params.json,parity_matrix.json — keep Brain/macOS/Windows symmetric
 """Qwen live conversation. Product input uses the shared StarDive session gate."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-//! @contract: docs/design/client-contract.md (§4.1 Gate 4) & protocol/client-contract/ax_guard_cases.json,parity_matrix.json — keep Windows/macOS symmetric (`make test-contract`)
+//! @contract: docs/design/client-contract.md (§4.1 Gate 4) & protocol/client-contract/ax_guard_cases.json,parity_matrix.json — keep Windows/macOS symmetric
 //! Gate 4 native Windows 50 ms single-point `IUIAutomation` risk probe.
 //!
 //! Strictly local-only:

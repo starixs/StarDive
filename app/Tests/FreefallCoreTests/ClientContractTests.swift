@@ -211,6 +211,7 @@ struct ClientContractTests {
             let move_steps: Int
             let step_ms: Int
             let start: [Double]
+            let waypoints: [[Double]]?
             let end: [Double]
         }
         struct PlanCase: Decodable {
@@ -623,6 +624,17 @@ struct ClientContractTests {
             let badSleeps = sleeps.map(\.ms).filter { $0 != exp.step_ms }
             if !badSleeps.isEmpty {
                 return "expected step_ms=\(exp.step_ms), got \(badSleeps)"
+            }
+            if let waypoints = exp.waypoints {
+                for wp in waypoints {
+                    let hit = moves.contains { m in
+                        guard let mx = m.x, let my = m.y else { return false }
+                        return abs(mx - wp[0]) <= 1e-6 && abs(my - wp[1]) <= 1e-6
+                    }
+                    if !hit {
+                        return "drag polyline missing waypoint \(wp)"
+                    }
+                }
             }
             return nil
         }

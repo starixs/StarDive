@@ -1,4 +1,4 @@
-# @contract: docs/design/client-contract.md (§4.1 Gate 4) & protocol/client-contract/client_state_cases.json,platform_forks_allowlist.json — run `make test-contract`
+# @contract: docs/design/client-contract.md (§4.1 Gate 4) & protocol/client-contract/client_state_cases.json,platform_forks_allowlist.json — keep Brain/macOS/Windows symmetric
 """Safety gate: allow / confirm / deny every command before it runs.
 
 Order of checks:

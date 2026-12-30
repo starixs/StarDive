@@ -83,6 +83,7 @@
         "move_steps": 4,
         "step_ms": 8,
         "start": [10.5, 20.5],
+        "waypoints": [[110.5, 20.5]],
         "end": [110.5, 120.5]
       }
     },
@@ -109,6 +110,7 @@
         "move_steps": 4,
         "step_ms": 8,
         "start": [10.5, 20.5],
+        "waypoints": [[110.5, 20.5]],
         "end": [110.5, 120.5]
       }
     },
@@ -141,6 +143,16 @@
       "rule": "R-PLAN-08",
       "mode": "drive",
       "lines": ["scroll 50 60 20 60"],
+      "expect_events": [
+        { "kind": "mouse_move", "x": 50.5, "y": 60.5 },
+        { "kind": "scroll", "dx": -1, "dy": -2 }
+      ]
+    },
+    {
+      "id": "PLAN-11b/scroll-100px-half-to-even-rounds-to-2",
+      "rule": "R-PLAN-08",
+      "mode": "drive",
+      "lines": ["scroll 50 60 20 100"],
       "expect_events": [
         { "kind": "mouse_move", "x": 50.5, "y": 60.5 },
         { "kind": "scroll", "dx": -1, "dy": -2 }

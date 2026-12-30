@@ -61,7 +61,7 @@
         "status": "pending",
         "code": ["app/Sources/FreefallCore/EventPlan.swift", "app/Sources/FreefallClient/ClientSession.swift"],
         "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"],
-        "reason": "PR #886 background polyline step is 6 ms instead of 8 ms, Gate 3 ROI and Gate 4 confirm_token ignore intermediate waypoints, and _release_held_keys clears confirm_token on turn end.",
+        "reason": "PR #886 background polyline step is 6 ms instead of 8 ms, EventPlan.swift scroll rounding uses .toNearestOrAwayFromZero instead of half-to-even (PLAN-11b), Gate 3 ROI and Gate 4 confirm_token ignore intermediate waypoints, and _release_held_keys clears confirm_token on turn end.",
         "tracking": "phase2-fix-primitives-886"
       },
       "windows": {
@@ -116,9 +116,11 @@
       "rule": "R-G1-01",
       "summary": "Five-gate FinalReviewGate temporal/epoch/takeover-cooldown fence and InputArbiter double-Esc kill switch.",
       "macos": {
-        "status": "implemented",
-        "code": ["app/Sources/FreefallCore/FinalReviewGate.swift", "app/Sources/FreefallCore/Safety.swift"],
-        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+        "status": "pending",
+        "code": ["app/Sources/FreefallCore/FinalReviewGate.swift", "app/Sources/FreefallCore/Safety.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"],
+        "reason": "ClientSession.swift:2223 ignores optional LiveActivity.epoch when advancing FinalReviewGate's epoch floor, unlike Rust clients/core/src/session.rs:1814.",
+        "tracking": "phase2-align-macos-live-activity-epoch"
       },
       "windows": {
         "status": "implemented",
@@ -140,7 +142,7 @@
         "status": "pending",
         "code": ["clients/core/src/ax_guard.rs", "clients/windows/src/win/ax_guard.rs"],
         "tests": ["clients/core/tests/client_contract.rs"],
-        "reason": "PR #899 landed macOS-only AX help/identifier matching, child icon-button label recovery, and high-risk top-level window title promotion; Windows AxTargetSnapshot and UIA probe still lack AutomationId, child text recovery, and window-title promotion.",
+        "reason": "PR #899 landed macOS-only AX help/identifier matching, child icon-button label recovery, and high-risk top-level window title promotion; Windows AxTargetSnapshot and UIA probe still lack AutomationId, child text recovery, window-title promotion, and dialog hint TTL alignment (5.0 s vs macOS 0.75 s focusHintLifetime).",
         "tracking": "phase2-align-security-899-windows"
       }
     },
@@ -384,7 +386,7 @@
       "id": "CAP-UX-05",
       "area": "ux",
       "rule": "R-PROD-08",
-      "summary": "Single global per-user companion memory store (disabling pauses read/write without wiping; explicit clear button purges) and unified task history.",
+      "summary": "Single global per-user companion memory store (disabling pauses read/write without wiping; explicit clear button purges).",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallApp/AppState.swift"],

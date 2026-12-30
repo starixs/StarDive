@@ -1,4 +1,4 @@
-//! @contract: docs/design/client-contract.md (§4.1 Gate 4) & protocol/client-contract/ax_guard_cases.json,parity_matrix.json — keep Windows/macOS symmetric (`make test-contract`)
+//! @contract: docs/design/client-contract.md (§4.1 Gate 4) & protocol/client-contract/ax_guard_cases.json,parity_matrix.json — keep Windows/macOS symmetric
 //! Shared OS-neutral Gate 4 local high-risk semantic review rules (`LocalAXGuard`).
 //!
 //! Ported from macOS `app/Sources/FreefallClient/LocalAXGuard.swift` so Windows and

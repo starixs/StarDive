@@ -29,6 +29,7 @@ ERRORS = frozenset(
     local_ax_guard_confirm readonly_mode read_only_display stale_context effect_unknown
     copy_failed background_focus user_modifier_held screen_unavailable
     strategy_frame_advanced draw_limit draw_secure_field draw_paused
+    drawing_unavailable secure_target background_shortcut_refused background_shortcut_failed
 """.split()
 )
 CHANNELS = frozenset(

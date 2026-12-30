@@ -6,25 +6,28 @@ This directory holds machine-readable cross-platform test fixtures and the bidir
 - **macOS Swift Client**: `app/Sources/FreefallCore/` + `FreefallClient/` → verified by [`app/Tests/FreefallCoreTests/ClientContractTests.swift`](../../app/Tests/FreefallCoreTests/ClientContractTests.swift) and [`app/Tests/FreefallClientTests/ClientContractClientTests.swift`](../../app/Tests/FreefallClientTests/ClientContractClientTests.swift)
 - **Windows / Linux Rust Client**: `clients/core/` + `clients/windows/` → verified by [`clients/core/tests/client_contract.rs`](../../clients/core/tests/client_contract.rs)
 
-Run all local contract checks with `make test-contract`. Pull requests are automatically guarded on Ubuntu by `.github/workflows/contract-guard.yml`.
+Run the three contract test suites directly from the repo root:
+
+- Python: `.venv/bin/python -m pytest tests/test_client_contract.py`
+- macOS Swift: `app/scripts/test.sh --filter ClientContract`
+- Rust (Windows / Linux): `cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core --test client_contract`
 
 ## Files
 
 | File | Purpose | Runners |
 | --- | --- | --- |
-| `parity_matrix.json` | **Bidirectional macOS ↔ Windows capability & security ledger (Scheme A)** — prevents either platform from silently drifting away from the other | Python, Swift, Rust, PR Contract Guard |
-| `budget_params.json` | Canonical per-task token budget defaults, presets (`0 / 1M / 2M / 5M`), soft-checkpoint defaults (`0`), and untrusted CWD keys | Python, Swift, Rust |
-| `platform_params.json` | Shared invariant constants & sanctioned OS adaptations — 100% live-asserted against production code | Python, Swift, Rust |
-| `error_codes.json` | Canonical wire error code catalog (aligned 1:1 with `seed_trace.ERRORS` and `v1.json`), `WireSink` zero-delivery cases, and end-to-end client receipt probes | Python, Swift (`FreefallClientTests`), Rust |
+| `parity_matrix.json` | **Bidirectional macOS ↔ Windows capability & security ledger (Scheme A)** — prevents either platform from silently drifting away from the other | Python (live), Swift (schema), Rust (schema) |
+| `budget_params.json` | Canonical per-task token budget defaults, presets (`0 / 1M / 2M / 5M`), soft-checkpoint defaults (`0`), and untrusted CWD keys | Python (live), Swift (schema), Rust (schema) |
+| `platform_params.json` | Shared invariant constants & sanctioned OS adaptations — 100% live-asserted against production code | Python (live), Swift (live), Rust (live) |
+| `error_codes.json` | Canonical wire error code catalog (aligned 1:1 with `seed_trace.ERRORS` and `protocol/freefall-protocol.v1.json`), `WireSink` zero-delivery cases, and end-to-end client receipt probes | Python, Swift (`FreefallClientTests`), Rust |
 | `gate1_cases.json` | Gate 1 temporal/epoch/takeover-cooldown & Gate 2–5 `FinalReviewGate` traces | Python (schema), Swift, Rust |
 | `arbiter_cases.json` | Physical takeover `InputArbiter` & double-Esc `KillSwitch` traces | Python (schema), Swift, Rust |
 | `keys_cases.json` | Key alias normalization & combo parsing (`press`, `hold`, `release`) | Python (`darwin` + `win32`), Swift, Rust |
 | `plan_cases.json` | Cross-runner `EventPlan` fixtures (click, double, adaptive & polyline drag, scroll rounding, press modifier ordering, idempotent hold/release, UTF-16/CRLF chunking) | Python, Swift, Rust |
 | `ax_guard_cases.json` | Cross-runner Gate 4 semantic safety fixtures (keywords, safe compounds, `help`/`identifier`, destructive chords, `R-G4-07` Backspace, fail-closed AX timeout) | Python (schema), Swift (`FreefallClientTests`), Rust |
-| `client_state_cases.json` | Real wire-shape `client.state` fixtures serialized from macOS & Windows validated against `v1.json` and Python `WireGate` / `is_terminal_context` | Python, Swift (decode), Rust (decode/shape) |
+| `client_state_cases.json` | Real wire-shape `client.state` fixtures serialized from macOS & Windows validated against `protocol/freefall-protocol.v1.json` and Python `WireGate` / `is_terminal_context` | Python, Swift (decode), Rust (decode/shape) |
 | `platform_forks_allowlist.json` | Baseline ceiling on `resolve_platform` / `sys.platform` / `.platform` sites in `src/freefall/{server,live,safety,brain}/` and known pre-Phase-2 unregistered client error tokens | Python |
 | `pending_{python,swift,rust}.json` | Strict bidirectional divergence trackers: unlisted divergences fail immediately, and listed cases MUST fail until fixed so stale entries are deleted promptly | Python, Swift, Rust |
-| `01-receipts-errors.md` .. `04-session-product.md` | Detailed `R-*` rule catalogs backing `docs/design/client-contract.md` | Reference |
 
 ## Rules for Contributors & AI Agents
 
