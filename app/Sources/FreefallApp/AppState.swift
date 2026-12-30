@@ -263,10 +263,10 @@ final class AppState: ObservableObject {
     }
     @Published var brainURL: String {
         didSet {
-            if brainURL != oldValue { endDoubaoLive() }
+            guard brainURL != oldValue else { return }
+            endDoubaoLive()
             if edition == .openSource {
-                defaults.set(brainURL, forKey: "brainURL")
-                sealEndpoints()
+                persistEndpointSetting(key: "brainURL", value: brainURL)
             }
         }
     }
@@ -309,8 +309,12 @@ final class AppState: ObservableObject {
     /// Empty falls back to FREEFALL_OLLAMA_BASE_URL / ~/.config/stardive/config.toml / http://127.0.0.1:11434/v1.
     @Published var localModelBaseURL: String {
         didSet {
-            defaults.set(localModelBaseURL, forKey: "localModelBaseURL")
-            sealEndpoints()
+            guard localModelBaseURL != oldValue else { return }
+            if edition == .openSource {
+                persistEndpointSetting(key: "localModelBaseURL", value: localModelBaseURL)
+            } else {
+                defaults.set(localModelBaseURL, forKey: "localModelBaseURL")
+            }
         }
     }
     /// Per-vendor custom base URL overrides configured in the open-source UI
@@ -318,9 +322,9 @@ final class AppState: ObservableObject {
     /// Official builds always ignore this dictionary.
     @Published var customBaseURLs: [String: String] {
         didSet {
+            guard customBaseURLs != oldValue else { return }
             if edition == .openSource {
-                defaults.set(customBaseURLs, forKey: "customBaseURLs")
-                sealEndpoints()
+                persistEndpointSetting(key: "customBaseURLs", value: customBaseURLs)
             }
         }
     }
@@ -525,10 +529,10 @@ final class AppState: ObservableObject {
 
     @Published var autoStartBrain: Bool {
         didSet {
-            if autoStartBrain != oldValue { endDoubaoLive() }
+            guard autoStartBrain != oldValue else { return }
+            endDoubaoLive()
             if edition == .openSource {
-                defaults.set(autoStartBrain, forKey: "autoStartBrain")
-                sealEndpoints()
+                persistEndpointSetting(key: "autoStartBrain", value: autoStartBrain)
             }
         }
     }
@@ -1727,18 +1731,62 @@ final class AppState: ObservableObject {
             || NSClassFromString("XCTestCase") != nil
     }
 
+    /// True when Keychain could not be accessed at launch to verify persisted
+    /// custom endpoints in an open-source build. In-memory settings fail closed
+    /// to local defaults while persisted `UserDefaults` values remain untouched.
+    @Published private(set) var endpointIntegrityUnavailable = false
+
+    static var endpointTamperResetNote: String {
+        tr(
+            "检测到服务端点配置异常，已重置为本机默认地址。如确需使用自定义服务，请在「\(BrainLaunch.serviceSettingsPath)」重新填写。",
+            "Endpoint settings could not be verified and were reset to local defaults. Re-enter any custom address in \(BrainLaunch.serviceSettingsPath)."
+        )
+    }
+
+    static var endpointIntegrityUnavailableNote: String {
+        tr(
+            "暂时无法访问钥匙串以校验自定义服务端点，本次已安全回退至本机默认地址；你保存的配置未被清除，解锁钥匙串后重新打开 StarDive 即可恢复。",
+            "Keychain is unavailable to verify custom endpoint settings. Using local defaults for this session while keeping your saved settings intact; unlock Keychain and reopen StarDive to restore them."
+        )
+    }
+
     private var endpointIntegrityKeyProvider: (() -> Data?)?
 
-    private func sealEndpoints() {
-        guard edition == .openSource, let key = endpointIntegrityKeyProvider?() else { return }
-        let sig = EndpointIntegrity.seal(
-            brainURL: brainURL,
-            localModelBaseURL: localModelBaseURL,
-            customBaseURLs: customBaseURLs,
-            autoStartBrain: autoStartBrain,
-            key: key
-        )
-        defaults.set(sig, forKey: EndpointIntegrity.defaultsKey)
+    private func persistEndpointSetting(key: String, value: Any) {
+        guard edition == .openSource else { return }
+        if let provider = endpointIntegrityKeyProvider {
+            guard let integrityKey = provider() else {
+                // Never overwrite sealed or unverified persisted endpoints while Keychain is
+                // unavailable; otherwise we would corrupt the saved HMAC and lose user config.
+                if endpointIntegrityUnavailable || defaults.string(forKey: EndpointIntegrity.defaultsKey) != nil {
+                    return
+                }
+                defaults.set(value, forKey: key)
+                return
+            }
+            if endpointIntegrityUnavailable {
+                defaults.set(brainURL, forKey: "brainURL")
+                defaults.set(localModelBaseURL, forKey: "localModelBaseURL")
+                defaults.set(customBaseURLs, forKey: "customBaseURLs")
+                defaults.set(autoStartBrain, forKey: "autoStartBrain")
+                endpointIntegrityUnavailable = false
+                if brainNote == Self.endpointIntegrityUnavailableNote {
+                    brainNote = nil
+                }
+            } else {
+                defaults.set(value, forKey: key)
+            }
+            let sig = EndpointIntegrity.seal(
+                brainURL: brainURL,
+                localModelBaseURL: localModelBaseURL,
+                customBaseURLs: customBaseURLs,
+                autoStartBrain: autoStartBrain,
+                key: integrityKey
+            )
+            defaults.set(sig, forKey: EndpointIntegrity.defaultsKey)
+            return
+        }
+        defaults.set(value, forKey: key)
     }
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
@@ -1792,50 +1840,72 @@ final class AppState: ObservableObject {
             : [:]
         var loadedAutoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
         var endpointTamperReset = false
-        if edition == .openSource, let keyResult = resolvedKeyWithOrigin?() {
-            let integrityKey = keyResult.key
-            let storedSig = d.string(forKey: EndpointIntegrity.defaultsKey)
-            let valid = EndpointIntegrity.verify(
-                signature: storedSig,
-                brainURL: loadedBrainURL,
-                localModelBaseURL: loadedLocalModelBaseURL,
-                customBaseURLs: loadedCustomBaseURLs,
-                autoStartBrain: loadedAutoStartBrain,
-                key: integrityKey
-            )
-            if !valid {
-                let hasSig = storedSig != nil
-                let hasNonDefault = EndpointIntegrity.hasNonDefaultEndpoints(
-                    brainURL: loadedBrainURL,
-                    localModelBaseURL: loadedLocalModelBaseURL,
-                    customBaseURLs: loadedCustomBaseURLs,
-                    autoStartBrain: loadedAutoStartBrain
-                )
-                // First-launch migration from a pre-HMAC release: neither the signature
-                // nor the Keychain integrity key existed before this launch, so silently
-                // trust and seal the user's existing custom endpoints without resetting them.
-                let isLegacyFirstUpgrade = !hasSig && keyResult.createdFresh
-                if !isLegacyFirstUpgrade && (hasSig || hasNonDefault) {
-                    loadedBrainURL = StarDive.defaultBrainURL
-                    loadedLocalModelBaseURL = ""
-                    loadedCustomBaseURLs = [:]
-                    loadedAutoStartBrain = true
-                    d.set(loadedBrainURL, forKey: "brainURL")
-                    d.set(loadedLocalModelBaseURL, forKey: "localModelBaseURL")
-                    d.set(loadedCustomBaseURLs, forKey: "customBaseURLs")
-                    d.set(loadedAutoStartBrain, forKey: "autoStartBrain")
-                    endpointTamperReset = true
-                }
-                let sealed = EndpointIntegrity.seal(
+        var endpointIntegrityKeyUnavailable = false
+        if edition == .openSource, let keyProvider = resolvedKeyWithOrigin {
+            if let keyResult = keyProvider() {
+                let integrityKey = keyResult.key
+                let storedSig = d.string(forKey: EndpointIntegrity.defaultsKey)
+                let valid = EndpointIntegrity.verify(
+                    signature: storedSig,
                     brainURL: loadedBrainURL,
                     localModelBaseURL: loadedLocalModelBaseURL,
                     customBaseURLs: loadedCustomBaseURLs,
                     autoStartBrain: loadedAutoStartBrain,
                     key: integrityKey
                 )
-                d.set(sealed, forKey: EndpointIntegrity.defaultsKey)
+                if !valid {
+                    let hasSig = storedSig != nil
+                    let hasNonDefault = EndpointIntegrity.hasNonDefaultEndpoints(
+                        brainURL: loadedBrainURL,
+                        localModelBaseURL: loadedLocalModelBaseURL,
+                        customBaseURLs: loadedCustomBaseURLs,
+                        autoStartBrain: loadedAutoStartBrain
+                    )
+                    // First-launch migration from a pre-HMAC release: neither the signature
+                    // nor the Keychain integrity key existed before this launch, so silently
+                    // trust and seal the user's existing custom endpoints without resetting them.
+                    let isLegacyFirstUpgrade = !hasSig && keyResult.createdFresh
+                    if !isLegacyFirstUpgrade && (hasSig || hasNonDefault) {
+                        loadedBrainURL = StarDive.defaultBrainURL
+                        loadedLocalModelBaseURL = ""
+                        loadedCustomBaseURLs = [:]
+                        loadedAutoStartBrain = true
+                        d.set(loadedBrainURL, forKey: "brainURL")
+                        d.set(loadedLocalModelBaseURL, forKey: "localModelBaseURL")
+                        d.set(loadedCustomBaseURLs, forKey: "customBaseURLs")
+                        d.set(loadedAutoStartBrain, forKey: "autoStartBrain")
+                        endpointTamperReset = true
+                    }
+                    let sealed = EndpointIntegrity.seal(
+                        brainURL: loadedBrainURL,
+                        localModelBaseURL: loadedLocalModelBaseURL,
+                        customBaseURLs: loadedCustomBaseURLs,
+                        autoStartBrain: loadedAutoStartBrain,
+                        key: integrityKey
+                    )
+                    d.set(sealed, forKey: EndpointIntegrity.defaultsKey)
+                }
+            } else {
+                // Fail closed in memory when Keychain cannot supply the integrity key,
+                // without overwriting persisted UserDefaults so the user can recover
+                // once Keychain becomes available again.
+                let hasSig = d.string(forKey: EndpointIntegrity.defaultsKey) != nil
+                let hasNonDefault = EndpointIntegrity.hasNonDefaultEndpoints(
+                    brainURL: loadedBrainURL,
+                    localModelBaseURL: loadedLocalModelBaseURL,
+                    customBaseURLs: loadedCustomBaseURLs,
+                    autoStartBrain: loadedAutoStartBrain
+                )
+                if hasSig || hasNonDefault {
+                    loadedBrainURL = StarDive.defaultBrainURL
+                    loadedLocalModelBaseURL = ""
+                    loadedCustomBaseURLs = [:]
+                    loadedAutoStartBrain = true
+                    endpointIntegrityKeyUnavailable = true
+                }
             }
         }
+        endpointIntegrityUnavailable = endpointIntegrityKeyUnavailable
         brainURL = loadedBrainURL
         localModelBaseURL = loadedLocalModelBaseURL
         customBaseURLs = loadedCustomBaseURLs
@@ -1955,10 +2025,9 @@ final class AppState: ObservableObject {
         }
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
         if endpointTamperReset {
-            brainNote = tr(
-                "检测到服务端点配置异常，已重置为本机默认地址。如确需使用自定义服务，请在「\(BrainLaunch.serviceSettingsPath)」重新填写。",
-                "Endpoint settings could not be verified and were reset to local defaults. Re-enter any custom address in \(BrainLaunch.serviceSettingsPath)."
-            )
+            brainNote = Self.endpointTamperResetNote
+        } else if endpointIntegrityKeyUnavailable {
+            brainNote = Self.endpointIntegrityUnavailableNote
         }
         // Follow decisions only, without refreshing every window at pointer frame rate.
         confirmObservation = overlay.model.$confirm.removeDuplicates()

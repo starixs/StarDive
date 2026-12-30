@@ -38,16 +38,16 @@
       "id": "CAP-PROTO-03",
       "area": "protocol",
       "rule": "R-SESS-13",
-      "summary": "Unified persistent WebSocket session across text and Live voice, with seed.direct gated by provider!=raixis || qwen_realtime and explicit opt-in seed.jev.",
+      "summary": "Unified persistent WebSocket session across text and Live voice, with seed.direct gated by provider!=raixis || qwen_realtime and explicit platform-scoped seed.jev opt-in (macOS/experimental test gateway or saved Jev key only; Windows keeps advertise_jev=false by default and never advertises seed.jev unsolicited).",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallAppTests/QwenDirectEntryTests.swift"]
+        "tests": ["app/Tests/FreefallAppTests/QwenDirectEntryTests.swift", "app/Tests/FreefallAppTests/SeedJevOptInTests.swift"]
       },
       "windows": {
         "status": "implemented",
-        "code": ["clients/windows-app/src-tauri/src/session_host.rs"],
-        "tests": ["tests/test_brain_contract_deplatform.py"]
+        "code": ["clients/windows-app/src-tauri/src/session_host.rs", "clients/core/src/session.rs"],
+        "tests": ["tests/test_brain_contract_deplatform.py", "clients/core/tests/jev_opt_in.rs"]
       }
     },
     {
@@ -166,11 +166,11 @@
       "id": "CAP-SEC-01",
       "area": "security",
       "rule": "R-HOLD-08",
-      "summary": "Capture-time 0 ms password-field frame hold (2.0 s wire debounce) plus multi-window visible background password-field masking (up to 6 visible PIDs).",
+      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture.",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallClient/SecureFieldMask.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
+        "code": ["app/Sources/FreefallClient/SecureFieldMask.swift", "app/Sources/FreefallClient/Capture.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallClientTests/SecureFieldMaskTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
       },
       "windows": {
         "status": "implemented",
@@ -182,11 +182,11 @@
       "id": "CAP-SEC-02",
       "area": "security",
       "rule": "R-SEC-02",
-      "summary": "Tamper-evident integrity sealing (Keychain HMAC / DPAPI-HMAC) for persisted custom API/brain endpoints.",
+      "summary": "Tamper-evident integrity sealing (Keychain HMAC / DPAPI-HMAC) for persisted custom API/brain endpoints, failing closed to local defaults on mismatch or unavailable Keychain key.",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallCore/EndpointIntegrity.swift", "app/Sources/FreefallClient/KeychainWrite.swift"],
-        "tests": ["app/Tests/FreefallCoreTests/EndpointIntegrityAndDisclosureTests.swift"]
+        "code": ["app/Sources/FreefallCore/EndpointIntegrity.swift", "app/Sources/FreefallClient/KeychainWrite.swift", "app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/EndpointIntegrityAndDisclosureTests.swift", "app/Tests/FreefallAppTests/EndpointAndSleepHardeningTests.swift"]
       },
       "windows": {
         "status": "implemented",

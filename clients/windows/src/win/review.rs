@@ -406,6 +406,36 @@ unsafe fn foreground_disjoint_from_region(
     }
 }
 
+/// Classify a focused password control's physical `[left, top, right, bottom]`
+/// bounding rectangle against the shared capture `region`:
+/// - Valid intersecting bounds -> `FocusedPasswordCheck::Rect` (0 ms black-out mask)
+/// - Valid bounds disjoint from `region` -> `FocusedPasswordCheck::None`
+/// - Missing/empty/inverted bounds on an unshared display -> `FocusedPasswordCheck::None`
+/// - Missing/empty/inverted bounds on the shared display -> `FocusedPasswordCheck::Hold` (0 ms full-frame hold)
+fn classify_focused_password_bounds(
+    bounds: Option<[i32; 4]>,
+    region: [f64; 4],
+    enclosing_disjoint: impl FnOnce() -> bool,
+) -> FocusedPasswordCheck {
+    match bounds {
+        Some([left, top, right, bottom]) if right > left && bottom > top => {
+            let rect = [
+                f64::from(left),
+                f64::from(top),
+                f64::from(right) - f64::from(left),
+                f64::from(bottom) - f64::from(top),
+            ];
+            if crate::winlist::rect_intersects_region(rect, region) {
+                FocusedPasswordCheck::Rect(rect)
+            } else {
+                FocusedPasswordCheck::None
+            }
+        }
+        _ if enclosing_disjoint() => FocusedPasswordCheck::None,
+        _ => FocusedPasswordCheck::Hold,
+    }
+}
+
 /// Fast single-element focused password probe (1:1 with macOS `SecureFieldMask.focusedField`).
 /// Walks up to 4 same-PID ancestors so Chromium/Electron/XAML inner text nodes inside a
 /// password control never leak, uses rectangle intersection against `region` so straddling
@@ -484,22 +514,12 @@ fn probe_focused_password(
             }
             front_disjoint && focused_pid == front_pid
         };
-        let rect_or_hold = |el: &IUIAutomationElement| match el.CurrentBoundingRectangle() {
-            Ok(r) if r.right > r.left && r.bottom > r.top => {
-                let rect = [
-                    r.left as f64,
-                    r.top as f64,
-                    (r.right - r.left) as f64,
-                    (r.bottom - r.top) as f64,
-                ];
-                if crate::winlist::rect_intersects_region(rect, region) {
-                    FocusedPasswordCheck::Rect(rect)
-                } else {
-                    FocusedPasswordCheck::None
-                }
-            }
-            _ if enclosing_disjoint(el) => FocusedPasswordCheck::None,
-            _ => FocusedPasswordCheck::Hold,
+        let rect_or_hold = |el: &IUIAutomationElement| {
+            let bounds = el
+                .CurrentBoundingRectangle()
+                .ok()
+                .map(|r| [r.left, r.top, r.right, r.bottom]);
+            classify_focused_password_bounds(bounds, region, || enclosing_disjoint(el))
         };
         match focused.CurrentIsPassword() {
             Ok(b) if b.as_bool() => return rect_or_hold(&focused),
@@ -968,6 +988,381 @@ fn combine_secure_mask_only_holds_on_unbounded_focused_password() {
         combine_secure_mask(FocusedPasswordCheck::Hold, &cached),
         SecureMaskVerdict::Hold
     );
+}
+
+#[test]
+fn focused_password_bounds_mask_known_and_hold_missing_or_invalid() {
+    let region = [0.0, 0.0, 1920.0, 1080.0];
+    // Known intersecting bounds -> 0 ms pixel black-out mask (never full-frame hold).
+    assert_eq!(
+        classify_focused_password_bounds(Some([100, 120, 300, 150]), region, || false),
+        FocusedPasswordCheck::Rect([100.0, 120.0, 200.0, 30.0])
+    );
+    // Known bounds completely on an unshared display -> ignored.
+    assert_eq!(
+        classify_focused_password_bounds(Some([2100, 120, 2300, 150]), region, || false),
+        FocusedPasswordCheck::None
+    );
+    // Missing, zero-sized, or inverted bounds on the shared display -> 0 ms full-frame hold.
+    for bad in [
+        None,
+        Some([100, 120, 100, 150]),
+        Some([100, 120, 300, 120]),
+        Some([300, 150, 100, 120]),
+    ] {
+        assert_eq!(
+            classify_focused_password_bounds(bad, region, || false),
+            FocusedPasswordCheck::Hold
+        );
+    }
+    // Missing bounds when enclosing window is provably on an unshared display -> ignored.
+    assert_eq!(
+        classify_focused_password_bounds(None, region, || true),
+        FocusedPasswordCheck::None
+    );
+}
+
+#[test]
+fn focus_leave_and_multi_window_switch_recover_hold_and_retain_up_to_six_pids() {
+    assert_eq!(crate::winlist::MAX_VISIBLE_SECURE_SCAN_PIDS, 6);
+    let mut mask = CaptureSecureMask::default();
+    let t0 = Instant::now();
+    let pids = [11_u32, 12, 13, 14, 15, 16];
+    let focused_pw = [25.0, 35.0, 160.0, 26.0];
+    let rect_for = |pid: u32| [f64::from(pid) * 10.0, 120.0, 140.0, 24.0];
+
+    // 1. Known-bounds focused password + 6 visible window owners -> 0 ms mask with all 7 rects.
+    let v_masked = mask.evaluate_multi_pid(
+        t0,
+        FocusedPasswordCheck::Rect(focused_pw),
+        &pids,
+        999,
+        Duration::from_millis(20),
+        |pid| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(vec![rect_for(pid)]);
+            Some(rx)
+        },
+    );
+    let expected_all: Vec<[f64; 4]> = std::iter::once(focused_pw)
+        .chain(pids.iter().copied().map(rect_for))
+        .collect();
+    assert_eq!(v_masked, SecureMaskVerdict::Mask(expected_all));
+
+    // 2. Missing-bounds / fail-closed focus probe -> 0 ms full-frame hold without scanning.
+    let mut dispatched_on_hold = false;
+    let v_hold = mask.evaluate_multi_pid(
+        t0 + Duration::from_millis(50),
+        FocusedPasswordCheck::Hold,
+        &pids,
+        999,
+        Duration::from_millis(20),
+        |_| {
+            dispatched_on_hold = true;
+            None
+        },
+    );
+    assert_eq!(v_hold, SecureMaskVerdict::Hold);
+    assert!(!dispatched_on_hold);
+
+    // 3. Focus leaves the uncheckable password field onto another window -> hold clears
+    //    immediately while all 6 visible background password rects remain masked.
+    let reordered = [14_u32, 11, 12, 13, 15, 16];
+    let v_recovered = mask.evaluate_multi_pid(
+        t0 + Duration::from_millis(100),
+        FocusedPasswordCheck::None,
+        &reordered,
+        999,
+        Duration::from_millis(20),
+        |_| None,
+    );
+    let expected_reordered: Vec<[f64; 4]> = reordered.iter().copied().map(rect_for).collect();
+    assert_eq!(v_recovered, SecureMaskVerdict::Mask(expected_reordered));
+}
+
+#[test]
+fn roi_cropped_frame_masks_password_pixels_and_holds_on_unbounded_focus() {
+    let surface_region = [1920.0, 0.0, 160.0, 120.0];
+    let focused_pw = [1940.0, 10.0, 40.0, 20.0];
+    let mut mask = CaptureSecureMask::default();
+
+    // 1. Known-bounds focused password overlapping ROI [0, 0, 500, 500] (top-left 80x60 px):
+    //    redacts password pixels to black before cropping while preserving surrounding ROI pixels.
+    let verdict = mask.evaluate_multi_pid(
+        Instant::now(),
+        FocusedPasswordCheck::Rect(focused_pw),
+        &[10],
+        999,
+        Duration::from_millis(20),
+        |_| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(Vec::new());
+            Some(rx)
+        },
+    );
+    let SecureMaskVerdict::Mask(rects) = verdict else {
+        panic!("expected mask verdict for known-bounds focused password, got {verdict:?}");
+    };
+    let mut img = crate::frame::Bgra {
+        width: 160,
+        height: 120,
+        data: vec![255; 160 * 120 * 4],
+    };
+    let masked_count = crate::frame::redact_bgra_rects(&mut img, [surface_region[0], surface_region[1]], &rects);
+    assert_eq!(masked_count, 1);
+
+    let (px, crop_region) =
+        crate::frame::resolve_roi_pixel_bounds(160, 120, surface_region, 96, [0, 0, 500, 500], &[], None).unwrap();
+    assert_eq!(px, [0, 0, 80, 60]);
+    assert_eq!(crop_region, [0.0, 0.0, 500.0, 500.0]);
+    let roi = crate::frame::crop(
+        &img,
+        [surface_region[0], surface_region[1]],
+        [
+            surface_region[0] + px[0] as f64,
+            surface_region[1] + px[1] as f64,
+            px[2] as f64,
+            px[3] as f64,
+        ],
+    )
+    .unwrap();
+    let pixel = |b: &crate::frame::Bgra, x: u32, y: u32| -> [u8; 4] {
+        let i = (y as usize * b.width as usize + x as usize) * 4;
+        [b.data[i], b.data[i + 1], b.data[i + 2], b.data[i + 3]]
+    };
+    assert_eq!(pixel(&roi, 30, 20), [0, 0, 0, 255]);
+    assert_eq!(pixel(&roi, 5, 50), [255, 255, 255, 255]);
+
+    // 2. Unknown/missing bounds on focused password -> 0 ms full-frame hold before ROI encode.
+    let held = mask.evaluate_multi_pid(
+        Instant::now(),
+        FocusedPasswordCheck::Hold,
+        &[10],
+        999,
+        Duration::from_millis(20),
+        |_| None,
+    );
+    assert_eq!(held, SecureMaskVerdict::Hold);
+}
+
+#[test]
+fn session_frames_held_debounces_two_seconds_and_omits_field_on_recovery_including_roi() {
+    use freefall_client_core::backend::{
+        Backends, CAPTURE_FRAME_HELD, Capture, Frame, FrameCaptureTime, GrabOptions,
+    };
+    use freefall_client_core::fakes::{FIXTURE_JPEG, FIXTURE_SIZE, FakeAccessibility, FakeInput, FakeProbe};
+    use freefall_client_core::privacy::CapturePlan;
+    use freefall_client_core::protocol::{DisplayInfo, Envelope, Mode, ev};
+    use freefall_client_core::session::{Client, ClientConfig};
+    use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct MaskDrivenCapture {
+        focused: Rc<RefCell<FocusedPasswordCheck>>,
+        mask: CaptureSecureMask,
+        last_crop_region: Option<[f64; 4]>,
+        last_masked_rects: Rc<RefCell<Vec<[f64; 4]>>>,
+    }
+
+    impl Capture for MaskDrivenCapture {
+        fn selected_display(&self) -> Option<u32> {
+            Some(1)
+        }
+
+        fn displays(&self) -> Vec<DisplayInfo> {
+            vec![DisplayInfo {
+                id: 1,
+                width_pt: 1280.0,
+                height_pt: 800.0,
+                scale: 1.0,
+                origin: [0.0, 0.0],
+            }]
+        }
+
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            (display == 1).then_some([0.0, 0.0, 1280.0, 800.0])
+        }
+
+        fn supports_frame_inspect(&self) -> bool {
+            true
+        }
+
+        fn supports_frame_inspect_region(&self) -> bool {
+            true
+        }
+
+        fn take_last_crop_region(&mut self) -> Option<[f64; 4]> {
+            self.last_crop_region.take()
+        }
+
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            self.grab_with_options(display, plan, GrabOptions::default())
+                .map(|(frame, _)| frame)
+        }
+
+        fn grab_with_options(
+            &mut self,
+            _display: u32,
+            _plan: &CapturePlan,
+            opts: GrabOptions,
+        ) -> Result<(Frame, FrameCaptureTime), String> {
+            self.last_crop_region = None;
+            let focused = *self.focused.borrow();
+            let verdict = self.mask.evaluate_multi_pid(
+                Instant::now(),
+                focused,
+                &[10],
+                999,
+                Duration::from_millis(20),
+                |_| {
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    let _ = tx.send(Vec::new());
+                    Some(rx)
+                },
+            );
+            match verdict {
+                SecureMaskVerdict::Hold => Err(CAPTURE_FRAME_HELD.into()),
+                SecureMaskVerdict::Mask(rects) => {
+                    *self.last_masked_rects.borrow_mut() = rects;
+                    if let Some([x, y, w, h]) = opts.inspect_region {
+                        self.last_crop_region = Some([x as f64, y as f64, w as f64, h as f64]);
+                    }
+                    Ok((
+                        Frame {
+                            jpeg: FIXTURE_JPEG.to_vec(),
+                            width: FIXTURE_SIZE[0],
+                            height: FIXTURE_SIZE[1],
+                        },
+                        FrameCaptureTime::Unsupported,
+                    ))
+                }
+            }
+        }
+    }
+
+    fn drain_all(peer: &mut MemTransport) -> (usize, Vec<Envelope>) {
+        let mut binaries = 0;
+        let mut texts = Vec::new();
+        while let Ok(Some(msg)) = peer.recv(Duration::ZERO) {
+            match msg {
+                Incoming::Binary(_) => binaries += 1,
+                Incoming::Text(text) => texts.push(serde_json::from_str(&text).unwrap()),
+                Incoming::Closed => break,
+            }
+        }
+        (binaries, texts)
+    }
+
+    let (client_end, mut peer) = mem_pair();
+    let focused = Rc::new(RefCell::new(FocusedPasswordCheck::Rect([40.0, 50.0, 180.0, 28.0])));
+    let last_masked_rects = Rc::new(RefCell::new(Vec::new()));
+    let backends = Backends {
+        capture: Box::new(MaskDrivenCapture {
+            focused: Rc::clone(&focused),
+            mask: CaptureSecureMask::default(),
+            last_crop_region: None,
+            last_masked_rects: Rc::clone(&last_masked_rects),
+        }),
+        ax: Box::new(FakeAccessibility::default()),
+        input: Box::new(FakeInput::default()),
+        probe: Box::new(FakeProbe::default()),
+        overlay: None,
+    };
+    let mut cfg = ClientConfig::new("stardive-windows/0.2");
+    cfg.mode = Mode::Drive;
+    let mut client = Client::new(cfg, client_end, backends);
+    let created = Envelope {
+        kind: ev::SESSION_CREATED.into(),
+        id: None,
+        session: Some("s_hold".into()),
+        ts: 0.0,
+        data: serde_json::json!({"session": "s_hold", "brain": "fake", "provider": "local:fake"}),
+    };
+    peer.send_text(serde_json::to_string(&created).unwrap()).unwrap();
+    client.start(Duration::from_secs(1)).unwrap();
+    let _ = drain_all(&mut peer);
+
+    // 1. Known-bounds focused password -> 0 ms mask, continues streaming full-screen and ROI.
+    assert!(client.capture_once().unwrap());
+    assert_eq!(last_masked_rects.borrow().as_slice(), &[[40.0, 50.0, 180.0, 28.0]]);
+    let (bin_full, txt_full) = drain_all(&mut peer);
+    assert_eq!(bin_full, 1);
+    assert!(txt_full.iter().any(|e| e.kind == ev::FRAME_META));
+    assert!(
+        !txt_full
+            .iter()
+            .any(|e| e.kind == ev::CLIENT_STATE && e.data.get("frames_held").is_some())
+    );
+
+    assert!(client.capture_inspect_region(1280, [0, 0, 500, 500]).unwrap());
+    let (bin_roi, txt_roi) = drain_all(&mut peer);
+    assert_eq!(bin_roi, 1);
+    assert!(
+        txt_roi
+            .iter()
+            .any(|e| e.kind == ev::FRAME_META && e.data.get("crop_region").is_some())
+    );
+
+    // 2. Transient (< 2.0 s) unknown/missing-bounds hold: 0 frames emitted for full-screen & ROI,
+    //    no `frames_held` published yet, and focus-leave recovers cleanly.
+    *focused.borrow_mut() = FocusedPasswordCheck::Hold;
+    assert!(!client.capture_once().unwrap());
+    assert!(!client.capture_inspect_region(1280, [0, 0, 500, 500]).unwrap());
+    let (bin_transient, txt_transient) = drain_all(&mut peer);
+    assert_eq!(bin_transient, 0);
+    assert!(
+        !txt_transient
+            .iter()
+            .any(|e| e.kind == ev::CLIENT_STATE && e.data.get("frames_held").is_some())
+    );
+
+    *focused.borrow_mut() = FocusedPasswordCheck::None;
+    assert!(client.capture_once().unwrap());
+    let (bin_early_rec, txt_early_rec) = drain_all(&mut peer);
+    assert_eq!(bin_early_rec, 1);
+    assert!(
+        !txt_early_rec
+            .iter()
+            .any(|e| e.kind == ev::CLIENT_STATE && e.data.get("frames_held").is_some())
+    );
+
+    // 3. Sustained (>= 2.0 s) hold publishes `frames_held` + `frames_held_since`, holds ROI at
+    //    0 frames, and focus-leave recovery omits both keys from `client.state`.
+    *focused.borrow_mut() = FocusedPasswordCheck::Hold;
+    assert!(!client.capture_once().unwrap());
+    let (bin_start, txt_start) = drain_all(&mut peer);
+    assert_eq!(bin_start, 0);
+    assert!(
+        !txt_start
+            .iter()
+            .any(|e| e.kind == ev::CLIENT_STATE && e.data.get("frames_held").is_some())
+    );
+
+    std::thread::sleep(Duration::from_millis(2050));
+    assert!(!client.capture_once().unwrap());
+    assert!(!client.capture_inspect_region(1280, [0, 0, 500, 500]).unwrap());
+    let (bin_sustained, txt_sustained) = drain_all(&mut peer);
+    assert_eq!(bin_sustained, 0);
+    let held_state = txt_sustained
+        .iter()
+        .rev()
+        .find(|e| e.kind == ev::CLIENT_STATE)
+        .expect("expected client.state after >= 2.0 s hold");
+    assert_eq!(held_state.data["frames_held"], "password");
+    assert!(held_state.data["frames_held_since"].is_f64());
+
+    *focused.borrow_mut() = FocusedPasswordCheck::None;
+    assert!(client.capture_once().unwrap());
+    let (bin_after, txt_after) = drain_all(&mut peer);
+    assert_eq!(bin_after, 1);
+    let recovered_state = txt_after
+        .iter()
+        .rev()
+        .find(|e| e.kind == ev::CLIENT_STATE)
+        .expect("expected recovery client.state");
+    assert!(recovered_state.data.get("frames_held").is_none());
+    assert!(recovered_state.data.get("frames_held_since").is_none());
 }
 
 #[test]
