@@ -1645,11 +1645,13 @@ _TERMINAL_APPS = frozenset(
         "mintty",
         "git bash",
         "git-bash",
+        "git-cmd",
         "bash",
         "sh",
         "zsh",
         "fish",
         "wsl",
+        "wslhost",
         "putty",
         "termius",
     }
@@ -1685,7 +1687,14 @@ _IDE_APP_NAMES = frozenset(
         "studio64",
     }
 )
-_RUN_DIALOG_TITLES = frozenset({"run", "运行", "執行"})
+_RUN_DIALOG_TITLES = frozenset({"run", "运行", "執行", "create new task", "运行新任务", "建立新工作"})
+_RUN_DIALOG_BODY_PHRASES = (
+    "type the name of a program, folder, document",
+    "键入程序、文件夹、文档",
+    "鍵入程式、資料夾、文件",
+)
+_CJK_TERMINAL_LIKE = re.compile(r"(?:终端|終端|控制台|命令行)")
+_CJK_EDITOR_BUFFER = re.compile(r"^(?:编辑器内容|編輯器內容)")
 _TERMINAL_ELEMENT_ROLES = TEXT_INPUT_ROLES | {"AXGroup", "AXScrollArea", "AXUnknown", "pane", "terminal", ""}
 
 
@@ -1722,19 +1731,11 @@ def _target_dialog(el: dict) -> str:
     return ctx.strip() if isinstance(ctx, str) else ""
 
 
-def _is_run_dialog(dialog: str, *, is_explorer: bool = False) -> bool:
+def _is_run_dialog(dialog: str) -> bool:
     d = dialog.strip().lower()
     if not d:
         return False
-    if d in _RUN_DIALOG_TITLES:
-        return True
-    if is_explorer and (d.startswith("run ") or d.startswith("运行 ") or d.startswith("執行 ")):
-        return True
-    return (
-        (d.startswith("run ") and "type the name of a program" in d)
-        or (d.startswith("运行 ") and "键入程序" in d)
-        or (d.startswith("執行 ") and "鍵入程式" in d)
-    )
+    return d in _RUN_DIALOG_TITLES or any(phrase in d for phrase in _RUN_DIALOG_BODY_PHRASES)
 
 
 def is_terminal_context(
@@ -1753,11 +1754,10 @@ def is_terminal_context(
     if app in _TERMINAL_APPS:
         return True
     in_ide = bundle in CODE_EDITOR_APPS or bundle_token in _IDE_APP_NAMES or app in _IDE_APP_NAMES
-    is_explorer = bundle_token == "explorer" or app == "explorer"
     for el in targets:
         if not isinstance(el, dict):
             continue
-        if _is_run_dialog(_target_dialog(el), is_explorer=is_explorer):
+        if _is_run_dialog(_target_dialog(el)):
             return True
         role = str(el.get("role") or "")
         if role.lower() == "terminal":
@@ -1766,8 +1766,11 @@ def is_terminal_context(
         if role in _TERMINAL_ELEMENT_ROLES and any(TERMINAL_LIKE.search(n) for n in own_names):
             return True
         if in_ide:
+            is_editor_buffer = any(CODE_EDITOR_AREA.search(n) or _CJK_EDITOR_BUFFER.search(n) for n in own_names)
             around = [n.replace("_", " ") for n in element_surroundings(el)]
             if any(TERMINAL_LIKE.search(n) for n in around):
+                return True
+            if not is_editor_buffer and any(_CJK_TERMINAL_LIKE.search(n) for n in around):
                 return True
     return False
 

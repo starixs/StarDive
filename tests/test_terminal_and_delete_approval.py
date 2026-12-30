@@ -211,6 +211,8 @@ def test_brain_plan_passes_focused_element_for_delete_keys():
         ("windows", {"frontmost_app": None, "frontmost_bundle": "mintty.exe"}),
         ("windows", {"frontmost_app": None, "frontmost_bundle": "bash.exe"}),
         ("windows", {"frontmost_app": None, "frontmost_bundle": "wsl.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "wslhost.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "git-cmd.exe"}),
         ("windows", {"frontmost_app": None, "frontmost_bundle": "alacritty.exe"}),
         ("windows", {"frontmost_app": None, "frontmost_bundle": "wezterm-gui.exe"}),
         ("windows", {"frontmost_app": None, "frontmost_bundle": "Hyper.exe"}),
@@ -271,6 +273,55 @@ def test_brain_plan_passes_focused_element_for_delete_keys():
                 },
             },
         ),
+        # Windows Task Manager "Create new task" / "运行新任务" / "建立新工作" Run dialogs (EN/ZH-CN/ZH-TW).
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "Taskmgr.exe",
+                "ax_focus": {"role": "field", "title": "Open:", "context": "Create new task"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "Taskmgr.exe",
+                "ax_focus": {"role": "field", "title": "打开(O):", "context": "运行新任务"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "Taskmgr.exe",
+                "ax_focus": {"role": "field", "title": "開啟(O):", "context": "建立新工作"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "Taskmgr.exe",
+                "ax_focus": {
+                    "role": "field",
+                    "title": "Open:",
+                    "context": "Create new task Type the name of a program, folder, document, or Internet resource, and Windows will open it for you.",
+                },
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "Taskmgr.exe",
+                "ax_focus": {
+                    "role": "field",
+                    "title": "開啟(O):",
+                    "context": "建立新工作 鍵入程式、資料夾、文件或網際網路資源的名稱，Windows 會為您開啟。",
+                },
+            },
+        ),
         # Legacy frontmost_app / synthetic dialog forms stay supported.
         ("windows", {"frontmost_app": "WindowsTerminal.exe"}),
         (
@@ -318,6 +369,22 @@ def test_terminal_submission_requires_hard_confirm(monkeypatch, platform, state,
                 "frontmost_app": None,
                 "frontmost_bundle": "explorer.exe",
                 "ax_focus": {"role": "field", "title": "搜索", "context": "文档"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "explorer.exe",
+                "ax_focus": {"role": "field", "title": "Name", "context": "Run scripts Properties"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "explorer.exe",
+                "ax_focus": {"role": "field", "title": "名称", "context": "运行日志 属性"},
             },
         ),
         (
@@ -393,6 +460,62 @@ def test_windows_ide_integrated_terminal_via_real_wire_bundle(monkeypatch):
     )
     v_editor = asyncio.run(gate_editor.assess(parse_line("press return"), context="Task: 换行"))
     assert v_editor.action == "allow"
+
+    # Chinese IDE integrated terminal titles/contexts MUST confirm, while editing a file
+    # named 终端.py inside a code editor buffer MUST NOT false-positive.
+    assert is_terminal_context(
+        frontmost_bundle="Code.exe",
+        frontmost_app=None,
+        targets=[{"role": "field", "title": "终端 1"}],
+    )
+    assert is_terminal_context(
+        frontmost_bundle="Code.exe",
+        frontmost_app=None,
+        targets=[{"role": "document", "title": "Text Area", "context": "集成终端"}],
+    )
+    assert is_terminal_context(
+        frontmost_bundle="idea64.exe",
+        frontmost_app=None,
+        targets=[{"role": "field", "title": "控制台"}],
+    )
+    assert not is_terminal_context(
+        frontmost_bundle="Code.exe",
+        frontmost_app=None,
+        targets=[{"role": "document", "title": "Editor content; 终端.py"}],
+    )
+    assert not is_terminal_context(
+        frontmost_bundle="Code.exe",
+        frontmost_app=None,
+        targets=[{"role": "document", "title": "编辑器内容; 终端.py", "context": "终端.py - Visual Studio Code"}],
+    )
+    assert not is_terminal_context(
+        frontmost_bundle="com.microsoft.VSCode",
+        frontmost_app="Code",
+        targets=[{"role": "AXTextArea", "title": "編輯器內容; 終端.py"}],
+    )
+
+    gate_zh_term = _make_gate(
+        platform="windows",
+        state={
+            "frontmost_app": None,
+            "frontmost_bundle": "Code.exe",
+            "ax_focus": {"role": "field", "title": "终端 1"},
+        },
+    )
+    v_zh_term = asyncio.run(gate_zh_term.assess(parse_line("press return"), context="Task: 运行测试"))
+    assert v_zh_term.action == "confirm"
+    assert v_zh_term.reason.startswith(TERMINAL_EXEC_REASON)
+
+    gate_zh_editor = _make_gate(
+        platform="windows",
+        state={
+            "frontmost_app": None,
+            "frontmost_bundle": "Code.exe",
+            "ax_focus": {"role": "document", "title": "编辑器内容; 终端.py"},
+        },
+    )
+    v_zh_editor = asyncio.run(gate_zh_editor.assess(parse_line("press return"), context="Task: 换行"))
+    assert v_zh_editor.action == "allow"
 
 
 def test_terminal_dialogue_handoff_cannot_downgrade_hard_confirm(monkeypatch):
