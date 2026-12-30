@@ -248,6 +248,11 @@ pub trait Accessibility {
     fn visible_control_center(&self, _table: &str, _n: u32) -> Option<(i64, i64)> {
         None
     }
+    /// Return the cached `AxElement` metadata for row `n` in an active `ui_<uuid>` table so Gate 4
+    /// can inspect the control's own caption/help even when geometric-center hit-testing lands on an inner track.
+    fn visible_control_row(&self, _table: &str, _n: u32) -> Option<AxElement> {
+        None
+    }
     /// Act on row `n` of a previously issued `ui_<uuid>` visible controls table.
     fn act_visible_control(
         &mut self,

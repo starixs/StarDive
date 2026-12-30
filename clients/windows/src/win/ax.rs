@@ -947,6 +947,12 @@ impl Accessibility for WinAx {
         Some((entry.raw.x + entry.raw.w / 2, entry.raw.y + entry.raw.h / 2))
     }
 
+    fn visible_control_row(&self, table: &str, n: u32) -> Option<AxElement> {
+        let snap = self.visible_snapshot.as_ref().filter(|s| s.token == table)?;
+        let entry = snap.entries.iter().find(|e| e.labeled.n == Some(n))?;
+        Some(entry.raw.clone())
+    }
+
     fn act_visible_control(
         &mut self,
         table: &str,

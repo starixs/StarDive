@@ -1040,4 +1040,55 @@ mod tests {
         btn.w = 0;
         assert!(visible_control_label(&btn, "ref-uuid-4").is_none());
     }
+
+    #[test]
+    fn ax_first_contract_cases_match_windows_visible_control_label() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("protocol/client-contract/ax_first_cases.json");
+        let raw = std::fs::read_to_string(&fixture_path).expect("read ax_first_cases.json");
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("parse ax_first_cases.json");
+        let cases = v["visible_control_filter_cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for c in cases {
+            let cid = c["id"].as_str().unwrap();
+            let el = AxElement {
+                local_row: None,
+                n: Some(1),
+                role: c["windows_role"].as_str().unwrap().into(),
+                title: Some(c["title"].as_str().unwrap().into()),
+                label: None,
+                placeholder: None,
+                id: Some("auto_id".into()),
+                value: c["value"].as_str().map(str::to_string),
+                help: None,
+                ancestor: None,
+                dialog: c["dialog"].as_str().map(str::to_string),
+                layer: c["layer"].as_str().map(str::to_string),
+                enabled: Some(c["enabled"].as_bool().unwrap()),
+                can_type: None,
+                window: Some(1),
+                x: 20,
+                y: 40,
+                w: c["w"].as_i64().unwrap(),
+                h: c["h"].as_i64().unwrap(),
+            };
+            let out = visible_control_label(&el, "0123456789abcdef0123456789abcdef");
+            let expect_kept = c["expect_kept"].as_bool().unwrap();
+            assert_eq!(out.is_some(), expect_kept, "{cid}: expected kept={expect_kept}");
+            if let Some(labeled) = out
+                && c["expect_value_stripped"].as_bool().unwrap()
+            {
+                assert!(labeled.value.is_none(), "{cid}: value must be stripped");
+                assert_eq!(
+                    labeled.id.as_deref(),
+                    Some("0123456789abcdef0123456789abcdef|auto_id"),
+                    "{cid}: stable ref|automation_id expected"
+                );
+            }
+        }
+    }
 }

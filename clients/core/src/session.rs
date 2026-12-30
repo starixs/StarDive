@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::ax_guard::{self, LocalRiskDecision};
-use crate::backend::{Backends, FrameCaptureTime, SampleResult};
+use crate::backend::{AxAction, Backends, FrameCaptureTime, SampleResult, VisibleControlOutcome};
 use crate::final_gate::{ActionReviewContext, FinalReviewGate, FinalReviewVetoGate};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
@@ -640,6 +640,10 @@ pub struct Client<T: Transport> {
     /// Last simple click vetoed by Gate 3 pixel mutation on an identified non-risky control
     /// so a strictly newer re-observed click on continuous animation does not deadlock `replan_loop`.
     gate3_animated_memo: Option<Gate3AnimatedTargetMemo>,
+    /// Single-use visible controls table `(token, frame_seq, mapping)` from `ax.query(controls_frame)`.
+    visible_controls_token: Option<(String, u32, Mapping)>,
+    /// Currently active `task.updated` `(task_id_repr, started_by_user)` for isolating model/MCP tasks.
+    active_user_task: Option<(String, bool)>,
     /// Displays asleep, screen locked, or user session inactive (`CAP-LIFE-01`, symmetric
     /// with macOS `ClientSession.displayAsleep`/`screenLocked`/`sessionInactive`).
     display_asleep: bool,
@@ -710,6 +714,8 @@ impl<T: Transport> Client<T> {
             last_ax_focus: None,
             last_high_risk_dialog: None,
             gate3_animated_memo: None,
+            visible_controls_token: None,
+            active_user_task: None,
             display_asleep: false,
             screen_locked: false,
             session_inactive: false,
@@ -785,6 +791,7 @@ impl<T: Transport> Client<T> {
         self.wake = None;
         self.clear_pending_inspect();
         self.dialogue_confirm = None;
+        self.visible_controls_token = None;
         self.last_ax_focus = None;
         self.last_high_risk_dialog = None;
         self.gate3_animated_memo = None;
@@ -1137,9 +1144,14 @@ impl<T: Transport> Client<T> {
         self.last_ax_focus = None;
         self.last_high_risk_dialog = None;
         self.gate3_animated_memo = None;
+        self.visible_controls_token = None;
+        self.active_user_task = None;
         self.interrupted = false;
         let modes = vec![self.cfg.mode];
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
+        if self.cfg.owner_token.is_some() && self.cfg.mode == Mode::Drive && self.b.ax.supports_visible_controls() {
+            capabilities.push("ax.controls".into());
+        }
         if self.b.capture.supports_tile_grid() {
             capabilities.push("vision.tile_grid".into());
         }
@@ -1420,6 +1432,7 @@ impl<T: Transport> Client<T> {
         if !keep_task {
             self.seed_live = false;
             self.hosted_qwen_text = false;
+            self.visible_controls_token = None;
             self.clear_pending_inspect();
             self.sync_active_task(None);
         }
@@ -1474,8 +1487,25 @@ impl<T: Transport> Client<T> {
         self.halt(NackScope::UserInput)
     }
 
+    fn allows_visible_controls(&self) -> bool {
+        if self.cfg.owner_token.is_none()
+            || self.cfg.mode != Mode::Drive
+            || self.stopped()
+            || self.screens_asleep()
+            || self.frames_held.is_some()
+            || self.frames_held_pending_since.is_some()
+            || !self.b.ax.supports_visible_controls()
+        {
+            return false;
+        }
+        self.active_user_task
+            .as_ref()
+            .is_none_or(|(_, started_by_user)| *started_by_user)
+    }
+
     fn clear_transient_observations(&mut self) {
         self.dialogue_confirm = None;
+        self.visible_controls_token = None;
         self.last_ax_focus = None;
         self.last_ax_focus_cmd_id = None;
         self.last_high_risk_dialog = None;
@@ -1497,6 +1527,7 @@ impl<T: Transport> Client<T> {
 
     fn halt(&mut self, scope: NackScope) -> Result<(), String> {
         self.flush_voice();
+        self.visible_controls_token = None;
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
@@ -1676,12 +1707,14 @@ impl<T: Transport> Client<T> {
             Err(err) if err == crate::backend::CAPTURE_FRAME_HELD => {
                 // Suppress pixels immediately at 0 ms, but debounce reporting `frames_held`
                 // and clearing pending Dialogue Consent for 2.0 s (1:1 with macOS `holdReportAfter`).
+                self.visible_controls_token = None;
                 self.clear_pending_inspect();
                 let now = self.now();
                 let since = *self.frames_held_pending_since.get_or_insert(now);
                 if now - since >= 2.0 {
                     self.dialogue_confirm = None;
                     self.gate3_animated_memo = None;
+                    self.visible_controls_token = None;
                     self.last_ax_focus = None;
                     if self.frames_held.is_none() {
                         self.frames_held = Some(("password".into(), since));
@@ -1920,6 +1953,7 @@ impl<T: Transport> Client<T> {
                     // keeps an issued Dialogue Consent token alive for the user's spoken confirmation.
                     self.queue.clear();
                     self.wake = None;
+                    self.visible_controls_token = None;
                     self.clear_pending_inspect();
                     self.release_input_inner(l.label == "Listening");
                     self.sync_agent_busy(false);
@@ -2056,6 +2090,66 @@ impl<T: Transport> Client<T> {
                         },
                     );
                 }
+                if let Some(seq) = q.controls_frame {
+                    self.visible_controls_token = None;
+                    let latest_frame = self.frames.back().map(|(_, m)| m.frame);
+                    let valid_controls_query = !directory
+                        && q.app.is_none()
+                        && self.allows_visible_controls()
+                        && !self.final_gate.in_takeover_cooldown(self.now());
+                    if valid_controls_query
+                        && let Some(&(latest_seq, latest_map)) = self.frames.back()
+                        && latest_seq == seq
+                        && self.b.capture.verify_display().is_ok()
+                        && self.b.capture.display_bounds(self.cfg.scope.display()) == Some(latest_map.region)
+                    {
+                        let maybe_tbl = self
+                            .b
+                            .ax
+                            .visible_controls(latest_map.region, latest_map.frame)
+                            .ok()
+                            .flatten();
+                        if self.sharing_stopped()? {
+                            return Ok(());
+                        }
+                        if let Some(tbl) = maybe_tbl
+                            && self.allows_visible_controls()
+                            && self.frames.back() == Some(&(seq, latest_map))
+                        {
+                            self.visible_controls_token = Some((tbl.token.clone(), seq, latest_map));
+                            return self.send(
+                                ev::AX_RESULT,
+                                &AxResult {
+                                    controls_table: Some(tbl.token),
+                                    directory_options: None,
+                                    directory_status: None,
+                                    directory_token: None,
+                                    open_state: None,
+                                    query_id: q.query_id.clone(),
+                                    app: None,
+                                    elements: tbl.elements,
+                                    windows: vec![],
+                                    frame: Some(latest_map.frame),
+                                },
+                            );
+                        }
+                    }
+                    return self.send(
+                        ev::AX_RESULT,
+                        &AxResult {
+                            controls_table: None,
+                            directory_options: None,
+                            directory_status: None,
+                            directory_token: None,
+                            open_state: None,
+                            query_id: q.query_id.clone(),
+                            app: None,
+                            elements: vec![],
+                            windows: vec![],
+                            frame: latest_frame,
+                        },
+                    );
+                }
                 let mapping = if directory {
                     None
                 } else {
@@ -2147,6 +2241,7 @@ impl<T: Transport> Client<T> {
                     let at = self.now();
                     self.dialogue_confirm = None;
                     self.gate3_animated_memo = None;
+                    self.visible_controls_token = None;
                     self.final_gate.record_interrupt(at, false);
                     if let Some(ep) = activity.epoch.filter(|&e| e < u64::MAX) {
                         let _ = self.final_gate.check_temporal_and_epoch(None, None, Some(ep), true);
@@ -2165,6 +2260,7 @@ impl<T: Transport> Client<T> {
                 if !st.on && st.task_active != Some(true) {
                     self.flush_voice();
                     self.seed_live = false;
+                    self.visible_controls_token = None;
                     self.queue.clear();
                     self.wake = None;
                     self.clear_pending_inspect();
@@ -2186,6 +2282,17 @@ impl<T: Transport> Client<T> {
                     self.sync_active_task(tid);
                 } else if tid.is_some() && self.active_task_id == tid {
                     self.sync_active_task(None);
+                }
+                let id_key = t.task_id.to_string();
+                if t.state == "active" {
+                    let started_by_user = t.origin.as_deref() == Some("user");
+                    if self.active_user_task.as_ref().map(|(id, _)| id) != Some(&id_key) || !started_by_user {
+                        self.visible_controls_token = None;
+                    }
+                    self.active_user_task = Some((id_key, started_by_user));
+                } else if self.active_user_task.as_ref().map(|(id, _)| id) == Some(&id_key) {
+                    self.active_user_task = None;
+                    self.visible_controls_token = None;
                 }
             }
             BrainEvent::LiveTranscript(_)
@@ -2484,12 +2591,18 @@ impl<T: Transport> Client<T> {
                     json!({ "via": via, "posted": "unknown", "quit": "unverified" })
                 } else {
                     let mode = c.mode.unwrap_or(self.cfg.mode);
-                    let via = input_via.unwrap_or(if ax_posted.is_some() {
-                        "ax-press"
-                    } else if mode == Mode::Background {
-                        "pid-events"
-                    } else {
-                        "hid-events"
+                    let via = input_via.unwrap_or_else(|| {
+                        if ax_posted.is_some() {
+                            match lines::parse(&c.line) {
+                                Ok(Line::Type { .. } | Line::TypeElement { .. }) => "ax-value",
+                                Ok(Line::FocusElement { .. }) => "ax-focus",
+                                _ => "ax-press",
+                            }
+                        } else if mode == Mode::Background {
+                            "pid-events"
+                        } else {
+                            "hid-events"
+                        }
                     });
                     json!({ "via": via, "posted": "unknown" })
                 };
@@ -2650,6 +2763,11 @@ impl<T: Transport> Client<T> {
         pointer_anim: &mut Option<(u64, &'static str)>,
         captured_post: &mut Option<CapturedPost>,
     ) -> Result<Value, String> {
+        let claimed_visible_token = if c.element.as_ref().is_some_and(|e| e.table.starts_with("ui_")) {
+            self.visible_controls_token.take()
+        } else {
+            None
+        };
         if c.after_click.is_some() || c.open_folder.is_some() {
             return Err("stale_target".into());
         }
@@ -2722,9 +2840,16 @@ impl<T: Transport> Client<T> {
             }
             return Ok(json!({ "via": "noop" }));
         }
+        // Any input-posting command invalidates an unconsumed visible-controls table token.
+        self.visible_controls_token = None;
         self.b.capture.verify_display()?;
         let can_bind = self.cfg.owner_token.is_some() && self.b.input.screen_background();
         safety::check_mode(self.cfg.mode, c.mode, can_bind)?;
+        if let Some(ref el_ref) = c.element
+            && el_ref.table.starts_with("ui_")
+        {
+            return self.run_visible_element(c, &line, el_ref, claimed_visible_token, captured_ts, captured_post);
+        }
         if line.is_element() || c.element.is_some() {
             return Err("no_target_app".into());
         }
@@ -3187,7 +3312,45 @@ impl<T: Transport> Client<T> {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
             return Err(err.into());
         }
-        // Begin pointer animation ONLY after Gates 1-4 pass so vetoed commands never flash a click ripple.
+        let no_held_before = self.b.input.held().is_empty() && self.unreported_buttons.is_empty();
+        // Layer 2 deterministic UIA/AX-first execution in Drive mode before posting
+        // physical mouse/keyboard input (`R-ERR-05` falls back cleanly on `Ok(None)`).
+        if self.cfg.mode == Mode::Drive && no_held_before {
+            if matches!(
+                &line,
+                Line::Click {
+                    button: lines::Button::Left,
+                    count: 1,
+                    ..
+                }
+            ) && let Some((gx, gy)) = events.iter().find_map(|e| match e {
+                plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+                _ => None,
+            }) && let Some(via) = self.b.ax.try_point_press(gx, gy, Mode::Drive, None)?
+            {
+                let (sx, sy) = if self.cfg.platform.as_deref() == Some("windows") {
+                    (gx.floor() as i64, gy.floor() as i64)
+                } else {
+                    (gx.round() as i64, gy.round() as i64)
+                };
+                return Ok(json!({
+                    "via": via,
+                    "screen_x": sx.to_string(),
+                    "screen_y": sy.to_string(),
+                }));
+            }
+            if let Line::Type { ref text } = line
+                && !text.is_empty()
+                && let Some(via) = self.b.ax.try_focused_insert(text, Mode::Drive, None)?
+            {
+                return Ok(json!({
+                    "via": via,
+                    "ax_result": "insertion_verified",
+                }));
+            }
+        }
+        // Begin pointer animation ONLY after Gates 1-4 pass and native UIA-first fell back
+        // to physical pointer input so vetoed/native actions never flash a cursor ripple.
         if c.readonly_mode != Some(true) {
             *pointer_anim = self.begin_pointer_overlay(c);
         }
@@ -3236,7 +3399,6 @@ impl<T: Transport> Client<T> {
         }) {
             self.show_pointer(x, y);
         }
-        let no_held_before = self.b.input.held().is_empty() && self.unreported_buttons.is_empty();
         let outcome = self.b.input.post(&events, self.cfg.mode, None);
         let mut receipt = self
             .finish_post(c, &events, outcome, captured_post)
@@ -3276,6 +3438,197 @@ impl<T: Transport> Client<T> {
             }
         }
         Ok(receipt)
+    }
+
+    fn run_visible_element(
+        &mut self,
+        c: &WireCommand,
+        line: &Line,
+        el_ref: &ElementRef,
+        active_tbl: Option<(String, u32, Mapping)>,
+        captured_ts: Option<f64>,
+        captured_post: &mut Option<CapturedPost>,
+    ) -> Result<Value, String> {
+        if self.frames_held.is_some() || self.frames_held_pending_since.is_some() {
+            return Err("stale_target".into());
+        }
+        if c.target
+            .as_ref()
+            .and_then(|t| t.display)
+            .is_some_and(|d| d != self.cfg.scope.display())
+        {
+            return Err("stale_target".into());
+        }
+        let (line_n, ax_action) = match line {
+            Line::PressElement { n } => (*n, AxAction::Press),
+            Line::FocusElement { n } => (*n, AxAction::Focus),
+            Line::TypeElement { n, text } => (*n, AxAction::Insert(text.clone())),
+            _ => return Err("stale_target".into()),
+        };
+        if self.cfg.platform.as_deref() == Some("windows")
+            && matches!(ax_action, AxAction::Insert(_))
+            && self.b.input.held().iter().any(|h| {
+                matches!(
+                    plan::canonical_plan_key(&h.trim().to_lowercase()).as_str(),
+                    "control" | "rightcontrol" | "option" | "rightoption" | "cmd" | "rightcmd"
+                )
+            })
+        {
+            return Err("bad_command: cannot type while a shortcut modifier is held".into());
+        }
+        if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+            return Err("stale_target".into());
+        }
+        let direct_review =
+            self.seed_live || c.epoch.is_some() || c.sensitive_intent == Some(true) || c.confirm_handoff == Some(true);
+        let Some((tok, tbl_seq, mapping)) = active_tbl else {
+            return Err("stale_target".into());
+        };
+        if tok != el_ref.table
+            || el_ref.n != line_n
+            || !self.allows_visible_controls()
+            || (self.active_user_task.is_none() && !direct_review)
+            || !self.frames.iter().any(|&(s, m)| s == tbl_seq && m == mapping)
+            || self.frames.back().map(|(_, m)| *m) != Some(mapping)
+            || c.frame_seq.or(c.seq).is_some_and(|req| req != tbl_seq)
+            || self.b.capture.display_bounds(self.cfg.scope.display()) != Some(mapping.region)
+        {
+            return Err("stale_target".into());
+        }
+        let Some((fx, fy)) = self.b.ax.visible_control_center(&el_ref.table, el_ref.n) else {
+            return Err("stale_target".into());
+        };
+        let (gx, gy) = mapping.to_global(fx, fy)?;
+        if !privacy::point_in_bounds(Point { x: gx, y: gy }, mapping.region) {
+            return Err("off_target_window".into());
+        }
+        // Gate 3: 64x64 ROI mutation check around the visible control's center (unconditional
+        // for all visible-controls dispatches, including planner `_visible_plan` turns).
+        if self.b.capture.check_roi_mutated(
+            tbl_seq,
+            fx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            fy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
+        ) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
+            return Err("stale_target".into());
+        }
+        // Gate 4: 50 ms local high-risk semantic review on the element's center before native invoke.
+        if self.cfg.confirm_risky && direct_review {
+            let sensitive = c.sensitive_intent == Some(true);
+            let is_return_submit = matches!(&ax_action, AxAction::Insert(t) if t.contains('\n') || t.contains('\r'));
+            if let Some(row) = self.b.ax.visible_control_row(&el_ref.table, el_ref.n) {
+                let row_snap = ax_guard::AxTargetSnapshot {
+                    role: row.role,
+                    title: row.title.unwrap_or_default(),
+                    label: row.label.unwrap_or_default(),
+                    help: row.help.unwrap_or_default(),
+                    dialog: row.dialog.unwrap_or_default(),
+                    ..Default::default()
+                };
+                if ax_guard::match_risk_keyword(&row_snap, is_return_submit).is_some() {
+                    self.final_gate.record_veto(FinalReviewVetoGate::Gate4HighRiskSemantic);
+                    return Err("local_ax_guard_cancelled".into());
+                }
+            }
+            let ax_budget = if sensitive {
+                ax_guard::APPROVED_QUERY_BUDGET_MS
+            } else {
+                ax_guard::QUERY_BUDGET_MS
+            };
+            let outcome = self.inspect_pointer_outcome((gx, gy), None, &[], ax_budget);
+            let (_, current_recipient) = self.resolve_review_recipient(Some((gx, gy)));
+            if let Some(snap) = outcome.snapshot() {
+                if ax_guard::is_high_risk_dialog_text(&snap.dialog) {
+                    self.last_high_risk_dialog = Some((current_recipient, Instant::now()));
+                } else if (snap.dialog.is_empty() || ax_guard::is_backs_out(snap))
+                    && self
+                        .last_high_risk_dialog
+                        .as_ref()
+                        .is_some_and(|(owner, _)| *owner == current_recipient)
+                {
+                    self.last_high_risk_dialog = None;
+                }
+            }
+            let has_high_risk_dialog = self.last_high_risk_dialog.as_ref().is_some_and(|(owner, t)| {
+                t.elapsed() < DIALOG_HINT_TTL && (*owner == current_recipient || owner.is_none())
+            });
+            if let LocalRiskDecision::RequireReview { refusal_error, .. } =
+                ax_guard::evaluate_outcome(&outcome, true, is_return_submit, sensitive || has_high_risk_dialog)
+            {
+                self.final_gate.record_veto(FinalReviewVetoGate::Gate4HighRiskSemantic);
+                return Err(refusal_error.into());
+            }
+        }
+        // Post-Gate-4 temporal & epoch fence re-check before invoking native UIA.
+        if let Some(err) = self
+            .final_gate
+            .check_temporal_and_epoch(c.frame_ts, captured_ts, c.epoch, false)
+            .error_code()
+        {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            return Err(err.into());
+        }
+        let ax_only = c.ax_only.unwrap_or(true);
+        match self
+            .b
+            .ax
+            .act_visible_control(&el_ref.table, el_ref.n, &ax_action, ax_only)?
+        {
+            VisibleControlOutcome::Dispatched(via) => {
+                if matches!(ax_action, AxAction::Insert(_)) && matches!(via, "ax-insert" | "ax-value") {
+                    Ok(json!({ "via": via, "ax_result": "insertion_verified" }))
+                } else {
+                    Ok(json!({ "via": via }))
+                }
+            }
+            VisibleControlOutcome::FallbackCenter { frame_x, frame_y } => {
+                let display_scale = self.b.capture.display_scale_factor(self.cfg.scope.display());
+                let opts = plan::PlanOptions {
+                    background: self.cfg.mode == Mode::Background,
+                    scale: display_scale,
+                };
+                let click_line = Line::Click {
+                    x: frame_x,
+                    y: frame_y,
+                    button: lines::Button::Left,
+                    count: 1,
+                };
+                let mut events = plan::plan_with(&click_line, &mapping, None, opts)?;
+                if let AxAction::Insert(ref text) = ax_action
+                    && !text.is_empty()
+                {
+                    events.push(plan::PlannedEvent::Sleep { ms: 30 });
+                    let type_events = plan::plan_with(&Line::Type { text: text.clone() }, &mapping, None, opts)?;
+                    events.extend(type_events);
+                }
+                for ev in &events {
+                    if let plan::PlannedEvent::MouseMove { x, y } = ev
+                        && !privacy::point_in_bounds(Point { x: *x, y: *y }, mapping.region)
+                    {
+                        return Err("off_target_window".into());
+                    }
+                }
+                let outcome = self.b.input.post(&events, self.cfg.mode, None);
+                let mut receipt = self
+                    .finish_post(c, &events, outcome, captured_post)
+                    .inspect(|_| self.note_posted_buttons(&events))?;
+                if matches!(ax_action, AxAction::Press | AxAction::Focus)
+                    && let Some((sx, sy)) = events.iter().find_map(|e| match e {
+                        plan::PlannedEvent::MouseMove { x, y } if self.cfg.platform.as_deref() == Some("windows") => {
+                            Some((x.floor() as i64, y.floor() as i64))
+                        }
+                        plan::PlannedEvent::MouseMove { x, y } => Some((x.round() as i64, y.round() as i64)),
+                        _ => None,
+                    })
+                    && let Some(obj) = receipt.as_object_mut()
+                {
+                    obj.insert("screen_x".into(), Value::String(sx.to_string()));
+                    obj.insert("screen_y".into(), Value::String(sy.to_string()));
+                }
+                Ok(receipt)
+            }
+        }
     }
 
     /// Some backends report nothing or only "mouse". Only use local evidence

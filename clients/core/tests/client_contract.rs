@@ -2113,3 +2113,33 @@ fn cap_vision_01_aligned_cruise_size_matches_shared_tile_grid_parity_fixture() {
     assert_eq!(cap["macos"]["status"], "implemented");
     assert_eq!(cap["windows"]["status"], "implemented");
 }
+
+#[test]
+fn ax_first_contract_cases_match_rust_protocol_and_receipt_schema() {
+    use freefall_protocol::brain::ClientEvent;
+
+    let fixture: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_root().join("protocol/client-contract/ax_first_cases.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fixture["schema"].as_u64(), Some(1));
+
+    let receipt_cases = fixture["receipt_contract_cases"].as_array().unwrap();
+    assert!(receipt_cases.len() >= 5);
+    for rc in receipt_cases {
+        let cid = rc["id"].as_str().unwrap();
+        let expect_valid = rc["expect_schema_valid"].as_bool().unwrap();
+        let result = &rc["result"];
+        let decoded = ClientEvent::decode("computer.command.results", json!({ "results": [result] }));
+        let extra_keys_on_insertion_verified = result["observed"].as_object().is_some_and(|obs| {
+            obs.get("ax_result").and_then(Value::as_str) == Some("insertion_verified")
+                && matches!(obs.get("via").and_then(Value::as_str), Some("ax-insert" | "ax-value"))
+                && obs.len() != 2
+        });
+        let valid_in_rust = decoded.is_ok() && !extra_keys_on_insertion_verified;
+        assert_eq!(
+            valid_in_rust, expect_valid,
+            "{cid}: Rust receipt contract mismatch: {decoded:?}"
+        );
+    }
+}

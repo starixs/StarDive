@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
+use crate::ax_guard::AxReadOutcome;
 use crate::backend::{
     Accessibility, AxAction, Backends, Capture, Frame, Input, VisibleControlOutcome, VisibleControlsTable,
 };
@@ -23,6 +24,7 @@ pub struct FakeCapture {
     pub grabs: Rc<RefCell<u32>>,
     pub pending: Rc<RefCell<bool>>,
     pub stops: Rc<RefCell<u32>>,
+    pub roi_mutated: Rc<RefCell<bool>>,
 }
 
 impl FakeCapture {
@@ -38,6 +40,7 @@ impl FakeCapture {
             grabs: Rc::new(RefCell::new(0)),
             pending: Rc::new(RefCell::new(false)),
             stops: Rc::new(RefCell::new(0)),
+            roi_mutated: Rc::new(RefCell::new(false)),
         }
     }
 }
@@ -76,6 +79,9 @@ impl Capture for FakeCapture {
         *self.stops.borrow_mut() += 1;
         *self.pending.borrow_mut() = false;
     }
+    fn check_roi_mutated(&mut self, _source_seq: u32, _x: i32, _y: i32, _radius: u32) -> bool {
+        *self.roi_mutated.borrow()
+    }
 }
 
 pub type ScriptedPointPress = Option<Result<Option<&'static str>, String>>;
@@ -94,6 +100,7 @@ pub struct FakeAccessibility {
     pub visible_table: Rc<RefCell<Option<VisibleControlsTable>>>,
     pub visible_acted: Rc<RefCell<Vec<VisibleActRecord>>>,
     pub visible_fallback: Rc<RefCell<bool>>,
+    pub review_outcome: Rc<RefCell<Option<AxReadOutcome>>>,
     posted_at: Option<Instant>,
 }
 
@@ -130,6 +137,11 @@ impl Accessibility for FakeAccessibility {
         let snap = snap.as_ref().filter(|t| t.token == table)?;
         let el = snap.elements.iter().find(|e| e.n == Some(n))?;
         Some((el.x + el.w / 2, el.y + el.h / 2))
+    }
+    fn visible_control_row(&self, table: &str, n: u32) -> Option<AxElement> {
+        let snap = self.visible_table.borrow();
+        let snap = snap.as_ref().filter(|t| t.token == table)?;
+        snap.elements.iter().find(|e| e.n == Some(n)).cloned()
     }
     fn act_visible_control(
         &mut self,
@@ -216,6 +228,12 @@ impl Accessibility for FakeAccessibility {
     }
     fn take_posted_at(&mut self) -> Option<Instant> {
         self.posted_at.take()
+    }
+    fn review_point(&mut self, _x: f64, _y: f64, _target: Option<TargetBinding>) -> AxReadOutcome {
+        self.review_outcome.borrow().clone().unwrap_or(AxReadOutcome::Empty)
+    }
+    fn review_focused(&mut self, _target: Option<TargetBinding>) -> AxReadOutcome {
+        self.review_outcome.borrow().clone().unwrap_or(AxReadOutcome::Empty)
     }
 }
 
@@ -304,6 +322,7 @@ pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
     pub pending: Rc<RefCell<bool>>,
     pub stops: Rc<RefCell<u32>>,
+    pub roi_mutated: Rc<RefCell<bool>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
@@ -314,6 +333,7 @@ pub struct FakeHandles {
     pub visible_table: Rc<RefCell<Option<VisibleControlsTable>>>,
     pub visible_acted: Rc<RefCell<Vec<VisibleActRecord>>>,
     pub visible_fallback: Rc<RefCell<bool>>,
+    pub review_outcome: Rc<RefCell<Option<AxReadOutcome>>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
@@ -333,6 +353,7 @@ pub fn backends() -> (Backends, FakeHandles) {
         grabs: capture.grabs.clone(),
         pending: capture.pending.clone(),
         stops: capture.stops.clone(),
+        roi_mutated: capture.roi_mutated.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
@@ -343,6 +364,7 @@ pub fn backends() -> (Backends, FakeHandles) {
         visible_table: ax.visible_table.clone(),
         visible_acted: ax.visible_acted.clone(),
         visible_fallback: ax.visible_fallback.clone(),
+        review_outcome: ax.review_outcome.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
         released: input.released.clone(),
