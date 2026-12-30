@@ -17,7 +17,7 @@ import sys
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field, replace
@@ -83,27 +83,31 @@ from ..stardive.option_index import option_index
 from freefall.stardive.context import (
     CHECKPOINT_VFS_PATH,
     DEFAULT_SYSTEM_PROMPT,
+    DIALOGUE_VFS_PATH,
     ColdMemoryStore,
     CompactionPolicy,
     ContextManager,
     KeychainUnavailableError,
+    PrimaryGoal,
     TurnRecord,
     classify_utterance,
     compact_lines_budget,
     contains_sensitive_secret,
     is_checkpoint_resume_phrase,
     redact_memory_text,
+    sanitize_action_for_memory,
     sanitize_compacted_summary,
     sanitize_memory_text,
     sanitize_vfs_untrusted_text,
     workspace_scope_key,
     wrap_vfs_untrusted_block,
 )
-from ..stardive.dsl import (
+from freefall.stardive.dsl import (
     OVERLAY_VERBS,
     ActionCommand,
     DSLStreamParser,
     StreamActionEvent,
+    extract_multiline_terminal_text,
     format_callout_text,
     parse_dsl_line,
     parse_dsl_preview,
@@ -119,8 +123,21 @@ from ..stardive.memory_policy import (
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
-from ..stardive.pointer_trail import HumanPointerTrail
-from ..stardive.private_replay import PrivateReplay
+from freefall.stardive.long_term_memory import (
+    LONG_TERM_MEMORY_VFS_PATH,
+    distill_memories_with_llm,
+    should_trigger_llm_distillation,
+)
+from freefall.stardive.pointer_trail import HumanPointerTrail
+from freefall.stardive.private_replay import PrivateReplay
+from freefall.stardive.slow_brain import (
+    format_text_for_input_insert,
+    is_slow_brain_qa_intent,
+    needs_hires_screen_for_qa,
+    resolve_slow_brain_provider,
+    run_slow_brain_answer,
+    should_auto_insert_slow_reply,
+)
 from freefall.stardive.progress import TaskProgress, action_command_signature
 from freefall.ui_surface import (
     CAP_UI_SURFACE,
@@ -182,7 +199,9 @@ _SPEECH_SKIP_REASONS = frozenset(
 _VFS_VERBS = frozenset({"vfs_list", "vfs_read", "vfs_search", "vfs_patch"})
 _VFS_READ_VERBS = frozenset({"vfs_list", "vfs_read", "vfs_search"})
 _SPEECH_SAFE_VERBS = (
-    OVERLAY_VERBS | _VFS_VERBS | {"done", "ask", "note", "inspect", "load_history", "wait", "confirm_deny", "ui"}
+    OVERLAY_VERBS
+    | _VFS_VERBS
+    | {"done", "answer", "ask", "note", "inspect", "load_history", "wait", "confirm_deny", "ui"}
 )
 _VFS_HINT_MAX_CHARS = 2400
 _VFS_READ_HINT_CONTENT_CHARS = 2000
@@ -287,12 +306,13 @@ _ROI_AUTO_FOCUS_HINT = (
     "目标不在框内严禁猜测，用不带坐标的 inspect 返回上一层。]"
 )
 _ROI_LOCAL_NO_CHANGE_HINT = (
-    "[局部高清聚焦视图：上一步局部操作未见明显变化，暂留本图核对并按 0-1000 局部坐标继续；"
+    "[局部高清聚焦视图：上一步局部点击未见明显变化（目标可能被浮窗遮挡或已聚焦）。避免原地反复点，"
+    "搜索/找人可改用快捷键（cmd+k/cmd+f 或 ctrl+k/ctrl+f），已聚焦输入框直接 type 或 key enter；"
     "不在框内严禁猜测，用不带坐标的 inspect 返回上一层。]"
 )
 _ROI_PRE_CLICK_CONFIRM_HINT = (
-    "[局部高清聚焦视图：整屏点击尚未执行，已聚焦目标窗口/区域。请按本图 0-1000 局部坐标点击（切勿沿用整屏坐标）；"
-    "看不清可 inspect X Y W H 或 inspect X Y；不在框内严禁猜测，用不带坐标的 inspect 返回上一层。]"
+    "[局部高清聚焦视图：整屏点击尚未执行，仅放大画面。请按本图 0-1000 局部坐标点击目标（或 key enter 发送），"
+    "勿直接 done；看不清可 inspect X Y W H 或 inspect X Y；不在框内严禁猜测，用不带坐标的 inspect 返回上一层。]"
 )
 _ROI_STAY_HINT = (
     "[局部高清聚焦视图（继续驻留）：按本图 0-1000 局部坐标继续操作或核对结果；"
@@ -376,6 +396,12 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
                 f"上一步方向键 {combo} 已派发但界面未变化（该方向可能已顶边或无法合并）。"
                 "禁止重复同一方向键，请立即改用其他有效方向。"
             )
+    if cmd.verb in ("click", "double_click", "right_click"):
+        return (
+            "上一步点击已派发但画面零变化（目标可能被顶部浮窗遮挡、未命中图标或输入框已聚焦）。"
+            "切勿原地反复点击：找人/搜索优先改用快捷键（macOS 用 key cmd+k 或 key cmd+f，Windows 用 key ctrl+k 或 key ctrl+f），"
+            "输入框已聚焦时直接 type 或 key enter，否则输出 inspect 核对全屏位置。"
+        )
     return _NO_VISUAL_CHANGE_HINT
 
 
@@ -704,6 +730,7 @@ class _LiveContext(ContextManager):
         self._pre_floor_failure_ids: set[int] = set()
         self._pre_floor_steering_ids: set[int] = set()
         self._pre_floor_action_count = 0
+        self._dialogue_enabled = True
 
     def _fail_pending_vfs_futures(self, error: str = "memory_disabled") -> None:
         for fut in list(self._pending_vfs_futures):
@@ -758,7 +785,9 @@ class _LiveContext(ContextManager):
         if safe:
             note = f"[step {self._step_counter}] {safe}"
             self._scoped_note_lines.append(note)
-            self._scoped_notes = compact_lines_budget("\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True)
+            self._scoped_notes = compact_lines_budget(
+                "\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True
+            )
 
     def vfs_patch(
         self,
@@ -853,7 +882,11 @@ class _LiveContext(ContextManager):
     def snapshot_durable_key(self, snapshot: str | None = None) -> str:
         if self.voice_floor is None:
             return super().snapshot_durable_key(snapshot)
-        text = self.live_snapshot(include_compacted=True, include_goal=True, include_history_index=True) if snapshot is None else snapshot
+        text = (
+            self.live_snapshot(include_compacted=True, include_goal=True, include_history_index=True)
+            if snapshot is None
+            else snapshot
+        )
         if not text:
             return ""
         return "scoped:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
@@ -889,6 +922,125 @@ class _LiveContext(ContextManager):
 
     def enable_persistence(self) -> None:
         self._persistence_enabled = True
+
+    def recent_dialogue_block(
+        self,
+        *,
+        max_turns: int = 10,
+        max_chars: int = 4000,
+    ) -> str:
+        if not self._dialogue_enabled:
+            return ""
+        return super().recent_dialogue_block(max_turns=max_turns, max_chars=max_chars)
+
+    def long_term_memory_block(
+        self,
+        *,
+        query: str | None = None,
+        frontmost_app: str | None = None,
+        max_chars: int = 900,
+    ) -> str:
+        if not self._dialogue_enabled:
+            return ""
+        return super().long_term_memory_block(query=query, frontmost_app=frontmost_app, max_chars=max_chars)
+
+    def _queue_ltm(self, *, generation: int | None = None) -> None:
+        if not self._stable_scope or self.store.path == ":memory:" or not self._can_write_store(generation):
+            return
+        payload = self.ltm_payload()
+        self._enqueue_write(
+            None,
+            partial(
+                self.store.write_file,
+                self._prefix + LONG_TERM_MEMORY_VFS_PATH,
+                payload,
+                redact=False,
+                scope=self._prefix,
+            ),
+            generation=generation,
+        )
+
+    def queue_ltm_local_update(
+        self,
+        *,
+        user_text: str = "",
+        assistant_text: str = "",
+        actions: Sequence[str] = (),
+        frontmost_app: str = "",
+        from_slow_brain: bool = False,
+        generation: int | None = None,
+    ) -> bool:
+        if not self._dialogue_enabled:
+            return False
+        if generation is not None and generation != self._rev:
+            return False
+        updated = self.record_local_ltm(
+            user_text=user_text,
+            assistant_text=assistant_text,
+            actions=actions,
+            frontmost_app=frontmost_app,
+            from_slow_brain=from_slow_brain,
+            persist=False,
+        )
+        if updated:
+            self._queue_ltm(generation=generation)
+            return True
+        return False
+
+    def queue_ltm_llm_items(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        generation: int | None = None,
+    ) -> bool:
+        if not self._dialogue_enabled:
+            return False
+        if generation is not None and generation != self._rev:
+            return False
+        applied = self.apply_llm_ltm_items(items, persist=False)
+        if applied:
+            self._queue_ltm(generation=generation)
+            return True
+        return False
+
+    def _queue_dialogue(self, *, generation: int | None = None) -> None:
+        if not self._stable_scope or self.store.path == ":memory:" or not self._can_write_store(generation):
+            return
+        payload = self.dialogue_payload()
+        self._enqueue_write(
+            None,
+            partial(
+                self.store.write_file,
+                self._prefix + DIALOGUE_VFS_PATH,
+                payload,
+                redact=False,
+                scope=self._prefix,
+            ),
+            generation=generation,
+        )
+
+    def queue_dialogue_turn(
+        self,
+        *,
+        user_text: str = "",
+        assistant_text: str = "",
+        actions: Sequence[str] = (),
+        source: str = "voice",
+        generation: int | None = None,
+    ) -> None:
+        if not self._dialogue_enabled:
+            return
+        if generation is not None and generation != self._rev:
+            return
+        entry = self.record_dialogue_turn(
+            user_text=user_text,
+            assistant_text=assistant_text,
+            actions=actions,
+            source=source,
+            persist=False,
+        )
+        if entry is not None:
+            self._queue_dialogue(generation=generation)
 
     def _can_write_store(self, generation: int | None) -> bool:
         if generation is not None and generation != self._rev:
@@ -947,7 +1099,9 @@ class _LiveContext(ContextManager):
         self._note_log_tail.append((self._notes_seq, note))
         self._live_notes = compact_lines_budget(f"{self._live_notes}\n{note}", max_chars=1200, leading_newline=True)
         self._scoped_note_lines.append(note)
-        self._scoped_notes = compact_lines_budget("\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True)
+        self._scoped_notes = compact_lines_budget(
+            "\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True
+        )
         self._durable_rev += 1
         self._enqueue_write(
             None,
@@ -1284,9 +1438,11 @@ class QwenDirectLiveAgent:
         eou_default_silence_ms: int = 600,
         eou_speculate_without_probe: bool = False,
         native_vad: str | bool | None = None,
+        slow_provider: Any | None = None,
     ) -> None:
         self.s = session
         self.spec = spec
+        self._slow_provider = slow_provider
         # Fast-brain defaults to Audio In Only (modalities: ["text"], no TTS/voice playback).
         self.speak = False
         self.bypass_gate = bypass_gate
@@ -1425,6 +1581,7 @@ class QwenDirectLiveAgent:
             store=store,
             scope_key=resolved_scope,
         )
+        self.context._dialogue_enabled = not self._memory_suspended
         self.context.system_prompt = self._effective_base_prompt()
         self._last_vfs_hint: str = ""
         self.speaker_lock = speaker_lock or SpeakerExecutionLock(
@@ -1510,6 +1667,10 @@ class QwenDirectLiveAgent:
         self._checkpoint_paused: bool = False
         self._takeover_paused: bool = False
         self._last_takeover_scope: str = ""
+        self._in_readonly_slow_brain: bool = False
+        self._slow_brain_saw_input_takeover: bool = False
+        self._ltm_cancel_event = asyncio.Event()
+        self._ltm_distill_task: asyncio.Task[None] | None = None
         self._last_barge_was_stop = False
         self._inspect_next_turn: _PendingClickInspect | None = None
         self._last_hires_status = "none"
@@ -1558,6 +1719,7 @@ class QwenDirectLiveAgent:
             "readonly_blocks": 0,
             "local_fast_lane_hits": 0,
             "local_fast_lane_ms": deque(maxlen=200),
+            "slow_brain_turns": 0,
             "watchdog_fires": 0,
             "stall_halts": 0,
             "checkpoint_pauses": 0,
@@ -1579,6 +1741,170 @@ class QwenDirectLiveAgent:
             "ws_rollovers": 0,
         }
 
+    def _resolve_slow_brain(self) -> Any | None:
+        if self._slow_provider is not None:
+            return resolve_slow_brain_provider(self.s, explicit_provider=self._slow_provider)
+        # Keep offline/stub adapter test suites strictly deterministic and offline unless
+        # a slow_provider is explicitly injected.
+        if not isinstance(self.adapter, QwenRealtimeAdapter):
+            return None
+        if self.adapter.hosted_session in ("offline", "fixture"):
+            return None
+        if self.adapter.hosted_session is None and self.adapter.api_key in ("", "offline", "test-key", "sk-test-only"):
+            return None
+        return resolve_slow_brain_provider(self.s)
+
+    async def _try_slow_brain_qa(
+        self,
+        query: str,
+        *,
+        authority: _TurnAuthority,
+        text_input: bool,
+        readonly: bool = False,
+        native_vad_turn: NativeVoiceTurn | None = None,
+        prestreamed_audio: bool = False,
+        generation: int | None = None,
+        turn_action_summaries: list[str] | None = None,
+    ) -> tuple[str | None, str]:
+        """Route narrow long-form writing/summary turns to the stronger HTTP multimodal provider,
+        streaming live to the card and optionally inserting into an active chat/editor input box
+        (never auto-sending).
+
+        Returns `(reply_text, status)` where `status` is `"none"`, `"done"`, or `"confirm_handoff"`.
+        """
+        if not is_slow_brain_qa_intent(query):
+            return None, "none"
+        provider = self._resolve_slow_brain()
+        if provider is None:
+            return None, "none"
+        if self._turn_block_reason(authority):
+            return None, "none"
+
+        frame = self.s.ring.newest() or self._latest_frame
+        if frame is not None and self.s.frame_hold(frame) is not None:
+            frame = None
+        if (
+            frame is not None
+            and needs_hires_screen_for_qa(query)
+            and "frame.inspect" in self.s.capabilities
+            and not self._cancel_event.is_set()
+        ):
+            hires = await self._request_inspect_frame(frame, authority=authority)
+            if hires is not None and self.s.frame_hold(hires) is None:
+                frame = hires
+        if self._turn_block_reason(authority):
+            return None, "none"
+
+        dialogue_history = self.context.dialogue_history if self.context._dialogue_enabled else ()
+        live_context = self.s.live_context() if getattr(self.s, "memory_on", False) else ""
+        state_for_ltm = getattr(self.s, "state", None)
+        fg_for_ltm = str(state_for_ltm.get("frontmost_app") or "") if isinstance(state_for_ltm, dict) else ""
+        ltm_block = self.context.long_term_memory_block(query=query, frontmost_app=fg_for_ltm)
+        cfg_max_tokens = int(getattr(getattr(self.s, "cfg", None), "max_tokens", 2400) or 2400)
+
+        async def _emit_partial(cumulative: str) -> None:
+            if text_input or self._turn_block_reason(authority):
+                return
+            await self.s.emit("live.transcript", role="agent", text=cumulative, final=False)
+
+        self._slow_brain_saw_input_takeover = False
+        self._in_readonly_slow_brain = True
+        try:
+            reply = await run_slow_brain_answer(
+                provider=provider,
+                user_query=query,
+                dialogue_history=dialogue_history,
+                live_context=live_context,
+                long_term_memory_block=ltm_block,
+                frame=frame,
+                max_tokens=max(2400, cfg_max_tokens),
+                cancel_event=self._cancel_event,
+                on_partial=None if text_input else _emit_partial,
+            )
+        finally:
+            self._in_readonly_slow_brain = False
+
+        saw_input_takeover = self._slow_brain_saw_input_takeover
+        self._slow_brain_saw_input_takeover = False
+
+        if not reply or self._turn_block_reason(authority):
+            return None, "none"
+        if native_vad_turn is not None and self.native_vad is not None:
+            with suppress(Exception):
+                await self.native_vad.abort_turn(native_vad_turn, "slow_brain_qa")
+        elif prestreamed_audio:
+            await self._retire_prestreamed_audio("slow_brain_qa")
+        if self.context.retire_previous_items and isinstance(self.adapter, QwenRealtimeAdapter):
+            await self.adapter.retire_pending_items(self.context)
+        self.stats["slow_brain_turns"] += 1
+
+        # Option 2: when in a chat/editor context (and not read-only or taken over), insert the
+        # finished text into the active input box via standard gated `type` — NEVER auto-sending.
+        state = getattr(self.s, "state", None)
+        frontmost_app = str(state.get("frontmost_app") or "") if isinstance(state, dict) else ""
+        can_auto_insert = (
+            not saw_input_takeover
+            and not readonly
+            and not getattr(self.s, "readonly_mode", False)
+            and self.s.mode in ("drive", "background")
+            and frame is not None
+            and self.s.frame_hold(frame) is None
+            and not self._turn_block_reason(authority)
+            and should_auto_insert_slow_reply(
+                query,
+                frontmost_app=frontmost_app,
+                dialogue_history=dialogue_history,
+            )
+        )
+        if can_auto_insert:
+            insert_text = format_text_for_input_insert(reply)
+            if insert_text:
+                chunk_limit = (
+                    950
+                    if self.s.mode == "drive" and resolve_platform(getattr(self.s, "platform", None)) == "windows"
+                    else len(insert_text)
+                )
+                chunks = [insert_text[i : i + chunk_limit] for i in range(0, len(insert_text), max(1, chunk_limit))]
+                all_inserted = True
+                for chunk in chunks:
+                    latest_frame = self.s.ring.newest() or frame
+                    if latest_frame is None or self.s.frame_hold(latest_frame) is not None:
+                        all_inserted = False
+                        break
+                    type_cmd = ActionCommand("type", {"text": chunk}, raw=f"type {chunk}")
+                    rcpt, ctrl = await self._dispatch_dsl(
+                        type_cmd,
+                        latest_frame,
+                        time.monotonic(),
+                        authority=authority,
+                        readonly=False,
+                        sensitive_intent=False,
+                        text_input=text_input,
+                        generation=generation,
+                    )
+                    if ctrl == "confirm_handoff":
+                        return reply, "confirm_handoff"
+                    chunk_inserted = rcpt == "field_value_verified" or (
+                        rcpt == "dispatched_check_new_frame" and bool(self._last_action_pixel_changed)
+                    )
+                    if not chunk_inserted or ctrl in ("failed", "cancelled", "blocked", "authority_blocked"):
+                        all_inserted = False
+                        break
+                    if turn_action_summaries is not None:
+                        safe_act = sanitize_action_for_memory(type_cmd.raw)
+                        if safe_act:
+                            turn_action_summaries.append(safe_act)
+                if all_inserted:
+                    return (
+                        f"已填入当前输入框（未自动发送，核对后可说「发送」或手动点击发送）：\n\n{reply}",
+                        "done",
+                    )
+                return (
+                    f"已生成正文（未能确认当前输入框已聚焦，未自动发送；可点击输入框后点右上角「复制」粘贴）：\n\n{reply}",
+                    "done",
+                )
+        return reply, "done"
+
     def _current_live_context(self) -> str:
         live_context = getattr(self.s, "live_preferences", None) or getattr(self.s, "live_context", None)
         if not callable(live_context):
@@ -1592,6 +1918,25 @@ class QwenDirectLiveAgent:
     )
     _VFS_HINT_RE = re.compile(
         r"(?:笔记|草稿|备忘|暂存|记忆|会话记录|修订|多行记录|scratchpad|notes?\.md|\bnotes?\b|\bdraft\b|\bvfs\b|memory)",
+        re.I,
+    )
+    _CANVAS_DRAW_HINT_RE = re.compile(
+        r"(?:画[一画个条幅张]|涂鸦|素描|白板|画布|曲线|自由图形|多选|框选|连选|扫选|卡牌|滑块|按住|"
+        r"\b(?:draw|sketch|paint|canvas|whiteboard|curve|freehand|multi[- ]?select|lasso|drag|slider)\b)",
+        re.I,
+    )
+    _BROWSE_STRATEGY_HINT_RE = re.compile(
+        r"(?:滚动|滑[动到]|翻页|往下看|往上翻|跳到底|到底部|通读|逐条|逐段|审查|核对|页内搜索|找一下|查找|"
+        r"\b(?:scroll|pagedown|pageup|browse|scan|review\s+all|bottom|find\s+in\s+page)\b)",
+        re.I,
+    )
+    _COPY_REGION_HINT_RE = re.compile(
+        r"(?:截图|截屏|截一下|复制区域|剪贴板|截个图|\b(?:screenshot|crop|capture\s+region|clipboard)\b)",
+        re.I,
+    )
+    _CONTACT_LOOKUP_HINT_RE = re.compile(
+        r"(?:微信|飞书|钉钉|企业微信|发给|发消息|私信|联系人|找人|搜索.*(?:联系|人|同事)|聊天|"
+        r"\b(?:wechat|feishu|lark|dingtalk|slack|messages|contact|dm\s+|send\s+to)\b)",
         re.I,
     )
 
@@ -1613,6 +1958,33 @@ class QwenDirectLiveAgent:
             return True
         return bool(user_hint and self._VFS_HINT_RE.search(user_hint))
 
+    def _needs_canvas_draw_prompt(self, user_hint: str) -> bool:
+        return bool(user_hint and self._CANVAS_DRAW_HINT_RE.search(user_hint))
+
+    def _needs_browse_strategy_prompt(self, user_hint: str) -> bool:
+        return bool(user_hint and self._BROWSE_STRATEGY_HINT_RE.search(user_hint))
+
+    def _needs_copy_region_prompt(self, user_hint: str) -> bool:
+        return bool(user_hint and self._COPY_REGION_HINT_RE.search(user_hint))
+
+    def _needs_contact_homophone_prompt(self, user_hint: str) -> bool:
+        # Always retain on blank/voice-standby prompts where speech transcript isn't known yet.
+        # Do not branch on frontmost_app so app switches never bust WS prompt KV-cache.
+        if not user_hint:
+            return True
+        return bool(self._CONTACT_LOOKUP_HINT_RE.search(user_hint))
+
+    @staticmethod
+    def _strip_voice_homophone_block(prompt: str) -> str:
+        marker = "\n   For voice-spoken Chinese person/contact lookup"
+        start = prompt.find(marker)
+        if start < 0:
+            return prompt
+        end = prompt.find("\n5. ", start)
+        if end < 0:
+            return prompt
+        return prompt[:start] + prompt[end:]
+
     def _effective_base_prompt(self, *, user_hint: str = "") -> str:
         if self._custom_system_prompt is not None:
             return self._custom_system_prompt
@@ -1631,48 +2003,57 @@ class QwenDirectLiveAgent:
             )
             find_shortcut = "key ctrl+f"
             bottom_shortcut = "key ctrl+end / key end"
-        prompt = DEFAULT_SYSTEM_PROMPT.replace("- key COMBO", key_hint).replace(
-            "- clear",
-            "- copy X Y W H (将画面中 (X,Y,W,H) 区域截为图片复制到剪贴板；目标较小时先 inspect 再 copy)\n- clear",
-        )
+        base_prompt = DEFAULT_SYSTEM_PROMPT
+        if not self._needs_contact_homophone_prompt(user_hint):
+            base_prompt = self._strip_voice_homophone_block(base_prompt)
+        prompt = base_prompt.replace("- key COMBO", key_hint)
+        if self._needs_copy_region_prompt(user_hint):
+            prompt = prompt.replace(
+                "- clear",
+                "- copy X Y W H (将画面中 (X,Y,W,H) 区域截为图片复制到剪贴板；目标较小时先 inspect 再 copy)\n- clear",
+            )
         prompt += (
-            "9. 巡航帧（cruise）是经过降采样的低清快速预览图，切勿误以为自己看得清小字或密集按钮而直接盲读、盲点。"
-            "在任意步骤（包括刚打开应用、弹出新窗口、切换页面或读取屏幕数值/文字前），"
-            "采用逐级聚焦方式操作：先在整屏定位目标窗口或区域，进入局部高清聚焦看清后再操作；"
-            "进入窗口级聚焦后，操作完成会默认停留在当前局部高清视图内，方便连续操作与核对结果，由你自主决定去留；"
-            "若局部细节仍看不清，可主动输出 inspect X Y W H（0-1000 左上角与宽高）或 inspect X Y 对看不清的局部下钻聚焦"
-            "——宽表格请将整行名称/编号与右侧目标按钮或数值一起框进同一个 X Y W H 区域；"
-            "若需要回到整屏或目标不在当前聚焦画面内，严禁猜测或点击其他可见按钮，主动输出 inspect（不带坐标）返回上一层或查看全屏高清大图。"
-            "完成操作后务必在高清画面中核对主显示区实际结果再输出 done，禁止凭操作记忆脑补与画面不符的数值或状态。\n"
+            "9. 巡航帧（cruise）是低清预览图，在任意步骤读取小字或密集控件前采用逐级聚焦："
+            "先在整屏定位区域并进入局部高清聚焦（默认停留在当前局部高清视图内连续操作与核对）；"
+            "仍看不清时用 inspect X Y W H（宽表格将行名与目标单元格一起框进）或 inspect X Y 下钻；"
+            "目标不在当前框内严禁猜测，输出 inspect 返回上一层；完成后核对主显示区实际结果再输出 done。\n"
         )
         next_rule = 10
         if self._can_open():
             prompt = prompt.replace(
                 "- click X Y",
                 "- open APP_NAME (仅限已安装应用的名称，禁止路径、链接、脚本或文件夹)\n- click X Y",
-            ) + (
-                f"{next_rule}. 用户明确要求打开或切换到具名应用时，单独输出一行 open 应用名，"
-                "不要猜图标坐标或用快捷键。访问网页或网页搜索时，先 open 浏览器 再在浏览器内操作，"
-                "不要对网址或路径用 open。等待新画面并核实目标后再继续，结果未知不要重试。\n"
-            )
+            ) + (f"{next_rule}. 需打开/切换具名应用时单独输出 open 应用名；访问网页先 open 浏览器再操作。\n")
             next_rule += 1
         prompt += (
-            f"{next_rule}. 按交互语义选输入方式：离散网格/棋盘/列表项移动或翻页，优先用键盘方向键"
-            "（key left/right/up/down）、翻页键或快捷键，仅拖拽滑块、框选、画布移动或画布绘图时用 drag。"
-            "在画布/白板应用内画曲线、圆或自由图形时，在同一行用多点 drag X1 Y1 X2 Y2 X3 Y3 ...（6-24个轮廓点）一笔落画，不要只画浮层标注。"
-            "连续多选相邻卡牌、滑块或列表条目时，优先用水平 drag 一次扫选，若误带相邻项再 click 取消。"
-            "需要按住修饰键多选点击或修饰拖拽时，用 hold_key 修饰键 + 点击/拖拽 + release_key 修饰键，结束后必须松开。"
-            "若上一步 drag 或 scroll 派发后画面无变化，不要重复同一方式，改用键盘方向键、点击内容区聚焦后翻页或页内搜索。\n"
-            f"{next_rule + 1}. 自主匹配浏览策略与速度：非精细化快速定位（找关键词、找特定条目、直接看末尾）"
-            f"优先用 {find_shortcut} 页内搜索、{bottom_shortcut} 跳底、key pagedown 或大步长快滑（如 scroll 500 500 0 800）；"
-            "精细化逐段细看（逐条审查、通读核对数字条款不漏项）用小步长慢滑（如 scroll 500 500 0 360 留重叠区），"
-            "边看边用 note 记录本屏要点，密集细节先 inspect。\n"
-            f"{next_rule + 2}. 用户要求截取屏幕某个区域/卡片放到剪贴板时，直接输出 copy X Y W H"
-            "（0-1000 归一化左上角与宽高），不要用系统截图快捷键（如 cmd+shift+4）。\n"
+            f"{next_rule}. 离散列表/网格移动优先用方向键或快捷键；若 drag/scroll 无变化，改用键盘导航或聚焦内容区。\n"
+            f"{next_rule + 1}. 回答提问、解释、分析、翻译或写作/总结请求（含指定字数如 600 字总结）时，"
+            "直接用 done 输出完整清晰的多行 Markdown（可用小标题、分点、代码块），严格满足用户要求的深度与字数，不要刻意压缩成一句话。\n"
+            f"{next_rule + 2}. 发消息防误发与连续承接：若用户只说了“给某人发消息”但尚未说明具体内容，"
+            "先打开对应聊天窗口并定位到该联系人，再用 done 告知已就绪并等待用户说出内容，严禁擅自编造或发送；"
+            "当用户随后说出内容或说“继续给他发……”时，直接承接当前聊天对象输入并发送新内容，切勿重复发送历史消息。\n"
         )
+        next_rule += 3
+        if self._needs_canvas_draw_prompt(user_hint):
+            prompt += (
+                f"{next_rule}. 画布/白板绘图用多点 drag X1 Y1 X2 Y2 X3 Y3 ...（6-24个轮廓点）一笔落画；"
+                "连续多选相邻条目用水平 drag 扫选；修饰键多选用 hold_key + 点击/拖拽 + release_key 并及时松开。\n"
+            )
+            next_rule += 1
+        if self._needs_browse_strategy_prompt(user_hint):
+            prompt += (
+                f"{next_rule}. 快速定位优先 {find_shortcut}、{bottom_shortcut}、key pagedown 或大步长快滑（scroll 500 500 0 800）；"
+                "逐条细看用小步长慢滑（scroll 500 500 0 360）并用 note 记录要点。\n"
+            )
+            next_rule += 1
+        if self._needs_copy_region_prompt(user_hint):
+            prompt += (
+                f"{next_rule}. 截取屏幕区域到剪贴板请直接输出 copy X Y W H（0-1000 归一化坐标），勿用系统截图快捷键。\n"
+            )
+            next_rule += 1
         if self._needs_ui_surface_prompt(user_hint):
             prompt += (
-                f"{next_rule + 3}. 当用户要求本地倒计时/秒表、可勾选待办便签、结构化信息复制/填入卡或富多候选列表时，"
+                f"{next_rule}. 当用户要求本地倒计时/秒表、可勾选待办便签、结构化信息复制/填入卡或富多候选列表时，"
                 '可输出一行 ui JSON（例如 ui {"preset":"countdown","duration_s":10,"label":"倒计时"}、'
                 'ui {"preset":"checklist","title":"待办","items":["发周报","回邮件"]}、'
                 'ui {"preset":"keyvalue","title":"提取","items":[{"label":"订单号","value":"ORD-2026-0042","copyable":true,"insertable":true}]}、'
@@ -1684,7 +2065,7 @@ class QwenDirectLiveAgent:
             next_rule += 1
         if self._needs_vfs_prompt(user_hint):
             prompt += (
-                f"{next_rule + 3}. 会话本地记忆文件（VFS）仅在需要检索或精确局部修订多行笔记/草稿时使用；"
+                f"{next_rule}. 会话本地记忆文件（VFS）仅在需要检索或精确局部修订多行笔记/草稿时使用；"
                 "单行短记录优先用 note TEXT。可用命令："
                 'vfs_list、vfs_read PATH [START_LINE [MAX_LINES]]、vfs_search "QUERY"，'
                 '以及唯一带单行 JSON 参数的修订命令 vfs_patch {"path":"notes.md","old":"原文唯一片段","new":"新内容","expected_revision":N}'
@@ -1848,6 +2229,9 @@ class QwenDirectLiveAgent:
             self.suspend_memory()
             self._memory_suspended = False
         self._memory_revoked = False
+        self.context._dialogue_enabled = getattr(self.s, "_client_memory_enabled", None) is not False
+        if self.context._dialogue_enabled:
+            self._ltm_cancel_event.clear()
         if isinstance(self.adapter, QwenRealtimeAdapter):
             self.adapter._recovery_allowed = True
         if self._managed_disk_db and getattr(self.s, "memory_on", False) and not self.context._hydration_error:
@@ -2020,7 +2404,81 @@ class QwenDirectLiveAgent:
                 async with asyncio.timeout(1.5):
                     await self.s.dispatch(parsed, step)
 
+    def _cancel_ltm_distillation(self) -> None:
+        self._ltm_cancel_event.set()
+        task = self._ltm_distill_task
+        self._ltm_distill_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_ltm_distillation(
+        self,
+        *,
+        user_text: str,
+        assistant_text: str,
+        actions: Sequence[str],
+        frontmost_app: str,
+        from_slow_brain: bool,
+        generation: int | None,
+    ) -> None:
+        if (
+            self._closed
+            or self._memory_revoked
+            or not self.context._dialogue_enabled
+            or not should_trigger_llm_distillation(
+                user_text=user_text,
+                assistant_text=assistant_text,
+                actions=actions,
+                from_slow_brain=from_slow_brain,
+                turns_since_llm=self.context.long_term_memory.turns_since_llm,
+            )
+        ):
+            return
+        provider = self._resolve_slow_brain()
+        if provider is None:
+            return
+        # Keep at most one background distillation task in flight to avoid piling up requests.
+        if self._ltm_distill_task is not None and not self._ltm_distill_task.done():
+            return
+        self._ltm_cancel_event.clear()
+        existing_digest = self.context.long_term_memory.compact_existing_digest()
+        recent_turns = list(self.context.dialogue_history)[-3:]
+
+        async def _run_distill() -> None:
+            try:
+                items = await distill_memories_with_llm(
+                    provider=provider,
+                    user_text=user_text,
+                    assistant_text=assistant_text,
+                    actions=actions,
+                    frontmost_app=frontmost_app,
+                    existing_digest=existing_digest,
+                    recent_turns=recent_turns,
+                    cancel_event=self._ltm_cancel_event,
+                )
+                if (
+                    self._closed
+                    or self._memory_revoked
+                    or self._ltm_cancel_event.is_set()
+                    or not self.context._dialogue_enabled
+                ):
+                    return
+                if items:
+                    self.context.queue_ltm_llm_items(items, generation=generation)
+                else:
+                    self.context.long_term_memory.reset_llm_counter()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                _log.debug("ltm_bg_distill_failed err=%s", type(exc).__name__)
+            finally:
+                if self._ltm_distill_task is asyncio.current_task():
+                    self._ltm_distill_task = None
+
+        self._ltm_distill_task = self._track_bg_task(asyncio.create_task(_run_distill()))
+
     async def close(self) -> None:
+        self._cancel_ltm_distillation()
         try:
             await self._release_held_keys()
             await self.stop_stream()
@@ -2913,7 +3371,9 @@ class QwenDirectLiveAgent:
 
     def revoke_memory(self, *, preserve_disk: bool = False) -> None:
         """Invalidate the active generation before detaching the current socket."""
+        self._cancel_ltm_distillation()
         self._memory_revoked = True
+        self.context._dialogue_enabled = False
         self._voice_question = ""
         self.context.voice_floor = None
         self.context.retire_previous_items = False
@@ -3201,10 +3661,19 @@ class QwenDirectLiveAgent:
         return True
 
     def cancel_tools(self) -> list[asyncio.Task]:
-        self._last_interrupt_ts = time.monotonic()
-        self._interrupt_seq += 1
         takeover_input = self._last_takeover_scope == "input"
         self._last_takeover_scope = ""
+        if takeover_input and self._in_readonly_slow_brain:
+            # Read-only slow-brain only streams text to the answer card (zero desktop input),
+            # so moving the mouse to scroll/read/copy must never abort generation mid-sentence.
+            self._slow_brain_saw_input_takeover = True
+            if self.native_vad:
+                self.native_vad.takeover = False
+            if self.duplex:
+                self.duplex.takeover = False
+            return []
+        self._last_interrupt_ts = time.monotonic()
+        self._interrupt_seq += 1
         self._interrupt_reason = "user_takeover" if takeover_input else "cancel_tools"
         if self.native_vad:
             self.native_vad.reset(takeover=self.native_vad.takeover, preserve_goal=takeover_input)
@@ -4301,6 +4770,7 @@ class QwenDirectLiveAgent:
         viewport_stack: list[tuple[int, int, int, int] | None] = []
         roi_origin_global_point: tuple[int, int] | None = None
         roi_echo_retries = 0
+        pre_click_done_retries = 0
         ui_error_retries = 0
         sticky_roi_steps = 0
         sticky_roi_no_change_streak = 0
@@ -4424,7 +4894,7 @@ class QwenDirectLiveAgent:
                 prior = self.context._window_turns[-1]
                 if prior.assistant_text:
                     reference += "\n[Previous response, reference only]\n" + wrap_vfs_untrusted_block(
-                        prior.assistant_text, limit=400
+                        prior.assistant_text, limit=1200
                     )
         elif text_input and references_history(user_note) and getattr(self.s, "memory_on", False):
             reference = self.s.live_context()
@@ -4484,6 +4954,8 @@ class QwenDirectLiveAgent:
         dispatched_at_turn_start = self.stats["commands_dispatched"]
         draws_at_turn_start = self.stats["draws_emitted"]
         zero_action_plain_reply = False
+        turn_replies: list[str] = []
+        turn_action_summaries: list[str] = []
 
         async def answer(text: str) -> None:
             # Keep the unverified-typing prefix whenever typing lacked both AX
@@ -4492,6 +4964,7 @@ class QwenDirectLiveAgent:
             if unverified_typing or pending_drive_visual_type_seq is not None:
                 text = "未能核实文字是否写入目标输入框。" + (f"\n模型回复「{text}」" if text else "")
             if text:
+                turn_replies.append(text)
                 await self._emit_reply(text, text_input=text_input)
 
         last_compactions = self.context.compactions
@@ -4662,6 +5135,7 @@ class QwenDirectLiveAgent:
         last_milestone_step = 0
         index = 0
         early_confirm_done = False
+        turn_used_slow_brain = False
         pure_audio_confirm_turn = False
         active_native_turn: NativeVoiceTurn | None = native_vad_turn
         turn_native_ref: NativeVoiceTurn | None = native_vad_turn
@@ -4867,6 +5341,32 @@ class QwenDirectLiveAgent:
                 else:
                     # User typed or spoke a brand-new unrelated instruction: retire pending confirm.
                     pending_confirm_for_turn = None
+
+            if not early_confirm_done and pending_confirm_for_turn is None and not pending_options and not interrupted:
+                slow_query = user_note.strip() if text_input else (voice_text or "").strip()
+                if slow_query:
+                    slow_reply, slow_status = await self._try_slow_brain_qa(
+                        slow_query,
+                        authority=turn_authority,
+                        text_input=text_input,
+                        readonly=readonly_intent,
+                        native_vad_turn=active_native_turn,
+                        prestreamed_audio=prestreamed_audio,
+                        generation=_turn_write_gen(),
+                        turn_action_summaries=turn_action_summaries,
+                    )
+                    if slow_status == "done" and slow_reply:
+                        active_native_turn = None
+                        turn_used_slow_brain = True
+                        await answer(slow_reply)
+                        outcome = "done"
+                        early_confirm_done = True
+                    elif slow_status == "confirm_handoff":
+                        active_native_turn = None
+                        if slow_reply:
+                            turn_replies.append(slow_reply)
+                        outcome = "asked"
+                        early_confirm_done = True
 
             while not early_confirm_done:
                 if index > 0:
@@ -5452,6 +5952,16 @@ class QwenDirectLiveAgent:
                 if input_hint:
                     step_text = (step_text or turn_rec.user_text) + "\n" + input_hint
                     input_hint = ""
+                if index > 0 and not text_input and not self.context.active_primary_goal_text:
+                    turn_voice_tx = (
+                        (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                        if native_vad_turn is not None
+                        else local_transcript
+                    )
+                    turn_voice_tx = (turn_voice_tx or "").strip()
+                    if turn_voice_tx and turn_voice_tx not in step_text:
+                        goal_reminder = f"[当前用户语音指令：{turn_voice_tx}]"
+                        step_text = f"{goal_reminder}\n{step_text}" if step_text else goal_reminder
                 step_pcm = pending_pcm
                 step_prestreamed = pending_prestreamed
                 pending_text = ""
@@ -5609,6 +6119,7 @@ class QwenDirectLiveAgent:
                     final=False,
                     index=index,
                     audio_only_confirm_step=audio_only_confirm_step,
+                    prev_receipt=last_receipt,
                     raw_frame=raw_frame,
                     frame_ts=frame_ts,
                     turn_rec=turn_rec,
@@ -5651,7 +6162,7 @@ class QwenDirectLiveAgent:
                         replied_this_step
                     nonlocal turn_model_inspect, readonly_intent
                     nonlocal sensitive_intent, pending_confirm_for_turn
-                    nonlocal roi_origin_global_point, roi_echo_retries, ui_error_retries
+                    nonlocal roi_origin_global_point, roi_echo_retries, pre_click_done_retries, ui_error_retries
                     nonlocal needs_hires_done_verify, done_hires_verify_used, last_mutating_point, last_roi_region
                     for ev in events:
                         if control != "continue" or self._cancel_event.is_set():
@@ -5703,7 +6214,11 @@ class QwenDirectLiveAgent:
                             blocked_reason = reason
                             control = "cancelled"
                             return
-                        if ev.kind == "ready" and ev.command is not None and ev.command.verb in ("done", "ask"):
+                        if (
+                            ev.kind == "ready"
+                            and ev.command is not None
+                            and ev.command.verb in ("done", "answer", "ask")
+                        ):
                             if not final:
                                 terminal_event = ev
                                 return
@@ -5940,7 +6455,44 @@ class QwenDirectLiveAgent:
                                 input_hint = _ROI_PRE_CLICK_CONFIRM_HINT
                                 rcpt, control = "scheduled_inspect", "inspect"
                             elif (
-                                cmd.verb == "done"
+                                cmd.verb in ("done", "answer")
+                                and pre_click_done_retries < 1
+                                and not readonly_intent
+                                and not self.bypass_gate
+                                and step_has_verify_budget
+                                and prev_receipt.endswith(
+                                    (
+                                        "click->scheduled_inspect",
+                                        "double_click->scheduled_inspect",
+                                        "right_click->scheduled_inspect",
+                                    )
+                                )
+                                and self.stats["commands_dispatched"] == dispatched_at_turn_start
+                                and not any(
+                                    k in str(cmd.args.get("text", ""))
+                                    for k in ("不存在", "找不到", "未找到", "没有", "取消", "无法", "不能", "失败")
+                                )
+                            ):
+                                pre_click_done_retries += 1
+                                if step_crop_active and (
+                                    step_requested_region is not None or step_crop_region is not None
+                                ):
+                                    next_tier = "inspect"
+                                    next_inspect_src = "sticky_roi"
+                                    next_inspect_roi = _InspectROIRequest(
+                                        exact_region=step_requested_region or _freeze_crop_region(step_crop_region),
+                                        sticky=True,
+                                        funnel_level=max(1, len(viewport_stack)),
+                                    )
+                                input_hint = (
+                                    "[提醒：上一步整屏点击仅触发了局部高清放大，尚未真正执行任何点击或按键！"
+                                    "请核对当前高清画面实际状态（例如输入框内文字若尚未发送），"
+                                    "立即按本图 0-1000 局部坐标点击目标按钮中心或使用 key enter 等快捷键完成用户指令；"
+                                    "若按钮不在本框内，输出不带坐标的 inspect 返回整屏。切勿在未执行操作时直接 done。]"
+                                )
+                                rcpt, control = "pre_click_not_executed", "observe"
+                            elif (
+                                cmd.verb in ("done", "answer")
                                 and needs_hires_done_verify
                                 and not done_hires_verify_used
                                 and self.stats["hires_miss"] == hires_miss_at_turn_start
@@ -6139,6 +6691,10 @@ class QwenDirectLiveAgent:
                             if action_pixel_changed:
                                 step_pixel_changed = True
                             self.context.remember_action(cmd.raw, rcpt)
+                            if cmd.verb in ("open", "type", "key", "ui", "copy"):
+                                safe_act = sanitize_action_for_memory(cmd.raw)
+                                if safe_act:
+                                    turn_action_summaries.append(safe_act)
                             if cmd.verb in _MUTATING_HIRES_VERIFY_VERBS:
                                 needs_hires_done_verify = True
                                 done_hires_verify_used = False
@@ -6382,6 +6938,12 @@ class QwenDirectLiveAgent:
                         else []
                     )
                     recorded_ws = getattr(self.adapter, "_ws", None)
+                    state_step = getattr(self.s, "state", None)
+                    fg_step = str(state_step.get("frontmost_app") or "") if isinstance(state_step, dict) else ""
+                    self.context.set_recall_hint(
+                        query=(stream_kwargs.get("user_text") or voice_goal or ""),
+                        frontmost_app=fg_step,
+                    )
                     stream = (
                         step_native_turn.iter_deltas(cancel_event=self._cancel_event)
                         if step_native_turn is not None
@@ -6489,20 +7051,92 @@ class QwenDirectLiveAgent:
                                 self.replay.parsed(cev)
                             await self._handle_stream_event(cev, raw_frame)
                     elif blocked_reason is None and control == "continue":
-                        if defer_barge_in:
-                            final_events = parser.feed("".join(raw_chunks)) + parser.finish()
-                            if self.replay and final_events:
-                                for event in final_events:
-                                    self.replay.parsed(event)
-                            await consume(final_events, final=True)
+                        full_stream_text = "".join(raw_chunks)
+                        native_slow_reply: str | None = None
+                        native_slow_status = "none"
+                        if (
+                            step_native_turn is not None
+                            and index == 0
+                            and not executed
+                            and pending_confirm_for_turn is None
+                            and not pending_options
+                            and not interrupted
+                            and step_native_turn.transcript
+                        ):
+                            native_slow_reply, native_slow_status = await self._try_slow_brain_qa(
+                                step_native_turn.transcript.strip(),
+                                authority=turn_authority,
+                                text_input=False,
+                                readonly=readonly_intent,
+                                native_vad_turn=None,
+                                prestreamed_audio=False,
+                                generation=_turn_write_gen(),
+                                turn_action_summaries=turn_action_summaries,
+                            )
+                        if native_slow_status in ("done", "confirm_handoff"):
+                            if (
+                                step_native_turn is not None
+                                and step_native_turn.output_ids
+                                and isinstance(self.adapter, QwenRealtimeAdapter)
+                            ):
+                                with suppress(Exception):
+                                    await self.adapter.discard_native_output(set(step_native_turn.output_ids))
+                            if native_slow_status == "done" and native_slow_reply:
+                                turn_used_slow_brain = True
+                                await answer(native_slow_reply)
+                                executed.append("slow_brain_answer")
+                                control = "done"
+                            else:
+                                if native_slow_reply:
+                                    turn_replies.append(native_slow_reply)
+                                executed.append("type->local_ax_guard_confirm")
+                                control = "asked"
                         else:
-                            tail = [] if terminal_event is not None else parser.finish()
-                            if self.replay and tail:
-                                for event in tail:
-                                    self.replay.parsed(event)
-                            if terminal_event is not None:
-                                tail.append(terminal_event)
-                            await consume(tail, final=True)
+
+                            def _expand_terminal(
+                                ev_item: StreamActionEvent,
+                                _raw: str = full_stream_text,
+                            ) -> StreamActionEvent:
+                                if (
+                                    ev_item.kind == "ready"
+                                    and ev_item.command is not None
+                                    and ev_item.command.verb in ("done", "answer")
+                                ):
+                                    expanded = extract_multiline_terminal_text(_raw, ev_item.command)
+                                    if expanded != ev_item.command.args.get("text", ""):
+                                        new_cmd = ActionCommand(
+                                            ev_item.command.verb,
+                                            {**ev_item.command.args, "text": expanded},
+                                            raw=ev_item.command.raw,
+                                        )
+                                        return StreamActionEvent(
+                                            kind=ev_item.kind,
+                                            action_id=ev_item.action_id,
+                                            verb=ev_item.verb,
+                                            delta=ev_item.delta,
+                                            command=new_cmd,
+                                            reason=ev_item.reason,
+                                        )
+                                return ev_item
+
+                            if defer_barge_in:
+                                final_events = [
+                                    _expand_terminal(e) for e in (parser.feed(full_stream_text) + parser.finish())
+                                ]
+                                if self.replay and final_events:
+                                    for event in final_events:
+                                        self.replay.parsed(event)
+                                await consume(final_events, final=True)
+                            else:
+                                tail = (
+                                    [] if terminal_event is not None else [_expand_terminal(e) for e in parser.finish()]
+                                )
+                                if self.replay and tail:
+                                    for event in tail:
+                                        self.replay.parsed(event)
+                                if terminal_event is not None:
+                                    tail.append(_expand_terminal(terminal_event))
+                                await consume(tail, final=True)
                     if blocked_reason is None and _step_frame_discarded():
                         blocked_reason = "frame_held"
                         if self.duplex is not None:
@@ -7206,6 +7840,15 @@ class QwenDirectLiveAgent:
             )
             if preserve_takeover_goal:
                 self._takeover_paused = True
+                if not text_input and isinstance(self.adapter, QwenRealtimeAdapter):
+                    paused_voice_tx = (
+                        (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                        if native_vad_turn is not None
+                        else local_transcript
+                    )
+                    paused_voice_tx = (paused_voice_tx or "").strip()
+                    if paused_voice_tx and not self.adapter._pinned_voice_transcript:
+                        self.adapter._pinned_voice_transcript = paused_voice_tx[:240]
             if voice_goal and not revoked_mid_turn:
                 self.context.queue_goal(
                     voice_goal,
@@ -7220,6 +7863,56 @@ class QwenDirectLiveAgent:
                     self.context._queue_checkpoint(generation=_turn_write_gen())
             if goal_status in ("done", "cancelled") and isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter.retire_active_goal()
+            dialogue_authorized = (
+                not self._closed
+                and not revoked_mid_turn
+                and not self._memory_revoked
+                and getattr(self.s, "_client_memory_enabled", None) is not False
+                and (audio_pcm or text_input or native_vad_turn is not None)
+                and (not self.native_vad or not self.native_vad.active or self.native_vad.active.authorized())
+                and (not self.duplex or not self.duplex.active or self.duplex.active.authorized())
+            )
+            if dialogue_authorized and (turn_replies or turn_action_summaries):
+                recorded_user = (
+                    user_note.strip()
+                    if text_input
+                    else (
+                        native_vad_turn.transcript.strip()
+                        if native_vad_turn is not None and native_vad_turn.transcript
+                        else (
+                            native_vad_turn.transcript_partial.strip()
+                            if native_vad_turn is not None and native_vad_turn.transcript_partial
+                            else (local_transcript or "").strip()
+                        )
+                    )
+                )
+                combined_reply = "\n".join(turn_replies)
+                turn_gen = _turn_write_gen()
+                self.context.queue_dialogue_turn(
+                    user_text=recorded_user,
+                    assistant_text=combined_reply,
+                    actions=turn_action_summaries,
+                    source="text" if text_input else "voice",
+                    generation=turn_gen,
+                )
+                state_end = getattr(self.s, "state", None)
+                fg_end = str(state_end.get("frontmost_app") or "") if isinstance(state_end, dict) else ""
+                self.context.queue_ltm_local_update(
+                    user_text=recorded_user,
+                    assistant_text=combined_reply,
+                    actions=turn_action_summaries,
+                    frontmost_app=fg_end,
+                    from_slow_brain=turn_used_slow_brain,
+                    generation=turn_gen,
+                )
+                self._schedule_ltm_distillation(
+                    user_text=recorded_user,
+                    assistant_text=combined_reply,
+                    actions=list(turn_action_summaries),
+                    frontmost_app=fg_end,
+                    from_slow_brain=turn_used_slow_brain,
+                    generation=turn_gen,
+                )
             completed_goal = self.context.primary_goal
             completed_title = completed_goal.text if completed_goal is not None else voice_goal
             goal_key = (
@@ -8014,7 +8707,7 @@ class QwenDirectLiveAgent:
                 rcpt = f"vfs_patch(rev={res.get('revision')})"
             return rcpt, "observe"
 
-        if cmd.verb == "done":
+        if cmd.verb in ("done", "answer"):
             return "done", "done"
 
         if cmd.verb == "ask":
