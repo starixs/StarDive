@@ -685,3 +685,166 @@ def test_round1_review_regressions_p0_p1_p2(monkeypatch):
             await ag_v.close()
 
     asyncio.run(run())
+
+
+def test_round2_review_regressions_p0_p1_p2(monkeypatch):
+    import brain_host
+    from freefall.live.qwen_duplex import QwenDuplex
+    from freefall.live.qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    # P2-1: Non-greedy clause-bounded 把/让 in is_readonly_intent never swallows the next positive clause.
+    assert is_readonly_intent("不要把那个删了，保存一下") is False
+    assert is_readonly_intent("别让微信通知弹出，帮我打开设置") is False
+    assert is_readonly_intent("不要把草稿发出去，点保存") is False
+    assert is_readonly_intent("不要把 StarDive 关掉") is True
+    assert is_readonly_intent("怎么把 StarDive 退出") is True
+
+    async def run():
+        # P0-1: Cancelling mic-off typed self-quit clears both Session._pending_self_quit_at AND
+        # _qwen_text_agent._pending_confirm so a subsequent casual "好的" NEVER quits StarDive!
+        ws = _CapturingWS()
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
+        s.owner = True
+        s.owner_proof = "d" * 64
+        await s.create(
+            {
+                "mode": "drive",
+                "modes": ["drive"],
+                "platform": "macos",
+                "capabilities": ["live", CAP_APP_QUIT],
+                "displays": [{"id": 1, "width_pt": 1280, "height_pt": 800, "scale": 1, "origin": [0, 0]}],
+            }
+        )
+        fake_text_agent, _ = _make_agent(s, responses=["done 好的"])
+        s._qwen_text_agent = fake_text_agent
+        s._qwen_text_scope = ("qwen:direct", s.mode, s.voice_session_id, s.memory)
+        monkeypatch.setattr(s, "_resolve_qwen_text_spec", lambda _p=None: "qwen:direct")
+        try:
+            await fake_text_agent.run_text_once("退出 StarDive")
+            assert s._pending_self_quit_at is not None
+            assert fake_text_agent._pending_confirm is not None
+
+            # User explicitly cancels via typed input -> clears both Session and _qwen_text_agent.
+            ws.sent.clear()
+            await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "不退了"}}))
+            assert s._pending_self_quit_at is None
+            assert fake_text_agent._pending_confirm is None
+            assert any(e["type"] == "say" and "已取消" in e["data"]["text"] for e in ws.sent)
+
+            # Even if _pending_self_quit_at is cleared independently, _pending_confirm getter drops zombie quit_self.
+            await fake_text_agent._request_self_quit_confirmation(text_input=True)
+            assert fake_text_agent._pending_confirm is not None
+            s._pending_self_quit_at = None
+            assert fake_text_agent._pending_confirm is None
+
+            # Next casual "好的" MUST NOT emit app.quit.
+            ws.sent.clear()
+            await fake_text_agent.run_text_once("好的")
+            assert not any(e["type"] == "app.quit" for e in ws.sent)
+        finally:
+            await fake_text_agent.close()
+            s._qwen_text_agent = None
+
+        # P2-2 + Nit-2: Session.heard() cleans noise tags, honors stop, enforces stale PTT & strict voice confirm;
+        # active _pending_confirms + QwenDirectLiveAgent syncs self-quit onto live agent.
+        live_agent, _ = _make_agent(s, responses=["done ok"])
+        s.live = live_agent
+        try:
+            ws.sent.clear()
+            await s.heard("[BLANK_AUDIO]")
+            assert any(e["type"] == "error" and e["data"]["code"] == "audio" for e in ws.sent)
+            assert live_agent._queue.empty()
+
+            # Nit-2: classic _pending_confirms + live QwenDirectLiveAgent -> typed "退出 StarDive" syncs live!
+            pay_fut = asyncio.get_running_loop().create_future()
+            s.pending["c_pay2"] = pay_fut
+            s._pending_confirms["c_pay2"] = "点击「支付」"
+            ws.sent.clear()
+            await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "退出 StarDive"}}))
+            assert pay_fut.done() and pay_fut.result() is False
+            assert live_agent._pending_confirm is not None
+            assert live_agent._pending_confirm.cmd.verb == "quit_self"
+
+            # Stale speech-fallback clip recorded BEFORE prompt is ignored.
+            s._last_talk_started_mono = live_agent._pending_confirm.created_at - 2.0
+            await s.heard("确定")
+            assert live_agent._queue.empty()
+            assert live_agent._pending_confirm is not None
+
+            # Fresh speech-fallback with casual "好的" uses strict voice confirm (never quits!).
+            s._last_talk_started_mono = time.monotonic()
+            await s.heard("好的")
+            assert not live_agent._queue.empty()
+            kind, payload = live_agent._queue.get_nowait()
+            assert kind == "text" and payload[3] is True  # spoken_fallback=True
+            live_agent._cancel_event.clear()
+            ws.sent.clear()
+            await live_agent._run_utterance(
+                None,
+                payload[0],
+                text_input=True,
+                spoken_fallback=True,
+                utterance_started_at=payload[4],
+            )
+            assert not any(e["type"] == "app.quit" for e in ws.sent)
+
+            # Fresh speech-fallback with explicit "确定" DOES quit silently.
+            await live_agent._request_self_quit_confirmation(text_input=False)
+            s._last_talk_started_mono = time.monotonic()
+            await s.heard("确定")
+            kind, payload = live_agent._queue.get_nowait()
+            live_agent._cancel_event.clear()
+            ws.sent.clear()
+            await live_agent._run_utterance(
+                None,
+                payload[0],
+                text_input=True,
+                spoken_fallback=True,
+                utterance_started_at=payload[4],
+            )
+            assert [e["data"] for e in ws.sent if e["type"] == "app.quit"] == [{"reason": APP_QUIT_REASON_USER}]
+        finally:
+            await live_agent.close()
+            s.live = None
+            await s.close()
+
+        # P1-1: Production voice engines (QwenNativeVAD & QwenDuplex) allow audio-only quit_self confirm
+        # while frames_held="password" (uploading zero frames) while still enforcing scope_changed & non-confirm blocks!
+        good_frame = Frame(_jpeg_bytes(), 320, 200, 1.0, meta={"display": 1, "meta_received": True})
+        s_held = _FakeSession(frame=good_frame, frames_held="password")
+        ag_h, _ = _make_agent(s_held, responses=["confirm_allow"])
+        try:
+            await ag_h._request_self_quit_confirmation(text_input=False)
+            auth = ag_h._capture_authority()
+            assert auth[2] is True  # held_at_start=True
+            # Native VAD / Duplex authority check allows audio-only self-quit confirmation while frame_held.
+            assert ag_h._authority_block_reason(auth) is None
+            # Turn-level action dispatch check STILL enforces frame_held!
+            assert ag_h._turn_block_reason(auth) == "frame_held"
+
+            # QwenNativeVadDuplex._can_upload_turn allows audio (frame=None) and strictly forbids video (frame=good_frame).
+            nvad = QwenNativeVadDuplex(ag_h, object(), None)
+            turn = NativeVoiceTurn(authority=auth, key=(1, "u1"), onset_ts=time.monotonic(), barge_in=False, seq=1)
+            turn.audio_only_confirm = True
+            turn.permit = type("_P", (), {"can_dispatch_action": lambda self, *_a, **_k: True})()
+            assert nvad._can_upload_turn(turn) is True
+            assert nvad._can_upload_turn(turn, frame=good_frame) is False
+
+            # QwenDuplex.allowed permits audio and preview() uploads zero frames while quit_self pending.
+            ag_h.adapter._ws = None
+            dup = QwenDuplex(ag_h, object(), None, None)
+            dup.authority = auth
+            dup.wire_epoch = 1
+            assert dup.allowed(1, 1) is True
+
+            # Scope change is NEVER bypassed even during pending quit_self!
+            s_held.mode = "guide"
+            assert ag_h._authority_block_reason(auth) == "scope_changed"
+            assert nvad._can_upload_turn(turn) is False
+            assert dup.allowed(1, 1) is False
+        finally:
+            await ag_h.close()
+
+    asyncio.run(run())

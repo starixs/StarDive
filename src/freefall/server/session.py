@@ -1597,9 +1597,19 @@ class Session:
         if ts is None:
             return None
         if (time.monotonic() - ts) > 120.0:
-            self._pending_self_quit_at = None
+            self._clear_pending_self_quit()
             return None
         return ts
+
+    def _clear_pending_self_quit(self) -> None:
+        self._pending_self_quit_at = None
+        for agent in (self.live, getattr(self, "_qwen_text_agent", None)):
+            if agent is None:
+                continue
+            pending = getattr(agent, "_pending_confirm_state", None)
+            if pending is not None and pending.cmd.verb == "quit_self":
+                agent._pending_confirm_state = None
+                agent._checkpoint_paused = False
 
     async def _cancel_active_work_for_self_quit(self) -> None:
         for confirm_id in list(self._pending_confirms):
@@ -1625,7 +1635,7 @@ class Session:
             if utterance_started_at is not None and utterance_started_at < pending_at:
                 # Stale push-to-talk clip recorded before the quit prompt was shown.
                 return True
-            self._pending_self_quit_at = None
+            self._clear_pending_self_quit()
             if text_input:
                 decision = spoken_decision.decide_confirmation(cleaned, summary)
             elif spoken_decision.declined(cleaned):
@@ -1645,7 +1655,15 @@ class Session:
         if is_self_quit_intent(cleaned):
             if can_quit_self(self):
                 await self._cancel_active_work_for_self_quit()
-                self._pending_self_quit_at = time.monotonic()
+                now = time.monotonic()
+                self._pending_self_quit_at = now
+                if self.live is not None:
+                    cancel_fn = getattr(self.live, "cancel_tools", None)
+                    if callable(cancel_fn):
+                        cancel_fn()
+                    restore_fn = getattr(self.live, "restore_pending_self_quit", None)
+                    if callable(restore_fn):
+                        restore_fn(now)
                 await self.emit("say", text="确定要退出 StarDive 吗？", kind="question")
             else:
                 await self.emit("say", text="当前会话不支持自动退出 StarDive，请手动退出。")
@@ -1658,8 +1676,25 @@ class Session:
         tags dropped, a stop word stops, anything else is the user's task)."""
         from ..live.qwen_direct import QwenDirectLiveAgent
 
-        if isinstance(self.live, QwenDirectLiveAgent) and self.live.submit_text(text, pointer=self.request_pointer):
-            return
+        if isinstance(self.live, QwenDirectLiveAgent):
+            cleaned = clean_transcript(text)
+            if not cleaned:
+                await self.emit("error", code="audio", message="No speech heard")
+                return
+            if is_stop(cleaned):
+                await self.stop()
+                return
+            pending = self.live._pending_confirm
+            started_at = self._last_talk_started_mono
+            if pending is not None and started_at is not None and started_at < pending.created_at:
+                return
+            if self.live.submit_text(
+                cleaned,
+                pointer=self.request_pointer,
+                spoken_fallback=True,
+                utterance_started_at=started_at,
+            ):
+                return
         await self.listen(
             b"",
             transcript=text,
@@ -3077,7 +3112,7 @@ class Session:
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             await self._close_qwen_text_agent()
         if self._qwen_text_agent is None or self._qwen_text_agent._pending_confirm is None:
-            self._pending_self_quit_at = None
+            self._clear_pending_self_quit()
         if self._qwen_text_agent is None and self._live_writes:
             await self._drain_retiring_writes()
         if self._closed:
@@ -3229,7 +3264,7 @@ class Session:
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
         # Take the request's point before waiting or checking for a busy session.
-        self._pending_self_quit_at = None
+        self._clear_pending_self_quit()
         pointer, self._start_pointer = self._start_pointer, None
         await self.wait_finishing_job()
         self.idle()
@@ -4481,7 +4516,7 @@ class Session:
                     if callable(restore_fn):
                         restore_fn(pending_quit_at)
                     else:
-                        self._pending_self_quit_at = None
+                        self._clear_pending_self_quit()
         if discard_agent is not None:
             with suppress(Exception):
                 await discard_agent.close()
@@ -4853,7 +4888,7 @@ class Session:
     async def stop(self, notify=True, *, nack_id=None):
         async with self._stop_lock:
             self.background_target = None
-            self._pending_self_quit_at = None
+            self._clear_pending_self_quit()
             _log.info(
                 "session_stop session_id=%s task_id=%s mode=%s notify=%s nack=%s",
                 self.id,
@@ -5002,7 +5037,7 @@ class Session:
 
     async def close(self):
         self._closed = True
-        self._pending_self_quit_at = None
+        self._clear_pending_self_quit()
         _log.info(
             "session_close session_id=%s task_id=%s mode=%s pending=%d",
             self.id,

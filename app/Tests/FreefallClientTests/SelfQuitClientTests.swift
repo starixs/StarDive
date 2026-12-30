@@ -114,7 +114,7 @@ struct SelfQuitClientTests {
         for _ in 0..<20 { await Task.yield() }
         #expect(fired == 0)
 
-        // 7. Duplicate app.quit frames deliver at most once
+        // 7. Back-to-back duplicate app.quit frames coalesce to one delivery, and a later quit can still fire
         let dup = makeVerifiedOwnerSession(allowsAppQuit: true)
         defer { dup.close() }
         var dupCount = 0
@@ -125,5 +125,11 @@ struct SelfQuitClientTests {
         while dupCount == 0 && ContinuousClock.now < deadline { await Task.yield() }
         for _ in 0..<20 { await Task.yield() }
         #expect(dupCount == 1)
+
+        // After the first delivery finishes (e.g., user dismissed a recording alert), a fresh app.quit works.
+        dup.handle(Envelope(type: EventType.appQuit, ts: 2.0, data: ["reason": "user_request"]))
+        let deadline2 = ContinuousClock.now + .seconds(2)
+        while dupCount < 2 && ContinuousClock.now < deadline2 { await Task.yield() }
+        #expect(dupCount == 2)
     }
 }

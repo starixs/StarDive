@@ -1811,6 +1811,7 @@ class QwenDirectLiveAgent:
         self._pending_ask_options: list[str] = []
         self._voice_question = ""
         self._pending_confirm_state: _PendingConfirm | None = None
+        self._active_self_quit_confirm_authority: _TurnAuthority | None = None
         self._roi_reobserved_target: tuple[int, int] | None = None
         self._checkpoint_paused: bool = False
         self._takeover_paused: bool = False
@@ -2287,6 +2288,14 @@ class QwenDirectLiveAgent:
             if hasattr(self.s, "_pending_self_quit_at"):
                 self.s._pending_self_quit_at = None
             return None
+        if (
+            pending is not None
+            and pending.cmd.verb == "quit_self"
+            and hasattr(self.s, "_pending_self_quit_at")
+            and self.s._pending_self_quit_at is None
+        ):
+            self._pending_confirm_state = None
+            return None
         return pending
 
     @_pending_confirm.setter
@@ -2300,12 +2309,18 @@ class QwenDirectLiveAgent:
             if hasattr(self.s, "_pending_self_quit_at"):
                 self.s._pending_self_quit_at = None
 
+    def _is_self_quit_confirm_pending(self) -> bool:
+        pending = self._pending_confirm
+        return pending is not None and pending.cmd.verb == "quit_self"
+
     def restore_pending_self_quit(self, created_at: float) -> None:
         """Restore an unexpired Session-anchored self-quit confirmation across voice/text switches."""
         if (time.monotonic() - float(created_at)) > _SELF_QUIT_CONFIRM_TTL_S:
             if hasattr(self.s, "_pending_self_quit_at"):
                 self.s._pending_self_quit_at = None
             return
+        if hasattr(self.s, "_pending_self_quit_at"):
+            self.s._pending_self_quit_at = float(created_at)
         self._pending_confirm_state = _PendingConfirm(
             token=_SELF_QUIT_CONFIRM_TOKEN,
             summary=_SELF_QUIT_CONFIRM_SUMMARY,
@@ -4374,8 +4389,10 @@ class QwenDirectLiveAgent:
         text: str,
         *,
         pointer: tuple[int, int] | None = None,
+        spoken_fallback: bool = False,
+        utterance_started_at: float | None = None,
     ) -> bool:
-        """Queue a typed user instruction on this live agent, superseding any active turn."""
+        """Queue a typed user instruction (or on-device speech fallback) on this live agent, superseding any active turn."""
         cleaned = text.strip()
         if not cleaned or self._closed or self._retiring or self.worker_failed:
             return False
@@ -4393,7 +4410,7 @@ class QwenDirectLiveAgent:
         self._cancel_event.set()
         if self._active_turn is not None and not self._active_turn.done():
             self._active_turn.cancel()
-        self._queue.put_nowait(("text", (cleaned, cursor, authority)))
+        self._queue.put_nowait(("text", (cleaned, cursor, authority, spoken_fallback, utterance_started_at)))
         return True
 
     def _current_ax_focus(self) -> dict[str, Any] | None:
@@ -4651,7 +4668,7 @@ class QwenDirectLiveAgent:
                     break
                 continue
             if kind == "text":
-                text_cmd, cursor, authority = payload
+                text_cmd, cursor, authority, spoken_fallback, utterance_started_at = payload
                 if self._active_turn is not None and not self._active_turn.done():
                     self._cancel_event.set()
                     self._active_turn.cancel()
@@ -4667,6 +4684,8 @@ class QwenDirectLiveAgent:
                         speech_cursor=cursor,
                         authority=authority,
                         text_input=True,
+                        spoken_fallback=spoken_fallback,
+                        utterance_started_at=utterance_started_at,
                     )
                 )
                 self.turn = self._active_turn
@@ -4731,7 +4750,9 @@ class QwenDirectLiveAgent:
             self.s.guard_tripped() or self.s.frames_held is not None,
         )
 
-    def _authority_block_reason(self, authority: _TurnAuthority) -> str | None:
+    def _authority_block_reason(
+        self, authority: _TurnAuthority, *, allow_self_quit_frame_held: bool = True
+    ) -> str | None:
         scope, start_gen, held_at_start = authority
         if self._closed or self.s.stopping:
             return "cancelled"
@@ -4743,6 +4764,14 @@ class QwenDirectLiveAgent:
             or self.s.frames_held is not None
             or self.s._frame_generation != start_gen
         ):
+            if allow_self_quit_frame_held and (
+                self._is_self_quit_confirm_pending()
+                or (
+                    self._active_self_quit_confirm_authority is not None
+                    and authority == self._active_self_quit_confirm_authority
+                )
+            ):
+                return None
             return "frame_held"
         return None
 
@@ -4753,7 +4782,7 @@ class QwenDirectLiveAgent:
             return "cancelled"
         if self._cancel_event.is_set():
             return "cancelled"
-        return self._authority_block_reason(authority)
+        return self._authority_block_reason(authority, allow_self_quit_frame_held=False)
 
     async def _reject_blocked(self, reason: str, *, clear_ink: bool = False, text_input: bool = False) -> None:
         self.stats["last_error"] = reason
@@ -5017,6 +5046,7 @@ class QwenDirectLiveAgent:
         authority: _TurnAuthority | None = None,
         local_transcript: str = "",
         text_input: bool = False,
+        spoken_fallback: bool = False,
         skip_fast_lane: bool = False,
         utterance_started_at: float | None = None,
         native_vad_turn: NativeVoiceTurn | None = None,
@@ -5078,7 +5108,10 @@ class QwenDirectLiveAgent:
                 await self.s.label("Listening")
             self._busy = False
             return
+        confirm_text_input = text_input and not spoken_fallback
         if audio_pcm or text_input:
+            if pending_confirm_for_turn is not None and pending_confirm_for_turn.cmd.verb == "quit_self" and audio_pcm:
+                self._active_self_quit_confirm_authority = turn_authority
             self._pending_confirm = None
             self._opened = None
             self._opened_windows_wire = None
@@ -5087,7 +5120,9 @@ class QwenDirectLiveAgent:
                 pending_confirm_for_turn is not None
                 and (
                     not reply_candidate
-                    or _is_confirm_approve_phrase(reply_candidate, pending_confirm_for_turn, text_input=text_input)
+                    or _is_confirm_approve_phrase(
+                        reply_candidate, pending_confirm_for_turn, text_input=confirm_text_input
+                    )
                 )
             )
             if not is_confirm_cont:
@@ -5364,7 +5399,7 @@ class QwenDirectLiveAgent:
             and pending_confirm_for_turn.cmd.verb == "quit_self"
             and not declining
             and bool(confirm_reply)
-            and _is_confirm_approve_phrase(confirm_reply, pending_confirm_for_turn, text_input=text_input)
+            and _is_confirm_approve_phrase(confirm_reply, pending_confirm_for_turn, text_input=confirm_text_input)
         )
         self_quit_emitted = False
         if declining or approving_self_quit_direct:
@@ -5592,7 +5627,7 @@ class QwenDirectLiveAgent:
                     # let the live response stream drive confirm_allow / confirm_deny directly.
                     pure_audio_confirm_turn = True
                 elif confirm_reply and _is_confirm_approve_phrase(
-                    confirm_reply, pending_confirm_for_turn, text_input=text_input
+                    confirm_reply, pending_confirm_for_turn, text_input=confirm_text_input
                 ):
                     if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
                         await self.duplex.clear_active_audio()
@@ -6942,6 +6977,7 @@ class QwenDirectLiveAgent:
                             was_audio_only_confirm = audio_only_confirm_step and pending_confirm_for_turn is not None
                             if index == 0 and pending_confirm_for_turn is not None:
                                 pending_confirm_for_turn = None
+                                self._active_self_quit_confirm_authority = None
                                 # Only the first model command disambiguates a new audio request from approval.
                                 self._reset_replay_state()
                             if synthetic_confirm_frame and cmd.verb not in (
@@ -8961,6 +8997,7 @@ class QwenDirectLiveAgent:
                 if self._cancel_event.is_set() and self._streaming_ink_active:
                     await self.s.emit("ink.draw", shape="clear", params={})
             finally:
+                self._active_self_quit_confirm_authority = None
                 self._busy = False
                 self._ink_payload = ""
                 self._ink_preview = None
