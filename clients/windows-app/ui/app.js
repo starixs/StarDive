@@ -2313,6 +2313,8 @@ function settings(){
   const RELEASE_VER_RE=/^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})(?:\.(0|[1-9]\d{0,5}))?$/;
   const ALLOWED_UPDATE_URLS=new Set([
     "https://github.com/starixs/StarDive/releases",
+    "https://stardive.ai/download/",
+    "https://stardive.cc/download/",
     "https://www.starixs.com/news/stardive",
     "https://www.starixs.com/downloads/stardive",
   ]);

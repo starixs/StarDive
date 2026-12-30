@@ -2,7 +2,7 @@
 
 从 `main` 自行构建的 Tauri 桌面版纯走「自有密钥 / 本地模型 / 自定义」路线，不包含锐识账号登录入口，支持本机或远程 Ollama、自定义 OpenAI 兼容服务（任意 Base URL + 可选 API Key）以及火山方舟、DeepSeek、千问、OpenAI、Anthropic、Gemini、OpenRouter 的自有 API Key 与可选自定义 Base URL。官方安装包则仅使用锐识账号和积分。[构建与验证](#本地构建与验证) · [使用步骤](#使用)
 
-在[官方下载页](https://www.starixs.com/downloads/stardive)查看 EXE 版本。[旧版 0.0.6](../../windows-ui/README.md) 不支持锐识账号。MSI 用户请看[命令行版说明](../windows/README.md)。
+在[官方下载页](https://stardive.cc/download/)查看 EXE 版本。[旧版 0.0.6](../../windows-ui/README.md) 不支持锐识账号。MSI 用户请看[命令行版说明](../windows/README.md)。
 
 双击便携目录中的 `StarDiveDesktop.exe`，保留同目录的 `bin`、`brain`、Python 文件与配置。系统需要 Windows x64 和 WebView2。程序启动后显示设置和小岛。关闭设置会保留托盘，选择「退出 StarDive」才能关闭程序。「打开指令框」位于「通用与快捷键 → 快捷键」，「任务记录」位于「关于」（自编译版为「高级与关于」）。
 
