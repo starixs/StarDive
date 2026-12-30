@@ -688,7 +688,9 @@ class QwenDuplex:
             # Drop their remote conversation items before reuse even across back-to-back retires.
             if self.wire_epoch == epoch + 1 and getattr(self, "_pending_preview_retire", False):
                 self._pending_preview_retire = False
-                keep_goal = preserve_goal and not self.agent._memory_revoked and not getattr(self.agent, "_closed", False)
+                keep_goal = (
+                    preserve_goal and not self.agent._memory_revoked and not getattr(self.agent, "_closed", False)
+                )
                 if getattr(self.agent.adapter, "_ws", None) is not None:
                     await self.agent.adapter.retire_socket(abort=True, preserve_goal=keep_goal)
 
