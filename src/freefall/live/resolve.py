@@ -49,41 +49,87 @@ ROLE_WORDS: dict[str, set[str]] = {
     "tab": {"AXTab", "AXRadioButton"},
     "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
     # Chinese role words for zero-latency local AX resolution
+    # (simplified and traditional forms)
     "输入框": TEXT_ROLES,
+    "輸入框": TEXT_ROLES,
     "文本框": TEXT_ROLES,
+    "文字框": TEXT_ROLES,
+    "文字方塊": TEXT_ROLES,
+    "文字輸入框": TEXT_ROLES,
     "输入栏": TEXT_ROLES,
+    "輸入欄": TEXT_ROLES,
     "编辑框": TEXT_ROLES,
+    "編輯框": TEXT_ROLES,
     "下拉框": {"AXComboBox", "AXPopUpButton"},
+    "下拉選單": {"AXComboBox", "AXPopUpButton"},
+    "下拉式選單": {"AXComboBox", "AXPopUpButton"},
     "按钮": BUTTON_ROLES,
+    "按鈕": BUTTON_ROLES,
     "按键": BUTTON_ROLES,
+    "按鍵": BUTTON_ROLES,
     "链接": {"AXLink"},
+    "連結": {"AXLink"},
     "复选框": {"AXCheckBox"},
+    "複選框": {"AXCheckBox"},
+    "核取方塊": {"AXCheckBox"},
     "勾选框": {"AXCheckBox"},
+    "勾選框": {"AXCheckBox"},
     "单选框": {"AXRadioButton"},
+    "單選框": {"AXRadioButton"},
+    "選取按鈕": {"AXRadioButton"},
     "标签页": {"AXTab", "AXRadioButton"},
+    "標籤頁": {"AXTab", "AXRadioButton"},
     "标签": {"AXTab", "AXRadioButton"},
+    "標籤": {"AXTab", "AXRadioButton"},
     "菜单项": {"AXMenuItem"},
+    "選單項": {"AXMenuItem"},
+    "選單項目": {"AXMenuItem"},
     "菜单": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
+    "選單": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
+    "功能表": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
 }
 # Chinese suffix-only role words that split off a preceding label ("搜索框" -> "搜索" + TEXT_ROLES).
 _ZH_ROLE_SUFFIXES: tuple[tuple[str, set[str]], ...] = (
+    ("文字輸入框", TEXT_ROLES),
+    ("下拉式選單", {"AXComboBox", "AXPopUpButton"}),
     ("输入框", TEXT_ROLES),
+    ("輸入框", TEXT_ROLES),
     ("文本框", TEXT_ROLES),
+    ("文字方塊", TEXT_ROLES),
+    ("文字框", TEXT_ROLES),
     ("输入栏", TEXT_ROLES),
+    ("輸入欄", TEXT_ROLES),
     ("编辑框", TEXT_ROLES),
+    ("編輯框", TEXT_ROLES),
     ("下拉框", {"AXComboBox", "AXPopUpButton"}),
+    ("下拉選單", {"AXComboBox", "AXPopUpButton"}),
     ("复选框", {"AXCheckBox"}),
+    ("複選框", {"AXCheckBox"}),
+    ("核取方塊", {"AXCheckBox"}),
     ("勾选框", {"AXCheckBox"}),
+    ("勾選框", {"AXCheckBox"}),
     ("单选框", {"AXRadioButton"}),
+    ("單選框", {"AXRadioButton"}),
+    ("選取按鈕", {"AXRadioButton"}),
     ("标签页", {"AXTab", "AXRadioButton"}),
+    ("標籤頁", {"AXTab", "AXRadioButton"}),
     ("菜单项", {"AXMenuItem"}),
+    ("選單項目", {"AXMenuItem"}),
+    ("選單項", {"AXMenuItem"}),
     ("按钮", BUTTON_ROLES),
+    ("按鈕", BUTTON_ROLES),
     ("按键", BUTTON_ROLES),
+    ("按鍵", BUTTON_ROLES),
     ("链接", {"AXLink"}),
+    ("連結", {"AXLink"}),
     ("标签", {"AXTab", "AXRadioButton"}),
+    ("標籤", {"AXTab", "AXRadioButton"}),
     ("菜单", {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"}),
+    ("選單", {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"}),
+    ("功能表", {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"}),
     ("框", TEXT_ROLES),
     ("栏", TEXT_ROLES),
+    ("欄", TEXT_ROLES),
 )
 ORDINALS = {
     "first": 1,
@@ -198,9 +244,10 @@ def _fold_ordinal_tokens(toks: list[str]) -> list[str]:
 # Spoken ordinals are not limited to one to ten: "第十二个" is twelve and
 # "第20个" is twenty, not the tenth and second controls. Read the whole
 # numeral after 第 so a longer number can never be mistaken for a shorter one.
-_ZH_NUMERAL_CHARS = "零〇一二两三四五六七八九十百千"
+_ZH_NUMERAL_CHARS = "零〇一二两兩三四五六七八九十百千"
 _ZH_ORDINAL_RE = re.compile(
-    rf"((?:倒数)?第(?:[0-9]+|[{_ZH_NUMERAL_CHARS}]+)|首个|头一个|最后一个|最后)(?:个|条|项|行)?"
+    rf"((?:倒数|倒數)?第(?:[0-9]+|[{_ZH_NUMERAL_CHARS}]+)|首个|首個|头一个|頭一個|最后一个|最後一個|最后|最後)"
+    r"(?:个|個|条|條|项|項|行)?"
 )
 _ZH_DIGITS = {
     "零": 0,
@@ -208,6 +255,7 @@ _ZH_DIGITS = {
     "一": 1,
     "二": 2,
     "两": 2,
+    "兩": 2,
     "三": 3,
     "四": 4,
     "五": 5,
@@ -264,11 +312,11 @@ def _zh_number(text: str) -> int | None:
 
 
 def _zh_ordinal_value(phrase: str) -> int | None:
-    if phrase in ("最后", "最后一个"):
+    if phrase in ("最后", "最後", "最后一个", "最後一個"):
         return -1
-    if phrase in ("首个", "头一个"):
+    if phrase in ("首个", "首個", "头一个", "頭一個"):
         return 1
-    countdown = phrase.startswith("倒数第")
+    countdown = phrase.startswith(("倒数第", "倒數第"))
     if countdown:
         phrase = phrase[2:]  # count backwards from the end: 倒数第二 -> -2
     elif not phrase.startswith("第"):
@@ -280,7 +328,11 @@ def _zh_ordinal_value(phrase: str) -> int | None:
     return -number if countdown else number
 
 
-_ZH_STOP_PREFIX = re.compile(r"^(?:请|帮我|麻烦)?(?:点击|点一下|按一下|按下|点|按|打开|选择|选中)?(?:这个|那个)?")
+_ZH_STOP_PREFIX = re.compile(
+    r"^(?:请你帮我|請你幫我|请帮我|請幫我|麻烦你|麻煩你|请你|請你|帮我|幫我|你帮我|你幫我|请|請|麻烦|麻煩)?"
+    r"(?:点一下|點一下|点开|點開|单击|單擊|点击|點擊|按一下|按下|打开|打開|选择|選擇|选中|選中|点|點|按)?"
+    r"(?:这个|這個|那个|那個|这|這|那)?"
+)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 NAME_MARKERS = ("named", "called", "labeled")
 NAME_MARKER = re.compile(r"\b(?:" + "|".join(NAME_MARKERS) + r")\s+", re.I)
@@ -326,40 +378,65 @@ BUTTON_PREFIXES = frozenset(
 _ZH_BUTTON_PREFIXES = tuple(
     sorted(
         {
-            # polite lead-ins, click verbs and demonstratives
+            # polite lead-ins, click verbs and demonstratives (simplified + traditional)
             "请帮我",
+            "請幫我",
             "请你帮我",
+            "請你幫我",
             "麻烦你",
+            "麻煩你",
             "麻烦",
+            "麻煩",
             "请你",
+            "請你",
             "帮我",
+            "幫我",
             "你帮我",
+            "你幫我",
             "请",
+            "請",
             "点一下",
+            "點一下",
             "点开",
+            "點開",
             "单击",
+            "單擊",
             "点击",
+            "點擊",
             "按一下",
             "按下",
             "点",
+            "點",
             "按",
             "一下",
             "那个",
+            "那個",
             "这个",
+            "這個",
             "那",
             "这",
+            "這",
             # colours
             "深青色",
+            "深藍色",
             "深蓝色",
+            "深綠色",
             "深绿色",
             "浅蓝色",
+            "淺藍色",
             "浅绿色",
+            "淺綠色",
             "浅灰色",
+            "淺灰色",
             "深灰色",
             "红色",
+            "紅色",
             "蓝色",
+            "藍色",
             "绿色",
+            "綠色",
             "黄色",
+            "黃色",
             "橙色",
             "紫色",
             "粉色",
@@ -368,9 +445,13 @@ _ZH_BUTTON_PREFIXES = tuple(
             "灰色",
             "青色",
             "红",
+            "紅",
             "蓝",
+            "藍",
             "绿",
+            "綠",
             "黄",
+            "黃",
             "橙",
             "紫",
             "粉",
@@ -384,11 +465,15 @@ _ZH_BUTTON_PREFIXES = tuple(
             "左下角",
             "右下角",
             "最左边",
+            "最左邊",
             "最右边",
+            "最右邊",
             "最上面",
             "最下面",
             "最左侧",
+            "最左側",
             "最右侧",
+            "最右側",
             "最上方",
             "最下方",
             "左上",
@@ -400,26 +485,40 @@ _ZH_BUTTON_PREFIXES = tuple(
             "最上",
             "最下",
             "左边",
+            "左邊",
             "右边",
+            "右邊",
             "上边",
+            "上邊",
             "下边",
+            "下邊",
             "左面",
             "右面",
             "上面",
             "下面",
             "左侧",
+            "左側",
             "右侧",
+            "右側",
             "上侧",
+            "上側",
             "下侧",
+            "下側",
             "中间",
             "中央",
             "顶部",
+            "頂部",
             "底部",
             "顶栏",
+            "頂欄",
             "底栏",
+            "底欄",
             "侧边栏",
+            "側邊欄",
             "工具栏",
+            "工具欄",
             "菜单栏",
+            "選單欄",
         },
         key=lambda word: (-len(word), word),
     )
@@ -450,25 +549,38 @@ _ZH_SPATIAL_DIRECTIONS: dict[str, str] = {
     "下边": "bottom",
     "下侧": "bottom",
     "最左边": "left",
+    "最左邊": "left",
     "最左侧": "left",
+    "最左側": "left",
     "最左": "left",
     "左边": "left",
+    "左邊": "left",
     "左面": "left",
     "左侧": "left",
+    "左側": "left",
     "最右边": "right",
+    "最右邊": "right",
     "最右侧": "right",
+    "最右側": "right",
     "最右": "right",
     "右边": "right",
+    "右邊": "right",
     "右面": "right",
     "右侧": "right",
+    "右側": "right",
+    "頂部": "top",
+    "上邊": "top",
+    "上側": "top",
+    "下邊": "bottom",
+    "下側": "bottom",
 }
 _ZH_SPATIAL_WORDS = "|".join(re.escape(w) for w in sorted(_ZH_SPATIAL_DIRECTIONS, key=len, reverse=True))
 _ZH_SPATIAL_RE = re.compile(
-    r"^(?:(?:请你帮我|请帮我|麻烦你|麻烦|请你|帮我|你帮我|请))?"
-    r"(?:(?:点一下|点开|单击|点击|按一下|按下|打开|选择|选中|点|按))?"
-    r"(?:一下)?(?:那个|这个|这|那)?"
+    r"^(?:(?:请你帮我|請你幫我|请帮我|請幫我|麻烦你|麻煩你|请你|請你|帮我|幫我|你帮我|你幫我|请|請|麻烦|麻煩))?"
+    r"(?:(?:点一下|點一下|点开|點開|单击|單擊|点击|點擊|按一下|按下|打开|打開|选择|選擇|选中|選中|点|點|按))?"
+    r"(?:一下)?(?:那个|這個|那个|那個|这|這|那)?"
     r"(" + _ZH_SPATIAL_WORDS + r")"
-    r"(?:那个|这个)?的?(.+)$"
+    r"(?:那个|那個)?的?(.+)$"
 )
 
 INTERACTIVE = (
@@ -521,7 +633,22 @@ def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, l
                     rest = rest[: -len(suffix)]
                     break
             rest = rest.strip("的")
-            if rest and rest not in {"个", "条", "项", "行", "按钮", "页面", "窗口", "列表"}:
+            if rest and rest not in {
+                "个",
+                "個",
+                "条",
+                "條",
+                "项",
+                "項",
+                "行",
+                "按钮",
+                "按鈕",
+                "页面",
+                "頁面",
+                "窗口",
+                "視窗",
+                "列表",
+            }:
                 content.append(rest)
             continue
         if t not in STOP and _ordinal_value(t) is None:
@@ -744,7 +871,8 @@ def _direct_ax(
         return result
     text = " ".join(target.casefold().split()).rstrip(".!?。！？")
     named = re.fullmatch(
-        r"(.+) button|(?:the )?button (?:named|called|labeled) (.+)|(?:(?:点击|点一下|按一下|点|按))?(.+?)(?:的)?按钮",
+        r"(.+) button|(?:the )?button (?:named|called|labeled) (.+)|"
+        r"(?:(?:点击|点一下|按一下|点|按|點擊|點一下|點開|單擊|按下|點|按))?(.+?)(?:的)?(?:按钮|按鈕)",
         text,
     )
     if not named:
@@ -792,7 +920,7 @@ def _supports_button(requested: str, name: str, identifier: str) -> bool:
         name,
         maxsplit=1,
     )[0]
-    label = " ".join(label.split()).removesuffix(" button").removesuffix("按钮").rstrip(" .…")
+    label = " ".join(label.split()).removesuffix(" button").removesuffix("按钮").removesuffix("按鈕").rstrip(" .…")
     icon, _, rest = label.partition(" ")
     if rest and not any(ch.isalnum() for ch in icon):
         label = rest
