@@ -309,11 +309,9 @@
         "tests": ["app/Tests/FreefallAppTests/StepFailureFeedbackTests.swift"]
       },
       "windows": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js", "clients/windows-app/ui/island.js"],
-        "tests": ["tests/test_windows_parity_frontend_ux.py"],
-        "reason": "PR #884 retired failed_step in island.js, but session_host.rs and app.js still surface all BrainEvent::Error as Corner Answer problem cards, retain friendly_problem_with_code/classifyProblem substring matching, and omit failed steps from task-history.json.",
-        "tracking": "phase2-fix-windows-ux-884"
+        "tests": ["clients/windows-app/tests/answer.cjs", "clients/windows-app/tests/compose.cjs", "tests/test_windows_parity_frontend_ux.py"]
       }
     },
     {
@@ -343,11 +341,9 @@
         "tests": ["app/Tests/FreefallAppTests/IslandDragRepositionTests.swift", "app/Tests/FreefallClientTests/Phase2PrimitivesAndSafetyTests.swift"]
       },
       "windows": {
-        "status": "pending",
-        "code": ["clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/ui/island.js"],
-        "tests": ["clients/windows-app/tests/answer.cjs", "tests/test_windows_parity_frontend_ux.py"],
-        "reason": "Windows island drag stores raw top-left pixels keyed by work-area geometry rather than centerX+topInset by stable display ID, lacks live clamp/8pt snap-back, and leaves drag enabled during typing.",
-        "tracking": "phase2-align-island-drag-419"
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/src-tauri/src/island.rs", "clients/windows-app/ui/island.js"],
+        "tests": ["clients/windows-app/tests/answer.cjs", "tests/test_windows_parity_frontend_ux.py"]
       }
     },
     {
