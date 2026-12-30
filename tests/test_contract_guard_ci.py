@@ -381,6 +381,222 @@ def test_contracted_and_single_platform_file_checks_both_rules(guard, tmp_path):
     assert res_both.ok, res_both.errors
 
 
+def test_stardive_cmd_triggers_both_rule1_and_rule2_without_false_positives(guard, tmp_path):
+    # clients/windows/packaging/stardive.cmd is contracted AND a Windows parity path.
+    assert guard.is_contracted_path("clients/windows/packaging/stardive.cmd")
+    assert guard.is_windows_parity_path("clients/windows/packaging/stardive.cmd")
+    assert not guard.is_contracted_path("clients/windows/packaging/build-msi.ps1")
+    assert not guard.is_windows_parity_path("clients/windows/packaging/build-msi.ps1")
+
+    res = guard.evaluate_guard(
+        files=["clients/windows/packaging/stardive.cmd"],
+        pr_body="",
+        repo_root=tmp_path,
+    )
+    assert not res.ok
+    joined = "\n".join(res.errors)
+    assert "Rule 1" in joined
+    assert "Rule 2" in joined
+    assert "clients/windows/packaging/stardive.cmd" in joined
+
+    # Providing both declarations passes cleanly.
+    res_ok = guard.evaluate_guard(
+        files=["clients/windows/packaging/stardive.cmd"],
+        pr_body=(
+            "Contract-Impact: none — Internal batch wrapper quoting adjustment only.\n"
+            "Parity-Impact: none — Windows cmd wrapper syntax adjustment; behavior identical."
+        ),
+        repo_root=tmp_path,
+    )
+    assert res_ok.ok, res_ok.errors
+
+
+def test_parity_matrix_only_edit_does_not_satisfy_rule1(guard, tmp_path):
+    matrix = _make_valid_matrix(tmp_path)
+    (tmp_path / "app" / "Sources" / "FreefallClient").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "app" / "Sources" / "FreefallClient" / "ClientSession.swift").write_text("", encoding="utf-8")
+    matrix["capabilities"].append(
+        {
+            "id": "CAP-PROTO-01",
+            "macos": {
+                "status": "implemented",
+                "code": ["app/Sources/FreefallClient/ClientSession.swift"],
+            },
+            "windows": {
+                "status": "implemented",
+                "code": ["clients/core/src/final_gate.rs"],
+            },
+        }
+    )
+    _write_matrix(tmp_path, matrix)
+
+    # Touching only parity_matrix.json alongside a contracted file MUST fail Rule 1.
+    assert not guard.is_contract_spec_path("protocol/client-contract/parity_matrix.json")
+    assert guard.is_contract_spec_path("docs/design/client-contract.md")
+    assert guard.is_contract_spec_path("protocol/client-contract/keys_cases.json")
+
+    res_fail = guard.evaluate_guard(
+        files=[
+            "app/Sources/FreefallClient/ClientSession.swift",
+            "protocol/client-contract/parity_matrix.json",
+        ],
+        pr_body="",
+        repo_root=tmp_path,
+    )
+    assert not res_fail.ok
+    joined = "\n".join(res_fail.errors)
+    assert "Rule 1" in joined
+    assert "Rule 2" not in joined
+
+    # Adding Contract-Impact: none — <reason> satisfies Rule 1 while parity_matrix satisfies Rule 2.
+    res_decl = guard.evaluate_guard(
+        files=[
+            "app/Sources/FreefallClient/ClientSession.swift",
+            "protocol/client-contract/parity_matrix.json",
+        ],
+        pr_body="Contract-Impact: none — Internal session bookkeeping refactor without wire change.",
+        repo_root=tmp_path,
+    )
+    assert res_decl.ok, res_decl.errors
+
+    # Updating a behavioral contract fixture (other than parity_matrix.json) satisfies Rule 1.
+    res_fixture = guard.evaluate_guard(
+        files=[
+            "app/Sources/FreefallClient/ClientSession.swift",
+            "protocol/client-contract/parity_matrix.json",
+            "protocol/client-contract/error_codes.json",
+        ],
+        pr_body="",
+        repo_root=tmp_path,
+    )
+    assert res_fixture.ok, res_fixture.errors
+
+
+def test_rule2_capability_level_diff_rejects_noop_and_unrelated_matrix_edits(guard, tmp_path):
+    base_matrix = _make_valid_matrix(tmp_path)
+    (tmp_path / "app" / "Sources" / "FreefallClient").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "app" / "Sources" / "FreefallClient" / "ClientSession.swift").write_text("", encoding="utf-8")
+    (tmp_path / "app" / "Sources" / "FreefallApp").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "app" / "Sources" / "FreefallApp" / "UnmappedView.swift").write_text("", encoding="utf-8")
+    base_matrix["capabilities"].append(
+        {
+            "id": "CAP-PROTO-01",
+            "summary": "Single terminal receipt semantics.",
+            "macos": {
+                "status": "implemented",
+                "code": ["app/Sources/FreefallClient/ClientSession.swift"],
+            },
+            "windows": {
+                "status": "implemented",
+                "code": ["clients/core/src/final_gate.rs"],
+            },
+        }
+    )
+
+    pr_body = "Contract-Impact: none — Internal refactor without changing wire behavior."
+
+    # 1. No-op / description-only / whitespace-padding edit to parity_matrix.json fails Rule 2.
+    noop_head = json.loads(json.dumps(base_matrix))
+    noop_head["description"] = "Cosmetic top-level description tweak only"
+    noop_head["capabilities"][-1]["summary"] = "Single terminal receipt semantics.   "
+    _write_matrix(tmp_path, noop_head)
+    res_noop = guard.evaluate_guard(
+        files=[
+            "app/Sources/FreefallClient/ClientSession.swift",
+            "protocol/client-contract/parity_matrix.json",
+        ],
+        pr_body=pr_body,
+        repo_root=tmp_path,
+        base_matrix=base_matrix,
+        head_matrix=noop_head,
+    )
+    assert not res_noop.ok
+    assert any("Rule 2" in e for e in res_noop.errors)
+
+    # 2. Editing an unrelated capability (final_review_gate) while changing ClientSession.swift fails Rule 2.
+    unrelated_head = json.loads(json.dumps(base_matrix))
+    unrelated_head["capabilities"][0]["summary"] = "Updated unrelated capability summary"
+    _write_matrix(tmp_path, unrelated_head)
+    res_unrelated = guard.evaluate_guard(
+        files=[
+            "app/Sources/FreefallClient/ClientSession.swift",
+            "protocol/client-contract/parity_matrix.json",
+        ],
+        pr_body=pr_body,
+        repo_root=tmp_path,
+        base_matrix=base_matrix,
+        head_matrix=unrelated_head,
+    )
+    assert not res_unrelated.ok
+    joined_unrel = "\n".join(res_unrelated.errors)
+    assert "Rule 2" in joined_unrel
+    assert "CAP-PROTO-01" in joined_unrel
+
+    # 3. Editing the actually affected capability (CAP-PROTO-01) passes Rule 2!
+    affected_head = json.loads(json.dumps(base_matrix))
+    affected_head["capabilities"][-1]["windows"] = {
+        "status": "pending",
+        "reason": "Tracking Windows follow-up parity implementation for receipt update",
+        "tracking": "#1001",
+    }
+    _write_matrix(tmp_path, affected_head)
+    res_affected = guard.evaluate_guard(
+        files=[
+            "app/Sources/FreefallClient/ClientSession.swift",
+            "protocol/client-contract/parity_matrix.json",
+        ],
+        pr_body=pr_body,
+        repo_root=tmp_path,
+        base_matrix=base_matrix,
+        head_matrix=affected_head,
+    )
+    assert res_affected.ok, res_affected.errors
+
+    # 4. Unmapped single-OS file + whitespace/description-only matrix edit fails Rule 2,
+    #    whereas adding/changing a real capability entry passes Rule 2.
+    _write_matrix(tmp_path, noop_head)
+    res_unmapped_noop = guard.evaluate_guard(
+        files=[
+            "app/Sources/FreefallApp/UnmappedView.swift",
+            "protocol/client-contract/parity_matrix.json",
+        ],
+        pr_body="",
+        repo_root=tmp_path,
+        base_matrix=base_matrix,
+        head_matrix=noop_head,
+    )
+    assert not res_unmapped_noop.ok
+    assert any("Rule 2" in e for e in res_unmapped_noop.errors)
+
+    mapped_new_head = json.loads(json.dumps(base_matrix))
+    mapped_new_head["capabilities"].append(
+        {
+            "id": "CAP-NEW-01",
+            "macos": {
+                "status": "implemented",
+                "code": ["app/Sources/FreefallApp/UnmappedView.swift"],
+            },
+            "windows": {
+                "status": "pending",
+                "reason": "Follow-up PR implements equivalent Windows panel view",
+                "tracking": "#1002",
+            },
+        }
+    )
+    _write_matrix(tmp_path, mapped_new_head)
+    res_unmapped_ok = guard.evaluate_guard(
+        files=[
+            "app/Sources/FreefallApp/UnmappedView.swift",
+            "protocol/client-contract/parity_matrix.json",
+        ],
+        pr_body="",
+        repo_root=tmp_path,
+        base_matrix=base_matrix,
+        head_matrix=mapped_new_head,
+    )
+    assert res_unmapped_ok.ok, res_unmapped_ok.errors
+
+
 # ---------------------------------------------------------------------------
 # Rule 3: parity_matrix.json integrity validation
 # ---------------------------------------------------------------------------
@@ -649,6 +865,117 @@ def test_cli_git_diff_catches_renames_unicode_and_rejects_single_parent_pr_head(
     )
     assert proc_rename.returncode == 1
     assert "src/freefall/commands.py" in proc_rename.stdout + proc_rename.stderr
+
+
+def test_cli_git_diff_enforces_rule2_capability_matching_for_parity_matrix(tmp_path):
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", *args],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            },
+        )
+
+    git("init", "-b", "main")
+    matrix = _make_valid_matrix(tmp_path)
+    (tmp_path / "app" / "Sources" / "FreefallClient").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "app" / "Sources" / "FreefallClient" / "ClientSession.swift").write_text("// v1\n", encoding="utf-8")
+    matrix["capabilities"].append(
+        {
+            "id": "CAP-PROTO-01",
+            "summary": "Single terminal receipt.",
+            "macos": {
+                "status": "implemented",
+                "code": ["app/Sources/FreefallClient/ClientSession.swift"],
+            },
+            "windows": {
+                "status": "implemented",
+                "code": ["clients/core/src/final_gate.rs"],
+            },
+        }
+    )
+    matrix_path = _write_matrix(tmp_path, matrix)
+    git("add", ".")
+    git("commit", "-m", "base")
+
+    # Branch 1: edit ClientSession.swift + whitespace-only edit to parity_matrix.json -> MUST fail Rule 2.
+    git("checkout", "-b", "noop-matrix")
+    (tmp_path / "app" / "Sources" / "FreefallClient" / "ClientSession.swift").write_text("// v2\n", encoding="utf-8")
+    matrix_path.write_text(matrix_path.read_text(encoding="utf-8") + "\n\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "noop matrix bypass attempt")
+
+    proc_noop = _run_cli(
+        ["--event", "pull_request", "--base", "main", "--head", "HEAD", "--repo-root", str(tmp_path)],
+        env={"PR_BODY": "Contract-Impact: none — Internal comment tweak without wire impact."},
+    )
+    assert proc_noop.returncode == 1
+    assert "Rule 2" in proc_noop.stdout + proc_noop.stderr
+
+    # Branch 2: edit ClientSession.swift + update unrelated capability -> MUST fail Rule 2.
+    git("checkout", "-b", "unrelated-matrix", "main")
+    (tmp_path / "app" / "Sources" / "FreefallClient" / "ClientSession.swift").write_text("// v3\n", encoding="utf-8")
+    unrel = json.loads(json.dumps(matrix))
+    unrel["capabilities"][0]["summary"] = "Unrelated edit only"
+    _write_matrix(tmp_path, unrel)
+    git("add", ".")
+    git("commit", "-m", "unrelated matrix edit")
+
+    proc_unrel = _run_cli(
+        ["--event", "pull_request", "--base", "main", "--head", "HEAD", "--repo-root", str(tmp_path)],
+        env={"PR_BODY": "Contract-Impact: none — Internal comment tweak without wire impact."},
+    )
+    assert proc_unrel.returncode == 1
+    assert "Rule 2" in proc_unrel.stdout + proc_unrel.stderr
+    assert "CAP-PROTO-01" in proc_unrel.stdout + proc_unrel.stderr
+
+    # Branch 3: edit ClientSession.swift + update affected CAP-PROTO-01 -> MUST pass!
+    git("checkout", "-b", "affected-matrix", "main")
+    (tmp_path / "app" / "Sources" / "FreefallClient" / "ClientSession.swift").write_text("// v4\n", encoding="utf-8")
+    aff = json.loads(json.dumps(matrix))
+    aff["capabilities"][-1]["windows"] = {
+        "status": "pending",
+        "reason": "Windows follow-up PR aligns ClientSession receipt handling",
+        "tracking": "#1005",
+    }
+    _write_matrix(tmp_path, aff)
+    git("add", ".")
+    git("commit", "-m", "affected capability edit")
+
+    # Without Contract-Impact (or behavioral fixture), Rule 1 MUST still fail!
+    proc_no_r1 = _run_cli(
+        ["--event", "pull_request", "--base", "main", "--head", "HEAD", "--repo-root", str(tmp_path)],
+        env={"PR_BODY": ""},
+    )
+    assert proc_no_r1.returncode == 1
+    assert "Rule 1" in proc_no_r1.stdout + proc_no_r1.stderr
+    assert "Rule 2" not in proc_no_r1.stdout + proc_no_r1.stderr
+
+    # With valid Contract-Impact, both Rule 1 and Rule 2 pass!
+    proc_ok = _run_cli(
+        ["--event", "pull_request", "--base", "main", "--head", "HEAD", "--repo-root", str(tmp_path)],
+        env={"PR_BODY": "Contract-Impact: none — Internal comment tweak without wire impact."},
+    )
+    assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
+
+    # Merge-commit PR mode (no --base/--head, matching .github/workflows/contract-guard.yml):
+    # merging the no-op matrix branch onto main MUST fail Rule 2 automatically via HEAD^1..HEAD.
+    git("checkout", "main")
+    git("merge", "--no-ff", "noop-matrix", "-m", "PR merge commit with noop matrix edit")
+    proc_merge_noop = _run_cli(
+        ["--event", "pull_request", "--repo-root", str(tmp_path)],
+        env={"PR_BODY": "Contract-Impact: none — Internal comment tweak without wire impact."},
+    )
+    assert proc_merge_noop.returncode == 1
+    assert "Rule 2" in proc_merge_noop.stdout + proc_merge_noop.stderr
 
 
 def test_cli_files_flag_splits_commas_and_newlines(tmp_path):

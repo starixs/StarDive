@@ -135,8 +135,18 @@ def _load_json(name: str) -> dict:
     return data
 
 
+_UNEXPECTED_EXCEPTION_RE = re.compile(
+    r"(?:^|\b)(?:KeyError|TypeError|AttributeError|NameError|ValueError|RuntimeError|SyntaxError|IndexError|ZeroDivisionError|Traceback)\b"
+)
+
+
 class PendingTracker:
-    """Bidirectional pending-divergence tracker mirroring Swift and Rust runners."""
+    """Bidirectional pending-divergence tracker mirroring Swift and Rust runners.
+
+    Binds each pending entry to a non-empty structured divergence diagnostic and
+    rejects blank diagnostics, unrelated Python runtime exceptions, or drift from
+    optional `expected_error` / `expected_actual` fields on pending entries.
+    """
 
     def __init__(self, pending_doc: dict, allowed_suites: set[str], source_name: str = "pending_python.json") -> None:
         assert pending_doc.get("schema") == 1
@@ -146,6 +156,8 @@ class PendingTracker:
         self._seen: set[tuple[str, str]] = set()
         self.unlisted_divergences: list[str] = []
         self.stale_pending: list[str] = []
+        self.mismatched_pending: list[str] = []
+        self.recorded_divergences: dict[tuple[str, str], str] = {}
         for entry in pending_doc["cases"]:
             suite, cid = entry["suite"], entry["id"]
             if suite not in allowed_suites:
@@ -159,8 +171,30 @@ class PendingTracker:
         key = (suite, cid)
         self._seen.add(key)
         if key in self._entries:
+            entry = self._entries[key]
             if mismatch is None:
                 self.stale_pending.append(f"{suite}::{cid} now matches contract; remove it from {self._source_name}")
+                return
+            if not isinstance(mismatch, str) or not mismatch.strip():
+                self.mismatched_pending.append(
+                    f"{suite}::{cid}: pending divergence must include a non-empty diagnostic string"
+                )
+                return
+            self.recorded_divergences[key] = mismatch
+            expected_error = entry.get("expected_error")
+            expected_actual = entry.get("expected_actual")
+            if expected_error is not None and expected_error not in mismatch:
+                self.mismatched_pending.append(
+                    f"{suite}::{cid}: divergence drifted from expected_error={expected_error!r} (got {mismatch!r})"
+                )
+            elif expected_actual is not None and str(expected_actual) not in mismatch:
+                self.mismatched_pending.append(
+                    f"{suite}::{cid}: divergence drifted from expected_actual={expected_actual!r} (got {mismatch!r})"
+                )
+            elif expected_error is None and _UNEXPECTED_EXCEPTION_RE.search(mismatch):
+                self.mismatched_pending.append(
+                    f"{suite}::{cid}: unexpected runtime exception must not be masked by {self._source_name}: {mismatch!r}"
+                )
         elif mismatch is not None:
             self.unlisted_divergences.append(f"{suite}::{cid}: {mismatch}")
 
@@ -171,6 +205,9 @@ class PendingTracker:
         unknown = self.unknown_keys()
         assert not unknown, f"{self._source_name} references unknown fixture cases: {unknown}"
         assert not self.stale_pending, f"stale {self._source_name} entries:\n" + "\n".join(self.stale_pending)
+        assert not self.mismatched_pending, f"pending divergence mismatch in {self._source_name}:\n" + "\n".join(
+            self.mismatched_pending
+        )
         assert not self.unlisted_divergences, "unlisted contract divergences:\n" + "\n".join(self.unlisted_divergences)
 
 
@@ -339,10 +376,86 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
             assert isinstance(case.get("expect_review"), bool), f"{cid}: outcome case missing bool expect_review"
 
 
-def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
-    params = _load_json("platform_params.json")
-    inv = params["shared_invariants"]
-    adapt = params["platform_adaptations"]
+class _TrackedParams:
+    """Lightweight dict wrapper that records every accessed dot-separated leaf path."""
+
+    def __init__(self, data: dict, accessed: set[str], prefix: str = "") -> None:
+        self._data = data
+        self._accessed = accessed
+        self._prefix = prefix
+
+    def __getitem__(self, key: str):
+        val = self._data[key]
+        path = f"{self._prefix}.{key}" if self._prefix else key
+        if isinstance(val, dict):
+            return _TrackedParams(val, self._accessed, path)
+        self._accessed.add(path)
+        return val
+
+
+def _collect_leaf_paths(obj: dict, prefix: str = "", *, skip_top_keys: frozenset[str] = frozenset()) -> set[str]:
+    leaves: set[str] = set()
+    for k, v in obj.items():
+        if not prefix and k in skip_top_keys:
+            continue
+        path = f"{prefix}.{k}" if prefix else k
+        if isinstance(v, dict):
+            leaves.update(_collect_leaf_paths(v, path))
+        else:
+            leaves.add(path)
+    return leaves
+
+
+def _mutate_leaf_path(params: dict, dot_path: str) -> dict:
+    clone = json.loads(json.dumps(params))
+    parts = dot_path.split(".")
+    node = clone
+    for part in parts[:-1]:
+        node = node[part]
+    leaf_key = parts[-1]
+    val = node[leaf_key]
+    if isinstance(val, bool):
+        node[leaf_key] = not val
+    elif isinstance(val, int):
+        node[leaf_key] = val + 1
+    elif isinstance(val, float):
+        node[leaf_key] = val + 1.5
+    elif isinstance(val, str):
+        node[leaf_key] = f"{val}_mutated"
+    else:
+        raise AssertionError(f"unsupported platform_params leaf type at {dot_path}: {type(val)}")
+    return clone
+
+
+def _load_platform_param_sources() -> dict[str, str]:
+    files = {
+        "py_events": "src/freefall/act/events.py",
+        "swift_commands": "app/Sources/FreefallCore/Commands.swift",
+        "swift_safety": "app/Sources/FreefallCore/Safety.swift",
+        "swift_final_gate": "app/Sources/FreefallCore/FinalReviewGate.swift",
+        "swift_event_plan": "app/Sources/FreefallCore/EventPlan.swift",
+        "swift_client_session": "app/Sources/FreefallClient/ClientSession.swift",
+        "swift_capture": "app/Sources/FreefallClient/Capture.swift",
+        "swift_executor": "app/Sources/FreefallClient/Executor.swift",
+        "swift_ax_guard": "app/Sources/FreefallClient/LocalAXGuard.swift",
+        "swift_app_state": "app/Sources/FreefallApp/AppState.swift",
+        "rust_final_gate": "clients/core/src/final_gate.rs",
+        "rust_ax_guard": "clients/core/src/ax_guard.rs",
+        "rust_lines": "clients/core/src/lines.rs",
+        "rust_plan": "clients/core/src/plan.rs",
+        "rust_session": "clients/core/src/session.rs",
+        "win_keys": "clients/windows/src/keys.rs",
+        "win_review": "clients/windows/src/win/review.rs",
+        "win_session_host": "clients/windows-app/src-tauri/src/session_host.rs",
+    }
+    return {k: (ROOT / rel).read_text(encoding="utf-8") for k, rel in files.items()}
+
+
+def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) -> set[str]:
+    accessed: set[str] = set()
+    tracked = _TrackedParams(params, accessed)
+    inv = tracked["shared_invariants"]
+    adapt = tracked["platform_adaptations"]
 
     # Python runtime constant bindings
     assert inv["max_type_chars"] == MAX_TYPE_CHARS
@@ -353,24 +466,24 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     assert adapt["typing"]["macos"]["chunk_size"] == TYPE_CHUNK
     assert adapt["typing"]["windows"]["brain_drive_max_chars"] == WINDOWS_DRIVE_TYPE_CHARS
 
-    # Live source constant checks across Swift and Rust (no `or` loopholes, no bare-number matches)
-    swift_commands = (ROOT / "app/Sources/FreefallCore/Commands.swift").read_text(encoding="utf-8")
-    swift_safety = (ROOT / "app/Sources/FreefallCore/Safety.swift").read_text(encoding="utf-8")
-    swift_final_gate = (ROOT / "app/Sources/FreefallCore/FinalReviewGate.swift").read_text(encoding="utf-8")
-    swift_event_plan = (ROOT / "app/Sources/FreefallCore/EventPlan.swift").read_text(encoding="utf-8")
-    swift_client_session = (ROOT / "app/Sources/FreefallClient/ClientSession.swift").read_text(encoding="utf-8")
-    swift_capture = (ROOT / "app/Sources/FreefallClient/Capture.swift").read_text(encoding="utf-8")
-    swift_executor = (ROOT / "app/Sources/FreefallClient/Executor.swift").read_text(encoding="utf-8")
-    swift_ax_guard = (ROOT / "app/Sources/FreefallClient/LocalAXGuard.swift").read_text(encoding="utf-8")
-    swift_app_state = (ROOT / "app/Sources/FreefallApp/AppState.swift").read_text(encoding="utf-8")
-    rust_final_gate = (ROOT / "clients/core/src/final_gate.rs").read_text(encoding="utf-8")
-    rust_ax_guard = (ROOT / "clients/core/src/ax_guard.rs").read_text(encoding="utf-8")
-    rust_lines = (ROOT / "clients/core/src/lines.rs").read_text(encoding="utf-8")
-    rust_plan = (ROOT / "clients/core/src/plan.rs").read_text(encoding="utf-8")
-    rust_session = (ROOT / "clients/core/src/session.rs").read_text(encoding="utf-8")
-    win_keys = (ROOT / "clients/windows/src/keys.rs").read_text(encoding="utf-8")
-    win_review = (ROOT / "clients/windows/src/win/review.rs").read_text(encoding="utf-8")
-    win_session_host = (ROOT / "clients/windows-app/src-tauri/src/session_host.rs").read_text(encoding="utf-8")
+    py_events = sources["py_events"]
+    swift_commands = sources["swift_commands"]
+    swift_safety = sources["swift_safety"]
+    swift_final_gate = sources["swift_final_gate"]
+    swift_event_plan = sources["swift_event_plan"]
+    swift_client_session = sources["swift_client_session"]
+    swift_capture = sources["swift_capture"]
+    swift_executor = sources["swift_executor"]
+    swift_ax_guard = sources["swift_ax_guard"]
+    swift_app_state = sources["swift_app_state"]
+    rust_final_gate = sources["rust_final_gate"]
+    rust_ax_guard = sources["rust_ax_guard"]
+    rust_lines = sources["rust_lines"]
+    rust_plan = sources["rust_plan"]
+    rust_session = sources["rust_session"]
+    win_keys = sources["win_keys"]
+    win_review = sources["win_review"]
+    win_session_host = sources["win_session_host"]
 
     # Shared invariants live-bound on BOTH macOS (Swift) and Windows (Rust)
     assert f"window: Double = {inv['double_esc_window_s']}" in swift_safety
@@ -389,7 +502,14 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
         in swift_event_plan
     )
     assert f"backgroundPixels ? {inv['drag_background_settle_ms']} : {inv['drag_drive_settle_ms']}" in swift_event_plan
+    assert (
+        f"let stepMs = backgroundPixels ? {inv['drag_background_step_ms']} : "
+        f"(steps > {inv['drag_min_steps']} ? {inv['drag_drive_long_step_ms']} : {inv['drag_drive_step_ms']})"
+        in swift_event_plan
+    )
     assert f"let substeps = {inv['drag_polyline_substeps']}" in swift_event_plan
+    assert f"evs.append(OSEvent(.sleep, ms: {inv['drag_polyline_background_step_ms']}))" in swift_event_plan
+    assert inv["drag_polyline_background_step_ms"] == inv["drag_polyline_drive_step_ms"]
     assert f"cfg.takeoverCooldownSeconds = {inv['takeover_cooldown_s']}" in swift_app_state
     assert f"cfg.takeover_cooldown_secs = {inv['takeover_cooldown_s']}" in win_session_host
     assert f"var holdReportAfter = {inv['secure_hold_report_debounce_s']}" in swift_capture
@@ -403,13 +523,35 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     assert f"LINES_PER_NOTCH: i64 = {inv['lines_per_notch']}" in rust_plan
     assert f".clamp({inv['drag_min_steps']}, {inv['drag_max_steps']})" in rust_plan
     assert f"/ {float(inv['drag_px_per_step'])}" in rust_plan
+    assert f"Sleep {{ ms: {inv['drag_background_settle_ms']} }}" in rust_plan
     assert f"Sleep {{ ms: {inv['drag_drive_settle_ms']} }}" in rust_plan
     assert (
         f"if steps > {inv['drag_min_steps']} {{ {inv['drag_drive_long_step_ms']} }} else {{ {inv['drag_drive_step_ms']} }}"
         in rust_plan
     )
+    assert (
+        f"let step_ms = if opts.background {{ {inv['drag_background_step_ms']} }} else {{ drive_step_ms }};"
+        in rust_plan
+    )
     assert f"let substeps = {inv['drag_polyline_substeps']};" in rust_plan
     assert f"Sleep {{ ms: {inv['drag_polyline_drive_step_ms']} }}" in rust_plan
+    assert f"Sleep {{ ms: {inv['drag_polyline_background_step_ms']} }}" in rust_plan
+
+    # Live Python planner binding for background 2-point & polyline drag step timings
+    drag_map = Mapping(1000, 1000, 0.0, 0.0, 1000.0, 1000.0)
+    bg_2pt_evs = plan_events(parse_line("drag 10 10 50 10"), drag_map, HeldState(), background=True)
+    bg_2pt_sleeps = [e.ms for e in bg_2pt_evs if e.kind == "sleep"]
+    assert bg_2pt_sleeps[0] == inv["drag_background_settle_ms"]
+    assert bg_2pt_sleeps[1:] and all(ms == inv["drag_background_step_ms"] for ms in bg_2pt_sleeps[1:])
+    bg_poly_evs = plan_events(parse_line("drag 10 10 50 10 90 10"), drag_map, HeldState(), background=True)
+    bg_poly_sleeps = [e.ms for e in bg_poly_evs if e.kind == "sleep"]
+    assert bg_poly_sleeps[0] == inv["drag_background_settle_ms"]
+    assert bg_poly_sleeps[1:] and all(ms == inv["drag_polyline_background_step_ms"] for ms in bg_poly_sleeps[1:])
+    drive_poly_evs = plan_events(parse_line("drag 10 10 50 10 90 10"), drag_map, HeldState(), background=False)
+    drive_poly_sleeps = [e.ms for e in drive_poly_evs if e.kind == "sleep"]
+    assert drive_poly_sleeps[0] == inv["drag_drive_settle_ms"]
+    assert drive_poly_sleeps[1:] and all(ms == inv["drag_polyline_drive_step_ms"] for ms in drive_poly_sleeps[1:])
+
     assert inv["secure_hold_pixel_delay_ms"] == 0
     assert "SecureFieldMask.shared.verdict" in swift_capture and "pub(super) fn safe_area" in win_review
     assert inv["ax_query_budget_max_ms"] == max(
@@ -418,12 +560,22 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     )
 
     # Platform adaptations live-bound to actual OS sources
+    assert adapt["typing"]["macos"]["chunk_unit"] == "utf16"
+    assert "let u = ch.utf16.count" in swift_event_plan
+    assert 'ch.encode("utf-16-le"' in py_events
+    # Live UTF-16 unit check: 11 supplementary-plane emoji = 22 UTF-16 units -> splits at 20 UTF-16 units (10 + 1).
+    emoji_evs = plan_events(Command("type", {"text": "\U0001f600" * 11}, raw=""), drag_map, HeldState())
+    assert [e.text for e in emoji_evs if e.kind == "unicode"] == ["\U0001f600" * 10, "\U0001f600"]
     assert f"usleep({adapt['typing']['macos']['inter_chunk_gap_ms']}_000)" in swift_executor
     assert (
         adapt["typing"]["macos"]["carry_trailing_space_run"] is True
         and 'if ch == " ", chunk.last == " "' in swift_event_plan
     )
-    assert adapt["typing"]["macos"]["crlf_pair_atomic"] is True
+    assert adapt["typing"]["macos"]["crlf_pair_atomic"] is True and "crlf_pair =" in py_events
+    assert adapt["typing"]["windows"]["chunk_unit"] == "unicode_scalar"
+    assert adapt["typing"]["windows"]["chunk_size"] == 1
+    assert "for (i, ch) in text.chars().enumerate()" in win_keys
+    assert "out.push(PlannedEvent::Unicode { text: ch.to_string() });" in win_keys
     assert f"TYPE_GAP_MS: u64 = {adapt['typing']['windows']['inter_chunk_gap_ms']}" in win_keys
     assert f"pub const {adapt['typing']['windows']['newline_vk']}:" in win_keys
     assert f"pub const {adapt['typing']['windows']['tab_vk']}:" in win_keys
@@ -432,16 +584,50 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
         and "'\\n' | '\\r' => out.push(Typed::Key(VK_RETURN))" in win_keys
     )
     assert f"waitCancelable(ms: {adapt['double_click_gap_ms']['macos_background_pid']})" in swift_executor
-    assert adapt["double_click_gap_ms"]["macos_drive"] == 0
-    assert adapt["double_click_gap_ms"]["windows_drive"] == 0
+    assert adapt["double_click_gap_ms"]["macos_drive"] == 0 and "case .double(let x, let y):" in swift_event_plan
+    assert adapt["double_click_gap_ms"]["windows_drive"] == 0 and "Line::Double { x, y } =>" in rust_plan
     assert f"totalBudgetNanos: UInt64 = {adapt['ax_query_budget_ms']['macos']['normal']}_000_000" in swift_ax_guard
+    assert f"totalBudgetNanos: UInt64 = {adapt['ax_query_budget_ms']['macos']['sensitive']}_000_000" in swift_ax_guard
+    assert (
+        f"AXUIElementSetMessagingTimeout(app.element, {adapt['ax_query_budget_ms']['macos']['sensitive'] / 1000.0})"
+        in swift_ax_guard
+    )
     assert f"QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['normal']}" in rust_ax_guard
     assert f"APPROVED_QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['sensitive']}" in rust_ax_guard
     assert f"static let focusHintLifetime = {adapt['dialog_hint_ttl_s']['macos_focus_hint_s']}" in swift_client_session
     win_dialog_ttl_ms = int(round(adapt["dialog_hint_ttl_s"]["windows_dialog_ttl_s"] * 1000))
     assert f"Duration::from_millis({win_dialog_ttl_ms})" in rust_session
+    return accessed
+
+
+def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
+    params = _load_json("platform_params.json")
+    sources = _load_platform_param_sources()
+    accessed_leaves = _assert_platform_params_live_bound(params, sources)
+
+    # Meta-check: EVERY leaf key in platform_params.json must be live-asserted (zero silent drift).
+    all_leaves = _collect_leaf_paths(params, skip_top_keys=frozenset({"schema", "description"}))
+    assert len(all_leaves) >= 50, f"expected >= 50 platform_params.json leaf keys, got {len(all_leaves)}"
+    unasserted = sorted(all_leaves - accessed_leaves)
+    assert not unasserted, f"unasserted platform_params.json leaf key(s): {unasserted}"
+    assert accessed_leaves == all_leaves
+
+    # In-memory mutation proof: mutating ANY leaf key in platform_params.json MUST fail the live-binding assertions.
+    surviving_mutations: list[str] = []
+    for leaf in sorted(all_leaves):
+        mutated = _mutate_leaf_path(params, leaf)
+        try:
+            _assert_platform_params_live_bound(mutated, sources)
+        except AssertionError:
+            continue
+        surviving_mutations.append(leaf)
+    assert not surviving_mutations, (
+        f"platform_params.json leaf key(s) survived mutation without failing live-binding assertions: {surviving_mutations}"
+    )
 
     # Budget params contract binding across Python, macOS Swift, and Windows Rust
+    swift_app_state = sources["swift_app_state"]
+    win_session_host = sources["win_session_host"]
     budget = _load_json("budget_params.json")["token_budget"]
     assert LIVE_DEFAULT_MAX_TOKENS == budget["default_max_tokens"]
     assert LIVE_DEFAULT_MAX_STEPS == budget["default_max_steps"]
@@ -507,6 +693,42 @@ def test_parity_matrix_enforces_bidirectional_macos_windows_integrity():
                 tracking = entry.get("tracking", "")
                 assert isinstance(reason, str) and len(reason.strip()) >= 15, f"{cid}.{side}: pending needs reason"
                 assert isinstance(tracking, str) and len(tracking.strip()) >= 4, f"{cid}.{side}: pending needs tracking"
+
+
+def test_every_parity_matrix_code_path_is_covered_by_contract_guard():
+    import importlib.util
+
+    guard_path = ROOT / "scripts/ci/check_contract_guard.py"
+    spec = importlib.util.spec_from_file_location("check_contract_guard_coverage", guard_path)
+    assert spec is not None and spec.loader is not None
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+
+    matrix = _load_json("parity_matrix.json")
+    uncovered: list[str] = []
+    seen_code_paths: set[str] = set()
+    for cap in matrix["capabilities"]:
+        cid = cap["id"]
+        containers: list[tuple[str, dict]] = [(cid, cap)]
+        if isinstance(cap.get("brain"), dict):
+            containers.append((f"{cid}.brain", cap["brain"]))
+        for side in ("macos", "windows"):
+            containers.append((f"{cid}.{side}", cap[side]))
+        for label, container in containers:
+            for rel in container.get("code", []):
+                seen_code_paths.add(rel)
+                covered = (
+                    guard.is_contracted_path(rel)
+                    or guard.is_macos_parity_path(rel)
+                    or guard.is_windows_parity_path(rel)
+                )
+                if not covered:
+                    uncovered.append(f"{label}: {rel}")
+    assert len(seen_code_paths) >= 50, f"unexpectedly few code paths in parity_matrix.json: {len(seen_code_paths)}"
+    assert not uncovered, (
+        "parity_matrix.json references production code file(s) uncovered by scripts/ci/check_contract_guard.py:\n"
+        + "\n".join(uncovered)
+    )
 
 
 def test_ai_discoverability_entrypoints_and_contract_source_anchors():
@@ -935,8 +1157,15 @@ def test_pending_files_have_strict_referential_integrity():
         pending = _load_json(filename)
         assert isinstance(pending.get("about"), list) and pending["about"]
         seen_pairs: set[tuple[str, str]] = set()
+        required_keys = {"suite", "id", "rule", "reason"}
+        optional_keys = {"expected_error", "expected_actual"}
         for entry in pending["cases"]:
-            assert set(entry) == {"suite", "id", "rule", "reason"}, f"{filename}: bad keys in {entry}"
+            assert required_keys <= set(entry) <= (required_keys | optional_keys), f"{filename}: bad keys in {entry}"
+            for opt in optional_keys:
+                if opt in entry:
+                    assert isinstance(entry[opt], str) and entry[opt].strip(), (
+                        f"{filename}: {opt} must be a non-empty string in {entry}"
+                    )
             suite, cid = entry["suite"], entry["id"]
             assert suite in allowed_suites, f"{filename}: unexpected suite {suite}"
             assert (suite, cid) not in seen_pairs, f"{filename}: duplicate entry {(suite, cid)}"
@@ -965,3 +1194,79 @@ def test_pending_tracker_enforces_bidirectional_discipline_and_ghost_ids():
     assert tracker.unknown_keys() == [("keys_cases_win32", "ghost_case")]
     assert len(tracker.stale_pending) == 1 and "now_fixed" in tracker.stale_pending[0]
     assert len(tracker.unlisted_divergences) == 1 and "unlisted_bug" in tracker.unlisted_divergences[0]
+
+
+def test_pending_tracker_binds_divergence_reasons_and_rejects_unrelated_exceptions():
+    synthetic = {
+        "schema": 1,
+        "about": ["synthetic divergence-binding test"],
+        "cases": [
+            {
+                "suite": "keys_cases_win32",
+                "id": "expected_error_match",
+                "rule": "R-CMD-09",
+                "reason": "known win32 delete alias",
+                "expected_error": "forwarddelete",
+            },
+            {
+                "suite": "keys_cases_win32",
+                "id": "expected_error_drift",
+                "rule": "R-CMD-09",
+                "reason": "known win32 delete alias",
+                "expected_error": "forwarddelete",
+            },
+            {
+                "suite": "keys_cases_win32",
+                "id": "expected_actual_drift",
+                "rule": "R-CMD-09",
+                "reason": "known value drift",
+                "expected_actual": "['control', 'forwarddelete']",
+            },
+            {
+                "suite": "keys_cases_win32",
+                "id": "blank_mismatch",
+                "rule": "R-CMD-09",
+                "reason": "blank mismatch must fail",
+            },
+            {
+                "suite": "keys_cases_win32",
+                "id": "swallowed_keyerror",
+                "rule": "R-CMD-09",
+                "reason": "unrelated runtime exception must not be swallowed",
+            },
+        ],
+    }
+    tracker = PendingTracker(synthetic, {"keys_cases_win32"})
+    tracker.record(
+        "keys_cases_win32",
+        "expected_error_match",
+        "act_keys.normalize_key('delete') expected 'delete', got 'forwarddelete'",
+    )
+    tracker.record(
+        "keys_cases_win32",
+        "expected_error_drift",
+        "act_keys.normalize_key('delete') expected 'delete', got 'space'",
+    )
+    tracker.record(
+        "keys_cases_win32",
+        "expected_actual_drift",
+        "act_keys.parse_combo('ctrl+delete') expected ['control', 'delete'], got None",
+    )
+    tracker.record("keys_cases_win32", "blank_mismatch", "   ")
+    tracker.record("keys_cases_win32", "swallowed_keyerror", "KeyError: 'unexpected_key'")
+
+    assert not tracker.unknown_keys()
+    assert not tracker.stale_pending
+    assert not tracker.unlisted_divergences
+    assert ("keys_cases_win32", "expected_error_match") in tracker.recorded_divergences
+    joined = "\n".join(tracker.mismatched_pending)
+    assert len(tracker.mismatched_pending) == 4, tracker.mismatched_pending
+    assert "expected_error_drift" in joined
+    assert "expected_actual_drift" in joined
+    assert "blank_mismatch" in joined
+    assert "swallowed_keyerror" in joined
+
+    # Empty pending list (0 entries, post-PR 3-B state) passes cleanly.
+    empty_tracker = PendingTracker({"schema": 1, "about": ["empty"], "cases": []}, {"keys_cases_win32"})
+    empty_tracker.record("keys_cases_win32", "aligned_case", None)
+    empty_tracker.assert_clean()

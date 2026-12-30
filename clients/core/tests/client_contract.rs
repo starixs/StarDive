@@ -12,11 +12,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use freefall_client_core::ax_guard::{self, AxReadOutcome, AxTargetSnapshot, LocalRiskDecision};
+use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::fakes;
 use freefall_client_core::final_gate::{ActionReviewContext, FinalReviewGate, FinalReviewStats, FinalReviewVerdict};
 use freefall_client_core::lines::{self, Line};
 use freefall_client_core::plan::{self, Mapping, PlannedEvent};
-use freefall_client_core::protocol::{ClientState, Envelope, Mode, ev};
+use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
+use freefall_client_core::protocol::{AxElement, ClientState, Envelope, Mode, Point, brain, ev};
 use freefall_client_core::safety::{
     Decision, EVENT_TAG, InputArbiter, KillSwitch, PointerTolerance, UserEvent, UserEventKind,
 };
@@ -605,22 +607,46 @@ fn send_brain_event(peer: &mut MemTransport, kind: &str, data: Value) {
     peer.send_text(serde_json::to_string(&env).unwrap()).unwrap();
 }
 
-fn recv_command_result(peer: &mut MemTransport) -> Value {
-    let timeout = Duration::from_millis(250);
-    for _ in 0..32 {
-        match peer.recv(timeout).unwrap() {
-            Some(Incoming::Text(raw)) => {
-                let env: Envelope = serde_json::from_str(&raw).unwrap();
-                if env.kind == ev::COMMAND_RESULTS {
-                    return env.data["results"][0].clone();
-                }
+fn drain_text_envelopes(peer: &mut MemTransport) -> Vec<Envelope> {
+    let mut out = Vec::new();
+    while let Some(msg) = peer.recv(Duration::ZERO).unwrap() {
+        match msg {
+            Incoming::Text(raw) => {
+                out.push(serde_json::from_str::<Envelope>(&raw).unwrap());
             }
-            Some(Incoming::Binary(_)) => continue,
-            Some(Incoming::Closed) => panic!("transport unexpectedly closed"),
-            None => break,
+            Incoming::Binary(_) => continue,
+            Incoming::Closed => panic!("transport unexpectedly closed"),
         }
     }
-    panic!("did not receive computer.command.results from client");
+    out
+}
+
+fn drain_receipts_and_nacks(peer: &mut MemTransport) -> (Vec<(String, Value)>, Vec<String>) {
+    let mut receipts = Vec::new();
+    let mut nacks = Vec::new();
+    for env in drain_text_envelopes(peer) {
+        if env.kind == ev::COMMAND_RESULTS
+            && let Some(arr) = env.data.get("results").and_then(Value::as_array)
+        {
+            for item in arr {
+                let cmd_id = item
+                    .get("cmd_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                receipts.push((cmd_id, item.clone()));
+            }
+        } else if env.kind == ev::INPUT_NACK
+            && let Some(arr) = env.data.get("cmd_ids").and_then(Value::as_array)
+        {
+            for id in arr {
+                if let Some(s) = id.as_str() {
+                    nacks.push(s.to_string());
+                }
+            }
+        }
+    }
+    (receipts, nacks)
 }
 
 fn evaluate_rust_client_probe(probe: &RustClientProbe) -> Option<String> {
@@ -640,15 +666,63 @@ fn evaluate_rust_client_probe(probe: &RustClientProbe) -> Option<String> {
     if probe.capture_initial_frame {
         assert!(client.capture_once().unwrap());
     }
+    let _ = drain_text_envelopes(&mut peer);
+
     if let Some(setup) = &probe.setup_cmd {
+        let setup_id = setup.get("cmd_id").and_then(Value::as_str).unwrap_or("");
         send_brain_event(&mut peer, ev::COMMANDS, json!({ "cmds": [setup] }));
         client.pump(Duration::from_millis(200)).unwrap();
-        let _ = recv_command_result(&mut peer);
+        let (setup_receipts, setup_nacks) = drain_receipts_and_nacks(&mut peer);
+        let setup_matches: Vec<&Value> = setup_receipts
+            .iter()
+            .filter(|(id, _)| id == setup_id)
+            .map(|(_, v)| v)
+            .collect();
+        if setup_matches.len() != 1 || setup_nacks.iter().any(|id| id == setup_id) {
+            return Some(format!(
+                "setup_cmd {setup_id:?} expected 1 receipt and 0 NACKs, got {} receipts / {setup_nacks:?} NACKs",
+                setup_matches.len()
+            ));
+        }
     }
 
+    let probe_cmd_id = probe.cmd.get("cmd_id").and_then(Value::as_str).unwrap_or("");
     send_brain_event(&mut peer, ev::COMMANDS, json!({ "cmds": [probe.cmd] }));
     client.pump(Duration::from_millis(200)).unwrap();
-    let res = recv_command_result(&mut peer);
+    let (receipts, nacks) = drain_receipts_and_nacks(&mut peer);
+
+    let receipt_ids: BTreeSet<&str> = receipts.iter().map(|(id, _)| id.as_str()).collect();
+    let nack_ids: BTreeSet<&str> = nacks.iter().map(String::as_str).collect();
+    let overlap: Vec<&str> = receipt_ids.intersection(&nack_ids).copied().collect();
+    if !overlap.is_empty() {
+        return Some(format!(
+            "receipt/NACK mutual exclusion violated for cmd_id(s): {overlap:?}"
+        ));
+    }
+
+    let matching_receipts: Vec<&Value> = receipts
+        .iter()
+        .filter(|(id, _)| id == probe_cmd_id)
+        .map(|(_, v)| v)
+        .collect();
+    let matching_nacks: Vec<&str> = nacks
+        .iter()
+        .filter(|id| id.as_str() == probe_cmd_id)
+        .map(String::as_str)
+        .collect();
+    if !matching_nacks.is_empty() {
+        return Some(format!(
+            "expected 0 NACKs for {probe_cmd_id:?}, got {}",
+            matching_nacks.len()
+        ));
+    }
+    if matching_receipts.len() != 1 {
+        return Some(format!(
+            "expected exactly 1 CommandResult for {probe_cmd_id:?}, got {}",
+            matching_receipts.len()
+        ));
+    }
+    let res = matching_receipts[0];
 
     let got_ok = res["ok"].as_bool().unwrap_or(false);
     let got_code = res
@@ -776,6 +850,9 @@ struct ClientStateFile {
 #[derive(Deserialize)]
 struct ClientStateCase {
     id: String,
+    #[allow(dead_code)]
+    rule: String,
+    platform: String,
     client_state: ClientState,
 }
 
@@ -1243,4 +1320,238 @@ fn pending_tracker_enforces_bidirectional_discipline() {
     assert!(tracker.stale_pending[0].contains("now_fixed"));
     assert_eq!(tracker.unlisted_divergences.len(), 1);
     assert!(tracker.unlisted_divergences[0].contains("unlisted_bug"));
+}
+
+#[test]
+fn rust_client_enforces_strict_receipt_vs_nack_mutual_exclusion() {
+    let (client_end, mut peer) = mem_pair();
+    let (backends, _handles) = fakes::backends();
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Drive;
+    let mut client = Client::new(cfg, client_end, backends);
+    send_brain_event(
+        &mut peer,
+        ev::SESSION_CREATED,
+        json!({ "session": "s_contract", "brain": "freefall/0.2" }),
+    );
+    client.start(Duration::from_secs(1)).unwrap();
+    let _ = drain_text_envelopes(&mut peer);
+
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({
+            "cmds": [
+                { "cmd_id": "c_done", "line": "wait 0", "mode": "drive" },
+                { "cmd_id": "c_nack", "line": "wait 5000", "mode": "drive" }
+            ]
+        }),
+    );
+    client.pump(Duration::from_millis(50)).unwrap();
+    let decision = client
+        .on_user_event(UserEvent {
+            kind: UserEventKind::MouseDown,
+            tag: 0,
+            t: 5.0,
+        })
+        .unwrap();
+    assert_eq!(decision, Decision::Interrupt);
+
+    let (receipts, nacks) = drain_receipts_and_nacks(&mut peer);
+    let done_receipts = receipts.iter().filter(|(id, _)| id == "c_done").count();
+    let done_nacks = nacks.iter().filter(|id| id.as_str() == "c_done").count();
+    let nack_receipts = receipts.iter().filter(|(id, _)| id == "c_nack").count();
+    let nack_entries = nacks.iter().filter(|id| id.as_str() == "c_nack").count();
+
+    assert_eq!(done_receipts, 1, "completed c_done must emit exactly 1 receipt");
+    assert_eq!(done_nacks, 0, "completed c_done must emit 0 NACKs");
+    assert_eq!(nack_receipts, 0, "NACK-only c_nack must emit 0 receipts");
+    assert_eq!(nack_entries, 1, "interrupted c_nack must emit exactly 1 NACK");
+
+    let receipt_ids: BTreeSet<&str> = receipts.iter().map(|(id, _)| id.as_str()).collect();
+    let nack_ids: BTreeSet<&str> = nacks.iter().map(String::as_str).collect();
+    assert!(
+        receipt_ids.is_disjoint(&nack_ids),
+        "receipt and NACK cmd_id sets must be strictly disjoint: receipts={receipt_ids:?}, nacks={nack_ids:?}"
+    );
+}
+
+#[test]
+fn rust_client_live_sync_state_produces_all_client_state_contract_cases() {
+    struct ContractStateProbe {
+        binding: TargetBinding,
+        bundle: Option<String>,
+    }
+
+    impl ProcessProbe for ContractStateProbe {
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            (pid == self.binding.pid).then_some(self.binding.start_time)
+        }
+        fn frontmost(&self) -> Option<Option<TargetBinding>> {
+            Some(Some(self.binding))
+        }
+        fn pointer(&self) -> Option<Point> {
+            None
+        }
+        fn frontmost_bundle(&self, binding: TargetBinding) -> Option<String> {
+            if binding == self.binding {
+                self.bundle.clone()
+            } else {
+                None
+            }
+        }
+    }
+
+    struct ContractStateAx {
+        focus: Option<AxTargetSnapshot>,
+    }
+
+    impl Accessibility for ContractStateAx {
+        fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            Ok(Vec::new())
+        }
+        fn act(&mut self, _t: TargetBinding, _e: &AxElement, _a: &AxAction) -> Result<&'static str, String> {
+            Ok("ax-press")
+        }
+        fn review_focused(&mut self, _target: Option<TargetBinding>) -> AxReadOutcome {
+            match &self.focus {
+                Some(snap) => AxReadOutcome::Resolved(snap.clone()),
+                None => AxReadOutcome::Empty,
+            }
+        }
+    }
+
+    let state_file: ClientStateFile = load_contract_json("client_state_cases.json");
+    assert_eq!(state_file.schema, 1);
+    assert_eq!(state_file.cases.len(), 6);
+
+    for (idx, sc) in state_file.cases.iter().enumerate() {
+        let binding = TargetBinding {
+            pid: 100 + idx as u32,
+            start_time: 1000 + idx as u64,
+        };
+        let focus_snap = sc.client_state.ax_focus.as_ref().map(|f| {
+            // Exercise Windows UIA ControlType -> wire role normalization on Windows cases.
+            let raw_role = if sc.platform == "windows" {
+                match f.role.as_str() {
+                    "document" => "Document",
+                    "field" => "Edit",
+                    other => other,
+                }
+            } else {
+                f.role.as_str()
+            };
+            AxTargetSnapshot {
+                role: raw_role.into(),
+                title: f.title.clone(),
+                dialog: f.context.clone().unwrap_or_default(),
+                ..Default::default()
+            }
+        });
+
+        let (mut backends, _handles) = fakes::backends();
+        backends.probe = Box::new(ContractStateProbe {
+            binding,
+            bundle: sc.client_state.frontmost_bundle.clone(),
+        });
+        backends.ax = Box::new(ContractStateAx { focus: focus_snap });
+
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Drive;
+        let (client_end, mut peer) = mem_pair();
+        let mut client = Client::new(cfg, client_end, backends);
+        send_brain_event(
+            &mut peer,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_contract", "brain": "freefall/0.2" }),
+        );
+        client.start(Duration::from_secs(1)).unwrap();
+        let _ = drain_text_envelopes(&mut peer);
+
+        let cmd_id = format!("c_state_{idx}");
+        send_brain_event(
+            &mut peer,
+            ev::COMMANDS,
+            json!({ "cmds": [{ "cmd_id": cmd_id, "line": "wait 0", "mode": "drive" }] }),
+        );
+        client.pump(Duration::from_millis(200)).unwrap();
+
+        let state_envs: Vec<Envelope> = drain_text_envelopes(&mut peer)
+            .into_iter()
+            .filter(|e| e.kind == ev::CLIENT_STATE)
+            .collect();
+        assert_eq!(
+            state_envs.len(),
+            1,
+            "{}: expected exactly 1 outgoing client.state envelope after command",
+            sc.id
+        );
+        let data = &state_envs[0].data;
+
+        assert_eq!(data["held"], json!(sc.client_state.held), "{}: held mismatch", sc.id);
+        assert_eq!(
+            data["frontmost_app"],
+            Value::Null,
+            "{}: Rust single-screen client must never leak frontmost_app",
+            sc.id
+        );
+        assert_eq!(
+            data["frontmost_bundle"],
+            json!(sc.client_state.frontmost_bundle),
+            "{}: frontmost_bundle mismatch",
+            sc.id
+        );
+        assert!(data.get("pointer").is_none(), "{}: unexpected pointer", sc.id);
+        assert!(data.get("frames_held").is_none(), "{}: unexpected frames_held", sc.id);
+
+        if let Some(exp_focus) = &sc.client_state.ax_focus {
+            let got_focus = data
+                .get("ax_focus")
+                .unwrap_or_else(|| panic!("{}: missing ax_focus in wire client.state", sc.id));
+            let exp_role = if sc.platform == "windows" {
+                exp_focus.role.clone()
+            } else {
+                exp_focus.role.to_ascii_lowercase()
+            };
+            assert_eq!(got_focus["role"], json!(exp_role), "{}: ax_focus.role mismatch", sc.id);
+            assert_eq!(
+                got_focus["title"],
+                json!(exp_focus.title),
+                "{}: ax_focus.title mismatch",
+                sc.id
+            );
+            assert_eq!(
+                got_focus.get("context").and_then(Value::as_str),
+                exp_focus.context.as_deref(),
+                "{}: ax_focus.context mismatch",
+                sc.id
+            );
+            assert_eq!(
+                got_focus["after_cmd"],
+                json!(cmd_id),
+                "{}: ax_focus.after_cmd mismatch",
+                sc.id
+            );
+        } else {
+            assert!(data.get("ax_focus").is_none(), "{}: unexpected ax_focus", sc.id);
+        }
+
+        // Strict brain-side wire schema validation (`#[serde(deny_unknown_fields)]`).
+        let brain_state: brain::ClientState = serde_json::from_value(data.clone())
+            .unwrap_or_else(|e| panic!("{}: wire client.state failed brain::ClientState decode: {e}", sc.id));
+        assert_eq!(brain_state.frontmost_bundle, sc.client_state.frontmost_bundle);
+        assert_eq!(brain_state.frontmost_app, None);
+
+        // Deduplication: immediate sync_state() with unchanged state must not re-emit.
+        client.sync_state().unwrap();
+        let dup_states: Vec<Envelope> = drain_text_envelopes(&mut peer)
+            .into_iter()
+            .filter(|e| e.kind == ev::CLIENT_STATE)
+            .collect();
+        assert!(
+            dup_states.is_empty(),
+            "{}: duplicate unchanged client.state must be suppressed",
+            sc.id
+        );
+    }
 }
