@@ -2709,56 +2709,90 @@ public final class ClientSession {
         return true
     }
 
+    /// Tolerate normal post-move hover highlight shifts (background fill tint,
+    /// focus ring, button glow) on standard non-closed-curve clicks when the
+    /// hovered AX control identity is unchanged, while keeping high-risk,
+    /// confirmed, closed-curve drag, and high-contrast hijack checks strict.
+    private static let hoverLumaThreshold = 48
+
+    private enum LiveTargetState {
+        case unchanged
+        case moderateHoverHighlight
+        case mutated
+    }
+
     private static func liveTargetsUnchanged(_ command: Command, since seq: UInt32,
-                                             mapping: Mapping, history: FrameHistory, afterMove: Bool) -> Bool {
-        guard let point = command.point else { return false }
+                                             mapping: Mapping, history: FrameHistory,
+                                             afterMove: Bool, strictHover: Bool = false) -> Bool {
+        liveTargetsState(command, since: seq, mapping: mapping, history: history,
+                         afterMove: afterMove, strictHover: strictHover) == .unchanged
+    }
+
+    private static func liveTargetsState(_ command: Command, since seq: UInt32,
+                                         mapping: Mapping, history: FrameHistory,
+                                         afterMove: Bool, strictHover: Bool = false) -> LiveTargetState {
+        guard let point = command.point else { return .mutated }
         var targets = [point]
         if case .drag(_, _, let x, let y, let waypoints) = command {
             for wp in waypoints { targets.append((wp.x, wp.y)) }
             targets.append((x, y))
         }
         let isDrag = command.verb == "drag"
+        let dropMatchesStart = isDrag && targets.dropFirst().contains(where: { $0 == point })
         let entries = history.entries
         guard let first = entries.firstIndex(where: { $0.seq == seq }),
-              mapping.shotW > 0, mapping.shotH > 0 else { return false }
+              mapping.shotW > 0, mapping.shotH > 0 else { return .mutated }
         let radius = FinalReviewGate.defaultROIPatchRadius
+        var sawModerateHover = false
         for index in entries.indices.dropFirst(first + 1) {
             let entry = entries[index]
             guard entry.display == nil || entry.display == mapping.display,
-                  let r = entry.changedRect else { return false }
+                  let r = entry.changedRect else { return .mutated }
             if r.isEmpty { continue }
-            guard r.count == 4 else { return false }
+            guard r.count == 4 else { return .mutated }
             let changed = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
             let sameSurface = entry.display == mapping.display
             let sx = Double(entry.grid?.width ?? mapping.shotW) / Double(mapping.shotW)
             let sy = Double(entry.grid?.height ?? mapping.shotH) / Double(mapping.shotH)
-            if !sameSurface && (sx != 1 || sy != 1) { return false }
+            if !sameSurface && (sx != 1 || sy != 1) { return .mutated }
             // Filter by the entire patch in the incoming frame's coordinate
             // space. Never use the drag source as evidence for the drop site.
             let area = changed.insetBy(dx: -ceil(Double(radius) * sx), dy: -ceil(Double(radius) * sy))
-            for target in targets {
+            for (targetIndex, target) in targets.enumerated() {
                 guard area.contains(CGPoint(x: Double(target.x) * sx, y: Double(target.y) * sy)) else { continue }
                 guard let current = entry.grid, let base = entries[first].grid,
                       base.width == mapping.shotW, base.height == mapping.shotH,
-                      (0..<base.width).contains(target.x), (0..<base.height).contains(target.y) else { return false }
+                      (0..<base.width).contains(target.x), (0..<base.height).contains(target.y) else { return .mutated }
                 // Check both accumulated drift and single-frame changes. The
                 // first transition has just one reference.
                 for ref in index == first + 1 ? [first] : [first, index - 1] {
-                    guard let grid = entries[ref].grid else { return false }
+                    guard let grid = entries[ref].grid else { return .mutated }
                     let location = (target.x * grid.width / base.width, target.y * grid.height / base.height)
                     let scaledRadius = max(1, (radius * grid.width + base.width - 1) / base.width,
                                            (radius * grid.height + base.height - 1) / base.height)
                     let scaled = grid.width != current.width || grid.height != current.height
-                    let hovered = afterMove && target == point
+                    let hovered = afterMove && targetIndex == 0 && !dropMatchesStart
+                    let allowScaled = sameSurface && entries[ref].display == mapping.display
+                    let strictThreshold = scaled || hovered ? 16 : FrameGate().threshold
                     if FinalReviewGate.isROIMutated(
                         source: grid, latest: current, around: location, patchRadius: scaledRadius,
-                        lumaThreshold: scaled || hovered ? 16 : FrameGate().threshold, allowCaretBlink: !isDrag,
-                        allowScaledSameSurface: sameSurface && entries[ref].display == mapping.display
-                    ) { return false }
+                        lumaThreshold: strictThreshold, allowCaretBlink: !isDrag,
+                        allowScaledSameSurface: allowScaled
+                    ) {
+                        guard hovered && !strictHover,
+                              !FinalReviewGate.isROIMutated(
+                                  source: grid, latest: current, around: location, patchRadius: scaledRadius,
+                                  lumaThreshold: Self.hoverLumaThreshold, allowCaretBlink: !isDrag,
+                                  allowScaledSameSurface: allowScaled
+                              ) else {
+                            return .mutated
+                        }
+                        sawModerateHover = true
+                    }
                 }
             }
         }
-        return true
+        return sawModerateHover ? .moderateHoverHighlight : .unchanged
     }
 
     /// Run queued commands one at a time; acknowledge each.
@@ -3239,6 +3273,7 @@ public final class ClientSession {
             // Keep patch freshness enabled after confirmation: cmd.frame_seq is the fresh post-approval
             // frame, so pre-pause caret blinks are unaffected while mouseMove->mouseDown hover hijacks are caught.
             let validatePatch = checkPatch || (requireSharedSurfaceGuard && directPixels)
+            let strictHover = wasApproved || cmd.sensitive_intent == true || failClosedOnAXFailure
             var checkedSeq: UInt32?
             func patchIsCurrent(afterMove: Bool = false) -> Bool {
                 guard validatePatch else { return true }
@@ -3246,12 +3281,34 @@ public final class ClientSession {
                 let snapshot = self.history
                 guard let last = snapshot.latest?.seq else { return false }
                 if checkedSeq == last { return true }
-                guard Self.liveTargetsUnchanged(command, since: seq, mapping: mapping,
-                                                history: snapshot, afterMove: afterMove) else {
+                switch Self.liveTargetsState(command, since: seq, mapping: mapping,
+                                             history: snapshot, afterMove: afterMove,
+                                             strictHover: strictHover) {
+                case .unchanged:
+                    checkedSeq = last
+                    return true
+                case .moderateHoverHighlight:
+                    guard let point, let preMoveTarget = target else { return false }
+                    let postHover = inspectPointer(point)
+                    guard !postHover.isFailure, let postTarget = postHover.snapshot, postTarget == preMoveTarget else {
+                        return false
+                    }
+                    guard self.generation == ticket, !self.hasPendingTakeoverStop,
+                          self.surfaceEpoch == surface || !needsView else { return false }
+                    if recipient != nil && reviewRecipient() != recipient { return false }
+                    let afterSnapshot = self.history
+                    guard let afterLast = afterSnapshot.latest?.seq else { return false }
+                    if afterLast != last {
+                        let recheck = Self.liveTargetsState(command, since: seq, mapping: mapping,
+                                                            history: afterSnapshot, afterMove: afterMove,
+                                                            strictHover: strictHover)
+                        guard recheck != .mutated else { return false }
+                    }
+                    checkedSeq = afterLast
+                    return true
+                case .mutated:
                     return false
                 }
-                checkedSeq = last
-                return true
             }
             func requireConfirm(summary: String, refusalError: String = "local_ax_guard_cancelled",
                                 snapshot: AXTargetSnapshot?) {
