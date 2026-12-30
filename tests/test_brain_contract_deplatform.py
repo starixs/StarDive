@@ -604,6 +604,10 @@ def test_no_opened_windows_fg_residue_and_windows_fast_lane_open_verifies_wire(m
                             }
                         )
                     )
+                    # The command receipt and its following frame use the same client clock.
+                    s.media(HEADER.pack(1, at + 0.2, 2) + _jpeg_bytes(color=(40, 50, 60)))
+                    meta = {"seq": 2, "display": 1, "scale": 1.0, "captured": at + 0.1}
+                    await s.receive(json.dumps({"type": "media.frame.meta", "data": meta}))
                     if open_state == "foreground":
                         await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "calc.exe"}}))
 

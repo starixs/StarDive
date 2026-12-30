@@ -206,17 +206,39 @@ def test_open_wire(case, monkeypatch):
     asyncio.run(run())
 
 
+def _input_hints(peer):
+    return [
+        part.get("text", "")
+        for ev in peer.sent
+        if ev.get("type") == "conversation.item.create"
+        for part in ev.get("item", {}).get("content", [])
+        if part.get("type") == "input_text"
+    ]
+
+
 @pytest.mark.parametrize(
     "case",
     [
         "drive_ok",
         "phase2",
+        "quiet",
+        "quiet_background",
+        "quiet_lost_proof",
+        "quiet_too_early",
+        "quiet_reverted",
+        "quiet_held",
+        "quiet_agent_replaced",
+        "quiet_owner_changed",
+        "quiet_epoch",
+        "quiet_ax_lost",
+        "quiet_no_clock",
         "lost",
         "wrong_front",
         "frozen",
         "not_found_fallback",
         "background_denied",
         "non_desktop_denied",
+        "no_owner_proof",
     ],
 )
 def test_windows_desktop_open_wire(case, monkeypatch):
@@ -227,6 +249,9 @@ def test_windows_desktop_open_wire(case, monkeypatch):
         brain_host.as_brain_host(monkeypatch, "windows")
         s.platform = "windows"
         s.desktop = None
+        quiet = case.startswith("quiet")
+        if case == "no_owner_proof":
+            s.owner_proof = None
         if case != "non_desktop_denied":
             s.capabilities.add("input.open_app")
         s.capabilities.add("ax.query")
@@ -250,6 +275,7 @@ def test_windows_desktop_open_wire(case, monkeypatch):
             monkeypatch.setattr(peer, "send", switch_focus)
 
         commands = []
+        receipts, probes = [], []
         original = app.send
 
         def frame(seq):
@@ -258,7 +284,19 @@ def test_windows_desktop_open_wire(case, monkeypatch):
         async def send(raw):
             msg = json.loads(raw)
             if msg["type"] == "ax.query":
-                state = "background" if case == "wrong_front" else "foreground"
+                probes.append(msg["data"]["open_cmd_id"])
+                if case == "quiet_agent_replaced":
+                    s.live = None
+                if case == "quiet_owner_changed":
+                    s.owner_proof = "replacement"
+                if case == "quiet_epoch":
+                    agent._interrupt_seq += 1
+                if case == "quiet_ax_lost":
+                    s.capabilities.discard("ax.query")
+                if case == "quiet_lost_proof":
+                    # The window query is outstanding while a newer JPEG still lacks capture metadata.
+                    frame(3)
+                state = "background" if case in ("wrong_front", "quiet_background") else "foreground"
                 await s.receive(
                     json.dumps(
                         {
@@ -282,9 +320,26 @@ def test_windows_desktop_open_wire(case, monkeypatch):
                 else {"via": "hid-events"}
             )
             result = dict(cmd_id=item["cmd_id"], ok=True, observed=observed)
+            if quiet and len(commands) == 1:
+                receipts.append(item["cmd_id"])
+                result["at"] = 1.5
             await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
             bundle = "other.exe" if case == "wrong_front" else "finch.exe"
             await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": bundle}}))
+            if quiet and len(commands) == 1:
+                # The requested window can already be in front. The heartbeat has new timing but identical pixels.
+                s.media(HEADER.pack(1, 2.0, 2) + _jpeg(640, 400, (30, 0, 0)))
+                meta = dict(seq=2, width=640, height=400, display=1, scale=1)
+                if case != "quiet_no_clock":
+                    meta["captured"] = 1.5 if case == "quiet_too_early" else 1.8
+                await s.receive(json.dumps({"type": "media.frame.meta", "ts": 2.0, "data": meta}))
+                if case == "quiet_held":
+                    s.note_frames_held("screen_paused")
+                if case == "quiet_reverted":
+                    for i, color in [(3, 90), (4, 30)]:
+                        s.media(HEADER.pack(1, float(i), i) + _jpeg(640, 400, (color, 0, 0)))
+                        s.ring.newest().meta.update(meta_received=True, captured=float(i))
+                return
             if case != "frozen":
                 asyncio.get_running_loop().call_soon(frame, len(commands) + 1)
 
@@ -301,13 +356,28 @@ def test_windows_desktop_open_wire(case, monkeypatch):
                     await asyncio.sleep(0)
                 await agent.turn
             instructions = peer.sent[0]["session"]["instructions"]
-            allowed = case not in ("background_denied", "private_denied", "non_desktop_denied")
+            allowed = case not in ("background_denied", "non_desktop_denied", "no_owner_proof")
             assert ("- open " in instructions) == allowed
+            if quiet:
+                assert len(receipts) == 1
+                if case in (
+                    "quiet",
+                    "quiet_background",
+                    "quiet_lost_proof",
+                    "quiet_agent_replaced",
+                    "quiet_owner_changed",
+                    "quiet_epoch",
+                    "quiet_ax_lost",
+                ):
+                    assert probes and set(probes) == set(receipts)
+                else:
+                    assert probes == []
             if not allowed:
                 assert commands == []
-            elif case in ("drive_ok", "phase2"):
+            elif case in ("drive_ok", "phase2", "quiet"):
                 assert commands == ['open "Quartz Finch"', "click 320 200"]
             elif case == "not_found_fallback":
+                assert any("准确显示名称" in hint for hint in _input_hints(peer))
                 assert commands == ['open "Douyin"', "click 320 200"]
                 assert agent.stats["last_error"] == ""
             elif case == "lost":
@@ -315,6 +385,151 @@ def test_windows_desktop_open_wire(case, monkeypatch):
             else:
                 assert commands == ['open "Quartz Finch"']
                 assert agent.stats["last_error"] == "effect_unknown"
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "foreground",
+        "lost",
+        "background",
+        "frozen",
+        "older",
+        "no_capture",
+        "no_query",
+        "interrupted",
+        "held_background",
+        "replaced",
+        "epoch",
+        "owner_lost",
+        "owner_changed",
+        "scope_changed",
+        "pending_meta",
+        "readonly",
+    ],
+)
+@pytest.mark.parametrize("text_input", [False, True])
+def test_windows_fast_lane_open_needs_fresh_foreground(monkeypatch, outcome, text_input):
+    from unittest.mock import AsyncMock, Mock
+
+    async def run():
+        s, _, peer = setup(monkeypatch)
+        s.platform = "windows"
+        s.capabilities.update({"input.open_app", "ax.query"})
+        if outcome == "no_query":
+            s.capabilities.remove("ax.query")
+        agent = QwenDirectLiveAgent(s, heartbeat_s=0.25)
+        if text_input:
+            s._qwen_text_agent = agent
+        else:
+            s.live = agent
+        recorded, reads, query_labels = [], [], []
+        feedback_labels = []
+        emit = s.emit
+
+        async def observe(kind, **data):
+            if kind == "error" and data.get("code") == "task":
+                feedback_labels.append(s.status)
+            await emit(kind, **data)
+
+        monkeypatch.setattr(s, "emit", observe)
+        retire = AsyncMock()
+        remember = Mock()
+        monkeypatch.setattr(agent, "_retire_prestreamed_audio", retire)
+        monkeypatch.setattr(agent.context, "remember_action", remember)
+
+        def frame(seq):
+            s.media(HEADER.pack(1, float(seq), seq) + _jpeg(640, 400, (20, 40, 60)))
+            s.ring.newest().meta.update(meta_received=True, captured=float(seq))
+
+        async def execute(lines, *, step):
+            recorded.extend(lines)
+            step.sent = True
+            observed = {"open": "app", "via": "windows-app", "opened_app": "飞书"}
+            step.record_command(None, {"cmd_id": "c1", "ok": True, "observed": observed})
+            step.acknowledged_at, step.client_at, step.error = s.clock.now(), 2.0, ""
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "feishu.exe"}}))
+            if outcome != "frozen":
+                frame(2 if outcome == "older" else 3)
+                if outcome == "no_capture":
+                    s.ring.newest().meta.pop("captured")
+            return ["ok"]
+
+        async def read(key, kind, timeout, **data):
+            query_labels.append(s.status)
+            reads.append((kind, data.get("open_cmd_id")))
+            if outcome == "interrupted":
+                agent._cancel_event.set()
+            if outcome == "held_background":
+                await s.receive(json.dumps({"type": "client.state", "data": {"frames_held": "paused"}}))
+                await s.receive(json.dumps({"type": "client.state", "data": {}}))
+                return {"open_state": "background"}
+            if outcome == "replaced":
+                if text_input:
+                    s._qwen_text_agent = None
+                else:
+                    s.live = None
+                return {"open_state": "background"}
+            if outcome == "epoch":
+                agent._interrupt_seq += 1
+                return {"open_state": "background"}
+            if outcome == "owner_lost":
+                s.owner_proof = None
+            if outcome == "owner_changed":
+                s.owner_proof = "replacement"
+            if outcome == "scope_changed":
+                s.display += 1
+            if outcome == "pending_meta":
+                s.media(HEADER.pack(1, 4.0, 4) + _jpeg(640, 400, (20, 40, 60)))
+            return {"open_state": {"lost": "unknown", "background": "background"}.get(outcome, "foreground")}
+
+        monkeypatch.setattr(s, "live_act", execute)
+        monkeypatch.setattr(s, "request", read)
+        try:
+            frame(1)
+            readonly = outcome == "readonly"
+            handled = await agent._try_local_fast_lane(
+                "请打开飞书。", prestreamed_audio=not text_input, readonly=readonly, text_input=text_input
+            )
+            assert handled is not readonly
+            assert recorded == ([] if readonly else ['open "飞书"'])
+            assert retire.await_count == int(not readonly and not text_input)
+            assert not peer.sent
+            unverified = ("readonly", "frozen", "older", "no_query", "no_capture")
+            queries = 0 if outcome in unverified else 2 if outcome in ("lost", "background") else 1
+            assert reads == [("ax.query", "c1")] * queries
+            if text_input and not readonly:
+                assert query_labels == ["Working"] * queries
+                if outcome in (
+                    "interrupted",
+                    "held_background",
+                    "owner_lost",
+                    "owner_changed",
+                    "scope_changed",
+                    "replaced",
+                    "epoch",
+                ):
+                    assert not feedback_labels
+                elif outcome != "foreground":
+                    assert feedback_labels == ["Working"]
+                if outcome not in ("replaced", "epoch"):
+                    assert s.status == "Listening"
+            if outcome == "foreground":
+                remember.assert_called_once_with('open "飞书"', "ok")
+                assert agent._target_valid()
+                assert agent._opened_windows_wire["open_cmd_id"] == "c1"
+                await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "other.exe"}}))
+                assert not agent._target_valid()
+            else:
+                remember.assert_not_called()
+                assert agent._opened is None and agent._opened_windows_wire is None
+                assert not agent.stats["local_fast_lane_hits"]
+                if not readonly:
+                    assert 'open "飞书"' in agent._unknown_lines
         finally:
             await agent.close()
 
@@ -330,7 +545,7 @@ def test_windows_invalid_open_recovers_and_marks_acting_transcript(monkeypatch):
         s.platform = "windows"
         s.desktop = None
         s.capabilities.update({"ax.query", "input.open_app"})
-        peer.answers = iter(["open https://example.org\nclick 900 900", "open 浏览器", "done 已打开浏览器"])
+        peer.answers = iter(["open https://example.org\nclick 900 900", "open Microsoft Edge", "done 已打开浏览器"])
 
         commands = []
         original = app.send
@@ -357,7 +572,7 @@ def test_windows_invalid_open_recovers_and_marks_acting_transcript(monkeypatch):
             result = dict(
                 cmd_id=item["cmd_id"],
                 ok=True,
-                observed={"via": "windows-app", "open": "app", "opened_app": "浏览器"},
+                observed={"via": "windows-app", "open": "app", "opened_app": "Microsoft Edge"},
             )
             await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
             asyncio.get_running_loop().call_soon(frame, len(commands) + 1)
@@ -372,8 +587,11 @@ def test_windows_invalid_open_recovers_and_marks_acting_transcript(monkeypatch):
                 while agent.turn is None:
                     await asyncio.sleep(0)
                 await agent.turn
-            # Invalid URL open never dispatched trailing click, then recovered to `open "浏览器"`.
-            assert commands == ['open "浏览器"']
+            # Invalid URL and trailing click never ran. Recover with an installed display name.
+            assert commands == ['open "Microsoft Edge"']
+            instructions = peer.sent[0]["session"]["instructions"]
+            assert "open 浏览器" not in instructions and "准确显示名称" in instructions
+            assert any("准确显示名称" in hint for hint in _input_hints(peer))
             transcripts = [
                 m["data"] for m in app.messages if m.get("type") == "live.transcript" and m["data"]["role"] == "user"
             ]
@@ -451,14 +669,7 @@ def test_windows_open_needs_location_preserved_and_recovers(monkeypatch):
                 await agent.turn
             assert commands == ['open "Microsoft Edge"']
             assert agent.stats["last_error"] == ""
-            sent_texts = [
-                part.get("text", "")
-                for ev in peer.sent
-                if ev.get("type") == "conversation.item.create"
-                for part in ev.get("item", {}).get("content", [])
-                if part.get("type") == "input_text"
-            ]
-            assert any("任务栏或托盘" in t for t in sent_texts)
+            assert any("任务栏或托盘" in t for t in _input_hints(peer))
             replies = [
                 m["data"]["text"]
                 for m in app.messages
@@ -529,6 +740,47 @@ def test_windows_roi_mutation_reobserves_then_dispatches_once(monkeypatch):
                 if m.get("type") == "live.transcript" and m["data"]["role"] == "agent"
             ]
             assert replies == ["已点击目标。"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("clear", ["memory", "permission", "neither"])
+def test_windows_fast_lane_finishes_under_the_original_turn(monkeypatch, clear):
+    from unittest.mock import Mock
+
+    async def run():
+        s, _, peer = setup(monkeypatch)
+        s.platform = "windows"
+        s.capabilities.update({"input.open_app", "ax.query"})
+        s.media(HEADER.pack(1, 1.0, 1) + _jpeg(640, 400, (20, 40, 60)))
+        s.ring.newest().meta.update(meta_received=True, captured=1.0)
+        agent = QwenDirectLiveAgent(s)
+        remember = Mock()
+        monkeypatch.setattr(agent.context, "remember_action", remember)
+        sent = []
+
+        async def dispatch(lines, *, step):
+            sent.extend(lines)
+            step.sent = True
+            if clear == "memory":
+                step.acknowledged_at, step.client_at, step.error = s.clock.now(), 1.0, ""
+                agent.context.revoke_all(writer_active=True)
+                return ["ok"]
+            step.error = "local_ax_guard_confirm"
+            step.confirm_pending = ("one", "确认这一步")
+            if clear == "permission":
+                s._frame_generation += 1
+            return ["denied"]
+
+        monkeypatch.setattr(s, "live_act", dispatch)
+        try:
+            assert await agent._try_local_fast_lane("往下滑", text_input=True)
+            assert len(sent) == 1 and not peer.sent
+            assert (agent._pending_confirm is not None) == (clear == "neither")
+            remember.assert_not_called()
+            assert s.status == "Listening"
         finally:
             await agent.close()
 
