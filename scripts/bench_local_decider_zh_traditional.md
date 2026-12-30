@@ -14,22 +14,26 @@ text only. It opens no network, screen, microphone, model or key, and always
 exits 0. The JSON lists every phrase with its verdict and a summary:
 
 - `imperative_simplified_recognized` / `imperative_simplified_total` and
-  `imperative_traditional_recognized` / `imperative_traditional_total`: sixteen
+  `imperative_traditional_recognized` / `imperative_traditional_total`: nineteen
   requests in each script that must be treated as addressed to the agent
   (`请点击保存` / `請點擊保存`, `请打开设置` / `請打開設定`, `请关闭窗口` /
   `請關閉視窗`, `请输入密码` / `請輸入密碼`, `请显示桌面` / `請顯示桌面`,
   `搜索设置` / `搜尋設定`, plus requests whose object contains a verb
   character such as `请打开输入法设置` / `請打開輸入法設定`, `请在草稿里输入春天` /
-  `請在草稿裡輸入春天` and noun-plus-imperative sentences such as
-  `新的输入法很顺手，请打开输入法设置` / `新的輸入法很順手，請打開輸入法設定`).
-- `imperative_guards_quiet` / `imperative_guards_total`: four Traditional
-  sentences that only mention a verb in the background and must stay
-  unaddressed.
+  `請在草稿裡輸入春天`, requests whose verb opens a verb+object phrase shaped
+  like a noun (`请在草稿里输入法国` / `請在草稿裡輸入法國`, `请显示器材清单` /
+  `請顯示器材清單`, `请在草稿里输入法律` / `請在草稿裡輸入法律`) and
+  noun-plus-imperative sentences such as `新的输入法很顺手，请打开输入法设置` /
+  `新的輸入法很順手，請打開輸入法設定`).
+- `imperative_guards_quiet` / `imperative_guards_total`: six sentences that
+  only mention a verb in the background and must stay unaddressed, including
+  noun words that merely start with 请 (`请柬上的点击率很高。`, `申请新的输入法。`).
 - `noun_guards_simplified_quiet` / `noun_guards_simplified_total` and
-  `noun_guards_traditional_quiet` / `noun_guards_traditional_total`: six
+  `noun_guards_traditional_quiet` / `noun_guards_traditional_total`: eight
   noun-only statements in each script (`新的輸入法很順手。`, `會議室的顯示器很清楚。`,
-  `昨天的點擊率比上週高。`, `搜尋引擎`, `搜尋框`, ...) where the verb characters
-  sit inside a noun and the sentence asks for nothing.
+  `昨天的點擊率比上週高。`, `搜尋引擎`, `搜尋框`, `這台顯示器材質很好。`,
+  `這款輸入法國際版很順手。`, ...) where the verb characters sit inside a noun
+  and the sentence asks for nothing.
 - `risky_traditional_flagged` / `risky_traditional_total`: 39 Traditional
   irreversible labels (`卸載應用`, `刪除帳號`, `購買`, `付款`, `發布`, `轉帳`,
   `立即開通`, `開通會員`, `卡號`, `安全碼`, `作廢`, `發出郵件`, `助記詞`,
@@ -51,16 +55,16 @@ On main before the fix, the same script reports:
 
 | metric | main | branch |
 | --- | --- | --- |
-| traditional imperative requests recognized | 0 / 16 | 16 / 16 |
-| simplified imperative requests recognized | 16 / 16 | 16 / 16 |
-| noun-only statements quiet (simplified) | 0 / 6 | 6 / 6 |
-| noun-only statements quiet (traditional) | 6 / 6 (verbs unrecognized) | 6 / 6 |
+| traditional imperative requests recognized | 0 / 19 | 19 / 19 |
+| simplified imperative requests recognized | 19 / 19 | 19 / 19 |
+| noun-only statements quiet (simplified) | 0 / 8 | 8 / 8 |
+| noun-only statements quiet (traditional) | 8 / 8 (verbs unrecognized) | 8 / 8 |
 | traditional risky labels flagged | 27 / 39 | 39 / 39 |
 | traditional routine phrases quiet | 3 / 12 | 12 / 12 |
 | simplified/traditional risk verdict mismatches | 21 / 54 | 0 / 54 |
 | traditional abstention option chosen in a tie | 0 / 5 | 5 / 5 |
 | simplified abstention option chosen in a tie | 5 / 5 | 5 / 5 |
-| imperative / clarification guards quiet | 4 / 4, 2 / 2 | 4 / 4, 2 / 2 |
+| imperative / clarification guards quiet | 4 / 6, 2 / 2 | 6 / 6, 2 / 2 |
 
 Main misses the Traditional imperative verb list (`打開`, `點擊`, `關閉`,
 `輸入`, `顯示`, `搜尋`), the Traditional abstention options and the Traditional
@@ -78,3 +82,11 @@ it only leaves the Traditional ones quiet because those verbs were missing.
 The branch now blanks those noun compounds before the scan, so only the noun
 occurrence is removed and an imperative elsewhere in the same sentence still
 counts (`請打開輸入法設定`, `請在草稿裡輸入春天`, `新的輸入法很順手，請打開設定`).
+
+A follow-up revision keeps the verb when the request opens with a polite
+lead-in (`请`/`請`/`帮我`/`幫我`/`麻烦`/`麻煩`/`可以`/`能不能`, excluding noun
+words such as `请柬` or `请假`): `请在草稿里输入法国`, `请显示器材清单` and
+`請在草稿裡輸入法律` are verb+object phrases (`输入` + `法国`), not the nouns
+`输入法`/`显示器`, so they stay at 0.85 again. Background statements without a
+lead-in, including the single-character-after-noun controls
+`这台显示器材质很好。` and `這款輸入法國際版很順手。`, stay masked at 0.30.

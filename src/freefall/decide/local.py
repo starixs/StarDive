@@ -162,6 +162,16 @@ _IMPERATIVE_NOUNS = re.compile(
     "搜索引擎|搜尋引擎|搜索框|搜尋框|搜索栏|搜尋欄|搜索记录|搜尋紀錄|搜尋記錄|"
     "搜索历史|搜尋歷史"
 )
+# A request opened by a polite lead-in is addressed to the agent even when
+# its only verb characters also spell a noun: "请在草稿里输入法国" is the verb
+# 输入 plus the object 法国, not the noun 输入法 plus 国. Background speech
+# ("这台显示器材质很好。") has no lead-in, so the noun mask still applies.
+# Words that merely start with 请 (请柬, 请假, ...) are not request lead-ins.
+_ZH_REQUEST_LEAD = re.compile(
+    r"^(?:请你帮我|請你幫我|请帮我|請幫我|麻烦你|麻煩你|请你|請你|帮我|幫我|你帮我|你幫我|"
+    r"能不能|可不可以|可以|能否|麻烦|麻煩|"
+    r"请(?!柬|假|教|客|示|求|愿|帖|缨|战|安|罪)|請(?!柬|假|教|客|示|求|願|帖|纓|戰|安|罪))"
+)
 
 
 # Invisible characters an app (or a page) can put inside a word: zero-width
@@ -279,11 +289,13 @@ def risky(text: str) -> bool:
 
 def imperative(text: str) -> bool:
     s = text.strip()
-    return bool(
-        IMPERATIVE.match(s)
-        or IMPERATIVE_I18N.match(s)
-        or IMPERATIVE_I18N_PLAIN.search(_IMPERATIVE_NOUNS.sub(" ", text))
-    )
+    if IMPERATIVE.match(s) or IMPERATIVE_I18N.match(s):
+        return True
+    if _ZH_REQUEST_LEAD.match(s):
+        # A request lead-in keeps verb characters that open a verb+object
+        # phrase shaped like one of the nouns above ("输入法国", "显示器材清单").
+        return bool(IMPERATIVE_I18N_PLAIN.search(text))
+    return bool(IMPERATIVE_I18N_PLAIN.search(_IMPERATIVE_NOUNS.sub(" ", text)))
 
 
 def risk_level(text: str, levels: int = 5) -> float:

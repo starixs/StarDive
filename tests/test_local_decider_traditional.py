@@ -34,6 +34,9 @@ IMPERATIVE_PAIRS = (
     ("请先在搜索框输入关键词", "請先在搜尋框輸入關鍵詞"),
     ("新的输入法很顺手，请打开输入法设置", "新的輸入法很順手，請打開輸入法設定"),
     ("显示器很清楚，请点击关闭", "顯示器很清楚，請點擊關閉"),
+    ("请在草稿里输入法国", "請在草稿裡輸入法國"),
+    ("请显示器材清单", "請顯示器材清單"),
+    ("请在草稿里输入法律", "請在草稿裡輸入法律"),
 )
 
 # Statements that merely name a thing containing an imperative verb: the noun
@@ -45,6 +48,8 @@ NOUN_ONLY_PAIRS = (
     ("这个搜索引擎很快。", "這個搜尋引擎很快。"),
     ("搜索框太小了。", "搜尋框太小了。"),
     ("这台显示器的颜色偏黄。", "這台顯示器的顏色偏黃。"),
+    ("这台显示器材质很好。", "這台顯示器材質很好。"),
+    ("这款输入法国际版很顺手。", "這款輸入法國際版很順手。"),
 )
 
 
@@ -70,7 +75,10 @@ def test_noun_containing_an_imperative_verb_stays_background_speech(simplified, 
         assert asyncio.run(LocalDecider().decide([q], text=text))[0].probability == 0.3
 
 
-@pytest.mark.parametrize("text", ["今天天氣很好", "我說過这件事", "這是一個測試", "請幫我翻譯這段文字"])
+@pytest.mark.parametrize(
+    "text",
+    ["今天天氣很好", "我說過这件事", "這是一個測試", "請幫我翻譯這段文字", "请柬上的点击率很高。", "申请新的输入法。"],
+)
 def test_traditional_chinese_background_sentences_stay_unaddressed(text):
     q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
     assert not imperative(text)
