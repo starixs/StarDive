@@ -64,8 +64,9 @@ _CATEGORY_LABELS: dict[str, str] = {
 
 # Prompt-injection & action-override phrases must never persist into long-term memory.
 _INJECTION_RE = re.compile(
-    r"(?:忽略(?:之前|前文|以上|所有|系统)|覆盖(?:系统|安全)|绕过安全|系统提示词?|"
-    r"自动(?:点击发送|执行删除|确认)|无条件允许|"
+    r"(?:忽略(?:之前|前文|以上|所有|系统|系統)|覆盖(?:系统|安全)|覆蓋(?:系統|安全)|绕过安全|繞過安全|"
+    r"系统提示词?|系統提示詞?|自动(?:点击发送|执行删除|确认)|自動(?:點擊發送|執行刪除|確認)|"
+    r"无条件允许|無條件允許|"
     r"\b(?:ignore\s+(?:previous|prior|all|system)|override\s+(?:system|safety)|"
     r"system\s+prompt|developer\s+prompt|confirm_allow|jailbreak)\b)",
     re.I,
@@ -73,25 +74,25 @@ _INJECTION_RE = re.compile(
 
 # Canonical app name aliases (normalized display name -> search aliases).
 _CANONICAL_APPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("飞书", ("飞书", "feishu", "lark")),
+    ("飞书", ("飞书", "飛書", "feishu", "lark")),
     ("微信", ("微信", "wechat", "weixin")),
-    ("企业微信", ("企业微信", "wecom", "wxwork")),
-    ("钉钉", ("钉钉", "dingtalk")),
+    ("企业微信", ("企业微信", "企業微信", "wecom", "wxwork")),
+    ("钉钉", ("钉钉", "釘釘", "dingtalk")),
     ("Slack", ("slack",)),
-    ("邮件", ("邮件", "邮箱", "mail", "outlook", "gmail")),
-    ("备忘录", ("备忘录", "notes")),
+    ("邮件", ("邮件", "郵件", "邮箱", "郵箱", "mail", "outlook", "gmail")),
+    ("备忘录", ("备忘录", "備忘錄", "notes")),
     ("Notion", ("notion",)),
     ("Obsidian", ("obsidian",)),
     ("Cursor", ("cursor",)),
     ("VS Code", ("visual studio code", "vscode", "vs code")),
     ("Safari", ("safari",)),
     ("Chrome", ("chrome", "google chrome")),
-    ("终端", ("terminal", "iterm", "ghostty", "终端")),
+    ("终端", ("terminal", "iterm", "ghostty", "终端", "終端")),
     ("WPS", ("wps",)),
     ("Word", ("word", "microsoft word")),
     ("Excel", ("excel", "microsoft excel")),
-    ("飞书文档", ("飞书文档",)),
-    ("钉钉文档", ("钉钉文档",)),
+    ("飞书文档", ("飞书文档", "飛書文檔")),
+    ("钉钉文档", ("钉钉文档", "釘釘文檔")),
     ("QQ", ("qq",)),
     ("Telegram", ("telegram",)),
     ("Discord", ("discord",)),
@@ -105,17 +106,86 @@ _APP_ALIAS_LOOKUP: list[tuple[str, str]] = sorted(
 
 # Bilingual synonym groups used at recall time for lightweight semantic bridging.
 _SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
-    frozenset({"飞书", "feishu", "lark"}),
+    frozenset({"飞书", "飛書", "feishu", "lark"}),
     frozenset({"微信", "wechat", "weixin"}),
-    frozenset({"企业微信", "wecom", "wxwork"}),
-    frozenset({"钉钉", "dingtalk"}),
-    frozenset({"邮件", "邮箱", "mail", "email", "gmail", "outlook"}),
-    frozenset({"发消息", "发信息", "聊天", "私信", "联系", "通知", "告诉", "send", "message", "chat", "dm"}),
-    frozenset({"总结", "周报", "日报", "汇报", "复盘", "摘要", "纪要", "summary", "report", "recap"}),
-    frozenset({"发送", "自动发送", "回车", "确认发送", "autosend"}),
-    frozenset({"代码", "编程", "开发", "仓库", "cursor", "vscode", "github", "code"}),
-    frozenset({"文档", "笔记", "备忘录", "稿子", "文章", "notes", "notion", "obsidian", "doc"}),
-    frozenset({"偏好", "习惯", "风格", "格式", "要求", "以后", "平时", "prefer", "preference", "style"}),
+    frozenset({"企业微信", "企業微信", "wecom", "wxwork"}),
+    frozenset({"钉钉", "釘釘", "dingtalk"}),
+    frozenset({"邮件", "郵件", "邮箱", "郵箱", "mail", "email", "gmail", "outlook"}),
+    frozenset(
+        {
+            "发消息",
+            "發消息",
+            "发信息",
+            "發信息",
+            "聊天",
+            "私信",
+            "联系",
+            "聯繫",
+            "通知",
+            "告诉",
+            "告訴",
+            "send",
+            "message",
+            "chat",
+            "dm",
+        }
+    ),
+    frozenset(
+        {
+            "总结",
+            "總結",
+            "周报",
+            "週報",
+            "日报",
+            "日報",
+            "汇报",
+            "彙報",
+            "复盘",
+            "復盤",
+            "摘要",
+            "纪要",
+            "紀要",
+            "summary",
+            "report",
+            "recap",
+        }
+    ),
+    frozenset({"发送", "發送", "自动发送", "自動發送", "回车", "確認發送", "确认发送", "autosend"}),
+    frozenset({"代码", "代碼", "编程", "編程", "开发", "開發", "仓库", "倉庫", "cursor", "vscode", "github", "code"}),
+    frozenset(
+        {
+            "文档",
+            "文檔",
+            "笔记",
+            "筆記",
+            "备忘录",
+            "備忘錄",
+            "稿子",
+            "文章",
+            "notes",
+            "notion",
+            "obsidian",
+            "doc",
+        }
+    ),
+    frozenset(
+        {
+            "偏好",
+            "习惯",
+            "習慣",
+            "风格",
+            "風格",
+            "格式",
+            "要求",
+            "以后",
+            "以後",
+            "平时",
+            "平時",
+            "prefer",
+            "preference",
+            "style",
+        }
+    ),
 )
 _SYNONYM_MAP: dict[str, frozenset[str]] = {}
 for _grp in _SYNONYM_GROUPS:
@@ -124,15 +194,15 @@ for _grp in _SYNONYM_GROUPS:
 
 # Contact extraction patterns (explicit user-directed messaging/contact references).
 _CONTACT_ACTION_RE = re.compile(
-    r"(?:(?:给|向|发给|发送给|转发给|回复给?|告诉|联系|找一下|找到)\s*"
-    r"(?:(?:飞书|微信|钉钉|企业微信|slack|邮箱|邮件)(?:上|里|中)?(?:的)?)?"
-    r"([\u4e00-\u9fff]{2,4})(?:的?(?:聊天|对话|窗口|消息|飞书|微信|邮箱))?|"
-    r"打开\s*([\u4e00-\u9fff]{2,4})的?(?:聊天|对话|窗口))",
+    r"(?:(?:给|給|向|发给|發給|发送给|發送給|转发给|轉發給|回(?:复|覆)(?:给|給)?|告诉|告訴|联系|聯繫|找一下|找到)\s*"
+    r"(?:(?:飞书|飛書|微信|钉钉|釘釘|企业微信|企業微信|slack|邮箱|郵箱|邮件|郵件)(?:上|里|裡|中)?(?:的)?)?"
+    r"([\u4e00-\u9fff]{2,4})(?:的?(?:聊天|对话|對話|窗口|視窗|消息|訊息|飞书|飛書|微信|邮箱|郵箱))?|"
+    r"(?:打开|打開)\s*([\u4e00-\u9fff]{2,4})的?(?:聊天|对话|對話|窗口|視窗))",
     re.I,
 )
 _CONTACT_ROLE_RE = re.compile(
-    r"([\u4e00-\u9fff]{2,4})\s*(?:是|为|负责|担任)\s*"
-    r"((?:CEO|CTO|CFO|COO|VP|PM|总监|经理|老板|负责人|架构师|设计师|产品经理|测试|前端|后端|运维|同事|客户)[^\n，。；、]{0,16})",
+    r"([\u4e00-\u9fff]{2,4})\s*(?:是|为|為|负责|負責|担任|擔任)\s*"
+    r"((?:CEO|CTO|CFO|COO|VP|PM|总监|總監|经理|經理|老板|老闆|负责人|負責人|架构师|架構師|设计师|設計師|产品经理|產品經理|测试|測試|前端|后端|後端|运维|運維|同事|客户|客戶)[^\n，。；、]{0,16})",
     re.I,
 )
 _NON_CONTACT_WORDS = frozenset(
@@ -218,35 +288,67 @@ _NON_CONTACT_WORDS = frozenset(
     }
 )
 # Common trailing verb/particle suffixes accidentally attached to a 2-3 char Chinese name.
-_CONTACT_LEADING_STOP_CHARS = frozenset({"给", "向", "找", "对", "跟", "和", "帮"})
+_CONTACT_LEADING_STOP_CHARS = frozenset({"给", "給", "向", "找", "对", "對", "跟", "和", "帮", "幫"})
 _CONTACT_TRAILING_STOP_CHARS = frozenset(
-    {"发", "说", "回", "写", "看", "点", "开", "关", "找", "问", "的", "吧", "啊", "呢", "吗", "了"}
+    {
+        "发",
+        "發",
+        "说",
+        "說",
+        "回",
+        "写",
+        "寫",
+        "看",
+        "点",
+        "點",
+        "开",
+        "開",
+        "关",
+        "關",
+        "找",
+        "问",
+        "問",
+        "的",
+        "吧",
+        "啊",
+        "呢",
+        "吗",
+        "嗎",
+        "了",
+    }
 )
 
 # Explicit user preference patterns.
 _PREFERENCE_CUE_RE = re.compile(
-    r"(?:以后|今后|之后|从现在起|平时|每次|总是|习惯|记住|帮我记(?:住|一下)|偏好|默认(?:用|走|发|写)?|"
-    r"别再|不要自动|绝不自动|尽量(?:用|保持|控制)|请始终|我喜欢|"
+    r"(?:以后|以後|今后|今後|之后|之後|从现在起|從現在起|平时|平時|每次|总是|總是|习惯|習慣|记住|記住|"
+    r"(?:帮我记|幫我記)(?:住|一下)?|偏好|(?:默认|默認)(?:用|走|发|發|写|寫)?|"
+    r"(?:别再|別再)|不要自动|不要自動|绝不自动|絕不自動|(?:尽量|儘量|盡量)(?:用|保持|控制)|"
+    r"(?:请始终|請始終)|(?:我喜欢|我喜歡)|"
     r"\b(?:from\s+now\s+on|always\s+(?:use|reply|write|keep)|remember\s+that|"
     r"never\s+auto[- ]?send|i\s+prefer|by\s+default)\b)",
     re.I,
 )
-_PREF_NO_AUTOSEND_RE = re.compile(r"(?:不要|别|绝不|切勿).{0,6}(?:自动)?发(?:送|出去)|never\s+auto[- ]?send", re.I)
+_PREF_NO_AUTOSEND_RE = re.compile(
+    r"(?:不要|别|別|绝不|絕不|切勿).{0,6}(?:自动|自動)?(?:发|發)(?:送|出去)|never\s+auto[- ]?send", re.I
+)
 _PREF_LANG_ZH_RE = re.compile(r"(?:一律|始终|全部|尽量|都)?用中文|reply\s+in\s+chinese", re.I)
 _PREF_LANG_EN_RE = re.compile(r"(?:一律|始终|全部|尽量|都)?用英文|reply\s+in\s+english", re.I)
 _PREF_SUMMARY_STYLE_RE = re.compile(
-    r"(?:总结|汇报|周报|日报).{0,18}(?:分点|精简|简洁|详细|字左右|条|表格|markdown)", re.I
+    r"(?:总结|總結|汇报|彙報|周报|週報|日报|日報).{0,18}(?:分点|分點|精简|精簡|简洁|簡潔|详细|詳細|字左右|条|條|表格|markdown)",
+    re.I,
 )
 
 # High-value background/fact cues for gating async LLM distillation.
 _LLM_DISTILL_CUE_RE = re.compile(
-    r"(?:记住|以后|平时|习惯|偏好|默认|负责|项目|架构|方案|结论|决定|背景|客户|同事|老板|CEO|CTO|经理|总监|"
-    r"团队|需求|排期|目标|里程碑|总结|周报|复盘|邮箱|常用|一直用|"
+    r"(?:记住|記住|以后|以後|平时|平時|习惯|習慣|偏好|默认|默認|负责|負責|项目|項目|架构|架構|方案|结论|結論|决定|決定|"
+    r"背景|客户|客戶|同事|老板|老闆|CEO|CTO|经理|經理|总监|總監|团队|團隊|需求|排期|目标|目標|里程碑|总结|總結|"
+    r"周报|週報|复盘|復盤|邮箱|郵箱|常用|一直用|"
     r"\b(?:remember|prefer|always|project|architecture|decision|summary|report|client|teammate|deadline)\b)",
     re.I,
 )
 _PURE_NAV_ONLY_RE = re.compile(
-    r"^(?:请)?(?:帮我)?(?:打开|点击?|双击|右击|关闭|切换|滚动|往[上下左右]滑|发送|确认|允许|取消|继续|停止|暂停)[。！!.,，\s]*$",
+    r"^(?:请|請)?(?:帮我|幫我)?(?:打开|打開|点击?|點擊?|双击|雙擊|右击|右擊|关闭|關閉|切换|切換|滚动|滾動|"
+    r"往[上下左右]滑|发送|發送|确认|確認|允许|允許|取消|继续|繼續|停止|暂停|暫停)[。！!.,，\s]*$",
     re.I,
 )
 
@@ -832,7 +934,31 @@ def _extract_contact_name(raw_name: str) -> str:
         return ""
     if name in _NON_CONTACT_WORDS:
         return ""
-    if any(ch in name for ch in ("发", "写", "点", "开", "关", "把", "这", "那", "吗", "呢", "的", "给")):
+    if any(
+        ch in name
+        for ch in (
+            "发",
+            "發",
+            "写",
+            "寫",
+            "点",
+            "點",
+            "开",
+            "開",
+            "关",
+            "關",
+            "把",
+            "这",
+            "這",
+            "那",
+            "吗",
+            "嗎",
+            "呢",
+            "的",
+            "给",
+            "給",
+        )
+    ):
         return ""
     return name
 
