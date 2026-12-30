@@ -1303,6 +1303,61 @@ impl Drop for LiveIdleReset<'_> {
     }
 }
 
+/// Symmetric 3-flag OS screen/session availability gate (`CAP-LIFE-01`, mirroring
+/// macOS `ClientSession.displayAsleep || screenLocked || sessionInactive`).
+pub(crate) struct ScreenAvailabilityGate {
+    state: Mutex<(bool, bool, bool)>,
+    unavailable: Arc<AtomicBool>,
+}
+
+impl Default for ScreenAvailabilityGate {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new((false, false, false)),
+            unavailable: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl ScreenAvailabilityGate {
+    pub(crate) fn apply_event(&self, event: crate::session_lock::SystemAvailabilityEvent) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match event {
+            crate::session_lock::SystemAvailabilityEvent::Unavailable("display_off" | "system_suspend") => {
+                s.0 = true;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Available("display_on" | "system_resume") => {
+                s.0 = false;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Unavailable("screen_lock") => {
+                s.1 = true;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Available("screen_unlock") => {
+                s.1 = false;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Unavailable("session_disconnect") => {
+                s.2 = true;
+            }
+            crate::session_lock::SystemAvailabilityEvent::Available("session_connect") => {
+                s.2 = false;
+            }
+            _ => {}
+        }
+        let unavailable = s.0 || s.1 || s.2;
+        self.unavailable.store(unavailable, Ordering::Release);
+        unavailable
+    }
+
+    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.unavailable)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_unavailable(&self) -> bool {
+        self.unavailable.load(Ordering::Acquire)
+    }
+}
+
 /// Tauri Managed State hosting the persistent Rust Core WebSocket session.
 pub struct SessionHost {
     official: bool,
@@ -1317,6 +1372,7 @@ pub struct SessionHost {
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
     raixis_profile: Arc<Mutex<Option<RaixisProfile>>>,
+    screen_gate: Arc<ScreenAvailabilityGate>,
 }
 
 impl SessionHost {
@@ -1330,6 +1386,7 @@ impl SessionHost {
         let voice_player = Arc::new(NativeVoicePlayer::new());
         let voice_enabled = Arc::new(AtomicBool::new(false));
         let raixis_profile = Arc::new(Mutex::new(None));
+        let screen_gate = Arc::new(ScreenAvailabilityGate::default());
 
         let (tx, rx) = mpsc::channel::<HostCmd>();
         let shutdown_w = Arc::clone(&shutdown_flag);
@@ -1379,7 +1436,16 @@ impl SessionHost {
             voice_player,
             voice_enabled,
             raixis_profile,
+            screen_gate,
         }
+    }
+
+    pub(crate) fn apply_system_availability(&self, event: crate::session_lock::SystemAvailabilityEvent) -> bool {
+        self.screen_gate.apply_event(event)
+    }
+
+    pub(crate) fn screen_unavailable_flag(&self) -> Arc<AtomicBool> {
+        self.screen_gate.flag()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -3430,6 +3496,7 @@ fn ensure_connected_session_coded<'a>(
 
         let mut client = Client::new(cfg, transport, backends);
         client.final_gate().bind_run(run.input.token.clone());
+        client.bind_screen_unavailable(app.state::<SessionHost>().screen_unavailable_flag());
         client.set_voice_output(Box::new(SharedVoiceOutput::new(
             Arc::clone(voice_player),
             Arc::clone(voice_enabled),
@@ -5642,6 +5709,9 @@ fn resolve_oss_service(provider: &str, req: &Value, service_home: &Path) -> Resu
         .filter(|s| !s.is_empty())
         .map(validate_base_url)
         .transpose()?;
+    if let Some(ref url) = base_url {
+        crate::endpoint_integrity::verify_runtime_base_url(service_home, provider, url)?;
+    }
 
     if provider == "ollama" {
         let raw_model = req["model"]
@@ -7043,6 +7113,7 @@ mod tests {
             voice_player: Arc::new(NativeVoicePlayer::new()),
             voice_enabled: Default::default(),
             raixis_profile: Default::default(),
+            screen_gate: Default::default(),
         };
         let mut samples = Vec::new();
         thread::scope(|scope| {
@@ -7450,7 +7521,18 @@ mod tests {
         assert!(resolved.keys.is_empty());
 
         let temp = std::env::temp_dir().join(format!("stardive-sh-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
         let _ = fs::create_dir_all(&temp);
+        // Unsealed custom baseUrl must fail closed before Settings sealing (`CAP-SEC-02`).
+        assert!(
+            resolve_oss_service(
+                "ollama",
+                &json!({"model": "qwen3-vl:4b-instruct", "baseUrl": "http://127.0.0.1:11434/v1"}),
+                &temp,
+            )
+            .is_err()
+        );
+        crate::endpoint_integrity::seal_from_settings(&temp, &json!({"ollama": "http://127.0.0.1:11434/v1"})).unwrap();
         let ollama = resolve_oss_service(
             "ollama",
             &json!({"model": "qwen3-vl:4b-instruct", "baseUrl": "http://127.0.0.1:11434/v1"}),
@@ -7459,6 +7541,15 @@ mod tests {
         .unwrap();
         assert_eq!(ollama.spec, "ollama:qwen3-vl:4b-instruct");
         assert_eq!(ollama.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
+        // Tampered baseUrl that differs from the sealed value must fail closed.
+        assert!(
+            resolve_oss_service(
+                "ollama",
+                &json!({"model": "qwen3-vl:4b-instruct", "baseUrl": "http://127.0.0.1:19999/v1"}),
+                &temp,
+            )
+            .is_err()
+        );
         let Err(chatgpt_err) = resolve_oss_service("chatgpt", &json!({}), &temp) else {
             panic!("Windows unexpectedly accepted ChatGPT");
         };
@@ -7493,6 +7584,28 @@ mod tests {
         assert!(validate_base_url("http://example.com/v1").is_err());
         assert!(validate_base_url("https://example.com/v1").is_ok());
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn screen_availability_gate_tracks_three_independent_os_conditions() {
+        use crate::session_lock::SystemAvailabilityEvent::{Available, Unavailable};
+
+        let gate = ScreenAvailabilityGate::default();
+        assert!(!gate.is_unavailable());
+        assert!(gate.apply_event(Unavailable("display_off")));
+        assert!(gate.apply_event(Unavailable("screen_lock")));
+        // Display wakes while screen is still locked -> gate stays unavailable!
+        assert!(gate.apply_event(Available("display_on")));
+        assert!(gate.is_unavailable());
+        // Unlocking clears the last active bit -> screen becomes available.
+        assert!(!gate.apply_event(Available("screen_unlock")));
+        assert!(!gate.is_unavailable());
+        // Session disconnect + system suspend require both to clear.
+        assert!(gate.apply_event(Unavailable("session_disconnect")));
+        assert!(gate.apply_event(Unavailable("system_suspend")));
+        assert!(gate.apply_event(Available("system_resume")));
+        assert!(!gate.apply_event(Available("session_connect")));
+        assert!(!gate.is_unavailable());
     }
 
     #[test]

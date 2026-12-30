@@ -5,7 +5,7 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
-function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,...options},op) {
+function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,endpointIntegrityHMAC,...options},op) {
   if(op==="task")options.confirmTimeout=confirmTimeout;
   if(op==="live")options.read=!official&&read===true;
   if(externalControl===true)options.externalControl=true;
@@ -176,7 +176,43 @@ let official=true;
 const voiceSectionTitle=()=>official?"账号与语音":"模型与语音";
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
+  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
+let endpointTamperNotice=false;
+async function verifyStoredEndpoints(){
+  endpointTamperNotice=false;
+  if(official)return;
+  const raw=localStorage.getItem(prefKey());
+  if(raw===null)return;
+  const saved=storedPrefs(raw);
+  const rawUrls=cleanStringMap(saved.providerBaseUrls);
+  const sig=typeof saved.endpointIntegrityHMAC==="string"?saved.endpointIntegrityHMAC.trim():"";
+  try{
+    const res=await invoke("verify_endpoints",{providerBaseUrls:rawUrls,signature:sig||null});
+    if(!res||typeof res!=="object")return;
+    const next={...saved,providerBaseUrls:cleanStringMap(res.providerBaseUrls),endpointIntegrityHMAC:typeof res.signature==="string"?res.signature.trim():""};
+    localStorage.setItem(prefKey(),JSON.stringify(next));
+    if(res.tampered===true)endpointTamperNotice=true;
+  }catch{
+    const next={...saved,providerBaseUrls:{},endpointIntegrityHMAC:""};
+    try{localStorage.setItem(prefKey(),JSON.stringify(next));}catch{}
+    endpointTamperNotice=true;
+  }
+}
+async function sealEndpoints(p){
+  if(official)return;
+  const cleaned=cleanStringMap(p.providerBaseUrls);
+  p.providerBaseUrls=cleaned;
+  try{
+    const res=await invoke("seal_endpoints",{providerBaseUrls:cleaned});
+    if(res&&typeof res==="object"){
+      if(res.providerBaseUrls&&typeof res.providerBaseUrls==="object"){
+        p.providerBaseUrls=cleanStringMap(res.providerBaseUrls);
+      }
+      if(typeof res.signature==="string")p.endpointIntegrityHMAC=res.signature.trim();
+      save(p);
+    }
+  }catch{}
+}
 function storedPrefs(raw){
   try{
     const value=JSON.parse((raw===undefined?localStorage.getItem(prefKey()):raw)||"{}");
@@ -217,6 +253,7 @@ function prefs(raw) {
   p.voiceRate=Number.isFinite(p.voiceRate)?Math.max(.5,Math.min(1.5,p.voiceRate)):1;
   p.providerModels=cleanStringMap(p.providerModels);
   p.providerBaseUrls=cleanStringMap(p.providerBaseUrls);
+  p.endpointIntegrityHMAC=typeof saved.endpointIntegrityHMAC==="string"?saved.endpointIntegrityHMAC.trim():"";
   if(typeof p.ollamaModel==="string"&&p.ollamaModel.trim()&&!p.providerModels.ollama){
     p.providerModels.ollama=p.ollamaModel.trim();
   }
@@ -225,6 +262,7 @@ function prefs(raw) {
     p.provider="raixis";
     p.providerModels={};
     p.providerBaseUrls={};
+    p.endpointIntegrityHMAC="";
     p.speech="raixis-live";
     p.speechLanguage="";
     p.read=false;
@@ -2153,6 +2191,7 @@ function settings(){
       if(m)p.providerModels[provider]=m; else delete p.providerModels[provider];
       if(u)p.providerBaseUrls[provider]=u; else delete p.providerBaseUrls[provider];
       save(p);
+      await sealEndpoints(p);
     }
     keyBusy=true;
     const data=op==="save"
@@ -2209,7 +2248,9 @@ function settings(){
       if(trimmed)p[mapName][key]=trimmed;
       else delete p[mapName][key];
       if(mapName==="providerModels"&&key==="ollama")p.ollamaModel=trimmed;
-      save(p);render();
+      save(p);
+      if(mapName==="providerBaseUrls")void sealEndpoints(p);
+      render();
     };
     $("ollamaModel").value=p.providerModels.ollama||p.ollamaModel||"";
     $("ollamaModel").onchange=()=>syncCustomField("ollama",$("ollamaModel").value,"providerModels");
@@ -4775,10 +4816,13 @@ function island(){
   globalThis.StarDiveI18n?.applyDocument?.(document,prefs().uiLanguage);
   publishActivity();ready();edit(false);
 }
-invoke("official_build").then(value=>{
+invoke("official_build").then(async value=>{
   official=value!==false;
   globalThis.__STARDIVE_PREF_KEY__=prefKey();
-  if(!official)Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"});
+  if(!official){
+    Object.assign(defaults,{provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"});
+    await verifyStoredEndpoints();
+  }
   if($("settings"))settings();else island();
 },()=>{
   try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}

@@ -438,7 +438,8 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
     assert f"QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['normal']}" in rust_ax_guard
     assert f"APPROVED_QUERY_BUDGET_MS: u64 = {adapt['ax_query_budget_ms']['windows']['sensitive']}" in rust_ax_guard
     assert f"static let focusHintLifetime = {adapt['dialog_hint_ttl_s']['macos_focus_hint_s']}" in swift_client_session
-    assert f"Duration::from_secs({int(adapt['dialog_hint_ttl_s']['windows_dialog_ttl_s'])})" in rust_session
+    win_dialog_ttl_ms = int(round(adapt["dialog_hint_ttl_s"]["windows_dialog_ttl_s"] * 1000))
+    assert f"Duration::from_millis({win_dialog_ttl_ms})" in rust_session
 
     # Budget params contract binding across Python, macOS Swift, and Windows Rust
     budget = _load_json("budget_params.json")["token_budget"]

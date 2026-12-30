@@ -125,11 +125,9 @@
         "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
       },
       "windows": {
-        "status": "pending",
-        "code": ["clients/core/src/ax_guard.rs", "clients/windows/src/win/ax_guard.rs"],
-        "tests": ["clients/core/tests/client_contract.rs"],
-        "reason": "PR #899 landed macOS-only AX help/identifier matching, child icon-button label recovery, and high-risk top-level window title promotion; Windows AxTargetSnapshot and UIA probe still lack AutomationId, child text recovery, window-title promotion, and dialog hint TTL alignment (5.0 s vs macOS 0.75 s focusHintLifetime).",
-        "tracking": "phase2-align-security-899-windows"
+        "status": "implemented",
+        "code": ["clients/core/src/ax_guard.rs", "clients/core/src/session.rs", "clients/windows/src/win/ax_guard.rs"],
+        "tests": ["clients/core/tests/client_contract.rs", "clients/core/tests/session_fake.rs"]
       }
     },
     {
@@ -175,11 +173,9 @@
         "tests": ["app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
       },
       "windows": {
-        "status": "pending",
-        "code": ["clients/windows/src/win/review.rs"],
-        "tests": ["clients/core/tests/session_fake.rs"],
-        "reason": "PR #899 upgraded macOS SecureFieldMask to scan up to 6 visible PIDs with cached retention; Windows CaptureSecureMask still scans only 1 active PID and drops masks on focus switch.",
-        "tracking": "phase2-align-security-899-windows"
+        "status": "implemented",
+        "code": ["clients/windows/src/win/review.rs", "clients/windows/src/winlist.rs"],
+        "tests": ["clients/windows/src/win/review.rs", "clients/windows/src/winlist.rs"]
       }
     },
     {
@@ -193,11 +189,9 @@
         "tests": ["app/Tests/FreefallCoreTests/EndpointIntegrityAndDisclosureTests.swift"]
       },
       "windows": {
-        "status": "pending",
-        "code": ["clients/windows-app/ui/app.js", "clients/windows-app/src-tauri/src/session_host.rs"],
-        "tests": ["clients/windows-app/tests/settings.cjs"],
-        "reason": "PR #899 added Keychain HMAC-SHA256 sealing for macOS persisted endpoints; Windows still persists custom providerBaseUrls in unsealed WebView2 localStorage.",
-        "tracking": "phase2-align-security-899-windows"
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/endpoint_integrity.rs", "clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js"],
+        "tests": ["clients/windows-app/src-tauri/src/endpoint_integrity.rs", "clients/windows-app/tests/settings.cjs"]
       }
     },
     {
@@ -259,11 +253,9 @@
         "tests": ["app/Tests/FreefallAppTests/EndpointAndSleepHardeningTests.swift"]
       },
       "windows": {
-        "status": "pending",
-        "code": ["clients/windows-app/src-tauri/src/session_lock.rs", "clients/core/src/session.rs"],
-        "tests": ["clients/core/tests/session_fake.rs"],
-        "reason": "Windows Tauri session_lock.rs stops tasks on lock/suspend/display-off, but clients/core::Client lacks a symmetric screens_asleep gate emitting canonical screen_unavailable.",
-        "tracking": "phase2-align-security-899-windows"
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/session_lock.rs", "clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/src-tauri/src/main.rs", "clients/core/src/session.rs"],
+        "tests": ["clients/core/tests/session_fake.rs", "clients/windows-app/src-tauri/src/session_lock.rs"]
       }
     },
     {

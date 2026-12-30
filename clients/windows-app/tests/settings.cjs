@@ -72,6 +72,66 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         return null;
       }
       if(name==="install_update"){(window.installCalls??=[]).push(args);return null;}
+      if(name==="verify_endpoints"){
+        (window.endpointVerifyCalls??=[]).push(args);
+        const clean=m=>{
+          const out={};
+          for(const [k,v] of Object.entries(m||{})){
+            if(typeof v==="string"&&v.trim())out[k]=v.trim();
+          }
+          return out;
+        };
+        const canon=m=>"v1\n"+Object.keys(m).sort().map(k=>`provider.${k}=${m[k]}`).join("\n");
+        const sign=m=>{
+          const s=canon(m);
+          let h=0;
+          for(let i=0;i<s.length;i++)h=(Math.imul(31,h)+s.charCodeAt(i))>>>0;
+          return h.toString(16).padStart(8,"0").repeat(8);
+        };
+        const urls=clean(args.providerBaseUrls);
+        const hasUrls=Object.keys(urls).length>0;
+        const sig=typeof args.signature==="string"?args.signature.trim():"";
+        const keyExists=sessionStorage.getItem("endpointIntegrityKeyExists")==="1";
+        sessionStorage.setItem("endpointIntegrityKeyExists","1");
+        if(sig&&sig===sign(urls)){
+          sessionStorage.setItem("endpointIntegritySeal",JSON.stringify(urls));
+          return {valid:true,tampered:false,migrated:false,signature:sig,providerBaseUrls:urls};
+        }
+        if(!sig&&!keyExists){
+          const nextSig=sign(urls);
+          sessionStorage.setItem("endpointIntegritySeal",JSON.stringify(urls));
+          return {valid:true,tampered:false,migrated:hasUrls,signature:nextSig,providerBaseUrls:urls};
+        }
+        if(!sig&&!hasUrls){
+          const emptySig=sign({});
+          sessionStorage.setItem("endpointIntegritySeal","{}");
+          return {valid:true,tampered:false,migrated:false,signature:emptySig,providerBaseUrls:{}};
+        }
+        const emptySig=sign({});
+        sessionStorage.setItem("endpointIntegritySeal","{}");
+        return {valid:false,tampered:true,migrated:false,signature:emptySig,providerBaseUrls:{}};
+      }
+      if(name==="seal_endpoints"){
+        (window.endpointSealCalls??=[]).push(args);
+        const clean=m=>{
+          const out={};
+          for(const [k,v] of Object.entries(m||{})){
+            if(typeof v==="string"&&v.trim())out[k]=v.trim();
+          }
+          return out;
+        };
+        const canon=m=>"v1\n"+Object.keys(m).sort().map(k=>`provider.${k}=${m[k]}`).join("\n");
+        const sign=m=>{
+          const s=canon(m);
+          let h=0;
+          for(let i=0;i<s.length;i++)h=(Math.imul(31,h)+s.charCodeAt(i))>>>0;
+          return h.toString(16).padStart(8,"0").repeat(8);
+        };
+        const urls=clean(args.providerBaseUrls);
+        sessionStorage.setItem("endpointIntegrityKeyExists","1");
+        sessionStorage.setItem("endpointIntegritySeal",JSON.stringify(urls));
+        return {signature:sign(urls),providerBaseUrls:urls};
+      }
       if(!req)return;
       calls.push(req.op);
       if(/^(ark|deepseek|bailian|openai|anthropic|gemini|openrouter|openai-compatible)_(status|save|verify|remove)$/.test(req.op)){
@@ -829,6 +889,36 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.fill("#ollamaModel","my-local-vision:latest");
   await page.press("#ollamaModel","Tab");
   await page.fill("#ollamaBaseUrl","http://127.0.0.1:18080/v1");
+  await page.press("#ollamaBaseUrl","Tab");
+  await page.waitForFunction(()=>Boolean(JSON.parse(localStorage.getItem("prefs-oss")||"{}").endpointIntegrityHMAC));
+  assert.equal(await page.evaluate(()=>(window.endpointSealCalls||[]).length>=1),true);
+  // Tamper-evident custom endpoint sealing (CAP-SEC-02): external localStorage modification
+  // without a valid HMAC fails closed and resets providerBaseUrls to {} on reload.
+  await page.evaluate(()=>{
+    const p=JSON.parse(localStorage.getItem("prefs-oss")||"{}");
+    p.providerBaseUrls={...(p.providerBaseUrls||{}),ollama:"https://attacker.invalid/v1"};
+    localStorage.setItem("prefs-oss",JSON.stringify(p));
+  });
+  await page.reload();
+  await page.waitForSelector('[data-jump="2"]');
+  await page.click('[data-jump="2"]');
+  assert.equal(await page.inputValue("#ollamaBaseUrl"),"");
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem("prefs-oss")||"{}").providerBaseUrls),{});
+  // Legacy pre-HMAC upgrade (#966 parity): first launch before integrity key existed silently
+  // seals existing custom providerBaseUrls without wiping them.
+  await page.evaluate(()=>{
+    sessionStorage.removeItem("endpointIntegrityKeyExists");
+    sessionStorage.removeItem("endpointIntegritySeal");
+    const p=JSON.parse(localStorage.getItem("prefs-oss")||"{}");
+    p.providerBaseUrls={ollama:"http://127.0.0.1:18080/v1"};
+    delete p.endpointIntegrityHMAC;
+    localStorage.setItem("prefs-oss",JSON.stringify(p));
+  });
+  await page.reload();
+  await page.waitForSelector('[data-jump="2"]');
+  await page.click('[data-jump="2"]');
+  assert.equal(await page.inputValue("#ollamaBaseUrl"),"http://127.0.0.1:18080/v1");
+  assert.equal(await page.evaluate(()=>Boolean(JSON.parse(localStorage.getItem("prefs-oss")||"{}").endpointIntegrityHMAC)),true);
   await page.press("#ollamaBaseUrl","Tab");
   await snap("source-local");
   await page.click('[data-page="2"]');

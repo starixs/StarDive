@@ -1908,3 +1908,108 @@ fn tdd_takeover_emits_nack_only_without_duplicate_bad_command_or_wiping_frames()
     assert_eq!(res_arr[0]["cmd_id"], json!("c1"));
     assert_eq!(res_arr[0]["ok"], json!(true));
 }
+
+#[test]
+fn screens_asleep_rejects_late_commands_with_screen_unavailable_and_zero_delivery() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut c, mut brain, h) = session(Mode::Drive);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+
+    // 1. Multi-gate OR semantics (display_asleep || screen_locked || session_inactive):
+    //    both display_asleep and screen_locked set -> clearing only display_asleep keeps gate active.
+    c.set_display_asleep(true);
+    c.set_screen_locked(true);
+    assert!(c.screens_asleep());
+    assert!(!c.capture_once().unwrap(), "capture must drop late frames while asleep");
+
+    let r1 = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "s1", "line": "click 100 100", "frame_seq": 1, "mode": "drive"},
+            {"cmd_id": "s1", "line": "click 100 100", "frame_seq": 1, "mode": "drive"}
+        ]),
+    );
+    assert_eq!(
+        r1.len(),
+        1,
+        "duplicate cmd_id must be deduped even while asleep: {r1:?}"
+    );
+    assert_eq!(r1[0]["ok"], json!(false));
+    assert_eq!(r1[0]["error"], json!("screen_unavailable"));
+    assert_eq!(r1[0]["observed"], json!({"via": "none", "posted": "0"}));
+    assert!(h.posted.borrow().is_empty());
+
+    // Clearing display_asleep while still screen_locked keeps rejecting.
+    c.set_display_asleep(false);
+    assert!(c.screens_asleep());
+    let r2 = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "s2", "line": "press a", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(r2[0]["error"], json!("screen_unavailable"));
+    assert!(h.posted.borrow().is_empty());
+
+    // Clearing screen_locked restores execution & capture.
+    c.set_screen_locked(false);
+    assert!(!c.screens_asleep());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    let r3 = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "s3", "line": "hold shift", "frame_seq": 2, "mode": "drive"}]),
+    );
+    assert_eq!(r3[0]["ok"], json!(true), "{r3:?}");
+    assert!(!h.held.borrow().is_empty());
+
+    // 2. Async cross-thread host flag (`bind_screen_unavailable`) firing during a queued wait
+    //    releases held keys and drains queued commands with `screen_unavailable` + zero delivery!
+    let external = Arc::new(AtomicBool::new(false));
+    c.bind_screen_unavailable(Arc::clone(&external));
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [
+            {"cmd_id": "w1", "line": "wait 25", "frame_seq": 2, "mode": "drive"},
+            {"cmd_id": "s4", "line": "click 200 200", "frame_seq": 2, "mode": "drive"}
+        ]}),
+    );
+    c.pump(Duration::from_millis(10)).unwrap();
+    let posted_before = h.posted.borrow().len();
+    external.store(true, Ordering::Release);
+    c.pump(Duration::from_millis(10)).unwrap();
+    let drained = brain.expect("computer.command.results")["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(drained.len(), 2, "{drained:?}");
+    assert_eq!(drained[0]["cmd_id"], json!("w1"));
+    assert_eq!(drained[0]["error"], json!("screen_unavailable"));
+    assert_eq!(drained[1]["cmd_id"], json!("s4"));
+    assert_eq!(drained[1]["error"], json!("screen_unavailable"));
+    assert_eq!(drained[1]["observed"], json!({"via": "none", "posted": "0"}));
+    assert!(
+        h.held.borrow().is_empty(),
+        "held keys must be released on screen_unavailable"
+    );
+    // Only the compensating KeyUp for the held Shift key may be posted; `click 200 200` must never post!
+    let new_events: Vec<String> = h.posted.borrow()[posted_before..]
+        .iter()
+        .map(|(_, ev)| ev.to_string())
+        .collect();
+    assert_eq!(new_events, vec!["key_up shift".to_string()]);
+}
+
+#[test]
+fn dialog_hint_ttl_matches_macos_750ms_focus_hint_lifetime() {
+    assert_eq!(
+        freefall_client_core::session::DIALOG_HINT_TTL,
+        Duration::from_millis(750)
+    );
+}

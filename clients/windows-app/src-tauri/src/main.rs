@@ -4,6 +4,7 @@ mod answer;
 mod brain_manager;
 mod confirmation;
 mod desktop_enum;
+mod endpoint_integrity;
 mod funnel;
 mod island;
 mod journal;
@@ -1877,6 +1878,14 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     {
         return Err("未知操作".into());
     }
+    if !official_build()
+        && key_op
+        && let Some((provider, "verify")) = op.split_once('_')
+        && let Some(raw_url) = req["baseUrl"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let home = service_home_dir().ok_or("无法定位本机服务目录")?;
+        endpoint_integrity::verify_runtime_base_url(&home, provider, raw_url)?;
+    }
     // Safe runtime operations (memory, notes, speaker, voice/mic profile, whoami, diagnostics,
     // history, feedback, catalog checks) do not restart the resident Brain or touch desktop input,
     // so they never occupy the exclusive `Running` slot and remain available during an open Live session.
@@ -2521,6 +2530,41 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
 }
 
 #[tauri::command]
+fn verify_endpoints(
+    window: WebviewWindow,
+    provider_base_urls: Value,
+    signature: Option<String>,
+) -> Result<Value, String> {
+    if !matches!(window.label(), "main" | "island") {
+        return Err("拒绝请求".into());
+    }
+    if official_build() {
+        return Ok(json!({
+            "valid": true,
+            "tampered": false,
+            "migrated": false,
+            "signature": "",
+            "providerBaseUrls": {},
+        }));
+    }
+    let home = service_home_dir().ok_or("无法定位本机服务目录")?;
+    let res = endpoint_integrity::verify_or_migrate_startup(&home, &provider_base_urls, signature.as_deref());
+    if res["tampered"].as_bool() == Some(true) {
+        log_bridge_note("WARNING", "endpoint_integrity_tamper_reset", None, None, None);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn seal_endpoints(window: WebviewWindow, provider_base_urls: Value) -> Result<Value, String> {
+    if window.label() != "main" || official_build() {
+        return Err("拒绝请求".into());
+    }
+    let home = service_home_dir().ok_or("无法定位本机服务目录")?;
+    endpoint_integrity::seal_from_settings(&home, &provider_base_urls)
+}
+
+#[tauri::command]
 async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Value, String> {
     if !matches!(window.label(), "main" | "island")
         || (req["op"].as_str().is_some_and(key_operation) && window.label() != "main")
@@ -2666,6 +2710,8 @@ fn main() {
             island::island_shape,
             island::island_focus,
             official_build,
+            verify_endpoints,
+            seal_endpoints,
             island_activity,
             sync_tray_state,
             copy_clipboard_text,
@@ -2757,34 +2803,50 @@ fn main() {
                 }
             });
             let lock_handle = handle.clone();
-            session_lock::start(move |reason| {
-                log_bridge_note("INFO", "session_lock_stop", Some(reason), None, None);
-                let normalized = if reason == "display_off" { "display_off" } else { "lock" };
-                let active = lock_handle
+            session_lock::start(move |event| {
+                let unavailable = lock_handle
                     .state::<session_host::SessionHost>()
-                    .stop_active_with_reason(Some(normalized));
-                if !active {
-                    let local_active = lock_handle.state::<IslandActivity>().0.load(Ordering::Acquire)
-                        || lock_handle.state::<NativeMicGate>().open.load(Ordering::Acquire)
-                        || lock_handle
-                            .state::<TrayStore>()
-                            .0
-                            .lock()
-                            .is_ok_and(|t| t.live || t.busy)
-                        || lock_handle.state::<Running>().0.lock().is_ok_and(|r| r.is_some());
-                    if !local_active {
-                        return;
+                    .apply_system_availability(event);
+                match event {
+                    session_lock::SystemAvailabilityEvent::Unavailable(reason) => {
+                        log_bridge_note("INFO", "session_lock_stop", Some(reason), None, None);
+                        let normalized = if reason == "display_off" { "display_off" } else { "lock" };
+                        let active = lock_handle
+                            .state::<session_host::SessionHost>()
+                            .stop_active_with_reason(Some(normalized));
+                        if !active {
+                            let local_active = lock_handle.state::<IslandActivity>().0.load(Ordering::Acquire)
+                                || lock_handle.state::<NativeMicGate>().open.load(Ordering::Acquire)
+                                || lock_handle
+                                    .state::<TrayStore>()
+                                    .0
+                                    .lock()
+                                    .is_ok_and(|t| t.live || t.busy)
+                                || lock_handle.state::<Running>().0.lock().is_ok_and(|r| r.is_some());
+                            if !local_active {
+                                return;
+                            }
+                            let notice = if normalized == "display_off" {
+                                "已停止：显示器已关闭，已自动暂停监听。"
+                            } else {
+                                "已停止：系统锁屏或休眠，已自动停止监听。"
+                            };
+                            cancel_local(&lock_handle, Some(notice));
+                            let bg = lock_handle.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("stardive-lock-stop".into())
+                                .spawn(move || notify_stop(&bg));
+                        }
                     }
-                    let notice = if normalized == "display_off" {
-                        "已停止：显示器已关闭，已自动暂停监听。"
-                    } else {
-                        "已停止：系统锁屏或休眠，已自动停止监听。"
-                    };
-                    cancel_local(&lock_handle, Some(notice));
-                    let bg = lock_handle.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("stardive-lock-stop".into())
-                        .spawn(move || notify_stop(&bg));
+                    session_lock::SystemAvailabilityEvent::Available(reason) => {
+                        log_bridge_note(
+                            "INFO",
+                            "session_lock_available",
+                            Some(reason),
+                            None,
+                            Some(i64::from(unavailable)),
+                        );
+                    }
                 }
             });
             sync_overlay_visibility(&handle);

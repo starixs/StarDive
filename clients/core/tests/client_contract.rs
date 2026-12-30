@@ -227,6 +227,13 @@ struct PlatformParamsFile {
 #[derive(Deserialize)]
 struct PlatformAdaptations {
     ax_query_budget_ms: AxQueryBudgetByPlatform,
+    dialog_hint_ttl_s: DialogHintTtl,
+}
+
+#[derive(Deserialize)]
+struct DialogHintTtl {
+    macos_focus_hint_s: f64,
+    windows_dialog_ttl_s: f64,
 }
 
 #[derive(Deserialize)]
@@ -957,14 +964,13 @@ fn evaluate_ax_guard_case(c: &AxGuardCase) -> Option<String> {
             let Some(expected) = c.expect_risk else {
                 return Some("missing expect_risk".into());
             };
-            // Notice: AxTargetSnapshot currently has no `help` or `identifier` fields —
-            // cases relying on them fail until Phase 2 ports #899 to Rust (tracked in pending_rust.json).
-            let _ = (&s.help, &s.identifier);
             let snap = AxTargetSnapshot {
                 role: s.role.clone().unwrap_or_default(),
                 title: s.title.clone().unwrap_or_default(),
                 label: s.label.clone().unwrap_or_default(),
                 value: s.value.clone().unwrap_or_default(),
+                help: s.help.clone().unwrap_or_default(),
+                identifier: s.identifier.clone().unwrap_or_default(),
                 dialog: s.dialog.clone().unwrap_or_default(),
                 default_button: s.default_button.clone().unwrap_or_default(),
             };
@@ -1085,6 +1091,18 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
     assert_eq!(
         ax_guard::APPROVED_QUERY_BUDGET_MS,
         params.platform_adaptations.ax_query_budget_ms.windows.sensitive
+    );
+    assert_eq!(
+        freefall_client_core::session::DIALOG_HINT_TTL,
+        Duration::from_millis(
+            (params.platform_adaptations.dialog_hint_ttl_s.windows_dialog_ttl_s * 1000.0).round() as u64
+        )
+    );
+    assert!(
+        (params.platform_adaptations.dialog_hint_ttl_s.windows_dialog_ttl_s
+            - params.platform_adaptations.dialog_hint_ttl_s.macos_focus_hint_s)
+            .abs()
+            < 1e-9
     );
     let mut ks = KillSwitch::new();
     assert!(!ks.on_escape(0.0));
