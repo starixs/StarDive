@@ -8,6 +8,7 @@ user profile's ACLs, and every request must carry that token.
 
 import asyncio
 import contextlib
+import ctypes
 import errno
 import functools
 import hashlib
@@ -20,14 +21,18 @@ import secrets
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
+import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from freefall import secrets_store
 from freefall.redact import error_text, redact_provider_text
 from freefall.server.dispatch import MissingKey
 from freefall.server.session import Session
@@ -156,8 +161,167 @@ OWNER_BRAIN_ROLE = b"freefall owner brain\n"
 
 
 def take_owner_token() -> str | None:
+    token = secrets_store.take_owner_token()
+    if token is not None:
+        return token
     token = os.environ.pop(OWNER_TOKEN_ENV, None)
-    return token if token and len(token) >= 32 else None
+    if token and len(token) >= 32:
+        secrets_store.remember_owner_token_for_redaction(token)
+        return token
+    return None
+
+
+def _proc_path_for_pid(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    if sys.platform == "darwin":
+        try:
+            libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+            buf = ctypes.create_string_buffer(4096)
+            n = libproc.proc_pidpath(ctypes.c_int(pid), buf, ctypes.c_uint32(len(buf)))
+            if n > 0:
+                return buf.value.decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+    if sys.platform.startswith("linux"):
+        try:
+            return os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return ""
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_proc = kernel32.OpenProcess
+            open_proc.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            open_proc.restype = ctypes.c_void_p
+            query_name = kernel32.QueryFullProcessImageNameW
+            query_name.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_wchar_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            query_name.restype = ctypes.c_int
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = [ctypes.c_void_p]
+            close_handle.restype = ctypes.c_int
+
+            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = open_proc(0x1000, 0, pid)
+            if not handle:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(4096)
+                size = ctypes.c_uint32(len(buf))
+                if query_name(handle, 0, buf, ctypes.byref(size)):
+                    return buf.value
+            finally:
+                close_handle(handle)
+        except (OSError, AttributeError):
+            return ""
+    return ""
+
+
+def _parse_win32_tcp_table_owner_pid(
+    raw: bytes,
+    client_ip: str,
+    client_port: int,
+    server_ip: str,
+    server_port: int,
+) -> int | None:
+    """Parse a Windows ``MIB_TCPTABLE_OWNER_PID`` buffer for the client socket's owning PID."""
+    if len(raw) < 4:
+        return None
+    try:
+        client_u32 = struct.unpack("=I", socket.inet_aton(client_ip))[0]
+        server_u32 = struct.unpack("=I", socket.inet_aton(server_ip))[0]
+    except OSError:
+        return None
+    (count,) = struct.unpack_from("<I", raw, 0)
+    max_rows = (len(raw) - 4) // 24
+    for i in range(min(count, max_rows)):
+        _state, local_addr, local_port, remote_addr, remote_port, owning_pid = struct.unpack_from(
+            "<6I", raw, 4 + i * 24
+        )
+        if (
+            local_addr == client_u32
+            and socket.ntohs(local_port & 0xFFFF) == client_port
+            and remote_addr == server_u32
+            and socket.ntohs(remote_port & 0xFFFF) == server_port
+            and owning_pid > 0
+        ):
+            return int(owning_pid)
+    return None
+
+
+def _win32_tcp_peer_pid(sock) -> int | None:
+    """Resolve the owning PID of a local IPv4 loopback TCP peer via ``GetExtendedTcpTable``."""
+    try:
+        server_ip, server_port = sock.getsockname()[:2]
+        client_ip, client_port = sock.getpeername()[:2]
+    except OSError:
+        return None
+    try:
+        iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        get_table = iphlpapi.GetExtendedTcpTable
+        get_table.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_int,
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        get_table.restype = ctypes.c_uint32
+        size = ctypes.c_uint32(0)
+        # TCP_TABLE_OWNER_PID_CONNECTIONS = 4, ERROR_INSUFFICIENT_BUFFER = 122
+        ret = get_table(None, ctypes.byref(size), 0, socket.AF_INET, 4, 0)
+        for _ in range(4):
+            if ret != 122 or size.value < 4 or size.value > 16 * 1024 * 1024:
+                break
+            buf = ctypes.create_string_buffer(size.value)
+            ret = get_table(buf, ctypes.byref(size), 0, socket.AF_INET, 4, 0)
+            if ret == 0:
+                return _parse_win32_tcp_table_owner_pid(
+                    buf.raw[: size.value], client_ip, int(client_port), server_ip, int(server_port)
+                )
+    except (OSError, AttributeError):
+        return None
+    return None
+
+
+def _peer_identity(writer) -> tuple[int | None, str]:
+    """Return ``(pid, executable_path)`` for a local peer, failing closed to ``(None, '')``."""
+    get_extra = getattr(writer, "get_extra_info", None)
+    if not callable(get_extra):
+        return None, ""
+    sock = get_extra("socket")
+    if sock is None:
+        return None, ""
+    try:
+        if sock.family == getattr(socket, "AF_UNIX", -1):
+            if sys.platform == "darwin":
+                # Darwin SOL_LOCAL = 0, LOCAL_PEERPID = 0x002.
+                raw = sock.getsockopt(0, 0x002, 4)
+                if len(raw) == 4:
+                    (pid,) = struct.unpack("i", raw)
+                    if pid > 0:
+                        return pid, _proc_path_for_pid(pid)
+            elif sys.platform.startswith("linux"):
+                # Linux SO_PEERCRED = 17 -> struct ucred { pid_t pid; uid_t uid; gid_t gid; }.
+                so_peercred = getattr(socket, "SO_PEERCRED", 17)
+                raw = sock.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+                if len(raw) == struct.calcsize("3i"):
+                    pid, _uid, _gid = struct.unpack("3i", raw)
+                    if pid > 0:
+                        return pid, _proc_path_for_pid(pid)
+        elif os.name == "nt" and sock.family == socket.AF_INET:
+            pid = _win32_tcp_peer_pid(sock)
+            if pid is not None and pid > 0:
+                return pid, _proc_path_for_pid(pid)
+    except OSError:
+        return None, ""
+    return None, ""
 
 
 def owner_proof(token: str, role: bytes, nonce: str) -> str:
@@ -202,6 +366,8 @@ class Hub:
         self.task_ids = functools.partial(next, itertools.count(_task_id_start()))
         self._nonces = set()  # owner nonces already used: a proof is good once
         self._control_tasks: set[asyncio.Task] = set()  # control requests in flight
+        self._approved_control_peers: set[tuple[int, str]] = set()
+        self._peer_resolver: Callable[[object], tuple[int | None, str]] = _peer_identity
 
     @property
     def owner_only(self) -> bool:
@@ -326,6 +492,31 @@ class Hub:
                     with Session.called_by(reader):
                         session = next(iter(self.sessions))
                         session_id = getattr(session, "id", None)
+                        if self.owner_only:
+                            peer_pid, peer_path = self._peer_resolver(writer)
+                            if not isinstance(peer_pid, int) or isinstance(peer_pid, bool) or peer_pid <= 0:
+                                raise ValueError("external control access denied")
+                            if peer_pid != os.getpid():
+                                clean_path = peer_path if isinstance(peer_path, str) else ""
+                                peer_key = (peer_pid, clean_path)
+                                if not clean_path or peer_key not in self._approved_control_peers:
+                                    peer_label = Path(clean_path).name if clean_path else "未知本机进程"
+                                    peer_label = f"{peer_label} (PID {peer_pid})"
+                                    op_label = op or "control"
+                                    confirm_id = uuid.uuid4().hex
+                                    approved = await session.request(
+                                        confirm_id,
+                                        "confirm.request",
+                                        60,
+                                        confirm_id=confirm_id,
+                                        cmd_id=getattr(session, "cmd_id", None),
+                                        summary=f"允许本机外部进程「{peer_label}」通过控制通道调用 {op_label} 吗？",
+                                        countdown_s=60,
+                                    )
+                                    if approved is not True:
+                                        raise ValueError("external control access denied")
+                                    if clean_path:
+                                        self._approved_control_peers.add(peer_key)
                         result = {"value": await session.call(**req)}
                         if req.get("op") == "task_status" and isinstance(getattr(session, "id", None), str):
                             result["session"] = session.id
@@ -575,7 +766,8 @@ def _cleanup_stale_unix_socket(path: Path) -> None:
 
 
 async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None = None):
-    hub = Hub(cfg, owner_token=take_owner_token())
+    owner_token = take_owner_token()
+    hub = Hub(cfg, owner_token=owner_token)
     path = socket_path(port) if port else None
     async with listen(
         hub.websocket, host, port, max_size=8 << 20, compression=None, origins=[None], logger=ws_logger()
@@ -590,6 +782,14 @@ async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None 
             if any(other != port for _, other in addresses):
                 host = address
             path = socket_path(port)
+        enable_control = (
+            cfg.external_control if getattr(cfg, "external_control", None) is not None else (owner_token is None)
+        )
+        if not enable_control:
+            if on_ready is not None:
+                on_ready(host, port)
+            await asyncio.Future()
+            return
         ours = None
         try:
             if sys.platform == "win32":
@@ -617,3 +817,156 @@ async def serve(host, port, cfg, *, on_ready: Callable[[str, int], None] | None 
             if ours is not None:
                 with _preserve_shutdown(sys.exception()):
                     _remove_if_ours(path, ours)
+
+
+def _ensure_private_token_dir(directory: Path) -> None:
+    """Validate and create the private directory holding launcher owner-token files."""
+    try:
+        existing = directory.lstat()
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        if (
+            stat.S_ISLNK(existing.st_mode)
+            or (getattr(existing, "st_file_attributes", 0) & 0x400)
+            or not stat.S_ISDIR(existing.st_mode)
+        ):
+            raise PermissionError(f"refusing unsafe token directory: {directory}")
+    if os.name == "nt":
+        directory.mkdir(parents=True, exist_ok=True)
+    else:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 0x400) or not stat.S_ISDIR(info.st_mode):
+        raise PermissionError(f"refusing unsafe token directory: {directory}")
+    if os.name != "nt":
+        if info.st_uid == os.getuid() and info.st_mode & 0o077 and not info.st_mode & 0o022:
+            directory.chmod(0o700)
+            info = directory.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError("~/.stardive must be private (0700)")
+
+
+def _create_private_owner_token_file(directory: Path, token: str) -> Path:
+    """Create a fresh per-launch private owner-token file with user-only permissions."""
+    _ensure_private_token_dir(directory)
+    # Best-effort cleanup of stale launcher token files older than 24 hours.
+    try:
+        cutoff = time.time() - 86400.0
+        for stale in directory.glob("launcher-owner-*.token"):
+            with contextlib.suppress(OSError):
+                st = stale.lstat()
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and not (getattr(st, "st_file_attributes", 0) & 0x400)
+                    and st.st_mtime < cutoff
+                ):
+                    stale.unlink(missing_ok=True)
+    except OSError:
+        pass
+    for _ in range(16):
+        candidate = directory / f"launcher-owner-{os.getpid()}-{secrets.token_hex(8)}.token"
+        if os.name == "nt":
+            try:
+                import msvcrt
+
+                import pywintypes
+                import win32api
+                import win32file
+                import win32security
+
+                tok_h = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
+                try:
+                    user_sid = win32security.GetTokenInformation(tok_h, win32security.TokenUser)[0]
+                finally:
+                    tok_h.Close()
+                sid_str = win32security.ConvertSidToStringSid(user_sid)
+                sa = pywintypes.SECURITY_ATTRIBUTES()
+                sa.bInheritHandle = False
+                sa.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+                    f"O:{sid_str}D:P(A;;FA;;;{sid_str})", win32security.SDDL_REVISION_1
+                )
+                # FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+                handle = win32file.CreateFile(
+                    str(candidate),
+                    win32file.GENERIC_WRITE,
+                    0,
+                    sa,
+                    win32file.CREATE_NEW,
+                    0x00200000,
+                    None,
+                )
+                fd = msvcrt.open_osfhandle(handle.Detach(), os.O_WRONLY)
+            except ImportError:
+                try:
+                    fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    continue
+            except Exception as exc:
+                if getattr(exc, "winerror", None) == 80:  # ERROR_FILE_EXISTS
+                    continue
+                raise
+        else:
+            try:
+                flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(candidate, flags, 0o600)
+            except FileExistsError:
+                continue
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(token + "\n")
+        return candidate
+    raise OSError("could not create private owner token file")
+
+
+def launch_windows_cmd_brain(brain_cmd: str | None = None) -> str:
+    """Launch ``stardive-brain.cmd`` with stdin secret delivery and return a private token file path.
+
+    Used by ``stardive.cmd`` so ``FREEFALL_OWNER_TOKEN`` never enters any process environment
+    or command line: the brain receives ``owner_token`` via ``FREEFALL_SECRETS_STDIN=1`` on
+    stdin, and ``stardive-windows.exe`` reads it via ``FREEFALL_OWNER_TOKEN_FILE``.
+    """
+    target = (brain_cmd if brain_cmd is not None else os.environ.get("STARDIVE_BRAIN_CMD", "")).strip()
+    if not target or any(ch in target for ch in ('"', "\r", "\n", "\x00")):
+        raise ValueError("STARDIVE_BRAIN_CMD must be a valid path without quotes or control characters")
+    token = secrets.token_hex(32)
+    token_path = _create_private_owner_token_file(Path.home() / ".stardive", token)
+    blocked_env = {
+        OWNER_TOKEN_ENV,
+        "FREEFALL_OWNER_TOKEN_FILE",
+        "FREEFALL_EXIT_WITH_APP",
+        "FREEFALL_EXTERNAL_CONTROL",
+    }
+    child_env = {k: v for k, v in os.environ.items() if k.upper() not in blocked_env}
+    child_env[secrets_store.SECRETS_STDIN_ENV] = "1"
+    child_env["STARDIVE_BRAIN_CMD"] = target
+    popen_kwargs: dict = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": child_env,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+        popen_kwargs["startupinfo"] = si
+        cmd: str | list[str] = (
+            'cmd.exe /d /c title StarDive brain & "%STARDIVE_BRAIN_CMD%" --only-named-hosted >CON 2>&1'
+        )
+    else:
+        cmd = [target, "--only-named-hosted"]
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        assert proc.stdin is not None
+        payload = (
+            json.dumps({"schema": 1, "owner_token": token}, ensure_ascii=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+        proc.stdin.close()
+    except BaseException:
+        token_path.unlink(missing_ok=True)
+        raise
+    return str(token_path)

@@ -154,19 +154,6 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
     app = os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
     spec = app_spec if app and app_spec else cfg.provider
     vendor = split_spec(spec)[0]
-    if vendor == "deepseek" and app and os.environ.get("STARDIVE_DESKTOP_UI") == "1":
-        # The Windows task dialog authorizes only this visual planner.
-        cfg.provider = spec
-        cfg.provider_note = ""
-        cfg.confirmations = True
-        cfg.pointer = cfg.live_provider = ""
-        cfg.grounder = spec
-        cfg.decider = "local"
-        cfg.stt = "off"
-        cfg.allowed_providers = []
-        cfg.allowed_deciders = []
-        cfg.key_envs["deepseek"] = ["DEEPSEEK_API_KEY"]
-        return
     if vendor not in ("ark", "raixis", "bailian"):
         if raixis_auth.is_official_build():
             return
@@ -1816,6 +1803,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="use a hosted safety checker or speech-to-text only when you named it (config file, "
         "FREEFALL_DECIDER / FREEFALL_STT or --decider / --stt), never just because its key is set",
     )
+    serve.add_argument(
+        "--external-control",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable or disable the local MCP control channel (default: off for app-owned brains)",
+    )
+    serve.add_argument(
+        "--secrets-stdin",
+        action="store_true",
+        help="read a single-line JSON secret payload from stdin before serving",
+    )
     serve.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     serve.set_defaults(func=cmd_serve)
     mic = sub.add_parser("mic-calibrate", help="Manage per-microphone acoustic calibration")
@@ -2299,10 +2297,15 @@ async def until_terminated(coro):
 
 
 def cmd_serve(args):
+    from freefall import secrets_store
     from freefall.config import _is_loopback
     from freefall.server import OWNER_TOKEN_ENV, serve
 
+    if getattr(args, "secrets_stdin", False) or os.environ.get(secrets_store.SECRETS_STDIN_ENV) == "1":
+        secrets_store.load_from_stdin()
     cfg = _command_config(args)
+    if getattr(args, "external_control", None) is not None:
+        cfg.external_control = bool(args.external_control)
     # A port outside 0-65535 reaches bind() as an OverflowError traceback, and
     # a host that cannot be resolved reaches it as socket.gaierror: both are
     # values the user typed, so validate them before login/startup.
@@ -2325,7 +2328,7 @@ def cmd_serve(args):
                 file=sys.stderr,
             )
             return 2
-        owner_token = os.environ.get(OWNER_TOKEN_ENV, "").strip()
+        owner_token = (secrets_store.peek_owner_token() or os.environ.get(OWNER_TOKEN_ENV, "")).strip()
         if not owner_token or len(owner_token) < 32:
             print(
                 f"error: --allow-remote requires {OWNER_TOKEN_ENV} (at least 32 characters)",
@@ -2678,7 +2681,10 @@ def _print_raixis_account(account: dict[str, Any], *, heading: str | None = None
 
 
 def cmd_login(args) -> int:
-    from . import raixis_auth
+    from freefall import raixis_auth, secrets_store
+
+    if os.environ.get(secrets_store.SECRETS_STDIN_ENV) == "1":
+        secrets_store.load_from_stdin()
 
     def show_url(url: str) -> None:
         if args.json:
@@ -2715,14 +2721,22 @@ def cmd_login(args) -> int:
             print(f"error: {exc}", file=sys.stderr)
         return 3
     if args.json:
-        print(json.dumps({**account, "ok": True, "authenticated": True}, ensure_ascii=True))
+        payload = {**account, "ok": True, "authenticated": True}
+        if secrets_store.is_app_keychain_owned():
+            encoded = secrets_store.get_raixis_session()
+            if encoded:
+                payload["_raixis_session"] = encoded
+        print(json.dumps(payload, ensure_ascii=True))
         return 0
     _print_raixis_account(account, heading="Signed in to Raixis")
     return 0
 
 
 def cmd_whoami(args) -> int:
-    from . import raixis_auth
+    from freefall import raixis_auth, secrets_store
+
+    if os.environ.get(secrets_store.SECRETS_STDIN_ENV) == "1":
+        secrets_store.load_from_stdin()
 
     try:
         account = raixis_auth.fetch_account()
@@ -2733,25 +2747,41 @@ def cmd_whoami(args) -> int:
             emit(f"error: {exc}", file=sys.stderr)
         return 3
     if args.json:
-        print(json.dumps({**account, "ok": True, "authenticated": True}, ensure_ascii=True))
+        payload = {**account, "ok": True, "authenticated": True}
+        if secrets_store.is_app_keychain_owned() and secrets_store.raixis_session_dirty():
+            encoded = secrets_store.get_raixis_session()
+            if encoded:
+                payload["_raixis_session"] = encoded
+        print(json.dumps(payload, ensure_ascii=True))
         return 0
     _print_raixis_account(account)
     return 0
 
 
 def cmd_recharge_url(args) -> int:
-    from freefall import raixis_auth
+    from freefall import raixis_auth, secrets_store
+
+    if os.environ.get(secrets_store.SECRETS_STDIN_ENV) == "1":
+        secrets_store.load_from_stdin()
 
     url = raixis_auth.request_recharge_url(fallback_url=getattr(args, "fallback_url", None))
     if args.json:
-        print(json.dumps({"ok": True, "url": url}, ensure_ascii=True))
+        payload = {"ok": True, "url": url}
+        if secrets_store.is_app_keychain_owned() and secrets_store.raixis_session_dirty():
+            encoded = secrets_store.get_raixis_session()
+            if encoded:
+                payload["_raixis_session"] = encoded
+        print(json.dumps(payload, ensure_ascii=True))
         return 0
     print(url)
     return 0
 
 
 def cmd_logout(args) -> int:
-    from . import raixis_auth
+    from freefall import raixis_auth, secrets_store
+
+    if os.environ.get(secrets_store.SECRETS_STDIN_ENV) == "1":
+        secrets_store.load_from_stdin()
 
     try:
         result = raixis_auth.logout()

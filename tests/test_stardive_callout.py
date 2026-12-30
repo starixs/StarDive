@@ -257,7 +257,8 @@ def test_streamed_callout_tones_and_escapes_mac_and_windows(monkeypatch):
         a_mac = s_mac.live = QwenDirectLiveAgent(s_mac, adapter=_ChunkedAdapter(chunks), stream_dsl_deltas=True)
         a_win = s_win.live = QwenDirectLiveAgent(s_win, RAIXIS_STARDIVE, stream_dsl_deltas=True)
         a_win.adapter = _ChunkedAdapter(chunks)
-        assert "callout" in a_mac.context.system_prompt
+        # Default prompt stays slim (callout omitted unless needed), while parser & runtime still support streamed callout.
+        assert "callout" not in a_mac.context.system_prompt
         await a_mac.start()
         await a_win.start()
         try:

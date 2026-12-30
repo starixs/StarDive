@@ -179,7 +179,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      await page.evaluate(()=>{
       report("interrupted");
       report("transcript",{role:"agent",final:true,text:"过期回复"});
-      report("turn_error",{text:"超时"});
+      report("turn_error",{terminal:true,code:"timeout",problemKind:"reconnect",settingsPane:"settings",text:"超时"});
       report("turn",{state:"done"});
       output({voiceRate:0.8});
       report("task",{state:"active",taskId:23});
@@ -209,7 +209,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      assert.doesNotMatch(await page.innerText("#caption"),/任务已完成/);
      await page.evaluate(()=>{
       report("task",{state:"active"});
-      report("turn_error",{text:"当前画面无法核对"});
+      report("turn_error",{terminal:true,code:"task",problemKind:"generic",settingsPane:"settings",text:"当前画面无法核对"});
       report("task",{state:"stopped"});
      });
      assert.match(await page.innerText("#caption"),/当前画面无法核对/);

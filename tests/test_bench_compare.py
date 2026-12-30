@@ -119,6 +119,45 @@ def test_missing_failure_is_not_an_improvement():
     assert "delta_pp" not in d and "median_delta_ms" not in d
 
 
+def test_click_comparison_detects_the_same_missing_case_on_both_sides(tmp_path, capsys):
+    data = clicks(2)
+    data["trials"] += [dict(row, provider="q") for row in data["trials"]]
+    data["summary"]["q"] = {"trials": 2}
+    # Drop a whole case from p and recompute its local total. Only q still records it.
+    del data["trials"][1]
+    data["summary"]["p"]["trials"] = 1
+    path = tmp_path / "matched.json"
+    path.write_text(json.dumps(data))
+
+    def compare(provider):
+        rc = cmp.main([str(path), str(path), "--left", provider, "--right", provider, "--json"])
+        return rc, json.loads(capsys.readouterr().out)
+
+    rc, partial = compare("p")
+    assert rc == 1 and partial["warnings"] == ["missing planned rows"]
+    assert partial["left"]["n"] == 1 and "delta_pp" not in partial and "median_delta_ms" not in partial
+    rc, complete = compare("q")
+    assert rc == 0 and complete["paired"] == 2 and complete["delta_pp"] == 0
+
+
+@pytest.mark.parametrize("count", [True, 1.0, 0, -1])
+@pytest.mark.parametrize("field", ["click_runs", "click_trials", "speed", "live"])
+def test_planned_counts_must_be_positive_integers(field, count):
+    if field == "speed":
+        data = dict(args={"runs": count}, results={"search": [dict(run=1, ok=True)]})
+    elif field == "live":
+        data = live([100])
+        data["summary"][0]["runs"] = count
+    else:
+        data = clicks(1)
+        if field == "click_trials":
+            data["summary"]["p"]["trials"] = count
+        else:
+            data["runs"] = count
+    with pytest.raises(ValueError, match="count"):
+        cmp.normalize(data)
+
+
 def test_duplicates_and_invalid_latency_are_errors():
     d = clicks()
     d["trials"].append(deepcopy(d["trials"][0]))

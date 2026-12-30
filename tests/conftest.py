@@ -63,20 +63,10 @@ def _no_real_speech_models(tmp_path_factory: pytest.TempPathFactory, monkeypatch
     # Offline unit tests isolate FREEFALL_MODELS_DIR to an empty tmp dir (no bundled
     # firered_vad.onnx in git). Provide a deterministic injected gate on Session while
     # keeping allow_fallback=False active; strict-VAD tests call the original method directly.
-    Session._real_make_macos_audio_gate = Session._make_macos_audio_gate
-    Session._real_make_windows_audio_gate = Session._make_windows_audio_gate
+    Session._real_make_live_audio_gate = Session._make_live_audio_gate
     monkeypatch.setattr(
         Session,
-        "_make_macos_audio_gate",
-        lambda self, settings: AudioGate(
-            detector=SileroDetector(probability=lambda _: 0.0),
-            profile=settings,
-            allow_fallback=False,
-        ),
-    )
-    monkeypatch.setattr(
-        Session,
-        "_make_windows_audio_gate",
+        "_make_live_audio_gate",
         lambda self, settings: AudioGate(
             detector=SileroDetector(probability=lambda _: 0.0),
             profile=settings,
@@ -133,6 +123,33 @@ def _isolate_raixis_credentials_in_tests(tmp_path_factory: pytest.TempPathFactor
     monkeypatch.delenv("RAIXIS_ACCESS_TOKEN", raising=False)
     monkeypatch.setenv("STARDIVE_RAIXIS_CREDENTIAL_FILE", cred_path)
     monkeypatch.setenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", cred_path)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_memory_key_in_tests(monkeypatch: pytest.MonkeyPatch):
+    """Prevent offline tests from touching the host macOS Keychain, Windows DPAPI, or home key file.
+
+    Without a deterministic per-test STARDIVE_MEMORY_KEY, any encrypted ColdMemoryStore
+    invokes `/usr/bin/security` on macOS (triggering a blocking SecurityAgent "keychain
+    cannot be found" dialog under ephemeral HOME dirs) or writes into `~/.stardive` /
+    `~/.local/share/stardive`. Because STARDIVE_MEMORY_KEY takes precedence over
+    explicit `key_path` as well as Keychain/DPAPI lookups, tests that explicitly exercise
+    Keychain, DPAPI, or `key_path` key loading delenv STARDIVE_MEMORY_KEY and inject a
+    fake runner/backend.
+    """
+    from freefall import secrets_store
+    from freefall.stardive import context as sd_context
+
+    secrets_store.reset()
+    with sd_context._KEYCHAIN_KEY_CACHE_LOCK:
+        sd_context._KEYCHAIN_KEY_CACHE.clear()
+    monkeypatch.delenv("FREEFALL_KEYCHAIN_OWNER", raising=False)
+    monkeypatch.delenv("FREEFALL_SECRETS_STDIN", raising=False)
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "pytest-isolated-stardive-memory-key")
+    yield
+    secrets_store.reset()
+    with sd_context._KEYCHAIN_KEY_CACHE_LOCK:
+        sd_context._KEYCHAIN_KEY_CACHE.clear()
 
 
 @pytest.fixture

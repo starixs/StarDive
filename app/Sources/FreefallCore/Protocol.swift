@@ -284,8 +284,11 @@ public struct LiveState: Codable, Equatable, Sendable {
     public var fps: Double?
     public var replay_id: String?
     public var error: String?
+    public var error_code: String?
+    public var error_category: String?
     public init(on: Bool, audio_on: Bool? = nil, task_active: Bool? = nil, provider: String? = nil,
-                fps: Double? = nil, replay_id: String? = nil, error: String? = nil) {
+                fps: Double? = nil, replay_id: String? = nil, error: String? = nil,
+                error_code: String? = nil, error_category: String? = nil) {
         self.on = on
         self.audio_on = audio_on
         self.task_active = task_active
@@ -293,6 +296,8 @@ public struct LiveState: Codable, Equatable, Sendable {
         self.fps = fps
         self.replay_id = replay_id
         self.error = error
+        self.error_code = error_code
+        self.error_category = error_category
     }
 }
 
@@ -328,6 +333,7 @@ public struct LiveActivity: Codable, Equatable, Sendable {
     public var interrupted: Bool?
     public var cancel_actions: Bool?
     public var manual_input: Bool?
+    public var epoch: Int?
 }
 
 public struct FrameRequest: Codable, Equatable, Sendable {
@@ -444,9 +450,10 @@ public struct CommandResult: Codable, Equatable, Sendable {
     public var ok: Bool
     public var at: Double
     public var error: String?
-    public var observed: JSONValue?
+    public var observed: JSONValue
 
-    public init(cmdID: String, ok: Bool, at: Double, error: String? = nil, observed: JSONValue? = nil) {
+    public init(cmdID: String, ok: Bool, at: Double, error: String? = nil,
+                observed: JSONValue = .object(["via": .string("none")])) {
         self.cmd_id = cmdID
         self.ok = ok
         self.at = at
@@ -896,12 +903,50 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
     /// app may transcribe its own copy on device (docs/PROTOCOL.md).
     public var speech_fallback: Bool?
     public var audio_end_id: String?
+    /// True when this error stopped or prevented the task/request and must surface to the user;
+    /// false when the task continues/retries so UI keeps it silent (CAP-UX-02 / A8).
+    public var terminal: Bool?
+    /// Optional identifier of the task this error belongs to (integer or string on the wire).
+    public var task_id: String?
+    /// Optional structured category (auth|credits|config|permission|voice|network|safety|task).
+    public var category: String?
 
-    public init(code: String, message: String, speech_fallback: Bool? = nil, audio_end_id: String? = nil) {
+    public init(code: String, message: String, speech_fallback: Bool? = nil, audio_end_id: String? = nil,
+                terminal: Bool? = nil, task_id: String? = nil, category: String? = nil) {
         self.code = code
         self.message = message
         self.speech_fallback = speech_fallback
         self.audio_end_id = audio_end_id
+        self.terminal = terminal
+        self.task_id = task_id
+        self.category = category
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        code = try c.decode(String.self, forKey: .code)
+        message = try c.decode(String.self, forKey: .message)
+        speech_fallback = try c.decodeIfPresent(Bool.self, forKey: .speech_fallback)
+        audio_end_id = try c.decodeIfPresent(String.self, forKey: .audio_end_id)
+        terminal = try c.decodeIfPresent(Bool.self, forKey: .terminal)
+        if c.contains(.task_id), try !c.decodeNil(forKey: .task_id) {
+            if let s = try? c.decode(String.self, forKey: .task_id) {
+                task_id = s
+            } else if let n = try? c.decode(Int.self, forKey: .task_id) {
+                task_id = String(n)
+            } else {
+                throw DecodingError.typeMismatch(
+                    String.self,
+                    DecodingError.Context(
+                        codingPath: c.codingPath + [CodingKeys.task_id],
+                        debugDescription: "ErrorEvent.task_id must be a string or integer"
+                    )
+                )
+            }
+        } else {
+            task_id = nil
+        }
+        category = try c.decodeIfPresent(String.self, forKey: .category)
     }
 }
 

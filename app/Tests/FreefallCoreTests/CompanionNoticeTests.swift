@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import FreefallCore
 
@@ -20,65 +21,63 @@ import Testing
                      "audio_empty", "capture_start", "task", "error", "something_new"] {
             let n = CompanionNotice.error(code: code, message: long)
             #expect(n.short.count <= CompanionNotice.limit, "\(code): \(n.short)")
-            if SeedLanguage.chinese {
-                #expect(!n.short.isEmpty && !n.full.isEmpty)
-            } else {
-                #expect(!n.short.isEmpty && n.full == long.trimmingCharacters(in: .whitespaces))
-            }
+            #expect(!n.short.isEmpty && n.full == long.trimmingCharacters(in: .whitespaces))
         }
     }
 
-    @Test func aLongModelErrorGetsAPlainLineAndTheCardKeepsTheReason() {
-        let quota = "Task failed: ProviderError: HTTP 429 from api.example.com: rate limit reached for requests"
-        #expect(CompanionNotice.error(code: "task", message: quota).short == tr("模型繁忙或额度不足", "The model is busy or out of quota"))
-        let key = "Task failed: ProviderError: HTTP 401 from api.example.com: invalid api key provided [redacted]"
-        let n = CompanionNotice.error(code: "task", message: key)
-        #expect(n.short == tr("模型拒绝了当前密钥", "The model refused the key"))
-        #expect(n.full.contains("401"))
-        #expect(n.full.contains(tr("重新检查密钥", "Re-enter the key in Settings > Models.")))
-        let slow = "Task failed: ProviderError: the Codex turn took longer than 120 s, so it was stopped by StarDive"
-        #expect(CompanionNotice.error(code: "task", message: slow).short == tr("模型响应超时", "The model took too long"))
+    @Test func nonEmptyBrainErrorsPassThroughVerbatimWithoutSubstringRewriting() {
+        let cases: [(String, String, String?)] = [
+            ("task", "Task failed: ProviderError: HTTP 429 from api.example.com: rate limit reached for requests", "network"),
+            ("task", "Task failed: ProviderError: HTTP 401 from api.example.com: invalid api key provided [redacted]", "auth"),
+            ("task", "Task failed: ConnectError: could not connect to api.example.com", "network"),
+            ("timeout", "Task exceeded its time limit", "network"),
+            ("task", "Blocked for safety", "safety"),
+            ("stopped", "Task stopped: command failed or denied", "task"),
+            ("unverified", "Task ended without verification: Could not verify the folder transition after the gesture.", "task"),
+            ("error", "Model call failed (ollama:chat-20240401): HTTP 429 from localhost: too many requests", "network"),
+        ]
+        for (code, message, category) in cases {
+            let n = CompanionNotice.error(code: code, message: message, category: category)
+            #expect(n.short.count <= CompanionNotice.limit)
+            #expect(n.full == message, "client must never rewrite non-empty brain copy for \(code)")
+        }
+        // Structured category selects concise short title when the full message exceeds 40 chars.
+        let longCredits = CompanionNotice.error(
+            code: "task",
+            message: String(repeating: "credit detail ", count: 6),
+            category: "credits"
+        )
+        #expect(longCredits.short == tr("锐识积分不足", "Insufficient Raixis credits"))
+        #expect(longCredits.full == String(repeating: "credit detail ", count: 6).trimmingCharacters(in: .whitespaces))
     }
 
-    /// A model failure says what to do next.
-    @Test func aModelFailureSaysWhatToDoNext() {
-        let quota = "Task failed: ProviderError: HTTP 429 from api.example.com: rate limit reached"
-        #expect(CompanionNotice.error(code: "task", message: quota).full.contains(tr("请稍等片刻或切换其他模型。", "Wait a minute or pick another model.")))
-        let net = "Task failed: ConnectError: could not connect to api.example.com"
-        #expect(CompanionNotice.error(code: "task", message: net).full.hasSuffix(tr("请检查网络或代理设置后重试。", "Check your connection or proxy, then try again.")))
-        // The brain already leads with the step: not said twice.
-        let brain = "Model call failed (gemini): Wait a minute or pick another model. (the model call failed after one retry: HTTP 429)"
-        let brainNotice = CompanionNotice.error(code: "task", message: brain)
-        #expect(brainNotice.full.contains(tr("HTTP 429", brain)))
-        // A short message gets the step too.
-        #expect(CompanionNotice.error(code: "task", message: "HTTP 401").full.contains(tr("重新检查密钥", "Re-enter the key in Settings > Models.")))
-        // Errors that are not about the model keep their words in English and stay concise in Chinese.
-        let stopped = "Task exceeded its time limit"
-        #expect(CompanionNotice.error(code: "timeout", message: stopped).full == tr("耗时过长，已停止", stopped))
-        #expect(CompanionNotice.error(code: "task", message: "Blocked for safety").full == "Blocked for safety")
-    }
+    @Test func structuredClassificationIgnoresMessageWordingAndLanguage() {
+        let en = CompanionNotice.classify(
+            ErrorEvent(code: "stopped", message: "Task stopped: command failed or denied", terminal: true, category: "task"),
+            taskActive: true
+        )
+        let zh = CompanionNotice.classify(
+            ErrorEvent(code: "stopped", message: "当前任务已停止", terminal: true, category: "task"),
+            taskActive: true
+        )
+        let folder = CompanionNotice.classify(
+            ErrorEvent(code: "unverified", message: "folder transition after the gesture", terminal: true, category: "task"),
+            taskActive: false
+        )
+        let widget = CompanionNotice.classify(
+            ErrorEvent(code: "unverified", message: "widget check unconfirmed", terminal: true, category: "task"),
+            taskActive: false
+        )
+        #expect(en.showNow == zh.showNow && en.paneClass == zh.paneClass)
+        #expect(folder.showNow == widget.showNow && folder.paneClass == widget.paneClass)
+        #expect(en.showNow && folder.showNow)
 
-    @Test func aDateInTheModelNameIsNotAnHTTPStatus() {
-        let quota = "Model call failed (ollama:chat-20240401): HTTP 429 from localhost: too many requests"
-        let busy = CompanionNotice.error(code: "error", message: quota)
-        #expect(busy.short == tr("模型繁忙或额度不足", "The model is busy or out of quota"))
-        #expect(busy.full.contains(tr("请稍等片刻或切换其他模型。", "Wait a minute or pick another model.")))
-
-        let net = "Model call failed (ollama:chat-20240429): ConnectError: connection refused"
-        let lost = CompanionNotice.error(code: "error", message: net)
-        #expect(lost.short == tr("无法连接到模型服务", "Could not reach the model"))
-        #expect(lost.full.hasSuffix(tr("请检查网络或代理设置后重试。", "Check your connection or proxy, then try again.")))
-    }
-
-    @Test func theLocalServerHintDoesNotGetProxyAdvice() {
-        let local = "Model call failed (ollama:chat): Start your local model server (for Ollama: open the Ollama app "
-            + "or run `ollama serve`), then try again. (the model call failed after one retry: ConnectError: connection refused)"
-        let notice = CompanionNotice.error(code: "error", message: local)
-        #expect(notice.short == tr("请先启动本地模型服务", "Start your local model server"))
-        #expect(!notice.full.contains(tr("代理", "proxy")))
-
-        let quoted = "Model call failed (remote:test): ConnectError: server quoted Start your local model server earlier"
-        #expect(CompanionNotice.error(code: "error", message: quoted).full.hasSuffix(tr("请检查网络或代理设置后重试。", "Check your connection or proxy, then try again.")))
+        // Explicit terminal=false stays silent even for codes that would otherwise surface.
+        let suppressed = CompanionNotice.classify(
+            ErrorEvent(code: "auth_expired", message: "transient refresh", terminal: false, category: "auth"),
+            taskActive: true
+        )
+        #expect(!suppressed.showNow && !suppressed.shouldBuffer)
     }
 
     @Test func screenHoldNoticesFitAndDoNotClaimThatAnUnknownFieldIsAPassword() {
@@ -112,16 +111,17 @@ import Testing
             #expect(n.short == tr("屏幕共享已暂停", "Screen sharing paused."))
             #expect(!n.full.contains("sensitive-marker") && !n.full.contains("401"))
         }
+        // Quoted prefix inside a normal provider error is not treated as a screen-hold envelope.
         let quoted = "Model call failed (fixture): HTTP 401. " + cases[0].1
-        #expect(CompanionNotice.error(code: "error", message: quoted).short
-                == tr("模型拒绝了当前密钥", "The model refused the key"))
+        #expect(CompanionNotice.error(code: "error", message: quoted, category: "auth").short
+                == tr("锐识登录已过期", "Raixis session expired"))
         #expect(CompanionNotice.error(code: "audio", message: cases[0].1).short
                 == tr("未能识别语音", "I could not hear that"))
     }
 
     @Test func aShortErrorIsShownAsItIs() {
         let n = CompanionNotice.error(code: "audio_empty", message: "No audio: hold the talk keys")
-        #expect(n.short == tr("未能识别语音", "No audio: hold the talk keys") && n.full == n.short)
+        #expect(n.short == "No audio: hold the talk keys" && n.full == "No audio: hold the talk keys")
     }
 
     @Test func theConnectionNoticesFitAndExplain() {
@@ -155,25 +155,28 @@ import Testing
         #expect(p.delay(before: 6) == nil && p.delay(before: 0) == nil && p.tries == 5)
     }
 
-    @Test func maxTurnsNoticePreservesActualTurnCountAndExtensions() {
-        #expect(CompanionNotice.maxTurnsCounts(from: "Stopped after 10 turns without finishing")?.turns == 10)
-        #expect(CompanionNotice.maxTurnsCounts(from: "Stopped after 10 turns without finishing")?.extended == nil)
-        #expect(CompanionNotice.maxTurnsCounts(from: "Stopped after 1 turn without finishing")?.turns == 1)
-        let ext = CompanionNotice.maxTurnsCounts(from: "Stopped after 16 turns (extended 6) without finishing")
-        #expect(ext?.turns == 16 && ext?.extended == 6)
-
+    @Test func maxTurnsNoticePreservesActualTurnCountAndExtensions() throws {
         let plain = CompanionNotice.error(code: "max_turns", message: "Stopped after 10 turns without finishing")
         #expect(plain.short.count <= CompanionNotice.limit)
-        #expect(plain.short.contains("10"))
-        #expect(plain.full.contains("10"))
+        #expect(plain.full == "Stopped after 10 turns without finishing")
 
         let extended = CompanionNotice.error(code: "max_turns", message: "Stopped after 16 turns (extended 6) without finishing")
         #expect(extended.short.count <= CompanionNotice.limit)
-        #expect(extended.short.contains("16") && extended.short.contains("6"))
-        #expect(extended.full.contains("16") && extended.full.contains("6"))
+        #expect(extended.full == "Stopped after 16 turns (extended 6) without finishing")
 
         let fallback = CompanionNotice.error(code: "max_turns", message: "")
         #expect(fallback.short == tr("已达最大步数，任务停止", "Ran out of steps before finishing"))
+
+        // ErrorEvent.task_id accepts string/int/null and rejects schema-invalid nested objects.
+        let intEvent = try JSONDecoder().decode(ErrorEvent.self, from: Data(#"{"code":"task","message":"x","task_id":7}"#.utf8))
+        #expect(intEvent.task_id == "7")
+        let strEvent = try JSONDecoder().decode(ErrorEvent.self, from: Data(#"{"code":"task","message":"x","task_id":"7"}"#.utf8))
+        #expect(strEvent.task_id == "7")
+        let nullEvent = try JSONDecoder().decode(ErrorEvent.self, from: Data(#"{"code":"task","message":"x","task_id":null}"#.utf8))
+        #expect(nullEvent.task_id == nil)
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(ErrorEvent.self, from: Data(#"{"code":"task","message":"x","task_id":{"nested":1}}"#.utf8))
+        }
     }
 
     @Test func listeningGuidanceStaysConciseWithoutTokenOrCreditNagging() {
@@ -215,18 +218,21 @@ import Testing
         #expect(VoiceprintWaveMath.freeze(lastHeights: []) == VoiceprintWaveMath.pausedHeights)
     }
 
-    @Test func insufficientCredits402GetsDedicatedShortTitleAndRechargeGuidance() {
-        let http402 = CompanionNotice.error(code: "task", message: "Model call failed (raixis:doubao-seed-2-2-turbo): Raixis HTTP 402 payment required")
-        #expect(http402.short == tr("锐识积分不足", "Insufficient Raixis credits"))
-        #expect(http402.full.contains(tr("充值", "Top up")))
-
-        let byCode = CompanionNotice.error(code: "insufficient_credits", message: "insufficient_credits")
+    @Test func insufficientCreditsGetsDedicatedFallbackByCodeAndCategoryWithoutRewritingProse() {
+        let byCode = CompanionNotice.error(code: "insufficient_credits", message: "insufficient_credits", category: "credits")
         #expect(byCode.short == tr("锐识积分不足", "Insufficient Raixis credits"))
         #expect(byCode.full.contains(tr("充值", "Top up")))
 
-        let zhAlready = CompanionNotice.error(code: "insufficient_credits", message: "锐识积分不足，请充值后恢复监听。")
-        #expect(zhAlready.full.contains("充值"))
-        #expect(zhAlready.full.components(separatedBy: "充值").count == 2)
+        let byCategory = CompanionNotice.error(
+            code: "task",
+            message: "Model call failed (raixis:doubao-seed-2-2-turbo): Raixis HTTP 402 payment required",
+            category: "credits"
+        )
+        #expect(byCategory.short == tr("锐识积分不足", "Insufficient Raixis credits"))
+        #expect(byCategory.full == "Model call failed (raixis:doubao-seed-2-2-turbo): Raixis HTTP 402 payment required")
+
+        let zhAlready = CompanionNotice.error(code: "insufficient_credits", message: "锐识积分不足，请充值后恢复监听。", category: "credits")
+        #expect(zhAlready.full == "锐识积分不足，请充值后恢复监听。")
     }
 
     @Test func accountCodesWithoutAMessageUseTheLocalizedTitleAndStep() {

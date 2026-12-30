@@ -51,8 +51,12 @@ const LEGACY_PROFILE_MIGRATED_MARKER: &str = ".legacy-profile-migrated";
 pub const DEFAULT_PORT: u16 = 8765;
 /// Maximum consecutive ports tried after `requested_port` when occupied by another program.
 pub const FALLBACK_PORTS: u16 = 10;
-/// Environment variable through which the Brain receives its per-launch owner token.
+/// Environment variable through which legacy callers passed the owner token.
+/// Resident launches deliver secrets over stdin (`SECRETS_STDIN_ENV=1`).
 pub const OWNER_TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
+/// Environment variable instructing the Brain to read a single-line JSON secret
+/// payload from stdin before watching stdin EOF for parent exit.
+pub const SECRETS_STDIN_ENV: &str = "FREEFALL_SECRETS_STDIN";
 /// Environment variable instructing the Brain to exit immediately on stdin EOF.
 pub const EXIT_WITH_APP_ENV: &str = "FREEFALL_EXIT_WITH_APP";
 
@@ -620,6 +624,20 @@ impl BrainManager {
         self.stop_locked(&mut inner);
     }
 
+    /// Stop the resident Brain only when it was launched with `--external-control`.
+    /// Used when the user disables the external MCP toggle so external processes lose
+    /// access immediately without racing against a newly started non-MCP Brain.
+    pub fn stop_resident_if_external_control(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let has_flag = inner
+            .running
+            .as_ref()
+            .is_some_and(|r| r.fingerprint.extra_args.iter().any(|a| a == "--external-control"));
+        if has_flag {
+            self.stop_locked(&mut inner);
+        }
+    }
+
     /// Lock-free shutdown request that immediately aborts any in-flight startup wait loop
     /// without contending on `self.inner`. Call before joining `SessionHost` on app exit.
     pub fn request_shutdown(&self) {
@@ -709,7 +727,12 @@ impl BrainManager {
             let process_tree = crate::ChildJob::create().filter(|job| job.assign(&child).is_ok());
 
             let pid = child.id();
-            let stdin = child.stdin.take();
+            let mut stdin = child.stdin.take();
+            let stdin_payload = build_secrets_stdin_payload(&token, keys, &target_fp, self.official);
+            if let Some(ref mut pipe) = stdin {
+                let _ = pipe.write_all(stdin_payload.as_bytes());
+                let _ = pipe.flush();
+            }
             let output_tail = Arc::new(Mutex::new(VecDeque::with_capacity(KEEP_LOG_LINES)));
             let log_file = RotatingBrainLog::open(paths.log_dir.clone(), BRAIN_LOG_MAX_BYTES, BRAIN_LOG_BACKUPS)
                 .map(|log| Arc::new(Mutex::new(log)));
@@ -983,8 +1006,8 @@ pub fn probe_listener(addr: SocketAddr, timeout: Duration) -> PortListener {
 
 /// Select the bind address for launching our managed StarDive Brain:
 /// - `Nothing` on `requested`: use `requested` directly.
-/// - `StarDive` on `requested`: refuse to overwrite or adopt an external StarDive Brain.
-/// - `Other` / `Reserved` on `requested`: try up to `fallback_ports` consecutive ports
+/// - `StarDive` / `Other` / `Reserved` on `requested`: never overwrite or adopt an
+///   external listener; roll forward across up to `fallback_ports` consecutive ports
 ///   (`requested + 1 ..= requested + fallback_ports`) until a `Nothing` port is found.
 pub fn select_port(
     ip: IpAddr,
@@ -999,32 +1022,43 @@ pub fn select_port(
         return Err("无效的 StarDive 服务端口（不能为 0）。".into());
     }
     let primary = SocketAddr::new(ip, requested);
-    match probe(primary) {
+    let primary_listener = probe(primary);
+    match primary_listener {
         PortListener::Nothing => Ok(SelectedPort {
             addr: primary,
             moved_note: None,
         }),
-        PortListener::StarDive => Err(format!(
-            "端口 {requested} 已被外部 StarDive 服务占用，本应用未复用外部服务。请先关闭该服务或更换端口。"
-        )),
-        PortListener::Other | PortListener::Reserved => {
+        PortListener::StarDive | PortListener::Other | PortListener::Reserved => {
             for offset in 1..=fallback_ports {
                 let Some(cand_port) = requested.checked_add(offset) else {
                     break;
                 };
                 let cand = SocketAddr::new(ip, cand_port);
                 if probe(cand) == PortListener::Nothing {
+                    let note = if primary_listener == PortListener::StarDive {
+                        format!(
+                            "端口 {requested} 已被其他 StarDive 服务占用，StarDive 本机服务已自动切换至端口 {cand_port}。"
+                        )
+                    } else {
+                        format!(
+                            "端口 {requested} 已被其他程序占用（非 StarDive 服务），StarDive 本机服务已自动切换至端口 {cand_port}。"
+                        )
+                    };
                     return Ok(SelectedPort {
                         addr: cand,
-                        moved_note: Some(format!(
-                            "端口 {requested} 已被其他程序占用（非 StarDive 服务），StarDive 本机服务已自动切换至端口 {cand_port}。"
-                        )),
+                        moved_note: Some(note),
                     });
                 }
             }
-            Err(format!(
-                "端口 {requested} 及后续 {fallback_ports} 个端口均已被占用，StarDive 本机服务无法启动。"
-            ))
+            if primary_listener == PortListener::StarDive {
+                Err(format!(
+                    "端口 {requested}（被其他 StarDive 服务占用）及后续 {fallback_ports} 个端口均已被占用，本应用未复用外部服务，无法启动。"
+                ))
+            } else {
+                Err(format!(
+                    "端口 {requested} 及后续 {fallback_ports} 个端口均已被占用，StarDive 本机服务无法启动。"
+                ))
+            }
         }
     }
 }
@@ -1121,12 +1155,59 @@ pub fn build_launch_plan(
     Err("未找到 StarDive 内置运行服务（brain/python/python.exe）。".into())
 }
 
+/// Build the single-line JSON secret payload delivered over stdin before the
+/// Brain starts watching stdin EOF for parent exit. Keeps the owner token and
+/// API key values out of child process environment variables.
+pub fn build_secrets_stdin_payload(
+    owner_token: &str,
+    keys: &BTreeMap<String, String>,
+    fingerprint: &BrainFingerprint,
+    forced_official: bool,
+) -> String {
+    let is_official = forced_official || fingerprint.edition.trim().eq_ignore_ascii_case("official");
+    let vendor = fingerprint
+        .provider_spec
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_raixis = is_raixis_vendor(&vendor);
+    let mut key_map = serde_json::Map::new();
+    if !is_official && !is_raixis {
+        for (k, v) in keys {
+            let name = k.trim();
+            if name.is_empty()
+                || v.is_empty()
+                || name.eq_ignore_ascii_case(OWNER_TOKEN_ENV)
+                || name.eq_ignore_ascii_case("STARDIVE_EDITION")
+            {
+                continue;
+            }
+            key_map.insert(name.to_string(), serde_json::Value::String(v.clone()));
+        }
+    }
+    let mut root = serde_json::Map::new();
+    root.insert("schema".into(), serde_json::Value::from(1));
+    if !owner_token.is_empty() {
+        root.insert("owner_token".into(), serde_json::Value::String(owner_token.to_string()));
+    }
+    if !key_map.is_empty() {
+        root.insert("keys".into(), serde_json::Value::Object(key_map));
+    }
+    let mut encoded = serde_json::Value::Object(root).to_string();
+    encoded.push('\n');
+    encoded
+}
+
 /// Compute the scrubbed + configured environment map for a Brain launch.
+/// Secrets (`owner_token` and API key values) are delivered over stdin instead
+/// of environment variables so local process listings never expose them.
 pub fn build_child_env(
     base_env: &[(String, String)],
     paths: &BrainRuntimePaths,
     fingerprint: &BrainFingerprint,
-    owner_token: &str,
+    _owner_token: &str,
     keys: &BTreeMap<String, String>,
     forced_official: bool,
 ) -> BTreeMap<String, String> {
@@ -1143,7 +1224,7 @@ pub fn build_child_env(
     env.insert("USERPROFILE".into(), home);
     env.insert("PYTHONUNBUFFERED".into(), "1".into());
     env.insert(EXIT_WITH_APP_ENV.into(), "1".into());
-    env.insert(OWNER_TOKEN_ENV.into(), owner_token.to_string());
+    env.insert(SECRETS_STDIN_ENV.into(), "1".into());
 
     if is_official {
         env.insert("STARDIVE_EDITION".into(), "official".into());
@@ -1167,7 +1248,6 @@ pub fn build_child_env(
                 {
                     continue;
                 }
-                env.insert(name.to_string(), v.clone());
                 key_names.push(name.to_string());
             }
             if !key_names.is_empty() {
@@ -1273,7 +1353,13 @@ pub fn read_active_hotfix_version(brain_dir: &Path, patch_root: &Path) -> Option
     }
     let patch_version = active.get("patch_version").and_then(serde_json::Value::as_str)?.trim();
     let rel_path = active.get("path").and_then(serde_json::Value::as_str)?.trim();
-    if patch_version.is_empty() || rel_path.is_empty() || rel_path.contains("..") {
+    if patch_version.is_empty()
+        || patch_version.contains("..")
+        || patch_version.contains('/')
+        || patch_version.contains('\\')
+        || rel_path.is_empty()
+        || rel_path.contains("..")
+    {
         return None;
     }
 
@@ -1308,6 +1394,19 @@ pub fn read_active_hotfix_version(brain_dir: &Path, patch_root: &Path) -> Option
     let overlay_init = patch_root.join(rel_path).join("freefall").join("__init__.py");
     if !overlay_init.is_file() {
         return None;
+    }
+    let verified_dir = patch_root.join("verified").join(patch_version);
+    for required in ["stardive-hotfix.json", "stardive-hotfix.json.sig"] {
+        let p = verified_dir.join(required);
+        let Ok(vmeta) = std::fs::symlink_metadata(&p) else {
+            return None;
+        };
+        if vmeta.file_type().is_symlink()
+            || (vmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !vmeta.is_file()
+        {
+            return None;
+        }
     }
     Some(patch_version.to_string())
 }
@@ -2146,7 +2245,17 @@ mod tests {
         let host = std::env::var("TEST_FAKE_BRAIN_HOST").unwrap_or_else(|_| "127.0.0.1".into());
         let port: u16 = port_str.parse().expect("valid test port");
         assert_eq!(std::env::var(EXIT_WITH_APP_ENV).as_deref(), Ok("1"));
-        let token = std::env::var(OWNER_TOKEN_ENV).expect("owner token present");
+        assert_eq!(std::env::var(SECRETS_STDIN_ENV).as_deref(), Ok("1"));
+        assert!(
+            std::env::var(OWNER_TOKEN_ENV).is_err(),
+            "owner token must be delivered over stdin, never environment variables"
+        );
+        let mut first_line = String::new();
+        std::io::stdin()
+            .read_line(&mut first_line)
+            .expect("read stdin secret payload");
+        let parsed: serde_json::Value = serde_json::from_str(first_line.trim()).expect("valid stdin JSON");
+        let token = parsed["owner_token"].as_str().expect("owner_token in stdin payload");
         assert_eq!(token.len(), 64);
         assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
 
@@ -2511,9 +2620,25 @@ mod tests {
     fn select_port_enforces_ten_port_limit_and_stardive_distinction() {
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-        // External StarDive Brain on primary port -> refused, never overwritten.
+        // External StarDive Brain on primary port -> never reused; rolls forward to first free port.
+        let rolled = select_port(ip, 8765, FALLBACK_PORTS, &|addr| match addr.port() {
+            8765 => PortListener::StarDive,
+            _ => PortListener::Nothing,
+        })
+        .unwrap();
+        assert_eq!(rolled.addr.port(), 8766);
+        let note = rolled.moved_note.as_deref().unwrap_or("");
+        assert!(
+            note.contains("8765") && note.contains("8766") && note.contains("StarDive"),
+            "{note}"
+        );
+
+        // External StarDive Brain occupying primary and all 10 fallback ports -> clear error.
         let err = select_port(ip, 8765, FALLBACK_PORTS, &|_| PortListener::StarDive).unwrap_err();
-        assert!(err.contains("8765") && err.contains("StarDive"), "{err}");
+        assert!(
+            err.contains("8765") && err.contains("StarDive") && err.contains("10"),
+            "{err}"
+        );
 
         // Non-StarDive on 8765, external StarDive on 8766 -> shifts to 8767.
         let sel = select_port(ip, 8765, FALLBACK_PORTS, &|addr| match addr.port() {
@@ -2654,29 +2779,53 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert("ARK_API_KEY".into(), "saved-user-ark-key".into());
 
-        // Official build MUST strip third-party keys and custom base URLs even if passed.
+        // Official build MUST strip third-party keys and custom base URLs even if passed,
+        // while retaining safe non-secret budget controls like FREEFALL_LIVE_MAX_TOKENS.
         let mut fp_official = BrainFingerprint::new("ark:coze-2-2-turbo-261215", false);
         fp_official.base_url = Some("https://custom.example/v1".into());
+        fp_official
+            .extra_env
+            .insert("FREEFALL_LIVE_MAX_TOKENS".into(), "1000000".into());
         let env_off = build_child_env(&inherited, &paths, &fp_official, &t1, &keys, true);
         assert_eq!(env_off.get("STARDIVE_EDITION").map(String::as_str), Some("official"));
         assert_eq!(env_off.get(EXIT_WITH_APP_ENV).map(String::as_str), Some("1"));
-        assert_eq!(env_off.get(OWNER_TOKEN_ENV).map(String::as_str), Some(t1.as_str()));
+        assert_eq!(env_off.get(SECRETS_STDIN_ENV).map(String::as_str), Some("1"));
+        assert!(!env_off.contains_key(OWNER_TOKEN_ENV));
+        assert_eq!(
+            env_off.get("FREEFALL_LIVE_MAX_TOKENS").map(String::as_str),
+            Some("1000000")
+        );
         assert!(!env_off.contains_key("ARK_API_KEY"));
         assert!(!env_off.contains_key("FREEFALL_ARK_BASE_URL"));
         assert!(!env_off.contains_key("FREEFALL_APP_BASE_URLS"));
         assert!(!env_off.contains_key("PYTHONPATH"));
+        let payload_off: serde_json::Value =
+            serde_json::from_str(build_secrets_stdin_payload(&t1, &keys, &fp_official, true).trim()).unwrap();
+        assert_eq!(payload_off["owner_token"].as_str(), Some(t1.as_str()));
+        assert!(payload_off.get("keys").is_none());
 
-        // Open-source build injects explicit key & custom base URL, never inherited shell leaks.
+        // Open-source build exposes key names (not values) in env and delivers secret values over stdin.
         let env_oss = build_child_env(&inherited, &paths, &fp_official, &t2, &keys, false);
         assert!(!env_oss.contains_key("STARDIVE_EDITION"));
+        assert_eq!(env_oss.get(SECRETS_STDIN_ENV).map(String::as_str), Some("1"));
+        assert!(!env_oss.contains_key(OWNER_TOKEN_ENV));
+        assert!(!env_oss.contains_key("ARK_API_KEY"));
         assert_eq!(
-            env_oss.get("ARK_API_KEY").map(String::as_str),
-            Some("saved-user-ark-key")
+            env_oss.get("FREEFALL_APP_KEYS").map(String::as_str),
+            Some("ARK_API_KEY")
+        );
+        assert_eq!(
+            env_oss.get("FREEFALL_LIVE_MAX_TOKENS").map(String::as_str),
+            Some("1000000")
         );
         assert_eq!(
             env_oss.get("FREEFALL_ARK_BASE_URL").map(String::as_str),
             Some("https://custom.example/v1")
         );
+        let payload_oss: serde_json::Value =
+            serde_json::from_str(build_secrets_stdin_payload(&t2, &keys, &fp_official, false).trim()).unwrap();
+        assert_eq!(payload_oss["owner_token"].as_str(), Some(t2.as_str()));
+        assert_eq!(payload_oss["keys"]["ARK_API_KEY"].as_str(), Some("saved-user-ark-key"));
         assert_eq!(env_oss.get("FREEFALL_APP_BASE_URLS").map(String::as_str), Some("ark"));
         assert!(!env_oss.contains_key("PYTHONPATH"));
 
@@ -2698,6 +2847,10 @@ mod tests {
         let overlay_pkg = paths.patch_root.join("versions").join("0.0.23.1").join("freefall");
         std::fs::create_dir_all(&overlay_pkg).unwrap();
         std::fs::write(overlay_pkg.join("__init__.py"), "__version__ = '0.0.23.1'\n").unwrap();
+        let verified_dir = paths.patch_root.join("verified").join("0.0.23.1");
+        std::fs::create_dir_all(&verified_dir).unwrap();
+        std::fs::write(verified_dir.join("stardive-hotfix.json"), "{}").unwrap();
+        std::fs::write(verified_dir.join("stardive-hotfix.json.sig"), "sig").unwrap();
 
         let active_path = paths.patch_root.join("active.json");
         std::fs::write(
@@ -2962,6 +3115,10 @@ mod tests {
             format!("__version__ = '{patch_ver}'\n"),
         )
         .unwrap();
+        let verified_dir = paths.patch_root.join("verified").join(patch_ver);
+        std::fs::create_dir_all(&verified_dir).unwrap();
+        std::fs::write(verified_dir.join("stardive-hotfix.json"), "{}").unwrap();
+        std::fs::write(verified_dir.join("stardive-hotfix.json.sig"), "sig").unwrap();
         std::fs::create_dir_all(&paths.patch_root).unwrap();
         std::fs::write(
             paths.patch_root.join("active.json"),

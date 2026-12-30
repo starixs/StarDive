@@ -20,7 +20,7 @@ if($CaptionVersion){
  $v4 = if($CaptionVersion -match '^\d+\.\d+\.\d+$'){"$CaptionVersion.0"}else{$CaptionVersion}
  $options += "/DCAPTION_VERSION=$v4"
 }
-$specific=@('bridge.py','native.py','LICENSE','LICENSES\Freefall-MIT.txt','brain\python\Lib\site-packages\freefall\server\windows_caption.py')
+$specific=@('bridge.py','native.py','LICENSE','LICENSES\Freefall-MIT.txt')
 $items=Get-ChildItem -LiteralPath $stage -Recurse -Force
 if($items.Count -eq 0 -or ($items | Where-Object {$_.Attributes -band [IO.FileAttributes]::ReparsePoint})){throw 'Invalid stage'}
 $files=@($items | Where-Object {-not $_.PSIsContainer})
@@ -65,7 +65,7 @@ $restore=@(
 )
 $discard=@(
  '${If} ${FileExists} "$INSTDIR\.stardive-rollback\brain-prev\*.*"',
- '  RMDir /r "$INSTDIR\.stardive-rollback\brain-prev"',
+ '  RMDir /r /REBOOTOK "$INSTDIR\.stardive-rollback\brain-prev"',
  '${EndIf}'
 )
 $rollbackManifest=@('# StarDive rollback backup manifest (backup_entry<TAB>relative_path)',"brain-prev`tbrain")
@@ -76,7 +76,7 @@ for($i=0;$i -lt $payload.Length;$i++){
  $rollbackManifest+=("$i`t"+$relPath.Replace('$$','$'))
  $save+=@(('${If} ${FileExists} "'+$path+'"'),('  Rename "'+$path+'" "'+$backup+'"'),'  IfErrors restore','${EndIf}')
  $restore+=@(('${If} ${FileExists} "'+$backup+'"'),('  Delete "'+$path+'"'),('  Rename "'+$backup+'" "'+$path+'"'),'${EndIf}')
- $discard+=('Delete "'+$backup+'"')
+ $discard+=('Delete /REBOOTOK "'+$backup+'"')
 }
 [IO.File]::WriteAllLines("$manifestDir\rollback-manifest.txt",[string[]]$rollbackManifest,[Text.UTF8Encoding]::new($false))
 foreach($part in 'save','restore','discard'){

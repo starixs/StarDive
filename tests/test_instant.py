@@ -818,41 +818,48 @@ def test_linux_background_instant_commands_go_to_the_planner(monkeypatch):
     assert built == ["openai:gpt-6-luna"]
 
 
+@pytest.mark.parametrize("language", ["", "zh", "en"])
 @pytest.mark.parametrize(
     "request_text, expected_line, refusal, expected_err",
     [
-        ("open Nonexistent App", 'open "Nonexistent"', "open_not_found", "no app or folder"),
-        ("打开我的话图程序。", 'open "我的话图"', "open_not_found: local detail", "no app or folder"),
+        ("open Nonexistent App", 'open "Nonexistent"', "open_not_found", None),
+        ("打开我的话图程序。", 'open "我的话图"', "open_not_found: local detail", None),
+        ("open Privatefolder folder", 'open "Privatefolder"', "open_not_found", None),
         ("open example.com", 'open "https://example.com"', "open_not_found", "no app or folder"),
         # Public #923 with the lead's rule: an app name with a spoken full
         # stop stays an app, and a host keeps its https link.
-        ("Open Notes.", 'open "Notes"', "open_not_found", "no app or folder"),
+        ("Open Notes.", 'open "Notes"', "open_not_found", None),
         ("Open Amazon.com.", 'open "https://Amazon.com"', "open_not_found", "no app or folder"),
         ("open YouTube", 'open "YouTube"', "off_target_app", "only acts on the shared screen"),
     ],
 )
 def test_open_refusals_stay_instant_and_never_call_planner(
-    monkeypatch, request_text, expected_line, refusal, expected_err
+    monkeypatch, request_text, expected_line, refusal, expected_err, language
 ):
     as_brain_host(monkeypatch, "macos")
     net = NoNetwork(monkeypatch)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     async def run():
-        async with client("background", decider="fake") as (ws, s):
+        async with client("background", decider="fake", stt_language=language) as (ws, s):
             await send(ws, "input.text.append", text=request_text)
+            task = await until(ws, "task.updated", state="active")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == expected_line
             await ack(ws, c, ok=False, error=refusal)
             err = await until(ws, "error", code="instant")
-            assert expected_err in err["message"]
-            if refusal.startswith("open_not_found") and "://" not in expected_line:
+            assert err["task_id"] == task["task_id"] and err["terminal"] is True and err["category"] == "task"
+            if expected_err is None:
                 assert err["message"] == (
-                    "I found no app or folder with that name. "
-                    "Check the full name or type your request if I misheard you."
+                    "没找到匹配的应用或文件夹。请核对完整名称。如果语音识别有误，可以直接输入指令。"
+                    if language == "zh" or (not language and request_text == "打开我的话图程序。")
+                    else "I found no app or folder with that name. Check the full name or type the name if I misheard it."
                 )
             elif "://" in expected_line:
                 assert err["message"] == f"“{request_text}” did not run: no app or folder by that name"
+            else:
+                assert expected_err in err["message"]
+            await until(ws, "task.updated", state="stopped", task_id=task["task_id"])
             await until(ws, "computer.label.updated", label="Listening")
             await asyncio.wait_for(s.job, 3)
             assert s.stopped
@@ -866,3 +873,37 @@ def test_mandarin_shortcuts_respect_platform_and_browser_scope():
     assert instant.match("刷新页面。", platform="windows", app="msedge.exe").keys == ("control", "r")
     assert instant.match("刷新页面", platform="windows", app="notepad") is None
     assert instant.match("向下滚动然后点击确认", platform="windows") is None
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["", "请", "请你", "请您", "麻烦", "麻烦你", "麻烦您", "帮我", "请帮我", "请你帮我", "麻烦你帮我", "你帮我"],
+)
+@pytest.mark.parametrize(
+    "base, kind, extra",
+    [
+        ("刷新页面", "press", dict(keys=("cmd", "r"))),
+        ("点击这里", "click", {}),
+        ("向下滚动", "scroll", dict(dy=360)),
+        ("向上翻一页", "scroll", dict(pages=-1.0)),
+        ("放大", "press", dict(keys=("cmd", "="))),
+        ("缩小", "press", dict(keys=("cmd", "-"))),
+        ("新建标签页", "press", dict(keys=("cmd", "t"))),
+        ("后退", "press", dict(keys=("cmd", "["))),
+        ("撤销", "press", dict(keys=("cmd", "z"))),
+        ("打开系统设置", "open", dict(text="系统设置")),
+    ],
+)
+def test_mandarin_polite_prefixes_keep_the_instant_command(prefix, base, kind, extra):
+    # "请你..." left a leading 你 behind, so the command fell through to the model.
+    assert instant.match(prefix + base, platform="macos", app="Safari") == instant.Intent(kind, **extra)
+
+
+def test_mandarin_polite_prefix_guards():
+    assert instant.match("请你把页面刷新一下然后点击确认", platform="macos", app="Safari") is None
+    assert instant.match("请你刷新页面", platform="macos", app="notepad") is None  # browser scope stays
+    assert instant.match("请", platform="macos") is None
+    assert instant.match("请你", platform="macos") is None
+    assert instant.match("你刷新页面", platform="macos", app="Safari") is None  # bare 你 is not a prefix
+    assert instant.match("请你放大", platform="windows").keys == ("control", "=")
+    assert instant.match("请你放大", platform="macos").keys == ("cmd", "=")

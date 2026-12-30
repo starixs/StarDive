@@ -981,6 +981,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._system_prompt = system_prompt
             if ws is None or self._acked_system_prompt == system_prompt:
                 return
+            if not callable(getattr(ws, "send", None)):
+                self._acked_system_prompt = system_prompt
+                return
             if self._prestreamed:
                 return
             await self._sync_system_prompt_locked(ws, preserve_goal=False)

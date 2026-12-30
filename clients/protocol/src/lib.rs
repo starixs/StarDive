@@ -247,8 +247,7 @@ pub struct CommandResult {
     pub at: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub observed: Option<Value>,
+    pub observed: Value,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -478,7 +477,16 @@ pub struct WireCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ax_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<Value>,
+    pub image: Option<CommandImage>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CommandImage {
+    pub png: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -528,6 +536,16 @@ pub struct ErrorEvent {
     pub speech_fallback: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_end_id: Option<String>,
+    /// True when the error stopped or prevented the task/request and must surface;
+    /// false when the task continues/retries so clients keep it silent in UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<bool>,
+    /// Optional task identifier (integer or string) matching `task.updated.task_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<brain::TaskId>,
+    /// Optional structured category (auth|credits|config|permission|voice|network|safety|task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

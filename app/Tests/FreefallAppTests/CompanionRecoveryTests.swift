@@ -29,9 +29,9 @@ struct CompanionRecoveryTests {
         return (state, { starts }, { delays })
     }
 
-    /// A session that is wired like a real one but never started.
+    /// A session that is wired like a real one (including overlay) but never started.
     func session(_ state: AppState) -> ClientSession {
-        let s = ClientSession(config: SessionConfig())
+        let s = ClientSession(config: SessionConfig(), overlay: state.overlay)
         state.session = s
         state.wire(s)
         return s
@@ -94,95 +94,122 @@ struct CompanionRecoveryTests {
         #expect(starts() == 0 && state.reconnectAttempt == 0 && state.status == .connected)
     }
 
-    @Test func missingAppOrFolderExplainsHowToRetryWithoutReplacingAnotherProblem() throws {
-        let (state, _, _) = app()
-        state.provider = Doubao.name
-        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
-        state.session = client
-        state.wire(client)
-        let message = "I found no app or folder with that name. Check the full name or type your request if I misheard you."
-        let event = ErrorEvent(code: "instant", message: message)
-        try client.handle(Envelope(type: EventType.error, ts: 0, data: JSONValue.from(event)))
-        let detail = tr("没找到匹配的应用或文件夹。请核对完整名称。如果语音识别有误，可以直接输入指令。", message)
-        #expect(state.overlay.model.labelText == tr("未找到匹配的应用或文件夹", "No matching app or folder"))
-        #expect(state.answerIsProblem && state.answer == detail)
-        #expect(state.barDetail == detail)
-        state.dismissProblemNotice()
-        #expect(state.answer == nil && state.barDetail.isEmpty)
-
-        state.showAnswer("Choose a folder", question: true, options: ["A", "B"])
-        client.events.error(event)
-        #expect(state.answer == "Choose a folder" && state.questionOptions == ["A", "B"])
-        state.showAnswer("Done")
-        state.showProblem("Permission needed", pane: .privacy)
-        client.events.error(event)
-        #expect(state.answer == "Permission needed")
-        #expect(state.problemSettingsPane == .privacy)
-    }
-
-    @Test func onlyTheExactInstantNameMissGetsAnOpenHint() {
-        let message = "I found no app or folder with that name. Check the full name or type your request if I misheard you."
-        let short = tr("未找到匹配的应用或文件夹", "No matching app or folder")
-        #expect(CompanionNotice.error(code: "task", message: message).short != short)
-        #expect(CompanionNotice.error(code: "instant", message: "“\(message)” did not run: stopped").short != short)
-        #expect(CompanionNotice.error(code: "instant", message: message + " Extra").short != short)
-    }
-
     @Test func aLongErrorFitsTheCompanionAndTheCardHasItAll() throws {
         let (state, _, _) = app()
         let s = session(state)
         state.showAnswer("The invoice total is 120 EUR.")
         #expect(!state.answerIsProblem)
         let message = "Task failed: ProviderError: HTTP 429 from api.example.com: rate limit reached for requests per minute"
-        s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "task", message: message))))
+        s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "task", message: message, terminal: true, category: "network"))))
         #expect(state.answerIsProblem)
-        #expect(state.answer?.contains("429") == true)
-        #expect(state.answer?.contains(tr("请稍等片刻或切换其他模型。", "Wait a minute or pick another model.")) == true)
-        // A short error is all on the companion: the answer stays.
+        #expect(state.answer == message)
+        // A short terminal error also surfaces in Corner Answer without length-based suppression (CAP-UX-02).
         state.showAnswer("The invoice total is 120 EUR.")
-        s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "audio_empty", message: "No audio: hold the talk keys"))))
-        #expect(state.answer == "The invoice total is 120 EUR." && !state.answerIsProblem)
+        s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "audio_empty", message: "No audio: hold the talk keys", terminal: true, category: "voice"))))
+        #expect(state.answer == "No audio: hold the talk keys" && state.answerIsProblem)
+        #expect(state.problemSettingsPane == .voice)
     }
 }
 
 extension CompanionRecoveryTests {
-    @Test func unverifiedFolderAndVoiceSubmissionDoNotPinTheIsland() throws {
+    @Test func terminalErrorsSurfaceConsistentlyRegardlessOfWordingAndNonTerminalStaysSilent() throws {
         let (state, _, _) = app()
         let s = session(state)
-        let message = "Task ended without verification: Could not verify the folder transition after the gesture."
-        for code in ["unverified", "voice_task"] {
-            let error = ErrorEvent(code: code, message: code == "voice_task" ? "本次请求未提交，请核对当前任务。" : message)
-            try s.handle(Envelope(type: EventType.error, ts: 0, data: JSONValue.from(error)))
-            #expect(!state.answerIsProblem)
-            #expect(state.overlay.model.labelText.contains(code == "voice_task" ? "请求" : "文件夹"))
-        }
-        for message in ["No new screen frame after the input.", "No visible navigation after the input.",
-                        "No new evidence of navigation while waiting."] {
-            s.events.error(ErrorEvent(code: "unverified", message: message))
-            #expect(!state.answerIsProblem && state.overlay.model.labelText.contains("画面"))
-        }
-        s.events.error(ErrorEvent(code: "stopped", message: "Task stopped: command failed or denied"))
-        #expect(!state.answerIsProblem && state.overlay.model.labelText.contains("已停止"))
-        state.showProblem("请检查录屏权限。", pane: .privacy)
-        s.events.error(ErrorEvent(code: "voice_task", message: "本次请求未提交。"))
-        #expect(state.answerIsProblem && state.answer == "请检查录屏权限。")
-    }
-}
 
-extension CompanionRecoveryTests {
-    @Test func localizedDirectoryFeedbackExpiresWithoutUserAction() async throws {
-        let (state, _, _) = app()
-        let s = session(state)
-        let message = "Task ended without verification: Could not verify the folder transition after the gesture."
-        try s.handle(Envelope(type: EventType.error, ts: 0,
-                              data: JSONValue.from(ErrorEvent(code: "unverified", message: message))))
-        #expect(state.overlay.model.labelText == "已发出双击，暂时无法确认文件夹是否打开。")
-        let deadline = ContinuousClock.now + .seconds(6)
-        while state.overlay.model.state == .error && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        #expect(state.overlay.model.state != .error)
+        // 1. Non-terminal step/retry error stays completely silent in Corner Answer and Island.
+        s.handle(try Envelope(
+            type: EventType.error,
+            ts: 1,
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Step 1 failed, retrying folder", terminal: false, task_id: "1", category: "task"))
+        ))
         #expect(!state.answerIsProblem && state.answer == nil)
+        #expect(state.overlay.model.state != .error)
+
+        // 2. Legacy unflagged error during an active task is buffered without flashing Island `.error`
+        //    or poisoning `barDetail`, and clears silently if the task succeeds.
+        state.status = .connected
+        state.brainSession = "s1"
+        state.barDetail = "Working smoothly"
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 1.5,
+            data: JSONValue.from(TaskUpdated(taskID: "2", state: "active", title: "Open app", origin: "user"))
+        ))
+        s.handle(try Envelope(
+            type: EventType.error,
+            ts: 2,
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Transient step hiccup"))
+        ))
+        #expect(!state.answerIsProblem && state.answer == nil)
+        #expect(state.overlay.model.state != .error)
+        #expect(state.barDetail == "Working smoothly")
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 2.5,
+            data: JSONValue.from(TaskUpdated(taskID: "2", state: "done", title: "Open app", origin: "user"))
+        ))
+        #expect(!state.answerIsProblem && state.answer == nil)
+        #expect(state.overlay.model.state == .done)
+        #expect(state.barDetail == "Working smoothly")
+
+        // 3. Legacy unflagged error during an active task flushes to Corner Answer when task stops,
+        //    while mismatched task_id errors from an older task are ignored completely.
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 2.8,
+            data: JSONValue.from(TaskUpdated(taskID: "3", state: "active", title: "Delete file", origin: "user"))
+        ))
+        s.handle(try Envelope(
+            type: EventType.error,
+            ts: 2.9,
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Stale error from task 2", terminal: true, task_id: "2", category: "task"))
+        ))
+        #expect(!state.answerIsProblem && state.answer == nil)
+        #expect(state.overlay.model.state != .error)
+        s.handle(try Envelope(
+            type: EventType.error,
+            ts: 3,
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Target vanished", task_id: "3"))
+        ))
+        #expect(!state.answerIsProblem)
+        #expect(state.overlay.model.state != .error)
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 3.5,
+            data: JSONValue.from(TaskUpdated(taskID: "3", state: "stopped", title: "Delete file", origin: "user"))
+        ))
+        #expect(state.answerIsProblem && state.answer == "Target vanished")
+        #expect(state.overlay.model.state == .error)
+
+        // 4. Same error code with folder/command/widget wording yields identical Corner Answer display (no prose hijacking).
+        for (code, message) in [
+            ("unverified", "Task ended without verification: Could not verify the folder transition after the gesture."),
+            ("unverified", "Widget transition could not be confirmed."),
+            ("stopped", "Task stopped: command failed or denied"),
+            ("stopped", "当前任务已停止。"),
+            ("voice_task", "本次请求未提交，请核对当前任务。"),
+        ] {
+            state.answer = nil
+            state.answerIsProblem = false
+            try s.handle(Envelope(
+                type: EventType.error,
+                ts: 4,
+                data: JSONValue.from(ErrorEvent(code: code, message: message, terminal: true))
+            ))
+            #expect(state.answerIsProblem, "\(code): terminal error must surface in Corner Answer")
+            #expect(state.answer == message, "\(code): non-empty brain message must pass through verbatim")
+        }
+
+        // 5. Structured category drives Settings pane routing regardless of prose wording or language.
+        state.answer = nil
+        state.answerIsProblem = false
+        try s.handle(Envelope(
+            type: EventType.error,
+            ts: 5,
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Opaque failure XYZ", terminal: true, category: "permission"))
+        ))
+        #expect(state.answerIsProblem && state.answer == "Opaque failure XYZ")
+        #expect(state.problemSettingsPane == .privacy)
     }
 }
 

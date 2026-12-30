@@ -159,7 +159,7 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
     match (chars.next(), chars.next()) {
         (Some(c), None) if c.is_ascii_alphanumeric() => Ok(Vk::Code(c.to_ascii_uppercase() as u16)),
         (Some(c), None) => Ok(Vk::NeedsLayout(c)),
-        _ => Err(format!("unsupported Windows key: {key}")),
+        _ => Err(format!("bad_command: unsupported Windows key: {key}")),
     }
 }
 
@@ -267,8 +267,11 @@ pub struct TypingWatch<'a> {
     pub modifiers: &'a dyn Fn(&Held) -> Result<(), String>,
     /// The window in front now.
     pub front: &'a dyn Fn() -> isize,
-    /// Private mode: whether that window is the bound app's (always true otherwise).
+    /// Bound target mode: whether that window is the bound app's.
     pub on_target: &'a dyn Fn(isize) -> bool,
+    /// Whether foreground HWND changes mid-line abort typing (true only for bound-target mode;
+    /// false in full-screen single-screen Drive so IME popups/candidate windows never abort typing).
+    enforce_window_lock: bool,
     input_at_start: u64,
     window: Option<isize>,
 }
@@ -281,11 +284,22 @@ impl<'a> TypingWatch<'a> {
         front: &'a dyn Fn() -> isize,
         on_target: &'a dyn Fn(isize) -> bool,
     ) -> Self {
+        Self::with_window_lock(user_input, modifiers, front, on_target, true)
+    }
+
+    pub fn with_window_lock(
+        user_input: &'a dyn Fn() -> u64,
+        modifiers: &'a dyn Fn(&Held) -> Result<(), String>,
+        front: &'a dyn Fn() -> isize,
+        on_target: &'a dyn Fn(isize) -> bool,
+        enforce_window_lock: bool,
+    ) -> Self {
         TypingWatch {
             user_input,
             modifiers,
             front,
             on_target,
+            enforce_window_lock,
             input_at_start: user_input(),
             window: None,
         }
@@ -297,22 +311,24 @@ impl<'a> TypingWatch<'a> {
     pub fn check(&mut self, held: &Held) -> Result<(), String> {
         let input = (self.user_input)();
         if input == u64::MAX {
-            return Err("interrupted: the input hooks are lost".into());
+            return Err("mode_unavailable: input hooks are lost".into());
         }
         if input != self.input_at_start {
-            return Err("interrupted: user input while typing".into());
+            return Err("stale_context: user input while typing".into());
         }
         (self.modifiers)(held)?;
         let now = (self.front)();
         if !(self.on_target)(now) {
             return Err("off_target_window: the foreground window is outside the shared screen".into());
         }
-        match self.window {
-            None => self.window = Some(now),
-            Some(w) if w != now => {
-                return Err("off_target_window: another window came to the front while typing".into());
+        if self.enforce_window_lock {
+            match self.window {
+                None => self.window = Some(now),
+                Some(w) if w != now => {
+                    return Err("off_target_window: another window came to the front while typing".into());
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
         }
         Ok(())
     }
@@ -373,7 +389,7 @@ pub const EXTRA_INFO: usize = freefall_client_core::safety::EVENT_TAG as usize;
 /// ([`held_vks`]) and are left out.
 pub fn modifier_guard(is_down: &dyn Fn(u16) -> bool, agent_holds: &[u16]) -> Result<(), String> {
     if MODIFIER_VKS.iter().any(|vk| !agent_holds.contains(vk) && is_down(*vk)) {
-        return Err("bad_command: release Shift, Ctrl, Alt and Win before StarDive types".into());
+        return Err("user_modifier_held: release Shift, Ctrl, Alt and Win before StarDive types".into());
     }
     Ok(())
 }
@@ -522,7 +538,10 @@ pub fn drive_checked(
                         .into(),
                 );
             }
-            return Err("input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into());
+            return Err(
+                "post_permission_denied: SendInput was blocked part way (UIPI or a secure desktop); held keys released"
+                    .into(),
+            );
         }
         i = end;
     }
@@ -741,8 +760,20 @@ mod tests {
         assert_eq!(virtual_key("f13").unwrap(), Vk::Code(0x7C));
         assert_eq!(virtual_key("F24").unwrap(), Vk::Code(0x87));
         assert_eq!(virtual_key(";").unwrap(), Vk::NeedsLayout(';'));
-        assert!(virtual_key("f25").is_err());
-        assert!(virtual_key("hyper").is_err());
+        assert!(
+            virtual_key("f25")
+                .unwrap_err()
+                .starts_with("bad_command: unsupported Windows key:")
+        );
+        assert!(
+            virtual_key("hyper")
+                .unwrap_err()
+                .starts_with("bad_command: unsupported Windows key:")
+        );
+        assert_eq!(
+            virtual_key("fn").unwrap_err(),
+            "bad_command: unsupported Windows key: fn"
+        );
         assert!(is_extended("left") && !is_extended("a"));
         assert_eq!(virtual_key("ArrowLeft").unwrap(), Vk::Code(0x25));
         assert_eq!(virtual_key("arrow_up").unwrap(), Vk::Code(0x26));
@@ -956,7 +987,11 @@ mod tests {
     #[test]
     fn modifier_guard_refuses_while_the_user_holds_one() {
         assert!(modifier_guard(&|_| false, &[]).is_ok());
-        assert!(modifier_guard(&|vk| vk == 0xA2, &[]).is_err(), "left ctrl held");
+        let err = modifier_guard(&|vk| vk == 0xA2, &[]).unwrap_err();
+        assert!(
+            err.starts_with("user_modifier_held:"),
+            "expected user_modifier_held code, got {err}"
+        );
         assert!(modifier_guard(&|vk| vk == 0xA3, &[]).is_err(), "right ctrl held");
         assert!(modifier_guard(&|vk| vk == 0x5C, &[]).is_err(), "right win held");
         assert!(
@@ -1264,13 +1299,13 @@ mod tests {
                 pauses += 1;
                 assert_eq!(h.names(), ["shift"], "the pause sees what the agent holds");
                 if stop.get() {
-                    Err("interrupted: user input while typing".into())
+                    Err("stale_context: user input while typing".into())
                 } else {
                     Ok(())
                 }
             },
         );
-        assert_eq!(r.unwrap_err(), "interrupted: user input while typing");
+        assert_eq!(r.unwrap_err(), "stale_context: user input while typing");
         assert_eq!(pauses, 2, "stopped at the first pause after the stop");
         assert_eq!(
             sent.len(),
@@ -1318,12 +1353,13 @@ mod tests {
         assert!(w.check(&held).is_ok());
         assert!(w.check(&held).is_ok(), "nothing changed");
         input.set(8); // a key or button press, or a scroll, by the user
-        assert!(w.check(&held).unwrap_err().starts_with("interrupted"));
+        assert!(w.check(&held).unwrap_err().starts_with("stale_context"));
 
         reset();
         let mut w = watch();
         input.set(u64::MAX); // the hooks are lost
-        assert!(w.check(&held).unwrap_err().contains("hooks are lost"));
+        let lost_err = w.check(&held).unwrap_err();
+        assert!(lost_err.starts_with("mode_unavailable") && lost_err.contains("hooks are lost"));
 
         reset();
         let mut w = watch();
@@ -1428,14 +1464,14 @@ mod tests {
             &mut |ms, _| {
                 assert_eq!(ms, TYPE_GAP_MS);
                 if sent.get() == 5 {
-                    Err("interrupted: user input while typing".into())
+                    Err("stale_context: user input while typing".into())
                 } else {
                     Ok(())
                 }
             },
         )
         .unwrap_err();
-        assert_eq!(err, "interrupted: user input while typing");
+        assert_eq!(err, "stale_context: user input while typing");
         assert_eq!(sent.get(), 5);
     }
 
@@ -1614,5 +1650,26 @@ mod tests {
             assert_eq!(swap_buttons(other), other);
         }
         assert_eq!(swap_buttons(move_abs | 0x0002), move_abs | 0x0008);
+    }
+
+    #[test]
+    fn typing_watch_without_window_lock_allows_ime_popups_but_blocks_out_of_scope_focus() {
+        use std::cell::Cell;
+        let user_input = || 0u64;
+        let modifiers = |_: &Held| Ok(());
+        let front_hwnd = Cell::new(100isize);
+        let front = || front_hwnd.get();
+        // HWnds 100 (editor) and 200 (IME candidate popup) are in scope; 999 (own UI / unshared monitor) is not.
+        let on_target = |w: isize| w == 100 || w == 200;
+        let mut watch = TypingWatch::with_window_lock(&user_input, &modifiers, &front, &on_target, false);
+        let held = Held::default();
+        assert_eq!(watch.check(&held), Ok(()));
+        front_hwnd.set(200);
+        assert_eq!(watch.check(&held), Ok(()), "in-scope IME popup must not abort typing");
+        front_hwnd.set(999);
+        assert!(
+            watch.check(&held).is_err_and(|e| e.starts_with("off_target_window")),
+            "own-UI or unshared-monitor focus must still abort typing immediately"
+        );
     }
 }

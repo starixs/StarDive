@@ -1,3 +1,4 @@
+// @contract: docs/design/client-contract.md (§3.3 R-PLAN) & protocol/client-contract/plan_cases.json,platform_params.json — keep macOS/Windows symmetric
 import Foundation
 
 /// One OS input event. Pure value, so recording tests and live backends see
@@ -103,18 +104,38 @@ public enum EventPlanner {
             return evs
         case .double(let x, let y):
             return try plan(.click(x: x, y: y, button: .left, count: 2), mapping: mapping, held: &held)
-        case .drag(let x1, let y1, let x2, let y2):
+        case .drag(let x1, let y1, let x2, let y2, let waypoints):
             let (ax, ay) = try g(x1, y1)
             let (bx, by) = try g(x2, y2)
             // Window-bound background events don't move the system pointer.
             // Preserve every waypoint and leave a display tick for mouseDown.
             var evs = [OSEvent(.mouseMove, x: ax, y: ay, flags: f), OSEvent(.mouseDown, x: ax, y: ay, flags: f),
                        OSEvent(.sleep, ms: backgroundPixels ? 17 : 50)]
-            let steps = 8
-            for i in 1...steps {
-                let t = Double(i) / Double(steps)
-                evs.append(OSEvent(.mouseDrag, x: ax + (bx - ax) * t, y: ay + (by - ay) * t, flags: f))
-                evs.append(OSEvent(.sleep, ms: backgroundPixels ? 8 : 12))
+            if waypoints.isEmpty {
+                let dist = hypot(bx - ax, by - ay)
+                let steps = min(32, max(8, Int(dist / 24.0)))
+                let stepMs = backgroundPixels ? 8 : (steps > 8 ? 8 : 12)
+                for i in 1...steps {
+                    let t = Double(i) / Double(steps)
+                    evs.append(OSEvent(.mouseDrag, x: ax + (bx - ax) * t, y: ay + (by - ay) * t, flags: f))
+                    evs.append(OSEvent(.sleep, ms: stepMs))
+                }
+            } else {
+                var pts: [(Double, Double)] = [(ax, ay)]
+                for wp in waypoints {
+                    pts.append(try g(wp.x, wp.y))
+                }
+                pts.append((bx, by))
+                let substeps = 2
+                for idx in 0..<(pts.count - 1) {
+                    let (sx, sy) = pts[idx]
+                    let (ex, ey) = pts[idx + 1]
+                    for i in 1...substeps {
+                        let t = Double(i) / Double(substeps)
+                        evs.append(OSEvent(.mouseDrag, x: sx + (ex - sx) * t, y: sy + (ey - sy) * t, flags: f))
+                        evs.append(OSEvent(.sleep, ms: 8))
+                    }
+                }
             }
             evs.append(OSEvent(.mouseUp, x: bx, y: by, flags: f))
             return evs
@@ -122,7 +143,7 @@ public enum EventPlanner {
             let (gx, gy) = try g(x, y)
             func lines(_ d: Int) -> Int {
                 guard d != 0 else { return 0 }
-                let l = -Int((Double(d) / Double(scrollPxPerLine)).rounded())
+                let l = -Int((Double(d) / Double(scrollPxPerLine)).rounded(.toNearestOrEven))
                 return l != 0 ? l : (d > 0 ? -1 : 1)
             }
             return [OSEvent(.mouseMove, x: gx, y: gy, flags: f), OSEvent(.scroll, x: gx, y: gy, flags: f, dx: lines(dx), dy: lines(dy))]

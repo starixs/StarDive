@@ -1,0 +1,6 @@
+/en /?lang=en 302
+/zh /?lang=zh 302
+/downloads /download/ 301
+/downloads/stardive /download/ 301
+/downloads/stardive/en /download/?lang=en 301
+/download.html /download/ 301

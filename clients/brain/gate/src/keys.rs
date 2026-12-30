@@ -12,8 +12,8 @@ use freefall_pycompat::text::{lower, strip};
 /// mouse_left is the mouse; the Windows and Linux clients send ctrl, alt
 /// and win, which are control, option and cmd; a side is dropped
 /// (rightctrl is control). A name normalize_key does not know stays as
-/// sent, stripped and lowercased. `windows_keys`: the brain reads key names
-/// as on Windows, where the literal Delete key is forward delete.
+/// sent, stripped and lowercased. Per R-CMD-09, `"delete"` always normalizes
+/// to `"delete"` (Backspace) on every platform (`windows_keys` kept for parity API).
 pub fn reported_name(name: &str, windows_keys: bool) -> String {
     let k = lower(strip(name));
     if k.starts_with("mouse") {
@@ -44,7 +44,8 @@ mod tests {
         ] {
             assert_eq!(reported_name(sent, false), want, "{sent:?}");
         }
-        assert_eq!(reported_name("delete", true), "forwarddelete");
+        assert_eq!(reported_name("delete", true), "delete");
         assert_eq!(reported_name("delete", false), "delete");
+        assert_eq!(reported_name("del", true), "forwarddelete");
     }
 }

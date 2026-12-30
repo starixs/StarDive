@@ -276,6 +276,65 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("backlog", [0, 2])
+def test_ready_memory_disable_precedes_disk_turn_dispatch(tmp_path, monkeypatch, backlog):
+    """A ready disable can revoke the next frame even while earlier writes drain."""
+    from freefall.stardive.vision import scale_frame
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        holder: list[Session | None] = [None]
+        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", data_dir=str(tmp_path)), _FakeWS(holder))
+        s.owner = True
+        s.set_memory("", enabled=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), idle_disconnect_s=None)
+        await agent.start()
+        try:
+            context = agent.context
+            assert context.store.path != ":memory:"
+            await asyncio.wait_for(context.writes.join(), timeout=5.0)
+            generation = context.generation
+            events = []
+            submit = loop.run_in_executor
+
+            def disable():
+                events.append("disable")
+                s.set_memory("", enabled=False)
+
+            def observe_submit(*args):
+                if asyncio.current_task() is not agent._write_worker:
+                    return submit(*args)
+                events.append("submit")
+                future = submit(*args)
+                if len(events) == backlog:
+                    # Queue the action immediately after the writer's wakeup.
+                    future.add_done_callback(lambda _: loop.call_soon(disable))
+                return future
+
+            with monkeypatch.context() as patch:
+                patch.setattr(loop, "run_in_executor", observe_submit)
+                for i in range(backlog):
+                    context.queue_note(f"earlier {i}")
+                frame = scale_frame(_jpeg(320, 200), frame_ts=1.0, seq=1, tier="cruise")
+                record = context.start_turn(user_text="last turn", frame=frame)
+                context.queue_turn(record, "click 200 300", "click->ok")
+                if not backlog:
+                    loop.call_soon(disable)
+                await asyncio.wait_for(context.writes.join(), timeout=5.0)
+
+            assert events == ["submit"] * backlog + ["disable"]
+            assert context.generation > generation
+            assert not context._pending
+            assert context.store.table_counts()["history_items"] == 0
+            assert agent.stats["write_failures"] == 0
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_recall_handles_sqlite_lock_gracefully_and_disk_store_sets_busy_timeout(tmp_path, monkeypatch):
     """P1 #7: Disk store configures busy_timeout, and recall() degrades cleanly under EXCLUSIVE lock."""
     monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: b"B" * 32)
@@ -416,14 +475,26 @@ def test_windows_bridge_history_concurrent_writes_never_collide(tmp_path, monkey
     errors: list[Exception] = []
 
     def worker(idx: int) -> None:
+        import uuid
+
         try:
             for n in range(10):
-                bridge.record_history_entry(
-                    {"text": f"task-{idx}-{n}", "mode": "drive", "provider": "raixis"},
+                started = time.time()
+                entry = dict(
+                    id=uuid.uuid4().hex,
+                    title=f"task-{idx}-{n}",
                     status="done",
+                    mode="drive",
+                    provider="raixis",
+                    scope="",
                     result="ok",
-                    started=time.time(),
+                    startedAt=int(started * 1000),
+                    durationMs=0,
                 )
+                try:
+                    bridge._history_transaction("append", entry)
+                except (OSError, ValueError, RecursionError):
+                    bridge._stage_history(entry)
         except Exception as exc:
             errors.append(exc)
 
@@ -630,3 +701,75 @@ def test_ark_detached_voice_job_emits_explicit_states_and_cancels_on_hard_live_s
             await s2.close()
 
     asyncio.run(run())
+
+
+def test_active_turn_scans_its_full_prompt_once_on_enqueue(monkeypatch):
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.stardive import context as memory
+
+    store = ColdMemoryStore()
+    ctx = _LiveContext(store=store)
+    try:
+        turn = ctx.start_turn(user_text="步骤 27", frame=None, cursor_norm=(500, 500))
+        searches = []
+        pattern = memory._SENSITIVE_INTENT_RE
+
+        class Capture:
+            def search(self, text):
+                searches.append(text)
+                return pattern.search(text)
+
+        with monkeypatch.context() as m:
+            m.setattr(memory, "_SENSITIVE_INTENT_RE", Capture())
+            ctx.queue_turn(turn, "click 11 12", "ok")
+        assert searches.count(turn.user_text) == 1
+        assert "步骤 27" in searches
+    finally:
+        store.close()
+
+
+def test_updated_transcript_on_same_turn_is_rechecked(monkeypatch):
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.stardive import context as memory
+
+    store = ColdMemoryStore()
+    ctx = _LiveContext(store=store)
+    try:
+        turn = ctx.start_turn(user_text="继续", frame=None)
+        original = turn.user_text
+        pattern = memory._SENSITIVE_INTENT_RE
+
+        class LateTranscript:
+            def search(self, text):
+                if text is original:
+                    turn.user_text = original + "\n输入密码"
+                return pattern.search(text)
+
+        monkeypatch.setattr(memory, "_SENSITIVE_INTENT_RE", LateTranscript())
+        ctx.queue_turn(turn, "type fixture-input", "ok")
+        assert turn.user_text != original
+        assert "fixture-input" not in turn.assistant_text
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("sensitive", ["queued", "latest", "goal", "none"])
+@pytest.mark.parametrize("live", [True, False])
+def test_delayed_turn_still_checks_queued_prompt_latest_prompt_and_goal(sensitive, live):
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.stardive.context import ContextManager
+
+    store = ColdMemoryStore()
+    ctx = _LiveContext(store=store) if live else ContextManager(store=store)
+    try:
+        first = ctx.start_turn(user_text="输入密码" if sensitive == "queued" else "先打开", frame=None)
+        ctx.start_turn(user_text="确认 PIN" if sensitive == "latest" else "稍后", frame=None)
+        # Vary the goal independently from the visible latest prompt.
+        ctx._record_goal(3, user_text="verification code" if sensitive == "goal" else "继续")
+        if live:
+            ctx.queue_turn(first, "type fixture-input", "ok")
+        else:
+            ctx.finish_turn(first, "type fixture-input", "ok")
+        assert ("fixture-input" in first.assistant_text) == (sensitive == "none")
+    finally:
+        store.close()

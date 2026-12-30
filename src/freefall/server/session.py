@@ -84,6 +84,263 @@ CLOSE_DRAIN_WRITES_TIMEOUT_S = 3.0
 LOOP_LAG_INTERVAL_S = 0.5
 LOOP_LAG_WARN_THRESHOLD_S = 0.25
 LOOP_LAG_THROTTLE_S = 5.0
+
+ERROR_CATEGORIES = frozenset({"auth", "credits", "config", "permission", "voice", "network", "safety", "task"})
+NON_TERMINAL_ERROR_CODES = frozenset(
+    {"speech_fallback", "voice_fallback", "step_failed", "command_failed", "retry", "warning"}
+)
+_HTTP_401_RE = re.compile(r"\b(?:http\s+)?401\b|\b4401\b", re.IGNORECASE)
+_HTTP_402_RE = re.compile(r"\b(?:http\s+)?402\b|\b4402\b", re.IGNORECASE)
+_HTTP_403_RE = re.compile(r"\b(?:http\s+)?403\b|\b4403\b|\b4510\b", re.IGNORECASE)
+_HTTP_422_RE = re.compile(r"\b(?:http\s+)?422\b|\b4422\b", re.IGNORECASE)
+_HTTP_429_RE = re.compile(r"\b(?:http\s+)?429\b|\b4429\b", re.IGNORECASE)
+_HTTP_4400_RE = re.compile(r"\b4400\b")
+_API_KEY_ENV_RE = re.compile(r"\b[A-Z][A-Z0-9_]*_API_KEY\b")
+
+
+def is_non_terminal_error_code(code: str) -> bool:
+    return (code or "").strip() in NON_TERMINAL_ERROR_CODES
+
+
+def classify_live_error(reason: str) -> tuple[str, str]:
+    """Classify a live.state error string ONCE in the shared brain into (error_code, error_category)."""
+    text = (reason or "").strip()
+    lower = text.lower()
+    if not lower:
+        return ("live_error", "network")
+    if lower == "live session closed":
+        return ("live_closed", "network")
+    if "another_stardive" in lower or "only the app that started it" in lower:
+        return ("another_stardive", "auth")
+    if (
+        _HTTP_402_RE.search(text)
+        or "insufficient_credits" in lower
+        or "arrearage" in lower
+        or "insufficientbalance" in lower
+        or "积分不足" in text
+        or "余额不足" in text
+        or "额度不足" in text
+        or "欠费" in text
+    ):
+        return ("insufficient_credits", "credits")
+    if (
+        _HTTP_401_RE.search(text)
+        or "invalidapikey" in lower
+        or "invalid_api_key" in lower
+        or "unauthorized" in lower
+        or "auth_expired" in lower
+        or "登录已过期" in text
+        or "未登录" in text
+        or "密钥无效" in text
+        or "鉴权失败" in text
+        or "请在本机 stardive 中登录锐识账号" in lower
+    ):
+        return ("auth_expired", "auth")
+    if (
+        "no qwen api key" in lower
+        or "dashscope_api_key" in lower
+        or "qwen_api_key" in lower
+        or "missing_key" in lower
+        or "缺少锐识语音会话" in text
+        or "密钥未配置" in text
+        or (_API_KEY_ENV_RE.search(text) and ("add " in lower or "missing" in lower or "set " in lower))
+    ):
+        return ("missing_key", "config")
+    if (
+        "modelnotfound" in lower
+        or "model_not_found" in lower
+        or "invalid_model" in lower
+        or "invalidparameter" in lower
+        or "模型不存在" in text
+        or "模型不可用" in text
+        or "参数无效" in text
+        or "请求无效" in text
+        or _HTTP_4400_RE.search(text)
+    ):
+        return ("invalid_model", "config")
+    if (
+        _HTTP_403_RE.search(text)
+        or "forbidden" in lower
+        or "accessdenied" in lower
+        or "无权访问" in text
+        or "未开通" in text
+        or "已开通" in text
+        or "暂无语音权限" in text
+        or "拒绝了请求" in text
+    ):
+        return ("forbidden", "auth")
+    if (
+        "data_inspection" in lower
+        or "datainspection" in lower
+        or "content_filter" in lower
+        or _HTTP_422_RE.search(text)
+        or "安全审核" in text
+    ):
+        return ("content_filter", "safety")
+    if (
+        "throttling" in lower
+        or "ratelimit" in lower
+        or "rate_limit" in lower
+        or _HTTP_429_RE.search(text)
+        or "连接过多" in text
+        or "请求过多" in text
+        or "过于频繁" in text
+        or "并发超限" in text
+    ):
+        return ("rate_limited", "network")
+    if lower == "realtime_timeout" or "timed out" in lower or "timeout" in lower or "超时" in text:
+        return ("realtime_timeout", "network")
+    if "voice stays on this mac" in lower or "local speech" in lower or "is in use on this mac" in lower:
+        return ("voice_local", "voice")
+    if (
+        "could not connect" in lower
+        or "refused" in lower
+        or "connection" in lower
+        or "network" in lower
+        or "连接失败" in text
+        or "连接已断开" in text
+        or "服务暂不可用" in text
+    ):
+        return ("live_connect_failed", "network")
+    return ("live_error", "network")
+
+
+def classify_error_category(code: str, message: str = "") -> str:
+    """Classify an error event ONCE in the shared brain into one of the 8 protocol categories."""
+    norm = (code or "").strip()
+    msg = (message or "").strip()
+    lower = msg.lower()
+    if "the app stopped sending the screen:" in lower or "the app held the screen until the deadline" in lower:
+        return "permission"
+    if norm == "insufficient_credits":
+        return "credits"
+    if norm in ("auth_expired", "unauthorized", "forbidden", "owner_mismatch", "raixis_signin", "another_stardive"):
+        return "auth"
+    if norm in ("missing_key", "invalid_model"):
+        return "config"
+    if norm in (
+        "accessibility",
+        "capture_start",
+        "screen_unavailable",
+        "needs_target",
+        "no_target",
+        "permission",
+        "agent_acting",
+        "acting_lock",
+    ):
+        return "permission"
+    if norm == "audio" and msg:
+        if (
+            _HTTP_402_RE.search(msg)
+            or "insufficient_credits" in lower
+            or "积分不足" in msg
+            or "余额不足" in msg
+            or "欠费" in msg
+        ):
+            return "credits"
+        if (
+            _HTTP_401_RE.search(msg)
+            or _HTTP_403_RE.search(msg)
+            or "unauthorized" in lower
+            or "forbidden" in lower
+            or "登录已过期" in msg
+            or "鉴权失败" in msg
+            or "密钥无效" in msg
+            or "暂无语音权限" in msg
+        ):
+            return "auth"
+    if norm in ("audio", "audio_busy", "audio_empty", "voice_task", "speech_fallback", "voice_fallback", "voice_local"):
+        return "voice"
+    if norm in (
+        "timeout",
+        "realtime_timeout",
+        "network",
+        "disconnected",
+        "reconnect",
+        "transport",
+        "live_error",
+        "live_connect_failed",
+        "live_closed",
+        "rate_limited",
+    ):
+        return "network"
+    if norm in ("safety", "content_filter", "data_inspection_failed"):
+        return "safety"
+    if norm in ("task", "error", "live") and msg:
+        if (
+            _HTTP_402_RE.search(msg)
+            or "insufficient_credits" in lower
+            or "arrearage" in lower
+            or "insufficientbalance" in lower
+            or "积分不足" in msg
+            or "余额不足" in msg
+            or "额度不足" in msg
+            or "欠费" in msg
+        ):
+            return "credits"
+        if (
+            "modelnotfound" in lower
+            or "model_not_found" in lower
+            or "invalid_model" in lower
+            or "invalidparameter" in lower
+            or "模型不存在" in msg
+            or "模型不可用" in msg
+            or "参数无效" in msg
+            or "请求无效" in msg
+            or "密钥未配置" in msg
+            or _HTTP_4400_RE.search(msg)
+        ):
+            return "config"
+        if (
+            _HTTP_401_RE.search(msg)
+            or _HTTP_403_RE.search(msg)
+            or "invalidapikey" in lower
+            or "invalid_api_key" in lower
+            or "unauthorized" in lower
+            or "forbidden" in lower
+            or "accessdenied" in lower
+            or "another_stardive" in lower
+            or "only the app that started it" in lower
+            or "登录已过期" in msg
+            or "密钥无效" in msg
+            or "鉴权失败" in msg
+            or "无权访问" in msg
+            or "未开通" in msg
+            or "已开通" in msg
+            or "暂无语音权限" in msg
+            or "拒绝了请求" in msg
+        ):
+            return "auth"
+        if "api key" in lower or "api_key" in lower or _API_KEY_ENV_RE.search(msg):
+            return "config"
+        if (
+            "data_inspection" in lower
+            or "datainspection" in lower
+            or "content_filter" in lower
+            or _HTTP_422_RE.search(msg)
+            or "安全审核" in msg
+        ):
+            return "safety"
+        if (
+            "timed out" in lower
+            or "timeout" in lower
+            or "超时" in msg
+            or "connecterror" in lower
+            or "could not connect" in lower
+            or "connection refused" in lower
+            or "network" in lower
+            or "offline" in lower
+            or _HTTP_429_RE.search(msg)
+            or "连接过多" in msg
+            or "请求过多" in msg
+            or "过于频繁" in msg
+            or "并发超限" in msg
+            or "连接失败" in msg
+            or "连接已断开" in msg
+            or "服务暂不可用" in msg
+        ):
+            return "network"
+    return "task"
 _CALL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
     "observe": frozenset(),
     "tasks": frozenset(),
@@ -570,21 +827,6 @@ async def _prepare_raixis_planner(cfg):
         pass
 
 
-def _frame_surface_region(session, frame):
-    if frame is None or not frame.width or not frame.height:
-        return None
-    region = frame.meta.get("region")
-    if region:
-        return region
-    displays = getattr(session, "displays", {}) or {}
-    display = displays.get(frame.meta.get("display", getattr(session, "display", 0)), {})
-    return [
-        *display.get("origin", [0, 0]),
-        display.get("width_pt", frame.width),
-        display.get("height_pt", frame.height),
-    ]
-
-
 class Session:
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
@@ -604,7 +846,6 @@ class Session:
         self.inspect_serial = 0
         self.legacy_roi_outstanding = False
         self._pending_meta_frames: dict[int, tuple[float, int, bytes, int, int, float]] = {}
-        self.click_history = None
         self._validated_jpeg: tuple[bytes, int, int] | None = None
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
@@ -617,6 +858,8 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
+        self._pending_confirms: dict[str, str] = {}
+        self.background_target: dict[str, str] | None = None
         self.audio = bytearray()
         self._talk_seq = 0
         self._last_talk_pcm: float | None = None
@@ -642,6 +885,7 @@ class Session:
         self.control_question = None
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
+        self.state_seq = 0  # monotonic counter of accepted client.state updates
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
@@ -758,7 +1002,6 @@ class Session:
         # here; it reaches only the planner prompt.
         self.memory = ""
         self._client_memory_enabled: bool | None = None
-        self.desktop_memory = None
         self._fastbrain_task_seq = 0
         self._pending_fastbrain_purge = False
         self._retiring_live_agents: set = set()
@@ -780,6 +1023,28 @@ class Session:
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
     async def emit(self, kind, /, **data):
+        if kind == "error":
+            code_str = str(data.get("code") or "")
+            msg_str = str(data.get("message") or "")
+            if not isinstance(data.get("terminal"), bool):
+                data["terminal"] = not is_non_terminal_error_code(code_str)
+            if data.get("category") not in ERROR_CATEGORIES:
+                data["category"] = classify_error_category(code_str, msg_str)
+            if "task_id" in data and data["task_id"] is None:
+                del data["task_id"]
+        elif kind == "live.state" and data.get("on") is False:
+            err_str = data.get("error")
+            if isinstance(err_str, str) and err_str.strip():
+                ec, ecat = classify_live_error(err_str)
+                if not isinstance(data.get("error_code"), str) or not data["error_code"].strip():
+                    data["error_code"] = ec
+                if data.get("error_category") not in ERROR_CATEGORIES:
+                    data["error_category"] = ecat
+            else:
+                if data.get("error_code") is None:
+                    data.pop("error_code", None)
+                if data.get("error_category") is None:
+                    data.pop("error_category", None)
         if kind == "say" and isinstance(self.live, ArkConversation):
             self.live.spoken(data["text"])
         if self.ws is not None:
@@ -820,8 +1085,9 @@ class Session:
     async def request(self, key, kind, timeout, **data):
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         live = self.live
-        if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
-            if live.begin_confirmation(key):
+        if kind == "confirm.request":
+            self._pending_confirms[key] = str(data.get("summary") or "")
+            if isinstance(live, (ArkConversation, SeedRealtimeAgent)) and live.begin_confirmation(key):
                 data["voice"] = True
         try:
             await self.emit(kind, **data)
@@ -831,8 +1097,10 @@ class Session:
             return None
         finally:
             self.pending.pop(key, None)
-            if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
-                live.end_confirmation(key)
+            if kind == "confirm.request":
+                self._pending_confirms.pop(key, None)
+                if isinstance(live, (ArkConversation, SeedRealtimeAgent)):
+                    live.end_confirmation(key)
 
     def resolve(self, key, value):
         future = self.pending.get(key)
@@ -1147,33 +1415,6 @@ class Session:
         active_live = self.live or getattr(self, "_qwen_text_agent", None)
         if hasattr(active_live, "record_frame_meta"):
             active_live.record_frame_meta(f)
-        if (
-            self.desktop is not None
-            and self.platform == "windows"
-            and self.owner
-            and not self.local
-            and self.mode == "drive"
-            and (
-                getattr(active_live, "spec", None) == RAIXIS_STARDIVE
-                or isinstance(self.live, ArkConversation)
-                or (isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None) is not None)
-            )
-            and self.cfg.provider.startswith("raixis:")
-            and f is self.ring.newest()
-            and getattr(self, "mapping_floor", None) is not None
-            and self.frame_hold(f) is None
-        ):
-            from .windows_click import ClickHistory
-
-            region = _frame_surface_region(self, f)
-            if region is not None:
-                if self.click_history is None:
-                    self.click_history = ClickHistory()
-                self.click_history.record(f, region)
-            else:
-                self.click_history = None
-        else:
-            self.click_history = None
 
     def _commit_fullscreen_frame(
         self,
@@ -1758,6 +1999,18 @@ class Session:
                     # brain could not transcribe (`speech_fallback`): handled
                     # as speech, with the pointer from its input.audio.end.
                     await self.heard(d["text"])
+                elif not replay and not required and self._pending_confirms:
+                    from freefall.live import spoken_decision
+
+                    confirm_id, summary = next(reversed(self._pending_confirms.items()))
+                    decision = spoken_decision.decide_confirmation(d["text"], summary)
+                    if decision is not None:
+                        self.resolve(confirm_id, decision)
+                    else:
+                        await self.emit(
+                            "say",
+                            text="当前有待确认操作，请回复「同意」确认，或「取消」拒绝。",
+                        )
                 else:
                     live_provider = d.get("live_provider")
                     if live_provider is not None and not isinstance(live_provider, str):
@@ -1818,6 +2071,7 @@ class Session:
                 self.state.pop("pointer", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
+                self.state_seq += 1
                 kept_pointer = self._pointer_on_shared_display(self.state.get("pointer"))
                 if kept_pointer is not None:
                     self.state["pointer"] = kept_pointer
@@ -2244,41 +2498,39 @@ class Session:
         return None
 
     @property
-    def direct_live_client(self):
-        return self.owner and self.platform != "windows" and "seed.direct" in self.capabilities
+    def direct_live_client(self) -> bool:
+        if not (self.owner and "seed.direct" in self.capabilities):
+            return False
+        if "input.local_confirm" in self.capabilities or (
+            self.platform is not None and resolve_platform(self.platform) == "windows"
+        ):
+            return (
+                bool(self.owner_proof)
+                and self.mode == "drive"
+                and ("input.local_confirm" in self.capabilities or not self.confirmations)
+            )
+        return True
 
     @property
-    def stream_audio_live_client(self):
-        """Whether fast-brain live sessions may stream 20 ms speech frames directly.
-
-        Decoupled from `direct_live_client` (which controls skipping per-step
-        `WireGate` risk scoring): owner-proof-verified Windows WS live sessions
-        enable `stream_audio_live=True` and `semantic_vad_ec` default (matching
-        macOS) while retaining server-side `WireGate` risk checks and deny rules.
-        """
+    def stream_audio_live_client(self) -> bool:
+        """Whether fast-brain live sessions may stream 20 ms speech frames directly."""
         if self.direct_live_client:
             return True
-        return bool(self.owner and self.owner_proof and self.platform == "windows" and "live" in self.capabilities)
+        return bool(self.owner and self.owner_proof and "live" in self.capabilities)
 
     @property
-    def windows_direct_ws_drive_client(self) -> bool:
-        """Owner-proof Windows resident WS client in Drive mode.
-
-        Keeps `direct_live_client` False so server-side `WireGate` risk checks and deny
-        rules stay enforced, while delegating Drive-mode local 64x64 ROI mutation and
-        cross-resolution `frame.inspect` checks to the native Windows `FinalReviewGate`.
-        """
-        return bool(self.owner and self.owner_proof and self.platform == "windows" and self.mode == "drive")
+    def direct_ws_drive_client(self) -> bool:
+        """Direct live client or owner-proof resident WS client in Drive mode."""
+        return bool(self.mode == "drive" and (self.direct_live_client or (self.owner and self.owner_proof)))
 
     @property
-    def windows_dialogue_confirm_client(self) -> bool:
-        """Canonical gate for Windows client-side Gate 4 Dialogue Consent handoff.
-
-        Requires BOTH `windows_direct_ws_drive_client` and explicit `"input.local_confirm"`
-        capability so older/non-Gate-4 clients and Background sessions keep
-        server-side `confirm.request` enforcement.
-        """
-        return self.windows_direct_ws_drive_client and "input.local_confirm" in self.capabilities
+    def dialogue_confirm_client(self) -> bool:
+        """Canonical gate for client-side Gate 4 Dialogue Consent handoff."""
+        if "input.local_confirm" in self.capabilities or (
+            self.platform is not None and resolve_platform(self.platform) == "windows"
+        ):
+            return bool(self.direct_ws_drive_client and "input.local_confirm" in self.capabilities)
+        return self.direct_live_client
 
     def _build_provider(self, spec: str, cfg):
         import inspect
@@ -2298,7 +2550,10 @@ class Session:
         model: a provider object to use instead of building one (instant commands).
         direct: these lines are already provided and will only go through raw()."""
         cfg = self.cfg
-        gate_direct = self.direct_live_client and (current_action.get() is not None or live_step is not None)
+        uses_step_confirm_handoff = "input.local_confirm" in self.capabilities
+        gate_direct = self.direct_live_client and (
+            live_step is not None or (current_action.get() is not None and not uses_step_confirm_handoff)
+        )
         if direct and live_step is not None and not planning and gate_direct:
             # The authorized live gate runs local rules only. Each step still
             # owns its own mutable gate, sink and command bookkeeping.
@@ -2550,8 +2805,6 @@ class Session:
         safe_title = redact_memory_text(title.strip(), limit=200).strip()
         if not safe_title or "[redacted" in safe_title:
             return
-        if self.memory_on and self.desktop_memory is not None and outcome == "done":
-            await self._record_desktop_memory(safe_title)
         self._fastbrain_task_seq += 1
         task_id = f"fb_{self._fastbrain_task_seq}"
         await self.emit("task.updated", task_id=task_id, state="active", title=safe_title, origin="user")
@@ -2565,25 +2818,7 @@ class Session:
     def memory_on(self):
         if self._client_memory_enabled is not None:
             return self._client_memory_enabled
-        # A newly enabled Windows store can still be empty on the first voice turn.
-        return bool(self.memory) or self.desktop_memory is not None
-
-    async def _record_desktop_memory(self, title: str) -> None:
-        dm = self.desktop_memory
-        if dm is None or not self.memory_on:
-            return
-
-        def _write() -> str:
-            dm.record(title)
-            return dm.context()
-
-        try:
-            ctx = await asyncio.to_thread(_write)
-        except (OSError, ValueError):
-            _log.warning("desktop_memory_write_failed")
-        else:
-            if self.desktop_memory is dm and self.memory_on:
-                self.memory = ctx
+        return bool(self.memory)
 
     def mark_user_task(self, task):
         self.user_tasks.add(task.id)
@@ -2687,8 +2922,6 @@ class Session:
         self._qwen_text_scope = None
         if agent is not None:
             self._stardive_text_epoch = max(self._stardive_text_epoch, int(getattr(agent, "_interrupt_seq", 0)))
-            if self.live is None:
-                self.click_history = None
             self._track_retiring_live(agent)
             await agent.stop_stream(self._live_writes)
 
@@ -3313,8 +3546,6 @@ class Session:
                         else f"not finished ({result.status})"
                     )
             self.remember(t, outcome)
-            if self.desktop_memory is not None and result.status == "done" and t.id in self.user_tasks:
-                await self._record_desktop_memory(t.title)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
@@ -3330,7 +3561,7 @@ class Session:
                 self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
-                await self.emit("error", code=result.status, message=message)
+                await self.emit("error", code=result.status, message=message, task_id=t.id)
             outcome = result.status
         except TimeoutError:
             outcome = "timeout"
@@ -3340,7 +3571,7 @@ class Session:
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             log(f"task {t.id} timeout: {message}")
-            await self.emit("error", code="timeout", message=message)
+            await self.emit("error", code="timeout", message=message, task_id=t.id)
         except asyncio.CancelledError:
             outcome = "cancelled"
             await self._cancelled_job(t)
@@ -3353,7 +3584,7 @@ class Session:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             log(f"task {t.id} refused: {acting_code(exc)}")
-            await self.emit("error", code=acting_code(exc), message=str(exc))
+            await self.emit("error", code=acting_code(exc), message=str(exc), task_id=t.id)
         except Exception as exc:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
@@ -3376,7 +3607,7 @@ class Session:
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
         log(f"task {t.id} failed: {message}")
-        await self.emit("error", code="task", message=message)
+        await self.emit("error", code="task", message=message, task_id=t.id)
 
     # ------------------------------------------------------- instant commands
     INSTANT_ERRORS = {
@@ -3534,7 +3765,25 @@ class Session:
                 status = "no_change" if moved is False else "unchecked"
                 reason = why = self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300], task_id=t.id)
+            elif (
+                intent.kind == "open"
+                and not SCHEME.match(intent.text)
+                and failed
+                and (failed[0].extra.get("error") or "").partition(":")[0] == "open_not_found"
+            ):
+                self.stopped.add(t.id)
+                reason = self.INSTANT_ERRORS["open_not_found"]
+                # Use the command verb when the speech language is automatic.
+                language = self.cfg.stt_language
+                if not language and instant.strip_polite_prefix(t.title).startswith(("打开", "切换到", "切到")):
+                    language = "zh"
+                message = (
+                    "没找到匹配的应用或文件夹。请核对完整名称。如果语音识别有误，可以直接输入指令。"
+                    if language == "zh"
+                    else "I found no app or folder with that name. Check the full name or type the name if I misheard it."
+                )
+                await self.emit("error", code="instant", message=message, task_id=t.id)
             elif not ran:
                 self.stopped.add(t.id)
                 why = (
@@ -3548,30 +3797,25 @@ class Session:
                         else "stopped"
                     )
                 )
-                code = why.partition(":")[0]
-                reason = self.INSTANT_ERRORS.get(code, reason)
-                if code == "open_not_found" and intent.kind == "open" and not SCHEME.match(intent.text):
-                    # Keep this name miss distinct from links. The Mac client localizes the whole notice.
-                    message = "I found no app or folder with that name. Check the full name or type your request if I misheard you."
-                else:
-                    message = f"“{t.title[:80]}” did not run: {self.INSTANT_ERRORS.get(code, why)}"[:300]
-                await self.emit("error", code="instant", message=message)
+                reason = self.INSTANT_ERRORS.get(why.split(":")[0], reason)
+                why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300], task_id=t.id)
             else:
                 status = "done"
         except AgentActing as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
-            await self.emit("error", code=acting_code(exc), message=str(exc))
+            await self.emit("error", code=acting_code(exc), message=str(exc), task_id=t.id)
         except instant.InstantError as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
-            await self.emit("error", code="instant", message=str(exc))
+            await self.emit("error", code="instant", message=str(exc), task_id=t.id)
         except TimeoutError:
             status = "timeout"
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
-            await self.emit("error", code="timeout", message=message)
+            await self.emit("error", code="timeout", message=message, task_id=t.id)
         except asyncio.CancelledError:
             await self._cancelled_job(t)
             raise
@@ -3589,8 +3833,6 @@ class Session:
         if self.platform == "windows":
             outcome = "done" if status == "done" else f"not finished ({status}); {reason}"
             self.remember(t, outcome)
-            if self.desktop_memory is not None and status == "done" and t.id in self.user_tasks:
-                await self._record_desktop_memory(t.title)
         self.tasks.done(t.id)
         self.current = None
         self.finishing_job = asyncio.current_task()
@@ -3610,8 +3852,8 @@ class Session:
             log("Could not record instant command timings")
 
     # ------------------------------------------------------------- live mode
-    def _make_macos_audio_gate(self, settings):
-        """Construct macOS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
+    def _make_live_audio_gate(self, settings):
+        """Construct fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
         from freefall.audio.silero import SileroDetector
         from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 
@@ -3634,39 +3876,9 @@ class Session:
             max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS,
         )
 
-    def _make_windows_audio_gate(self, settings):
-        """Construct Windows WS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
-        from freefall.audio.silero import SileroDetector
-        from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
-
-        detector = SileroDetector(require_firered=True)
-        if not detector.available or detector.backend != "firered":
-            _log.warning(
-                "session_windows_firered_vad_unavailable session_id=%s mode=%s reason=%s",
-                self.id,
-                getattr(self.mode, "value", self.mode),
-                detector.reason or detector.backend,
-            )
-            raise LiveStartError(
-                f"本地 FireRedVAD 语音检测未就绪（已禁止降级）：{detector.reason or '缺少模型或运行时'}。"
-                "请检查安装包或前往「设置 → 语音」重新准备语音模型。"
-            )
-        return AudioGate(
-            detector=detector,
-            profile=settings,
-            allow_fallback=False,
-            max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS,
-        )
-
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
         from ..live.base import MissingLiveKey
-
-        # Reject pre-migration launches before any hosted provider can be selected.
-        if "STARDIVE_WINDOWS_ASR" in os.environ and os.environ.get("STARDIVE_LIVE") == "1":
-            reason = "本机转写不支持连续语音，请更新客户端并重新选择语音模式。"
-            await self.emit("live.state", on=False, error=reason)
-            raise LiveStartError(reason)
 
         # Finish the mode change, including the previous off acknowledgement,
         # before counting a new attempt. Release the lock before connecting.
@@ -3847,7 +4059,7 @@ class Session:
                         if loaded:
                             profile, encoder = loaded
                             speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
-                        gate = await asyncio.to_thread(self._make_macos_audio_gate, settings)
+                        gate = await asyncio.to_thread(self._make_live_audio_gate, settings)
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
@@ -3893,7 +4105,7 @@ class Session:
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         speaker_lock = _windows_lock(self.voice_session_id, loaded)
-                        gate = await asyncio.to_thread(self._make_windows_audio_gate, settings)
+                        gate = await asyncio.to_thread(self._make_live_audio_gate, settings)
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
@@ -4023,7 +4235,10 @@ class Session:
 
                     if raixis_auth.is_official_build() or os.environ.get("FREEFALL_JEV_GATEWAY") == "raixis":
                         grounder = decider = RaixisJevDecider()
-                    elif key := os.environ.get("TYPESAFE_API_KEY"):
+                    elif key := (
+                        __import__("freefall.secrets_store", fromlist=["get_api_key"]).get_api_key("TYPESAFE_API_KEY")
+                        or os.environ.get("TYPESAFE_API_KEY")
+                    ):
                         grounder = decider = JevDecider(api_key=key)
                     else:
                         raise ValueError("Jev requires a Raixis session or TYPESAFE_API_KEY")
@@ -4061,7 +4276,7 @@ class Session:
                             mic_uid=mic.mic_uid,
                         )
                         if loaded or mic.calibrated or mic.sensitivity_mode != "auto":
-                            gate = await asyncio.to_thread(self._make_windows_audio_gate, settings)
+                            gate = await asyncio.to_thread(self._make_live_audio_gate, settings)
                             candidate_agent.windows_filter = WindowsStreamFilter(
                                 gate, _windows_lock(self.voice_session_id, loaded)
                             )
@@ -4236,7 +4451,6 @@ class Session:
                     # Turning off the mic does not reset the client's epoch floor. A
                     # subsequent typed turn must also supersede late live packets.
                     self._stardive_text_epoch = max(self._stardive_text_epoch, agent._interrupt_seq + 1)
-                self.click_history = None
                 starts = self.live_starts
                 detached = None
                 if agent is None and not keep_task and self._detached_voice_job is not None:
@@ -4446,11 +4660,8 @@ class Session:
                     or self.local
                     or not step.valid(
                         self,
-                        windows_click=windows_step and lines[0].startswith("click "),
                         typing=windows_step and lines[0].startswith("type "),
                         windows_open=windows_step and lines[0].startswith("open "),
-                        windows_drive_input=windows_step
-                        and lines[0].startswith(("type ", "press ", "hotkey ", "scroll ")),
                     )
                 ):
                     if not self.local and len(lines) == 1:
@@ -4510,6 +4721,7 @@ class Session:
 
     async def stop(self, notify=True, *, nack_id=None):
         async with self._stop_lock:
+            self.background_target = None
             _log.info(
                 "session_stop session_id=%s task_id=%s mode=%s notify=%s nack=%s",
                 self.id,

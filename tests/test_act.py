@@ -9,7 +9,7 @@ from freefall.act.keys import KEY_CODES, MODIFIER_FLAGS, parse_combo
 from freefall.act.mapping import Mapping
 from freefall.act.quartz import RecordingBackend
 from freefall.clock import SessionClock
-from freefall.commands import parse_line
+from freefall.commands import Command, parse_line
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 from brain_host import as_brain_host
@@ -205,15 +205,79 @@ def test_type_chunks_and_scroll_direction():
     assert plan("scroll 10 10 0 -5")[1].dy == 1
 
 
+@pytest.mark.parametrize(
+    ("text", "units", "chars"),
+    [
+        ("\U0001f600" * 11, [20, 2], [10, 1]),
+        ("a" * 19 + "\U0001f600" + "bb", [19, 4], [19, 3]),
+        ("a" * 15 + "\U0001f600" * 5, [19, 6], [17, 3]),
+        ("e\u0301" * 12, [20, 4], [20, 4]),
+    ],
+)
+def test_type_chunks_count_utf16_units_without_splitting_characters(text, units, chars):
+    evs = plan(f'type "{text}"')
+    assert [len(e.text.encode("utf-16-le")) // 2 for e in evs] == units
+    assert [len(e.text) for e in evs] == chars
+    assert "".join(e.text for e in evs) == text
+
+
+def test_type_chunks_keep_crlf_pair_in_one_event():
+    # WindowsBackend normalizes CRLF per event, so a CRLF split across two
+    # events would post two Returns instead of one.
+    for prefix in ["a" * k for k in range(0, 60)] + [
+        "a" * 17 + "\U0001f600",
+        "a" * 16 + "\U0001f600",
+        "e\u0301" * 9,
+        "\U00020000" * 9,
+    ]:
+        for suffix in ["\r\nb", "\r\n", "\r\n\r\nc", "b\r\nc"]:
+            text = prefix + suffix
+            cmd = Command("type", {"text": text}, f"type {text!r}")
+            evs = [e for e in plan_events(cmd, RETINA, HeldState()) if e.kind == "unicode"]
+            assert all(len(e.text.encode("utf-16-le")) // 2 <= 20 for e in evs), text
+            assert "".join(e.text for e in evs) == text
+            # Per-event Windows CRLF normalization must preserve every newline.
+            normalized = "".join(e.text.replace("\r\n", "\n") for e in evs)
+            assert normalized.count("\n") == text.count("\n"), text
+            assert normalized.count("\r") == text.count("\r") - text.count("\r\n"), text
+
+
 def test_drag_has_down_moves_up():
     kinds = [e.kind for e in plan("drag 0 0 100 100") if e.kind != "sleep"]
     assert kinds[0] == "mouse_move" and kinds[1] == "mouse_down" and kinds[-1] == "mouse_up"
     assert kinds.count("mouse_drag") == 8
 
 
+def test_plan_events_background_drag_uses_17ms_settle_and_8ms_step():
+    m = Mapping(shot_w=1000, shot_h=1000, origin_x=0.0, origin_y=0.0, width_pt=1000.0, height_pt=1000.0)
+    evs_2pt = plan_events(parse_line("drag 10 20 90 20"), m, HeldState(), background=True)
+    sleeps_2pt = [e.ms for e in evs_2pt if e.kind == "sleep"]
+    assert sleeps_2pt == [17] + [8] * 8
+
+    evs_poly = plan_events(parse_line("drag 10 20 110 20 110 120"), m, HeldState(), background=True)
+    sleeps_poly = [e.ms for e in evs_poly if e.kind == "sleep"]
+    assert sleeps_poly == [17] + [8] * 4
+
+
 def test_parse_combo_aliases():
     assert parse_combo("ctrl+alt+del") == ["control", "option", "forwarddelete"]
     assert parse_combo("cmd+nope") is None
+
+
+def test_delete_and_backspace_normalization_matches_across_macos_and_windows(monkeypatch):
+    from types import SimpleNamespace
+    from freefall.act import keys as act_keys
+
+    for host in ("darwin", "win32"):
+        monkeypatch.setattr(act_keys, "sys", SimpleNamespace(platform=host))
+        assert act_keys.normalize_key("delete") == "delete"
+        assert act_keys.normalize_key("backspace") == "delete"
+        assert act_keys.normalize_key("bksp") == "delete"
+        assert act_keys.normalize_key("del") == "forwarddelete"
+        assert act_keys.normalize_key("forwarddelete") == "forwarddelete"
+        assert act_keys.parse_combo("shift+delete") == ["shift", "delete"]
+        assert act_keys.parse_combo("control + option + delete") == ["control", "option", "delete"]
+        assert act_keys.parse_combo("ctrl+alt+del") == ["control", "option", "forwarddelete"]
 
 
 @pytest.mark.parametrize(("size", "stop_at"), [(7, 1), (45, 1), (45, 3)])

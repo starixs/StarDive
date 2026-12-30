@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "about": [
+    "Known divergences between Python brain/docs on baseline dcec4cbd and protocol/client-contract/ fixtures.",
+    "Suites: keys_cases_darwin, keys_cases_win32, plan_cases, client_state_cases, budget_params, readme_guard.",
+    "Unlisted divergences fail immediately, and every listed (suite, id) MUST still diverge until resolved in Phase 2."
+  ],
+  "cases": []
+}

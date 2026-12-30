@@ -567,6 +567,44 @@ def test_emergency_rotation_keeps_adjacent_step_images_with_references():
     assert actual == expected
 
 
+@pytest.mark.parametrize("winerror", [5, 32])
+def test_replay_index_open_by_a_reader_does_not_lose_a_volume(monkeypatch, winerror):
+    from freefall.stardive.private_replay import PrivateReplay
+
+    async def run():
+        rec = PrivateReplay(model="test", mode="drive", capture="screen")
+        rec.event_budget = 1
+        part = rec.dir / "part-0002"
+        attempts = {part / "index.html": [], rec.dir / "index.html": []}
+        replace = os.replace
+
+        def busy_once(src, dst):
+            if dst in attempts:
+                attempts[dst].append(src)
+                if len(attempts[dst]) == 1:
+                    exc = PermissionError("file in use")
+                    exc.winerror = winerror
+                    raise exc
+            return replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", busy_once)
+        rec.start()
+        rec.record_audio(rec._origin, bytes(640))
+        pcm = b"\x01\x02" * 320
+        rec.record_audio(rec._origin + 0.02, pcm)
+        manifest = await rec.close()
+
+        assert not rec._damage and manifest["audio_bytes"] == len(pcm)
+        assert "part-0002/index.html" in (rec.dir / "index.html").read_text(encoding="utf-8")
+        assert read_index(part)["state"] == "closed"
+        for dst, sources in attempts.items():
+            assert sources == [dst.with_suffix(".tmp")] * 2
+        with wave.open(str(part / "audio.wav")) as wav:
+            assert wav.readframes(wav.getnframes()) == pcm
+
+    asyncio.run(run())
+
+
 def test_new_volume_snapshot_exposes_short_wav_before_close():
     from freefall.stardive.private_replay import PrivateReplay
 

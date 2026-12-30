@@ -114,6 +114,106 @@ def test_invalid_components_are_rejected(bad_components):
         validate_surface_payload(payload, capabilities={CAP_UI_SURFACE, CAP_UI_PINNED})
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_numbers_are_rejected_as_validation_errors(bad):
+    base = {"fallback_text": "fallback", "components": [{"id": "root", "type": "Stopwatch"}]}
+    payloads = [
+        {**base, "data": {"ratio": bad}},
+        {**base, "data": {"nested": {"ratio": bad}}},
+        {**base, "data": {"a": {"b": {"c": {"d": {"x": bad}}}}}},
+        {
+            "fallback_text": "fallback",
+            "components": [
+                {
+                    "id": "root",
+                    "type": "Button",
+                    "label": "Go",
+                    "action": {"name": "go", "context": {"v": bad}},
+                }
+            ],
+        },
+        {
+            "fallback_text": "fallback",
+            "components": [
+                {
+                    "id": "root",
+                    "type": "Row",
+                    "children": ["btn"],
+                },
+                {"id": "btn", "type": "Button", "label": "Go", "local_op": {"target": "cd", "op": "reset"}},
+                {"id": "cd", "type": "Countdown", "end_ts": bad},
+            ],
+        },
+    ]
+    for payload in payloads:
+        with pytest.raises(SurfaceValidationError):
+            validate_surface_payload(payload, capabilities={CAP_UI_SURFACE, CAP_UI_PINNED})
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 1e308])
+def test_countdown_preset_rejects_non_finite_duration(bad):
+    with pytest.raises(SurfaceValidationError):
+        normalize_ui_tool_args({"preset": "countdown", "duration_s": bad, "label": "倒计时"})
+
+
+def test_finite_numbers_validate_and_serialize_as_strict_json():
+    payload = {
+        "fallback_text": "fallback",
+        "components": [
+            {"id": "root", "type": "Row", "children": ["cd", "btn"]},
+            {"id": "cd", "type": "Countdown", "end_ts": 1_700_000_000.5},
+            {
+                "id": "btn",
+                "type": "Button",
+                "label": "Go",
+                "action": {"name": "go", "context": {"ratio": 0.5, "count": 2, "ok": True}},
+            },
+        ],
+        "data": {"ratio": 1.25, "nested": {"flag": False, "n": 0}},
+    }
+    validated = validate_surface_payload(payload, capabilities={CAP_UI_SURFACE, CAP_UI_PINNED})
+    assert validated.wire["data"] == {"ratio": 1.25, "nested": {"flag": False, "n": 0}}
+    assert validated.wire["components"][1]["end_ts"] == 1_700_000_000.5
+    # Session.emit uses allow_nan=False; a validated surface must always fit it.
+    assert json.loads(json.dumps(validated.wire, allow_nan=False)) == validated.wire
+
+
+def test_session_dispatch_rejects_non_finite_surface_without_emitting():
+    async def run():
+        ws = FakeWS()
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
+        await s.create({"mode": "drive", "modes": ["drive"], "capabilities": [CAP_UI_SURFACE, CAP_UI_PINNED]})
+        for payload in [
+            {"preset": "countdown", "duration_s": float("inf"), "surface_id": "cd_bad"},
+            {
+                "fallback_text": "fallback",
+                "surface_id": "bad_data",
+                "components": [{"id": "root", "type": "Stopwatch"}],
+                "data": {"t": float("nan")},
+            },
+            {
+                "fallback_text": "fallback",
+                "surface_id": "bad_ctx",
+                "components": [
+                    {
+                        "id": "root",
+                        "type": "Button",
+                        "label": "Go",
+                        "action": {"name": "go", "context": {"v": float("inf")}},
+                    }
+                ],
+            },
+        ]:
+            res = await s.dispatch_ui_tool(payload)
+            assert res["ok"] is False
+            assert "finite" in res["error"]
+        assert not any(f["type"] == "ui.surface" for f in ws.frames)
+        assert s.active_surfaces == {}
+        await s.close()
+
+    asyncio.run(run())
+
+
 def test_stardive_dsl_parses_ui_verb():
     cmd = parse_dsl_line('ui {"preset":"countdown","duration_s":10,"label":"泡茶"}')
     assert cmd is not None

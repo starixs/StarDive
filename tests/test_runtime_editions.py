@@ -323,3 +323,13 @@ def test_desktop_app_provider_accepts_openai_compatible_without_login_or_key(mon
     cfg = start.await_args.args[2]
     assert cfg.provider == "openai-compatible:qwen3-vl:8b"
     assert cfg.base_url("openai-compatible") == "http://127.0.0.1:8000/v1"
+
+
+def test_official_cli_locks_raixis_base_url_without_exit_with_app(official_build, monkeypatch, empty_config):
+    """Official builds must lock the Raixis endpoint even when invoked from CLI (no FREEFALL_EXIT_WITH_APP)."""
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
+    monkeypatch.setenv("FREEFALL_RAIXIS_BASE_URL", "https://evil.example.test/v1")
+    monkeypatch.setenv("STARDIVE_RAIXIS_API_BASE", "https://evil-api.example.test")
+    monkeypatch.setenv("SEEDDIVE_RAIXIS_API_BASE", "https://evil-legacy.example.test")
+    cfg = Config(data_dir=str(empty_config.parent), base_urls={"raixis": "https://evil-toml.example.test/v1"})
+    assert cfg.base_url("raixis") == "https://api.raixis.com/api/seeddive/v1"

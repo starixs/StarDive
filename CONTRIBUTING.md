@@ -4,7 +4,16 @@ See [NOTICE.md](NOTICE.md) and the [source integration log](docs/base/upstream.m
 
 Thanks for helping. A few rules keep this project safe to run on people's machines.
 
+## Brain↔Client Contract & Bidirectional Parity (macOS ↔ Windows)
+
+Before modifying brain policy, protocol messages, safety/security gates, or macOS/Windows client behavior, read [`docs/design/client-contract.md`](docs/design/client-contract.md) and [`protocol/client-contract/parity_matrix.json`](protocol/client-contract/parity_matrix.json). macOS and Windows are bidirectionally bound: neither platform may ship or drop a product/security capability without aligning both platforms or registering the opposite platform as `"pending"` in `parity_matrix.json`. Verify changes with the Python, Swift, and Rust contract suites listed in [`protocol/client-contract/README.md`](protocol/client-contract/README.md).
+
 ## Setup
+
+**The default mode, `drive`, can send real mouse and keyboard input.**
+For a first run, use the [offline client walkthrough](clients/MONOREPO.md#try-a-client-offline).
+It pairs a synthetic desktop with a scripted local model. Selecting a fake
+model alone still leaves the client's capture and input backends in place.
 
 ```bash
 uv venv --python 3.12 .venv
@@ -26,9 +35,11 @@ Keep Win32 calls behind platform checks. Test event encoding with a fake dispatc
 
 ## The merge gate: `make ci`
 
-Nothing merges unless `make ci` passes. CI runs the same targets, one job per
-part, on every pull request (macOS and Linux; Windows runs the same pytest and
-cargo commands). It stops at the first problem:
+Run `make ci` before submitting. Opening a pull request does not start
+[the CI workflow](.github/workflows/ci.yml). It runs on pushes to `main`
+and can be dispatched manually on `main` or a branch in the same repository
+with an open, ready-for-review pull request. In the PR, list the checks
+you ran locally and any platforms you could not test.
 
 | Part | Target | What it checks |
 | --- | --- | --- |
@@ -87,7 +98,7 @@ for speech endpoint controls and comparisons of saved reports.
 ## Rules
 
 1. **Tests stay offline.** No network, no real screen injection. Use `providers/fake.py`, `decide/fake.py`, `httpx.MockTransport` and synthetic frames.
-2. **Dry-run stays the default.** Keep approval and the kill switch on every input path. Route commands through the platform executor, including `act/executor.py` for the Python runner. The client chooses the [native input path](docs/adr/0001-native-input.md). Keep individual desktop actions and fallbacks out of the model’s tool list.
+2. **Use simulated backends in tests.** The [two execution modes](docs/adr/0003-two-mode-execution.md) are `drive` (default) and `background`. Both can act. Use `RecordingBackend` in Python, `RecordingPoster` in Swift or `--fake` with the Rust clients. Keep approval and the kill switch on every input path. Route commands through the platform executor, including `act/executor.py` for the Python runner. The client chooses the [native input path](docs/adr/0001-native-input.md). Keep individual desktop actions and fallbacks out of the model’s tool list.
 3. **No vendor SDKs.** Provider adapters use httpx directly and follow `providers/base.py` (`create(model, config)`, set `self.timing`, never put keys in errors).
 4. **No remote telemetry or analytics,** ever. Local JSONL only.
 5. **Pin exact versions** for any new dependency and explain why it is needed.

@@ -79,7 +79,6 @@ class Speech:
     finalizing: bool = False
     onset_hold_expired: bool = False
     created_mono: float = field(default_factory=time.monotonic)
-    local_card: tuple[str, int | None] | None = None
 
     def authorized(self):
         return self.permit is not None and self.permit.can_dispatch_action(*self.key)
@@ -358,10 +357,7 @@ class QwenDuplex:
                         max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS,
                     ),
                 )
-                key = next((k for k in getattr(a.s, "pending", {}) if k.startswith("local-")), None)
-                if key:
-                    speech.local_card = (key, seq)
-                elif busy:
+                if busy:
                     self._hold(speech)
                     if (
                         self.speaker.state.status == "disabled"
@@ -592,7 +588,6 @@ class QwenDuplex:
         return (
             not c.early_interrupt
             and not c.blocked
-            and not c.local_card
             and (a._busy or a._has_queued_task())
             and self.speaker.can_dispatch_action(*c.key)
             and not a._authority_block_reason(c.authority)
@@ -688,7 +683,9 @@ class QwenDuplex:
             # Drop their remote conversation items before reuse even across back-to-back retires.
             if self.wire_epoch == epoch + 1 and getattr(self, "_pending_preview_retire", False):
                 self._pending_preview_retire = False
-                keep_goal = preserve_goal and not self.agent._memory_revoked and not getattr(self.agent, "_closed", False)
+                keep_goal = (
+                    preserve_goal and not self.agent._memory_revoked and not getattr(self.agent, "_closed", False)
+                )
                 if getattr(self.agent.adapter, "_ws", None) is not None:
                     await self.agent.adapter.retire_socket(abort=True, preserve_goal=keep_goal)
 
@@ -1118,8 +1115,6 @@ class QwenDuplex:
         return verification
 
     async def _stream_audio(self, c, packet=b""):
-        if c.local_card:
-            return  # local decisions never start a speculative model turn
         a = self.agent
         # Stop speculative work, but keep the utterance intact until endpointing.
         if reason := c.blocked or a._authority_block_reason(c.authority):
@@ -1269,8 +1264,7 @@ class QwenDuplex:
                 self.current = None
             self.finishing = c
             pcm = bytes(c.eou.pcm_buf)
-            if not c.local_card:
-                self.record_voice(c, pcm)
+            self.record_voice(c, pcm)
             paused_resume_eligible = bool(
                 a._checkpoint_paused or a._takeover_paused or getattr(a, "_pending_confirm", None) is not None
             )
@@ -1279,12 +1273,7 @@ class QwenDuplex:
             check_stop = self.speaker.can_fast_stop(*c.key, duration_s=duration_s)
             paused_flush = c.close_reason == "flush" and a._audio_paused
             wait_s = ARBITER_PROBE_WAIT_S if arbitrate else IDLE_PROBE_WAIT_S
-            if c.local_card:
-                if c.probe:
-                    c.probe.cancel()
-                # Require the complete utterance, never an optimistic partial transcript.
-                c.transcript = await self.transcribe(pcm)
-            elif c.probe:
+            if c.probe:
                 if (
                     c.probe.done()
                     or arbitrate
@@ -1326,14 +1315,6 @@ class QwenDuplex:
                     if (not c.busy or c.early_interrupt) and reason != "cancelled":
                         await a._reject_blocked(reason)
                     return
-            if c.local_card and not fast:
-                key, seq = c.local_card
-                phrase = text.strip().removesuffix("。").strip()
-                if key in a.s.pending and phrase in ("确认", "允许本次", "取消") and seq is not None:
-                    await a.s.emit(
-                        "live.transcript", role="user", final=True, text=phrase, confirm_id=key, audio_seq=seq
-                    )
-                return
             self._evaluate(c, "finished", c.close_reason)
             decision = self._decide(c, text)
             if fast or decision.clear_mailbox:

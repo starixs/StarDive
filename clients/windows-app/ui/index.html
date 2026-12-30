@@ -39,6 +39,10 @@
 <h3>操作模式</h3><div class="prefCard"><div class="segments" id="modes"></div><p id="hint"></p>
 <label>执行速度<span>稳妥　<input type="range" min="0" max="2" id="pace">　快速</span></label>
 <p>稳妥模式会在每一步后等待画面稳定。</p>
+<div id="taskTokenLimitSection">
+<label>单次任务上限<select id="taskTokenLimit"><option value="0">无限制（默认）</option><option value="1000000">100 万 Token</option><option value="2000000">200 万 Token</option><option value="5000000">500 万 Token</option></select></label>
+<p id="taskTokenLimitHint">默认无限制（不设固定步数、时长或总 Token 截断，仅在检测到重复死循环时自动暂停）；若需控制单次总消耗，可设累计 Token 上限，达到后保存进度并暂停，说「继续」即可接着执行。</p>
+</div>
 </div>
 <div id="uiLanguageSection">
 <h3>界面语言</h3><div class="prefCard">
@@ -86,9 +90,9 @@
 <button data-provider="bailian">千问</button><button data-provider="openai">OpenAI</button>
 <button data-provider="anthropic">Anthropic</button><button data-provider="gemini">Gemini</button>
 <button data-provider="openrouter">OpenRouter</button>
-<button data-provider="chatgpt">ChatGPT 订阅</button>
 <button data-provider="fake">本地演示</button></div>
 <p id="chooseProvider" role="status" hidden>已保存的模型服务不可用，请重新选择。</p>
+<p id="endpointIntegrityNotice" role="alert" hidden></p>
 <div id="keylessProviderPanel" hidden>
 <p id="keylessProviderInfo"></p>
 </div>
@@ -284,6 +288,10 @@
 <label>暂停与紧急停止<span><kbd>Esc</kbd>　<kbd>Esc</kbd></span></label>
 <div class="rowRow"><label for="tolerance">鼠标接管灵敏度</label><div class="segments" id="toleranceSegments" role="group" aria-label="鼠标接管灵敏度"><button type="button" data-tolerance="sensitive">灵敏</button><button type="button" data-tolerance="standard">标准</button><button type="button" data-tolerance="assistive">辅助</button></div><select id="tolerance" hidden aria-hidden="true"><option value="sensitive">灵敏</option><option value="standard">标准</option><option value="assistive">辅助</option></select></div>
 <p>在普通桌面连按两次 Esc，或在托盘菜单中选择「停止任务」。安全桌面无法操作小岛和托盘。</p>
+</div>
+<h3>外部工具接入（MCP）</h3><div class="prefCard">
+<label>允许本机外部 AI 工具接入<input id="externalControl" type="checkbox"></label>
+<p>默认关闭。开启后，本机运行的 Claude Code、Cursor、Codex 等工具可通过 MCP 连接当前桌面；外部进程首次调用时仍需在小岛对话确认。</p>
 </div>
 </section>
 <section hidden>

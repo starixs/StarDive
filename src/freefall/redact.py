@@ -50,14 +50,25 @@ def _scrub_url_credentials(match: re.Match[str]) -> str:
     return token[:start] + "://" + MARK + token[at:]
 
 
-_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+def mask_after_prefix(match: re.Match[str]) -> str:
+    """Keep the field name or command prefix and mask its value."""
+    return match[1] + MARK
+
+
+def _mask_scheme(match: re.Match[str]) -> str:
+    return match[1] + " " + MARK
+
+
+# Callables avoid preparing backreference templates on every field, even
+# when the line contains no credentials. The matching rules stay identical.
+_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     # Authorization: Bearer <token>, Basic <token>
-    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), r"\1 " + MARK),
+    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), _mask_scheme),
     # Authorization: <scheme> <token> — scrub the token, keep the scheme word, so
     # the value pattern below cannot eat the scheme and leave the token plain.
     (
         re.compile(r"(authorization[\"']?\s*+[:=]\s*+[\"']?" + _AUTH_SCHEMES + r"\s++)[^\s\"',;&}]{6,}", re.I),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # Authorization: a scheme not listed above. An unknown scheme cannot be
     # told apart from the token, so nothing of the value survives (checking
@@ -68,7 +79,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(?!\s*(?:(?:Bearer|Basic)|" + _AUTH_SCHEMES + r")\b)[^\r\n\"']+",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # ?key=... &api_key=... &access_token=..., and the signature of a signed
     # URL (?sig=... in Azure SAS, X-Amz-Signature / X-Goog-Signature): anyone
@@ -81,7 +92,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"[^&\s\"'<>]+",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # Cookie / Set-Cookie headers and JSON/Python dict entries (values often hold spaces/semicolons).
     (
@@ -89,7 +100,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(\b(?:set[_-]?cookie|cookie)[\"']?\s*+[:=]\s*+[\"']?)[^\r\n\"'}]+",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # api-key: ..., x-api-key=..., "api_key": "...", 'refresh_token': '...', Authorization: <raw token>
     (
@@ -99,7 +110,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(?!Bearer\b|Basic\b|" + _AUTH_SCHEMES + r"\b)[^\s\"',;&}]{6,}",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # Signature=... outside a query (AWS SigV4 "Authorization: ... Signature=<hex>"
     # quoted in a message), and Azure connection-string secrets: AccountKey=,
@@ -110,7 +121,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
             r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)[\"']?\s*+=\s*+[\"']?)[^\s\"',;&}]{6,}",
             re.I,
         ),
-        r"\1" + MARK,
+        mask_after_prefix,
     ),
     # OpenAI, OpenRouter, Anthropic, DashScope style: sk-..., sk-or-v1-..., sk-ant-...
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), MARK),
@@ -157,8 +168,11 @@ def _secret_env_names() -> set[str]:
 
 
 def configured_secrets() -> list[str]:
-    """Values of every key env var that is set, longest first."""
+    """Values of every key env var and in-memory secret store entry, longest first."""
+    from . import secrets_store
+
     values = {os.environ.get(n, "") for n in _secret_env_names()}
+    values.update(secrets_store.all_secret_values())
     # Some callers trim whitespace. A service may echo only the text inside pasted quotes.
     values |= {value.strip() for value in values}
     values |= {value.strip(_PASTE_EDGES) for value in values}

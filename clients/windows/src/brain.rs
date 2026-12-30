@@ -10,7 +10,7 @@
 //!
 //! OS-neutral: the tests stand a shell script in for the brain's Python.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -35,8 +35,9 @@ pub fn bundled_python(exe: &Path) -> Option<PathBuf> {
 }
 
 /// The brain command `stardive-brain.cmd` runs, on `addr`.
-/// `token`: the owner token the brain proves to this client.
-pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
+/// The owner token is delivered over stdin (`FREEFALL_SECRETS_STDIN=1`) instead
+/// of environment variables so local process listings cannot read it.
+pub fn command(python: &Path, addr: SocketAddr, _token: &str) -> Command {
     let mut cmd = Command::new(python);
     // -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE
     // cannot load code into the brain (as stardive-brain.cmd).
@@ -52,9 +53,7 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
         // The brain exits when its stdin closes: when this client exits,
         // even if it crashes, so no brain outlives the run.
         .env("FREEFALL_EXIT_WITH_APP", "1")
-        // A brain given an owner token serves only the app holding it.
-        // The brain reads it once and removes it from its environment.
-        .env(owner::TOKEN_ENV, token);
+        .env("FREEFALL_SECRETS_STDIN", "1");
     cmd
 }
 
@@ -74,10 +73,28 @@ impl StartedBrain {
     /// Start `cmd` and wait up to `wait` for it to listen at `addr`. The
     /// error says why it did not, with what the brain printed.
     pub fn start(cmd: Command, addr: SocketAddr, wait: Duration) -> Result<Self, String> {
-        Self::start_with_stdin(cmd, addr, wait, Stdio::piped())
+        Self::start_with_stdin_payload(cmd, addr, wait, Stdio::piped(), None)
     }
 
-    fn start_with_stdin(mut cmd: Command, addr: SocketAddr, wait: Duration, stdin: Stdio) -> Result<Self, String> {
+    /// Start `cmd`, deliver `owner_token` as a single JSON line on stdin (keeping
+    /// the pipe open for `FREEFALL_EXIT_WITH_APP`), and wait for `addr`.
+    pub fn start_with_token(cmd: Command, addr: SocketAddr, wait: Duration, owner_token: &str) -> Result<Self, String> {
+        let payload = format!("{{\"schema\":1,\"owner_token\":\"{owner_token}\"}}\n");
+        Self::start_with_stdin_payload(cmd, addr, wait, Stdio::piped(), Some(payload))
+    }
+
+    #[cfg(all(test, unix))]
+    fn start_with_stdin(cmd: Command, addr: SocketAddr, wait: Duration, stdin: Stdio) -> Result<Self, String> {
+        Self::start_with_stdin_payload(cmd, addr, wait, stdin, None)
+    }
+
+    fn start_with_stdin_payload(
+        mut cmd: Command,
+        addr: SocketAddr,
+        wait: Duration,
+        stdin: Stdio,
+        initial_stdin: Option<String>,
+    ) -> Result<Self, String> {
         let mut child = cmd
             .stdin(stdin)
             .stdout(Stdio::piped())
@@ -89,6 +106,10 @@ impl StartedBrain {
                     cmd.get_program().to_string_lossy()
                 )
             })?;
+        if let (Some(payload), Some(pipe)) = (initial_stdin, child.stdin.as_mut()) {
+            let _ = pipe.write_all(payload.as_bytes());
+            let _ = pipe.flush();
+        }
         let output = Arc::new(Mutex::new(Vec::new()));
         let mut readers = Vec::new();
         if let Some(out) = child.stdout.take() {
@@ -288,7 +309,7 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
             }
             eprintln!("Starting the bundled brain on {addr}. It stops when this run ends.");
             let token = owner::random_hex()?;
-            let started = StartedBrain::start(command(&python, addr, &token), addr, wait)?;
+            let started = StartedBrain::start_with_token(command(&python, addr, &token), addr, wait, &token)?;
             Ok(Ensured {
                 started: Some(started),
                 url: owner::url(addr),
@@ -437,8 +458,8 @@ mod tests {
         );
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&("FREEFALL_EXIT_WITH_APP".as_ref(), Some("1".as_ref()))));
-        let token = "a".repeat(64);
-        assert!(envs.contains(&("FREEFALL_OWNER_TOKEN".as_ref(), Some(token.as_ref()))));
+        assert!(envs.contains(&("FREEFALL_SECRETS_STDIN".as_ref(), Some("1".as_ref()))));
+        assert!(!envs.iter().any(|(k, _)| *k == "FREEFALL_OWNER_TOKEN"));
     }
 
     #[test]

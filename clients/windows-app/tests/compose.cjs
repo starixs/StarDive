@@ -352,7 +352,9 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     let nextReply=()=>Promise.resolve({text:"要操作哪个页面？",needs_input:true,options:["微信","<img src=x onerror=1>"]});
     const openedMics=[], pcmFrames=[];
     let capture;
-    vm.runInNewContext(src,{
+    let liveUiLanguage="zh-Hans";
+    const i18nSrcForLive=readFileSync(require.resolve("../ui/i18n.js"),"utf8");
+    const liveVmCtx={
       crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
       window:{__TAURI__:{
         core:{invoke(name,payload){
@@ -371,7 +373,10 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       }},
       document:{getElementById,createElement:()=>makeEl()},
       addEventListener(name,fn){events[name]=fn;},
-      localStorage:{getItem:key=>key==="prefs"?JSON.stringify({...p,speech:"raixis-live"}):null,setItem(){}},
+      localStorage:{
+        getItem:key=>key==="prefs"?JSON.stringify({...p,speech:"raixis-live",uiLanguage:liveUiLanguage}):null,
+        setItem(){},removeItem(){}
+      },
       AudioContext:class{
         constructor(){this.state="running";this.destination={};}
         async resume(){}
@@ -382,7 +387,10 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       },
       navigator:{mediaDevices:{getUserMedia:async()=>{const m=microphone();openedMics.push(m);return m;}}},
       btoa
-    });
+    };
+    liveVmCtx.globalThis=liveVmCtx;
+    vm.runInNewContext(i18nSrcForLive,liveVmCtx);
+    vm.runInNewContext(src,liveVmCtx);
 
     // Non-live question with options routes to CornerAnswer (answer_publish) and runs once on answer_action choose.
     ids.keyboard.onclick();
@@ -463,6 +471,56 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       JSON.stringify({stream:liveStream,text:"连续语音打字补充"}),
       "keyboard send during live must invoke live_text"
     );
+    // R-PROD-09: live_text supports up to 2000 chars (matching brain MAX_TYPE_CHARS = 2000) and blocks >2000 chars.
+    let validityMsg="";
+    ids.prompt.setCustomValidity=msg=>{validityMsg=msg;};
+    ids.prompt.reportValidity=()=>{};
+    const longValid="长".repeat(2000);
+    ids.keyboard.onclick();
+    ids.prompt.value=longValid;
+    await ids.prompt.onkeydown(enter);
+    assert.equal(liveTexts.at(-1)?.text,longValid,"2000-char live_text must succeed");
+    const countBeforeTooLong=liveTexts.length;
+    ids.keyboard.onclick();
+    ids.prompt.value="超".repeat(2001);
+    await ids.prompt.onkeydown(enter);
+    assert.equal(liveTexts.length,countBeforeTooLong,"2001-char live_text must be rejected");
+    assert.equal(validityMsg,"连续语音中每条指令最多 2000 字");
+    // P2-3: English uiLanguage localizes the 2000-char live_text validity message.
+    liveUiLanguage="en";
+    validityMsg="";
+    ids.keyboard.onclick();
+    ids.prompt.value="x".repeat(2001);
+    await ids.prompt.onkeydown(enter);
+    assert.equal(liveTexts.length,countBeforeTooLong,"2001-char English live_text must be rejected");
+    assert.equal(validityMsg,"Each live voice message is limited to 2000 characters");
+    liveUiLanguage="zh-Hans";
+
+    // R-PROD-16: CornerAnswer raixis_signin problemState lifecycle (signing_in -> signin_failed -> cancel -> signed_in).
+    events.live({payload:{stream:liveStream,kind:"turn_error",terminal:true,code:"auth_expired",problemKind:"raixis_signin",settingsPane:"account-settings",text:"锐识账号未登录或登录已过期，请重新登录锐识账号。"}});
+    const signinCard0=publishedCards.at(-1);
+    assert.equal(signinCard0?.kind,"problem");
+    assert.equal(signinCard0?.problemKind,"raixis_signin");
+    assert.equal(signinCard0?.problemState,undefined);
+    await events.answer_action({payload:{id:signinCard0.id,action:"login"}});
+    assert.equal(panelCalls.at(-1)?.action,"login-account");
+    const signinCard1=publishedCards.at(-1);
+    assert.equal(signinCard1?.id,signinCard0.id,"login must update raixis_signin card in-place instead of dismissing");
+    assert.equal(signinCard1?.problemState,"signing_in");
+    assert.equal(signinCard1?.seq,(signinCard0.seq||1)+1);
+    events.storage?.({key:"raixis-auth-state",newValue:"signin_failed"});
+    const signinCard2=publishedCards.at(-1);
+    assert.equal(signinCard2?.id,signinCard0.id);
+    assert.equal(signinCard2?.problemState,"signin_failed");
+    await events.answer_action({payload:{id:signinCard0.id,action:"refresh-account"}});
+    assert.equal(panelCalls.at(-1)?.action,"refresh-account");
+    await events.answer_action({payload:{id:signinCard0.id,action:"login"}});
+    assert.equal(publishedCards.at(-1)?.problemState,"signing_in");
+    await events.answer_action({payload:{id:signinCard0.id,action:"cancel-login"}});
+    assert.equal(panelCalls.at(-1)?.action,"cancel-login");
+    assert.equal(publishedCards.at(-1)?.problemState,undefined);
+    events.storage?.({key:"raixis-auth-state",newValue:"signed_in"});
+    assert.equal(publishedCards.at(-1),null,"completing sign-in dismisses active raixis_signin problem card");
     // Decoupled task-stop shortcut stops task state without closing connected live session.
     events["task-stop"]?.({});
     assert.equal(ids.mic.disabled,false,"task-stop must keep live session and mic intact");
@@ -667,4 +725,261 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(replies.length,countAfterStop);
   }
   console.log("PASS island dialogue consent, no click buttons, Esc decline, fail-closed expiry, dismiss and cancel");
+
+  // R-PROD-11: Non-unified voiceShortcut ready caption uses tap-to-toggle copy ("开始说话" / "Press "), never "按住说话" / "Hold ".
+  {
+    const i18nSrc=readFileSync(require.resolve("../ui/i18n.js"),"utf8");
+    const islandSrc=readFileSync(require.resolve("../ui/island.js"),"utf8");
+    const makeDomEl=(tag="div")=>{
+      const classes=new Set(), attrs=new Map(), props=new Map(), children=[];
+      let text="";
+      const el={
+        tagName:tag.toUpperCase(),nodeType:1,hidden:false,disabled:false,value:"",title:"",innerHTML:"",
+        dataset:{},
+        style:{setProperty(k,v){props.set(k,v);},removeProperty(k){props.delete(k);},getPropertyValue(k){return props.get(k)||"";}},
+        classList:{
+          add(c){classes.add(c);},remove(c){classes.delete(c);},
+          toggle(c,force){const on=force===undefined?!classes.has(c):Boolean(force);if(on)classes.add(c);else classes.delete(c);return on;},
+          contains(c){return classes.has(c);}
+        },
+        setAttribute(k,v){attrs.set(k,String(v));},getAttribute(k){return attrs.get(k)||null;},hasAttribute(k){return attrs.has(k);},
+        addEventListener(){},removeEventListener(){},matches:()=>false,contains:()=>false,
+        getBoundingClientRect:()=>({width:56,height:24,left:0,top:0,right:56,bottom:24}),
+        replaceChildren(...nodes){children.length=0;text="";el.append(...nodes);},
+        append(...nodes){
+          for(const n of nodes){
+            if(typeof n==="string"){children.push({nodeType:3,nodeValue:n,textContent:n});}
+            else{children.push(n);}
+          }
+        },
+        get childNodes(){return children;},
+        get children(){return children.filter(c=>c.nodeType===1);},
+        get firstElementChild(){return children.find(c=>c.nodeType===1)||null;},
+        get lastElementChild(){for(let i=children.length-1;i>=0;i--)if(children[i].nodeType===1)return children[i];return null;},
+        get textContent(){return children.length?children.map(c=>c.nodeType===3?c.nodeValue:c.textContent).join(""):text;},
+        set textContent(v){children.length=0;text=String(v??"");},
+        querySelector(sel){if(sel==="strong")return el._strong||null;if(sel==="span")return el._span||null;return null;},
+        querySelectorAll(){return [];}
+      };
+      return el;
+    };
+    const pill=makeDomEl("div"), voiceSig=makeDomEl("span"), canvas=makeDomEl("canvas");
+    canvas.getContext=()=>new Proxy({},{get:()=>()=>{}});
+    voiceSig.append(canvas);voiceSig.parentElement=pill;
+    const caption=makeDomEl("div"), strong=makeDomEl("strong"), small=makeDomEl("small");
+    caption._strong=strong;caption.append(strong,small);
+    const starters=makeDomEl("div");starters.hidden=true;
+    const byId={
+      voiceSignal:voiceSig,islandStage:pill,islandMenu:makeDomEl("div"),wave:makeDomEl("span"),
+      mic:makeDomEl("button"),keyboard:makeDomEl("button"),more:makeDomEl("button"),
+      prompt:makeDomEl("input"),sendCommand:makeDomEl("button"),stop:makeDomEl("button"),
+      starters,caption,foldIsland:makeDomEl("button")
+    };
+    byId.islandMenu.hidden=true;
+    let curLang="zh-Hans";
+    const ctx={
+      globalThis:null,window:null,
+      Path2D:class{},
+      $:id=>byId[id]||(byId[id]=makeDomEl()),
+      svg:p=>`<svg>${p}</svg>`,
+      prefKey:()=>"prefs-oss",
+      continuous:p=>p.provider==="raixis"&&p.speech==="raixis-live",
+      SHORTCUT_KEY_NAMES:{Z:"Z"},
+      invoke:()=>Promise.resolve(),
+      panel:()=>Promise.resolve(),
+      listen:()=>Promise.resolve(()=>{}),
+      matchMedia:()=>({matches:true}),
+      localStorage:{getItem:()=>null,setItem(){}},
+      addEventListener(){},
+      requestAnimationFrame(){},cancelAnimationFrame(){},
+      setTimeout(){return 1;},clearTimeout(){},
+      performance:{now:()=>0},
+      document:{createElement:t=>makeDomEl(t),addEventListener(){},documentElement:{lang:"zh-CN"},body:null}
+    };
+    ctx.globalThis=ctx;ctx.window=ctx;
+    vm.runInNewContext(i18nSrc,ctx);
+    vm.runInNewContext(islandSrc,ctx);
+    assert.equal(ctx.StarDiveI18n.translateText("开始说话","en"),"Press to talk");
+    const view=ctx.createIslandView({
+      snapshot:()=>({
+        p:{provider:"ollama",speech:"local",mode:"drive",voiceShortcut:"LeftShift+Z",taskShortcut:"LeftShift+X",uiLanguage:curLang},
+        live:null,editing:null,busy:false,cancelling:false,recording:null,approval:"",card:null,
+        pausedByIdleSilence:false,listeningPaused:false,liveConfirmationNote:false
+      }),
+      edit(){},send(){},submit(){},pause(){},stopTask(){},changeMode(){},close(){}
+    });
+    view.render();
+    assert.equal(strong.textContent,"左⇧Z 开始说话");
+    assert.doesNotMatch(strong.textContent,/按住说话/);
+    curLang="en";
+    view.render();
+    assert.equal(strong.textContent,"Press L⇧Z");
+    assert.doesNotMatch(strong.textContent,/Hold/i);
+  }
+  console.log("PASS tap-to-toggle voiceShortcut ready copy and 2000-char live_text + problemState");
+
+  // P1-1: settings() clears stale persisted "signing_in" on startup and lets "login" preempt an in-flight "whoami".
+  {
+    const store=new Map([
+      ["prefs",JSON.stringify({...p,speech:"raixis-live"})],
+      ["prefs-setup-seen","1"],
+      ["raixis-auth-state","signing_in"]
+    ]);
+    const events={}, ids={}, reqOps=[], pendingWhoami=[], pendingLogin=[], pendingLogout=[];
+    const makeSettingsEl=(id="")=>{
+      const classes=new Set(), children=[], options=[];
+      const el={
+        id,tagName:"DIV",nodeType:1,hidden:false,disabled:false,checked:false,open:false,
+        value:"",textContent:"",title:"",placeholder:"",innerHTML:"",type:"button",
+        dataset:{},style:{setProperty(){},removeProperty(){}},
+        options,selectedOptions:[{text:""}],
+        content:{cloneNode:()=>makeSettingsEl()},
+        classList:{
+          add(c){classes.add(c);},remove(c){classes.delete(c);},
+          toggle(c,force){const on=force===undefined?!classes.has(c):Boolean(force);if(on)classes.add(c);else classes.delete(c);return on;},
+          contains(c){return classes.has(c);}
+        },
+        add(opt){options.push(opt);},
+        append(...nodes){children.push(...nodes);},
+        replaceChildren(...nodes){children.length=0;children.push(...nodes);},
+        replaceWith(){},remove(){},cloneNode:()=>makeSettingsEl(),
+        showModal(){el.open=true;},close(){el.open=false;},
+        focus(){},blur(){},click(){el.onclick?.({isTrusted:true,preventDefault(){}});},
+        scrollIntoView(){},insertAdjacentHTML(){},
+        setAttribute(){},getAttribute(){return null;},hasAttribute(){return false;},removeAttribute(){},
+        setCustomValidity(){},reportValidity(){},
+        addEventListener(){},removeEventListener(){},
+        closest:()=>makeSettingsEl(),
+        querySelector:()=>makeSettingsEl(),
+        querySelectorAll:()=>[],
+        get children(){return children;},
+        get childNodes(){return children;},
+        get firstElementChild(){return children[0]||makeSettingsEl();},
+        get lastElementChild(){return children.at(-1)||makeSettingsEl();}
+      };
+      return el;
+    };
+    const getElementById=id=>(ids[id]??=makeSettingsEl(id));
+    const navBtns=["通用","账号与语音","隐私与安全","关于"].map(t=>{const b=makeSettingsEl("nav");b.textContent=t;return b;});
+    const settingsCtx={
+      crypto:require("node:crypto"),
+      Option:class{constructor(text,value){this.text=text;this.value=value;}},
+      EventTarget,
+      SpeechSynthesisUtterance:class{constructor(t){this.text=t;}},
+      speechSynthesis:Object.assign(new EventTarget(),{getVoices:()=>[],speak(){},cancel(){}}),
+      requestAnimationFrame(){},setTimeout(){return 1;},clearTimeout(){},setInterval(){return 1;},clearInterval(){},
+      navigator:{
+        language:"zh-CN",
+        mediaDevices:{enumerateDevices:async()=>[],getUserMedia:async()=>{throw new Error("offline");}},
+        clipboard:{writeText:async()=>{}}
+      },
+      localStorage:{
+        getItem:k=>store.has(k)?store.get(k):null,
+        setItem:(k,v)=>store.set(k,String(v)),
+        removeItem:k=>store.delete(k)
+      },
+      addEventListener(name,fn){events[name]=fn;},
+      document:{
+        hidden:false,
+        documentElement:{lang:"zh-CN",dataset:{}},
+        body:makeSettingsEl("body"),
+        getElementById,
+        createElement:tag=>makeSettingsEl(tag),
+        querySelector:()=>makeSettingsEl(),
+        querySelectorAll:sel=>sel==="nav button"?navBtns:[],
+        addEventListener(){}
+      },
+      window:null,globalThis:null
+    };
+    settingsCtx.window={
+      addEventListener(name,fn){events["win:"+name]=fn;},
+      __TAURI__:{
+        core:{invoke(name,payload={}){
+          if(name==="official_build")return {then(fn){fn(true);}};
+          if(name==="panel"||name==="set_overlay_visible"||name==="set_voice_shortcut"||name==="set_task_shortcut"||name==="set_voice_shortcut_suspended"||name==="launch_at_login"||name==="native_mic_devices")
+            return Promise.resolve(true);
+          if(name==="island_activity")return Promise.resolve(false);
+          if(name==="request"){
+            const op=payload.req?.op;
+            reqOps.push(op);
+            if(op==="whoami")return new Promise((resolve,reject)=>pendingWhoami.push({resolve,reject}));
+            if(op==="login")return new Promise((resolve,reject)=>pendingLogin.push({resolve,reject}));
+            if(op==="logout")return new Promise((resolve,reject)=>pendingLogout.push({resolve,reject}));
+            if(op==="screens")return Promise.resolve([{key:"one",label:"显示器 1",pointer:true}]);
+            if(op==="apps")return Promise.resolve([]);
+            if(op==="version_info")return Promise.resolve({version:"0.0.30",bundled_version:"0.0.30"});
+            if(op==="voice_profile")return Promise.resolve({enrolled:false,enabled:false,broken:false,migrated:false,modelReady:false});
+            if(op==="mic_profile")return Promise.resolve({sensitivity_mode:"auto",calibrated:false});
+            if(op==="memory")return Promise.resolve({enabled:true,preferences:[],tasks:[]});
+            return Promise.resolve({});
+          }
+          return Promise.resolve(null);
+        }},
+        event:{listen(name,fn){events[name]=fn;return Promise.resolve(()=>{});}}
+      }
+    };
+    settingsCtx.globalThis=settingsCtx;
+    vm.runInNewContext(src,settingsCtx);
+    await new Promise(resolve=>setImmediate(resolve));
+
+    // 1. Stale persisted "signing_in" must be cleared at settings() startup before whoami finishes.
+    assert.equal(store.get("raixis-auth-state"),undefined,"startup must clear stale signing_in state");
+    assert.equal(pendingWhoami.length,1,"startup launches initial whoami");
+
+    // 2. CornerAnswer "login-account" arriving while initial whoami is still in-flight must preempt whoami immediately.
+    events["login-account"]();
+    assert.equal(pendingLogin.length,1,"login must preempt in-flight whoami immediately");
+    assert.equal(store.get("raixis-auth-state"),"signing_in");
+    assert.equal(ids.cancelLogin.hidden,false,"cancelLogin button must stay visible during preempting login");
+
+    // Stale whoami finishing while login is in flight must be ignored completely.
+    pendingWhoami[0].resolve({signed:false,expired:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(store.get("raixis-auth-state"),"signing_in","stale whoami must not clobber active login state");
+    assert.equal(ids.cancelLogin.hidden,false,"stale whoami finally must not hide cancelLogin");
+    assert.equal(ids.accountNote.textContent,"请在浏览器中完成登录授权…");
+
+    // Completing login transitions state cleanly to "signed_in".
+    pendingLogin[0].resolve({signed:true,name:"测试用户",credits:88,debt:0,realtime:true,qwenRealtime:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(store.get("raixis-auth-state"),"signed_in");
+    assert.equal(ids.cancelLogin.hidden,true);
+    assert.equal(ids.profile.textContent,"测试用户 · 88 积分");
+
+    // 3. If login cannot start because logout is in flight, pre-set "signing_in" is cleared so CornerAnswer never wedges.
+    ids.logout.onclick();
+    assert.equal(pendingLogout.length,1);
+    store.set("raixis-auth-state","signing_in");
+    events["login-account"]();
+    assert.equal(pendingLogin.length,1,"login must not start during active logout");
+    assert.equal(store.get("raixis-auth-state"),undefined,"blocked login must clear signing_in state");
+    pendingLogout[0].resolve({signed:false});
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  console.log("PASS settings startup stale signing_in cleanup and login preempting whoami");
+
+  // External MCP control toggle defaults off (omitted), rejects non-bool, and passes true when explicitly enabled.
+  {
+    const def=island(p);
+    def.ids.keyboard.onclick();
+    def.ids.prompt.value="检查默认 MCP 关闭";
+    def.ids.prompt.onkeydown(enter);
+    assert.equal(def.tasks.length,1);
+    assert.equal(def.tasks[0].externalControl,undefined);
+
+    const nonBool=island({...p,externalControl:"true"});
+    nonBool.ids.keyboard.onclick();
+    nonBool.ids.prompt.value="检查非布尔值";
+    nonBool.ids.prompt.onkeydown(enter);
+    assert.equal(nonBool.tasks.length,1);
+    assert.equal(nonBool.tasks[0].externalControl,undefined);
+
+    const enabled=island({...p,externalControl:true});
+    enabled.ids.keyboard.onclick();
+    enabled.ids.prompt.value="检查显式开启 MCP";
+    enabled.ids.prompt.onkeydown(enter);
+    assert.equal(enabled.tasks.length,1);
+    assert.equal(enabled.tasks[0].externalControl,true);
+  }
+  console.log("PASS external MCP control preference normalization");
 })().catch(error=>{console.error(error);process.exitCode=1});

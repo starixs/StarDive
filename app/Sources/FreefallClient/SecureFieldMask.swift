@@ -1,3 +1,4 @@
+// @contract: docs/design/client-contract.md (§4.2 R-HOLD) & protocol/client-contract/parity_matrix.json — keep macOS/Windows symmetric
 import AppKit
 import ApplicationServices
 import Carbon
@@ -49,6 +50,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         case webFieldUnknown = "frame held: the focused field in a web page could not be checked"
         case webPageTooLarge = "frame held: the web page is too large to check for password fields"
         case webPageHidden = "frame held: the web page shows no content to Accessibility"
+        case windowScanPending = "frame held: scanning a newly visible window for password fields"
 
         /// What the overlay says: "a password field" only when one is focused.
         public var overlayText: String {
@@ -59,6 +61,7 @@ public final class SecureFieldMask: @unchecked Sendable {
             case .webFieldUnknown: return "StarDive can't check this page for password fields. Click into the page to continue."
             case .webPageTooLarge: return "This page is too large to check for password fields. Click into a field to continue."
             case .webPageHidden: return "StarDive can't see this page's content, so it can't check it for password fields."
+            case .windowScanPending: return "Checking a newly visible window for password fields…"
             }
         }
     }
@@ -72,7 +75,13 @@ public final class SecureFieldMask: @unchecked Sendable {
     var focused: (Scope) -> FocusedField = { SecureFieldMask.probeFocused($0) }
     var scan: (pid_t) -> Scan = { SecureFieldMask.scanSecure(pid: $0) }
     var pidOnDisplay: (pid_t, CGRect) -> Bool = { SecureFieldMask.pidHasWindowOnDisplay($0, $1) }
-    var topWindowPID: (CGRect) -> pid_t? = { SecureFieldMask.topWindowOnDisplay($0) }
+    private var customTopWindowPID = false
+    var topWindowPID: (CGRect) -> pid_t? = { SecureFieldMask.topWindowOnDisplay($0) } {
+        didSet { customTopWindowPID = true }
+    }
+    /// Visible window owners on the shared display (front-to-back, bounded).
+    /// When nil, defaults to `visibleWindowsOnDisplay` unless a test overrode `topWindowPID`.
+    var visibleWindowPIDs: ((CGRect) -> [pid_t])?
     /// A check of one web page (by `identity`) for password fields.
     var checkPage: (Int) -> PageCheck = { SecureFieldMask.checkRememberedPage($0) }
     /// Local log lines (the client log, never the brain).
@@ -83,17 +92,33 @@ public final class SecureFieldMask: @unchecked Sendable {
     }
     private var cappedLogged = Set<pid_t>()
     var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
-    var background: (@escaping () -> Void) -> Void = { DispatchQueue.global(qos: .utility).async(execute: $0) }
+    private var customBackground = false
+    var background: (@escaping () -> Void) -> Void = { DispatchQueue.global(qos: .utility).async(execute: $0) } {
+        didSet { customBackground = true }
+    }
+    /// Bounded wait on frame #1 of a newly visible non-own app so password fields are masked
+    /// before the first frame leaves the host. Deferred-queue unit tests automatically skip
+    /// synchronous waiting unless they opt in via `waitForUnseen = true`.
+    var initialScanWait: TimeInterval = 0.08
+    /// Maximum initial-scan hold window per newly seen PID so hung apps never stall capture.
+    var initialScanGrace: TimeInterval = 0.35
+    var waitForUnseen: Bool? = nil
     let ttl = 0.5
+    /// Maximum distinct visible window owners scanned per shared display.
+    static let maxVisibleScanPIDs = 6
+    /// Retention window for cached per-PID scans while not currently listed.
+    static let visibleScanRetention = 30.0
     /// A page check counts for `pageTTL` seconds and is redone after
     /// `pageRefresh`, so a clean page keeps flowing while it is checked again.
     let pageTTL = 1.0
     let pageRefresh = 0.5
 
     private let lock = NSLock()
-    /// The last scan: its app, when, and the password fields found.
-    private var last: (pid: pid_t, at: Double, rects: [CGRect])?
-    private var scanning = false
+    /// The last scans keyed by process id so visible background windows keep
+    /// their masked password fields when focus moves across apps.
+    private var lastByPID: [pid_t: (at: Double, rects: [CGRect])] = [:]
+    private var unseenFirstSeenByPID: [pid_t: Double] = [:]
+    private var scanningPIDs = Set<pid_t>()
     private var pageChecks: [Int: (at: Double, result: PageCheck)] = [:]
     private var pageChecking = Set<Int>()
     private var trust: (at: Double, ok: Bool)?
@@ -113,34 +138,75 @@ public final class SecureFieldMask: @unchecked Sendable {
         case .hiddenPage: return .hold(.webPageHidden)
         case .noAccess: return .hold(.noAccess)
         }
-        let pid: pid_t?
+        var targetPIDs: [pid_t] = []
+        func appendUnique(_ candidate: pid_t) {
+            if candidate > 0 && !targetPIDs.contains(candidate) && targetPIDs.count < Self.maxVisibleScanPIDs {
+                targetPIDs.append(candidate)
+            }
+        }
         switch scope {
         case .screen(let front, let display):
             if let display {
                 if let front, pidOnDisplay(front, display) {
-                    pid = front
-                } else {
-                    pid = topWindowPID(display)
+                    appendUnique(front)
                 }
-            } else {
-                pid = front
+                if let visibleWindowPIDs {
+                    for pid in visibleWindowPIDs(display) { appendUnique(pid) }
+                } else if !customTopWindowPID {
+                    for pid in Self.visibleWindowsOnDisplay(display) { appendUnique(pid) }
+                }
+                if targetPIDs.isEmpty, let top = topWindowPID(display) {
+                    appendUnique(top)
+                }
+            } else if let front {
+                appendUnique(front)
             }
         }
         // A page that would not say where its focus is: only once a check of
         // that page alone found no password field in it.
         let pageHold = webPage.flatMap { self.pageHold($0) }
-        guard let pid else { return pageHold.map { .hold($0) } ?? .mask(out) }
+        guard !targetPIDs.isEmpty else { return pageHold.map { .hold($0) } ?? .mask(out) }
+        let targetSet = Set(targetPIDs)
+        let ownPID = getpid()
+        let shouldWaitUnseen = waitForUnseen ?? (!customBackground && initialScanWait > 0)
+        var known: [CGRect] = []
+        var duePIDs: [pid_t] = []
+        var unseenPIDs: [pid_t] = []
         lock.lock()
-        let known = last?.pid == pid ? last?.rects ?? [] : []
-        let due = !scanning && (last?.pid != pid || now() - (last?.at ?? 0) >= ttl)
-        if due { scanning = true }
+        let t = now()
+        lastByPID = lastByPID.filter { targetSet.contains($0.key) || t - $0.value.at < Self.visibleScanRetention }
+        unseenFirstSeenByPID = unseenFirstSeenByPID.filter { targetSet.contains($0.key) && lastByPID[$0.key] == nil }
+        for pid in targetPIDs {
+            if let cached = lastByPID[pid] {
+                known += cached.rects
+                if !scanningPIDs.contains(pid), t - cached.at >= ttl {
+                    scanningPIDs.insert(pid)
+                    duePIDs.append(pid)
+                }
+            } else {
+                if pid != ownPID {
+                    if unseenFirstSeenByPID[pid] == nil { unseenFirstSeenByPID[pid] = t }
+                    unseenPIDs.append(pid)
+                }
+                if !scanningPIDs.contains(pid) {
+                    scanningPIDs.insert(pid)
+                    duePIDs.append(pid)
+                }
+            }
+        }
         lock.unlock()
-        if due {
+        let unseenSet = Set(unseenPIDs)
+        let initialGroup = shouldWaitUnseen && !unseenPIDs.isEmpty ? DispatchGroup() : nil
+        for pid in duePIDs {
+            let trackInitial = initialGroup != nil && unseenSet.contains(pid)
+            if trackInitial { initialGroup?.enter() }
             let refresh: @Sendable () -> Void = { [self] in
+                defer { if trackInitial { initialGroup?.leave() } }
                 let found = scan(pid)
                 lock.lock()
-                last = (pid, now(), found.rects)
-                scanning = false
+                lastByPID[pid] = (now(), found.rects)
+                unseenFirstSeenByPID.removeValue(forKey: pid)
+                scanningPIDs.remove(pid)
                 let first = found.capped && cappedLogged.insert(pid).inserted
                 lock.unlock()
                 if first {
@@ -153,11 +219,26 @@ public final class SecureFieldMask: @unchecked Sendable {
             // check needs, so capture stalled on "may be a password field".
             // Our own windows are scanned on main; other apps stay in the
             // background. The focus check, the mask and every hold are unchanged.
-            if pid == getpid() {
+            if pid == ownPID {
                 DispatchQueue.main.async(execute: refresh)
             } else {
                 background(refresh)
             }
+        }
+        if let initialGroup {
+            _ = initialGroup.wait(timeout: .now() + max(0, initialScanWait))
+            var holdForUnseen = false
+            lock.lock()
+            let afterT = now()
+            for pid in unseenPIDs {
+                if let fresh = lastByPID[pid] {
+                    known += fresh.rects
+                } else if let started = unseenFirstSeenByPID[pid], afterT - started < initialScanGrace {
+                    holdForUnseen = true
+                }
+            }
+            lock.unlock()
+            if holdForUnseen { return .hold(.windowScanPending) }
         }
         if let pageHold { return .hold(pageHold) }
         out += known
@@ -396,6 +477,55 @@ public final class SecureFieldMask: @unchecked Sendable {
             guard !isMenuBarStatusItem(layer: layer, rect: rect, menuBars: menuBars) else { return false }
             return rect.intersects(display)
         }
+    }
+
+    static func visibleWindowsOnDisplay(
+        _ display: CGRect,
+        maxCount: Int = maxVisibleScanPIDs,
+        excludingPID: pid_t = getpid(),
+        menuBars: [CGRect] = MenuBars.shared.current
+    ) -> [pid_t] {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return visibleWindowsOnDisplay(
+            info,
+            display: display,
+            maxCount: maxCount,
+            excludingPID: excludingPID,
+            menuBars: menuBars,
+            path: processPath
+        )
+    }
+
+    static func visibleWindowsOnDisplay(
+        _ info: [[String: Any]],
+        display: CGRect,
+        maxCount: Int = maxVisibleScanPIDs,
+        excludingPID: pid_t = getpid(),
+        menuBars: [CGRect] = MenuBars.shared.current,
+        path: (pid_t) -> String? = processPath
+    ) -> [pid_t] {
+        guard maxCount > 0 else { return [] }
+        let cursorLayer = Int(CGWindowLevelForKey(.cursorWindow))
+        var out: [pid_t] = []
+        for w in info {
+            let owner = (w[kCGWindowOwnerPID as String] as? pid_t) ?? (w[kCGWindowOwnerPID as String] as? Int).map(pid_t.init)
+            guard let owner, owner > 0, owner != excludingPID, !out.contains(owner) else { continue }
+            if isSystemNonFocusOwner(name: w[kCGWindowOwnerName as String] as? String, pid: owner, path: path) {
+                continue
+            }
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            guard layer >= 0 && layer < cursorLayer else { continue }
+            if let alpha = w[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
+            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            guard rect.width >= 64, rect.height >= 64, rect.intersects(display) else { continue }
+            guard !isMenuBarStatusItem(layer: layer, rect: rect, menuBars: menuBars) else { continue }
+            out.append(owner)
+            if out.count >= maxCount { break }
+        }
+        return out
     }
 
     static func topWindowOnDisplay(_ display: CGRect, excludingPID: pid_t = getpid()) -> pid_t? {

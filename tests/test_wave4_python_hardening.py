@@ -81,12 +81,10 @@ def test_p0_1_macos_windows_audio_gates_and_duplex_feed_enforce_600s_cap(monkeyp
     monkeypatch.setattr(silero_mod, "SileroDetector", _FakeFireRedDetector)
 
     s = _make_local_session(tmp_path)
-    mac_gate = Session._real_make_macos_audio_gate(s, None)
-    win_gate = Session._real_make_windows_audio_gate(s, None)
+    live_gate = Session._real_make_live_audio_gate(s, None)
     expected_samples = 16 * audio_gate.DEFAULT_PRODUCTION_MAX_UTTERANCE_MS
     assert audio_gate.DEFAULT_PRODUCTION_MAX_UTTERANCE_MS == 600_000
-    assert mac_gate.max_samples == expected_samples
-    assert win_gate.max_samples == expected_samples
+    assert live_gate.max_samples == expected_samples
 
     async def run():
         from test_qwen_direct_session import _StubAdapter
@@ -434,8 +432,16 @@ def test_p1_5_brain_boot_stardive_ignores_cwd_file_and_sets_argv_before_import(t
         encoding="utf-8",
     )
 
+    import base64
+    import hashlib
+    import tarfile
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
     patch_root = tmp_path / "patches"
-    overlay = patch_root / "versions" / patch_ver / "freefall"
+    overlay_root = patch_root / "versions" / patch_ver
+    overlay = overlay_root / "freefall"
     overlay.mkdir(parents=True)
     (overlay / "__init__.py").write_text(f'__version__ = "{patch_ver}"\n', encoding="utf-8")
     (overlay / "cli.py").write_text(
@@ -445,6 +451,39 @@ def test_p1_5_brain_boot_stardive_ignores_cwd_file_and_sets_argv_before_import(t
         "    print('IMPORT_ARGV=' + ','.join(IMPORT_ARGV))\n"
         "    print('RUN_ARGV=' + ','.join(sys.argv))\n"
         "    return 0\n",
+        encoding="utf-8",
+    )
+    verified_dir = patch_root / "verified" / patch_ver
+    verified_dir.mkdir(parents=True)
+    archive_name = f"stardive-brain-{patch_ver}.tar.gz"
+    archive_path = verified_dir / archive_name
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for file_path in sorted(overlay.rglob("*")):
+            if file_path.is_file():
+                tf.add(file_path, arcname=file_path.relative_to(overlay_root).as_posix())
+    archive_bytes = archive_path.read_bytes()
+    priv = Ed25519PrivateKey.generate()
+    pub_b64 = base64.b64encode(priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode("ascii")
+    (brain_dir / "update_keys.json").write_text(
+        json.dumps({"schema": 1, "keys": [{"id": "test", "ed25519": pub_b64}]}),
+        encoding="utf-8",
+    )
+    hotfix_manifest = {
+        "schema": 1,
+        "version": patch_ver,
+        "tag": f"v{patch_ver}",
+        "min_shell_version": bundled_ver,
+        "deps_sha256": {"macos-arm64": deps_sha, "windows-x64": deps_sha, "linux-x64": deps_sha},
+        "asset": {
+            "name": archive_name,
+            "sha256": hashlib.sha256(archive_bytes).hexdigest(),
+            "size": len(archive_bytes),
+        },
+    }
+    raw_manifest = (json.dumps(hotfix_manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    (verified_dir / "stardive-hotfix.json").write_bytes(raw_manifest)
+    (verified_dir / "stardive-hotfix.json.sig").write_text(
+        base64.b64encode(priv.sign(raw_manifest)).decode("ascii") + "\n",
         encoding="utf-8",
     )
     (patch_root / "active.json").write_text(

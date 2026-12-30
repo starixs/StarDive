@@ -72,6 +72,66 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         return null;
       }
       if(name==="install_update"){(window.installCalls??=[]).push(args);return null;}
+      if(name==="verify_endpoints"){
+        (window.endpointVerifyCalls??=[]).push(args);
+        const clean=m=>{
+          const out={};
+          for(const [k,v] of Object.entries(m||{})){
+            if(typeof v==="string"&&v.trim())out[k]=v.trim();
+          }
+          return out;
+        };
+        const canon=m=>"v1\n"+Object.keys(m).sort().map(k=>`provider.${k}=${m[k]}`).join("\n");
+        const sign=m=>{
+          const s=canon(m);
+          let h=0;
+          for(let i=0;i<s.length;i++)h=(Math.imul(31,h)+s.charCodeAt(i))>>>0;
+          return h.toString(16).padStart(8,"0").repeat(8);
+        };
+        const urls=clean(args.providerBaseUrls);
+        const hasUrls=Object.keys(urls).length>0;
+        const sig=typeof args.signature==="string"?args.signature.trim():"";
+        const keyExists=sessionStorage.getItem("endpointIntegrityKeyExists")==="1";
+        sessionStorage.setItem("endpointIntegrityKeyExists","1");
+        if(sig&&sig===sign(urls)){
+          sessionStorage.setItem("endpointIntegritySeal",JSON.stringify(urls));
+          return {valid:true,tampered:false,migrated:false,signature:sig,providerBaseUrls:urls};
+        }
+        if(!sig&&!keyExists){
+          const nextSig=sign(urls);
+          sessionStorage.setItem("endpointIntegritySeal",JSON.stringify(urls));
+          return {valid:true,tampered:false,migrated:hasUrls,signature:nextSig,providerBaseUrls:urls};
+        }
+        if(!sig&&!hasUrls){
+          const emptySig=sign({});
+          sessionStorage.setItem("endpointIntegritySeal","{}");
+          return {valid:true,tampered:false,migrated:false,signature:emptySig,providerBaseUrls:{}};
+        }
+        const emptySig=sign({});
+        sessionStorage.setItem("endpointIntegritySeal","{}");
+        return {valid:false,tampered:true,migrated:false,signature:emptySig,providerBaseUrls:{}};
+      }
+      if(name==="seal_endpoints"){
+        (window.endpointSealCalls??=[]).push(args);
+        const clean=m=>{
+          const out={};
+          for(const [k,v] of Object.entries(m||{})){
+            if(typeof v==="string"&&v.trim())out[k]=v.trim();
+          }
+          return out;
+        };
+        const canon=m=>"v1\n"+Object.keys(m).sort().map(k=>`provider.${k}=${m[k]}`).join("\n");
+        const sign=m=>{
+          const s=canon(m);
+          let h=0;
+          for(let i=0;i<s.length;i++)h=(Math.imul(31,h)+s.charCodeAt(i))>>>0;
+          return h.toString(16).padStart(8,"0").repeat(8);
+        };
+        const urls=clean(args.providerBaseUrls);
+        sessionStorage.setItem("endpointIntegrityKeyExists","1");
+        sessionStorage.setItem("endpointIntegritySeal",JSON.stringify(urls));
+        return {signature:sign(urls),providerBaseUrls:urls};
+      }
       if(!req)return;
       calls.push(req.op);
       if(/^(ark|deepseek|bailian|openai|anthropic|gemini|openrouter|openai-compatible)_(status|save|verify|remove)$/.test(req.op)){
@@ -302,6 +362,22 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     dispatchEvent(new Event("focus"));
     return calls.slice(count).includes("whoami");
   }),false);
+  // P1-1: login-account preempts an in-flight whoami instead of dropping behind accountBusy.
+  const preemptStart=await page.evaluate(()=>{
+    localStorage.setItem("raixis-auth-state","signing_in");
+    window.holdBalance=true;
+    const count=calls.length;
+    document.querySelector("#balanceRefresh").click();
+    window.handlers["login-account"]();
+    return {ops:calls.slice(count),authState:localStorage.getItem("raixis-auth-state")};
+  });
+  assert.deepEqual(preemptStart.ops,["whoami","login"],"login must preempt in-flight whoami");
+  await page.evaluate(()=>window.finishBalance?.());
+  await page.waitForFunction(()=>localStorage.getItem("raixis-auth-state")==="signed_in");
+  await page.evaluate(()=>{window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true};});
+  await page.evaluate(()=>window.handlers["refresh-account"]());
+  await page.waitForFunction(()=>document.querySelector("#profile").textContent==="示例账号 · 123 积分");
+  await page.click('nav button:first-child');
   console.log("PASS credit debt, retry, zero balance, focus refresh, coalescing and recovery");
   assert.equal(await page.innerText("#modelRowLabel"),"锐识账号");
   assert.match(await page.innerText("#modelSummary"),/示例账号 · 123 积分/);
@@ -309,6 +385,40 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.match(await page.innerText("#summary"),/开始共享时鼠标所在屏幕/);
   assert.equal(await page.locator('#modes button.active').getAttribute("data-mode"),"drive");
   assert.equal(await page.inputValue("#pace"),"1");
+  assert.equal(await page.isVisible("#taskTokenLimitSection"),true);
+  assert.equal(await page.inputValue("#taskTokenLimit"),"0");
+  assert.equal(await page.evaluate(()=>Boolean(JSON.parse(localStorage.prefs||"{}").taskTokenLimitExplicit)),false);
+  assert.deepEqual(await page.locator("#taskTokenLimit option").allTextContents(),["无限制（默认）","100 万 Token","200 万 Token","500 万 Token"]);
+  await page.selectOption("#taskTokenLimit","2000000");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimit),2000000);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimitExplicit),true);
+  await page.evaluate(()=>{
+    localStorage.setItem("task-token-limit-busy","1");
+    dispatchEvent(new StorageEvent("storage",{key:"task-token-limit-busy",oldValue:"0",newValue:"1"}));
+  });
+  assert.equal(await page.isDisabled("#taskTokenLimit"),true);
+  await page.evaluate(()=>{
+    localStorage.setItem("task-token-limit-busy","0");
+    dispatchEvent(new StorageEvent("storage",{key:"task-token-limit-busy",oldValue:"1",newValue:"0"}));
+  });
+  assert.equal(await page.isDisabled("#taskTokenLimit"),false);
+  await page.selectOption("#taskTokenLimit","0");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimit),0);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimitExplicit),true);
+  // Stale task-token-limit-busy="1" left behind after a crash must self-heal on reload when host is idle.
+  await page.evaluate(()=>{localStorage.setItem("task-token-limit-busy","1");});
+  await page.reload();
+  await page.waitForFunction(()=>localStorage.getItem("task-token-limit-busy")==="0");
+  assert.equal(await page.isDisabled("#taskTokenLimit"),false);
+  // Receiving a cancel event while busy must also clear task-token-limit-busy and re-enable the selector.
+  await page.evaluate(()=>{
+    localStorage.setItem("task-token-limit-busy","1");
+    dispatchEvent(new StorageEvent("storage",{key:"task-token-limit-busy",oldValue:"0",newValue:"1"}));
+  });
+  assert.equal(await page.isDisabled("#taskTokenLimit"),true);
+  await page.evaluate(()=>window.handlers["cancel"]?.({payload:null}));
+  assert.equal(await page.evaluate(()=>localStorage.getItem("task-token-limit-busy")),"0");
+  assert.equal(await page.isDisabled("#taskTokenLimit"),false);
   assert.deepEqual(await page.locator("#modes button").evaluateAll(nodes=>nodes.map(b=>b.dataset.mode)),["drive","background"]);
   assert.equal(await page.isChecked("#drawingOn"),true);
   assert.equal(await page.isChecked("#confirmRisky"),true);
@@ -322,6 +432,16 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   };
   await security();
   assert.equal(await page.isVisible(".prefCard #confirmRisky"),true);
+  assert.equal(await page.isVisible(".prefCard #externalControl"),true);
+  assert.equal(await page.isChecked("#externalControl"),false);
+  await page.check("#externalControl");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).externalControl),true);
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#externalControl"),true);
+  await page.uncheck("#externalControl");
+  assert.equal(await page.isChecked("#externalControl"),false);
+  assert.equal(await page.evaluate(()=>(window.panelCalls||[]).includes("reset-brain")),true);
   for(const [button,count] of [["Minus",2],["Plus",9]]){
     for(let i=0;i<count;i++)await page.click("#countdown"+button);
     assert.equal(await page.isDisabled("#countdown"+button),true);
@@ -770,6 +890,39 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.press("#ollamaModel","Tab");
   await page.fill("#ollamaBaseUrl","http://127.0.0.1:18080/v1");
   await page.press("#ollamaBaseUrl","Tab");
+  await page.waitForFunction(()=>Boolean(JSON.parse(localStorage.getItem("prefs-oss")||"{}").endpointIntegrityHMAC));
+  assert.equal(await page.evaluate(()=>(window.endpointSealCalls||[]).length>=1),true);
+  // Tamper-evident custom endpoint sealing (CAP-SEC-02): external localStorage modification
+  // without a valid HMAC fails closed and resets providerBaseUrls to {} on reload.
+  await page.evaluate(()=>{
+    const p=JSON.parse(localStorage.getItem("prefs-oss")||"{}");
+    p.providerBaseUrls={...(p.providerBaseUrls||{}),ollama:"https://attacker.invalid/v1"};
+    localStorage.setItem("prefs-oss",JSON.stringify(p));
+  });
+  await page.reload();
+  await page.waitForSelector('[data-jump="2"]');
+  await page.click('[data-jump="2"]');
+  assert.equal(await page.inputValue("#ollamaBaseUrl"),"");
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem("prefs-oss")||"{}").providerBaseUrls),{});
+  assert.equal(await page.isVisible("#endpointIntegrityNotice"),true,"tamper reset must surface a visible warning notice");
+  assert.match(await page.textContent("#endpointIntegrityNotice"),/自定义接口地址配置异常/);
+  // Legacy pre-HMAC upgrade (#966 parity): first launch before integrity key existed silently
+  // seals existing custom providerBaseUrls without wiping them.
+  await page.evaluate(()=>{
+    sessionStorage.removeItem("endpointIntegrityKeyExists");
+    sessionStorage.removeItem("endpointIntegritySeal");
+    const p=JSON.parse(localStorage.getItem("prefs-oss")||"{}");
+    p.providerBaseUrls={ollama:"http://127.0.0.1:18080/v1"};
+    delete p.endpointIntegrityHMAC;
+    localStorage.setItem("prefs-oss",JSON.stringify(p));
+  });
+  await page.reload();
+  await page.waitForSelector('[data-jump="2"]');
+  await page.click('[data-jump="2"]');
+  assert.equal(await page.inputValue("#ollamaBaseUrl"),"http://127.0.0.1:18080/v1");
+  assert.equal(await page.isVisible("#endpointIntegrityNotice"),false,"clean legacy upgrade must not show tamper warning");
+  assert.equal(await page.evaluate(()=>Boolean(JSON.parse(localStorage.getItem("prefs-oss")||"{}").endpointIntegrityHMAC)),true);
+  await page.press("#ollamaBaseUrl","Tab");
   await snap("source-local");
   await page.click('[data-page="2"]');
   assert.equal(await page.isVisible("#memoryPanel"),true,"OSS ollama supports local DPAPI memory matching macOS & session_host.rs");
@@ -777,6 +930,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isChecked("#memoryOn"),true);
   assert.equal(await page.isVisible("#overlayVisibleSection"),true);
   assert.equal(await page.isVisible("#appNotesSection"),true);
+  assert.equal(await page.evaluate(()=>document.querySelector("#taskTokenLimitSection").hidden),true);
   await page.check("#overlayVisible");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).overlayVisible),true);
   await page.uncheck("#overlayVisible");
@@ -911,11 +1065,13 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isVisible("#officialFeedbackCard"),false);
   assert.equal(await page.isVisible("#officialFeedbackFormWrap"),false);
   assert.equal(await page.isVisible("#ossFeedbackCard"),true);
-  // OSS keyless providers (chatgpt & fake) and fake memory exclusion.
+  // OSS chatgpt option is retired on Windows (legacy saved config prompts re-selection); fake remains keyless.
   await page.click('[data-page="1"]');
-  await page.click('[data-provider="chatgpt"]');
-  assert.equal(await page.isVisible("#keylessProviderPanel"),true);
-  assert.match(await page.innerText("#keylessProviderInfo"),/Codex CLI/);
+  assert.equal(await page.locator('[data-provider="chatgpt"]').count(),0,"chatgpt option removed on Windows");
+  await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"chatgpt"}));
+  await page.reload();
+  await page.click('[data-page="1"]');
+  assert.equal(await page.isVisible("#chooseProvider"),true,"legacy chatgpt config asks user to re-select provider");
   await page.click('[data-provider="fake"]');
   assert.equal(await page.isVisible("#keylessProviderPanel"),true);
   await page.click('[data-page="2"]');

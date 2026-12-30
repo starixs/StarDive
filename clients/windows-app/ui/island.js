@@ -559,11 +559,36 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
   document.addEventListener("pointerdown",e=>{
     if(!menu.hidden&&!menu.contains(e.target)&&!more.contains(e.target))hideMenu();
   });
-  // Double-click drag region to snap back to top-center (Mac #419).
+  const dragRegions=[
+    $("voiceSignal"),
+    $("caption"),
+    $("caption")?.querySelector(".headline"),
+    $("caption")?.querySelector("strong"),
+    $("caption")?.querySelector("small"),
+  ].filter(Boolean);
+  let dragDisabled=false;
+  function syncDragEnabled(disabled){
+    dragDisabled=Boolean(disabled);
+    pill.dataset.dragDisabled=dragDisabled?"1":"0";
+    for(const el of dragRegions){
+      if(dragDisabled)el.removeAttribute("data-tauri-drag-region");
+      else el.setAttribute("data-tauri-drag-region","");
+    }
+  }
+  syncDragEnabled(false);
+  // Double-click drag region to snap back to top-center (Mac #419); disabled during typing.
   for(const dragEl of [$("voiceSignal"),$("caption")]){
     dragEl?.addEventListener("dblclick",e=>{
-      if(e.isTrusted)panel("reset-island-position");
+      const st=snapshot();
+      if(!e.isTrusted||dragDisabled||st.editing||pill.dataset.phase==="typing"||pill.dataset.phase==="draft")return;
+      panel("reset-island-position");
     });
+    dragEl?.addEventListener("mousedown",e=>{
+      const st=snapshot();
+      if(dragDisabled||st.editing||pill.dataset.phase==="typing"||pill.dataset.phase==="draft"){
+        e.stopPropagation();
+      }
+    },true);
   }
   // Mac IslandPanel.swift lifecycle: idle fades out and hides native window completely.
   let lastWakeAt=0, wasBusy=false;
@@ -689,13 +714,14 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
     const phase=editing?(unified?"typing":"draft"):approvalOnLive?"listening":task?"task":unified?"listening":recording?"single":"ready";
     if(pill.dataset.phase!==phase)hideMenu();
     pill.dataset.phase=phase;
+    syncDragEnabled(Boolean(editing||phase==="typing"||phase==="draft"));
     pill.style.removeProperty("--ready-width");
     const idle=!busy&&!recording&&!approval;
     const showStarters=idle&&!card&&eligible(p,state);
     if(showStarters)syncStarterLabels(p.mode);
     if(starters.hidden===showStarters){starters.hidden=!showStarters;size();}
-    keyboard.hidden=!!recording||!!runningTask||connecting||phase==="draft";
-    keyboard.disabled=(busy&&!connected)||Boolean(live?.working||live?.planning);
+    keyboard.hidden=!!recording||(!!runningTask&&!approval)||connecting||phase==="draft";
+    keyboard.disabled=!approval&&((busy&&!connected)||Boolean(live?.working||live?.planning));
     keyboard.title=editing?tr("返回聆听状态（Esc）","Return to listening (Esc)"):tr("打字","Type instead");
     keyboard.setAttribute("aria-label",keyboard.title);
     keyboard.innerHTML=svg("M2 5h20v14H2zM5 9h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M5 12h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M8 15h8");
@@ -742,8 +768,10 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
 
     // Canonical macOS AgentIsland.swift headline & subtitle state machine.
     // Never renders legacy captions or brand names ("星图锐识") over the pill.
+    // Per #819 parity, in-flight non-stopping step failures never flash an error
+    // indicator on the pill; only terminal errors (CornerAnswer problem card) do.
     const signal=approval||card?.question||stage==="waiting"?"waiting"
-      :card?.kind==="problem"||stage==="failed_step"?"error"
+      :card?.kind==="problem"?"error"
       :runningTask?(stage==="thinking"?"thinking":(stage==="step"||stage==="working"||live?.working?"working":"thinking"))
       :done?"done"
       :connecting||stage==="reconnecting"||stage==="waiting_audio"?"waking"
@@ -775,9 +803,6 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
     }else if(approval){
       head.textContent=tr("等待确认","Waiting for confirmation");
       sub.textContent=tr("等你回答","Waiting for your answer");
-    }else if(stage==="failed_step"){
-      head.textContent=tr("这一步没成功","That step didn't work");
-      sub.textContent=detail||"";
     }else if(!card&&stage==="failure_visible"&&title){
       // Fallback only when CornerAnswer window is unavailable (e.g. single-page unit tests).
       head.textContent=title;sub.textContent=detail||"";
@@ -815,8 +840,8 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
       if(vk){
         const keyEl=document.createElement("kbd");
         keyEl.textContent=vk;
-        if(isEn())head.append("Hold ",keyEl);
-        else head.append(keyEl," 按住说话");
+        if(isEn())head.append("Press ",keyEl);
+        else head.append(keyEl," 开始说话");
         pill.style.setProperty("--ready-width",Math.min(500,Math.max(368,Math.ceil(237+keyEl.getBoundingClientRect().width+26+62)))+"px");
       }else{
         head.textContent=tr("点麦克风说话","Click mic to talk");
@@ -830,6 +855,13 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
   }
   return {render,volume:motion.volume,hideMenu,collapse:()=>dismiss(true),dismiss,expand:wake,wake,
     status(name,note,kind){
+      // Retire in-flight single-step failure UI feedback (#819 parity): keep logs/history
+      // intact while smoothly returning an active task pill to thinking without flashing error.
+      if(kind==="failed_step"){
+        if(stage==="working"||stage==="step"){stage="thinking";detail="";}
+        render();
+        return;
+      }
       if(kind==="thinking"||kind==="working"||kind==="step"||kind==="waking"||kind==="listening"){
         clearTimeout(doneTimer);
         done=false;
