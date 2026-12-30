@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from io import BytesIO
+import threading
 from types import SimpleNamespace
 
 import httpx
@@ -288,3 +289,135 @@ def test_raixis_401_refresh_then_outer_retry_keeps_attempt_monotonic(monkeypatch
     assert [row["req_id"] for row in seen] == ["req-401-then-timeout"] * 3
     assert [row["idem"] for row in seen] == ["req-401-then-timeout"] * 3
     assert [row["attempt"] for row in seen] == ["0", "1", "2"]
+
+
+def test_raixis_concurrent_same_request_id_401_refresh_keeps_attempts_unique_and_monotonic(monkeypatch):
+    monkeypatch.delenv("RAIXIS_ACCESS_TOKEN", raising=False)
+    tokens = iter(["tok-stale", "tok-fresh"])
+    monkeypatch.setattr(raixis_auth, "get_access_token", lambda: next(tokens))
+
+    refresh_entered = threading.Event()
+    allow_refresh_finish = threading.Event()
+
+    def _blocking_refresh(*, failed_access_token: str | None = None):
+        refresh_entered.set()
+        assert allow_refresh_finish.wait(timeout=5.0)
+        return SimpleNamespace(access_token="tok-fresh")
+
+    monkeypatch.setattr(raixis_auth, "refresh_saved_session", _blocking_refresh)
+
+    seen: list[dict[str, str]] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("Authorization", "")
+        seen.append(
+            {
+                "turn": request.headers.get("X-SeedDive-Turn", ""),
+                "req_id": request.headers.get("X-SeedDive-Request-Id", ""),
+                "idem": request.headers.get("Idempotency-Key", ""),
+                "attempt": request.headers.get("X-SeedDive-Attempt", ""),
+                "auth": auth,
+            }
+        )
+        if auth == "Bearer tok-stale":
+            return httpx.Response(401, json={"error": "token_expired"})
+        body = (
+            'data: {"type":"response.output_text.delta","delta":"done ok"}\n\n'
+            'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+        ).encode("utf-8")
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    transport = httpx.MockTransport(_handler)
+    orig_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: orig_client(transport=transport))
+
+    provider = RaixisProvider("doubao-seed-2-2-turbo", Config())
+
+    async def _call_once():
+        return [c async for c in provider.responses([{"role": "user", "content": "hi"}], 64)]
+
+    async def _run():
+        with step_request_context("req-concurrent-401", attempt=0):
+            task_a = asyncio.create_task(_call_once())
+        await asyncio.to_thread(refresh_entered.wait, 5.0)
+        assert refresh_entered.is_set()
+        # Call B runs with the exact same request_id while Call A is awaiting 401 refresh.
+        with step_request_context("req-concurrent-401", attempt=0):
+            _ = await _call_once()
+        allow_refresh_finish.set()
+        _ = await task_a
+
+    asyncio.run(_run())
+
+    assert len(seen) == 3
+    assert [row["turn"] for row in seen] == ["0", "0", "0"]
+    assert [row["req_id"] for row in seen] == ["req-concurrent-401"] * 3
+    assert [row["idem"] for row in seen] == ["req-concurrent-401"] * 3
+    assert [row["attempt"] for row in seen] == ["0", "1", "2"]
+
+
+def test_raixis_401_refresh_survives_lru_eviction_without_turn_or_attempt_desync(monkeypatch):
+    monkeypatch.delenv("RAIXIS_ACCESS_TOKEN", raising=False)
+    monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "tok-stale-evict")
+
+    refresh_entered = threading.Event()
+    allow_refresh_finish = threading.Event()
+
+    def _blocking_refresh(*, failed_access_token: str | None = None):
+        refresh_entered.set()
+        assert allow_refresh_finish.wait(timeout=5.0)
+        return SimpleNamespace(access_token="tok-fresh-evict")
+
+    monkeypatch.setattr(raixis_auth, "refresh_saved_session", _blocking_refresh)
+
+    seen_target: list[dict[str, str]] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        req_id = request.headers.get("X-SeedDive-Request-Id", "")
+        auth = request.headers.get("Authorization", "")
+        if req_id == "req-evict-target":
+            seen_target.append(
+                {
+                    "turn": request.headers.get("X-SeedDive-Turn", ""),
+                    "req_id": req_id,
+                    "idem": request.headers.get("Idempotency-Key", ""),
+                    "attempt": request.headers.get("X-SeedDive-Attempt", ""),
+                }
+            )
+            if auth == "Bearer tok-stale-evict":
+                return httpx.Response(401, json={"error": "token_expired"})
+        body = (
+            'data: {"type":"response.output_text.delta","delta":"done ok"}\n\n'
+            'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+        ).encode("utf-8")
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    transport = httpx.MockTransport(_handler)
+    orig_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: orig_client(transport=transport))
+
+    provider = RaixisProvider("doubao-seed-2-2-turbo", Config())
+
+    async def _call_once():
+        return [c async for c in provider.responses([{"role": "user", "content": "hi"}], 64)]
+
+    async def _run():
+        with step_request_context("req-evict-target", attempt=2):
+            task_target = asyncio.create_task(_call_once())
+        await asyncio.to_thread(refresh_entered.wait, 5.0)
+        assert refresh_entered.is_set()
+        # Run >64 intervening distinct requests to evict req-evict-target from the LRU cache.
+        for i in range(70):
+            with step_request_context(f"req-intervening-{i}", attempt=0):
+                _ = await _call_once()
+        allow_refresh_finish.set()
+        _ = await task_target
+
+    asyncio.run(_run())
+
+    assert len(seen_target) == 2
+    assert [row["turn"] for row in seen_target] == ["0", "0"]
+    assert [row["req_id"] for row in seen_target] == ["req-evict-target", "req-evict-target"]
+    assert [row["idem"] for row in seen_target] == ["req-evict-target", "req-evict-target"]
+    assert [row["attempt"] for row in seen_target] == ["2", "3"]
+    assert len(provider._request_state) <= 64

@@ -638,6 +638,15 @@ Promise.resolve().then(async () => {{
   assertEq("taskTokenLimit" in defOpts, false, "default must omit taskTokenLimit");
   assertEq("taskTokenLimitExplicit" in defOpts, false, "default must omit taskTokenLimitExplicit");
 
+  // Corrupted non-numeric saved values ("" / false) must never masquerade as explicit 0.
+  for (const badVal of ["", false, "0", null]) {{
+    const badP = api.prefs(JSON.stringify({{ taskTokenLimit: badVal, taskTokenLimitExplicit: true }}));
+    assertEq(badP.taskTokenLimit, 0, "corrupt limit resets to 0");
+    assertEq(badP.taskTokenLimitExplicit, false, "corrupt limit must not be explicit: " + JSON.stringify(badVal));
+    const badOpts = api.sessionOptions(badP, "task");
+    assertEq("taskTokenLimit" in badOpts, false, "corrupt limit must omit taskTokenLimit");
+  }}
+
   // Finite preset exports numeric limit; explicit Unlimited (0) exports limit=0 + explicit=true.
   const cappedOpts = api.sessionOptions({{ ...defP, taskTokenLimit: 2000000, taskTokenLimitExplicit: true }}, "task");
   assertEq(cappedOpts.taskTokenLimit, 2000000, "finite limit exported");
@@ -669,6 +678,11 @@ Promise.resolve().then(async () => {{
   // Muted-but-open Live session must ALSO keep busy="1" and defer without panel("stop").
   liveRecv({{ payload: {{ stream: "uuid-1", kind: "audio_paused", paused: true, taskActive: false }} }});
   assertEq(localStorage.getItem("task-token-limit-busy"), "1", "muted open live must keep busy=1");
+  // External overwrite of task-token-limit-busy to "0" (e.g. stale main reconcile/cancel race)
+  // while Live is open must be immediately re-asserted to "1" by island().
+  localStorage.setItem("task-token-limit-busy", "0");
+  dispatch("storage", {{ key: "task-token-limit-busy", oldValue: "1", newValue: "0" }});
+  assertEq(localStorage.getItem("task-token-limit-busy"), "1", "external 0 overwrite during active Live must be re-asserted to 1");
   const after5mStr = JSON.stringify({{ ...defP, taskTokenLimit: 5000000, taskTokenLimitExplicit: true }});
   localStorage.setItem("prefs", after5mStr);
   dispatch("storage", {{ key: "prefs", oldValue: afterStr, newValue: after5mStr }});
@@ -680,12 +694,40 @@ Promise.resolve().then(async () => {{
   assertEq(localStorage.getItem("task-token-limit-busy"), "0", "busy must reset to 0 after live crash/rejection");
   assertEq(panelCalls.includes("stop"), false, "deferred flush after Live ends must NEVER call panel('stop')");
 
-  // D) Pending confirmation sets busy="1", and cancel resets it cleanly to "0".
+  // D) Active question card (idleUi answer with question=true) sets busy="1", and external overwrite
+  // to "0" (e.g. main reconcileTaskTokenLimitBusy seeing island_activity=false) is immediately re-asserted to "1".
+  const progressRecv = tauriListeners.get("progress");
+  progressRecv({{ payload: {{ idleUi: true, event: "answer", text: "要继续吗？", question: true, final: true }} }});
+  assertEq(localStorage.getItem("task-token-limit-busy"), "1", "active question card must set busy=1");
+  localStorage.setItem("task-token-limit-busy", "0");
+  dispatch("storage", {{ key: "task-token-limit-busy", oldValue: "1", newValue: "0" }});
+  assertEq(localStorage.getItem("task-token-limit-busy"), "1", "external 0 overwrite during active question card must be re-asserted to 1");
+  tauriListeners.get("answer_escape")({{ payload: null }});
+  assertEq(localStorage.getItem("task-token-limit-busy"), "0", "dismissing question card clears busy to 0");
+
+  // E) Pending confirmation sets busy="1", and cancel resets it cleanly to "0".
   const confirmReq = tauriListeners.get("confirm_request");
   confirmReq({{ payload: {{ confirmId: "cf-1", summary: "删除文件", remainingMs: 30000, expiresAtMs: Date.now() + 30000 }} }});
   assertEq(localStorage.getItem("task-token-limit-busy"), "1", "pending confirm must set busy=1");
   tauriListeners.get("cancel")({{ payload: null }});
   assertEq(localStorage.getItem("task-token-limit-busy"), "0", "cancel must clear busy back to 0");
+
+  // F) pagehide with BOTH active Live and an active CornerAnswer card must leave task-token-limit-busy="0"
+  // (never re-asserting "1" by running present(null) before live.close()).
+  const liveRun2 = liveInvoke();
+  await new Promise((r) => {{
+    let n = 0;
+    const drain = () => (++n < 16 ? Promise.resolve().then(drain) : r());
+    drain();
+  }});
+  const liveRecv2 = tauriListeners.get("live");
+  liveRecv2({{ payload: {{ stream: "uuid-1", kind: "state", on: true }} }});
+  liveRecv2({{ payload: {{ stream: "uuid-1", kind: "transcript", role: "agent", text: "要继续吗？", question: true, final: true }} }});
+  assertEq(localStorage.getItem("task-token-limit-busy"), "1", "live+corner active before pagehide");
+  dispatch("pagehide", {{}});
+  assertEq(localStorage.getItem("task-token-limit-busy"), "0", "pagehide with active live+corner must leave busy=0");
+  resolveLiveReq({{ stopped: true }});
+  await liveRun2;
   if (typeof print === "function") print("JS_OK");
 }}).catch((err) => {{
   const detail = (err && (err.message || String(err))) + "\\n" + (err && err.stack || "");

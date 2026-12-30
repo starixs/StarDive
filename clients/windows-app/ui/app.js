@@ -205,10 +205,9 @@ function prefs(raw) {
     p.taskShortcut=p.voiceShortcut===DEFAULT_TASK_SHORTCUT?"":DEFAULT_TASK_SHORTCUT;
   }
   p.idlePauseMinutes=normalizeIdlePauseMinutes(p.idlePauseMinutes);
-  const rawTaskTokenLimit=Number(saved.taskTokenLimit);
-  const validSavedLimit=saved.taskTokenLimit!==undefined&&saved.taskTokenLimit!==null
-    &&Number.isInteger(rawTaskTokenLimit)&&TASK_TOKEN_LIMIT_OPTIONS.includes(rawTaskTokenLimit);
-  p.taskTokenLimit=validSavedLimit?rawTaskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT;
+  const validSavedLimit=typeof saved.taskTokenLimit==="number"
+    &&Number.isInteger(saved.taskTokenLimit)&&TASK_TOKEN_LIMIT_OPTIONS.includes(saved.taskTokenLimit);
+  p.taskTokenLimit=validSavedLimit?saved.taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT;
   p.taskTokenLimitExplicit=validSavedLimit&&(p.taskTokenLimit>0||saved.taskTokenLimitExplicit===true);
   p.confirmTimeout=Number.isInteger(p.confirmTimeout)?Math.max(1,Math.min(10,p.confirmTimeout)):defaults.confirmTimeout;
   if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
@@ -3379,11 +3378,8 @@ function island(){
     }
   },true);
   addEventListener("beforeunload",()=>{
+    lastTaskTokenLimitBusy="0";
     try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
-  });
-  addEventListener("pagehide",()=>{
-    try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
-    if(corner)present(null);
   });
   const say=(title,note,stage="",question=false)=>{
     if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
@@ -4130,8 +4126,14 @@ function island(){
     if(e.key===prefKey()&&live)live.rescheduleIdlePause?.();
   });
   addEventListener("pagehide",()=>{
-    if(recording){generation++;recording.cancel();}
-    if(live){generation++;live.close();panel("stop");}
+    try{
+      if(recording){generation++;recording.cancel();}
+      if(live){generation++;live.close();panel("stop");}
+      if(corner)present(null);
+    }finally{
+      lastTaskTokenLimitBusy="0";
+      try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
+    }
   });
   function edit(open){
     if(open&&!cornerEnabled)clearChoices();
@@ -4161,7 +4163,7 @@ function island(){
   function syncTaskTokenLimitBusy(){
     const busyNow=isTaskTokenLimitBusy();
     const next=busyNow?"1":"0";
-    if(lastTaskTokenLimitBusy!==next){
+    if(lastTaskTokenLimitBusy!==next||isTaskTokenLimitBusyFlag()!==busyNow){
       lastTaskTokenLimitBusy=next;
       try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,next);}catch{}
     }
@@ -4436,6 +4438,10 @@ function island(){
     }
   });
   addEventListener("storage",e=>{
+    if(e.key===TASK_TOKEN_LIMIT_BUSY_KEY){
+      if(isTaskTokenLimitBusy()&&(e.newValue!=="1"||!isTaskTokenLimitBusyFlag()))syncTaskTokenLimitBusy();
+      return;
+    }
     if(e.key!==prefKey())return;
     const before=prefs(e.oldValue),after=prefs(e.newValue);
     if(before.uiLanguage!==after.uiLanguage){

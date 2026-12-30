@@ -132,6 +132,7 @@ public struct SessionEvents {
     public var liveState: (LiveState) -> Void = { _ in }
     public var stardiveStopped: () -> Void = {}
     public var drainingTaskChanged: (Bool) -> Void = { _ in }
+    public var drainingLiveChanged: (Bool) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
@@ -302,11 +303,16 @@ public final class ClientSession {
     public var hasExplicitDrainingTask: Bool { drainingLiveProvider != nil && drainingExplicit }
 
     private func setDraining(provider: String?, explicit: Bool) {
+        let wasDraining = hasDrainingLive
         let wasExplicit = hasExplicitDrainingTask
         drainingLiveProvider = provider
         drainingExplicit = provider != nil && explicit
         syncStarDiveSampling()
+        let isDraining = hasDrainingLive
         let isExplicit = hasExplicitDrainingTask
+        if isDraining != wasDraining {
+            events.drainingLiveChanged(isDraining)
+        }
         if isExplicit != wasExplicit {
             events.drainingTaskChanged(isExplicit)
         }
