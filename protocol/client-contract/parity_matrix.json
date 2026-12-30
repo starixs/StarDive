@@ -224,18 +224,14 @@
       "rule": "R-SEC-03",
       "summary": "Default-off external control channel with fail-closed per-process peer identity approval on both OSes.",
       "macos": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["src/freefall/server/__init__.py", "app/Sources/FreefallCore/BrainLaunch.swift"],
-        "tests": ["tests/test_control_and_secrets.py"],
-        "reason": "PR #901 made _peer_identity fail-open to os.getpid() when writer lacks get_extra_info, and BrainLaunch.swift allows inheriting FREEFALL_EXTERNAL_CONTROL in non-strict OSS profiles.",
-        "tracking": "phase2-fix-security-896-901"
+        "tests": ["tests/test_control_and_secrets.py", "app/Tests/FreefallCoreTests/BrainLaunchTests.swift"]
       },
       "windows": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["src/freefall/server/__init__.py", "clients/windows-app/src-tauri/src/brain_manager.rs"],
-        "tests": ["tests/test_control_and_secrets.py"],
-        "reason": "PR #896 Hub.control skips per-process approval on Windows because _start_windows_control always passes non-None token, and (None, '') unresolved peers would be wildcard-cached.",
-        "tracking": "phase2-fix-security-896-901"
+        "tests": ["tests/test_control_and_secrets.py"]
       }
     },
     {
@@ -244,18 +240,14 @@
       "rule": "R-SEC-04",
       "summary": "Stdin secret delivery (FREEFALL_SECRETS_STDIN=1), exact-value redaction of in-memory secrets, and persistent Raixis token refresh writeback.",
       "macos": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["app/Sources/FreefallClient/BrainProcess.swift", "src/freefall/secrets_store.py", "src/freefall/redact.py", "src/freefall/raixis_auth.py"],
-        "tests": ["tests/test_control_and_secrets.py"],
-        "reason": "PR #896 broke redact.configured_secrets() for secrets moved out of os.environ, and macOS MemoryCredentialStore in stardive serve does not persist rotated Raixis refresh tokens back to Keychain.",
-        "tracking": "phase2-fix-security-896-901"
+        "tests": ["tests/test_control_and_secrets.py", "app/Tests/FreefallClientTests/BrainProcessTests.swift"]
       },
       "windows": {
-        "status": "pending",
-        "code": ["clients/windows-app/src-tauri/src/brain_manager.rs", "src/freefall/secrets_store.py", "src/freefall/redact.py"],
-        "tests": ["tests/test_control_and_secrets.py"],
-        "reason": "PR #896 broke redact.configured_secrets() for secrets moved out of os.environ on both OSes, and stardive.cmd still passes FREEFALL_OWNER_TOKEN in env.",
-        "tracking": "phase2-fix-security-896-901"
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/brain_manager.rs", "src/freefall/secrets_store.py", "src/freefall/redact.py", "clients/windows/packaging/stardive.cmd", "clients/core/src/owner.rs"],
+        "tests": ["tests/test_control_and_secrets.py", "tests/test_windows_msi_installer.py"]
       }
     },
     {
