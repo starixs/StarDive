@@ -167,9 +167,7 @@ def test_reply_on_an_invalidated_frame_does_not_complete(monkeypatch, edge):
     async def run():
         s = Session(Config(provider="fake", decider="fake", log_sessions=False), ws=AsyncMock())
         try:
-            await s.create(
-                dict(mode="drive", modes=["drive"], capture="screen", capabilities=["draw"])
-            )
+            await s.create(dict(mode="drive", modes=["drive"], capture="screen", capabilities=["draw"]))
             s.ring.push(Frame(b"synthetic", 64, 48, 0))
             s.request = AsyncMock(return_value={"ok": True})
             s.emit = AsyncMock()

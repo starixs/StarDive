@@ -83,7 +83,7 @@ impl StartedBrain {
         Self::start_with_stdin_payload(cmd, addr, wait, Stdio::piped(), Some(payload))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn start_with_stdin(cmd: Command, addr: SocketAddr, wait: Duration, stdin: Stdio) -> Result<Self, String> {
         Self::start_with_stdin_payload(cmd, addr, wait, stdin, None)
     }
