@@ -831,4 +831,51 @@ struct ClientContractClientTests {
         #expect(tieResult == nil, "tie between distinct running apps must fail closed")
         #expect(!fellBackOnTie, "tie at running-app level must never fall through to installed fallback")
     }
+
+    private struct AXFirstCasesFile: Decodable {
+        struct FilterCase: Decodable {
+            let id: String
+            let macos_role: String
+            let windows_role: String
+            let title: String
+            let value: String?
+            let enabled: Bool
+            let dialog: String?
+            let layer: String?
+            let w: Int
+            let h: Int
+            let expect_kept: Bool
+            let expect_value_stripped: Bool
+        }
+        let schema: Int
+        let visible_control_filter_cases: [FilterCase]
+    }
+
+    @Test("Shared ax_first_cases.json matches macOS VisibleControls.label privacy & role filters")
+    func axFirstContractCasesMatchMacOSVisibleControls() throws {
+        let file = try Self.load("ax_first_cases.json", as: AXFirstCasesFile.self)
+        #expect(file.schema == 1)
+        #expect(!file.visible_control_filter_cases.isEmpty)
+        for c in file.visible_control_filter_cases {
+            var raw = AXElementInfo(
+                role: c.macos_role,
+                title: c.title,
+                id: "internal_id",
+                value: c.value,
+                x: 20,
+                y: 40,
+                w: c.w,
+                h: c.h,
+                n: 1,
+                dialog: c.dialog,
+                layer: c.layer
+            )
+            raw.enabled = c.enabled
+            let labeled = VisibleControls.label(raw)
+            #expect((labeled != nil) == c.expect_kept, Comment(rawValue: "\(c.id): expected kept=\(c.expect_kept)"))
+            if let labeled, c.expect_value_stripped {
+                #expect(labeled.value == nil && labeled.id == nil, Comment(rawValue: "\(c.id): value/id must be stripped"))
+            }
+        }
+    }
 }

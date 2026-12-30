@@ -359,4 +359,275 @@ struct DriveAXFirstTests {
                                          mapping: Self.map, isCurrent: { false })
         #expect(!vetoedEl.ok && vetoedEl.error == "stale_target" && ex.cancelled)
     }
+
+    @MainActor
+    @Test("ClientSession visible controls support verified owner Live sessions, enforce Gates 2-4, and consume single-use ui_ tokens")
+    func clientSessionVisibleControlsOwnerLiveAndSafetyGates() async throws {
+        let display = Self.display
+        let endpoint = ScreenEndpoint(
+            id: display.id,
+            rect: CGRect(x: 0, y: 0, width: display.widthPt, height: display.heightPt),
+            scale: 1
+        )
+        func makeGrid(lumaAtCenter: UInt8 = 40) -> FrameLumaGrid {
+            let cols = FrameGate.cols, rows = FrameGate.rows
+            var samples = [UInt8](repeating: 40, count: cols * rows * 3)
+            let idx = (115 * rows / 800) * cols + (140 * cols / 1280)
+            for i in 0..<3 { samples[idx + i] = lumaAtCenter }
+            return FrameLumaGrid(cols: cols, rows: rows, width: 1280, height: 800, samples: samples)
+        }
+        func makeRow(n: Int = 1) -> VisibleControls.Entry {
+            let info = AXElementInfo(role: "AXButton", title: "设置", id: "u1|settings", x: 100, y: 100, w: 80, h: 30, n: n)
+            let snap = ElementSnapshot(role: "AXButton", name: "设置", frame: [100, 100, 80, 30], enabled: true, pid: 42)
+            return ElementEntry(info: info, actionable: true, snapshot: snap, ref: AXNode.application(pid: 42))
+        }
+
+        // 1. Taskless session WITHOUT verified owner proof refuses controls_frame query
+        var unownedCfg = SessionConfig()
+        unownedCfg.captureEnabled = true
+        unownedCfg.inputTap = false
+        let unowned = ClientSession(config: unownedCfg, overlay: nil, poster: RecordingPoster())
+        unowned.inventory = { DisplayTopology([endpoint], main: endpoint.id) }
+        unowned.readVisibleControls = { _, _ in VisibleControls(entries: [makeRow()]) }
+        unowned.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: unowned.clock.now(), width: 1280, height: 800,
+                                          display: display, changedRect: nil, lumaGrid: makeGrid()))
+        var sentEnvelopes: [Envelope] = []
+        unowned.onSendEnvelope = { sentEnvelopes.append($0) }
+        unowned.handle(Envelope(type: EventType.axQuery, ts: 0, data: ["query_id": "q_unowned", "controls_frame": 1]))
+        let deadline1 = ContinuousClock.now + .seconds(1)
+        while sentEnvelopes.isEmpty && ContinuousClock.now < deadline1 { await Task.yield() }
+        let firstEnv = try #require(sentEnvelopes.first)
+        let unownedAns = try firstEnv.payload(AXResult.self)
+        #expect(unownedAns.controls_table == nil && unownedAns.elements.isEmpty)
+
+        // 2. Verified owner StarDive Live session answers controls_frame and enforces MCP task isolation + Gates 3-4
+        var cfg = SessionConfig()
+        cfg.captureEnabled = true
+        cfg.inputTap = false
+        cfg.confirmations = true
+        cfg.ownerToken = "owner-secret-token"
+        let poster = RecordingPoster()
+        let s = ClientSession(config: cfg, overlay: OverlayController(), poster: poster)
+        s.bindOverlay()
+        s.inventory = { DisplayTopology([endpoint], main: endpoint.id) }
+        s.executor.stubReviewRecipient()
+        s.opened()
+        #expect(s.expectedBrainProof != nil)
+        s.brainVerified = true
+        s.startLive(provider: LiveProviders.raixisStarDive)
+        s.handle(Envelope(type: EventType.liveState, ts: 0, data: [
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
+        ]))
+        s.readVisibleControls = { _, _ in VisibleControls(entries: [makeRow()]) }
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "设置")) }
+        s.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: s.clock.now(), width: 1280, height: 800,
+                                    display: display, changedRect: nil, lumaGrid: makeGrid()))
+
+        // 2a. Active model-origin (MCP) task blocks visible controls even on owner session
+        s.handle(Envelope(type: EventType.taskUpdated, ts: 0, data: [
+            "task_id": "mcp_1", "state": "active", "title": "mcp", "origin": "model"
+        ]))
+        var replies: [AXResult] = []
+        s.onSendEnvelope = { env in
+            if env.type == EventType.axResult, let r = try? env.payload(AXResult.self) { replies.append(r) }
+        }
+        s.handle(Envelope(type: EventType.axQuery, ts: 0, data: ["query_id": "q_mcp", "controls_frame": 1]))
+        let dMcp = ContinuousClock.now + .seconds(1)
+        while replies.isEmpty && ContinuousClock.now < dMcp { await Task.yield() }
+        #expect(replies.last?.controls_table == nil)
+
+        // End model task -> back to taskless owner Live session
+        s.handle(Envelope(type: EventType.taskUpdated, ts: 0, data: [
+            "task_id": "mcp_1", "state": "done", "title": "mcp", "origin": "model"
+        ]))
+        replies.removeAll()
+        s.handle(Envelope(type: EventType.axQuery, ts: 0, data: ["query_id": "q_live_1", "controls_frame": 1]))
+        let dLive1 = ContinuousClock.now + .seconds(1)
+        while replies.isEmpty && ContinuousClock.now < dLive1 { await Task.yield() }
+        let tbl1 = try #require(replies.last?.controls_table)
+        #expect(tbl1.hasPrefix("ui_") && replies.last?.elements.count == 1)
+
+        // 2b. Gate 4 high-risk keyword at element center vetoes ui_ dispatch with zero delivery
+        var executedCalls: [(Command, Bool)] = []
+        s.executeVisibleElement = { cmd, _, _, _, axOnly, _ in
+            executedCalls.append((cmd, axOnly))
+            return ExecOutcome(ok: true, via: "ax-press", postedAt: s.clock.now(), observed: ["role": "AXButton"])
+        }
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "设置", help: "确认支付")) }
+        var cmdOut: ExecOutcome?
+        s.events.commandDone = { _, out in cmdOut = out }
+        s.handle(Envelope(type: EventType.commands, ts: 0, data: [
+            "cmds": [[
+                "cmd_id": "c_000000000001",
+                "line": "press #1",
+                "mode": "drive",
+                "frame_seq": 1,
+                "epoch": 1,
+                "element": ["table": .string(tbl1), "n": 1]
+            ]]
+        ]))
+        let dCmd1 = ContinuousClock.now + .seconds(1)
+        while cmdOut == nil && ContinuousClock.now < dCmd1 { await Task.yield() }
+        let riskyOut = try #require(cmdOut)
+        #expect(!riskyOut.ok && riskyOut.error == "local_ax_guard_cancelled" && riskyOut.via == "none")
+        #expect(riskyOut.observed["posted"] == "0" && executedCalls.isEmpty)
+
+        // 2c. Replaying the consumed single-use ui_ token is rejected as stale_target
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "设置")) }
+        cmdOut = nil
+        s.handle(Envelope(type: EventType.commands, ts: 0, data: [
+            "cmds": [[
+                "cmd_id": "c_000000000002",
+                "line": "press #1",
+                "mode": "drive",
+                "frame_seq": 1,
+                "epoch": 1,
+                "element": ["table": .string(tbl1), "n": 1]
+            ]]
+        ]))
+        let dCmd2 = ContinuousClock.now + .seconds(1)
+        while cmdOut == nil && ContinuousClock.now < dCmd2 { await Task.yield() }
+        #expect(cmdOut?.error == "stale_target" && executedCalls.isEmpty)
+
+        // 2d. Gate 3 ROI patch mutation around element center vetoes ui_ dispatch
+        replies.removeAll()
+        s.handle(Envelope(type: EventType.axQuery, ts: 0, data: ["query_id": "q_live_2", "controls_frame": 1]))
+        let dLive2 = ContinuousClock.now + .seconds(1)
+        while replies.isEmpty && ContinuousClock.now < dLive2 { await Task.yield() }
+        let tbl2 = try #require(replies.last?.controls_table)
+        s.recordFrame(CapturedFrame(jpeg: Data(), seq: 2, ts: s.clock.now(), width: 1280, height: 800,
+                                    display: display, changedRect: [100, 100, 80, 30], lumaGrid: makeGrid(lumaAtCenter: 220)))
+        cmdOut = nil
+        s.handle(Envelope(type: EventType.commands, ts: 0, data: [
+            "cmds": [[
+                "cmd_id": "c_000000000003",
+                "line": "press #1",
+                "mode": "drive",
+                "frame_seq": 1,
+                "epoch": 1,
+                "element": ["table": .string(tbl2), "n": 1]
+            ]]
+        ]))
+        let dCmd3 = ContinuousClock.now + .seconds(1)
+        while cmdOut == nil && ContinuousClock.now < dCmd3 { await Task.yield() }
+        #expect(cmdOut?.error == "stale_target" && executedCalls.isEmpty)
+
+        // 2e. Valid ui_ query on latest frame 2 dispatches with axOnly=(cmd.ax_only ?? true) and rejects confirm_token
+        replies.removeAll()
+        s.handle(Envelope(type: EventType.axQuery, ts: 0, data: ["query_id": "q_live_3", "controls_frame": 2]))
+        let dLive3 = ContinuousClock.now + .seconds(1)
+        while replies.isEmpty && ContinuousClock.now < dLive3 { await Task.yield() }
+        let tbl3 = try #require(replies.last?.controls_table)
+
+        cmdOut = nil
+        s.handle(Envelope(type: EventType.commands, ts: 0, data: [
+            "cmds": [[
+                "cmd_id": "c_000000000004",
+                "line": "press #1",
+                "mode": "drive",
+                "frame_seq": 2,
+                "epoch": 2,
+                "ax_only": false,
+                "element": ["table": .string(tbl3), "n": 1]
+            ]]
+        ]))
+        let dCmd4 = ContinuousClock.now + .seconds(1)
+        while cmdOut == nil && ContinuousClock.now < dCmd4 { await Task.yield() }
+        let okOut = try #require(cmdOut)
+        #expect(okOut.ok && okOut.via == "ax-press" && executedCalls.count == 1 && executedCalls[0].1 == false)
+
+        // 2f. Attaching confirm_token to a ui_ element command is always rejected as stale_target
+        replies.removeAll()
+        s.handle(Envelope(type: EventType.axQuery, ts: 0, data: ["query_id": "q_live_4", "controls_frame": 2]))
+        let dLive4 = ContinuousClock.now + .seconds(1)
+        while replies.isEmpty && ContinuousClock.now < dLive4 { await Task.yield() }
+        let tbl4 = try #require(replies.last?.controls_table)
+        cmdOut = nil
+        s.handle(Envelope(type: EventType.commands, ts: 0, data: [
+            "cmds": [[
+                "cmd_id": "c_000000000005",
+                "line": "press #1",
+                "mode": "drive",
+                "frame_seq": 2,
+                "epoch": 2,
+                "confirm_token": "cfm_fake",
+                "element": ["table": .string(tbl4), "n": 1]
+            ]]
+        ]))
+        let dCmd5 = ContinuousClock.now + .seconds(1)
+        while cmdOut == nil && ContinuousClock.now < dCmd5 { await Task.yield() }
+        #expect(cmdOut?.error == "stale_target" && executedCalls.count == 1)
+
+        // 2g. Mismatched frame_seq (token minted on seq 2, command passes frame_seq 1) is rejected as stale_target
+        replies.removeAll()
+        s.handle(Envelope(type: EventType.axQuery, ts: 0, data: ["query_id": "q_live_5", "controls_frame": 2]))
+        let dLive5 = ContinuousClock.now + .seconds(1)
+        while replies.isEmpty && ContinuousClock.now < dLive5 { await Task.yield() }
+        let tbl5 = try #require(replies.last?.controls_table)
+        cmdOut = nil
+        s.handle(Envelope(type: EventType.commands, ts: 0, data: [
+            "cmds": [[
+                "cmd_id": "c_000000000006",
+                "line": "press #1",
+                "mode": "drive",
+                "frame_seq": 1,
+                "epoch": 2,
+                "element": ["table": .string(tbl5), "n": 1]
+            ]]
+        ]))
+        let dCmd6 = ContinuousClock.now + .seconds(1)
+        while cmdOut == nil && ContinuousClock.now < dCmd6 { await Task.yield() }
+        #expect(cmdOut?.error == "stale_target" && executedCalls.count == 1)
+
+        // 2h. `type #1 "hello\n"` on an outbound composer ("发送消息") triggers Gate 4 return-submit veto
+        s.readVisibleControls = { _, _ in
+            let info = AXElementInfo(role: "AXTextArea", title: "发送消息", id: "u2|composer", x: 100, y: 100, w: 200, h: 40, n: 1)
+            let snap = ElementSnapshot(role: "AXTextArea", name: "发送消息", frame: [100, 100, 200, 40], enabled: true, pid: 42)
+            return VisibleControls(entries: [ElementEntry(info: info, actionable: true, snapshot: snap, ref: AXNode.application(pid: 42))])
+        }
+        s.readClickOutcome = { _ in .empty }
+        replies.removeAll()
+        s.handle(Envelope(type: EventType.axQuery, ts: 0, data: ["query_id": "q_live_6", "controls_frame": 2]))
+        let dLive6 = ContinuousClock.now + .seconds(1)
+        while replies.isEmpty && ContinuousClock.now < dLive6 { await Task.yield() }
+        let tbl6 = try #require(replies.last?.controls_table)
+        cmdOut = nil
+        s.handle(Envelope(type: EventType.commands, ts: 0, data: [
+            "cmds": [[
+                "cmd_id": "c_000000000007",
+                "line": "type #1 \"hello\\n\"",
+                "mode": "drive",
+                "frame_seq": 2,
+                "epoch": 2,
+                "ax_only": false,
+                "element": ["table": .string(tbl6), "n": 1]
+            ]]
+        ]))
+        let dCmd7 = ContinuousClock.now + .seconds(1)
+        while cmdOut == nil && ContinuousClock.now < dCmd7 { await Task.yield() }
+        #expect(cmdOut?.error == "local_ax_guard_cancelled" && cmdOut?.observed["posted"] == "0" && executedCalls.count == 1)
+
+        // 2i. Own non-floating StarDive window (`clickReceivingWindowOwnerPID == ownPID`) vetoes with off_target_window
+        s.readVisibleControls = { _, _ in VisibleControls(entries: [makeRow()]) }
+        s.executor.clickReceivingWindowOwnerPID = { _ in s.executor.ownPID }
+        replies.removeAll()
+        s.handle(Envelope(type: EventType.axQuery, ts: 0, data: ["query_id": "q_live_7", "controls_frame": 2]))
+        let dLive7 = ContinuousClock.now + .seconds(1)
+        while replies.isEmpty && ContinuousClock.now < dLive7 { await Task.yield() }
+        let tbl7 = try #require(replies.last?.controls_table)
+        cmdOut = nil
+        s.handle(Envelope(type: EventType.commands, ts: 0, data: [
+            "cmds": [[
+                "cmd_id": "c_000000000008",
+                "line": "press #1",
+                "mode": "drive",
+                "frame_seq": 2,
+                "epoch": 2,
+                "element": ["table": .string(tbl7), "n": 1]
+            ]]
+        ]))
+        let dCmd8 = ContinuousClock.now + .seconds(1)
+        while cmdOut == nil && ContinuousClock.now < dCmd8 { await Task.yield() }
+        #expect(cmdOut?.error == "off_target_window" && cmdOut?.observed["posted"] == "0" && executedCalls.count == 1)
+    }
 }

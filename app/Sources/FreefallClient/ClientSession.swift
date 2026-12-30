@@ -777,6 +777,7 @@ public final class ClientSession {
         lastFocus = nil
         lastFocusAfter = nil
         sharedFocusPID = nil
+        clearControlToken()
         reports.discardRead()
         invalidThrough = history.latest?.seq
         generationLock.withLock {
@@ -1188,15 +1189,19 @@ public final class ClientSession {
 
     // MARK: - Outgoing
 
+    var onSendEnvelope: ((Envelope) -> Void)?
+
     func send<T: Encodable>(_ type: String, _ payload: T, id: String = Envelope.newID(), onSent: (() -> Void)? = nil) {
         guard mayTalk, let data = try? JSONValue.from(payload) else { return }
-        connection.send(Envelope(type: type, id: id, session: sessionID, ts: clock.now(), data: data), onSent: onSent)
+        let envelope = Envelope(type: type, id: id, session: sessionID, ts: clock.now(), data: data)
+        onSendEnvelope?(envelope)
+        connection.send(envelope, onSent: onSent)
     }
 
     private func retireElementTables() {
         directoryOptions.removeAll()
         visibleControls = nil
-        controlToken = nil
+        clearControlToken()
         tableEpoch = UUID()
         tables.removeAll()
     }
@@ -1598,6 +1603,31 @@ public final class ClientSession {
 
     private var visibleControls: VisibleControls?
     private var controlToken: String?
+    private var controlFrameSeq: UInt32?
+    private var controlSurface: UUID?
+    var readVisibleControls: ((Mapping, VisibleControls?) -> VisibleControls?)?
+    var executeVisibleElement: ((Command, AXNode, ElementSnapshot, Mapping, Bool, @escaping () -> Bool) -> ExecOutcome)?
+
+    private func clearControlToken() {
+        controlToken = nil
+        controlFrameSeq = nil
+        controlSurface = nil
+    }
+
+    private var isVerifiedOwnerSession: Bool {
+        brainVerified && expectedBrainProof != nil && config.ownerToken?.isEmpty == false
+    }
+
+    private var allowsVisibleControls: Bool {
+        guard supportsScreenDirectory, !stopped, !screensAsleep, !seedActions,
+              !takeoverPending, framesHeld == nil else {
+            return false
+        }
+        if activeTaskID != nil {
+            return userDirectoryTask
+        }
+        return isVerifiedOwnerSession
+    }
 
     private func queryControls(_ q: AXQuery, seq: UInt32) {
         func reply(_ rows: VisibleControls? = nil) {
@@ -1606,26 +1636,38 @@ public final class ClientSession {
             answer.controls_table = rows?.token
             send(EventType.axResult, answer)
         }
-        controlToken = nil
-        guard supportsScreenDirectory,
-              userDirectoryTask, !stopped, !seedActions, !takeoverPending,
-              q.app == nil, q.directory_frame == nil, let task = activeTaskID,
-              let mapping = frames[seq], mapping == latest, framesHeld == nil,
+        clearControlToken()
+        guard allowsVisibleControls,
+              q.app == nil, q.directory_frame == nil,
+              let mapping = frames[seq], mapping == latest,
               invalidThrough.map({ seq > $0 }) ?? true else { reply(); return }
+        let task = activeTaskID
         let ticket = generation, surface = surfaceEpoch
         let previous = visibleControls
+        let customReader = readVisibleControls
         axWork.async { [weak self] in
-            let app = AXSearch.app(target: nil, bound: nil)
-            guard self?.executor.acceptsSharedDisplayKey(app?.processIdentifier) ?? true else {
-                DispatchQueue.main.async { reply() }
-                return
+            let result: VisibleControls?
+            if let customReader {
+                result = customReader(mapping, previous)
+            } else {
+                let boundPID = self?.executor.mode == .background
+                    ? self?.executor.targetPID(at: nil, waitForLaunch: false)
+                    : nil
+                let boundIdentity = boundPID.flatMap { self?.executor.processIdentity($0) }
+                let app = AXSearch.app(target: boundPID.map(String.init), bound: boundIdentity)
+                guard self?.executor.acceptsSharedDisplayKey(app?.processIdentifier) ?? true else {
+                    DispatchQueue.main.async { reply() }
+                    return
+                }
+                result = VisibleControls.read(app, mapping: mapping, previous: previous)
             }
-            let result = VisibleControls.read(app, mapping: mapping, previous: previous)
             DispatchQueue.main.async {
                 guard let self, self.activeTaskID == task, self.generation == ticket, self.surfaceEpoch == surface,
-                      self.latest == mapping, !self.stopped, self.framesHeld == nil else { reply(); return }
+                      self.latest == mapping, self.allowsVisibleControls else { reply(); return }
                 self.visibleControls = result
                 self.controlToken = result?.token
+                self.controlFrameSeq = result != nil ? seq : nil
+                self.controlSurface = result != nil ? surface : nil
                 reply(result)
             }
         }
@@ -1796,7 +1838,7 @@ public final class ClientSession {
     var activeTaskID: String? {
         didSet {
             guard activeTaskID != oldValue else { return }
-            controlToken = nil
+            clearControlToken()
             let opens = activeTaskID == nil ? nil : Executor.TaskOpens()
             work.async { [executor] in executor.taskOpens = opens }
         }
@@ -2100,6 +2142,7 @@ public final class ClientSession {
                         directoryHint = nil
                     }
                     userDirectoryTask = t.startedByUser
+                    if !userDirectoryTask { clearControlToken() }
                     activeTaskID = t.task_id
                 } else if activeTaskID == t.task_id {
                     activeTaskID = nil
@@ -2840,6 +2883,12 @@ public final class ClientSession {
         guard inFlight == nil, !queue.isEmpty, !muteModifierHoldActive, !stopped, !hasPendingTakeoverStop, !screensAsleep else { return }
         let cmd = queue.removeFirst()
         inFlight = cmd
+        let claimedVisibleControl: (token: String?, seq: UInt32?, surface: UUID?)? = {
+            guard cmd.element?.table.hasPrefix("ui_") == true else { return nil }
+            let snap = (controlToken, controlFrameSeq, controlSurface)
+            clearControlToken()
+            return snap
+        }()
         overlay?.model.cancelPreview(commandID: cmd.cmd_id)
         busy = true
         events.commandBegan(cmd)
@@ -2993,8 +3042,11 @@ public final class ClientSession {
             capturer?.endStarDiveVerification()
         }
         if command.element != nil {
-            runElement(cmd, command, backend: backend, ticket: ticket)
+            runElement(cmd, command, backend: backend, ticket: ticket, claimedControl: claimedVisibleControl)
             return
+        }
+        if command.isMutating {
+            clearControlToken()
         }
         if case .copyRegion = command {
             // No screen point to act on, so no stale check: the picture is the
@@ -3626,7 +3678,8 @@ public final class ClientSession {
     /// never `localNote`.
     /// `press #N` and friends: resolve N in the table the brain named, then
     /// re-read and act on the executor's queue (never on the main thread).
-    func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
+    func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID,
+                    claimedControl: (token: String?, seq: UInt32?, surface: UUID?)? = nil) {
         let frameCapturedTs = cmd.frame_seq.flatMap { history.effectiveTs(for: $0) }
         let checkElementGate: () -> String? = { [weak self] in
             guard let self else { return "stale_context" }
@@ -3635,23 +3688,165 @@ public final class ClientSession {
             ).errorCode
         }
         if let ref = cmd.element, ref.table.hasPrefix("ui_") {
-            defer { controlToken = nil }
-            guard ref.n == command.element, controlToken == ref.table, userDirectoryTask, activeTaskID != nil,
-                  let rows = visibleControls, rows.token == ref.table, !takeoverPending, !seedActions,
-                  let row = rows.entries.first(where: { $0.info.n == ref.n }),
-                  let mapping = latest, framesHeld == nil, !stopped else {
+            let claimed = claimedControl ?? (controlToken, controlFrameSeq, controlSurface)
+            defer { clearControlToken() }
+            if cmd.confirm_token != nil {
+                pendingConfirmApproval = nil
+                finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
+            if command.isMutating {
+                pendingConfirmApproval = nil
+            }
+            let directReview = needsDirectReview(cmd)
+            guard ref.n == command.element, claimed.token == ref.table,
+                  let sourceSeq = claimed.seq, claimed.surface == surfaceEpoch,
+                  cmd.frame_seq == nil || cmd.frame_seq == sourceSeq,
+                  allowsVisibleControls, activeTaskID != nil || directReview,
+                  cmd.after_click == nil, cmd.open_folder == nil,
+                  cmd.mode == nil || cmd.mode == backend.mode.rawValue,
+                  let rows = visibleControls, rows.token == ref.table,
+                  let row = rows.entries.first(where: { $0.info.n == ref.n }),
+                  let mapping = frames[sourceSeq], mapping == latest,
+                  invalidThrough.map({ sourceSeq > $0 }) ?? true else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+            guard let snapCenter = row.snapshot.center else {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
+            let globalPoint = CGPoint(x: snapCenter.x, y: snapCenter.y)
+            guard let shotPt = mapping.toShot(snapCenter.x, snapCenter.y) else {
+                finish(cmd, ExecOutcome(ok: false, error: "off_target_window", via: "none"))
+                return
+            }
+            let centerFrame = (shotPt.x, shotPt.y)
+            let syntheticClick = Command.click(x: centerFrame.0, y: centerFrame.1, button: .left, count: 1)
+            if command.isMutating {
+                if history.isStale(seq: sourceSeq, now: clock.now(), point: centerFrame) {
+                    finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                    return
+                }
+                if directReview, !Self.liveTargetsUnchanged(syntheticClick, since: sourceSeq, mapping: mapping,
+                                                            history: history, afterMove: false) {
+                    finalReviewGate.recordVeto(.gate3SurfaceMutation)
+                    finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                    return
+                }
+            }
+            let isElementReturnSubmit: Bool = {
+                if case .typeElement(_, let text) = command {
+                    return text.contains("\n") || text.contains("\r")
+                }
+                return false
+            }()
+            let reviewAct = directReview && config.confirmations && command.isMutating
+            let rowRiskSnapshot = AXTargetSnapshot(
+                role: row.info.role,
+                title: row.info.title ?? "",
+                label: row.info.label ?? "",
+                help: row.info.help ?? ""
+            )
+            let focusPID = sharedFocusPID
+            let focusReadAt = lastFocusReadAt
+            let knownHighRiskDialog: Bool = {
+                guard reviewAct, let f = lastFocus,
+                      lastFocusAfter == reports.command, let focusReadAt,
+                      clock.now() - focusReadAt <= Self.focusHintLifetime else { return false }
+                let snap = AXTargetSnapshot(role: f.role, title: f.title, dialog: f.context)
+                return LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: isElementReturnSubmit) != nil
+            }()
+            let axOnly = cmd.ax_only ?? true
+            let customExec = executeVisibleElement
             let surface = surfaceEpoch
             work.async { [weak self] in
                 guard let self, self.generation == ticket, !self.hasPendingTakeoverStop else { return }
                 let outcome: ExecOutcome
                 if let err = checkElementGate() {
                     outcome = ExecOutcome(ok: false, error: err, via: "none")
+                } else if backend.mode == .background,
+                          let boundTargetPID = backend.targetPID(at: nil, waitForLaunch: false),
+                          boundTargetPID != row.snapshot.pid {
+                    self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                    outcome = ExecOutcome(ok: false, error: "stale_target", via: "none", observed: ["posted": "0"])
+                } else if (backend.sharedDisplay != nil || backend.requireSharedDisplay)
+                            && !backend.acceptsSharedDisplayPoint(globalPoint) {
+                    outcome = ExecOutcome(ok: false, error: "off_target_window", via: "none", observed: ["posted": "0"])
+                } else if backend.mode == .drive
+                            && (backend.hitsOwnFloatingWindow(globalPoint)
+                                || backend.clickReceivingWindowOwnerPID(globalPoint) == backend.ownPID) {
+                    self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                    outcome = ExecOutcome(ok: false, error: "off_target_window", via: "none", observed: ["posted": "0"])
+                } else if directReview, command.isMutating,
+                          !Self.liveTargetsUnchanged(syntheticClick, since: sourceSeq, mapping: mapping,
+                                                     history: self.history, afterMove: false) {
+                    self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
+                    outcome = ExecOutcome(ok: false, error: "stale_target", via: "none", observed: ["posted": "0"])
                 } else {
-                    outcome = backend.executeElement(command, node: row.ref, expected: row.snapshot, mapping: mapping,
-                        axOnly: true, visibleOnly: true, isCurrent: { self.generation == ticket && !self.hasPendingTakeoverStop && self.surfaceEpoch == surface && checkElementGate() == nil })
+                    var gate4Veto: ExecOutcome?
+                    if reviewAct {
+                        if LocalAXGuard.matchRiskKeyword(in: rowRiskSnapshot, forReturnSubmit: isElementReturnSubmit) != nil {
+                            self.finalReviewGate.recordVeto(.gate4HighRiskSemantic)
+                            gate4Veto = ExecOutcome(ok: false, error: "local_ax_guard_cancelled", via: "none", observed: ["posted": "0"])
+                        } else {
+                            let axOut: AXReadOutcome = backend.mode == .background
+                                ? self.readAppClickOutcome(row.snapshot.pid, globalPoint)
+                                : self.readClickOutcome(globalPoint)
+                            let recipient = backend.clickProcess(at: globalPoint)
+                            let failClosed = LocalAXGuard.shouldFailClosedOnAXFailure(
+                                sensitiveIntent: cmd.sensitive_intent == true,
+                                hasHighRiskDialog: knownHighRiskDialog && (focusPID == nil || recipient?.pid == focusPID)
+                                    && focusReadAt.map { self.clock.now() - $0 <= Self.focusHintLifetime } == true
+                            )
+                            if axOut.isFailure && failClosed {
+                                self.finalReviewGate.recordVeto(.gate4HighRiskSemantic)
+                                let code = axOut == .timedOut ? "local_ax_guard_timeout" : "local_ax_guard_cancelled"
+                                gate4Veto = ExecOutcome(ok: false, error: code, via: "none", observed: ["posted": "0"])
+                            } else if let snap = axOut.snapshot,
+                                      LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: isElementReturnSubmit) != nil {
+                                self.finalReviewGate.recordVeto(.gate4HighRiskSemantic)
+                                gate4Veto = ExecOutcome(ok: false, error: "local_ax_guard_cancelled", via: "none", observed: ["posted": "0"])
+                            } else if failClosed && LocalAXGuard.isGenericOrEmpty(axOut.snapshot, forReturnSubmit: isElementReturnSubmit) {
+                                self.finalReviewGate.recordVeto(.gate4HighRiskSemantic)
+                                gate4Veto = ExecOutcome(ok: false, error: "local_ax_guard_cancelled", via: "none", observed: ["posted": "0"])
+                            }
+                        }
+                    }
+                    if let veto = gate4Veto {
+                        outcome = veto
+                    } else if let err = checkElementGate() {
+                        outcome = ExecOutcome(ok: false, error: err, via: "none")
+                    } else if self.surfaceEpoch != surface
+                                || (directReview && !self.displayStillShared(mapping.display)) {
+                        self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                        outcome = ExecOutcome(ok: false, error: "stale_target", via: "none")
+                    } else {
+                        let postedBefore = backend.postedCount
+                        let isCurrent = { [weak self] in
+                            guard let self else { return false }
+                            if self.generation != ticket
+                                || self.hasPendingTakeoverStop
+                                || self.surfaceEpoch != surface
+                                || checkElementGate() != nil {
+                                return false
+                            }
+                            if directReview, command.isMutating, backend.postedCount == postedBefore,
+                               !Self.liveTargetsUnchanged(syntheticClick, since: sourceSeq, mapping: mapping,
+                                                          history: self.history, afterMove: false) {
+                                self.finalReviewGate.recordVeto(.gate3SurfaceMutation)
+                                return false
+                            }
+                            return true
+                        }
+                        if let customExec {
+                            outcome = customExec(command, row.ref, row.snapshot, mapping, axOnly, isCurrent)
+                        } else {
+                            outcome = backend.executeElement(command, node: row.ref, expected: row.snapshot, mapping: mapping,
+                                                             axOnly: axOnly, visibleOnly: true, isCurrent: isCurrent)
+                        }
+                    }
                 }
                 DispatchQueue.main.async {
                     guard self.generation == ticket, !self.hasPendingTakeoverStop else { return }
