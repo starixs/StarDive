@@ -159,7 +159,7 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
     match (chars.next(), chars.next()) {
         (Some(c), None) if c.is_ascii_alphanumeric() => Ok(Vk::Code(c.to_ascii_uppercase() as u16)),
         (Some(c), None) => Ok(Vk::NeedsLayout(c)),
-        _ => Err(format!("unsupported Windows key: {key}")),
+        _ => Err(format!("bad_command: unsupported Windows key: {key}")),
     }
 }
 
@@ -757,8 +757,20 @@ mod tests {
         assert_eq!(virtual_key("f13").unwrap(), Vk::Code(0x7C));
         assert_eq!(virtual_key("F24").unwrap(), Vk::Code(0x87));
         assert_eq!(virtual_key(";").unwrap(), Vk::NeedsLayout(';'));
-        assert!(virtual_key("f25").is_err());
-        assert!(virtual_key("hyper").is_err());
+        assert!(
+            virtual_key("f25")
+                .unwrap_err()
+                .starts_with("bad_command: unsupported Windows key:")
+        );
+        assert!(
+            virtual_key("hyper")
+                .unwrap_err()
+                .starts_with("bad_command: unsupported Windows key:")
+        );
+        assert_eq!(
+            virtual_key("fn").unwrap_err(),
+            "bad_command: unsupported Windows key: fn"
+        );
         assert!(is_extended("left") && !is_extended("a"));
         assert_eq!(virtual_key("ArrowLeft").unwrap(), Vk::Code(0x25));
         assert_eq!(virtual_key("arrow_up").unwrap(), Vk::Code(0x26));

@@ -372,6 +372,9 @@
     "紧急停止": "Emergency Stop",
     "暂停与紧急停止": "Pause & Emergency Stop",
     "在普通桌面连按两次 Esc，或在托盘菜单中选择「停止任务」。安全桌面无法操作小岛和托盘。": "Press Esc twice on the normal desktop, or pick Stop Task in the tray menu.",
+    "外部工具接入（MCP）": "External Tools (MCP)",
+    "允许本机外部 AI 工具接入": "Allow local external AI tools",
+    "默认关闭。开启后，本机运行的 Claude Code、Cursor、Codex 等工具可通过 MCP 连接当前桌面；外部进程首次调用时仍需在小岛对话确认。": "Off by default. Lets local tools such as Claude Code, Cursor, or Codex connect via MCP; each external process still asks for dialogue approval on first access.",
 
     // About & Feedback
     "用语音或文字，和模型一起操作桌面。": "Work on your desktop with voice and text.",

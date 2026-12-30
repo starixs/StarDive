@@ -1,5 +1,7 @@
 # StarDive 桌面设计规范
 
+> **双端契约与双向对齐**：涉及脑与客户端协议、交互、安全门禁或 macOS/Windows 行为边界，先读 [脑与客户端统一契约规范](client-contract.md) 与 [双向能力矩阵](../../protocol/client-contract/parity_matrix.json)，改动后运行 [契约夹具文档](../../protocol/client-contract/README.md) 中的三端契约测试。
+
 版本 0.7.0　｜　适用范围为桌面客户端、应用图标、安装入口、诊断界面与项目预览。功能基线为 [87be626](https://github.com/starixs/StarDive/tree/87be6269ad294a7c56573858537beeb07c0d9c2d)。
 
 ## 用户正在做什么

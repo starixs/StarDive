@@ -1,3 +1,4 @@
+// @contract: docs/design/client-contract.md (§3.1-§3.2 R-CMD) & protocol/client-contract/keys_cases.json — keep macOS/Windows symmetric
 import Foundation
 
 /// Line-command grammar, mirror of `freefall/commands.py`.
