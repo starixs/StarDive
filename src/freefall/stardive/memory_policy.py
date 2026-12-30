@@ -177,6 +177,7 @@ def upgrade_context_to_managed_disk(
         or context._live_notes
         or context._window_turns
         or context._compacted_summary
+        or getattr(context, "_dialogue_history", None)
         or extra_vfs_files
     )
     if not has_ram_state:
@@ -269,6 +270,8 @@ def upgrade_context_to_managed_disk(
                 generation=gen,
             )
         context._queue_checkpoint(generation=gen)
+        if hasattr(context, "_queue_dialogue") and getattr(context, "_dialogue_history", None):
+            context._queue_dialogue(generation=gen)
 
     if shutdown_pending:
         context.writes.put_nowait(None)

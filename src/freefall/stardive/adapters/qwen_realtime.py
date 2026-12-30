@@ -58,6 +58,7 @@ class _WsTurn:
     compactions: int = 0
     urgent_keys: frozenset[str] = frozenset()
     live_context_key: str | None = None
+    dialogue_key: str | None = None
     is_voice_source: bool = False
     audio_item_id: str = ""
     preserve_audio_order: bool = False
@@ -1376,6 +1377,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
         sent_snapshot_key = ""
         sent_live_key: str | None = None
+        sent_dialogue_key: str | None = None
         urgent_keys: frozenset[str] = frozenset()
         preamble_parts: list[str] = []
         if window_enabled:
@@ -1458,6 +1460,14 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     "[Current preferences and app notes replace earlier ones.]\n" + (extra or "(none)")
                 )
 
+        if hasattr(context, "recent_dialogue_block"):
+            dialogue_block = context.recent_dialogue_block()
+            dkey = hashlib.sha256(dialogue_block.encode()).hexdigest() if dialogue_block else ""
+            last_dkey = next((t.dialogue_key for t in reversed(self._ws_turn_items) if t.dialogue_key is not None), "")
+            if dkey and dkey != last_dkey:
+                sent_dialogue_key = dkey
+                preamble_parts.append(dialogue_block)
+
         if (
             reopened
             and (steering or preserve_paused_goal)
@@ -1479,6 +1489,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             "deleting": deleting,
             "sent_snapshot_key": sent_snapshot_key,
             "sent_live_key": sent_live_key,
+            "sent_dialogue_key": sent_dialogue_key,
             "urgent_keys": urgent_keys,
             "hydrated_recover": hydrated_recover,
             "steering": steering,
@@ -1517,6 +1528,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         deleting: set[str] = prep["deleting"]  # type: ignore[assignment]
         sent_snapshot_key: str = prep["sent_snapshot_key"]  # type: ignore[assignment]
         sent_live_key: str | None = prep["sent_live_key"]  # type: ignore[assignment]
+        sent_dialogue_key: str | None = prep.get("sent_dialogue_key")  # type: ignore[assignment]
         urgent_keys: frozenset[str] = prep["urgent_keys"]  # type: ignore[assignment]
         hydrated_recover: bool = bool(prep["hydrated_recover"])
         steering: bool = bool(prep["steering"])
@@ -1541,6 +1553,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         idle_aborted = False
         recoverable_drop = False
         remaining = self.timeout_s
+        max_stream_budget = self.timeout_s * 3.0
+        stream_elapsed = 0.0
 
         def _record_item(raw_id: object, *, output: bool = False) -> None:
             if not raw_id:
@@ -1563,7 +1577,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     on_speech_stopped()
 
         async def _recv_cancellable() -> str | bytes | None:
-            nonlocal remaining, idle_aborted
+            nonlocal remaining, idle_aborted, stream_elapsed
             if cancel_event is not None and cancel_event.is_set():
                 tel.cancelled = True
                 return None
@@ -1598,7 +1612,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if not done:
                     raise TimeoutError
                 if speech_stopped or response_started:
-                    remaining -= time.monotonic() - started
+                    dt = time.monotonic() - started
+                    remaining -= dt
+                    stream_elapsed += dt
                 if cancel_task is not None and (
                     cancel_task in done or (cancel_event is not None and cancel_event.is_set())
                 ):
@@ -1687,6 +1703,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                                 self._goal_context = weakref.ref(context)
                                 self._goal_step = context.step_count
                         acc.append(delta)
+                        # Refresh idle read budget while deltas are actively flowing so long summaries never cut off early.
+                        remaining = min(self.timeout_s, max(0.0, max_stream_budget - stream_elapsed))
                         if on_delta is not None:
                             pending_cb = on_delta(delta)
                             if pending_cb is not None:
@@ -1745,6 +1763,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                             compactions=context.compactions,
                             urgent_keys=urgent_keys,
                             live_context_key=sent_live_key,
+                            dialogue_key=sent_dialogue_key,
                             is_voice_source=is_primary_voice,
                             audio_item_id=audio_item if is_primary_voice else "",
                         )
@@ -2135,6 +2154,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 header = "[Current preferences and app notes replace earlier ones.]"
                 user_text = "\n".join(filter(None, (base, header, extra or "(none)")))
 
+        sent_dialogue_key: str | None = None
+        if hasattr(context, "recent_dialogue_block"):
+            dialogue_block = context.recent_dialogue_block()
+            dkey = hashlib.sha256(dialogue_block.encode()).hexdigest() if dialogue_block else ""
+            last_dkey = next((t.dialogue_key for t in reversed(self._ws_turn_items) if t.dialogue_key is not None), "")
+            if dkey and dkey != last_dkey:
+                sent_dialogue_key = dkey
+                base = user_text or ("" if has_audio else context.latest_turn_text())
+                user_text = "\n".join(filter(None, (dialogue_block, base)))
+
         if recalled_frame is not None:
             recall_anchor = (
                 f"[Recalled history frame step={recalled_frame.seq}] "
@@ -2328,6 +2357,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         audio_item = ""
         # Time spent executing a yielded action is outside the model read budget.
         remaining = self.timeout_s - (time.monotonic() - t0)
+        max_stream_budget = self.timeout_s * 3.0
+        stream_elapsed = max(0.0, time.monotonic() - t0)
 
         def _record_item(raw_id: object) -> None:
             if not raw_id:
@@ -2353,7 +2384,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 started = time.monotonic()
                 async with asyncio.timeout(remaining):
                     raw = await ws.recv()
-                remaining -= time.monotonic() - started
+                dt = time.monotonic() - started
+                remaining -= dt
+                stream_elapsed += dt
             except TimeoutError:
                 tel.error = "realtime_timeout"
                 break
@@ -2417,6 +2450,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                             self._goal_context = weakref.ref(context)
                             self._goal_step = context.step_count
                     acc.append(delta)
+                    remaining = min(self.timeout_s, max(0.0, max_stream_budget - stream_elapsed))
                     yield delta
             elif et == "response.done":
                 resp = ev.get("response") or {}
@@ -2472,6 +2506,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         compactions=context.compactions,
                         urgent_keys=urgent_keys,
                         live_context_key=sent_live_key,
+                        dialogue_key=sent_dialogue_key,
                         is_voice_source=is_primary_voice,
                         audio_item_id=audio_item if is_primary_voice else "",
                     )
