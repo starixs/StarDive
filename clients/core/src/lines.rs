@@ -361,7 +361,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
         },
         "drag" => {
             let mut vals = Vec::new();
-            while let Some(t) = toks.next() {
+            for t in toks.by_ref() {
                 vals.push(int(Some(t))?);
             }
             if vals.len() < 4 || vals.len() % 2 != 0 || vals.len() > 80 {
@@ -376,7 +376,13 @@ pub fn parse(line: &str) -> Result<Line, String> {
             } else {
                 Vec::new()
             };
-            Line::Drag { x1, y1, x2, y2, waypoints }
+            Line::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                waypoints,
+            }
         }
         "scroll" => Line::Scroll {
             x: int(toks.next())?,
