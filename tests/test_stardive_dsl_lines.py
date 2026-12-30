@@ -121,7 +121,9 @@ def test_hold_key_release_key_dsl_and_wire_translation():
 
     # Valid modifier keys canonicalize cleanly across aliases.
     assert parse_dsl_line("hold_key ctrl") == ActionCommand("hold_key", {"key": "control"}, raw="hold_key ctrl")
-    assert parse_dsl_line("release_key ctrl") == ActionCommand("release_key", {"key": "control"}, raw="release_key ctrl")
+    assert parse_dsl_line("release_key ctrl") == ActionCommand(
+        "release_key", {"key": "control"}, raw="release_key ctrl"
+    )
     assert parse_dsl_line("hold shift") == ActionCommand("hold_key", {"key": "shift"}, raw="hold shift")
     assert parse_dsl_line("release alt") == ActionCommand("release_key", {"key": "option"}, raw="release alt")
     assert parse_dsl_line("按住 cmd") == ActionCommand("hold_key", {"key": "cmd"}, raw="按住 cmd")

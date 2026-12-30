@@ -424,7 +424,7 @@ def test_return_in_a_note_runs_when_the_client_names_notes(monkeypatch):
     ran, asked = run(
         monkeypatch,
         [NOTE],
-        ['click 20 78\n', 'type "milk"\npress return\ntype "eggs"\ndone "listed"\n'],
+        ["click 20 78\n", 'type "milk"\npress return\ntype "eggs"\ndone "listed"\n'],
         task="List milk and eggs",
         decider="fake",
         risk=0.1,
@@ -582,7 +582,7 @@ def test_a_scroll_over_the_note_itself_keeps_the_exemption(monkeypatch):
     ran, asked = run(
         monkeypatch,
         [NOTE],
-        ['click 20 78\n', 'scroll 20 78 0 3\ntype "milk"\npress return\ndone "x"\n'],
+        ["click 20 78\n", 'scroll 20 78 0 3\ntype "milk"\npress return\ndone "x"\n'],
         task="List milk",
         decider="fake",
         risk=0.1,
