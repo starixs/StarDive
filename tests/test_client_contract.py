@@ -279,6 +279,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "open_resolution.json",
         "plan_cases.json",
         "ax_guard_cases.json",
+        "ax_first_cases.json",
         "client_state_cases.json",
         "platform_forks_allowlist.json",
         "pending_python.json",
@@ -1678,3 +1679,50 @@ def test_cap_vision_01_aligned_cruise_contract_and_tile_grid_fixture():
     doc = (ROOT / "docs/design/client-contract.md").read_text(encoding="utf-8")
     for token in ("R-TIME-11", "CAP-VISION-01", "tile_grid_parity.json", "passthrough_jpeg"):
         assert token in doc, f"docs/design/client-contract.md missing {token}"
+
+
+def test_ax_first_contract_cases_and_capability_routing():
+    from types import SimpleNamespace
+    from freefall.server.controls import ROLES, match_unique_control, read_controls
+    from freefall.server.dispatch import _drive_text_verified
+
+    fixture = json.loads((CONTRACT_DIR / "ax_first_cases.json").read_text(encoding="utf-8"))
+    assert fixture["schema"] == 1
+
+    # 1. Both macOS AX* and Windows UIA visible-control roles are unified in shared brain controls.ROLES.
+    for case in fixture["visible_control_filter_cases"]:
+        cid = case["id"]
+        if case["expect_kept"]:
+            assert case["macos_role"] in ROLES, f"{cid}: missing macOS role {case['macos_role']}"
+            assert case["windows_role"] in ROLES, f"{cid}: missing Windows role {case['windows_role']}"
+        else:
+            if case["macos_role"] == "AXSecureTextField" or case["windows_role"] == "password":
+                assert case["macos_role"] not in ROLES and case["windows_role"] not in ROLES, cid
+
+    # 2. Shared utterance matching cases validate cross-platform role/state/sensitivity rules.
+    frame = SimpleNamespace(seq=1, width=1280, height=800)
+    for case in fixture["utterance_matching_cases"]:
+        cid = case["id"]
+        table = read_controls(
+            {
+                "query_id": f"q_{cid}",
+                "controls_table": f"ui_{cid}",
+                "frame": [1280, 800],
+                "elements": [dict(el) for el in case["elements"]],
+            },
+            frame,
+        )
+        assert table is not None, cid
+        matched = match_unique_control(case["utterance"], table)
+        actual_line = matched[1] if matched is not None else None
+        assert actual_line == case["expect_line"], f"{cid}: got {actual_line!r}, expected {case['expect_line']!r}"
+
+    # 3. Receipt cases validate freefall-protocol.v1.json CommandResult schema & _drive_text_verified.
+    spec_validator = Draft202012Validator(SPEC)
+    for case in fixture["receipt_contract_cases"]:
+        cid = case["id"]
+        envelope = {"type": "computer.command.results", "ts": 1.0, "data": {"results": [case["result"]]}}
+        errors = list(spec_validator.iter_errors(envelope))
+        assert (len(errors) == 0) is case["expect_schema_valid"], f"{cid}: schema errors={errors}"
+        verified = case["result"].get("ok") is True and _drive_text_verified(case["result"].get("observed"))
+        assert verified is case["expect_text_verified"], cid

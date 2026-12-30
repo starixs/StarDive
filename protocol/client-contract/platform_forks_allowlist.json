@@ -10,7 +10,7 @@
   "pattern": "resolve_platform|sys\\.platform|\\.platform\\s*[!=]=",
   "file_max_counts": {
     "src/freefall/server/__init__.py": 8,
-    "src/freefall/server/dispatch.py": 16,
+    "src/freefall/server/dispatch.py": 15,
     "src/freefall/server/session.py": 22,
     "src/freefall/live/agent.py": 1,
     "src/freefall/live/qwen_direct.py": 4,

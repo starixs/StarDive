@@ -1237,10 +1237,10 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="no element table")
             # The client resolves #N in this table and re-reads the element.
             item["element"] = dict(table=cmd.args["table"], n=cmd.args["el"])
-            if cmd.args.get("ax_only"):
-                # The line took the gate's fast path: no click or keys at the
-                # element's centre if AX focus fails (ax_focus_failed).
-                item["ax_only"] = True
+            if isinstance(ax_only := cmd.args.get("ax_only"), bool):
+                # Explicit True takes the gate's AX-only fast path; explicit False
+                # enables R-ACT-02 native-first + verified center click/type fallback.
+                item["ax_only"] = ax_only
         # A new table can arrive before the acknowledgement. Only the one
         # that supplied this command's element can identify a different field.
         typed_table = None
@@ -2711,7 +2711,7 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines, *, frame=None, elements=None):
+    async def raw(self, lines, *, frame=None, elements=None, ax_only: bool | None = None):
         self._bound_field = None
         if frame is None:
             frame = self.ring.newest()
@@ -2719,7 +2719,12 @@ class SessionBrain(Brain):
             raise ValueError("need a frame and at least one command")
 
         def parse(table=None):
-            return [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+            parsed = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+            if isinstance(ax_only, bool):
+                for c in parsed:
+                    if isinstance(c, Command) and c.verb in ELEMENT_REF_VERBS:
+                        c.args["ax_only"] = ax_only
+            return parsed
 
         # A batch of spoken text has no element references or input targets.
         # Keep the initial table and each per-line refresh for mixed batches.

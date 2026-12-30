@@ -346,9 +346,61 @@ def match_unique_control(words: str, table) -> tuple[Choice, str] | None:
     if needs_approval(cmd, "", "", [el], set(), intent_sensitive=False):
         return None
     if req.text is not None:
-        if not plain_line(req.text) or not (SafetyGate.fast_field(el) or SafetyGate.fast_field(el, windows_edit=True)):
+        fast_el = dict(el, role="AXSearchField") if el.get("role") == "search" else el
+        if not plain_line(req.text) or not (
+            SafetyGate.fast_field(fast_el) or SafetyGate.fast_field(fast_el, windows_edit=True)
+        ):
             return None
     return choice, line
+
+
+def _live_controls_blocked(s, frame) -> bool:
+    if (
+        frame is None
+        or not getattr(s, "owner", False)
+        or getattr(s, "local", False)
+        or getattr(s, "stopping", False)
+        or getattr(s, "_closed", False)
+        or getattr(s, "mode", None) not in ("drive", "background")
+        or not {"ax.controls", "ax.query"}.issubset(getattr(s, "capabilities", ()))
+        or s.frame_hold(frame) is not None
+        or getattr(s, "held", None)
+    ):
+        return True
+    meta = getattr(frame, "meta", None)
+    if isinstance(meta, dict) and meta.get("discarded"):
+        return True
+    st = getattr(s, "state", None)
+    if isinstance(st, dict) and "held" in st and (not isinstance(st["held"], list) or bool(st["held"])):
+        return True
+    return False
+
+
+async def plan_live_visible_control(s, frame, words: str):
+    """Layer 1 entry-level deterministic AX/UIA visible-control lookup for owner Live turns.
+
+    Queries `ax.query(controls_frame=frame.seq)` only when the session is an active owner
+    Drive/Background session advertising `{"ax.controls", "ax.query"}` with no held frame
+    or held keys/buttons, and `words` parses as a non-sensitive single-step named control utterance.
+    Returns `(table, choice, cmd)` with `cmd.args["ax_only"] = False` on a unique exact safe
+    match, or `None` to fall back cleanly to the visual model (0 AX IPC on non-control utterances).
+    """
+    if not isinstance(words, str) or _live_controls_blocked(s, frame) or sensitive_intent(words):
+        return None
+    if Request.parse(words) is None:
+        return None
+    table = await visible_controls(s, frame)
+    if table is None or _live_controls_blocked(s, frame):
+        return None
+    matched = match_unique_control(words, table)
+    if matched is None:
+        return None
+    choice, line = matched
+    cmd = parse_line(line, elements=table)
+    if not isinstance(cmd, Command):
+        return None
+    cmd.args["ax_only"] = False
+    return table, choice, cmd
 
 
 def resolve(request, table, chosen=None):

@@ -1,0 +1,219 @@
+{
+  "schema": 1,
+  "description": "Cross-platform behavioral fixtures for CAP-PRIM-05 (R-ACT-01..05): deterministic AX/UIA-first native control invocation, ui_<uuid> visible-controls filtering, R-ERR-05 Drive mouse/keyboard fallback, and content-free insertion_verified / partial-delivery receipts.",
+  "visible_control_filter_cases": [
+    {
+      "id": "VIS-01",
+      "macos_role": "AXButton",
+      "windows_role": "button",
+      "title": "设置",
+      "value": "internal_state",
+      "enabled": true,
+      "dialog": null,
+      "layer": null,
+      "w": 80,
+      "h": 30,
+      "expect_kept": true,
+      "expect_value_stripped": true
+    },
+    {
+      "id": "VIS-02",
+      "macos_role": "AXSearchField",
+      "windows_role": "field",
+      "title": "搜索",
+      "value": "private_query",
+      "enabled": true,
+      "dialog": null,
+      "layer": null,
+      "w": 200,
+      "h": 32,
+      "expect_kept": true,
+      "expect_value_stripped": true
+    },
+    {
+      "id": "VIS-03",
+      "macos_role": "AXSwitch",
+      "windows_role": "checkbox",
+      "title": "自动更新",
+      "value": "1",
+      "enabled": true,
+      "dialog": null,
+      "layer": null,
+      "w": 48,
+      "h": 26,
+      "expect_kept": true,
+      "expect_value_stripped": true
+    },
+    {
+      "id": "VIS-04",
+      "macos_role": "AXCheckBox",
+      "windows_role": "checkbox",
+      "title": "记住选择",
+      "value": "0",
+      "enabled": true,
+      "dialog": null,
+      "layer": null,
+      "w": 90,
+      "h": 24,
+      "expect_kept": true,
+      "expect_value_stripped": true
+    },
+    {
+      "id": "VIS-05",
+      "macos_role": "AXComboBox",
+      "windows_role": "combobox",
+      "title": "语言",
+      "value": "中文",
+      "enabled": true,
+      "dialog": null,
+      "layer": null,
+      "w": 140,
+      "h": 28,
+      "expect_kept": true,
+      "expect_value_stripped": true
+    },
+    {
+      "id": "VIS-06",
+      "macos_role": "AXButton",
+      "windows_role": "button",
+      "title": "提交",
+      "value": null,
+      "enabled": false,
+      "dialog": null,
+      "layer": null,
+      "w": 80,
+      "h": 30,
+      "expect_kept": false,
+      "expect_value_stripped": true
+    },
+    {
+      "id": "VIS-07",
+      "macos_role": "AXSecureTextField",
+      "windows_role": "password",
+      "title": "密码",
+      "value": "topsecret",
+      "enabled": true,
+      "dialog": null,
+      "layer": null,
+      "w": 180,
+      "h": 28,
+      "expect_kept": false,
+      "expect_value_stripped": true
+    },
+    {
+      "id": "VIS-08",
+      "macos_role": "AXButton",
+      "windows_role": "button",
+      "title": "确定",
+      "value": null,
+      "enabled": true,
+      "dialog": "确认删除？",
+      "layer": "dialog",
+      "w": 80,
+      "h": 30,
+      "expect_kept": false,
+      "expect_value_stripped": true
+    },
+    {
+      "id": "VIS-09",
+      "macos_role": "AXButton",
+      "windows_role": "button",
+      "title": "第一行\n第二行",
+      "value": null,
+      "enabled": true,
+      "dialog": null,
+      "layer": null,
+      "w": 80,
+      "h": 30,
+      "expect_kept": false,
+      "expect_value_stripped": true
+    }
+  ],
+  "utterance_matching_cases": [
+    {
+      "id": "UTT-01",
+      "utterance": "点击设置",
+      "elements": [
+        {"n": 1, "role": "button", "title": "设置", "id": "a1|settings", "x": 100, "y": 100, "w": 80, "h": 30}
+      ],
+      "expect_line": "press #1"
+    },
+    {
+      "id": "UTT-02",
+      "utterance": "在搜索框里输入 StarDive",
+      "elements": [
+        {"n": 1, "role": "field", "title": "搜索", "id": "a2|search", "can_type": true, "x": 200, "y": 80, "w": 240, "h": 32}
+      ],
+      "expect_line": "type #1 \"StarDive\""
+    },
+    {
+      "id": "UTT-03",
+      "utterance": "点击记住选择复选框",
+      "elements": [
+        {"n": 1, "role": "checkbox", "title": "记住选择", "id": "a3|remember", "x": 100, "y": 160, "w": 100, "h": 24}
+      ],
+      "expect_line": "press #1"
+    },
+    {
+      "id": "UTT-04",
+      "utterance": "勾选记住选择",
+      "elements": [
+        {"n": 1, "role": "checkbox", "title": "记住选择", "id": "a3|remember", "x": 100, "y": 160, "w": 100, "h": 24}
+      ],
+      "expect_line": null
+    },
+    {
+      "id": "UTT-05",
+      "utterance": "点击确认支付",
+      "elements": [
+        {"n": 1, "role": "button", "title": "确认支付", "id": "a4|pay", "x": 100, "y": 200, "w": 100, "h": 32}
+      ],
+      "expect_line": null
+    },
+    {
+      "id": "UTT-06",
+      "utterance": "点击设置然后打开通用",
+      "elements": [
+        {"n": 1, "role": "button", "title": "设置", "id": "a1|settings", "x": 100, "y": 100, "w": 80, "h": 30}
+      ],
+      "expect_line": null
+    }
+  ],
+  "receipt_contract_cases": [
+    {
+      "id": "RCPT-AX-01",
+      "description": "Drive native click preserves screen_x/screen_y on ax-press without moving mouse.",
+      "result": {"cmd_id": "c_000000000101", "ok": true, "at": 1.2, "observed": {"via": "ax-press", "screen_x": "140", "screen_y": "215"}},
+      "expect_schema_valid": true,
+      "expect_text_verified": false
+    },
+    {
+      "id": "RCPT-AX-02",
+      "description": "Drive native text insertion (macOS ax-insert) emits strict 2-key content-free insertion_verified.",
+      "result": {"cmd_id": "c_000000000102", "ok": true, "at": 1.3, "observed": {"via": "ax-insert", "ax_result": "insertion_verified"}},
+      "expect_schema_valid": true,
+      "expect_text_verified": true
+    },
+    {
+      "id": "RCPT-AX-03",
+      "description": "Drive native text insertion (Windows ax-value) emits strict 2-key content-free insertion_verified.",
+      "result": {"cmd_id": "c_000000000103", "ok": true, "at": 1.4, "observed": {"via": "ax-value", "ax_result": "insertion_verified"}},
+      "expect_schema_valid": true,
+      "expect_text_verified": true
+    },
+    {
+      "id": "RCPT-AX-04",
+      "description": "Extra keys (e.g. value/role) alongside insertion_verified on ax-value are rejected by R-RCPT-06 and _drive_text_verified.",
+      "result": {"cmd_id": "c_000000000104", "ok": true, "at": 1.5, "observed": {"via": "ax-value", "ax_result": "insertion_verified", "role": "edit"}},
+      "expect_schema_valid": false,
+      "expect_text_verified": false
+    },
+    {
+      "id": "RCPT-AX-05",
+      "description": "Partial-delivery failed native write reports ax-value (never ax-press) with posted=unknown per R-RCPT-04.",
+      "result": {"cmd_id": "c_000000000105", "ok": false, "at": 1.6, "error": "insertion_unverified", "observed": {"via": "ax-value", "posted": "unknown"}},
+      "expect_schema_valid": true,
+      "expect_text_verified": false
+    }
+  ]
+}

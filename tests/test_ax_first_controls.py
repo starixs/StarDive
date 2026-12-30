@@ -539,3 +539,163 @@ def test_toggle_without_opposite_value_yields_no_choices_and_prompts_once_for_di
         assert prompts == 1
 
     asyncio.run(run())
+
+
+def test_plan_live_visible_control_zero_ipc_on_non_control_and_safe_hit_on_unique_match():
+    import asyncio
+    from types import SimpleNamespace
+
+    from freefall.server.controls import plan_live_visible_control
+
+    frame = SimpleNamespace(seq=7, width=1280, height=800)
+
+    async def run():
+        queries = []
+
+        async def fake_request(key, ev, timeout, **kwargs):
+            queries.append((ev, kwargs))
+            return {
+                "query_id": kwargs["query_id"],
+                "controls_table": "ui_0123456789abcdef0123456789abcdef",
+                "frame": [1280, 800],
+                "elements": [
+                    {
+                        "n": 1,
+                        "role": "button",
+                        "title": "设置",
+                        "id": "0123456789abcdef0123456789abcdef|btn_settings",
+                        "x": 100,
+                        "y": 120,
+                        "w": 80,
+                        "h": 30,
+                    },
+                    {
+                        "n": 2,
+                        "role": "field",
+                        "title": "搜索",
+                        "id": "fedcba9876543210fedcba9876543210|search_input",
+                        "can_type": True,
+                        "x": 300,
+                        "y": 80,
+                        "w": 220,
+                        "h": 32,
+                    },
+                ],
+            }
+
+        s = SimpleNamespace(
+            owner=True,
+            local=False,
+            stopping=False,
+            _closed=False,
+            mode="drive",
+            capabilities={"ax.controls", "ax.query"},
+            frame_hold=lambda _f: None,
+            request=fake_request,
+        )
+
+        # 1. Open-ended / multi-step / sensitive utterances issue ZERO ax.query calls.
+        assert await plan_live_visible_control(s, frame, "帮我总结一下当前页面的内容") is None
+        assert await plan_live_visible_control(s, frame, "点击设置然后切换到通用") is None
+        assert await plan_live_visible_control(s, frame, "点击确认支付") is None
+        assert queries == []
+
+        # 2. Missing capability or unowned session issues ZERO ax.query calls.
+        unowned = SimpleNamespace(**{**s.__dict__, "owner": False})
+        assert await plan_live_visible_control(unowned, frame, "点击设置") is None
+        no_cap = SimpleNamespace(**{**s.__dict__, "capabilities": {"ax.query"}})
+        assert await plan_live_visible_control(no_cap, frame, "点击设置") is None
+        assert queries == []
+
+        # 3. Unique exact safe button match returns (table, choice, cmd) with ax_only=False.
+        hit = await plan_live_visible_control(s, frame, "点击设置")
+        assert hit is not None
+        table, choice, cmd = hit
+        assert table.table == "ui_0123456789abcdef0123456789abcdef"
+        assert choice.n == 1
+        assert cmd.verb == "el_press"
+        assert cmd.args["table"] == "ui_0123456789abcdef0123456789abcdef"
+        assert cmd.args["el"] == 1
+        assert cmd.args["ax_only"] is False
+        assert len(queries) == 1
+
+        # 4. Unique safe search input match returns el_type with ax_only=False.
+        type_hit = await plan_live_visible_control(s, frame, "在搜索框里输入 StarDive")
+        assert type_hit is not None
+        _, type_choice, type_cmd = type_hit
+        assert type_choice.n == 2
+        assert type_cmd.verb == "el_type"
+        assert type_cmd.args["text"] == "StarDive"
+        assert type_cmd.args["ax_only"] is False
+
+        # 5. Held keys/buttons or discarded frames block plan_live_visible_control with zero additional IPC.
+        before_q = len(queries)
+        held_s = SimpleNamespace(**{**s.__dict__, "held": {"shift"}})
+        assert await plan_live_visible_control(held_s, frame, "点击设置") is None
+        state_held_s = SimpleNamespace(**{**s.__dict__, "state": {"held": ["mouse"]}})
+        assert await plan_live_visible_control(state_held_s, frame, "点击设置") is None
+        discarded_frame = SimpleNamespace(seq=7, width=1280, height=800, meta={"discarded": True})
+        assert await plan_live_visible_control(s, discarded_frame, "点击设置") is None
+        assert len(queries) == before_q
+
+        # 6. WireSink.execute serializes explicit `"ax_only": False` onto the outgoing WireCommand.
+        from unittest.mock import AsyncMock
+
+        from freefall.clock import SessionClock
+        from freefall.server.dispatch import LiveStep, WireSink
+
+        sent_cmds = []
+
+        async def capture_cmd(cid, ev, timeout, **kwargs):
+            sent_cmds.extend(kwargs["cmds"])
+            return {"ok": True, "at": 1.0, "observed": {"via": "ax-press"}}
+
+        wire_frame = SimpleNamespace(
+            seq=7,
+            width=1280,
+            height=800,
+            t=0.5,
+            jpeg=b"",
+            meta={"meta_received": True, "display": 1},
+        )
+        wire_session = SimpleNamespace(
+            local=False,
+            mode="drive",
+            platform="windows",
+            owner=True,
+            owner_proof="proof",
+            capabilities={"ax.controls", "ax.query"},
+            direct_live_client=True,
+            direct_ws_drive_client=True,
+            stopping=False,
+            _closed=False,
+            state={},
+            acted=[],
+            action_times=[],
+            last_scroll=None,
+            current=None,
+            tasks=SimpleNamespace(current=None),
+            clock=SessionClock(),
+            cmd_id="c_000000000088",
+            serial=1,
+            sent_cmd_id=None,
+            job=None,
+            live=None,
+            ring=SimpleNamespace(newest=lambda: wire_frame, seq=7),
+            elements=SimpleNamespace(received=0, for_frame=lambda _w, _h: None),
+            validate_mode=lambda _m: None,
+            frame_hold=lambda _f: None,
+            held_message=lambda: "held",
+            label=AsyncMock(),
+            emit=AsyncMock(),
+            request=capture_cmd,
+        )
+        sink = WireSink(wire_session)
+        sink.live_step = LiveStep(source=wire_frame, mode="drive")
+        res = await sink.execute(cmd, wire_frame)
+        assert res.error is None
+        assert len(sent_cmds) == 1
+        assert sent_cmds[0]["element"] == {"table": "ui_0123456789abcdef0123456789abcdef", "n": 1}
+        assert sent_cmds[0]["ax_only"] is False
+
+    asyncio.run(run())
