@@ -79,6 +79,17 @@ pub trait Capture {
         Ok(())
     }
     fn displays(&self) -> Vec<DisplayInfo>;
+    /// Effective DPI scale factor for `display` (`1.0` at 96 DPI, `1.5` at 144 DPI,
+    /// `2.0` at 192 DPI) used to convert physical pixel distances into logical points
+    /// (`R-PLAN-05`). Defaults to `displays().scale`, falling back to `1.0`.
+    fn display_scale_factor(&self, display: u32) -> f64 {
+        self.displays()
+            .into_iter()
+            .find(|d| d.id == display)
+            .map(|d| d.scale)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0)
+    }
     /// `[x, y, w, h]` of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
     /// Capture the shared display (`plan.region`).
@@ -333,6 +344,11 @@ pub trait Input {
     /// flag so it can never be reused by a later command.
     fn take_drive_type_verified(&mut self) -> bool {
         false
+    }
+    /// Structural target app identity `(target_bundle, target_app)` of the last
+    /// Background mode dispatch (executable basename / AUMID, never field text).
+    fn last_background_target(&self) -> Option<(String, String)> {
+        None
     }
 }
 

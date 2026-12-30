@@ -4,6 +4,17 @@ import Testing
 @testable import FreefallClient
 import FreefallCore
 
+private final class TaskTokenLimitTestMic: MicrophoneStreaming {
+    var deviceID: UInt32?
+    var onChunk: ((Data) -> Void)?
+    var onLevel: ((Double) -> Void)?
+    var hasInputDevice = true
+    var starts = 0
+    var stops = 0
+    func start() throws { starts += 1 }
+    func stop() { stops += 1 }
+}
+
 @MainActor
 struct TaskTokenLimitTests {
     @Test(arguments: [AppEdition.official, .openSource])
@@ -141,7 +152,8 @@ struct TaskTokenLimitTests {
         #expect(state.canApplyTaskTokenLimitNow)
         #expect(applies == 1)
 
-        // Pending voice-only high-risk confirmation also defers brain restart until answered.
+        // Pending voice-only high-risk confirmation during continuous Live defers brain restart
+        // both while confirmation is pending AND while continuous Live remains open.
         let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
         state.status = .connected
         state.brainSession = "s-confirm"
@@ -156,7 +168,189 @@ struct TaskTokenLimitTests {
         #expect(applies == 1)
 
         client.events.confirmationAnswered("cf-1", false)
+        // Continuous Live is still active, so brain must NOT restart yet.
+        #expect(!state.canApplyTaskTokenLimitNow)
+        #expect(applies == 1)
+
+        // Ending continuous Live clears the last blocker and flushes the deferred apply once.
+        state.endLive(notify: false)
         #expect(state.canApplyTaskTokenLimitNow)
         #expect(applies == 2)
+    }
+
+    @Test func continuousLiveAndWantsLiveDeferApplyUntilFullyIdle() throws {
+        let suite = "TaskTokenLimitTests.live.\(UUID().uuidString)"
+        let store = try #require(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let state = AppState(store: store, edition: .official)
+        var applies = 0
+        var liveAtApply: [Bool] = []
+        state.applyBrainSettings = {
+            applies += 1
+            liveAtApply.append(state.live)
+        }
+
+        // 1) Active idle continuous Live must block immediate brain restart and flush when Live ends.
+        state.live = true
+        #expect(!state.canApplyTaskTokenLimitNow)
+        state.taskTokenLimit = 1_000_000
+        #expect(state.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == "1000000")
+        #expect(applies == 0)
+
+        state.endLive(notify: false)
+        #expect(state.canApplyTaskTokenLimitNow)
+        #expect(applies == 1)
+        #expect(liveAtApply == [false])
+
+        // 2) Pending wantsLive (awaiting disclosure consent before opening Live) also defers.
+        state.wantsLive = true
+        #expect(!state.canApplyTaskTokenLimitNow)
+        state.taskTokenLimit = 2_000_000
+        #expect(applies == 1)
+
+        state.wantsLive = false
+        #expect(state.canApplyTaskTokenLimitNow)
+        #expect(applies == 2)
+
+        // 3) Pausing mic with keepTask: true while a Live task is draining stays deferred until task finishes.
+        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        state.status = .connected
+        state.brainSession = "s-drain"
+        state.session = client
+        state.wire(client)
+        state.live = true
+        state.label = .working
+        state.taskUpdated(TaskUpdated(taskID: "t-drain", state: "active", title: "长任务", notes: nil, origin: "user"))
+        state.taskTokenLimit = 5_000_000
+        #expect(applies == 2)
+
+        state.pauseListening(keepTask: true)
+        #expect(!state.live)
+        #expect(!state.canApplyTaskTokenLimitNow)
+        #expect(applies == 2)
+
+        state.taskUpdated(TaskUpdated(taskID: "t-drain", state: "done", title: "长任务", notes: nil, origin: "user"))
+        state.label = .idle
+        #expect(state.canApplyTaskTokenLimitNow)
+        #expect(applies == 3)
+    }
+
+    @Test func drainingLiveClearThroughPendingAudioPausesNotifiesAppStateAndFlushes() throws {
+        let suite = "TaskTokenLimitTests.drainingLive.\(UUID().uuidString)"
+        let store = try #require(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let mic = TaskTokenLimitTestMic()
+        let state = AppState(store: store, mic: mic, edition: .official)
+        state.quietSessions = true
+        state.onboarded = true
+        state.raixisStatus = .signedIn(RaixisAccount.Profile(
+            email: "u@example.com", displayName: "User", credits: 100,
+            realtimeAvailable: true, stardiveAvailable: true
+        ))
+        state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+        state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+        state.recordReadiness = { _ in }
+        state.startAudioWatch = { _ in {} }
+
+        var cfg = SessionConfig()
+        cfg.mode = .drive
+        cfg.inputTap = false
+        cfg.captureEnabled = false
+        let client = ClientSession(config: cfg, overlay: state.overlay)
+        defer { client.close() }
+        state.session = client
+        state.wire(client)
+        state.status = .connected
+        state.arkFrameReady = true
+        client.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: [
+            "session": "s-drain-live",
+            "discard_audio": true,
+        ]))
+
+        var applies = 0
+        state.applyBrainSettings = { applies += 1 }
+
+        // Start real continuous Live and put a task in flight so pauseListening(keepTask: true)
+        // enters drainingLiveProvider with drainingExplicit == false and records pendingAudioPauses.
+        state.setLive(true)
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.raixisStarDive),
+        ]))
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
+
+        state.taskTokenLimit = 2_000_000
+        #expect(!state.canApplyTaskTokenLimitNow)
+        #expect(applies == 0)
+
+        state.pauseListening(keepTask: true)
+        #expect(!state.live)
+        #expect(client.hasDrainingLive)
+        #expect(!state.canApplyTaskTokenLimitNow)
+        #expect(applies == 0)
+
+        // Even once label returns to idle, drainingLiveProvider still blocks restart until the
+        // server acknowledges live.state(on: false, task_active: false) through pendingAudioPauses.
+        state.label = .idle
+        state.progress(.idle)
+        #expect(!state.canApplyTaskTokenLimitNow)
+        #expect(applies == 0)
+
+        // Incoming audio-pause acknowledgement takes the pendingAudioPauses early-return branch
+        // in ClientSession; AppState must observe drainingLiveChanged(false) and flush immediately.
+        client.handle(Envelope(type: EventType.liveState, ts: 3, data: [
+            "on": false,
+            "provider": .string(LiveProviders.raixisStarDive),
+            "task_active": false,
+        ]))
+        #expect(!client.hasDrainingLive)
+        #expect(state.canApplyTaskTokenLimitNow)
+        #expect(applies == 1)
+    }
+
+    @Test func nestedAcceptDisclosureIntoEndLiveDoesNotFlushPrematurely() throws {
+        let suite = "TaskTokenLimitTests.nestedSuppress.\(UUID().uuidString)"
+        let store = try #require(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let mic = TaskTokenLimitTestMic()
+        let state = AppState(store: store, mic: mic, edition: .official)
+        state.quietSessions = true
+        state.onboarded = true
+        state.autoStartBrain = true
+        state.brainURL = "not-a-url"
+        state.raixisStatus = .signedIn(RaixisAccount.Profile(
+            email: "u@example.com", displayName: "User", credits: 100,
+            realtimeAvailable: true, stardiveAvailable: true
+        ))
+        state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+        state.recordReadiness = { _ in }
+        state.startAudioWatch = { _ in {} }
+        state.brainIsRunning = { false }
+
+        // Request Live before consent is accepted -> wantsLive == true, deferring token limit apply.
+        state.setLive(true)
+        #expect(state.wantsLive)
+        #expect(state.needsDisclosure)
+
+        var applies = 0
+        var overlayStateAtApply: [BuddyState] = []
+        state.applyBrainSettings = {
+            applies += 1
+            overlayStateAtApply.append(state.overlay.model.state)
+        }
+
+        state.taskTokenLimit = 1_000_000
+        #expect(applies == 0)
+
+        // acceptDisclosure() enters suppression depth=1, calls setLive(true) -> connect() ->
+        // openSession() -> endLiveWithoutSession() -> nested endLive(notify: false) (depth=2 -> 1).
+        // Flush must wait until acceptDisclosure() finishes unwinding, AFTER endLiveWithoutSession()
+        // sets overlay.model.state = .error.
+        state.acceptDisclosure(connectIfNeeded: true)
+        #expect(!state.live)
+        #expect(applies == 1)
+        #expect(overlayStateAtApply == [.error])
     }
 }

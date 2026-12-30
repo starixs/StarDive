@@ -20,6 +20,7 @@ calls), tasks seeded directly. No capture, input or model.
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager, closing
 
 from test_server import send, until
@@ -71,7 +72,9 @@ async def app_session(hub, tmp, name):
 
 
 def hub():
-    return Hub(Config(provider="fake", decider="fake", stt="fake:search"), owner_token=APP_OWNER_TOKEN)
+    h = Hub(Config(provider="fake", decider="fake", stt="fake:search"), owner_token=APP_OWNER_TOKEN)
+    h._peer_resolver = lambda _writer: (os.getpid(), "test")
+    return h
 
 
 def test_an_id_from_before_a_reconnect_never_answers_for_a_newer_task():
