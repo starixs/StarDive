@@ -2821,6 +2821,7 @@ final class AppState: ObservableObject {
         configureShare(&cfg)
         cfg.confirmations = confirmRisky
         configureLiveCapabilities(&cfg)
+        cfg.allowsAppQuit = (cfg.ownerToken?.isEmpty == false) && !quietSessions && !firstLook && demo != .running
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
         cfg.takeoverCooldownSeconds = 0.45
@@ -3181,6 +3182,13 @@ final class AppState: ObservableObject {
         s.events.uiSurfaceClose = { [weak self, weak s] close in
             guard let self, let s, self.session === s else { return }
             self.surfaceStore.close(close)
+        }
+        s.events.appQuit = { [weak self, weak s] _ in
+            guard let self, let s, self.session === s else { return }
+            guard !self.firstLook, self.demo != .running else { return }
+            self.answer = nil
+            self.questionOptions = []
+            self.quitApp()
         }
         // Live text is cumulative. Keep it visible in the answer card even when
         // playback is disabled or the mic was paused while a task finishes,

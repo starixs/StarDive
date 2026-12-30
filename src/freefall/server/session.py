@@ -74,8 +74,11 @@ from freefall.ui_surface import (
     normalize_ui_tool_args,
     validate_surface_payload,
 )
+from .app_quit import APP_QUIT_REASON_USER, can_quit_self, emit_app_quit
 from .dispatch import MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
+from ..live import spoken_decision
+from ..stardive.intent import is_self_quit_intent
 
 _log = logging.getLogger(__name__)
 HEADER = struct.Struct(">BdI")
@@ -923,6 +926,7 @@ class Session:
         self._qwen_text_agent = None
         self._qwen_text_scope = None
         self._stardive_text_epoch = 0
+        self._pending_self_quit_at: float | None = None
         self._live_writes: set[asyncio.Task[None]] = set()
         self._bg_tasks: set[asyncio.Task] = set()
         self._last_seed_metrics = None
@@ -1583,6 +1587,38 @@ class Session:
             except Exception:
                 raise exc from None
 
+    async def _handle_self_quit_turn(self, text: str, *, text_input: bool) -> bool:
+        cleaned = (text or "").strip()
+        if not cleaned or self._closed:
+            return False
+        summary = "退出 StarDive"
+        if self._pending_self_quit_at is not None:
+            pending_at, self._pending_self_quit_at = self._pending_self_quit_at, None
+            if (time.monotonic() - pending_at) <= 120.0:
+                if text_input:
+                    decision = spoken_decision.decide_confirmation(cleaned, summary)
+                elif spoken_decision.declined(cleaned):
+                    decision = False
+                elif spoken_decision.agrees_with(cleaned, summary):
+                    decision = True
+                else:
+                    decision = None
+                if decision is True:
+                    if not await emit_app_quit(self, reason=APP_QUIT_REASON_USER):
+                        await self.emit("say", text="当前会话不支持自动退出 StarDive，请手动退出。")
+                    return True
+                if decision is False:
+                    await self.emit("say", text="已取消该操作。")
+                    return True
+        if is_self_quit_intent(cleaned):
+            if can_quit_self(self):
+                self._pending_self_quit_at = time.monotonic()
+                await self.emit("say", text="确定要退出 StarDive 吗？", kind="question")
+            else:
+                await self.emit("say", text="当前会话不支持自动退出 StarDive，请手动退出。")
+            return True
+        return False
+
     async def heard(self, text: str) -> None:
         """A transcript the app made on device after this brain could not
         transcribe the recording: the same path as this brain's own (noise
@@ -1628,6 +1664,8 @@ class Session:
                 # a task runs (a new task would only be refused as busy).
                 failure = "Heard stop. Could not stop the task."
                 await self.stop()
+                return
+            if await self._handle_self_quit_turn(text, text_input=False):
                 return
             if not self.guard_tripped():
                 self._start_pointer = pointer
@@ -2054,6 +2092,12 @@ class Session:
                             await self.live_stop(notify=False)
                         await self.start_qwen_text(d["text"], qwen_spec, pointer=pointer)
                     else:
+                        if (
+                            not replay
+                            and not required
+                            and await self._handle_self_quit_turn(d["text"], text_input=True)
+                        ):
+                            return
                         await self.start(d["text"], user=not replay)
             case "client.state":
                 held = d.get("held", [])
@@ -4741,6 +4785,7 @@ class Session:
     async def stop(self, notify=True, *, nack_id=None):
         async with self._stop_lock:
             self.background_target = None
+            self._pending_self_quit_at = None
             _log.info(
                 "session_stop session_id=%s task_id=%s mode=%s notify=%s nack=%s",
                 self.id,

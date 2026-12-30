@@ -28,6 +28,9 @@ public struct SessionConfig {
     public var confirmations = true
     public var seedDirect = false
     public var seedJev = false
+    /// Local owner desktop app opts in to `app.quit` so the brain can quit StarDive
+    /// after explicit user confirmation. Always false for CLI / headless / remote brains.
+    public var allowsAppQuit = false
     /// How long the confirmation pill waits before answering no. The brain's
     /// countdown is a backstop (it keeps the request open longer); Settings
     /// picks this shorter one. 10 matches the old hard cap.
@@ -119,6 +122,8 @@ public struct SessionEvents {
     public var uiSurface: (UISurface) -> Void = { _ in }
     /// Explicit micro-surface close signal (`ui.surface.close`).
     public var uiSurfaceClose: (UISurfaceClose) -> Void = { _ in }
+    /// Brain-requested self-quit after explicit user confirmation (`app.quit`).
+    public var appQuit: (AppQuitEvent) -> Void = { _ in }
     public var confirmationAnswered: (String, Bool) -> Void = { _, _ in }
     public var commandBegan: (WireCommand) -> Void = { _ in }
     public var commandDone: (WireCommand, ExecOutcome) -> Void = { _, _ in }
@@ -516,6 +521,7 @@ public final class ClientSession {
         if config.captureEnabled { c += ["frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
+        if config.allowsAppQuit && config.ownerToken?.isEmpty == false { c.append("app.quit") }
         if overlay != nil {
             c.append("draw")
             c.append("ink.norm1000")
@@ -2080,6 +2086,15 @@ public final class ClientSession {
         case EventType.uiSurfaceClose:
             if let close = try? env.payload(UISurfaceClose.self) {
                 DispatchQueue.main.async { [weak self] in self?.events.uiSurfaceClose(close) }
+            }
+        case EventType.appQuit:
+            guard config.allowsAppQuit, !closed, !stopped, !screensAsleep, !takeoverPending,
+                  brainVerified, expectedBrainProof != nil, config.ownerToken?.isEmpty == false else { return }
+            guard let quit = try? env.payload(AppQuitEvent.self) else { return }
+            halt(nack: nil)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.closed else { return }
+                self.events.appQuit(quit)
             }
         case EventType.taskUpdated:
             readingAnswerID = nil
