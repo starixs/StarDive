@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§3.1-§3.2 R-CMD) & protocol/client-contract/keys_cases.json — keep Windows/macOS symmetric
 //! The command lines the brain sends in `computer.commands`, the same grammar
 //! as the Python and Swift parsers:
 //!
@@ -281,19 +282,136 @@ fn typed(text: String) -> Result<String, String> {
     }
 }
 
+/// Canonicalize a single key name and validate it against the cross-platform key table
+/// (`R-CMD-07..11`, 1:1 with Swift `Keys.normalize` and Python `act/keys.py`).
+pub fn normalize_key(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let canon = match lower.as_str() {
+        "command" | "meta" | "super" | "win" | "windows" | "leftwin" | "leftcmd" | "leftcommand" | "leftwindows"
+        | "⌘" => "cmd",
+        "rightwin" | "rightwindows" | "rightcommand" => "rightcmd",
+        "alt" | "opt" | "leftalt" | "leftoption" | "⌥" => "option",
+        "rightalt" => "rightoption",
+        "ctrl" | "ctl" | "leftctrl" | "leftcontrol" | "⌃" => "control",
+        "rightctrl" => "rightcontrol",
+        "leftshift" | "⇧" => "shift",
+        "enter" | "ret" | "↩" => "return",
+        "esc" => "escape",
+        "backspace" | "bksp" => "delete",
+        "del" => "forwarddelete",
+        "pgup" | "page_up" => "pageup",
+        "pgdn" | "page_down" => "pagedown",
+        "arrowleft" | "arrow_left" | "leftarrow" => "left",
+        "arrowright" | "arrow_right" | "rightarrow" => "right",
+        "arrowup" | "arrow_up" | "uparrow" => "up",
+        "arrowdown" | "arrow_down" | "downarrow" => "down",
+        "spacebar" => "space",
+        "minus" => "-",
+        "equal" | "equals" => "=",
+        "comma" => ",",
+        "period" => ".",
+        "slash" => "/",
+        "backslash" => "\\",
+        "semicolon" => ";",
+        "quote" => "'",
+        "backtick" | "grave" => "`",
+        "plus" => "+",
+        other => other,
+    };
+    if is_known_canonical_key(canon) {
+        Some(canon.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_known_canonical_key(k: &str) -> bool {
+    let mut chars = k.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return c.is_ascii_lowercase()
+            || c.is_ascii_digit()
+            || matches!(
+                c,
+                '=' | '+' | '-' | ']' | '[' | '\'' | ';' | '\\' | ',' | '/' | '.' | '`'
+            );
+    }
+    if matches!(
+        k,
+        "return"
+            | "tab"
+            | "space"
+            | "delete"
+            | "escape"
+            | "forwarddelete"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "left"
+            | "right"
+            | "down"
+            | "up"
+            | "help"
+            | "capslock"
+            | "volumeup"
+            | "volumedown"
+            | "mute"
+            | "cmd"
+            | "shift"
+            | "option"
+            | "control"
+            | "fn"
+            | "rightcmd"
+            | "rightshift"
+            | "rightoption"
+            | "rightcontrol"
+    ) {
+        return true;
+    }
+    k.strip_prefix('f')
+        .filter(|rest| !rest.is_empty() && !rest.starts_with('0') && rest.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<u16>().ok())
+        .is_some_and(|n| (1..=24).contains(&n))
+}
+
 /// `cmd+shift+t`, `ctrl + t`, `cmd++` (cmd and "+").
 fn combo(rest: &str) -> Result<Vec<String>, String> {
-    if !rest.contains('+') {
-        return Ok(vec![tokens(rest).next().ok_or("missing key")?.to_ascii_lowercase()]);
+    let text = rest.trim();
+    if text.is_empty() {
+        return Err("missing key".into());
     }
-    let text = rest.split_whitespace().collect::<String>().to_ascii_lowercase();
-    let mut keys: Vec<String> = text.split('+').map(String::from).collect();
-    if text.ends_with("++") {
-        keys.truncate(keys.len() - 2);
-        keys.push("+".into());
-    }
-    if keys.iter().any(String::is_empty) {
+    if text == "+" {
         return Err("empty key in combo".into());
+    }
+    if !text.contains('+') {
+        let mut parts = text.split_whitespace();
+        let tok = parts.next().ok_or("missing key")?;
+        if parts.next().is_some() {
+            return Err("unexpected extra token in press".into());
+        }
+        return normalize_key(tok)
+            .map(|k| vec![k])
+            .ok_or_else(|| format!("unknown key {tok:?}"));
+    }
+    let compact: String = text.split_whitespace().collect();
+    let mut parts: Vec<&str> = compact.split('+').collect();
+    if compact.ends_with("++") {
+        parts.truncate(parts.len() - 2);
+        parts.push("+");
+    }
+    let mut keys = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.is_empty() {
+            return Err("empty key in combo".into());
+        }
+        let norm = normalize_key(part).ok_or_else(|| format!("unknown key {part:?}"))?;
+        keys.push(norm);
+    }
+    if keys.is_empty() {
+        return Err("missing key".into());
     }
     Ok(keys)
 }
@@ -395,18 +513,35 @@ pub fn parse(line: &str) -> Result<Line, String> {
         },
         "press" => Line::Press { keys: combo(rest)? },
         "hold" | "release" => {
-            let mut key = toks.next().ok_or("missing key")?.to_ascii_lowercase();
-            if key == "mouse" {
-                // hold mouse [left|right|middle] / release mouse [...]: a button, left by default.
-                let button = toks
-                    .next()
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_else(|| "left".into());
-                if !matches!(button.as_str(), "left" | "right" | "middle") {
-                    return Err(format!("unknown mouse button {button:?}"));
+            let key = if rest == "," {
+                String::from(",")
+            } else {
+                let raw_key = toks.next().ok_or("missing key")?;
+                if raw_key.eq_ignore_ascii_case("mouse") {
+                    // hold mouse [left|right|middle] / release mouse [...]: a button, left by default.
+                    let button = toks
+                        .next()
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_else(|| "left".into());
+                    if !matches!(button.as_str(), "left" | "right" | "middle") {
+                        return Err(format!("unknown mouse button {button:?}"));
+                    }
+                    if toks.next().is_some() {
+                        return Err("unexpected extra token".into());
+                    }
+                    format!("mouse_{button}")
+                } else if verb == "release" && raw_key.eq_ignore_ascii_case("all") {
+                    if toks.next().is_some() {
+                        return Err("unexpected extra token".into());
+                    }
+                    String::from("all")
+                } else {
+                    if toks.next().is_some() {
+                        return Err("unexpected extra token".into());
+                    }
+                    normalize_key(raw_key).ok_or_else(|| format!("unknown key {raw_key:?}"))?
                 }
-                key = format!("mouse_{button}");
-            }
+            };
             if verb == "hold" {
                 Line::Hold { key }
             } else {
@@ -535,18 +670,56 @@ mod tests {
         assert_eq!(parse("hover 3 4").unwrap(), Line::Move { x: 3, y: 4 });
         assert_eq!(parse("sleep 250 ms").unwrap(), Line::Wait { ms: 250 });
         for (line, keys) in [
-            ("hotkey ctrl + t", ["ctrl", "t"]),
-            ("press cmd++", ["cmd", "+"]),
-            ("press cmd+,", ["cmd", ","]),
+            ("hotkey ctrl + t", &["control", "t"][..]),
+            ("press cmd++", &["cmd", "+"][..]),
+            ("press cmd+,", &["cmd", ","][..]),
+            ("press ctrl + alt + del", &["control", "option", "forwarddelete"][..]),
+            ("press win+shift+enter", &["cmd", "shift", "return"][..]),
         ] {
             assert_eq!(
                 parse(line).unwrap(),
                 Line::Press {
-                    keys: keys.map(String::from).into()
+                    keys: keys.iter().map(|k| (*k).to_string()).collect()
                 },
                 "{line}"
             );
         }
+        assert_eq!(
+            parse("press backspace").unwrap(),
+            Line::Press {
+                keys: vec!["delete".into()]
+            }
+        );
+        assert_eq!(parse("hold bksp").unwrap(), Line::Hold { key: "delete".into() });
+        assert_eq!(
+            parse("release del").unwrap(),
+            Line::Release {
+                key: "forwarddelete".into()
+            }
+        );
+        assert_eq!(parse("hold esc").unwrap(), Line::Hold { key: "escape".into() });
+        assert_eq!(
+            parse("press f1").unwrap(),
+            Line::Press {
+                keys: vec!["f1".into()]
+            }
+        );
+        assert_eq!(
+            parse("press f24").unwrap(),
+            Line::Press {
+                keys: vec!["f24".into()]
+            }
+        );
+        assert!(parse("hold f+1").is_err());
+        assert!(parse("release f+1").is_err());
+        assert!(parse("press f01").is_err());
+        assert!(parse("hold f01").is_err());
+        assert!(parse("press f0").is_err());
+        assert!(parse("press f25").is_err());
+        assert!(parse("press boguskey").is_err());
+        assert!(parse("hold boguskey").is_err());
+        assert!(parse("release boguskey").is_err());
+        assert!(parse("press cmd+nope").is_err());
         for (line, text) in [
             ("type hello", "hello"),
             ("write 'hi'", "hi"),

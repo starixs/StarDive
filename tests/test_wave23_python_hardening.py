@@ -877,6 +877,7 @@ def test_speaker_profile_keychain_declares_64bit_safe_ctypes_signatures(monkeypa
         "SecKeychainItemModifyAttributesAndData",
         "SecKeychainItemDelete",
         "SecKeychainItemFreeContent",
+        "SecKeychainCopyDefault",
     ):
         fn = sec._funcs[name]
         assert fn.argtypes is not None and len(fn.argtypes) >= 1

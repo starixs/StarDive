@@ -1,0 +1,121 @@
+{
+  "schema": 1,
+  "description": "Cross-runner Gate 4 semantic safety fixtures executed in both macOS Swift (LocalAXGuard) and Windows/Linux Rust (freefall_client_core::ax_guard).",
+  "cases": [
+    {
+      "id": "AXG-01/zh-payment-button-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "立即支付" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-02/en-delete-button-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Delete Account" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-03/exact-pay-button-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Pay" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-04/safe-compound-payment-methods-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "支付方式" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-05/safe-cancel-in-delete-dialog-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "取消", "dialog": "确认删除该文件？" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-06/generic-ok-in-delete-dialog-requires-confirm",
+      "rule": "R-G4-03",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "确定", "dialog": "确认删除该项目？" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-07/help-tooltip-risk-requires-confirm",
+      "rule": "R-G4-05",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "", "help": "删除这条记录" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-08/identifier-automation-id-risk-requires-confirm",
+      "rule": "R-G4-05",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "", "identifier": "btn-confirm-delete" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-09/cmd-delete-chord-requires-confirm",
+      "rule": "R-G4-07",
+      "kind": "chord",
+      "keys": ["cmd", "delete"],
+      "held": [],
+      "sensitive_intent": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-10/shift-forwarddelete-chord-requires-confirm",
+      "rule": "R-G4-07",
+      "kind": "chord",
+      "keys": ["shift", "forwarddelete"],
+      "held": [],
+      "sensitive_intent": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-11/plain-backspace-not-a-client-gate4-risk-chord",
+      "rule": "R-G4-07",
+      "kind": "chord",
+      "keys": ["delete"],
+      "held": [],
+      "sensitive_intent": true,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-12/cmd-return-send-chord-always-detected",
+      "rule": "R-G4-08",
+      "kind": "send_chord",
+      "keys": ["cmd", "return"],
+      "held": [],
+      "expect_send_chord": true
+    },
+    {
+      "id": "AXG-13/ax-timeout-fails-closed-on-sensitive-intent",
+      "rule": "R-G4-11",
+      "kind": "outcome",
+      "outcome": "timed_out",
+      "sensitive_intent": true,
+      "expect_review": true
+    },
+    {
+      "id": "AXG-14/ax-timeout-allows-on-non-sensitive-turn",
+      "rule": "R-G4-11",
+      "kind": "outcome",
+      "outcome": "timed_out",
+      "sensitive_intent": false,
+      "expect_review": false
+    }
+  ]
+}
