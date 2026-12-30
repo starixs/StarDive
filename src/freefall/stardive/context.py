@@ -614,6 +614,12 @@ def _load_keychain_key(
     return None, 0
 
 
+def _has_macos_default_keychain() -> bool:
+    from freefall.raixis_auth import has_macos_default_keychain
+
+    return has_macos_default_keychain()
+
+
 def _save_keychain_key(
     service: str,
     account: str,
@@ -639,6 +645,9 @@ def _save_keychain_key(
         except (OSError, subprocess.SubprocessError):
             proc = None
     else:
+        if _run_security is _DEFAULT_RUN_SECURITY and sys.platform == "darwin" and not _has_macos_default_keychain():
+            _log.warning("stardive_keychain_save_skipped service=%s reason=no_default_keychain", service)
+            return False
         proc = _run_security([_SECURITY_BIN, "-i"], input_text=cmd)
     return proc is not None and proc.returncode == 0
 
@@ -707,12 +716,26 @@ def load_or_create_local_key(
     if want_keychain:
         service = keychain_service or _keychain_service()
         cache_key = (service, STARDIVE_KEYCHAIN_ACCOUNT)
-        use_cache = security_runner is None and _run_security is _DEFAULT_RUN_SECURITY and not legacy_path.exists()
+        using_real_security = security_runner is None and _run_security is _DEFAULT_RUN_SECURITY
+        if using_real_security and secrets_store.is_app_keychain_owned():
+            _log.warning("stardive_keychain_app_owned_missing_memory_key service=%s", service)
+            raise KeychainUnavailableError(
+                f"macOS Keychain is owned by StarDive.app but no memory key was provided for {service}; "
+                "refusing /usr/bin/security fallback",
+                returncode=None,
+            )
+        use_cache = using_real_security and not legacy_path.exists()
         if use_cache:
             with _KEYCHAIN_KEY_CACHE_LOCK:
                 cached = _KEYCHAIN_KEY_CACHE.get(cache_key)
             if cached is not None:
                 return cached
+        if using_real_security and sys.platform == "darwin" and not _has_macos_default_keychain():
+            _log.warning("stardive_keychain_unavailable service=%s reason=no_default_keychain", service)
+            raise KeychainUnavailableError(
+                f"macOS default Keychain not found for {service}; refusing interactive Keychain prompt",
+                returncode=-25307,
+            )
         existing, rc = _load_keychain_key(service, STARDIVE_KEYCHAIN_ACCOUNT, runner=security_runner)
         if existing is not None:
             if legacy_path.exists():

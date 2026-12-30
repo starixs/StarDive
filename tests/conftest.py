@@ -125,6 +125,31 @@ def _isolate_raixis_credentials_in_tests(tmp_path_factory: pytest.TempPathFactor
     monkeypatch.setenv("SEEDDIVE_RAIXIS_CREDENTIAL_FILE", cred_path)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_memory_key_in_tests(monkeypatch: pytest.MonkeyPatch):
+    """Prevent offline tests from touching the host macOS Keychain, Windows DPAPI, or home key file.
+
+    Without a deterministic per-test STARDIVE_MEMORY_KEY, any encrypted ColdMemoryStore
+    invokes `/usr/bin/security` on macOS (triggering a blocking SecurityAgent "keychain
+    cannot be found" dialog under ephemeral HOME dirs) or writes into `~/.stardive` /
+    `~/.local/share/stardive`. Tests that explicitly exercise Keychain or DPAPI key loading
+    delenv STARDIVE_MEMORY_KEY and inject a fake runner/backend.
+    """
+    from freefall import secrets_store
+    from freefall.stardive import context as sd_context
+
+    secrets_store.reset()
+    with sd_context._KEYCHAIN_KEY_CACHE_LOCK:
+        sd_context._KEYCHAIN_KEY_CACHE.clear()
+    monkeypatch.delenv("FREEFALL_KEYCHAIN_OWNER", raising=False)
+    monkeypatch.delenv("FREEFALL_SECRETS_STDIN", raising=False)
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "pytest-isolated-stardive-memory-key")
+    yield
+    secrets_store.reset()
+    with sd_context._KEYCHAIN_KEY_CACHE_LOCK:
+        sd_context._KEYCHAIN_KEY_CACHE.clear()
+
+
 @pytest.fixture
 def official_build(monkeypatch: pytest.MonkeyPatch):
     """Exercise the real release policy, including sign-in and provider filtering."""

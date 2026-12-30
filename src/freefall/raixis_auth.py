@@ -22,6 +22,7 @@ from __future__ import annotations
 import atexit
 import base64
 import contextlib
+import ctypes
 import errno
 import hashlib
 import hmac
@@ -612,6 +613,62 @@ class FileCredentialStore:
                 pass
 
 
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
+_MACOS_KEYCHAIN_LIB_LOCK = threading.Lock()
+_MACOS_KEYCHAIN_LIBS: tuple[Any, Any] | None = None
+_MACOS_KEYCHAIN_LIBS_FAILED = False
+
+
+def has_macos_default_keychain() -> bool:
+    """Return True when macOS has a default Keychain without triggering SecurityAgent UI.
+
+    Invoking `/usr/bin/security -i` (`add-generic-password`) or `SecKeychainAddGenericPassword`
+    when no default Keychain exists (for example under an ephemeral `HOME` or headless
+    environment) makes macOS SecurityAgent pop a blocking "A keychain cannot be found to store
+    ... / Reset To Defaults" dialog. Probing `SecKeychainCopyDefault` first fails closed
+    non-interactively.
+    """
+    global _MACOS_KEYCHAIN_LIBS, _MACOS_KEYCHAIN_LIBS_FAILED
+    if sys.platform != "darwin":
+        return True
+    libs = _MACOS_KEYCHAIN_LIBS
+    if libs is None and not _MACOS_KEYCHAIN_LIBS_FAILED:
+        with _MACOS_KEYCHAIN_LIB_LOCK:
+            libs = _MACOS_KEYCHAIN_LIBS
+            if libs is None and not _MACOS_KEYCHAIN_LIBS_FAILED:
+                try:
+                    sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+                    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+                    sec.SecKeychainCopyDefault.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+                    sec.SecKeychainCopyDefault.restype = ctypes.c_int32
+                    cf.CFRelease.argtypes = [ctypes.c_void_p]
+                    cf.CFRelease.restype = None
+                    libs = (sec, cf)
+                    _MACOS_KEYCHAIN_LIBS = libs
+                except (OSError, AttributeError):
+                    _MACOS_KEYCHAIN_LIBS_FAILED = True
+                    libs = None
+    if libs is not None:
+        sec, cf = libs
+        ref = ctypes.c_void_p()
+        status = sec.SecKeychainCopyDefault(ctypes.byref(ref))
+        if status == 0 and ref.value:
+            cf.CFRelease(ref)
+            return True
+        return False
+    try:
+        proc = _DEFAULT_SUBPROCESS_RUN(
+            ["/usr/bin/security", "default-keychain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 class MacOSKeychainStore:
     """macOS login Keychain store shared with StarDive.app.
 
@@ -659,6 +716,13 @@ class MacOSKeychainStore:
         cmd = f'add-generic-password -U -s "{self.service}" -a "{self.account}" -w "{encoded}"\n'
         if len(cmd.encode("ascii")) > _MAX_SECURITY_LINE_BYTES:
             raise RaixisAuthError("Raixis session payload exceeds macOS Keychain command limit")
+        if (
+            self._runner is None
+            and subprocess.run is _DEFAULT_SUBPROCESS_RUN
+            and sys.platform == "darwin"
+            and not has_macos_default_keychain()
+        ):
+            raise RaixisAuthError("macOS default Keychain is not available")
         proc = self._exec([self._security, "-i"], input_text=cmd)
         if proc.returncode != 0:
             raise RaixisAuthError(f"failed to save Raixis session to macOS Keychain (exit {proc.returncode})")
