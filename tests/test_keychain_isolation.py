@@ -52,6 +52,8 @@ def test_conftest_isolates_encrypted_cold_memory_store_from_host_keychain(tmp_pa
     empty_home = tmp_path / "empty-home"
     empty_home.mkdir()
     monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("USERPROFILE", str(empty_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: empty_home))
     _forbid_security_popen(monkeypatch)
 
     db_path = tmp_path / "isolated.sqlite"
@@ -99,10 +101,12 @@ def test_memory_key_fails_closed_without_default_keychain_and_degrades_agent_to_
         session.owner = True
         session.set_memory("偏好：简洁", enabled=True)
         agent = QwenDirectLiveAgent(session, adapter=qwen_realtime.QwenRealtimeAdapter("offline"))
-        assert agent._managed_disk_db is False
-        assert agent.context.store.path == ":memory:"
-        assert not (data_dir / "stardive-memory.sqlite").exists()
-        asyncio.run(agent.close())
+        try:
+            assert agent._managed_disk_db is False
+            assert agent.context.store.path == ":memory:"
+            assert not (data_dir / "stardive-memory.sqlite").exists()
+        finally:
+            asyncio.run(agent.close())
     finally:
         session.tasks.close()
 
@@ -117,6 +121,7 @@ def test_memory_key_refuses_security_cli_when_app_owns_keychain(tmp_path, monkey
 
     with pytest.raises(KeychainUnavailableError, match="StarDive.app"):
         load_or_create_local_key(use_keychain=True, keychain_service="com.starixs.TestAppOwned")
+    assert sd_context._save_keychain_key("com.starixs.TestAppOwned", "stardive-memory-key", b"K" * 32) is False
     assert not (tmp_path / ".local" / "share" / "stardive" / ".stardive_mem.key").exists()
 
 
@@ -155,8 +160,10 @@ def test_speaker_profile_keychain_write_fails_closed_without_default_keychain(mo
             return self._impl(*args)
 
     class FakeLib:
-        def __init__(self, copy_default_status: int):
+        def __init__(self, copy_default_status: int, *, default_handle: int | None = 0x1234):
             self._copy_default_status = copy_default_status
+            self._default_handle = default_handle
+            self.add_keychain_arg = None
             self.SecKeychainFindGenericPassword = FakeFn(self._find)
             self.SecKeychainAddGenericPassword = FakeFn(self._add)
             self.SecKeychainItemModifyAttributesAndData = FakeFn(lambda *_a: 0)
@@ -171,13 +178,14 @@ def test_speaker_profile_keychain_write_fails_closed_without_default_keychain(mo
 
         def _copy_default(self, out_ptr):
             calls.append("copy_default")
-            if self._copy_default_status == 0:
-                out_ptr._obj.value = 0x1234
+            if self._copy_default_status == 0 and self._default_handle is not None:
+                out_ptr._obj.value = self._default_handle
             return self._copy_default_status
 
         def _add(self, *args):
             calls.append("add")
-            if self._copy_default_status != 0:
+            self.add_keychain_arg = args[0]
+            if self._copy_default_status != 0 or self._default_handle is None:
                 raise AssertionError("SecKeychainAddGenericPassword must not be called without a default Keychain")
             return 0
 
@@ -193,10 +201,68 @@ def test_speaker_profile_keychain_write_fails_closed_without_default_keychain(mo
         backend.write(b"synthetic-voiceprint")
     assert calls == ["find", "copy_default"]
 
-    # 2. Default Keychain present -> releases default ref and proceeds to SecKeychainAddGenericPassword.
+    # 2. Zero status with NULL keychain handle -> fails closed without calling CFRelease or Add.
     calls.clear()
-    fake_ok = FakeLib(copy_default_status=0)
+    fake_null = FakeLib(copy_default_status=0, default_handle=None)
+    monkeypatch.setattr(ct, "CDLL", lambda _path: fake_null)
+    with pytest.raises(SpeakerProfileError, match="-25307"):
+        KeychainProfileBackend().write(b"synthetic-voiceprint")
+    assert calls == ["find", "copy_default"]
+
+    # 3. Default Keychain present -> passes default handle to Add and releases it in finally.
+    calls.clear()
+    fake_ok = FakeLib(copy_default_status=0, default_handle=0x1234)
     monkeypatch.setattr(ct, "CDLL", lambda _path: fake_ok)
     backend_ok = KeychainProfileBackend()
     backend_ok.write(b"synthetic-voiceprint")
-    assert calls == ["find", "copy_default", "release", "add"]
+    assert calls == ["find", "copy_default", "add", "release"]
+    assert isinstance(fake_ok.add_keychain_arg, ct.c_void_p) and fake_ok.add_keychain_arg.value == 0x1234
+
+
+def test_has_macos_default_keychain_cdll_fallback_and_no_cache_poisoning(monkeypatch):
+    """Monkeypatched ctypes.CDLL never poisons global cache, handles NULL/errors, and falls back to CLI probe."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    # 1. CDLL raising OSError falls back to `/usr/bin/security default-keychain` without poisoning global cache.
+    cli_calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        cli_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="no default keychain")
+
+    monkeypatch.setattr(ct, "CDLL", lambda _path: (_ for _ in ()).throw(OSError("dlopen blocked")))
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert raixis_auth.has_macos_default_keychain() is False
+    assert cli_calls == [["/usr/bin/security", "default-keychain"]]
+    assert raixis_auth._MACOS_KEYCHAIN_LIBS_FAILED is False
+
+    # 2. Zero status with NULL keychain ref returns False without calling CFRelease.
+    released: list[object] = []
+
+    class NullRefFn:
+        def __init__(self, impl):
+            self._impl = impl
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    class NullRefLib:
+        def __init__(self):
+            self.SecKeychainCopyDefault = NullRefFn(lambda _out_ptr: 0)
+            self.CFRelease = NullRefFn(lambda ref: released.append(ref))
+
+    monkeypatch.setattr(ct, "CDLL", lambda _path: NullRefLib())
+    assert raixis_auth.has_macos_default_keychain() is False
+    assert released == []
+
+    # 3. SecKeychainCopyDefault raising OSError fails closed to False.
+    class RaisingLib:
+        def __init__(self):
+            self.SecKeychainCopyDefault = NullRefFn(lambda _out_ptr: (_ for _ in ()).throw(OSError("boom")))
+            self.CFRelease = NullRefFn(lambda ref: released.append(ref))
+
+    monkeypatch.setattr(ct, "CDLL", lambda _path: RaisingLib())
+    assert raixis_auth.has_macos_default_keychain() is False
+    assert released == []

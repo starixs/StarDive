@@ -132,8 +132,10 @@ def _isolate_memory_key_in_tests(monkeypatch: pytest.MonkeyPatch):
     Without a deterministic per-test STARDIVE_MEMORY_KEY, any encrypted ColdMemoryStore
     invokes `/usr/bin/security` on macOS (triggering a blocking SecurityAgent "keychain
     cannot be found" dialog under ephemeral HOME dirs) or writes into `~/.stardive` /
-    `~/.local/share/stardive`. Tests that explicitly exercise Keychain or DPAPI key loading
-    delenv STARDIVE_MEMORY_KEY and inject a fake runner/backend.
+    `~/.local/share/stardive`. Because STARDIVE_MEMORY_KEY takes precedence over
+    explicit `key_path` as well as Keychain/DPAPI lookups, tests that explicitly exercise
+    Keychain, DPAPI, or `key_path` key loading delenv STARDIVE_MEMORY_KEY and inject a
+    fake runner/backend.
     """
     from freefall import secrets_store
     from freefall.stardive import context as sd_context

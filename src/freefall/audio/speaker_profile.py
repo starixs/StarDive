@@ -239,11 +239,23 @@ class KeychainProfileBackend:
             if data is not None:
                 default_kc = ct.c_void_p()
                 default_status = sec.SecKeychainCopyDefault(ct.byref(default_kc))
-                if default_status == 0 and default_kc.value:
-                    self._cf.CFRelease(default_kc)
-                else:
+                if default_status != 0 or not default_kc.value:
                     self._check(default_status if default_status != 0 else -25307)
-                self._check(sec.SecKeychainAddGenericPassword(*key, len(data), data, None))
+                try:
+                    self._check(
+                        sec.SecKeychainAddGenericPassword(
+                            default_kc,
+                            len(service),
+                            service,
+                            len(account),
+                            account,
+                            len(data),
+                            data,
+                            None,
+                        )
+                    )
+                finally:
+                    self._cf.CFRelease(default_kc)
             return None
         self._check(code)
         try:

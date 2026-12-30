@@ -569,6 +569,11 @@ def _run_security(argv: list[str], *, input_text: str | None = None) -> subproce
 
 
 _DEFAULT_RUN_SECURITY = _run_security
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
+
+
+def _using_real_security(runner: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> bool:
+    return runner is None and _run_security is _DEFAULT_RUN_SECURITY and subprocess.run is _DEFAULT_SUBPROCESS_RUN
 
 
 def _load_keychain_key(
@@ -645,9 +650,15 @@ def _save_keychain_key(
         except (OSError, subprocess.SubprocessError):
             proc = None
     else:
-        if _run_security is _DEFAULT_RUN_SECURITY and sys.platform == "darwin" and not _has_macos_default_keychain():
-            _log.warning("stardive_keychain_save_skipped service=%s reason=no_default_keychain", service)
-            return False
+        if _using_real_security():
+            from freefall import secrets_store
+
+            if secrets_store.is_app_keychain_owned():
+                _log.warning("stardive_keychain_save_skipped service=%s reason=app_owned", service)
+                return False
+            if sys.platform == "darwin" and not _has_macos_default_keychain():
+                _log.warning("stardive_keychain_save_skipped service=%s reason=no_default_keychain", service)
+                return False
         proc = _run_security([_SECURITY_BIN, "-i"], input_text=cmd)
     return proc is not None and proc.returncode == 0
 
@@ -716,7 +727,7 @@ def load_or_create_local_key(
     if want_keychain:
         service = keychain_service or _keychain_service()
         cache_key = (service, STARDIVE_KEYCHAIN_ACCOUNT)
-        using_real_security = security_runner is None and _run_security is _DEFAULT_RUN_SECURITY
+        using_real_security = _using_real_security(security_runner)
         if using_real_security and secrets_store.is_app_keychain_owned():
             _log.warning("stardive_keychain_app_owned_missing_memory_key service=%s", service)
             raise KeychainUnavailableError(
@@ -759,7 +770,7 @@ def load_or_create_local_key(
                 migrated = raw[:32]
                 if _save_keychain_key(service, STARDIVE_KEYCHAIN_ACCOUNT, migrated, runner=security_runner):
                     _secure_unlink(legacy_path)
-                    if security_runner is None and _run_security is _DEFAULT_RUN_SECURITY:
+                    if using_real_security:
                         with _KEYCHAIN_KEY_CACHE_LOCK:
                             _KEYCHAIN_KEY_CACHE[cache_key] = migrated
                 return migrated

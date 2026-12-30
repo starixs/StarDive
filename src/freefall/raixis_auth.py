@@ -614,9 +614,23 @@ class FileCredentialStore:
 
 
 _DEFAULT_SUBPROCESS_RUN = subprocess.run
+_DEFAULT_CDLL = ctypes.CDLL
 _MACOS_KEYCHAIN_LIB_LOCK = threading.Lock()
 _MACOS_KEYCHAIN_LIBS: tuple[Any, Any] | None = None
 _MACOS_KEYCHAIN_LIBS_FAILED = False
+
+
+def _load_macos_keychain_libs() -> tuple[Any, Any] | None:
+    try:
+        sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        sec.SecKeychainCopyDefault.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        sec.SecKeychainCopyDefault.restype = ctypes.c_int32
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+        return (sec, cf)
+    except (OSError, AttributeError):
+        return None
 
 
 def has_macos_default_keychain() -> bool:
@@ -631,33 +645,34 @@ def has_macos_default_keychain() -> bool:
     global _MACOS_KEYCHAIN_LIBS, _MACOS_KEYCHAIN_LIBS_FAILED
     if sys.platform != "darwin":
         return True
-    libs = _MACOS_KEYCHAIN_LIBS
-    if libs is None and not _MACOS_KEYCHAIN_LIBS_FAILED:
-        with _MACOS_KEYCHAIN_LIB_LOCK:
-            libs = _MACOS_KEYCHAIN_LIBS
-            if libs is None and not _MACOS_KEYCHAIN_LIBS_FAILED:
-                try:
-                    sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
-                    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-                    sec.SecKeychainCopyDefault.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-                    sec.SecKeychainCopyDefault.restype = ctypes.c_int32
-                    cf.CFRelease.argtypes = [ctypes.c_void_p]
-                    cf.CFRelease.restype = None
-                    libs = (sec, cf)
-                    _MACOS_KEYCHAIN_LIBS = libs
-                except (OSError, AttributeError):
-                    _MACOS_KEYCHAIN_LIBS_FAILED = True
-                    libs = None
+    using_real_cdll = ctypes.CDLL is _DEFAULT_CDLL
+    libs: tuple[Any, Any] | None
+    if using_real_cdll:
+        libs = _MACOS_KEYCHAIN_LIBS
+        if libs is None and not _MACOS_KEYCHAIN_LIBS_FAILED:
+            with _MACOS_KEYCHAIN_LIB_LOCK:
+                libs = _MACOS_KEYCHAIN_LIBS
+                if libs is None and not _MACOS_KEYCHAIN_LIBS_FAILED:
+                    libs = _load_macos_keychain_libs()
+                    if libs is not None:
+                        _MACOS_KEYCHAIN_LIBS = libs
+                    else:
+                        _MACOS_KEYCHAIN_LIBS_FAILED = True
+    else:
+        libs = _load_macos_keychain_libs()
     if libs is not None:
         sec, cf = libs
         ref = ctypes.c_void_p()
-        status = sec.SecKeychainCopyDefault(ctypes.byref(ref))
+        try:
+            status = sec.SecKeychainCopyDefault(ctypes.byref(ref))
+        except (OSError, ctypes.ArgumentError, TypeError, ValueError):
+            return False
         if status == 0 and ref.value:
             cf.CFRelease(ref)
             return True
         return False
     try:
-        proc = _DEFAULT_SUBPROCESS_RUN(
+        proc = subprocess.run(
             ["/usr/bin/security", "default-keychain"],
             capture_output=True,
             text=True,
@@ -718,6 +733,7 @@ class MacOSKeychainStore:
             raise RaixisAuthError("Raixis session payload exceeds macOS Keychain command limit")
         if (
             self._runner is None
+            and self._security == "/usr/bin/security"
             and subprocess.run is _DEFAULT_SUBPROCESS_RUN
             and sys.platform == "darwin"
             and not has_macos_default_keychain()
