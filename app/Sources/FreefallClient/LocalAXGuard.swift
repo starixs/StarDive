@@ -1,3 +1,4 @@
+// @contract: docs/design/client-contract.md (§4.1 Gate 4) & protocol/client-contract/ax_guard_cases.json,parity_matrix.json — keep macOS/Windows symmetric
 import AppKit
 import ApplicationServices
 import Foundation
@@ -259,28 +260,52 @@ public final class LocalAXGuard {
     public let riskKeywords: [String]
     public let safePhrases: [String]
     public let countdownSeconds: Double
-    private let reader: (CGPoint) -> AXTargetSnapshot?
+    private let outcomeReader: (CGPoint) -> AXReadOutcome
     private let prompt: (ClickPacingRequest) -> ClickPacingDecision
 
     public init(
         riskKeywords: [String] = LocalAXGuard.defaultRiskKeywords,
         safePhrases: [String] = LocalAXGuard.defaultSafePhrases,
         countdownSeconds: Double = LocalAXGuard.defaultCountdown,
-        reader: @escaping (CGPoint) -> AXTargetSnapshot? = LocalAXGuard.systemAXRead,
+        outcomeReader: @escaping (CGPoint) -> AXReadOutcome = LocalAXGuard.systemAXReadOutcome,
         prompt: @escaping (ClickPacingRequest) -> ClickPacingDecision
     ) {
         self.riskKeywords = riskKeywords
         self.safePhrases = safePhrases
         self.countdownSeconds = countdownSeconds
-        self.reader = reader
+        self.outcomeReader = outcomeReader
         self.prompt = prompt
     }
 
-    /// Inspect the target point via AX. Returns `.proceed` immediately for safe/unknown targets;
-    /// triggers the `ClickPacing` countdown prompt only when a high-risk keyword matches.
-    public func review(point: CGPoint, verb: String) -> ClickPacingDecision {
-        guard let snap = reader(point) else { return .proceed }
-        return reviewOutcome(.resolved(snap), point: point, verb: verb)
+    public convenience init(
+        riskKeywords: [String] = LocalAXGuard.defaultRiskKeywords,
+        safePhrases: [String] = LocalAXGuard.defaultSafePhrases,
+        countdownSeconds: Double = LocalAXGuard.defaultCountdown,
+        reader: @escaping (CGPoint) -> AXTargetSnapshot?,
+        prompt: @escaping (ClickPacingRequest) -> ClickPacingDecision
+    ) {
+        self.init(
+            riskKeywords: riskKeywords,
+            safePhrases: safePhrases,
+            countdownSeconds: countdownSeconds,
+            outcomeReader: { pt in reader(pt).map(AXReadOutcome.resolved) ?? .empty },
+            prompt: prompt
+        )
+    }
+
+    /// Inspect the target point via structured `AXReadOutcome` and evaluate via `reviewOutcome`.
+    /// Fails closed on AX timeout/unavailable when `sensitiveIntent` or `hasHighRiskDialog` is active,
+    /// while preserving ADR 0001 `.proceed` for ordinary non-sensitive clicks.
+    public func review(point: CGPoint, verb: String,
+                       sensitiveIntent: Bool = false,
+                       hasHighRiskDialog: Bool = false) -> ClickPacingDecision {
+        reviewOutcome(
+            outcomeReader(point),
+            point: point,
+            verb: verb,
+            sensitiveIntent: sensitiveIntent,
+            hasHighRiskDialog: hasHighRiskDialog
+        )
     }
 
     /// Fail closed on AX IPC timeout/unavailable only when the active intent is

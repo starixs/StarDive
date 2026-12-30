@@ -2,8 +2,10 @@
 
 Freefall has one brain and one client per OS. The brain (Python) plans. Each
 client captures the screen, reads accessibility, and acts. They speak one
-protocol, written down in `protocol/` and checked against every
-implementation by tests.
+protocol, written down in `protocol/` and governed by
+[`docs/design/client-contract.md`](../docs/design/client-contract.md) and
+[`protocol/client-contract/parity_matrix.json`](../protocol/client-contract/parity_matrix.json)
+(bidirectional macOS ↔ Windows parity; see [`protocol/client-contract/README.md`](../protocol/client-contract/README.md)).
 
 ## Layout
 

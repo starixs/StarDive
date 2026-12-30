@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§4.1 Gate 4) & protocol/client-contract/ax_guard_cases.json,parity_matrix.json — keep Windows/macOS symmetric
 //! Shared OS-neutral Gate 4 local high-risk semantic review rules (`LocalAXGuard`).
 //!
 //! Ported from macOS `app/Sources/FreefallClient/LocalAXGuard.swift` so Windows and
@@ -971,8 +972,8 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
 fn normalize_key_name(raw: &str) -> String {
     let lower = raw.trim().to_lowercase();
     match lower.as_str() {
-        "backspace" | "bksp" => return "backspace".into(),
-        "delete" | "del" | "forwarddelete" => return "forwarddelete".into(),
+        "delete" | "backspace" | "bksp" => return "backspace".into(),
+        "del" | "forwarddelete" => return "forwarddelete".into(),
         _ => {}
     }
     match crate::plan::canonical_plan_key(&lower).as_str() {
@@ -985,7 +986,7 @@ fn normalize_key_name(raw: &str) -> String {
 }
 
 /// Returns a human-readable label when `keys` combined with `held` forms a destructive
-/// delete or force-close chord (covers both Windows and macOS conventions).
+/// delete chord (matching macOS `LocalAXGuard.matchRiskKeyChord` and `R-G4-07`).
 pub fn match_risk_key_chord(keys: &[String], held: &[String]) -> Option<&'static str> {
     let mut norm: Vec<String> = keys.iter().chain(held.iter()).map(|s| normalize_key_name(s)).collect();
     norm.sort();
@@ -1006,33 +1007,6 @@ pub fn match_risk_key_chord(keys: &[String], held: &[String]) -> Option<&'static
     }
     if has("shift") && has("forwarddelete") {
         return Some("Shift+Delete");
-    }
-    None
-}
-
-/// Returns a human-readable label when a command presses/holds a delete or
-/// backspace key while `sensitive_intent` is active (e.g. deleting text or
-/// items in a document/list where the control may have a non-generic title).
-/// Non-sensitive typo edits never invoke this gate.
-pub fn match_sensitive_delete_key(line: &Line, held: &[String]) -> Option<&'static str> {
-    let keys: Vec<&str> = match line {
-        Line::Press { keys } => keys.iter().map(String::as_str).collect(),
-        Line::Hold { key } => vec![key.as_str()],
-        _ => return None,
-    };
-    let mut norm: Vec<String> = keys
-        .into_iter()
-        .chain(held.iter().map(String::as_str))
-        .map(normalize_key_name)
-        .collect();
-    norm.sort();
-    norm.dedup();
-    let has = |k: &str| norm.iter().any(|x| x == k);
-    if has("forwarddelete") {
-        return Some(if has("control") { "Ctrl+Delete" } else { "Delete" });
-    }
-    if has("backspace") {
-        return Some(if has("control") { "Ctrl+Backspace" } else { "Backspace" });
     }
     None
 }
@@ -1277,9 +1251,11 @@ mod tests {
     #[test]
     fn destructive_chords_and_timeout_fail_closed_on_sensitive_intent() {
         assert_eq!(
-            match_risk_key_chord(&["shift".into(), "delete".into()], &[]),
+            match_risk_key_chord(&["shift".into(), "forwarddelete".into()], &[]),
             Some("Shift+Delete")
         );
+        // Per R-CMD-09, canonical "delete" is Backspace; Shift+Backspace is not Shift+ForwardDelete.
+        assert_eq!(match_risk_key_chord(&["shift".into(), "delete".into()], &[]), None);
         // Ordinary close chord Alt+F4 does not trigger destructive Gate 4 review (1:1 with macOS Cmd+Q/Cmd+W).
         assert_eq!(match_risk_key_chord(&["alt".into(), "f4".into()], &[]), None);
         assert_eq!(match_risk_key_chord(&["ctrl".into(), "c".into()], &[]), None);
@@ -1347,56 +1323,33 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_delete_key_triggers_only_for_delete_and_backspace() {
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["backspace".into()]
-                },
-                &[]
-            ),
-            Some("Backspace")
-        );
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["delete".into()]
-                },
-                &[]
-            ),
-            Some("Delete")
-        );
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["ctrl".into(), "backspace".into()]
-                },
-                &[]
-            ),
-            Some("Ctrl+Backspace")
-        );
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["ctrl".into(), "delete".into()]
-                },
-                &[]
-            ),
-            Some("Ctrl+Delete")
-        );
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["ctrl".into(), "c".into()]
-                },
-                &[]
-            ),
-            None
-        );
-        assert_eq!(
-            match_sensitive_delete_key(&Line::Type { text: "delete".into() }, &[]),
-            None
-        );
+    fn risk_key_chord_matches_macos_and_r_g4_07_semantics() {
+        let chord = |keys: &[&str], held: &[&str]| {
+            let k: Vec<String> = keys.iter().map(|s| (*s).into()).collect();
+            let h: Vec<String> = held.iter().map(|s| (*s).into()).collect();
+            match_risk_key_chord(&k, &h)
+        };
+        // Per R-G4-07 / AXG-11: plain Backspace / Delete / forwarddelete and Ctrl+Backspace / Ctrl+Delete
+        // word-editing chords never trigger client Gate 4; only destructive file-delete chords do.
+        for key in ["backspace", "bksp", "delete", "del", "forwarddelete"] {
+            assert_eq!(chord(&[key], &[]), None, "plain {key}");
+            assert_eq!(chord(&["ctrl", key], &[]), None, "ctrl+{key}");
+            assert_eq!(chord(&[key], &["control"]), None, "held control+{key}");
+        }
+        // Per R-CMD-09: canonical "delete" is Backspace, so Shift+Backspace/Shift+delete is not Shift+Delete.
+        assert_eq!(chord(&["shift", "backspace"], &[]), None);
+        assert_eq!(chord(&["shift", "delete"], &[]), None);
+        // Destructive delete chords (AXG-09, AXG-10) remain guarded.
+        assert_eq!(chord(&["cmd", "delete"], &[]), Some("⌘Delete"));
+        assert_eq!(chord(&["cmd", "backspace"], &[]), Some("⌘Delete"));
+        assert_eq!(chord(&["cmd", "forwarddelete"], &[]), Some("⌘Delete"));
+        assert_eq!(chord(&["cmd", "shift", "delete"], &[]), Some("⌘⇧Delete"));
+        assert_eq!(chord(&["cmd", "option", "delete"], &[]), Some("⌘⌥Delete"));
+        assert_eq!(chord(&["cmd", "option", "shift", "delete"], &[]), Some("⌘⌥⇧Delete"));
+        assert_eq!(chord(&["shift", "forwarddelete"], &[]), Some("Shift+Delete"));
+        assert_eq!(chord(&["shift", "del"], &[]), Some("Shift+Delete"));
+        assert_eq!(chord(&["forwarddelete"], &["shift"]), Some("Shift+Delete"));
+        assert_eq!(chord(&["ctrl", "c"], &[]), None);
     }
 
     #[test]

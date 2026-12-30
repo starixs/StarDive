@@ -63,7 +63,8 @@ public final class UserInputTap {
 
     public static let mask: CGEventMask = {
         let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
-                                    .leftMouseUp, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .scrollWheel]
+                                    .leftMouseUp, .rightMouseUp, .otherMouseUp, .mouseMoved, .leftMouseDragged,
+                                    .rightMouseDragged, .otherMouseDragged, .scrollWheel]
         return types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
     }()
 
@@ -120,7 +121,8 @@ public final class UserInputTap {
         if d != .ignore {
             onDecision?(d, input)
         } else if !input.isOurs,
-                  input.kind == .keyDown || input.kind == .mouseDown || input.kind == .scroll || input.kind == .mouseDrag {
+                  input.kind == .keyDown || input.kind == .mouseDown || input.kind == .mouseUp
+                      || input.kind == .scroll || input.kind == .mouseDrag {
             onPhysicalActivity?(input)
         }
         return d

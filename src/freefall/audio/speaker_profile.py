@@ -216,6 +216,8 @@ class KeychainProfileBackend:
         self._sec.SecKeychainItemDelete.restype = ct.c_int32
         self._sec.SecKeychainItemFreeContent.argtypes = [ct.c_void_p, ct.c_void_p]
         self._sec.SecKeychainItemFreeContent.restype = ct.c_int32
+        self._sec.SecKeychainCopyDefault.argtypes = [ct.POINTER(ct.c_void_p)]
+        self._sec.SecKeychainCopyDefault.restype = ct.c_int32
         self._cf.CFRelease.argtypes = [ct.c_void_p]
         self._cf.CFRelease.restype = None
 
@@ -235,7 +237,25 @@ class KeychainProfileBackend:
         )
         if code == -25300:  # errSecItemNotFound
             if data is not None:
-                self._check(sec.SecKeychainAddGenericPassword(*key, len(data), data, None))
+                default_kc = ct.c_void_p()
+                default_status = sec.SecKeychainCopyDefault(ct.byref(default_kc))
+                if default_status != 0 or not default_kc.value:
+                    self._check(default_status if default_status != 0 else -25307)
+                try:
+                    self._check(
+                        sec.SecKeychainAddGenericPassword(
+                            default_kc,
+                            len(service),
+                            service,
+                            len(account),
+                            account,
+                            len(data),
+                            data,
+                            None,
+                        )
+                    )
+                finally:
+                    self._cf.CFRelease(default_kc)
             return None
         self._check(code)
         try:

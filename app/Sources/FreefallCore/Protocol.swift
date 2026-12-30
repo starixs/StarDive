@@ -328,6 +328,7 @@ public struct LiveActivity: Codable, Equatable, Sendable {
     public var interrupted: Bool?
     public var cancel_actions: Bool?
     public var manual_input: Bool?
+    public var epoch: Int?
 }
 
 public struct FrameRequest: Codable, Equatable, Sendable {

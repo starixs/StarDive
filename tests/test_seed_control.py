@@ -1732,3 +1732,63 @@ def test_unverified_desktop_effect_preserves_unknown_receipt():
     from freefall.live.seed_trace import error_code
 
     assert error_code("effect_unknown") == "effect_unknown"
+
+
+def test_qwen_direct_release_held_keys_preserves_pending_confirm_token():
+    from types import SimpleNamespace
+    from freefall.config import Config
+    from freefall.live.qwen_direct import QwenDirectLiveAgent, _PendingConfirm
+    from freefall.server.session import Session
+    from freefall.stardive.dsl import ActionCommand
+
+    class _NoopWS:
+        async def send(self, text: str) -> None:
+            return None
+
+    class _NoopAdapter:
+        arch = "realtime"
+        model = "test"
+
+        async def open(self, system_prompt: str) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    async def run():
+        s = Session(Config(stt="none"), _NoopWS())
+        s.mode = "drive"
+        s.capture_mode = "screen"
+        dispatched: list[str] = []
+
+        async def fake_dispatch(cmd, step):
+            dispatched.append(f"{cmd.verb} {cmd.args.get('key', '')}".strip())
+            step.acknowledged_at = 1.0
+
+        s.dispatch = fake_dispatch  # type: ignore[method-assign]
+        s.ring.newest = lambda: SimpleNamespace(width=1000, height=1000, seq=1)  # type: ignore[method-assign]
+
+        agent = QwenDirectLiveAgent(s, spec="qwen-direct:test", adapter=_NoopAdapter(), db_path=":memory:")
+        try:
+            pending = _PendingConfirm(
+                token="cfm_0123456789abcdef",
+                summary="Delete item",
+                cmd=ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500"),
+                line="click 500 500",
+                mode="drive",
+                sensitive_intent=True,
+                goal_text="delete item",
+                created_at=1.0,
+            )
+            agent._pending_confirm = pending
+            agent._held_keys = ["shift", "control"]
+
+            await agent._release_held_keys()
+
+            assert agent._held_keys == []
+            assert agent._pending_confirm is pending
+            assert dispatched == ["release all"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
