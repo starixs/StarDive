@@ -2222,7 +2222,18 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
     if let Some(home) = service_home_dir() {
         let _ = update_cleanup::record_pending_installer_update(&home, env!("CARGO_PKG_VERSION"), &version);
     }
+    // Release resident Python Brain and active bridge/audio handles BEFORE spawning
+    // the overwrite installer so `brain\python\python.exe` is unlocked on entry.
+    let pre_stop_app = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        pre_stop_app.state::<session_host::SessionHost>().stop_active();
+        pre_stop_app.state::<native_audio::NativeAudioService>().stop(None);
+        notify_stop(&pre_stop_app);
+        pre_stop_app.state::<brain_manager::BrainManager>().stop_resident();
+    })
+    .await;
     let mut installer_cmd = Command::new(&installer);
+    installer_cmd.arg(format!("/WAITPID={}", std::process::id()));
     installer_cmd.current_dir(installer.parent().ok_or("无法定位更新目录")?);
     spawn_breakaway(&mut installer_cmd, 0).map_err(|err| {
         log_bridge_error("update_installer_spawn", None, err.raw_os_error(), None);
@@ -2520,6 +2531,12 @@ fn main() {
                                 Some(report.pruned_versions.len() as i64),
                             );
                         }
+                    }
+                    if let Ok(exe) = std::env::current_exe()
+                        && let Some(install_dir) = exe.parent()
+                        && update_cleanup::reclaim_discarded_rollback_dir(install_dir)
+                    {
+                        log_bridge_note("INFO", "rollback_dir_reclaimed", None, None, None);
                     }
                 });
             island::start(island.clone())?;
