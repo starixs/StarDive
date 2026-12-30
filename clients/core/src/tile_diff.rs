@@ -106,18 +106,22 @@ pub fn aligned_frame_size(src_w: u32, src_h: u32, budget_tokens: u32, tile_size:
 
     let mut c = cols.round_ties_even().max(1.0) as u32;
     let mut r = rows.round_ties_even().max(1.0) as u32;
-    if r == 1 {
-        c = c.min(budget_tokens);
-    } else if c == 1 {
-        r = r.min(budget_tokens);
-    }
+    // Strict O(1) reduction (<= 2 iterations) bit-for-bit identical to
+    // decrementing the larger axis by 1 until `c * r <= budget_tokens`.
     while u64::from(c) * u64::from(r) > u64::from(budget_tokens) {
-        if c >= r && c > 1 {
-            c -= 1;
-        } else if r > 1 {
-            r -= 1;
+        if c > r {
+            c = (budget_tokens / r).max(r);
+        } else if r > c {
+            r = (budget_tokens / c).max(c);
         } else {
-            break;
+            let s = budget_tokens.isqrt().max(1);
+            if u64::from(s) * u64::from(s.saturating_add(1)) <= u64::from(budget_tokens) && s < c {
+                c = s;
+                r = s + 1;
+            } else {
+                c = s;
+                r = s;
+            }
         }
     }
     (c.saturating_mul(tile_size), r.saturating_mul(tile_size))
@@ -1596,8 +1600,10 @@ mod tests {
         assert_eq!(aligned_frame_size(u32::MAX, 1, 768, 1), (768, 1));
         let (max_w, max_h) = aligned_frame_size(u32::MAX, 1, u32::MAX, 1);
         assert!(u64::from(max_w) * u64::from(max_h) <= u64::from(u32::MAX));
-        let (sq_w, sq_h) = aligned_frame_size(u32::MAX, u32::MAX, u32::MAX, 1);
-        assert!(u64::from(sq_w) * u64::from(sq_h) <= u64::from(u32::MAX));
+        for (sw, sh) in [(u32::MAX, 3), (3, u32::MAX), (u32::MAX, u32::MAX)] {
+            let (bw, bh) = aligned_frame_size(sw, sh, u32::MAX, 1);
+            assert!(u64::from(bw) * u64::from(bh) <= u64::from(u32::MAX));
+        }
         assert_eq!(aligned_cruise_size(3840, 2160), (1152, 640));
         assert_eq!(aligned_cruise_size(3440, 1440), (1312, 544));
         assert_eq!(aligned_cruise_size(2160, 3840), (640, 1152));
