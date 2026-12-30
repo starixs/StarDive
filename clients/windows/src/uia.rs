@@ -306,6 +306,102 @@ impl UiaAct {
     }
 }
 
+/// Plan an execution-level coordinate left single-click against a UIA element hit at `(x, y)`.
+///
+/// - In foreground `drive` mode (`drive_mode == true`), obeys Contract Rule `R-ERR-05`:
+///   disabled controls, password fields, text inputs (caret placement), containers/canvas,
+///   and controls without a press pattern all return `Ok(None)` so execution falls back
+///   seamlessly to physical mouse click (`hid-events`) without refusing `element_disabled`.
+/// - In `background` mode (`drive_mode == false`), refuses password fields with
+///   `Err("secure_target")` and disabled pressable controls with `Err("element_disabled")`.
+pub fn plan_point_press(
+    role: &str,
+    enabled: bool,
+    is_password: bool,
+    patterns: Patterns,
+    drive_mode: bool,
+) -> Result<Option<UiaAct>, &'static str> {
+    if is_password {
+        return if drive_mode { Ok(None) } else { Err("secure_target") };
+    }
+    if !matches!(role, "button" | "checkbox" | "radio" | "link" | "tab" | "menuitem") {
+        return Ok(None);
+    }
+    if !enabled {
+        return if drive_mode { Ok(None) } else { Err("element_disabled") };
+    }
+    if patterns.invoke {
+        Ok(Some(UiaAct::Invoke))
+    } else if patterns.toggle {
+        Ok(Some(UiaAct::Toggle))
+    } else if patterns.selection_item {
+        Ok(Some(UiaAct::Select))
+    } else if patterns.expand_collapse {
+        Ok(Some(UiaAct::Expand))
+    } else if patterns.default_action {
+        Ok(Some(UiaAct::DefaultAction))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Strip a raw table row down to the privacy-safe `VisibleControls` wire representation
+/// (`ui_<uuid>`), matching macOS `VisibleControls.label` + `VisibleControls.read`:
+/// - Only actionable leaf control roles outside dialogs/menu layers and enabled (`enabled != Some(false)`).
+/// - Single-line human-readable display name (`<= 100` chars) required.
+/// - Raw field `value` is unconditionally stripped (`None`); `id` carries `"<ref_uuid>|<automation_id>"`.
+pub fn visible_control_label(el: &AxElement, ref_uuid: &str) -> Option<AxElement> {
+    if !matches!(
+        el.role.as_str(),
+        "button" | "link" | "tab" | "menuitem" | "checkbox" | "radio" | "combobox" | "field"
+    ) {
+        return None;
+    }
+    if el.w <= 0 || el.h <= 0 || el.enabled == Some(false) || el.dialog.is_some() || el.layer.is_some() {
+        return None;
+    }
+    let raw_id = el.id.as_deref().unwrap_or("");
+    if raw_id.len() > 140 {
+        return None;
+    }
+    let is_newline = |c: char| {
+        matches!(
+            c,
+            '\n' | '\r' | '\u{000b}' | '\u{000c}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        )
+    };
+    let name = [
+        el.title.as_deref(),
+        el.label.as_deref(),
+        el.placeholder.as_deref(),
+        el.help.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|s| !s.trim().is_empty() && s.chars().count() <= 100 && !s.chars().any(is_newline))?;
+    Some(AxElement {
+        local_row: el.local_row.clone(),
+        n: el.n,
+        role: el.role.clone(),
+        title: Some(name.to_string()),
+        label: el.label.clone(),
+        placeholder: el.placeholder.clone(),
+        id: Some(format!("{ref_uuid}|{raw_id}")),
+        value: None,
+        help: el.help.clone(),
+        ancestor: None,
+        dialog: None,
+        layer: None,
+        enabled: None,
+        can_type: el.can_type,
+        window: el.window,
+        x: el.x,
+        y: el.y,
+        w: el.w,
+        h: el.h,
+    })
+}
+
 /// Pick the pattern for an action, without the pointer. `current` is the
 /// field's ValuePattern.Value read just before (never for a password field);
 /// typed text is appended to it. `background` is the session mode: in
@@ -832,5 +928,116 @@ mod tests {
         let unnamed = table.iter().find(|e| e.title.is_none() && e.role == "button").unwrap();
         assert_eq!(unnamed.layer.as_deref(), Some("dialog"));
         assert!(unnamed.ancestor.is_some());
+    }
+
+    #[test]
+    fn plan_point_press_prefers_uia_and_falls_back_to_mouse_in_drive_per_r_err_05() {
+        let invoke = Patterns {
+            invoke: true,
+            ..Default::default()
+        };
+        let toggle = Patterns {
+            toggle: true,
+            ..Default::default()
+        };
+        let select = Patterns {
+            selection_item: true,
+            ..Default::default()
+        };
+        let expand = Patterns {
+            expand_collapse: true,
+            ..Default::default()
+        };
+        let legacy = Patterns {
+            default_action: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            plan_point_press("button", true, false, invoke, true),
+            Ok(Some(UiaAct::Invoke))
+        );
+        assert_eq!(
+            plan_point_press("menuitem", true, false, invoke, true),
+            Ok(Some(UiaAct::Invoke))
+        );
+        assert_eq!(
+            plan_point_press("checkbox", true, false, toggle, true),
+            Ok(Some(UiaAct::Toggle))
+        );
+        assert_eq!(
+            plan_point_press("tab", true, false, select, true),
+            Ok(Some(UiaAct::Select))
+        );
+        assert_eq!(
+            plan_point_press("menuitem", true, false, expand, true),
+            Ok(Some(UiaAct::Expand))
+        );
+        assert_eq!(
+            plan_point_press("button", true, false, legacy, true),
+            Ok(Some(UiaAct::DefaultAction))
+        );
+
+        // Foreground Drive obeys R-ERR-05: disabled control, password field, plain text, editable/ARIA combobox, or missing pattern falls back to mouse (Ok(None))
+        assert_eq!(plan_point_press("button", false, false, invoke, true), Ok(None));
+        assert_eq!(plan_point_press("button", true, true, invoke, true), Ok(None));
+        assert_eq!(plan_point_press("combobox", true, false, expand, true), Ok(None));
+        assert_eq!(
+            plan_point_press("field", true, false, Patterns::default(), true),
+            Ok(None)
+        );
+        assert_eq!(
+            plan_point_press("group", true, false, Patterns::default(), true),
+            Ok(None)
+        );
+
+        // Background mode refuses disabled/password targets without touching system pointer
+        assert_eq!(
+            plan_point_press("button", false, false, invoke, false),
+            Err("element_disabled")
+        );
+        assert_eq!(
+            plan_point_press("button", true, true, invoke, false),
+            Err("secure_target")
+        );
+    }
+
+    #[test]
+    fn visible_control_label_exposes_only_names_and_geometry_with_stable_token_id() {
+        let mut btn = AxElement {
+            local_row: None,
+            n: Some(1),
+            role: "button".into(),
+            title: Some("设置".into()),
+            label: Some("打开设置".into()),
+            placeholder: None,
+            id: Some("btnSettings".into()),
+            value: Some("secret_value".into()),
+            help: Some("设置提示".into()),
+            ancestor: None,
+            dialog: None,
+            layer: None,
+            enabled: None,
+            can_type: None,
+            window: Some(100),
+            x: 20,
+            y: 40,
+            w: 80,
+            h: 30,
+        };
+        let labeled = visible_control_label(&btn, "ref-uuid-1").expect("button should be accepted");
+        assert_eq!(labeled.title.as_deref(), Some("设置"));
+        assert_eq!(labeled.value, None, "visible controls must never expose raw value");
+        assert_eq!(labeled.id.as_deref(), Some("ref-uuid-1|btnSettings"));
+
+        // Disabled, dialog, layer, zero-dimension, whitespace-only, or multiline controls are excluded
+        btn.enabled = Some(false);
+        assert!(visible_control_label(&btn, "ref-uuid-2").is_none());
+        btn.enabled = None;
+        btn.layer = Some("dialog".into());
+        assert!(visible_control_label(&btn, "ref-uuid-3").is_none());
+        btn.layer = None;
+        btn.w = 0;
+        assert!(visible_control_label(&btn, "ref-uuid-4").is_none());
     }
 }

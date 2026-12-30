@@ -13,26 +13,35 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
-use std::time::Instant;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Accessibility, AxAction, Inspection};
+use freefall_client_core::backend::{Accessibility, AxAction, Inspection, VisibleControlOutcome, VisibleControlsTable};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
-use freefall_client_core::protocol::AxElement;
+use freefall_client_core::protocol::{AxElement, Mode};
+use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
-    UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
+    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetForegroundWindow, IsWindowVisible, SetForegroundWindow, WindowFromPhysicalPoint,
+};
 use windows::core::{BSTR, Interface};
 
 use super::{monitor, probe};
+use crate::drive_readback::{DRIVE_TYPE_MAX_AX_CHARS, text_insertion_verified};
 use crate::uia::{self, Patterns, UiaAct, UiaElement, property};
 use crate::winlist;
 
@@ -73,9 +82,231 @@ unsafe fn cached_bool(e: &IUIAutomationElement, id: i32) -> bool {
         .unwrap_or(false)
 }
 
+struct VisibleEntry {
+    raw: AxElement,
+    labeled: AxElement,
+}
+
+fn random_short_id() -> Result<String, String> {
+    freefall_client_core::owner::random_hex().map(|mut s| {
+        s.truncate(32);
+        s
+    })
+}
+
+fn normalize_root_hwnd(h: windows::Win32::Foundation::HWND) -> windows::Win32::Foundation::HWND {
+    if h.0.is_null() {
+        return h;
+    }
+    // SAFETY: read-only root ancestor lookup.
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    if root.0.is_null() { h } else { root }
+}
+
+unsafe fn is_non_password_chain(uia: &IUIAutomation, leaf: &IUIAutomationElement, pid: u32) -> bool {
+    unsafe {
+        let Ok(walker) = uia.RawViewWalker() else {
+            return false;
+        };
+        let mut current = leaf.clone();
+        for _ in 0..32 {
+            if !current.CurrentIsPassword().is_ok_and(|b| !b.as_bool()) {
+                return false;
+            }
+            let Ok(parent) = walker.GetParentElement(&current) else {
+                break;
+            };
+            if parent.CurrentProcessId().ok().map(|p| p as u32) != Some(pid) {
+                break;
+            }
+            current = parent;
+        }
+        true
+    }
+}
+
+unsafe fn is_visible_element_at(uia: &IUIAutomation, expected: &IUIAutomationElement, pt: POINT, pid: u32) -> bool {
+    unsafe {
+        let Ok(mut hit) = uia.ElementFromPoint(pt) else {
+            return false;
+        };
+        for _ in 0..4 {
+            if hit.CurrentProcessId().ok().map(|p| p as u32) != Some(pid)
+                || !hit.CurrentIsPassword().is_ok_and(|pw| !pw.as_bool())
+            {
+                return false;
+            }
+            if uia.CompareElements(&hit, expected).is_ok_and(|same| same.as_bool()) {
+                return true;
+            }
+            let Ok(kind) = hit.CurrentControlType() else {
+                return false;
+            };
+            let role = uia::role(kind.0);
+            if matches!(
+                role,
+                "button" | "link" | "tab" | "menuitem" | "checkbox" | "radio" | "combobox" | "field"
+            ) {
+                return false;
+            }
+            let Ok(parent) = uia.ControlViewWalker().and_then(|w| w.GetParentElement(&hit)) else {
+                return false;
+            };
+            hit = parent;
+        }
+        false
+    }
+}
+
+struct VisibleSnapshot {
+    token: String,
+    target: TargetBinding,
+    hwnd: isize,
+    region: [f64; 4],
+    frame: [u32; 2],
+    created: Instant,
+    roots: Vec<UiaElement>,
+    store: Vec<IUIAutomationElement>,
+    entries: Vec<VisibleEntry>,
+}
+
+struct PhysicalDpi(DPI_AWARENESS_CONTEXT);
+
+impl PhysicalDpi {
+    fn enter() -> Result<Self, String> {
+        // SAFETY: restores the prior DPI context in Drop on the same thread.
+        let old = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if old.0.is_null() {
+            return Err("event_creation_failed: dpi".into());
+        }
+        Ok(Self(old))
+    }
+}
+
+impl Drop for PhysicalDpi {
+    fn drop(&mut self) {
+        // SAFETY: non-null prior context on this thread.
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+
+fn is_own_process(pid: u32) -> bool {
+    pid == std::process::id()
+        || probe::image_path(pid).is_some_and(|path| path.to_ascii_lowercase().ends_with("\\stardivedesktop.exe"))
+}
+
+enum PressAttempt {
+    Unsupported,
+    Dispatched(Instant),
+    AmbiguousFailure(Instant),
+}
+
+unsafe fn try_invoke_press_act(
+    el: &IUIAutomationElement,
+    act: &UiaAct,
+    verify: impl FnOnce() -> Result<(), String>,
+) -> Result<PressAttempt, String> {
+    // Acquire the requested UIA pattern BEFORE verifying or sampling `Instant::now()`
+    // so a missing pattern produces zero side effects (`PressAttempt::Unsupported`).
+    unsafe {
+        match act {
+            UiaAct::Invoke => {
+                let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) else {
+                    return Ok(PressAttempt::Unsupported);
+                };
+                verify()?;
+                super::interrupt::check()?;
+                let at = Instant::now();
+                Ok(match p.Invoke() {
+                    Ok(()) => PressAttempt::Dispatched(at),
+                    Err(_) => PressAttempt::AmbiguousFailure(at),
+                })
+            }
+            UiaAct::Toggle => {
+                let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) else {
+                    return Ok(PressAttempt::Unsupported);
+                };
+                verify()?;
+                super::interrupt::check()?;
+                let at = Instant::now();
+                Ok(match p.Toggle() {
+                    Ok(()) => PressAttempt::Dispatched(at),
+                    Err(_) => PressAttempt::AmbiguousFailure(at),
+                })
+            }
+            UiaAct::Select => {
+                let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                else {
+                    return Ok(PressAttempt::Unsupported);
+                };
+                verify()?;
+                super::interrupt::check()?;
+                let at = Instant::now();
+                Ok(match p.Select() {
+                    Ok(()) => PressAttempt::Dispatched(at),
+                    Err(_) => PressAttempt::AmbiguousFailure(at),
+                })
+            }
+            UiaAct::Expand => {
+                let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                else {
+                    return Ok(PressAttempt::Unsupported);
+                };
+                verify()?;
+                super::interrupt::check()?;
+                let at = Instant::now();
+                Ok(match p.Expand() {
+                    Ok(()) => PressAttempt::Dispatched(at),
+                    Err(_) => PressAttempt::AmbiguousFailure(at),
+                })
+            }
+            UiaAct::DefaultAction => {
+                let Ok(p) =
+                    el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                else {
+                    return Ok(PressAttempt::Unsupported);
+                };
+                verify()?;
+                super::interrupt::check()?;
+                let at = Instant::now();
+                Ok(match p.DoDefaultAction() {
+                    Ok(()) => PressAttempt::Dispatched(at),
+                    Err(_) => PressAttempt::AmbiguousFailure(at),
+                })
+            }
+            UiaAct::Focus | UiaAct::SetValue(_) => Ok(PressAttempt::Unsupported),
+        }
+    }
+}
+
+unsafe fn is_collapsed_caret_at_end(el: &IUIAutomationElement) -> bool {
+    unsafe {
+        let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) else {
+            return false;
+        };
+        let Ok(sel) = tp.GetSelection() else {
+            return false;
+        };
+        if sel.Length().unwrap_or(0) != 1 {
+            return false;
+        }
+        let Ok(range) = sel.GetElement(0) else {
+            return false;
+        };
+        let Ok(doc) = tp.DocumentRange() else {
+            return false;
+        };
+        range.CompareEndpoints(TextPatternRangeEndpoint_Start, &doc, TextPatternRangeEndpoint_End) == Ok(0)
+            && range.CompareEndpoints(TextPatternRangeEndpoint_End, &doc, TextPatternRangeEndpoint_End) == Ok(0)
+    }
+}
+
 pub struct WinAx {
     /// Background mode (#747) also refuses explicit focus actions in plan_act.
     background: bool,
+    display_spec: Option<String>,
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
     /// Live elements of the last read, indexed by `UiaElement::handle`.
@@ -83,6 +314,7 @@ pub struct WinAx {
     last: Vec<UiaElement>,
     explorer: bool,
     posted_at: Option<Instant>,
+    visible_snapshot: Option<VisibleSnapshot>,
     risk_probe: super::ax_guard::WinRiskProbe,
 }
 
@@ -133,12 +365,14 @@ impl WinAx {
                 .map_err(uia_init_err("tree filter"))?;
             Ok(WinAx {
                 background,
+                display_spec: display_spec.clone(),
                 uia,
                 cache,
                 store: Vec::new(),
                 last: Vec::new(),
                 explorer: false,
                 posted_at: None,
+                visible_snapshot: None,
                 risk_probe: super::ax_guard::WinRiskProbe::with_display(display_spec),
             })
         }
@@ -289,6 +523,136 @@ impl WinAx {
         }
         let start = probe::memo_start_time();
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
+    }
+
+    fn dispatch_uia_act(
+        &mut self,
+        live: &IUIAutomationElement,
+        target: TargetBinding,
+        e: &UiaElement,
+        act: &UiaAct,
+    ) -> Result<&'static str, String> {
+        let epoch = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
+        super::desktop_guard::require_dispatch()?;
+        // SAFETY: pattern calls on a live element of the bound target.
+        // Record `self.posted_at` immediately before mutating COM actions (`Invoke`/`Toggle`/
+        // `Select`/`Expand`/`DoDefaultAction`/`SetValue`) so partial/ambiguous failures report
+        // non-zero delivery (`R-RCPT-04`); for `Focus`, set `self.posted_at` only after focus verifies.
+        let focus_at = unsafe {
+            match act {
+                UiaAct::Invoke => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
+                    super::interrupt::check()?;
+                    self.posted_at = Some(Instant::now());
+                    p.Invoke().map_err(uia_act_err("press_unverified", "uia act"))?;
+                    None
+                }
+                UiaAct::Toggle => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
+                    super::interrupt::check()?;
+                    self.posted_at = Some(Instant::now());
+                    p.Toggle().map_err(uia_act_err("press_unverified", "uia act"))?;
+                    None
+                }
+                UiaAct::Select => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
+                    super::interrupt::check()?;
+                    self.posted_at = Some(Instant::now());
+                    p.Select().map_err(uia_act_err("press_unverified", "uia act"))?;
+                    None
+                }
+                UiaAct::Expand => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
+                    super::interrupt::check()?;
+                    self.posted_at = Some(Instant::now());
+                    p.Expand().map_err(uia_act_err("press_unverified", "uia act"))?;
+                    None
+                }
+                UiaAct::DefaultAction => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
+                    super::interrupt::check()?;
+                    self.posted_at = Some(Instant::now());
+                    p.DoDefaultAction()
+                        .map_err(uia_act_err("press_unverified", "uia act"))?;
+                    None
+                }
+                UiaAct::Focus => {
+                    super::interrupt::check()?;
+                    let at = Instant::now();
+                    live.SetFocus().map_err(uia_act_err("ax_focus_failed", "uia focus"))?;
+                    Some(at)
+                }
+                UiaAct::SetValue(v) => {
+                    let p = live
+                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
+                    let value = BSTR::from(v.as_str());
+                    super::interrupt::check()?;
+                    self.posted_at = Some(Instant::now());
+                    p.SetValue(&value)
+                        .map_err(uia_act_err("insertion_unverified", "uia set_value"))?;
+                    None
+                }
+            }
+        };
+        super::interrupt::check()?;
+        if matches!(act, UiaAct::Focus | UiaAct::SetValue(_)) {
+            let is_set_value = matches!(act, UiaAct::SetValue(_));
+            let unverified_err = if is_set_value {
+                "insertion_unverified"
+            } else {
+                "focus_unverified"
+            };
+            wait_for_field(|| {
+                super::desktop_guard::check_active_session().map_err(|_| "screen_unavailable")?;
+                if !field_readback_allowed(epoch, monitor::motion_epoch(), is_set_value) {
+                    return Err("stale_context");
+                }
+                // SAFETY: read only the bound process's existing UIA element.
+                unsafe {
+                    if live.CurrentProcessId().ok().map(|p| p as u32) != Some(target.pid)
+                        || probe::start_time(target.pid) != Some(target.start_time)
+                    {
+                        return Err(unverified_err);
+                    }
+                    match act {
+                        UiaAct::Focus => Ok(live.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())),
+                        UiaAct::SetValue(expected) => {
+                            if e.is_password || !is_non_password_chain(&self.uia, live, target.pid) {
+                                return Err("insertion_unverified");
+                            }
+                            let value = live
+                                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                                .and_then(|p| p.CurrentValue())
+                                .map_err(|_| "insertion_unverified")?;
+                            Ok(value.to_string().replace("\r\n", "\n") == expected.replace("\r\n", "\n"))
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            })
+            .map_err(|err| {
+                if is_set_value && err == "focus_unverified" {
+                    "insertion_unverified".to_string()
+                } else {
+                    err
+                }
+            })?;
+            if let Some(at) = focus_at {
+                self.posted_at = Some(at);
+            }
+        }
+        Ok(act.via())
     }
 }
 impl Accessibility for WinAx {
@@ -450,111 +814,542 @@ impl Accessibility for WinAx {
             None
         };
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
-        let epoch = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
-        super::desktop_guard::require_dispatch()?;
-        // SAFETY: pattern calls on a live element of the bound target.
-        let posted_at = unsafe {
-            match &act {
-                UiaAct::Invoke => {
-                    let p = live
-                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
-                    super::interrupt::check()?;
-                    let at = Instant::now();
-                    p.Invoke().map_err(uia_act_err("press_unverified", "uia act"))?;
-                    at
+        self.dispatch_uia_act(&live, target, &e, &act)
+    }
+
+    fn supports_visible_controls(&self) -> bool {
+        !self.background
+    }
+
+    fn visible_controls(&mut self, region: [f64; 4], frame: [u32; 2]) -> Result<Option<VisibleControlsTable>, String> {
+        if self.background || frame[0] == 0 || frame[1] == 0 || region[2] <= 0.0 || region[3] <= 0.0 {
+            return Ok(None);
+        }
+        let _dpi = PhysicalDpi::enter()?;
+        let started = Instant::now();
+        let budget = Duration::from_millis(320);
+        // SAFETY: read-only foreground window query normalized to top-level GA_ROOT.
+        let fg = normalize_root_hwnd(unsafe { GetForegroundWindow() });
+        if fg.0.is_null() || !super::input::on_selected_display_for(fg, None, self.display_spec.as_deref()) {
+            return Ok(None);
+        }
+        let fg_id = fg.0 as isize;
+        let candidates = probe::raw_windows();
+        let start = probe::memo_start_time();
+        let Some(target) = winlist::inspect_foreground_target(&candidates, fg_id, &start) else {
+            return Ok(None);
+        };
+        if is_own_process(probe::pid_of(fg)) || is_own_process(target.pid) {
+            return Ok(None);
+        }
+        let nodes = self.read_windows(target, region, frame, Some(fg_id), false)?;
+        if self.store.len() >= MAX_NODES
+            || started.elapsed() >= budget
+            || (normalize_root_hwnd(unsafe { GetForegroundWindow() }).0 as isize) != fg_id
+        {
+            return Ok(None);
+        }
+        let (raw_table, truncated) = freefall_client_core::privacy::element_table(&nodes, target, frame);
+        if truncated || raw_table.is_empty() {
+            return Ok(None);
+        }
+        let prev = self
+            .visible_snapshot
+            .as_ref()
+            .filter(|s| s.target == target && s.hwnd == fg_id);
+        let read_start = probe::memo_start_time();
+        let mut used_refs: HashSet<String> = HashSet::new();
+        let mut entries = Vec::new();
+        for raw in raw_table {
+            if started.elapsed() >= budget {
+                return Ok(None);
+            }
+            if uia::visible_control_label(&raw, "probe").is_none() {
+                continue;
+            }
+            let Some(found) = uia::locate_in_window(&self.last, &raw, &read_start, target) else {
+                continue;
+            };
+            let Some(live) = self.store.get(found.handle) else {
+                continue;
+            };
+            let pt = POINT {
+                x: (region[0] + (raw.x as f64 + raw.w as f64 / 2.0) * region[2] / frame[0] as f64).floor() as i32,
+                y: (region[1] + (raw.y as f64 + raw.h as f64 / 2.0) * region[3] / frame[1] as f64).floor() as i32,
+            };
+            // SAFETY: read-only physical point hit-test against window hierarchy and UIA element identity.
+            let root = unsafe { GetAncestor(WindowFromPhysicalPoint(pt), GA_ROOT) };
+            if (root.0 as isize) != fg_id
+                || !super::input::on_selected_display_for(fg, Some(pt), self.display_spec.as_deref())
+            {
+                continue;
+            }
+            if !unsafe { is_visible_element_at(&self.uia, live, pt, target.pid) } {
+                continue;
+            }
+            let prior_ref = prev.and_then(|s| {
+                s.entries.iter().find_map(|prior| {
+                    let same = prior.raw.role == raw.role
+                        && prior.raw.title == raw.title
+                        && prior.raw.id == raw.id
+                        && prior.raw.window == raw.window
+                        && [prior.raw.x, prior.raw.y, prior.raw.w, prior.raw.h]
+                            .into_iter()
+                            .zip([raw.x, raw.y, raw.w, raw.h])
+                            .all(|(a, b)| a.abs_diff(b) <= 1);
+                    if !same {
+                        return None;
+                    }
+                    let candidate = prior.labeled.id.as_deref()?.split('|').next()?;
+                    (!candidate.is_empty() && !used_refs.contains(candidate)).then(|| candidate.to_owned())
+                })
+            });
+            let ref_uuid = match prior_ref {
+                Some(existing) => existing,
+                None => {
+                    let mut minted = random_short_id()?;
+                    while used_refs.contains(&minted) {
+                        minted = random_short_id()?;
+                    }
+                    minted
                 }
-                UiaAct::Toggle => {
-                    let p = live
-                        .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
-                    super::interrupt::check()?;
-                    let at = Instant::now();
-                    p.Toggle().map_err(uia_act_err("press_unverified", "uia act"))?;
-                    at
-                }
-                UiaAct::Select => {
-                    let p = live
-                        .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
-                    super::interrupt::check()?;
-                    let at = Instant::now();
-                    p.Select().map_err(uia_act_err("press_unverified", "uia act"))?;
-                    at
-                }
-                UiaAct::Expand => {
-                    let p = live
-                        .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
-                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
-                    super::interrupt::check()?;
-                    let at = Instant::now();
-                    p.Expand().map_err(uia_act_err("press_unverified", "uia act"))?;
-                    at
-                }
-                UiaAct::DefaultAction => {
-                    let p = live
-                        .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
-                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
-                    super::interrupt::check()?;
-                    let at = Instant::now();
-                    p.DoDefaultAction()
-                        .map_err(uia_act_err("press_unverified", "uia act"))?;
-                    at
-                }
-                UiaAct::Focus => {
-                    super::interrupt::check()?;
-                    let at = Instant::now();
-                    live.SetFocus().map_err(uia_act_err("ax_focus_failed", "uia focus"))?;
-                    at
-                }
-                UiaAct::SetValue(v) => {
-                    let p = live
-                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                        .map_err(uia_act_err("stale_target", "uia pattern"))?;
-                    let value = BSTR::from(v.as_str());
-                    super::interrupt::check()?;
-                    let at = Instant::now();
-                    p.SetValue(&value)
-                        .map_err(uia_act_err("insertion_unverified", "uia set_value"))?;
-                    at
+            };
+            used_refs.insert(ref_uuid.clone());
+            let Some(mut labeled) = uia::visible_control_label(&raw, &ref_uuid) else {
+                continue;
+            };
+            let next_n = (entries.len() + 1) as u32;
+            labeled.n = Some(next_n);
+            entries.push(VisibleEntry { raw, labeled });
+        }
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let token = format!("ui_{}", random_short_id()?);
+        let elements = entries.iter().map(|e| e.labeled.clone()).collect();
+        self.visible_snapshot = Some(VisibleSnapshot {
+            token: token.clone(),
+            target,
+            hwnd: fg_id,
+            region,
+            frame,
+            created: Instant::now(),
+            roots: self.last.clone(),
+            store: self.store.clone(),
+            entries,
+        });
+        Ok(Some(VisibleControlsTable { token, elements }))
+    }
+
+    fn visible_control_center(&self, table: &str, n: u32) -> Option<(i64, i64)> {
+        let snap = self.visible_snapshot.as_ref().filter(|s| s.token == table)?;
+        let entry = snap.entries.iter().find(|e| e.labeled.n == Some(n))?;
+        Some((entry.raw.x + entry.raw.w / 2, entry.raw.y + entry.raw.h / 2))
+    }
+
+    fn act_visible_control(
+        &mut self,
+        table: &str,
+        n: u32,
+        action: &AxAction,
+        ax_only: bool,
+    ) -> Result<VisibleControlOutcome, String> {
+        self.posted_at = None;
+        let _dpi = PhysicalDpi::enter()?;
+        let (target, hwnd, region, frame, raw, found_opt, live_opt) = {
+            let snap = self
+                .visible_snapshot
+                .as_ref()
+                .filter(|s| s.token == table && s.created.elapsed() <= Duration::from_secs(60))
+                .ok_or("stale_target")?;
+            let entry = snap
+                .entries
+                .iter()
+                .find(|e| e.labeled.n == Some(n))
+                .ok_or("stale_target")?;
+            let start = probe::memo_start_time();
+            let found = uia::locate_in_window(&snap.roots, &entry.raw, &start, snap.target).cloned();
+            let live = found.as_ref().and_then(|f| snap.store.get(f.handle)).cloned();
+            (
+                snap.target,
+                snap.hwnd,
+                snap.region,
+                snap.frame,
+                entry.raw.clone(),
+                found,
+                live,
+            )
+        };
+        let fg_root = normalize_root_hwnd(unsafe { GetForegroundWindow() });
+        if (fg_root.0 as isize) != hwnd
+            || probe::start_time(target.pid) != Some(target.start_time)
+            || is_own_process(probe::pid_of(fg_root))
+            || is_own_process(target.pid)
+        {
+            return Err("stale_target".into());
+        }
+        let mut e = found_opt.ok_or("stale_target")?;
+        let live = live_opt.ok_or("stale_target")?;
+        // SAFETY: read-only window & UIA properties re-verification before action.
+        unsafe {
+            if live.CurrentProcessId().ok().map(|p| p as u32) != Some(target.pid)
+                || live.CurrentControlType().ok().map(|c| c.0) != Some(e.control_type)
+                || !is_non_password_chain(&self.uia, &live, target.pid)
+            {
+                return Err("stale_target".into());
+            }
+            let live_name = live.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+            if live_name != e.name {
+                return Err("stale_target".into());
+            }
+            let rect = live.CurrentBoundingRectangle().map_err(|_| "stale_target")?;
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return Err("stale_target".into());
+            }
+            let live_center = POINT {
+                x: rect.left + (rect.right - rect.left) / 2,
+                y: rect.top + (rect.bottom - rect.top) / 2,
+            };
+            if !super::input::on_selected_display_for(fg_root, Some(live_center), self.display_spec.as_deref()) {
+                return Err("off_target_window".into());
+            }
+            let root_at_center = GetAncestor(WindowFromPhysicalPoint(live_center), GA_ROOT);
+            if (root_at_center.0 as isize) != hwnd || !is_visible_element_at(&self.uia, &live, live_center, target.pid)
+            {
+                return Err("stale_target".into());
+            }
+            let mapped = uia::frame_rect(
+                [
+                    rect.left as f64,
+                    rect.top as f64,
+                    (rect.right - rect.left) as f64,
+                    (rect.bottom - rect.top) as f64,
+                ],
+                region,
+                frame,
+            );
+            if mapped
+                .into_iter()
+                .zip([raw.x, raw.y, raw.w, raw.h])
+                .any(|(a, b)| a.abs_diff(b) > 2)
+            {
+                return Err("stale_target".into());
+            }
+            let enabled = live.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
+            if !enabled && !matches!(action, AxAction::Focus) {
+                return Err("element_disabled".into());
+            }
+            e.is_enabled = enabled;
+        }
+        e.patterns = Self::patterns(&live);
+        let current = if matches!(action, AxAction::Insert(_)) {
+            unsafe {
+                let p = live
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .ok();
+                if let Some(p) = &p
+                    && p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)
+                {
+                    None
+                } else {
+                    p.and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string())
                 }
             }
+        } else {
+            None
         };
-        super::interrupt::check()?;
-        // A posted UIA call is not proof of focus or a completed edit. Re-read
-        // this element only, never the desktop, and never post a second time.
-        if matches!(act, UiaAct::Focus | UiaAct::SetValue(_)) {
-            wait_for_field(|| {
+        let fallback_center = || VisibleControlOutcome::FallbackCenter {
+            frame_x: raw.x + raw.w / 2,
+            frame_y: raw.y + raw.h / 2,
+        };
+        match uia::plan_act(&e, action, current.as_deref(), false) {
+            Ok(act) => match self.dispatch_uia_act(&live, target, &e, &act) {
+                Ok(via) => Ok(VisibleControlOutcome::Dispatched(via)),
+                Err(err)
+                    if matches!(act, UiaAct::Focus)
+                        && self.posted_at.is_none()
+                        && (err.starts_with("ax_focus_failed") || err == "focus_unverified") =>
+                {
+                    if ax_only {
+                        Err("ax_focus_failed".into())
+                    } else {
+                        Ok(fallback_center())
+                    }
+                }
+                Err(err) => Err(err),
+            },
+            Err(err) if err.starts_with("stale_target") => Err(err),
+            Err(_) if ax_only => Err("ax_focus_failed".into()),
+            Err(_) => Ok(fallback_center()),
+        }
+    }
+
+    fn try_point_press(
+        &mut self,
+        x: f64,
+        y: f64,
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<Option<&'static str>, String> {
+        self.posted_at = None;
+        if mode != Mode::Drive || target.is_some() {
+            return Ok(None);
+        }
+        let _dpi = PhysicalDpi::enter()?;
+        let point = POINT {
+            x: x.floor() as i32,
+            y: y.floor() as i32,
+        };
+        // SAFETY: read-only hit test in physical coordinates.
+        let hit_hwnd = unsafe { WindowFromPhysicalPoint(point) };
+        let root = unsafe { GetAncestor(hit_hwnd, GA_ROOT) };
+        if root.0.is_null() || !unsafe { IsWindowVisible(hit_hwnd) }.as_bool() {
+            return Ok(None);
+        }
+        let root_pid = probe::pid_of(root);
+        let (owner_pid, _) = probe::owner_of(root);
+        if is_own_process(root_pid) || is_own_process(owner_pid) {
+            return Err("off_target_window".into());
+        }
+        if !super::input::on_selected_display_for(root, Some(point), self.display_spec.as_deref()) {
+            return Err("off_target_window".into());
+        }
+        let Some(owner_start) = probe::start_time(owner_pid) else {
+            return Ok(None);
+        };
+        let allow_frame_host_chrome = hit_hwnd == root && root_pid != owner_pid;
+        let epoch = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
+        // SAFETY: thread-local UIA queries on the shared display window under `point`.
+        unsafe {
+            let resolve_candidate =
+                |uia: &IUIAutomation| -> Option<(IUIAutomationElement, IUIAutomationElement, UiaAct)> {
+                    let mut el = uia.ElementFromPoint(point).ok()?;
+                    let leaf = el.clone();
+                    for depth in 0..3 {
+                        let el_pid = el.CurrentProcessId().ok().map(|p| p as u32)?;
+                        if el_pid != owner_pid && !(allow_frame_host_chrome && el_pid == root_pid) {
+                            return None;
+                        }
+                        let is_pw = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+                        let kind = el.CurrentControlType().ok()?.0;
+                        let role = uia::role(kind);
+                        if !is_pw && matches!(role, "text" | "image") && depth < 2 {
+                            el = uia.ControlViewWalker().and_then(|w| w.GetParentElement(&el)).ok()?;
+                            continue;
+                        }
+                        let rect = el.CurrentBoundingRectangle().ok()?;
+                        if !(rect.left..rect.right).contains(&point.x) || !(rect.top..rect.bottom).contains(&point.y) {
+                            return None;
+                        }
+                        let enabled = el.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
+                        let act = uia::plan_point_press(role, enabled, is_pw, Self::patterns(&el), true).ok()??;
+                        return Some((leaf, el, act));
+                    }
+                    None
+                };
+
+            let Some((mut leaf, mut el, mut act)) = resolve_candidate(&self.uia) else {
+                // R-ERR-05: no pressable native control (or disabled/password/text field) -> fall back to physical mouse.
+                return Ok(None);
+            };
+
+            super::desktop_guard::require_dispatch()?;
+            super::interrupt::check()?;
+
+            if normalize_root_hwnd(GetForegroundWindow()) != root {
+                let _ = SetForegroundWindow(root);
+                let activate_deadline = Instant::now() + Duration::from_millis(200);
+                while normalize_root_hwnd(GetForegroundWindow()) != root && Instant::now() < activate_deadline {
+                    super::interrupt::check()?;
+                    if monitor::motion_epoch() != Some(epoch) {
+                        return Err("stale_context".into());
+                    }
+                    super::interrupt::pause(Duration::from_millis(15));
+                }
+                super::desktop_guard::require_dispatch()?;
+                super::interrupt::check()?;
+                if monitor::motion_epoch() != Some(epoch) {
+                    return Err("stale_context".into());
+                }
+                if GetAncestor(WindowFromPhysicalPoint(point), GA_ROOT) != root
+                    || probe::start_time(owner_pid) != Some(owner_start)
+                {
+                    return Err("stale_target".into());
+                }
+                if normalize_root_hwnd(GetForegroundWindow()) != root {
+                    // OS foreground lock prevented SetForegroundWindow; fall back to physical mouse
+                    // ONLY if the exact same UIA leaf still sits under `point`.
+                    let unchanged = self
+                        .uia
+                        .ElementFromPoint(point)
+                        .and_then(|now| self.uia.CompareElements(&leaf, &now))
+                        .is_ok_and(|v| v.as_bool());
+                    return if unchanged {
+                        Ok(None)
+                    } else {
+                        Err("stale_target".into())
+                    };
+                }
+                let Some((refreshed_leaf, refreshed_el, refreshed_act)) = resolve_candidate(&self.uia) else {
+                    return Err("stale_target".into());
+                };
+                if !self
+                    .uia
+                    .CompareElements(&el, &refreshed_el)
+                    .is_ok_and(|same| same.as_bool())
+                {
+                    return Err("stale_target".into());
+                }
+                leaf = refreshed_leaf;
+                el = refreshed_el;
+                act = refreshed_act;
+            }
+
+            let attempt = try_invoke_press_act(&el, &act, || {
+                if monitor::motion_epoch() != Some(epoch) {
+                    return Err("stale_context".into());
+                }
+                let r = el.CurrentBoundingRectangle().map_err(|_| "stale_target")?;
+                if GetAncestor(WindowFromPhysicalPoint(point), GA_ROOT) != root
+                    || probe::start_time(owner_pid) != Some(owner_start)
+                    || !(r.left..r.right).contains(&point.x)
+                    || !(r.top..r.bottom).contains(&point.y)
+                    || !self
+                        .uia
+                        .ElementFromPoint(point)
+                        .and_then(|now| self.uia.CompareElements(&leaf, &now))
+                        .is_ok_and(|v| v.as_bool())
+                {
+                    return Err("stale_target".into());
+                }
+                Ok(())
+            })?;
+            match attempt {
+                PressAttempt::Unsupported => Ok(None),
+                PressAttempt::Dispatched(at) => {
+                    self.posted_at = Some(at);
+                    super::interrupt::check()?;
+                    Ok(Some("ax-press"))
+                }
+                PressAttempt::AmbiguousFailure(at) => {
+                    self.posted_at = Some(at);
+                    Err("press_unverified".into())
+                }
+            }
+        }
+    }
+
+    fn try_focused_insert(
+        &mut self,
+        text: &str,
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<Option<&'static str>, String> {
+        self.posted_at = None;
+        if mode != Mode::Drive
+            || target.is_some()
+            || text.is_empty()
+            || text.chars().any(|c| matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Ok(None);
+        }
+        let _dpi = PhysicalDpi::enter()?;
+        // SAFETY: read-only foreground window and focused UIA element inspection before optional ValuePattern write.
+        unsafe {
+            let fg_root = normalize_root_hwnd(GetForegroundWindow());
+            if fg_root.0.is_null() {
+                return Ok(None);
+            }
+            let root_pid = probe::pid_of(fg_root);
+            let (owner_pid, _) = probe::owner_of(fg_root);
+            if is_own_process(root_pid) || is_own_process(owner_pid) {
+                return Err("off_target_window".into());
+            }
+            if !super::input::on_selected_display_for(fg_root, None, self.display_spec.as_deref()) {
+                return Err("off_target_window".into());
+            }
+            let Some(owner_start) = probe::start_time(owner_pid) else {
+                return Ok(None);
+            };
+            let Ok(focused) = self.uia.GetFocusedElement() else {
+                return Ok(None);
+            };
+            if focused.CurrentProcessId().ok().map(|p| p as u32) != Some(owner_pid)
+                || !focused.CurrentIsEnabled().is_ok_and(|en| en.as_bool())
+                || !is_non_password_chain(&self.uia, &focused, owner_pid)
+            {
+                return Ok(None);
+            }
+            let Ok(kind) = focused.CurrentControlType() else {
+                return Ok(None);
+            };
+            let role = uia::role(kind.0);
+            if !matches!(role, "field" | "combobox") {
+                return Ok(None);
+            }
+            let Ok(vp) = focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) else {
+                return Ok(None);
+            };
+            if vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) {
+                return Ok(None);
+            }
+            let Ok(raw_before) = vp.CurrentValue() else {
+                return Ok(None);
+            };
+            let before = raw_before.to_string();
+            if before.encode_utf16().count() > DRIVE_TYPE_MAX_AX_CHARS {
+                return Ok(None);
+            }
+            // ValuePattern.SetValue replaces the entire string; for ComboBoxes always require
+            // TextPattern (rejecting non-editable dropdown ComboBoxes), and for non-empty fields
+            // require TextPattern proof that the caret is collapsed at the end of the text.
+            if (role == "combobox" || !before.is_empty()) && !is_collapsed_caret_at_end(&focused) {
+                return Ok(None);
+            }
+            let next_val = if before.is_empty() {
+                text.to_string()
+            } else {
+                format!("{before}{text}")
+            };
+            let epoch = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
+            super::desktop_guard::require_dispatch()?;
+            super::interrupt::check()?;
+            if normalize_root_hwnd(GetForegroundWindow()) != fg_root
+                || probe::start_time(owner_pid) != Some(owner_start)
+                || !focused.CurrentHasKeyboardFocus().is_ok_and(|f| f.as_bool())
+            {
+                return Ok(None);
+            }
+            let bstr = BSTR::from(next_val.as_str());
+            let at = Instant::now();
+            if vp.SetValue(&bstr).is_err() {
+                if vp.CurrentValue().ok().map(|v| v.to_string()).as_deref() == Some(before.as_str()) {
+                    return Ok(None);
+                }
+                self.posted_at = Some(at);
+                return Err("insertion_unverified".into());
+            }
+            self.posted_at = Some(at);
+            let verified = wait_for_field(|| {
                 super::desktop_guard::check_active_session().map_err(|_| "screen_unavailable")?;
-                if !field_readback_allowed(epoch, monitor::motion_epoch(), matches!(act, UiaAct::SetValue(_))) {
+                if !field_readback_allowed(epoch, monitor::motion_epoch(), true) {
                     return Err("stale_context");
                 }
-                // SAFETY: read only the bound process's existing UIA element.
-                unsafe {
-                    if live.CurrentProcessId().ok().map(|p| p as u32) != Some(target.pid)
-                        || probe::start_time(target.pid) != Some(target.start_time)
-                    {
-                        return Err("focus_unverified");
-                    }
-                    match &act {
-                        UiaAct::Focus => Ok(live.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())),
-                        UiaAct::SetValue(expected) => {
-                            if e.is_password || !live.CurrentIsPassword().is_ok_and(|v| !v.as_bool()) {
-                                return Err("focus_unverified");
-                            }
-                            let value = live
-                                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                                .and_then(|p| p.CurrentValue())
-                                .map_err(|_| "focus_unverified")?;
-                            Ok(value.to_string().replace("\r\n", "\n") == expected.replace("\r\n", "\n"))
-                        }
-                        _ => unreachable!(),
-                    }
+                if focused.CurrentProcessId().ok().map(|p| p as u32) != Some(owner_pid)
+                    || probe::start_time(owner_pid) != Some(owner_start)
+                    || !is_non_password_chain(&self.uia, &focused, owner_pid)
+                {
+                    return Err("insertion_unverified");
                 }
-            })?;
+                let after = vp.CurrentValue().map_err(|_| "insertion_unverified")?.to_string();
+                Ok(text_insertion_verified(text, &before, &after))
+            });
+            match verified {
+                Ok(()) => Ok(Some("ax-value")),
+                Err(e) if e == "focus_unverified" => Err("insertion_unverified".into()),
+                Err(e) => Err(e),
+            }
         }
-        self.posted_at = Some(posted_at);
-        Ok(act.via())
     }
 
     fn take_posted_at(&mut self) -> Option<Instant> {
@@ -618,26 +1413,30 @@ pub(super) fn background_press(
             if el.CurrentProcessId().ok().map(|x| x as u32) != Some(target.pid) {
                 return Err("off_target_window".into());
             }
-            if !el.CurrentIsPassword().is_ok_and(|b| !b.as_bool()) {
-                return Err("secure_target".into());
-            }
+            let is_pw = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true);
             let Ok(kind) = el.CurrentControlType() else {
                 return Ok(None);
             };
             let role = uia::role(kind.0);
-            if matches!(role, "text" | "image") && depth < 2 {
+            if !is_pw && matches!(role, "text" | "image") && depth < 2 {
                 let Ok(parent) = client.ControlViewWalker().and_then(|w| w.GetParentElement(&el)) else {
                     return Ok(None);
                 };
                 el = parent;
                 continue;
             }
-            if !matches!(role, "button" | "checkbox" | "radio" | "link" | "tab") {
+            let Ok(rect) = el.CurrentBoundingRectangle() else {
+                return Ok(None);
+            };
+            if !(rect.left..rect.right).contains(&point.x) || !(rect.top..rect.bottom).contains(&point.y) {
                 return Ok(None);
             }
-            if !el.CurrentIsEnabled().is_ok_and(|b| b.as_bool()) {
-                return Err("element_disabled".into());
-            }
+            let enabled = el.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
+            let Some(act) =
+                uia::plan_point_press(role, enabled, is_pw, WinAx::patterns(&el), false).map_err(str::to_owned)?
+            else {
+                return Ok(None);
+            };
             let verify = || -> Result<(), String> {
                 let r = el.CurrentBoundingRectangle().map_err(|_| "stale_target")?;
                 if monitor::motion_epoch() != Some(epoch)
@@ -653,46 +1452,20 @@ pub(super) fn background_press(
                 }
                 Ok(())
             };
-            let (posted_at, call) = match role {
-                "checkbox" => {
-                    let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) else {
-                        return Ok(None);
-                    };
-                    verify()?;
-                    super::interrupt::check()?;
-                    let at = Instant::now();
-                    *posted_at_out = Some(at);
+            return match try_invoke_press_act(&el, &act, verify)? {
+                PressAttempt::Unsupported => Ok(None),
+                PressAttempt::Dispatched(posted_at) => {
+                    *posted_at_out = Some(posted_at);
                     *posted_via_out = Some("ax-press");
-                    (at, p.Toggle())
+                    super::interrupt::check()?;
+                    Ok(Some(("ax-press", posted_at)))
                 }
-                "radio" | "tab" => {
-                    let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                    else {
-                        return Ok(None);
-                    };
-                    verify()?;
-                    super::interrupt::check()?;
-                    let at = Instant::now();
-                    *posted_at_out = Some(at);
+                PressAttempt::AmbiguousFailure(posted_at) => {
+                    *posted_at_out = Some(posted_at);
                     *posted_via_out = Some("ax-press");
-                    (at, p.Select())
-                }
-                _ => {
-                    let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) else {
-                        return Ok(None);
-                    };
-                    verify()?;
-                    super::interrupt::check()?;
-                    let at = Instant::now();
-                    *posted_at_out = Some(at);
-                    *posted_via_out = Some("ax-press");
-                    (at, p.Invoke())
+                    Err("press_unverified".into())
                 }
             };
-            super::interrupt::check()?;
-            return call
-                .map(|_| Some(("ax-press", posted_at)))
-                .map_err(|_| "press_unverified".into());
         }
     }
     Ok(None)

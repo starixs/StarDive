@@ -5,8 +5,11 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{
+    Accessibility, AxAction, Backends, Capture, Frame, Input, VisibleControlOutcome, VisibleControlsTable,
+};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding};
 use crate::protocol::{AxElement, DisplayInfo, Mode, Point};
@@ -75,11 +78,23 @@ impl Capture for FakeCapture {
     }
 }
 
+pub type ScriptedPointPress = Option<Result<Option<&'static str>, String>>;
+pub type ScriptedFocusedInsert = Option<Result<Option<&'static str>, String>>;
+pub type VisibleActRecord = (String, u32, AxAction, bool);
+
 #[derive(Default)]
 pub struct FakeAccessibility {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
+    pub point_press: Rc<RefCell<ScriptedPointPress>>,
+    pub point_press_calls: Rc<RefCell<Vec<(i32, i32, Mode)>>>,
+    pub focused_insert: Rc<RefCell<ScriptedFocusedInsert>>,
+    pub focused_inserts: Rc<RefCell<Vec<(String, Mode)>>>,
+    pub visible_table: Rc<RefCell<Option<VisibleControlsTable>>>,
+    pub visible_acted: Rc<RefCell<Vec<VisibleActRecord>>>,
+    pub visible_fallback: Rc<RefCell<bool>>,
+    posted_at: Option<Instant>,
 }
 
 impl Accessibility for FakeAccessibility {
@@ -90,6 +105,7 @@ impl Accessibility for FakeAccessibility {
     fn act(&mut self, _target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         let name = element.title.clone().or(element.label.clone()).unwrap_or_default();
         self.acted.borrow_mut().push((name, action.clone()));
+        self.posted_at = Some(Instant::now());
         Ok(match action {
             AxAction::Press => "ax-press",
             AxAction::Focus => "ax-focus",
@@ -98,6 +114,108 @@ impl Accessibility for FakeAccessibility {
     }
     fn open_folder(&mut self, target: TargetBinding, element: &AxElement) -> Result<&'static str, String> {
         self.act(target, element, &AxAction::Press)
+    }
+    fn supports_visible_controls(&self) -> bool {
+        self.visible_table.borrow().is_some()
+    }
+    fn visible_controls(
+        &mut self,
+        _region: [f64; 4],
+        _frame: [u32; 2],
+    ) -> Result<Option<VisibleControlsTable>, String> {
+        Ok(self.visible_table.borrow().clone())
+    }
+    fn visible_control_center(&self, table: &str, n: u32) -> Option<(i64, i64)> {
+        let snap = self.visible_table.borrow();
+        let snap = snap.as_ref().filter(|t| t.token == table)?;
+        let el = snap.elements.iter().find(|e| e.n == Some(n))?;
+        Some((el.x + el.w / 2, el.y + el.h / 2))
+    }
+    fn act_visible_control(
+        &mut self,
+        table: &str,
+        n: u32,
+        action: &AxAction,
+        ax_only: bool,
+    ) -> Result<VisibleControlOutcome, String> {
+        self.posted_at = None;
+        let center = {
+            let snap = self.visible_table.borrow();
+            let snap = snap.as_ref().filter(|t| t.token == table).ok_or("stale_target")?;
+            let el = snap.elements.iter().find(|e| e.n == Some(n)).ok_or("stale_target")?;
+            if el.enabled == Some(false) && !matches!(action, AxAction::Focus) {
+                return Err("element_disabled".into());
+            }
+            (el.x + el.w / 2, el.y + el.h / 2)
+        };
+        self.visible_acted
+            .borrow_mut()
+            .push((table.to_string(), n, action.clone(), ax_only));
+        if *self.visible_fallback.borrow() {
+            if ax_only {
+                return Err("ax_focus_failed".into());
+            }
+            return Ok(VisibleControlOutcome::FallbackCenter {
+                frame_x: center.0,
+                frame_y: center.1,
+            });
+        }
+        self.posted_at = Some(Instant::now());
+        Ok(VisibleControlOutcome::Dispatched(match action {
+            AxAction::Press => "ax-press",
+            AxAction::Focus => "ax-focus",
+            AxAction::Insert(_) => "ax-value",
+        }))
+    }
+    fn try_point_press(
+        &mut self,
+        x: f64,
+        y: f64,
+        mode: Mode,
+        _target: Option<TargetBinding>,
+    ) -> Result<Option<&'static str>, String> {
+        self.posted_at = None;
+        self.point_press_calls
+            .borrow_mut()
+            .push((x.round() as i32, y.round() as i32, mode));
+        match self.point_press.borrow().clone() {
+            Some(Ok(Some(via))) => {
+                self.posted_at = Some(Instant::now());
+                Ok(Some(via))
+            }
+            Some(Ok(None)) | None => Ok(None),
+            Some(Err(err)) => {
+                if err == "press_unverified" {
+                    self.posted_at = Some(Instant::now());
+                }
+                Err(err)
+            }
+        }
+    }
+    fn try_focused_insert(
+        &mut self,
+        text: &str,
+        mode: Mode,
+        _target: Option<TargetBinding>,
+    ) -> Result<Option<&'static str>, String> {
+        self.posted_at = None;
+        self.focused_inserts.borrow_mut().push((text.to_string(), mode));
+        match self.focused_insert.borrow().clone() {
+            Some(Ok(Some(via))) => {
+                self.posted_at = Some(Instant::now());
+                Ok(Some(via))
+            }
+            Some(Ok(None)) | None => Ok(None),
+            Some(Err(err)) => {
+                if err == "insertion_unverified" {
+                    self.posted_at = Some(Instant::now());
+                }
+                Err(err)
+            }
+        }
+    }
+    fn take_posted_at(&mut self) -> Option<Instant> {
+        self.posted_at.take()
     }
 }
 
@@ -189,6 +307,13 @@ pub struct FakeHandles {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
+    pub point_press: Rc<RefCell<ScriptedPointPress>>,
+    pub point_press_calls: Rc<RefCell<Vec<(i32, i32, Mode)>>>,
+    pub focused_insert: Rc<RefCell<ScriptedFocusedInsert>>,
+    pub focused_inserts: Rc<RefCell<Vec<(String, Mode)>>>,
+    pub visible_table: Rc<RefCell<Option<VisibleControlsTable>>>,
+    pub visible_acted: Rc<RefCell<Vec<VisibleActRecord>>>,
+    pub visible_fallback: Rc<RefCell<bool>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
@@ -211,6 +336,13 @@ pub fn backends() -> (Backends, FakeHandles) {
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
+        point_press: ax.point_press.clone(),
+        point_press_calls: ax.point_press_calls.clone(),
+        focused_insert: ax.focused_insert.clone(),
+        focused_inserts: ax.focused_inserts.clone(),
+        visible_table: ax.visible_table.clone(),
+        visible_acted: ax.visible_acted.clone(),
+        visible_fallback: ax.visible_fallback.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
         released: input.released.clone(),
@@ -229,4 +361,76 @@ pub fn backends() -> (Backends, FakeHandles) {
         },
         handles,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_accessibility_supports_ax_first_point_press_focused_insert_and_visible_controls() {
+        let (mut b, h) = backends();
+        assert!(!b.ax.supports_visible_controls());
+        assert_eq!(b.ax.try_point_press(120.0, 240.0, Mode::Drive, None), Ok(None));
+        assert!(b.ax.take_posted_at().is_none());
+
+        *h.point_press.borrow_mut() = Some(Ok(Some("ax-press")));
+        assert_eq!(
+            b.ax.try_point_press(120.0, 240.0, Mode::Drive, None),
+            Ok(Some("ax-press"))
+        );
+        assert!(b.ax.take_posted_at().is_some());
+
+        *h.focused_insert.borrow_mut() = Some(Ok(Some("ax-value")));
+        assert_eq!(
+            b.ax.try_focused_insert("StarDive", Mode::Drive, None),
+            Ok(Some("ax-value"))
+        );
+        assert!(b.ax.take_posted_at().is_some());
+
+        let row = AxElement {
+            local_row: None,
+            n: Some(1),
+            role: "button".into(),
+            title: Some("设置".into()),
+            label: None,
+            placeholder: None,
+            id: Some("u1|btn_settings".into()),
+            value: None,
+            help: None,
+            ancestor: None,
+            dialog: None,
+            layer: None,
+            enabled: None,
+            can_type: None,
+            window: Some(1),
+            x: 100,
+            y: 200,
+            w: 80,
+            h: 30,
+        };
+        *h.visible_table.borrow_mut() = Some(VisibleControlsTable {
+            token: "ui_fake_1".into(),
+            elements: vec![row],
+        });
+        assert!(b.ax.supports_visible_controls());
+        assert_eq!(b.ax.visible_control_center("ui_fake_1", 1), Some((140, 215)));
+        assert_eq!(
+            b.ax.act_visible_control("ui_fake_1", 1, &AxAction::Press, false),
+            Ok(VisibleControlOutcome::Dispatched("ax-press"))
+        );
+
+        *h.visible_fallback.borrow_mut() = true;
+        assert_eq!(
+            b.ax.act_visible_control("ui_fake_1", 1, &AxAction::Press, true),
+            Err("ax_focus_failed".into())
+        );
+        assert_eq!(
+            b.ax.act_visible_control("ui_fake_1", 1, &AxAction::Press, false),
+            Ok(VisibleControlOutcome::FallbackCenter {
+                frame_x: 140,
+                frame_y: 215
+            })
+        );
+    }
 }

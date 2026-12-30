@@ -196,6 +196,23 @@ pub enum AxAction {
     Insert(String),
 }
 
+/// Visible surface controls table returned for `ax.query(controls_frame)` (`ui_<uuid>`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VisibleControlsTable {
+    pub token: String,
+    pub elements: Vec<AxElement>,
+}
+
+/// Outcome of acting on a `ui_<uuid>` visible control row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisibleControlOutcome {
+    /// Native AX/UIA action completed via `via` (`"ax-press"`, `"ax-focus"`, `"ax-insert"`, `"ax-value"`).
+    Dispatched(&'static str),
+    /// Control is still valid and visible at `(frame_x, frame_y)` in source frame pixels,
+    /// and requires pixel click/keyboard fallback (`ax_only == false`).
+    FallbackCenter { frame_x: i64, frame_y: i64 },
+}
+
 /// An optional native identity. Kept in the client, never serialized.
 #[derive(PartialEq, Eq)]
 pub enum ElementSource {
@@ -213,6 +230,57 @@ pub trait Accessibility {
     }
     fn open_folder(&mut self, _target: TargetBinding, _element: &AxElement) -> Result<&'static str, String> {
         Err("stale_target".into())
+    }
+    /// True when this accessibility backend supports visible-surface control tables (`ax.controls`).
+    fn supports_visible_controls(&self) -> bool {
+        false
+    }
+    /// Read the frontmost shared-display window's visible, unobstructed controls (`ui_<uuid>`).
+    fn visible_controls(
+        &mut self,
+        _region: [f64; 4],
+        _frame: [u32; 2],
+    ) -> Result<Option<VisibleControlsTable>, String> {
+        Ok(None)
+    }
+    /// Return the frame-coordinate center `(frame_x, frame_y)` of row `n` in an active `ui_<uuid>` table
+    /// for pre-dispatch Gate 3 / Gate 4 verification without mutating desktop state.
+    fn visible_control_center(&self, _table: &str, _n: u32) -> Option<(i64, i64)> {
+        None
+    }
+    /// Act on row `n` of a previously issued `ui_<uuid>` visible controls table.
+    fn act_visible_control(
+        &mut self,
+        _table: &str,
+        _n: u32,
+        _action: &AxAction,
+        _ax_only: bool,
+    ) -> Result<VisibleControlOutcome, String> {
+        Err("stale_target".into())
+    }
+    /// Execution-level UIA/AX-first unmodified left single-click at physical screen point `(x, y)`.
+    /// Returns `Ok(Some(via))` when native invocation succeeded without moving the pointer,
+    /// `Ok(None)` when the caller should fall back to mouse input (`R-ERR-05` in Drive mode),
+    /// or `Err(code)` on pre-dispatch veto or ambiguous post failure (`press_unverified`).
+    fn try_point_press(
+        &mut self,
+        _x: f64,
+        _y: f64,
+        _mode: Mode,
+        _target: Option<TargetBinding>,
+    ) -> Result<Option<&'static str>, String> {
+        Ok(None)
+    }
+    /// Execution-level UIA/AX-first text insertion into the currently focused editable control.
+    /// Returns `Ok(Some(via))` (`"ax-insert"` or `"ax-value"`) when verified content-free,
+    /// `Ok(None)` when the caller should fall back to keyboard events, or `Err(code)` on post failure.
+    fn try_focused_insert(
+        &mut self,
+        _text: &str,
+        _mode: Mode,
+        _target: Option<TargetBinding>,
+    ) -> Result<Option<&'static str>, String> {
+        Ok(None)
     }
     /// Optional scoped inspection. No persistent element handles are granted for a screen query.
     fn inspect(
