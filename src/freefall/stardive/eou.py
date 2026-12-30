@@ -49,13 +49,13 @@ _HANGING = re.compile(
 )
 _FRAGMENT = re.compile(
     r"(?:请|請)?(?:帮我|幫我)?(?:打开|打開|点一下|點一下|点击|點擊|关闭|關閉|把|点|點|发给|發給|"
-    r"(?:发送|發送|转发|轉發|分享|复制|複製)(?:给|給|到)?|输入|輸入|搜索|搜尋|删除|刪除|选择|選擇)?|"
-    r"(?:please )?(?:open|close|click|send(?: to)?|type)"
+    r"(?:发送|發送|转发|轉發|分享|复制|複製)(?:给|給|到)|输入|輸入|搜索|搜尋|删除|刪除|选择|選擇)?|"
+    r"(?:please )?(?:open|close|click|send to|type)"
 )
 _COMMAND = re.compile(
     r"^(?:请|請)?(?:帮我|幫我)?(?:(?:打开|打開|关闭|關閉|点|點|发给|發給|发送|發送|输入|輸入|搜索|搜尋|删除|刪除|复制|複製|选择|選擇).+|"
-    r"保存|儲存|提交|往[上下左右]滑)"
-    r"|^(?:please )?(?:open|close|click|send|scroll|type) .+|^(?:save|submit)$"
+    r"保存|儲存|提交|发送|發送|往[上下左右]滑)"
+    r"|^(?:please )?(?:open|close|click|send|scroll|type) .+|^(?:please )?(?:save|submit|send)$"
 )
 _QUERY = re.compile(r"什么|什麼|怎么|怎麼|哪里|哪裡|哪个|哪個|多少|[吗嗎呢]$|^(?:what|where|how|when|why|who)\b")
 

@@ -87,10 +87,8 @@ def test_traditional_hanging_connectors_extend(text):
         "輸入",
         "搜尋",
         "刪除",
-        "複製",
         "選擇",
         "幫我關閉",
-        "請幫我複製",
     ],
 )
 def test_traditional_incomplete_commands_extend(text):
@@ -111,7 +109,7 @@ def test_traditional_questions_and_commands_close_fast(text):
     assert (closure.tier, closure.target_silence_ms, closure.reason) == ("complete", 300, "closed_clause")
 
 
-@pytest.mark.parametrize("text", ["這份文件", "我們來看看", "把設定"])
+@pytest.mark.parametrize("text", ["這份文件", "我們來看看", "把設定", "複製", "請幫我複製"])
 def test_traditional_neutral_or_prefix_content_still_uses_default(text):
     closure = evaluate_semantic_closure(text)
     assert closure.tier == "default"
