@@ -5,7 +5,7 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
-function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,endpointIntegrityHMAC,pointer,...options},op) {
+function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,endpointIntegrityHMAC,pointer,pointer_visual,...options},op) {
   if(op==="task")options.confirmTimeout=confirmTimeout;
   if(op==="live")options.read=!official&&read===true;
   if(externalControl===true)options.externalControl=true;
@@ -266,6 +266,7 @@ function prefs(raw) {
     p.label=defaults.label;
   }
   p.pointer=false;
+  delete p.pointer_visual;
   p.read=p.read===true;
   p.externalControl=saved.externalControl===true;
   p.dailyUpdates=p.dailyUpdates===true;
@@ -1098,8 +1099,10 @@ function settings(){
      || ("scope" in legacyPrefs && legacyPrefs.scope!==p.scope)
      || (official && (legacyPrefs.read || legacyPrefs.overlayVisible || legacyPrefs.speechLanguage))
      || Boolean(legacyPrefs.pointer)
+     || "pointer_visual" in legacyPrefs
      || "gatewaySpeak" in legacyPrefs){
     delete legacyPrefs.gatewaySpeak;
+    delete legacyPrefs.pointer_visual;
     save({...legacyPrefs,scope:p.scope,target:p.target,label:p.label,provider:p.provider,speech:p.speech,read:p.read,overlayVisible:p.overlayVisible,speechLanguage:p.speechLanguage,pointer:p.pointer});
   }
   const symbols={
