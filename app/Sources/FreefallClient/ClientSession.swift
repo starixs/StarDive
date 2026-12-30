@@ -866,6 +866,8 @@ public final class ClientSession {
     /// `close()` ran. Unlike `stopped`, which the user's Stop and Escape set
     /// too, it never clears.
     private var closed = false
+    /// Prevents duplicate `app.quit` delivery if multiple wire frames arrive.
+    private var appQuitDispatched = false
 
     /// Restarts since the system stopped capture, until a frame gets through;
     /// sets the next one's delay.
@@ -2089,11 +2091,17 @@ public final class ClientSession {
             }
         case EventType.appQuit:
             guard config.allowsAppQuit, !closed, !stopped, !screensAsleep, !takeoverPending,
+                  !appQuitDispatched,
                   brainVerified, expectedBrainProof != nil, config.ownerToken?.isEmpty == false else { return }
-            guard let quit = try? env.payload(AppQuitEvent.self) else { return }
+            guard let quit = try? env.payload(AppQuitEvent.self),
+                  quit.reason == nil || quit.reason == "user_request" else { return }
+            stopSpeaking()
+            flushVoice()
             halt(nack: nil)
             DispatchQueue.main.async { [weak self] in
-                guard let self, !self.closed else { return }
+                guard let self, !self.closed, !self.stopped, !self.screensAsleep,
+                      !self.takeoverPending, !self.appQuitDispatched else { return }
+                self.appQuitDispatched = true
                 self.events.appQuit(quit)
             }
         case EventType.taskUpdated:

@@ -98,7 +98,32 @@ struct SelfQuitClientTests {
         stopped.userStop()
         stopped.handle(Envelope(type: EventType.appQuit, ts: 1.0, data: ["reason": "user_request"]))
 
+        // 5. Invalid reason rejected
+        let badReason = makeVerifiedOwnerSession(allowsAppQuit: true)
+        defer { badReason.close() }
+        badReason.events.appQuit = { _ in fired += 1 }
+        badReason.handle(Envelope(type: EventType.appQuit, ts: 1.0, data: ["reason": "unexpected"]))
+
+        // 6. Stop arriving after handle() but before main-queue delivery still cancels app.quit
+        let racedStop = makeVerifiedOwnerSession(allowsAppQuit: true)
+        defer { racedStop.close() }
+        racedStop.events.appQuit = { _ in fired += 1 }
+        racedStop.handle(Envelope(type: EventType.appQuit, ts: 1.0, data: ["reason": "user_request"]))
+        racedStop.userStop()
+
         for _ in 0..<20 { await Task.yield() }
         #expect(fired == 0)
+
+        // 7. Duplicate app.quit frames deliver at most once
+        let dup = makeVerifiedOwnerSession(allowsAppQuit: true)
+        defer { dup.close() }
+        var dupCount = 0
+        dup.events.appQuit = { _ in dupCount += 1 }
+        dup.handle(Envelope(type: EventType.appQuit, ts: 1.0, data: ["reason": "user_request"]))
+        dup.handle(Envelope(type: EventType.appQuit, ts: 1.1, data: ["reason": "user_request"]))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while dupCount == 0 && ContinuousClock.now < deadline { await Task.yield() }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(dupCount == 1)
     }
 }

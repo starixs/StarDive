@@ -57,5 +57,15 @@ struct SelfQuitTests {
         state.demo = .running
         activeClient.events.appQuit(AppQuitEvent(reason: "user_request"))
         #expect(quitCount == 0)
+        state.demo = .idle
+
+        // quietSessions (--self-test) ignored and withoutCapture disables allowsAppQuit
+        state.quietSessions = true
+        activeClient.events.appQuit(AppQuitEvent(reason: "user_request"))
+        #expect(quitCount == 0)
+
+        var base = SessionConfig()
+        base.allowsAppQuit = true
+        #expect(!AppState.withoutCapture(base, drawOnScreen: false).allowsAppQuit)
     }
 }

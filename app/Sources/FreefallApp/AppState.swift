@@ -3185,9 +3185,10 @@ final class AppState: ObservableObject {
         }
         s.events.appQuit = { [weak self, weak s] _ in
             guard let self, let s, self.session === s else { return }
-            guard !self.firstLook, self.demo != .running else { return }
+            guard !self.quietSessions, !self.firstLook, self.demo != .running else { return }
             self.answer = nil
             self.questionOptions = []
+            self.answerIsProblem = false
             self.quitApp()
         }
         // Live text is cumulative. Keep it visible in the answer card even when
@@ -3521,6 +3522,7 @@ final class AppState: ObservableObject {
         cfg.speech = nil  // silent: no spoken `say`, no Keychain read for a cloud voice
         cfg.speechKey = { nil }
         cfg.onDeviceSpeech = nil
+        cfg.allowsAppQuit = false
         return cfg
     }
 

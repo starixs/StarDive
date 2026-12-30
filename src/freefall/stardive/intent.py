@@ -22,12 +22,14 @@ _CLICK = r"(?:点击?|单击|双击|右击|按下?|触?碰)"
 _EN_CLICK = r"(?:click|double[- ]?click|right[- ]?click|press)"
 _NEGATED_OR_HOWTO = re.compile(
     rf"(?:{_DONT}|怎么|如何)(?:再)?(?:帮我|替我)?"
+    rf"(?:(?:把|让).{{0,12}})?"
     rf"(?:{_CLICK}(?:一下)?(?:这个|那个)?\s*[“\"‘']?)?"
+    rf"(?:彻底|直接|完全)?"
     rf"(?:{_CLICK}|打开|启动|切换|输入|写[进入到]|填[写进入到]|复制|导出|粘贴|滚动|拖[动拽]|移动|发送|发给|"
-    r"提交|保存|删除|删掉|关闭|关掉|退出|新建|操作|换成|改成|改一下|选择?)"
+    r"提交|保存|删除|删掉|关闭|关掉|关了|退出|退掉|退了|新建|操作|换成|改成|改一下|选择?)"
     r"|\b(?:don'?t|do\s+not|how\s+(?:to|do\s+i|can\s+i))\s+"
     rf"(?:{_EN_CLICK}\s+(?:the\s+)?[“\"‘']?)?"
-    rf"(?:{_EN_CLICK}|open|launch|switch|type|write|fill|paste|scroll|drag|move|send|submit|delete|close|quit|exit|select)\b",
+    rf"(?:{_EN_CLICK}|open|launch|switch|type|write|fill|paste|scroll|drag|move|send|submit|delete|close|quit|exit|shut\s*down|terminate|select)\b",
     re.I,
 )
 
@@ -84,7 +86,7 @@ _READONLY_INTENT = re.compile(
     r"\bwhat\s+(?:can|do)\s+you\s+see\s+on\s+(?:my|the|this)\s+screen\b|"
     r"提词|提个词|怎么回[复答]|怎么回(?:他|她|这句|这条|消息)|帮我想(?:怎么说|怎么回|个回复|句话)|"
     r"解释|解读|说明一下|什么意思|啥意思|为什么(?:会|.{0,6}(?:报错|失败|无效|没反应|不能|显示|弹))|"
-    r"(?:怎么|如何)(?:做|操作|弄|用|设置|配置|关|关闭|退出|开|打开|改|修改|删|删除|导出|提交|保存|点|点击|按|输入|使用)|"
+    r"(?:怎么|如何)(?:(?:把|让).{0,12})?(?:彻底|直接|完全)?(?:做|操作|弄|用|设置|配置|关|关闭|关掉|退|退出|退掉|开|打开|改|修改|删|删除|导出|提交|保存|点|点击|按|输入|使用)|"
     r"(?:教我|告诉我)(?:怎么|如何)|"
     r"指出|指一下|指出来|标出来|标一下|圈出来|圈一下|"
     r"(?<!弹)(?<!对话|输入|搜索|确认|文本|密码|选择|提示|下拉)框出|框一下|"
@@ -123,23 +125,30 @@ _SELF_QUIT_LEAD = re.compile(
     r"(?:please|hey|ok|okay|can\s+you|could\s+you|now)[,\s]+)+",
     re.I,
 )
+_SELF_QUIT_VOCATIVE = re.compile(r"^star ?dive(?=[，,\s]|[\u4e00-\u9fff])[，,\s]*", re.I)
 _SELF_QUIT_TRAIL = re.compile(
     r"(?:(?:一下|了吧|吧|啊|呀|呗)|(?:\s+(?:please|now)))+$",
     re.I,
 )
 _SELF_QUIT_ZH = re.compile(
     r"^(?:"
-    r"(?:star ?dive[，,\s]*)?(?:(?:把|让)?(?:你)?自己(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉|退了|关了)|(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉)(?:你)?自己|退出你)|"
-    r"(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉)\s*star ?dive(?:\s*(?:应用|软件|客户端|程序|app))?|"
-    r"star ?dive[，,\s]+(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉)(?:(?:你)?自己)?"
+    r"(?:star ?dive[，,\s]*)?(?:(?:把|让)?(?:你)?自己(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉|退了|关了)|(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉)(?:你)?自己|你(?:彻底|直接|完全)?退出|退出你)|"
+    r"(?:把|让)\s*star ?dive(?:\s*(?:应用|软件|客户端|程序|app))?\s*(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉|退了|关了)|"
+    r"(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉)\s*star ?dive(?:\s*(?:应用|软件|客户端|程序|app))?\s*了?|"
+    r"star ?dive[，,\s]*(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉)(?:(?:你)?自己)?\s*了?"
     r")$",
     re.I,
 )
 _SELF_QUIT_EN = re.compile(
     r"^(?:"
-    r"(?:quit|exit|close|shut\s*down|terminate)\s+(?:the\s+)?(?:star ?dive(?:\s+app)?|yourself|itself)|"
+    r"(?:quit|exit|close|shut\s*down|terminate)\s+(?:the\s+)?(?:star ?dive(?:\s+app)?|yourself)|"
     r"star ?dive[,\s]+(?:quit|exit|close|shut\s*down|terminate)(?:\s+yourself)?"
     r")$",
+    re.I,
+)
+_SELF_QUIT_VOCATIVE_ACTION = re.compile(
+    r"^(?:(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉)(?:(?:你)?自己)?\s*了?|"
+    r"(?:quit|exit|close|shut\s*down|terminate)(?:\s+yourself)?)$",
     re.I,
 )
 
@@ -165,7 +174,14 @@ def is_self_quit_intent(text: str | None) -> bool:
     s = _SELF_QUIT_TRAIL.sub("", s).strip(" .!。！,，")
     if not s:
         return False
-    return bool(_SELF_QUIT_ZH.fullmatch(s) or _SELF_QUIT_EN.fullmatch(s))
+    if _SELF_QUIT_ZH.fullmatch(s) or _SELF_QUIT_EN.fullmatch(s):
+        return True
+    if m_voc := _SELF_QUIT_VOCATIVE.match(s):
+        rest = _SELF_QUIT_LEAD.sub("", s[m_voc.end() :]).strip(" .!。！,，")
+        rest = _SELF_QUIT_TRAIL.sub("", rest).strip(" .!。！,，")
+        if rest and _SELF_QUIT_VOCATIVE_ACTION.fullmatch(rest):
+            return True
+    return False
 
 
 # These references authorize fetching context, never an action or a confirmation.

@@ -172,6 +172,12 @@ def test_dsl_parses_bare_quit_self_and_rejects_args():
         "StarDive 退出你自己",
         "StarDive，退出吧",
         "StarDive 退出",
+        "StarDive退出",
+        "StarDive，请退出",
+        "把 StarDive 关掉",
+        "把 StarDive 退出",
+        "你退出吧",
+        "退出 StarDive 了",
         "quit stardive",
         "exit stardive",
         "close stardive",
@@ -180,6 +186,7 @@ def test_dsl_parses_bare_quit_self_and_rejects_args():
         "shut down stardive",
         "please quit stardive",
         "StarDive, quit",
+        "StarDive, please quit",
         "StarDive exit yourself",
     ],
 )
@@ -207,10 +214,18 @@ def test_self_quit_intent_positive_cases(phrase: str):
         "log out stardive",
         "怎么退出 StarDive",
         "如何退出 StarDive",
+        "怎么彻底退出 StarDive",
+        "怎么把 StarDive 关掉",
         "不要退出 StarDive",
+        "不要彻底退出 StarDive",
+        "不要把你自己退出",
+        "别把 StarDive 关掉",
         "别退出你自己",
         "how to quit StarDive",
         "don't quit StarDive",
+        "don't shut down StarDive",
+        "don't terminate StarDive",
+        "close itself",
         "退出 StarDive？",
         "你能退出自己吗？",
         "先保存文件然后退出 StarDive",
@@ -226,26 +241,62 @@ def test_readonly_intent_catches_quit_howto_and_negation():
     for phrase in (
         "怎么退出 StarDive",
         "如何退出 StarDive",
+        "怎么彻底退出 StarDive",
+        "怎么把 StarDive 关掉",
         "不要退出 StarDive",
+        "不要彻底退出 StarDive",
+        "不要把你自己退出",
+        "别把 StarDive 关掉",
         "别退出你自己",
         "how to quit StarDive",
         "don't quit StarDive",
+        "don't shut down StarDive",
+        "don't terminate StarDive",
     ):
         assert is_readonly_intent(phrase) is True, phrase
 
 
 def test_spoken_decision_quit_phrases_scoped_strictly_to_quit_summary():
-    for ok_reply in ("确定", "确认", "确认退出", "确定退出", "退出吧", "退出", "quit"):
+    for ok_reply in (
+        "确定",
+        "确认",
+        "确认退出",
+        "确定退出",
+        "退出吧",
+        "退出",
+        "退出你自己",
+        "退出 StarDive 吧",
+        "quit",
+        "quit stardive",
+    ):
         assert spoken_decision.agrees_with(ok_reply, "退出 StarDive") is True, ok_reply
         assert spoken_decision.decide_confirmation(ok_reply, "退出 StarDive") is True, ok_reply
 
-    # Quit phrases must NEVER widen non-quit confirmations (payment / deletion / terminal).
+    for typed_ok in ("是", "是的", "好", "行", "okay"):
+        assert spoken_decision.decide_confirmation(typed_ok, "退出 StarDive") is True, typed_ok
+
+    # Quit phrases must NEVER widen non-quit confirmations (including substring traps like equity/acquit).
     for quit_only in ("确认退出", "确定退出", "退出吧", "退出", "quit", "exit"):
         assert spoken_decision.agrees_with(quit_only, "要付款吗？") is False, quit_only
         assert spoken_decision.agrees_with(quit_only, "要删除这个文件吗？") is False, quit_only
+        assert spoken_decision.agrees_with(quit_only, "Buy equity $10,000") is False, quit_only
+        assert spoken_decision.agrees_with(quit_only, "Acquit invoice #42") is False, quit_only
         assert spoken_decision.decide_confirmation(quit_only, "要付款吗？") is None, quit_only
+        assert spoken_decision.decide_confirmation(quit_only, "Buy equity $10,000") is None, quit_only
 
-    for deny_reply in ("取消", "不退了", "别退了", "算了", "don't quit"):
+    for deny_reply in (
+        "取消",
+        "不退了",
+        "别退了",
+        "不要退出",
+        "别退出",
+        "不退出",
+        "不要退出 StarDive",
+        "不是",
+        "算了",
+        "don't quit",
+        "don't quit StarDive",
+    ):
         assert spoken_decision.declined(deny_reply) is True, deny_reply
         assert spoken_decision.decide_confirmation(deny_reply, "退出 StarDive") is False, deny_reply
 
@@ -476,5 +527,161 @@ def test_classic_session_text_and_voice_self_quit_with_mandatory_confirm_and_rep
         assert [e for e in ws.sent if e["type"] == "say"] == []
         assert [e["data"] for e in ws.sent if e["type"] == "app.quit"] == [{"reason": APP_QUIT_REASON_USER}]
         await s.close()
+
+    asyncio.run(run())
+
+
+def test_round1_review_regressions_p0_p1_p2(monkeypatch):
+    import brain_host
+    from freefall.stardive import context as stardive_context
+    from freefall.stardive.arbiter import BargeInArbiter
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    # P2-4: Duplex arbiter immediately interrupts active task on explicit self-quit request.
+    arb = BargeInArbiter()
+    dec = arb.decide("退出 StarDive", is_busy=True, has_active_goal=True, epoch=1, speech_ts=1.0, frame_ts=1.0)
+    assert dec.cancel_inflight_step is True
+    assert dec.enqueue_mailbox is False
+
+    # Nit-4: Dynamic prompt injection honors _can_quit_self() and optional context constants.
+    monkeypatch.setattr(stardive_context, "SELF_QUIT_PROMPT_COMMAND", "- quit_self (test)", raising=False)
+    monkeypatch.setattr(stardive_context, "SELF_QUIT_PROMPT_RULE", "{next_rule}. self-quit rule.\n", raising=False)
+    s_yes = _FakeSession(frame=None)
+    s_no = _FakeSession(frame=None, capabilities={"live", "seed.direct"})
+    ag_yes, _ = _make_agent(s_yes)
+    ag_no, _ = _make_agent(s_no)
+    assert "quit_self" in ag_yes._effective_base_prompt()
+    assert "quit_self" not in ag_no._effective_base_prompt()
+
+    async def run():
+        # P0-1: Classic pending confirm.request (payment) MUST NOT be hijacked by spoken/typed self-quit!
+        ws = _CapturingWS()
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
+        s.owner = True
+        s.owner_proof = "c" * 64
+        await s.create(
+            {
+                "mode": "drive",
+                "modes": ["drive"],
+                "platform": "macos",
+                "capabilities": ["live", CAP_APP_QUIT],
+                "displays": [{"id": 1, "width_pt": 1280, "height_pt": 800, "scale": 1, "origin": [0, 0]}],
+            }
+        )
+        pay_fut = asyncio.get_running_loop().create_future()
+        s.pending["c_pay"] = pay_fut
+        s._pending_confirms["c_pay"] = "点击「支付 ¥999」"
+        ws.sent.clear()
+        await s.listen(b"", transcript="退出 StarDive")
+        assert pay_fut.done() and pay_fut.result() is False
+        assert not s._pending_confirms
+        assert s._pending_self_quit_at is not None
+
+        # Stale PTT captured BEFORE prompt was shown cannot confirm self-quit.
+        ws.sent.clear()
+        await s.listen(b"", transcript="确定", audio_started_at=s._pending_self_quit_at - 1.0)
+        assert not any(e["type"] == "app.quit" for e in ws.sent)
+        assert s._pending_self_quit_at is not None
+
+        # Typed confirmation now triggers silent app.quit (and never approves payment).
+        ws.sent.clear()
+        await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "是"}}))
+        assert [e["data"] for e in ws.sent if e["type"] == "app.quit"] == [{"reason": APP_QUIT_REASON_USER}]
+
+        # Unrelated Session.start() clears stale _pending_self_quit_at.
+        s._pending_self_quit_at = time.monotonic()
+        await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "open Safari", "replay": True}}))
+        assert s._pending_self_quit_at is None
+        await s.close()
+
+        # P1-1 + P1-3 + P2-4:
+        # - Non-macOS/Windows platform still emits ZERO buttons/options on self-quit ask.
+        # - Confirmed quit never marks prior paused goal as done or records "确定" to task history or emits Listening.
+        # - Closing an agent on mic mute preserves Session._pending_self_quit_at for handoff!
+        recorded_tasks: list[tuple[str, str]] = []
+        s_q = _FakeSession(frame=None, frames_held="password", platform="linux")
+        s_q._pending_self_quit_at = None
+
+        async def _rec(title: str, *, outcome: str):
+            recorded_tasks.append((title, outcome))
+
+        s_q.record_fastbrain_task = _rec
+        agent_q, _ = _make_agent(s_q)
+        try:
+            agent_q.context.queue_goal("帮我发周报", "paused", source="text")
+            await agent_q.run_text_once("退出 StarDive")
+            says = [d for k, d in s_q.events if k == "say"]
+            assert says == [{"text": "确定要退出 StarDive 吗？", "kind": "question"}]
+            assert s_q._pending_self_quit_at is not None
+            # Simulate mic-off handoff: stop_stream closes agent without erasing Session._pending_self_quit_at.
+            await agent_q.stop_stream()
+            assert s_q._pending_self_quit_at is not None
+        finally:
+            await agent_q.close()
+
+        agent_q2, _ = _make_agent(s_q)
+        try:
+            agent_q2.context.queue_goal("帮我发周报", "active", source="text")
+            agent_q2.context.queue_goal("帮我发周报", "paused", source="text")
+            agent_q2.restore_pending_self_quit(s_q._pending_self_quit_at)
+            s_q.events.clear()
+            s_q.labels.clear()
+            await agent_q2.run_text_once("确定")
+            assert [d for k, d in s_q.events if k == "app.quit"] == [{"reason": APP_QUIT_REASON_USER}]
+            assert [k for k, _ in s_q.events if k in ("say", "live.transcript")] == []
+            assert recorded_tasks == []
+            assert agent_q2.context.primary_goal is not None
+            assert agent_q2.context.primary_goal.status == "paused"
+            assert agent_q2.context.primary_goal.text == "帮我发周报"
+            assert "Listening" not in s_q.labels
+        finally:
+            await agent_q2.close()
+
+        # P1-2:
+        # 1) Lazy-expiring _pending_confirm clears expired quit_self before native_vad/duplex sees it.
+        # 2) Pure-audio confirm_allow works even when frames_held="password" & latest frame is discarded.
+        # 3) Synthetic confirm frame never leaks into desktop key/type/open dispatch on unrelated voice turn.
+        discarded = Frame(_jpeg_bytes(), 320, 200, 1.0, meta={"display": 1, "discarded": True})
+        s_voice = _FakeSession(frame=discarded, frames_held="password")
+        ag_v, _ = _make_agent(s_voice, responses=["confirm_allow", "key enter"])
+        try:
+            ag_v._pending_confirm = ag_v._pending_confirm  # None initially
+            await ag_v._request_self_quit_confirmation(text_input=False)
+            assert ag_v._pending_confirm is not None
+            # Expire -> property lazily returns None.
+            ag_v._pending_confirm_state.created_at -= _SELF_QUIT_CONFIRM_TTL_S + 5.0
+            assert ag_v._pending_confirm is None
+
+            # Fresh confirm with password frame_held + discarded frame -> confirm_allow STILL quits silently!
+            await ag_v._request_self_quit_confirmation(text_input=False)
+            s_voice.events.clear()
+            await ag_v._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                prestreamed_audio=False,
+                local_transcript="",
+                text_input=False,
+                utterance_started_at=time.monotonic(),
+            )
+            assert [d for k, d in s_voice.events if k == "app.quit"] == [{"reason": APP_QUIT_REASON_USER}]
+            assert [k for k, _ in s_voice.events if k in ("say", "live.transcript")] == []
+
+            # Unrelated model command (`key enter`) on synthetic frame is refused and NEVER calls live_act!
+            await ag_v._request_self_quit_confirmation(text_input=False)
+            s_voice.events.clear()
+            s_voice.live_act_calls.clear()
+            await ag_v._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                prestreamed_audio=False,
+                local_transcript="",
+                text_input=False,
+                utterance_started_at=time.monotonic(),
+            )
+            assert s_voice.live_act_calls == []
+            assert not any(k == "app.quit" for k, _ in s_voice.events)
+        finally:
+            await ag_v.close()
 
     asyncio.run(run())

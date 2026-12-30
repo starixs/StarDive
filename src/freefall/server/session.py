@@ -927,6 +927,8 @@ class Session:
         self._qwen_text_scope = None
         self._stardive_text_epoch = 0
         self._pending_self_quit_at: float | None = None
+        self._talk_started_mono: float | None = None
+        self._last_talk_started_mono: float | None = None
         self._live_writes: set[asyncio.Task[None]] = set()
         self._bg_tasks: set[asyncio.Task] = set()
         self._last_seed_metrics = None
@@ -1332,6 +1334,8 @@ class Session:
                 self.drop_audio()
                 self.audio_overflow = True
                 return None
+            if not self.audio:
+                self._talk_started_mono = time.monotonic()
             self._last_talk_pcm = now
             self.audio.extend(payload)
             self._talk_seq = seq
@@ -1548,6 +1552,7 @@ class Session:
         """Discard the push to talk recording so far, and its early transcription."""
         self.audio.clear()
         self._last_talk_pcm = None
+        self._talk_started_mono = None
         if self.early is not None:
             self.early.cancel()
             self.early = None
@@ -1587,31 +1592,59 @@ class Session:
             except Exception:
                 raise exc from None
 
-    async def _handle_self_quit_turn(self, text: str, *, text_input: bool) -> bool:
+    def _active_self_quit_at(self) -> float | None:
+        ts = self._pending_self_quit_at
+        if ts is None:
+            return None
+        if (time.monotonic() - ts) > 120.0:
+            self._pending_self_quit_at = None
+            return None
+        return ts
+
+    async def _cancel_active_work_for_self_quit(self) -> None:
+        for confirm_id in list(self._pending_confirms):
+            self._pending_confirms.pop(confirm_id, None)
+            self.resolve(confirm_id, False)
+        if self.live is not None:
+            from ..live.qwen_direct import QwenDirectLiveAgent
+
+            if not isinstance(self.live, QwenDirectLiveAgent):
+                await self.live_stop(notify=False)
+        if (self.job and not self.job.done()) or self.current is not None or self.acting:
+            await self.stop(notify=False)
+
+    async def _handle_self_quit_turn(
+        self, text: str, *, text_input: bool, utterance_started_at: float | None = None
+    ) -> bool:
         cleaned = (text or "").strip()
         if not cleaned or self._closed:
             return False
         summary = "退出 StarDive"
-        if self._pending_self_quit_at is not None:
-            pending_at, self._pending_self_quit_at = self._pending_self_quit_at, None
-            if (time.monotonic() - pending_at) <= 120.0:
-                if text_input:
-                    decision = spoken_decision.decide_confirmation(cleaned, summary)
-                elif spoken_decision.declined(cleaned):
-                    decision = False
-                elif spoken_decision.agrees_with(cleaned, summary):
-                    decision = True
-                else:
-                    decision = None
-                if decision is True:
-                    if not await emit_app_quit(self, reason=APP_QUIT_REASON_USER):
-                        await self.emit("say", text="当前会话不支持自动退出 StarDive，请手动退出。")
-                    return True
-                if decision is False:
-                    await self.emit("say", text="已取消该操作。")
-                    return True
+        pending_at = self._active_self_quit_at()
+        if pending_at is not None:
+            if utterance_started_at is not None and utterance_started_at < pending_at:
+                # Stale push-to-talk clip recorded before the quit prompt was shown.
+                return True
+            self._pending_self_quit_at = None
+            if text_input:
+                decision = spoken_decision.decide_confirmation(cleaned, summary)
+            elif spoken_decision.declined(cleaned):
+                decision = False
+            elif spoken_decision.agrees_with(cleaned, summary):
+                decision = True
+            else:
+                decision = None
+            if decision is True:
+                await self._cancel_active_work_for_self_quit()
+                if not await emit_app_quit(self, reason=APP_QUIT_REASON_USER):
+                    await self.emit("say", text="当前会话不支持自动退出 StarDive，请手动退出。")
+                return True
+            if decision is False:
+                await self.emit("say", text="已取消该操作。")
+                return True
         if is_self_quit_intent(cleaned):
             if can_quit_self(self):
+                await self._cancel_active_work_for_self_quit()
                 self._pending_self_quit_at = time.monotonic()
                 await self.emit("say", text="确定要退出 StarDive 吗？", kind="question")
             else:
@@ -1623,7 +1656,16 @@ class Session:
         """A transcript the app made on device after this brain could not
         transcribe the recording: the same path as this brain's own (noise
         tags dropped, a stop word stops, anything else is the user's task)."""
-        await self.listen(b"", transcript=text, pointer=self.request_pointer)
+        from ..live.qwen_direct import QwenDirectLiveAgent
+
+        if isinstance(self.live, QwenDirectLiveAgent) and self.live.submit_text(text, pointer=self.request_pointer):
+            return
+        await self.listen(
+            b"",
+            transcript=text,
+            pointer=self.request_pointer,
+            audio_started_at=self._last_talk_started_mono,
+        )
 
     async def listen(
         self,
@@ -1633,6 +1675,7 @@ class Session:
         *,
         pointer=None,
         audio_end_id: str | None = None,
+        audio_started_at: float | None = None,
     ):
         fallback_id = None
         try:
@@ -1665,7 +1708,7 @@ class Session:
                 failure = "Heard stop. Could not stop the task."
                 await self.stop()
                 return
-            if await self._handle_self_quit_turn(text, text_input=False):
+            if await self._handle_self_quit_turn(text, text_input=False, utterance_started_at=audio_started_at):
                 return
             if not self.guard_tripped():
                 self._start_pointer = pointer
@@ -2018,8 +2061,16 @@ class Session:
                 early, self.early = self.early, None
                 # The next press can arrive before this task finishes. Keep its ID with the PCM.
                 end_id = self._speech_event_id(event)
+                talk_started = self._talk_started_mono
+                self._last_talk_started_mono = talk_started
                 self.transcription = asyncio.create_task(
-                    self.listen(bytes(self.audio), early, pointer=pointer, audio_end_id=end_id)
+                    self.listen(
+                        bytes(self.audio),
+                        early,
+                        pointer=pointer,
+                        audio_end_id=end_id,
+                        audio_started_at=talk_started,
+                    )
                 )
                 self.drop_audio()
             case "input.text.append":
@@ -2040,6 +2091,9 @@ class Session:
                     # as speech, with the pointer from its input.audio.end.
                     await self.heard(d["text"])
                 elif not replay and not required and self._pending_confirms:
+                    if is_self_quit_intent(d["text"]):
+                        await self._handle_self_quit_turn(d["text"], text_input=True)
+                        return
                     from freefall.live import spoken_decision
 
                     confirm_id, summary = next(reversed(self._pending_confirms.items()))
@@ -2090,6 +2144,10 @@ class Session:
                         self._start_pointer = None
                         if self.live is not None and getattr(self.live, "audio_paused", False):
                             await self.live_stop(notify=False)
+                        if self._active_self_quit_at() is not None and await self._handle_self_quit_turn(
+                            d["text"], text_input=True
+                        ):
+                            return
                         await self.start_qwen_text(d["text"], qwen_spec, pointer=pointer)
                     else:
                         if (
@@ -3018,6 +3076,8 @@ class Session:
         scope = (spec, self.mode, self.voice_session_id, self.memory_on)
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             await self._close_qwen_text_agent()
+        if self._qwen_text_agent is None or self._qwen_text_agent._pending_confirm is None:
+            self._pending_self_quit_at = None
         if self._qwen_text_agent is None and self._live_writes:
             await self._drain_retiring_writes()
         if self._closed:
@@ -3169,6 +3229,7 @@ class Session:
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
         # Take the request's point before waiting or checking for a busy session.
+        self._pending_self_quit_at = None
         pointer, self._start_pointer = self._start_pointer, None
         await self.wait_finishing_job()
         self.idle()
@@ -4414,6 +4475,13 @@ class Session:
                     self._stardive_start = None
                 self._stardive_text_epoch = 0
                 self.live = agent
+                pending_quit_at = self._active_self_quit_at()
+                if pending_quit_at is not None:
+                    restore_fn = getattr(agent, "restore_pending_self_quit", None)
+                    if callable(restore_fn):
+                        restore_fn(pending_quit_at)
+                    else:
+                        self._pending_self_quit_at = None
         if discard_agent is not None:
             with suppress(Exception):
                 await discard_agent.close()
@@ -4934,6 +5002,7 @@ class Session:
 
     async def close(self):
         self._closed = True
+        self._pending_self_quit_at = None
         _log.info(
             "session_close session_id=%s task_id=%s mode=%s pending=%d",
             self.id,
