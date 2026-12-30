@@ -174,7 +174,7 @@
       },
       "windows": {
         "status": "implemented",
-        "code": ["clients/windows/src/win/review.rs", "clients/windows/src/winlist.rs"],
+        "code": ["clients/windows/src/win/review.rs", "clients/windows/src/winlist.rs", "clients/windows/src/win/capture.rs", "clients/core/src/session.rs"],
         "tests": ["clients/windows/src/win/review.rs", "clients/windows/src/winlist.rs"]
       }
     },
@@ -185,7 +185,7 @@
       "summary": "Tamper-evident integrity sealing (Keychain HMAC / DPAPI-HMAC) for persisted custom API/brain endpoints, failing closed to local defaults on mismatch or unavailable Keychain key.",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallCore/EndpointIntegrity.swift", "app/Sources/FreefallClient/KeychainWrite.swift", "app/Sources/FreefallApp/AppState.swift"],
+        "code": ["app/Sources/FreefallCore/EndpointIntegrity.swift", "app/Sources/FreefallClient/KeychainWrite.swift", "app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallApp/SettingsView.swift"],
         "tests": ["app/Tests/FreefallCoreTests/EndpointIntegrityAndDisclosureTests.swift", "app/Tests/FreefallAppTests/EndpointAndSleepHardeningTests.swift"]
       },
       "windows": {

@@ -266,7 +266,7 @@ final class AppState: ObservableObject {
             guard brainURL != oldValue else { return }
             endDoubaoLive()
             if edition == .openSource {
-                persistEndpointSetting(key: "brainURL", value: brainURL)
+                persistEndpointSetting(.brainURL(brainURL))
             }
         }
     }
@@ -311,7 +311,7 @@ final class AppState: ObservableObject {
         didSet {
             guard localModelBaseURL != oldValue else { return }
             if edition == .openSource {
-                persistEndpointSetting(key: "localModelBaseURL", value: localModelBaseURL)
+                persistEndpointSetting(.localModelBaseURL(localModelBaseURL))
             } else {
                 defaults.set(localModelBaseURL, forKey: "localModelBaseURL")
             }
@@ -324,7 +324,7 @@ final class AppState: ObservableObject {
         didSet {
             guard customBaseURLs != oldValue else { return }
             if edition == .openSource {
-                persistEndpointSetting(key: "customBaseURLs", value: customBaseURLs)
+                persistEndpointSetting(.customBaseURLs(customBaseURLs))
             }
         }
     }
@@ -532,7 +532,7 @@ final class AppState: ObservableObject {
             guard autoStartBrain != oldValue else { return }
             endDoubaoLive()
             if edition == .openSource {
-                persistEndpointSetting(key: "autoStartBrain", value: autoStartBrain)
+                persistEndpointSetting(.autoStartBrain(autoStartBrain))
             }
         }
     }
@@ -1731,10 +1731,22 @@ final class AppState: ObservableObject {
             || NSClassFromString("XCTestCase") != nil
     }
 
-    /// True when Keychain could not be accessed at launch to verify persisted
-    /// custom endpoints in an open-source build. In-memory settings fail closed
-    /// to local defaults while persisted `UserDefaults` values remain untouched.
+    /// True when Keychain could not be accessed at launch (or during an edit) to
+    /// verify or seal custom endpoints in an open-source build. In-memory settings
+    /// fail closed to local defaults while persisted `UserDefaults` values remain untouched.
     @Published private(set) var endpointIntegrityUnavailable = false
+    /// Persistent endpoint-integrity notice shown in Settings > Desktop service,
+    /// kept separate from transient `brainNote` connection status so startup `connect()`
+    /// never overwrites it.
+    @Published private(set) var endpointIntegrityNote: String?
+    private var hydratingVerifiedEndpoints = false
+
+    private enum EndpointSetting {
+        case brainURL(String)
+        case localModelBaseURL(String)
+        case customBaseURLs([String: String])
+        case autoStartBrain(Bool)
+    }
 
     static var endpointTamperResetNote: String {
         tr(
@@ -1752,29 +1764,70 @@ final class AppState: ObservableObject {
 
     private var endpointIntegrityKeyProvider: (() -> Data?)?
 
-    private func persistEndpointSetting(key: String, value: Any) {
-        guard edition == .openSource else { return }
+    private func writeEndpointChange(_ change: EndpointSetting) {
+        switch change {
+        case .brainURL(let value): defaults.set(value, forKey: "brainURL")
+        case .localModelBaseURL(let value): defaults.set(value, forKey: "localModelBaseURL")
+        case .customBaseURLs(let value): defaults.set(value, forKey: "customBaseURLs")
+        case .autoStartBrain(let value): defaults.set(value, forKey: "autoStartBrain")
+        }
+    }
+
+    private func persistEndpointSetting(_ change: EndpointSetting) {
+        guard edition == .openSource, !hydratingVerifiedEndpoints else { return }
         if let provider = endpointIntegrityKeyProvider {
             guard let integrityKey = provider() else {
-                // Never overwrite sealed or unverified persisted endpoints while Keychain is
-                // unavailable; otherwise we would corrupt the saved HMAC and lose user config.
-                if endpointIntegrityUnavailable || defaults.string(forKey: EndpointIntegrity.defaultsKey) != nil {
-                    return
-                }
-                defaults.set(value, forKey: key)
+                // Never write unsealed endpoint values or corrupt an existing seal
+                // while Keychain is unavailable.
+                endpointIntegrityUnavailable = true
+                endpointIntegrityNote = Self.endpointIntegrityUnavailableNote
                 return
             }
             if endpointIntegrityUnavailable {
+                let persistedBrainURL = defaults.string(forKey: "brainURL") ?? StarDive.defaultBrainURL
+                let persistedLocalModelBaseURL = defaults.string(forKey: "localModelBaseURL") ?? ""
+                let persistedCustomBaseURLs = (defaults.dictionary(forKey: "customBaseURLs") as? [String: String]) ?? [:]
+                let persistedAutoStartBrain = defaults.object(forKey: "autoStartBrain") as? Bool ?? true
+                let persistedSig = defaults.string(forKey: EndpointIntegrity.defaultsKey)
+
+                if EndpointIntegrity.verify(
+                    signature: persistedSig,
+                    brainURL: persistedBrainURL,
+                    localModelBaseURL: persistedLocalModelBaseURL,
+                    customBaseURLs: persistedCustomBaseURLs,
+                    autoStartBrain: persistedAutoStartBrain,
+                    key: integrityKey
+                ) {
+                    // Persisted 4-tuple is cryptographically valid: merge the newly edited
+                    // field onto the verified persisted settings so untouched fields survive.
+                    var mergedBrainURL = persistedBrainURL
+                    var mergedLocalModelBaseURL = persistedLocalModelBaseURL
+                    var mergedCustomBaseURLs = persistedCustomBaseURLs
+                    var mergedAutoStartBrain = persistedAutoStartBrain
+                    switch change {
+                    case .brainURL(let value): mergedBrainURL = value
+                    case .localModelBaseURL(let value): mergedLocalModelBaseURL = value
+                    case .customBaseURLs(let value): mergedCustomBaseURLs = value
+                    case .autoStartBrain(let value): mergedAutoStartBrain = value
+                    }
+                    hydratingVerifiedEndpoints = true
+                    defer { hydratingVerifiedEndpoints = false }
+                    if brainURL != mergedBrainURL { brainURL = mergedBrainURL }
+                    if localModelBaseURL != mergedLocalModelBaseURL { localModelBaseURL = mergedLocalModelBaseURL }
+                    if customBaseURLs != mergedCustomBaseURLs { customBaseURLs = mergedCustomBaseURLs }
+                    if autoStartBrain != mergedAutoStartBrain { autoStartBrain = mergedAutoStartBrain }
+                }
                 defaults.set(brainURL, forKey: "brainURL")
                 defaults.set(localModelBaseURL, forKey: "localModelBaseURL")
                 defaults.set(customBaseURLs, forKey: "customBaseURLs")
                 defaults.set(autoStartBrain, forKey: "autoStartBrain")
                 endpointIntegrityUnavailable = false
-                if brainNote == Self.endpointIntegrityUnavailableNote {
-                    brainNote = nil
-                }
+                endpointIntegrityNote = nil
             } else {
-                defaults.set(value, forKey: key)
+                writeEndpointChange(change)
+                if endpointIntegrityNote != nil {
+                    endpointIntegrityNote = nil
+                }
             }
             let sig = EndpointIntegrity.seal(
                 brainURL: brainURL,
@@ -1786,7 +1839,7 @@ final class AppState: ObservableObject {
             defaults.set(sig, forKey: EndpointIntegrity.defaultsKey)
             return
         }
-        defaults.set(value, forKey: key)
+        writeEndpointChange(change)
     }
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
@@ -1886,17 +1939,16 @@ final class AppState: ObservableObject {
                     d.set(sealed, forKey: EndpointIntegrity.defaultsKey)
                 }
             } else {
-                // Fail closed in memory when Keychain cannot supply the integrity key,
-                // without overwriting persisted UserDefaults so the user can recover
-                // once Keychain becomes available again.
-                let hasSig = d.string(forKey: EndpointIntegrity.defaultsKey) != nil
-                let hasNonDefault = EndpointIntegrity.hasNonDefaultEndpoints(
-                    brainURL: loadedBrainURL,
-                    localModelBaseURL: loadedLocalModelBaseURL,
-                    customBaseURLs: loadedCustomBaseURLs,
-                    autoStartBrain: loadedAutoStartBrain
-                )
-                if hasSig || hasNonDefault {
+                // Fail closed in memory whenever persisted settings diverge from local
+                // defaults and Keychain cannot supply the integrity key, without
+                // overwriting persisted UserDefaults so the user can recover once
+                // Keychain becomes available again.
+                let differsFromDefaults =
+                    loadedBrainURL != StarDive.defaultBrainURL
+                    || !loadedLocalModelBaseURL.isEmpty
+                    || !loadedCustomBaseURLs.isEmpty
+                    || !loadedAutoStartBrain
+                if differsFromDefaults {
                     loadedBrainURL = StarDive.defaultBrainURL
                     loadedLocalModelBaseURL = ""
                     loadedCustomBaseURLs = [:]
@@ -2025,9 +2077,9 @@ final class AppState: ObservableObject {
         }
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
         if endpointTamperReset {
-            brainNote = Self.endpointTamperResetNote
+            endpointIntegrityNote = Self.endpointTamperResetNote
         } else if endpointIntegrityKeyUnavailable {
-            brainNote = Self.endpointIntegrityUnavailableNote
+            endpointIntegrityNote = Self.endpointIntegrityUnavailableNote
         }
         // Follow decisions only, without refreshing every window at pointer frame rate.
         confirmObservation = overlay.model.$confirm.removeDuplicates()

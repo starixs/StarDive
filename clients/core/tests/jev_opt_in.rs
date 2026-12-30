@@ -40,9 +40,7 @@ fn handshake_capabilities(cfg: ClientConfig) -> Vec<String> {
             ts: 0.0,
             data: created_data,
         };
-        brain_end
-            .send_text(serde_json::to_string(&created).unwrap())
-            .unwrap();
+        brain_end.send_text(serde_json::to_string(&created).unwrap()).unwrap();
         create.data
     });
 

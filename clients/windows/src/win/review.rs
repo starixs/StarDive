@@ -1020,6 +1020,16 @@ fn focused_password_bounds_mask_known_and_hold_missing_or_invalid() {
         classify_focused_password_bounds(None, region, || true),
         FocusedPasswordCheck::None
     );
+    // Negative-coordinate secondary monitor (left of primary) intersects and masks accurately.
+    let left_monitor = [-1920.0, 0.0, 1920.0, 1080.0];
+    assert_eq!(
+        classify_focused_password_bounds(Some([-1800, 200, -1560, 232]), left_monitor, || false),
+        FocusedPasswordCheck::Rect([-1800.0, 200.0, 240.0, 32.0])
+    );
+    assert_eq!(
+        classify_focused_password_bounds(Some([100, 200, 300, 232]), left_monitor, || false),
+        FocusedPasswordCheck::None
+    );
 }
 
 #[test]
@@ -1147,9 +1157,7 @@ fn roi_cropped_frame_masks_password_pixels_and_holds_on_unbounded_focus() {
 
 #[test]
 fn session_frames_held_debounces_two_seconds_and_omits_field_on_recovery_including_roi() {
-    use freefall_client_core::backend::{
-        Backends, CAPTURE_FRAME_HELD, Capture, Frame, FrameCaptureTime, GrabOptions,
-    };
+    use freefall_client_core::backend::{Backends, CAPTURE_FRAME_HELD, Capture, Frame, FrameCaptureTime, GrabOptions};
     use freefall_client_core::fakes::{FIXTURE_JPEG, FIXTURE_SIZE, FakeAccessibility, FakeInput, FakeProbe};
     use freefall_client_core::privacy::CapturePlan;
     use freefall_client_core::protocol::{DisplayInfo, Envelope, Mode, ev};
@@ -1209,18 +1217,13 @@ fn session_frames_held_debounces_two_seconds_and_omits_field_on_recovery_includi
         ) -> Result<(Frame, FrameCaptureTime), String> {
             self.last_crop_region = None;
             let focused = *self.focused.borrow();
-            let verdict = self.mask.evaluate_multi_pid(
-                Instant::now(),
-                focused,
-                &[10],
-                999,
-                Duration::from_millis(20),
-                |_| {
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    let _ = tx.send(Vec::new());
-                    Some(rx)
-                },
-            );
+            let verdict =
+                self.mask
+                    .evaluate_multi_pid(Instant::now(), focused, &[10], 999, Duration::from_millis(20), |_| {
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        let _ = tx.send(Vec::new());
+                        Some(rx)
+                    });
             match verdict {
                 SecureMaskVerdict::Hold => Err(CAPTURE_FRAME_HELD.into()),
                 SecureMaskVerdict::Mask(rects) => {

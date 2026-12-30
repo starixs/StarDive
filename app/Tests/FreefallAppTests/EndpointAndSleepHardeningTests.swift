@@ -44,6 +44,7 @@ struct EndpointAndSleepHardeningTests {
         let initial = AppState(store: store, edition: .openSource, endpointIntegrityKey: { Self.testKey })
         #expect(initial.brainURL == StarDive.defaultBrainURL)
         #expect(initial.autoStartBrain)
+        #expect(initial.endpointIntegrityNote == nil)
         #expect(initial.brainNote == nil)
         #expect(store.string(forKey: EndpointIntegrity.defaultsKey) != nil)
 
@@ -56,6 +57,7 @@ struct EndpointAndSleepHardeningTests {
         #expect(!reloaded.autoStartBrain)
         #expect(reloaded.brainURL == "wss://trusted-brain.example.com/v1/session")
         #expect(reloaded.customBaseURL(for: "OpenAI") == "https://trusted-gw.example.com/v1")
+        #expect(reloaded.endpointIntegrityNote == nil)
         #expect(reloaded.brainNote == nil)
 
         // 3. External UserDefaults write (tampered brainURL without updating Keychain-keyed HMAC) resets to defaults.
@@ -66,7 +68,7 @@ struct EndpointAndSleepHardeningTests {
         #expect(tampered.customBaseURLs.isEmpty)
         #expect(tampered.localModelBaseURL.isEmpty)
         #expect(!tampered.endpointIntegrityUnavailable)
-        #expect(tampered.brainNote == AppState.endpointTamperResetNote)
+        #expect(tampered.endpointIntegrityNote == AppState.endpointTamperResetNote)
         #expect(store.string(forKey: "brainURL") == StarDive.defaultBrainURL)
         #expect(store.object(forKey: "autoStartBrain") as? Bool == true)
 
@@ -78,7 +80,7 @@ struct EndpointAndSleepHardeningTests {
         #expect(stripped.brainURL == StarDive.defaultBrainURL)
         #expect(stripped.autoStartBrain)
         #expect(!stripped.endpointIntegrityUnavailable)
-        #expect(stripped.brainNote == AppState.endpointTamperResetNote)
+        #expect(stripped.endpointIntegrityNote == AppState.endpointTamperResetNote)
         #expect(store.string(forKey: "brainURL") == StarDive.defaultBrainURL)
         #expect(store.string(forKey: EndpointIntegrity.defaultsKey) != nil)
     }
@@ -97,6 +99,7 @@ struct EndpointAndSleepHardeningTests {
         let savedSig = store.string(forKey: EndpointIntegrity.defaultsKey)
         #expect(savedSig != nil)
         #expect(!initial.endpointIntegrityUnavailable)
+        #expect(initial.endpointIntegrityNote == nil)
 
         // 2. Keychain returns nil (locked / unavailable): must fail closed in memory without
         //    overwriting persisted UserDefaults or the saved HMAC signature, with a distinct notice.
@@ -106,8 +109,8 @@ struct EndpointAndSleepHardeningTests {
         #expect(locked.customBaseURLs.isEmpty)
         #expect(locked.autoStartBrain)
         #expect(locked.endpointIntegrityUnavailable)
-        #expect(locked.brainNote == AppState.endpointIntegrityUnavailableNote)
-        #expect(locked.brainNote != AppState.endpointTamperResetNote)
+        #expect(locked.endpointIntegrityNote == AppState.endpointIntegrityUnavailableNote)
+        #expect(locked.endpointIntegrityNote != AppState.endpointTamperResetNote)
         #expect(store.string(forKey: "brainURL") == "wss://trusted-brain.example.com/v1/session")
         #expect(store.string(forKey: "localModelBaseURL") == "http://192.168.1.50:18080/v1")
         #expect((store.dictionary(forKey: "customBaseURLs") as? [String: String]) == ["openai": "https://trusted-gw.example.com/v1"])
@@ -129,9 +132,36 @@ struct EndpointAndSleepHardeningTests {
         #expect(recovered.customBaseURL(for: "OpenAI") == "https://trusted-gw.example.com/v1")
         #expect(!recovered.autoStartBrain)
         #expect(!recovered.endpointIntegrityUnavailable)
-        #expect(recovered.brainNote == nil)
+        #expect(recovered.endpointIntegrityNote == nil)
 
-        // 4. Unsigned non-default endpoints with Keychain unavailable (withOrigin == nil) also fail closed in memory.
+        // 4. Mid-session Keychain unlock + single-field edit on a validly signed store MUST merge
+        //    onto the verified persisted 4-tuple so the other 3 custom endpoints survive intact.
+        var mergeKeyAvailable = false
+        let mergedState = AppState(
+            store: store,
+            edition: .openSource,
+            endpointIntegrityKey: { mergeKeyAvailable ? Self.testKey : nil }
+        )
+        #expect(mergedState.endpointIntegrityUnavailable)
+        #expect(mergedState.brainURL == StarDive.defaultBrainURL)
+        #expect(mergedState.autoStartBrain)
+        mergeKeyAvailable = true
+        mergedState.localModelBaseURL = "http://192.168.1.99:18080/v1"
+        #expect(!mergedState.endpointIntegrityUnavailable)
+        #expect(mergedState.endpointIntegrityNote == nil)
+        #expect(mergedState.localModelBaseURL == "http://192.168.1.99:18080/v1")
+        #expect(mergedState.brainURL == "wss://trusted-brain.example.com/v1/session")
+        #expect(mergedState.customBaseURL(for: "OpenAI") == "https://trusted-gw.example.com/v1")
+        #expect(!mergedState.autoStartBrain)
+        let reloadedAfterMerge = AppState(store: store, edition: .openSource, endpointIntegrityKey: { Self.testKey })
+        #expect(reloadedAfterMerge.localModelBaseURL == "http://192.168.1.99:18080/v1")
+        #expect(reloadedAfterMerge.brainURL == "wss://trusted-brain.example.com/v1/session")
+        #expect(reloadedAfterMerge.customBaseURL(for: "OpenAI") == "https://trusted-gw.example.com/v1")
+        #expect(!reloadedAfterMerge.autoStartBrain)
+        #expect(reloadedAfterMerge.endpointIntegrityNote == nil)
+
+        // 5. Unsigned non-default endpoints with Keychain unavailable (withOrigin == nil) fail closed in memory;
+        //    unlocking Keychain and editing then overwrites untrusted persisted fields with safe defaults + edit.
         store.removeObject(forKey: EndpointIntegrity.defaultsKey)
         let unsignedLocked = AppState(
             store: store,
@@ -143,37 +173,109 @@ struct EndpointAndSleepHardeningTests {
         #expect(unsignedLocked.customBaseURLs.isEmpty)
         #expect(unsignedLocked.autoStartBrain)
         #expect(unsignedLocked.endpointIntegrityUnavailable)
-        #expect(unsignedLocked.brainNote == AppState.endpointIntegrityUnavailableNote)
+        #expect(unsignedLocked.endpointIntegrityNote == AppState.endpointIntegrityUnavailableNote)
         #expect(store.string(forKey: "brainURL") == "wss://trusted-brain.example.com/v1/session")
         #expect(store.string(forKey: EndpointIntegrity.defaultsKey) == nil)
 
-        // 5. Fresh default install with Keychain unavailable does not emit a false warning.
-        let freshSuite = "EndpointAndSleepHardeningTests.freshLocked.\(UUID().uuidString)"
-        let freshStore = UserDefaults(suiteName: freshSuite)!
-        defer { freshStore.removePersistentDomain(forName: freshSuite) }
-        let freshLocked = AppState(store: freshStore, edition: .openSource, endpointIntegrityKey: { nil })
-        #expect(freshLocked.brainURL == StarDive.defaultBrainURL)
-        #expect(freshLocked.autoStartBrain)
-        #expect(!freshLocked.endpointIntegrityUnavailable)
-        #expect(freshLocked.brainNote == nil)
-
-        // 6. Mid-session Keychain unlock followed by an explicit edit re-seals cleanly and clears the notice.
-        var keyAvailable = false
-        let dynamicState = AppState(
+        var unsignedKeyAvailable = false
+        let dynamicUnsigned = AppState(
             store: store,
             edition: .openSource,
-            endpointIntegrityKey: { keyAvailable ? Self.testKey : nil }
+            endpointIntegrityKey: { unsignedKeyAvailable ? Self.testKey : nil }
         )
-        #expect(dynamicState.endpointIntegrityUnavailable)
-        #expect(dynamicState.brainNote == AppState.endpointIntegrityUnavailableNote)
-        keyAvailable = true
-        dynamicState.brainURL = "wss://resealed-after-unlock.example.com/v1/session"
-        #expect(!dynamicState.endpointIntegrityUnavailable)
-        #expect(dynamicState.brainNote == nil)
+        #expect(dynamicUnsigned.endpointIntegrityUnavailable)
+        unsignedKeyAvailable = true
+        dynamicUnsigned.brainURL = "wss://resealed-after-unlock.example.com/v1/session"
+        #expect(!dynamicUnsigned.endpointIntegrityUnavailable)
+        #expect(dynamicUnsigned.endpointIntegrityNote == nil)
         let reloadedAfterReseal = AppState(store: store, edition: .openSource, endpointIntegrityKey: { Self.testKey })
         #expect(reloadedAfterReseal.brainURL == "wss://resealed-after-unlock.example.com/v1/session")
+        #expect(reloadedAfterReseal.localModelBaseURL.isEmpty)
+        #expect(reloadedAfterReseal.customBaseURLs.isEmpty)
         #expect(reloadedAfterReseal.autoStartBrain)
-        #expect(reloadedAfterReseal.brainNote == nil)
+        #expect(reloadedAfterReseal.endpointIntegrityNote == nil)
+    }
+
+    @Test func keychainNilDistinguishesSealedDefaultsUnsignedLoopbackAndNeverWritesUnsealedEdits() {
+        // 1. Launch 2+ already-sealed default install when Keychain is nil -> NO false warning.
+        let defaultSuite = "EndpointAndSleepHardeningTests.sealedDefaults.\(UUID().uuidString)"
+        let defaultStore = UserDefaults(suiteName: defaultSuite)!
+        defer { defaultStore.removePersistentDomain(forName: defaultSuite) }
+
+        let launch1 = AppState(store: defaultStore, edition: .openSource, endpointIntegrityKey: { Self.testKey })
+        #expect(launch1.endpointIntegrityNote == nil)
+        #expect(defaultStore.string(forKey: EndpointIntegrity.defaultsKey) != nil)
+
+        let launch2Locked = AppState(store: defaultStore, edition: .openSource, endpointIntegrityKey: { nil })
+        #expect(launch2Locked.brainURL == StarDive.defaultBrainURL)
+        #expect(launch2Locked.autoStartBrain)
+        #expect(!launch2Locked.endpointIntegrityUnavailable)
+        #expect(launch2Locked.endpointIntegrityNote == nil)
+
+        // 2. Fresh store (no prior HMAC) + Keychain nil: editing brainURL must NOT persist unsealed URL.
+        let freshSuite = "EndpointAndSleepHardeningTests.freshNoWrite.\(UUID().uuidString)"
+        let freshStore = UserDefaults(suiteName: freshSuite)!
+        defer { freshStore.removePersistentDomain(forName: freshSuite) }
+
+        let freshLocked = AppState(store: freshStore, edition: .openSource, endpointIntegrityKey: { nil })
+        #expect(!freshLocked.endpointIntegrityUnavailable)
+        #expect(freshLocked.endpointIntegrityNote == nil)
+        freshLocked.brainURL = "wss://unsealed-attempt.example.com/v1/session"
+        #expect(freshStore.string(forKey: "brainURL") == nil)
+        #expect(freshStore.string(forKey: EndpointIntegrity.defaultsKey) == nil)
+        #expect(freshLocked.endpointIntegrityUnavailable)
+        #expect(freshLocked.endpointIntegrityNote == AppState.endpointIntegrityUnavailableNote)
+
+        // 3. Unsigned custom loopback-port brainURL / localModelBaseURL + Keychain nil -> fails closed in memory,
+        //    preserving UserDefaults untouched.
+        let loopbackSuite = "EndpointAndSleepHardeningTests.unsignedLoopback.\(UUID().uuidString)"
+        let loopbackStore = UserDefaults(suiteName: loopbackSuite)!
+        defer { loopbackStore.removePersistentDomain(forName: loopbackSuite) }
+
+        loopbackStore.set("ws://127.0.0.1:9999/v1/session", forKey: "brainURL")
+        loopbackStore.set("http://127.0.0.1:18080/v1", forKey: "localModelBaseURL")
+        let loopbackLocked = AppState(store: loopbackStore, edition: .openSource, endpointIntegrityKey: { nil })
+        #expect(loopbackLocked.brainURL == StarDive.defaultBrainURL)
+        #expect(loopbackLocked.localModelBaseURL.isEmpty)
+        #expect(loopbackLocked.endpointIntegrityUnavailable)
+        #expect(loopbackLocked.endpointIntegrityNote == AppState.endpointIntegrityUnavailableNote)
+        #expect(loopbackStore.string(forKey: "brainURL") == "ws://127.0.0.1:9999/v1/session")
+        #expect(loopbackStore.string(forKey: "localModelBaseURL") == "http://127.0.0.1:18080/v1")
+    }
+
+    @Test func endpointIntegrityNoticeSurvivesStartupConnect() {
+        let suite = "EndpointAndSleepHardeningTests.survivesConnect.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let seed = AppState(store: store, edition: .openSource, endpointIntegrityKey: { Self.testKey })
+        seed.autoStartBrain = false
+        seed.brainURL = "wss://trusted-brain.example.com/v1/session"
+
+        // 1. Keychain-unavailable notice survives connect() overwriting brainNote.
+        let locked = AppState(store: store, edition: .openSource, endpointIntegrityKey: { nil })
+        locked.provider = "Local"
+        locked.onboarded = true
+        locked.quietSessions = true
+        locked.consent = Disclosure.Consent(accepted: Set(locked.recipients(includeLive: false)))
+        locked.ensureBrain = { _, done in done(.failed("local startup failed")) }
+        #expect(locked.endpointIntegrityNote == AppState.endpointIntegrityUnavailableNote)
+        locked.connect()
+        #expect(locked.brainNote == "local startup failed")
+        #expect(locked.endpointIntegrityNote == AppState.endpointIntegrityUnavailableNote)
+
+        // 2. Tamper-reset notice also survives connect() overwriting brainNote.
+        store.set("wss://rogue-brain.example.com/v1/session", forKey: "brainURL")
+        let tampered = AppState(store: store, edition: .openSource, endpointIntegrityKey: { Self.testKey })
+        tampered.provider = "Local"
+        tampered.onboarded = true
+        tampered.quietSessions = true
+        tampered.consent = Disclosure.Consent(accepted: Set(tampered.recipients(includeLive: false)))
+        tampered.ensureBrain = { _, done in done(.failed("local startup failed")) }
+        #expect(tampered.endpointIntegrityNote == AppState.endpointTamperResetNote)
+        tampered.connect()
+        #expect(tampered.brainNote == "local startup failed")
+        #expect(tampered.endpointIntegrityNote == AppState.endpointTamperResetNote)
     }
 
     @Test func legacyPreHMACUpgradeSilentlySealsCustomEndpointsWithoutReset() {
@@ -200,6 +302,7 @@ struct EndpointAndSleepHardeningTests {
         #expect(upgraded.localModelBaseURL == "http://127.0.0.1:11434/v1")
         #expect(upgraded.customBaseURL(for: "OpenAI") == "https://legacy-proxy.example.com/v1")
         #expect(!upgraded.autoStartBrain)
+        #expect(upgraded.endpointIntegrityNote == nil)
         #expect(upgraded.brainNote == nil)
         #expect(!upgraded.endpointIntegrityUnavailable)
         #expect(store.string(forKey: EndpointIntegrity.defaultsKey) != nil)
@@ -214,6 +317,7 @@ struct EndpointAndSleepHardeningTests {
         )
         #expect(nextLaunch.brainURL == "wss://legacy-custom.example.com/v1/session")
         #expect(nextLaunch.customBaseURL(for: "OpenAI") == "https://legacy-proxy.example.com/v1")
+        #expect(nextLaunch.endpointIntegrityNote == nil)
         #expect(nextLaunch.brainNote == nil)
         #expect(!nextLaunch.endpointIntegrityUnavailable)
 
@@ -230,7 +334,7 @@ struct EndpointAndSleepHardeningTests {
         #expect(postTamper.brainURL == StarDive.defaultBrainURL)
         #expect(postTamper.autoStartBrain)
         #expect(!postTamper.endpointIntegrityUnavailable)
-        #expect(postTamper.brainNote == AppState.endpointTamperResetNote)
+        #expect(postTamper.endpointIntegrityNote == AppState.endpointTamperResetNote)
     }
 
     @Test func autoStartBrainRefusesSilentRemoteConnectionAndRequiresRemoteDisclosure() {
