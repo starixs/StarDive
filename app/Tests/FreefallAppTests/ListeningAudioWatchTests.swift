@@ -1389,6 +1389,123 @@ private func deliverWakeFrame(_ client: ClientSession) {
         display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 64, heightPt: 40, scale: 1)))
 }
 
+@MainActor @Test(arguments: [false, true])
+func arkFrameWaitClearsBeforeTheNextScreenFailure(hold: Bool) throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.arkFrameReady = false
+    island.send(hold ? .beginSpeech : .tapSpeech)
+    #expect(state.answerIsProblem && !state.barDetail.isEmpty && state.answer == state.barDetail)
+
+    deliverWakeFrame(client)
+    #expect(state.arkFrameReady && state.answer == nil && !state.answerIsProblem)
+    #expect(state.barDetail.isEmpty && mic.starts == 0 && !state.live && !state.listening)
+
+    client.events.error(ErrorEvent(code: "stopped", message: "Task stopped: the app stopped sending the screen: screen capture failed"))
+    island.refresh()
+    #expect(island.corner?.phase == .problem && state.screenFailureNotice && state.offersReconnect)
+    #expect(mic.starts == 0 && !state.live && !state.listening)
+}
+
+@MainActor @Test(arguments: [false, true])
+func arkFrameWaitCannotHideAnInitialDisconnect(hold: Bool) throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.status = .connecting
+    state.arkFrameReady = false
+    island.send(hold ? .beginSpeech : .tapSpeech)
+    #expect(state.answerIsProblem && state.answer == state.barDetail)
+    client.events.disconnected("Service unavailable")
+    island.refresh()
+    #expect(island.corner?.content == .text("Service unavailable"))
+    #expect(state.offersReconnect && mic.starts == 0 && !state.live && !state.listening)
+}
+
+@MainActor @Test(arguments: [false, true])
+func arkFrameWaitDoesNotReplaceAnImmediateStartFailure(hold: Bool) {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    state.session = nil
+    state.status = .off
+    state.arkFrameReady = false
+    state.autoStartBrain = true
+    state.brainURL = "ws://127.0.0.1:8765/v1/session"
+    state.ensureBrain = { _, done in done(.failed("Start failed")) }
+    island.send(hold ? .beginSpeech : .tapSpeech)
+    island.refresh()
+    #expect(state.status == .unreachable("Start failed"))
+    #expect(island.corner?.content == .text("Start failed"))
+    #expect(mic.starts == 0 && !state.live && !state.listening)
+}
+
+@MainActor @Test
+func arkFrameWaitPreservesANewerProblemAndNormalReplies() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.arkFrameReady = false
+    state.setLive(true)
+    let waiting = try #require(state.answer)
+    state.showProblem("Check settings", pane: .privacy)
+    deliverWakeFrame(client)
+    #expect(state.answer == "Check settings" && state.answerIsProblem && state.problemPane == .privacy)
+
+    state.arkFrameReady = false
+    state.barDetail = waiting
+    state.showAnswer(waiting)
+    deliverWakeFrame(client)
+    #expect(state.answer == waiting && !state.answerIsProblem && mic.starts == 0)
+}
+
+@MainActor @Test
+func recoveredArkCaptureClearsTheMatchingProblemFlag() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.arkFrameReady = false
+    client.events.error(ErrorEvent(code: "capture_start", message: "Capture not ready"))
+    #expect(state.answerIsProblem && state.arkCaptureIssue == "Capture not ready")
+    deliverWakeFrame(client)
+    #expect(state.arkCaptureIssue == nil && state.answer == nil && !state.answerIsProblem)
+    #expect(mic.starts == 0)
+}
+
+@MainActor @Test
+func arkFrameWaitDoesNotEraseATimedOutTextRequest() throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.arkFrameReady = false
+    state.pendingText = ["Keep this draft"]
+    state.expirePending(state.pendingTicket)
+    #expect(state.pendingText.isEmpty && state.arkCaptureIssue != nil)
+    deliverWakeFrame(client)
+    #expect(state.draft == "Keep this draft" && state.pendingText.isEmpty)
+    #expect(mic.starts == 0 && !state.live && !state.listening)
+}
+
+@MainActor @Test
+func recoveredArkCapturePreservesAReplacementWithTheSameText() throws {
+    let mic = FakeMic()
+    let state = doubaoIsland(mic).state
+    let client = try #require(state.session)
+    state.arkFrameReady = false
+    client.events.error(ErrorEvent(code: "capture_start", message: "Capture not ready"))
+    let first = try #require(state.answer)
+    state.showProblem(first, pane: .voice)
+    deliverWakeFrame(client)
+    #expect(state.arkCaptureIssue == nil && state.answerIsProblem)
+    #expect(state.answer == first && state.problemPane == .voice && mic.starts == 0)
+}
+
 @MainActor @Test
 func islandWakeWaitsForConnectionAndFrameOnlyOnce() throws {
     let mic = FakeMic()
