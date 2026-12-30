@@ -59,6 +59,7 @@ class _WsTurn:
     urgent_keys: frozenset[str] = frozenset()
     live_context_key: str | None = None
     dialogue_key: str | None = None
+    ltm_key: str | None = None
     is_voice_source: bool = False
     audio_item_id: str = ""
     preserve_audio_order: bool = False
@@ -1378,6 +1379,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         sent_snapshot_key = ""
         sent_live_key: str | None = None
         sent_dialogue_key: str | None = None
+        sent_ltm_key: str | None = None
         urgent_keys: frozenset[str] = frozenset()
         preamble_parts: list[str] = []
         if window_enabled:
@@ -1468,6 +1470,14 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 sent_dialogue_key = dkey
                 preamble_parts.append(dialogue_block)
 
+        if hasattr(context, "long_term_memory_block"):
+            ltm_block = context.long_term_memory_block()
+            lkey = hashlib.sha256(ltm_block.encode()).hexdigest() if ltm_block else ""
+            last_lkey = next((t.ltm_key for t in reversed(self._ws_turn_items) if t.ltm_key is not None), "")
+            if lkey and lkey != last_lkey:
+                sent_ltm_key = lkey
+                preamble_parts.append(ltm_block)
+
         if (
             reopened
             and (steering or preserve_paused_goal)
@@ -1490,6 +1500,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             "sent_snapshot_key": sent_snapshot_key,
             "sent_live_key": sent_live_key,
             "sent_dialogue_key": sent_dialogue_key,
+            "sent_ltm_key": sent_ltm_key,
             "urgent_keys": urgent_keys,
             "hydrated_recover": hydrated_recover,
             "steering": steering,
@@ -1529,6 +1540,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         sent_snapshot_key: str = prep["sent_snapshot_key"]  # type: ignore[assignment]
         sent_live_key: str | None = prep["sent_live_key"]  # type: ignore[assignment]
         sent_dialogue_key: str | None = prep.get("sent_dialogue_key")  # type: ignore[assignment]
+        sent_ltm_key: str | None = prep.get("sent_ltm_key")  # type: ignore[assignment]
         urgent_keys: frozenset[str] = prep["urgent_keys"]  # type: ignore[assignment]
         hydrated_recover: bool = bool(prep["hydrated_recover"])
         steering: bool = bool(prep["steering"])
@@ -1764,6 +1776,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                             urgent_keys=urgent_keys,
                             live_context_key=sent_live_key,
                             dialogue_key=sent_dialogue_key,
+                            ltm_key=sent_ltm_key,
                             is_voice_source=is_primary_voice,
                             audio_item_id=audio_item if is_primary_voice else "",
                         )
@@ -2142,6 +2155,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     snapshot = _sanitize_snapshot_for_roi(snapshot)
                 user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
 
+        raw_ltm_query = (user_text or "").strip() if not has_audio else ""
         if self.live_context:
             extra = self.live_context()
             key = hashlib.sha256(extra.encode()).hexdigest() if extra else ""
@@ -2163,6 +2177,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 sent_dialogue_key = dkey
                 base = user_text or ("" if has_audio else context.latest_turn_text())
                 user_text = "\n".join(filter(None, (dialogue_block, base)))
+
+        sent_ltm_key: str | None = None
+        if hasattr(context, "long_term_memory_block"):
+            ltm_block = context.long_term_memory_block(query=(raw_ltm_query or None))
+            lkey = hashlib.sha256(ltm_block.encode()).hexdigest() if ltm_block else ""
+            last_lkey = next((t.ltm_key for t in reversed(self._ws_turn_items) if t.ltm_key is not None), "")
+            if lkey and lkey != last_lkey:
+                sent_ltm_key = lkey
+                base = user_text or ("" if has_audio else context.latest_turn_text())
+                user_text = "\n".join(filter(None, (ltm_block, base)))
 
         if recalled_frame is not None:
             recall_anchor = (
@@ -2507,6 +2531,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         urgent_keys=urgent_keys,
                         live_context_key=sent_live_key,
                         dialogue_key=sent_dialogue_key,
+                        ltm_key=sent_ltm_key,
                         is_voice_source=is_primary_voice,
                         audio_item_id=audio_item if is_primary_voice else "",
                     )

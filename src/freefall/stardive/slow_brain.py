@@ -257,12 +257,15 @@ def build_slow_brain_messages(
     user_query: str,
     dialogue_history: Sequence[DialogueExchange] = (),
     live_context: str = "",
+    long_term_memory_block: str = "",
     has_frame: bool = False,
 ) -> list[Message]:
     """Assemble true multi-turn messages for the long-form strong model."""
     system_parts = [SLOW_BRAIN_SYSTEM_PROMPT.strip()]
     if live_context.strip():
         system_parts.append(live_context.strip())
+    if long_term_memory_block.strip():
+        system_parts.append(long_term_memory_block.strip())
     messages: list[Message] = [Message("system", "\n\n".join(system_parts))]
 
     for turn in dialogue_history:
@@ -289,6 +292,7 @@ async def run_slow_brain_answer(
     user_query: str,
     dialogue_history: Sequence[DialogueExchange] = (),
     live_context: str = "",
+    long_term_memory_block: str = "",
     frame: Frame | None = None,
     max_tokens: int = DEFAULT_SLOW_BRAIN_MAX_TOKENS,
     effort: str | None = None,
@@ -306,6 +310,7 @@ async def run_slow_brain_answer(
         user_query=user_query,
         dialogue_history=dialogue_history,
         live_context=live_context,
+        long_term_memory_block=long_term_memory_block,
         has_frame=bool(images),
     )
     resolved_effort = effort if effort in _VALID_EFFORTS else slow_brain_effort()

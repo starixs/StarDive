@@ -122,6 +122,11 @@ from ..stardive.memory_policy import (
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
+from freefall.stardive.long_term_memory import (
+    LONG_TERM_MEMORY_VFS_PATH,
+    distill_memories_with_llm,
+    should_trigger_llm_distillation,
+)
 from freefall.stardive.pointer_trail import HumanPointerTrail
 from freefall.stardive.private_replay import PrivateReplay
 from freefall.stardive.slow_brain import (
@@ -927,6 +932,76 @@ class _LiveContext(ContextManager):
             return ""
         return super().recent_dialogue_block(max_turns=max_turns, max_chars=max_chars)
 
+    def long_term_memory_block(
+        self,
+        *,
+        query: str | None = None,
+        frontmost_app: str | None = None,
+        max_chars: int = 900,
+    ) -> str:
+        if not self._dialogue_enabled:
+            return ""
+        return super().long_term_memory_block(query=query, frontmost_app=frontmost_app, max_chars=max_chars)
+
+    def _queue_ltm(self, *, generation: int | None = None) -> None:
+        if not self._stable_scope or self.store.path == ":memory:" or not self._can_write_store(generation):
+            return
+        payload = self.ltm_payload()
+        self._enqueue_write(
+            None,
+            partial(
+                self.store.write_file,
+                self._prefix + LONG_TERM_MEMORY_VFS_PATH,
+                payload,
+                redact=False,
+                scope=self._prefix,
+            ),
+            generation=generation,
+        )
+
+    def queue_ltm_local_update(
+        self,
+        *,
+        user_text: str = "",
+        assistant_text: str = "",
+        actions: Sequence[str] = (),
+        frontmost_app: str = "",
+        from_slow_brain: bool = False,
+        generation: int | None = None,
+    ) -> bool:
+        if not self._dialogue_enabled:
+            return False
+        if generation is not None and generation != self._rev:
+            return False
+        updated = self.record_local_ltm(
+            user_text=user_text,
+            assistant_text=assistant_text,
+            actions=actions,
+            frontmost_app=frontmost_app,
+            from_slow_brain=from_slow_brain,
+            persist=False,
+        )
+        if updated:
+            self._queue_ltm(generation=generation)
+            return True
+        return False
+
+    def queue_ltm_llm_items(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        generation: int | None = None,
+    ) -> bool:
+        if not self._dialogue_enabled:
+            return False
+        if generation is not None and generation != self._rev:
+            return False
+        applied = self.apply_llm_ltm_items(items, persist=False)
+        if applied:
+            self._queue_ltm(generation=generation)
+            return True
+        return False
+
     def _queue_dialogue(self, *, generation: int | None = None) -> None:
         if not self._stable_scope or self.store.path == ":memory:" or not self._can_write_store(generation):
             return
@@ -1624,6 +1699,8 @@ class QwenDirectLiveAgent:
         self._last_takeover_scope: str = ""
         self._in_readonly_slow_brain: bool = False
         self._slow_brain_saw_input_takeover: bool = False
+        self._ltm_cancel_event = asyncio.Event()
+        self._ltm_distill_task: asyncio.Task[None] | None = None
         self._last_barge_was_stop = False
         self._inspect_next_turn: _PendingClickInspect | None = None
         self._last_hires_status = "none"
@@ -1750,6 +1827,9 @@ class QwenDirectLiveAgent:
 
         dialogue_history = self.context.dialogue_history if self.context._dialogue_enabled else ()
         live_context = self.s.live_context() if getattr(self.s, "memory_on", False) else ""
+        state_for_ltm = getattr(self.s, "state", None)
+        fg_for_ltm = str(state_for_ltm.get("frontmost_app") or "") if isinstance(state_for_ltm, dict) else ""
+        ltm_block = self.context.long_term_memory_block(query=query, frontmost_app=fg_for_ltm)
         cfg_max_tokens = int(getattr(getattr(self.s, "cfg", None), "max_tokens", 2400) or 2400)
 
         async def _emit_partial(cumulative: str) -> None:
@@ -1765,6 +1845,7 @@ class QwenDirectLiveAgent:
                 user_query=query,
                 dialogue_history=dialogue_history,
                 live_context=live_context,
+                long_term_memory_block=ltm_block,
                 frame=frame,
                 max_tokens=max(2400, cfg_max_tokens),
                 cancel_event=self._cancel_event,
@@ -2179,6 +2260,8 @@ class QwenDirectLiveAgent:
             self._memory_suspended = False
         self._memory_revoked = False
         self.context._dialogue_enabled = getattr(self.s, "_client_memory_enabled", None) is not False
+        if self.context._dialogue_enabled:
+            self._ltm_cancel_event.clear()
         if isinstance(self.adapter, QwenRealtimeAdapter):
             self.adapter._recovery_allowed = True
         if self._managed_disk_db and getattr(self.s, "memory_on", False) and not self.context._hydration_error:
@@ -2351,7 +2434,81 @@ class QwenDirectLiveAgent:
                 async with asyncio.timeout(1.5):
                     await self.s.dispatch(parsed, step)
 
+    def _cancel_ltm_distillation(self) -> None:
+        self._ltm_cancel_event.set()
+        task = self._ltm_distill_task
+        self._ltm_distill_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_ltm_distillation(
+        self,
+        *,
+        user_text: str,
+        assistant_text: str,
+        actions: Sequence[str],
+        frontmost_app: str,
+        from_slow_brain: bool,
+        generation: int | None,
+    ) -> None:
+        if (
+            self._closed
+            or self._memory_revoked
+            or not self.context._dialogue_enabled
+            or not should_trigger_llm_distillation(
+                user_text=user_text,
+                assistant_text=assistant_text,
+                actions=actions,
+                from_slow_brain=from_slow_brain,
+                turns_since_llm=self.context.long_term_memory.turns_since_llm,
+            )
+        ):
+            return
+        provider = self._resolve_slow_brain()
+        if provider is None:
+            return
+        # Keep at most one background distillation task in flight to avoid piling up requests.
+        if self._ltm_distill_task is not None and not self._ltm_distill_task.done():
+            return
+        self._ltm_cancel_event.clear()
+        existing_digest = self.context.long_term_memory.compact_existing_digest()
+        recent_turns = list(self.context.dialogue_history)[-3:]
+
+        async def _run_distill() -> None:
+            try:
+                items = await distill_memories_with_llm(
+                    provider=provider,
+                    user_text=user_text,
+                    assistant_text=assistant_text,
+                    actions=actions,
+                    frontmost_app=frontmost_app,
+                    existing_digest=existing_digest,
+                    recent_turns=recent_turns,
+                    cancel_event=self._ltm_cancel_event,
+                )
+                if (
+                    self._closed
+                    or self._memory_revoked
+                    or self._ltm_cancel_event.is_set()
+                    or not self.context._dialogue_enabled
+                ):
+                    return
+                if items:
+                    self.context.queue_ltm_llm_items(items, generation=generation)
+                else:
+                    self.context.long_term_memory.reset_llm_counter()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                _log.debug("ltm_bg_distill_failed err=%s", type(exc).__name__)
+            finally:
+                if self._ltm_distill_task is asyncio.current_task():
+                    self._ltm_distill_task = None
+
+        self._ltm_distill_task = self._track_bg_task(asyncio.create_task(_run_distill()))
+
     async def close(self) -> None:
+        self._cancel_ltm_distillation()
         try:
             await self._release_held_keys()
             await self.stop_stream()
@@ -3244,6 +3401,7 @@ class QwenDirectLiveAgent:
 
     def revoke_memory(self, *, preserve_disk: bool = False) -> None:
         """Invalidate the active generation before detaching the current socket."""
+        self._cancel_ltm_distillation()
         self._memory_revoked = True
         self.context._dialogue_enabled = False
         self._voice_question = ""
@@ -5007,6 +5165,7 @@ class QwenDirectLiveAgent:
         last_milestone_step = 0
         index = 0
         early_confirm_done = False
+        turn_used_slow_brain = False
         pure_audio_confirm_turn = False
         active_native_turn: NativeVoiceTurn | None = native_vad_turn
         turn_native_ref: NativeVoiceTurn | None = native_vad_turn
@@ -5228,6 +5387,7 @@ class QwenDirectLiveAgent:
                     )
                     if slow_status == "done" and slow_reply:
                         active_native_turn = None
+                        turn_used_slow_brain = True
                         await answer(slow_reply)
                         outcome = "done"
                         early_confirm_done = True
@@ -6808,6 +6968,12 @@ class QwenDirectLiveAgent:
                         else []
                     )
                     recorded_ws = getattr(self.adapter, "_ws", None)
+                    state_step = getattr(self.s, "state", None)
+                    fg_step = str(state_step.get("frontmost_app") or "") if isinstance(state_step, dict) else ""
+                    self.context.set_recall_hint(
+                        query=(stream_kwargs.get("user_text") or voice_goal or ""),
+                        frontmost_app=fg_step,
+                    )
                     stream = (
                         step_native_turn.iter_deltas(cancel_event=self._cancel_event)
                         if step_native_turn is not None
@@ -6946,6 +7112,7 @@ class QwenDirectLiveAgent:
                                 with suppress(Exception):
                                     await self.adapter.discard_native_output(set(step_native_turn.output_ids))
                             if native_slow_status == "done" and native_slow_reply:
+                                turn_used_slow_brain = True
                                 await answer(native_slow_reply)
                                 executed.append("slow_brain_answer")
                                 control = "done"
@@ -7749,12 +7916,32 @@ class QwenDirectLiveAgent:
                         )
                     )
                 )
+                combined_reply = "\n".join(turn_replies)
+                turn_gen = _turn_write_gen()
                 self.context.queue_dialogue_turn(
                     user_text=recorded_user,
-                    assistant_text="\n".join(turn_replies),
+                    assistant_text=combined_reply,
                     actions=turn_action_summaries,
                     source="text" if text_input else "voice",
-                    generation=_turn_write_gen(),
+                    generation=turn_gen,
+                )
+                state_end = getattr(self.s, "state", None)
+                fg_end = str(state_end.get("frontmost_app") or "") if isinstance(state_end, dict) else ""
+                self.context.queue_ltm_local_update(
+                    user_text=recorded_user,
+                    assistant_text=combined_reply,
+                    actions=turn_action_summaries,
+                    frontmost_app=fg_end,
+                    from_slow_brain=turn_used_slow_brain,
+                    generation=turn_gen,
+                )
+                self._schedule_ltm_distillation(
+                    user_text=recorded_user,
+                    assistant_text=combined_reply,
+                    actions=list(turn_action_summaries),
+                    frontmost_app=fg_end,
+                    from_slow_brain=turn_used_slow_brain,
+                    generation=turn_gen,
                 )
             completed_goal = self.context.primary_goal
             completed_title = completed_goal.text if completed_goal is not None else voice_goal

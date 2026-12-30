@@ -2968,7 +2968,10 @@ class Session:
         await self.wait_finishing_job()
         self.idle()
         self.validate_mode(self.mode)
-        scope = (spec, self.mode, self.voice_session_id, self.memory)
+        # Key text-agent reuse on memory_on (not the full self.memory string) so additive
+        # "Recent tasks" updates refresh context in place instead of rebuilding the agent;
+        # disabling/clearing memory or editing preferences still rotates voice_session_id.
+        scope = (spec, self.mode, self.voice_session_id, self.memory_on)
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             await self._close_qwen_text_agent()
         if self._qwen_text_agent is None and self._live_writes:
@@ -2977,7 +2980,7 @@ class Session:
             raise ValueError("session closed")
         self.idle()
         self.validate_mode(self.mode)
-        scope = (spec, self.mode, self.voice_session_id, self.memory)
+        scope = (spec, self.mode, self.voice_session_id, self.memory_on)
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             raise ValueError("session changed while starting task")
         if self._qwen_text_agent is None:

@@ -33,8 +33,15 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from ..redact import MARK as REDACT_MARK, batch_redactor, mask_after_prefix, redact as _redact_secrets
-from .vision import ScaledFrame
+from freefall.redact import MARK as REDACT_MARK, batch_redactor, mask_after_prefix, redact as _redact_secrets
+from freefall.stardive.long_term_memory import (
+    LONG_TERM_MEMORY_VFS_PATH,
+    LONG_TERM_TTL_SECONDS,
+    LongTermMemoryStore,
+    MemoryEntry,
+    extract_local_memories,
+)
+from freefall.stardive.vision import ScaledFrame
 
 MAX_BLOB_BYTES = 8 * 1024 * 1024  # 8 MiB per local blob
 DEFAULT_MAX_DB_BYTES = 256 * 1024 * 1024  # 256 MiB total managed DB quota
@@ -180,9 +187,13 @@ def _looks_secret_word(word: str) -> bool:
     core = word.strip(".,:;()[]{}'\"<>，。；：！“”")
     if _SECRET_PREFIXES.match(core):
         return True
+    # Only ASCII token-like words can be high-entropy secrets/API keys; Python 3 `\w`
+    # matches CJK characters and would otherwise misclassify 20+ char Chinese sentences
+    # containing digits (e.g. "帮我写一个600字的StarDive总结") as credentials.
     return (
         len(core) >= 20
-        and bool(re.fullmatch(r"[\w./+=-]+", core))
+        and core.isascii()
+        and bool(re.fullmatch(r"[A-Za-z0-9_./+=-]+", core))
         and any(c.isalpha() for c in core)
         and any(c.isdigit() for c in core)
     )
@@ -1605,8 +1616,16 @@ class ColdMemoryStore:
                 cur = max(cur, int(grow[0] or 0))
             return cur
 
-    def _is_expired(self, updated_at: float | None, now: float) -> bool:
-        return bool(self.ttl_seconds > 0 and updated_at and (now - float(updated_at)) > self.ttl_seconds)
+    def _file_ttl(self, path: str) -> float:
+        if self.ttl_seconds <= 0:
+            return 0.0
+        if path.endswith(LONG_TERM_MEMORY_VFS_PATH):
+            return max(self.ttl_seconds, LONG_TERM_TTL_SECONDS)
+        return self.ttl_seconds
+
+    def _is_expired(self, updated_at: float | None, now: float, *, ttl: float | None = None) -> bool:
+        eff_ttl = self.ttl_seconds if ttl is None else ttl
+        return bool(eff_ttl > 0 and updated_at and (now - float(updated_at)) > eff_ttl)
 
     def close(self) -> None:
         with self._lock:
@@ -2614,13 +2633,23 @@ class ColdMemoryStore:
                     expired_items += max(0, cur_tasks.rowcount or 0)
                     for (tid,) in exp_tasks:
                         bumped_scopes.add(_infer_scope_prefix(tid))
+                ltm_cutoff = ts_now - max(self.ttl_seconds, LONG_TERM_TTL_SECONDS)
                 exp_files = self.db.execute(
-                    "SELECT path FROM files WHERE updated_at > 0 AND updated_at < ?", (cutoff,)
+                    "SELECT path, updated_at FROM files WHERE updated_at > 0 AND updated_at < ?", (cutoff,)
                 ).fetchall()
-                if exp_files:
-                    cur_files = self.db.execute("DELETE FROM files WHERE updated_at > 0 AND updated_at < ?", (cutoff,))
-                    expired_items += max(0, cur_files.rowcount or 0)
-                    for (fpath,) in exp_files:
+                expired_file_paths = [
+                    fpath
+                    for fpath, uat in exp_files
+                    if (
+                        float(uat or 0.0) < ltm_cutoff
+                        if fpath.endswith(LONG_TERM_MEMORY_VFS_PATH)
+                        else float(uat or 0.0) < cutoff
+                    )
+                ]
+                if expired_file_paths:
+                    self.db.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in expired_file_paths])
+                    expired_items += len(expired_file_paths)
+                    for fpath in expired_file_paths:
                         if not fpath.endswith(CHECKPOINT_VFS_PATH):
                             bumped_scopes.add(_infer_scope_prefix(fpath))
                 cur_blobs = self.db.execute(
@@ -2722,6 +2751,9 @@ class ContextManager:
         self._dialogue_history: deque[DialogueExchange] = deque(maxlen=MAX_DIALOGUE_TURNS)
         self._dialogue_turn_seq = 0
         self._dialogue_rev = 0
+        self._ltm = LongTermMemoryStore(ttl_seconds=LONG_TERM_TTL_SECONDS)
+        self._ltm_recall_query = ""
+        self._ltm_recall_app = ""
         self._durable_rev = 0
         self._action_rev = 0
         self._hydrated = False
@@ -2767,6 +2799,86 @@ class ContextManager:
     @property
     def dialogue_history(self) -> list[DialogueExchange]:
         return list(self._dialogue_history)
+
+    @property
+    def long_term_memory(self) -> LongTermMemoryStore:
+        return self._ltm
+
+    def set_recall_hint(self, *, query: str = "", frontmost_app: str = "") -> None:
+        self._ltm_recall_query = (query or "").strip()
+        self._ltm_recall_app = (frontmost_app or "").strip()
+
+    def ltm_payload(self) -> str:
+        return self._ltm.to_payload()
+
+    def _persist_ltm(self) -> None:
+        if not self._stable_scope or not self._persistence_enabled or self.store.path == ":memory:":
+            return
+        self.store.write_file(
+            self._prefix + LONG_TERM_MEMORY_VFS_PATH, self.ltm_payload(), redact=False, scope=self._prefix
+        )
+
+    def record_local_ltm(
+        self,
+        *,
+        user_text: str = "",
+        assistant_text: str = "",
+        actions: Sequence[str] = (),
+        frontmost_app: str = "",
+        from_slow_brain: bool = False,
+        persist: bool = True,
+    ) -> list[MemoryEntry]:
+        updated = extract_local_memories(
+            self._ltm,
+            user_text=user_text,
+            assistant_text=assistant_text,
+            actions=actions,
+            frontmost_app=frontmost_app,
+            from_slow_brain=from_slow_brain,
+        )
+        if updated and persist:
+            self._persist_ltm()
+        return updated
+
+    def apply_llm_ltm_items(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        persist: bool = True,
+    ) -> list[MemoryEntry]:
+        applied: list[MemoryEntry] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            entry = self._ltm.upsert(
+                category=str(item.get("category") or ""),
+                key=str(item.get("key") or ""),
+                summary=str(item.get("summary") or ""),
+                entities=item.get("entities") or (),
+                source="llm",
+                confidence=float(item.get("confidence", 0.82)),
+            )
+            if entry is not None:
+                applied.append(entry)
+        self._ltm.reset_llm_counter()
+        if applied and persist:
+            self._persist_ltm()
+        return applied
+
+    def long_term_memory_block(
+        self,
+        *,
+        query: str | None = None,
+        frontmost_app: str | None = None,
+        max_chars: int = 900,
+    ) -> str:
+        eff_query = self._ltm_recall_query if query is None else (query or "").strip()
+        eff_app = self._ltm_recall_app if frontmost_app is None else (frontmost_app or "").strip()
+        return self._ltm.format_recall_block(
+            query=eff_query,
+            frontmost_app=eff_app,
+            max_chars=max_chars,
+        )
 
     def dialogue_payload(self) -> str:
         payload = {
@@ -3116,6 +3228,17 @@ class ContextManager:
                                 self._dialogue_turn_seq = max(self._dialogue_turn_seq, ex.turn_id)
                                 restored_any = True
 
+        try:
+            ltm_row = self.store.read_file_with_ts(self._prefix + LONG_TERM_MEMORY_VFS_PATH)
+        except (ValueError, sqlite3.Error):
+            ltm_row = None
+        if ltm_row is not None:
+            ltm_text, ltm_ts = ltm_row
+            ltm_ttl = max(ttl, LONG_TERM_TTL_SECONDS) if ttl > 0 else 0.0
+            if not (ltm_ttl > 0 and ltm_ts > 0 and (now - ltm_ts) > ltm_ttl):
+                if self._ltm.load_payload(ltm_text, now=now):
+                    restored_any = True
+
         if restored_any:
             self._hydrated = True
             self._durable_rev += 1
@@ -3145,6 +3268,9 @@ class ContextManager:
         self._dialogue_history.clear()
         self._dialogue_turn_seq = 0
         self._dialogue_rev += 1
+        self._ltm.clear()
+        self._ltm_recall_query = ""
+        self._ltm_recall_app = ""
         self._observed_usage = None
         self._last_prepared_est = None
         self._hydrated = False
