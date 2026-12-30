@@ -1277,13 +1277,13 @@ fn check_roi_ring(
     if !has_frames {
         return false;
     }
-    if let (Some((source_region, source)), Some((latest_region, latest))) = (
+    if let (Some((source_region, source)), Some((latest_seq, latest_region, latest))) = (
         roi_frames
             .iter()
             .rev()
             .find(|(s, _, _)| *s == source_seq)
             .map(|(_, r, b)| (*r, Arc::clone(b))),
-        roi_frames.back().map(|(_, r, b)| (*r, Arc::clone(b))),
+        roi_frames.back().map(|(s, r, b)| (*s, *r, Arc::clone(b))),
     ) {
         if Arc::ptr_eq(&source, &latest) {
             return false;
@@ -1292,6 +1292,43 @@ fn check_roi_ring(
         // (prevents treating a moved or resized Private window as the same surface).
         if source_region != latest_region {
             return true;
+        }
+        // Cross-scale comparison (e.g. 2048x1152 or 1920x1080 inspect <-> 1152x640
+        // StarDive aligned cruise): prefer the native pre-fit 256x160 3-plane BGR
+        // grids stored alongside each frame in `roi_grids`. Both grids were sampled
+        // directly from the identical native monitor buffer before `fit_exact`,
+        // eliminating integer box-resampling drift on static dense text / 1px borders
+        // (`d == 0`) while still catching real UI mutations immediately.
+        if (source.width != latest.width || source.height != latest.height)
+            && let (Some((src_region, sw, sh, src_grid)), Some((lat_region, lw, lh, lat_grid))) = (
+                roi_grids
+                    .iter()
+                    .rev()
+                    .find(|(s, _, _, _, _)| *s == source_seq)
+                    .map(|(_, r, w, h, g)| (*r, *w, *h, Arc::clone(g))),
+                roi_grids
+                    .iter()
+                    .rev()
+                    .find(|(s, _, _, _, _)| *s == latest_seq)
+                    .map(|(_, r, w, h, g)| (*r, *w, *h, Arc::clone(g))),
+            )
+        {
+            if src_region != lat_region || src_region != source_region {
+                return true;
+            }
+            return roi_grid_mutated(
+                &src_grid,
+                sw,
+                sh,
+                &lat_grid,
+                lw,
+                lh,
+                FrameGate::COLS,
+                FrameGate::ROWS,
+                x,
+                y,
+                radius,
+            );
         }
         return roi_patch_mutated_scaled(
             &source.data,
@@ -1845,6 +1882,110 @@ mod tests {
         grids.push_back((1, region_4k, 2048, 1152, Arc::clone(&black_grid)));
         grids.push_back((50, region_4k, 1152, 640, Arc::clone(&black_grid)));
         assert!(!check_roi_ring(&ring, &grids, 1, 1024, 576, 32));
+    }
+
+    #[test]
+    fn roi_ring_has_zero_false_vetoes_on_static_dense_text_and_outlined_buttons_across_cruise_and_inspect() {
+        // Reproduces real WinCapture::encode + record_sent_frame on dense 1px black-on-white
+        // text strokes and 1px outlined buttons at both 1080p (1920x1080 <-> 1152x640) and
+        // 4K (2048x1152 <-> 1152x640): pre-fit native roi_grids eliminate box-resampling drift.
+        for (nat_w, nat_h, insp_w, insp_h) in [(1920u32, 1080u32, 1920u32, 1080u32), (3840, 2160, 2048, 1152)] {
+            let mut native = Bgra {
+                width: nat_w,
+                height: nat_h,
+                data: vec![255u8; (nat_w as usize) * (nat_h as usize) * 4],
+            };
+            let scale = nat_w / 1920;
+            // Dense 1px high-contrast text grid in (200..700, 200..500) * scale.
+            for y in (200 * scale)..(500 * scale) {
+                if (y % (14 * scale)) < 9 * scale {
+                    for x in (200 * scale)..(700 * scale) {
+                        if (x % (5 * scale)) < scale
+                            || (x % (5 * scale)) == 2 * scale
+                            || (y % (14 * scale)) == 0
+                            || (y % (14 * scale)) == 4 * scale
+                        {
+                            let o = ((y as usize * nat_w as usize) + x as usize) * 4;
+                            native.data[o..o + 3].fill(0);
+                        }
+                    }
+                }
+            }
+            // Outlined button at (900..1020, 300..336) * scale.
+            let (bx0, bx1) = (900 * scale, 1020 * scale);
+            let (by0, by1) = (300 * scale, 336 * scale);
+            for y in by0..by1 {
+                for x in bx0..bx1 {
+                    let o = ((y as usize * nat_w as usize) + x as usize) * 4;
+                    let v = if y == by0 || y + 1 == by1 || x == bx0 || x + 1 == bx1 {
+                        0u8
+                    } else {
+                        240u8
+                    };
+                    native.data[o..o + 3].fill(v);
+                }
+            }
+
+            let region = [0.0, 0.0, f64::from(nat_w), f64::from(nat_h)];
+            let native_grid_1 = Arc::new(FrameGate::sample_bgra(&native.data, nat_w, nat_h));
+            let native_grid_2 = Arc::new(FrameGate::sample_bgra(&native.data, nat_w, nat_h));
+            let inspect_img = Arc::new(frame::fit_exact(native.clone(), insp_w, insp_h));
+            let cruise_img = Arc::new(frame::fit_exact(native.clone(), 1152, 640));
+
+            let mut ring = VecDeque::new();
+            let mut grids = VecDeque::new();
+            // Frame 1: inspect, Frame 2: static aligned cruise.
+            ring.push_back((1, region, Arc::clone(&inspect_img)));
+            grids.push_back((1, region, insp_w, insp_h, Arc::clone(&native_grid_1)));
+            ring.push_back((2, region, Arc::clone(&cruise_img)));
+            grids.push_back((2, region, 1152, 640, Arc::clone(&native_grid_2)));
+
+            // Sweep clicks across dense text and outlined button: 0 false vetoes (inspect -> cruise).
+            for gy in (220..480).step_by(37) {
+                for gx in (220..680).step_by(53) {
+                    let ix = (gx * insp_w as i32) / 1920;
+                    let iy = (gy * insp_h as i32) / 1080;
+                    assert!(
+                        !check_roi_ring(&ring, &grids, 1, ix, iy, 32),
+                        "false veto on static dense text ({nat_w}x{nat_h} inspect->cruise at {ix},{iy})"
+                    );
+                }
+            }
+            let btn_ix = (960 * insp_w as i32) / 1920;
+            let btn_iy = (318 * insp_h as i32) / 1080;
+            assert!(!check_roi_ring(&ring, &grids, 1, btn_ix, btn_iy, 32));
+
+            // Reverse direction (cruise -> inspect): 0 false vetoes.
+            ring.push_back((3, region, Arc::clone(&inspect_img)));
+            grids.push_back((3, region, insp_w, insp_h, native_grid_1));
+            for gy in (220..480).step_by(37) {
+                for gx in (220..680).step_by(53) {
+                    let cx = (gx * 1152) / 1920;
+                    let cy = (gy * 640) / 1080;
+                    assert!(
+                        !check_roi_ring(&ring, &grids, 2, cx, cy, 32),
+                        "false veto on static dense text ({nat_w}x{nat_h} cruise->inspect at {cx},{cy})"
+                    );
+                }
+            }
+
+            // Real button mutation (fill 240 -> 80) MUST veto immediately across scales!
+            let mut mutated = native;
+            for y in (by0 + scale)..(by1 - scale) {
+                for x in (bx0 + scale)..(bx1 - scale) {
+                    let o = ((y as usize * nat_w as usize) + x as usize) * 4;
+                    mutated.data[o..o + 3].fill(80);
+                }
+            }
+            let mutated_grid = Arc::new(FrameGate::sample_bgra(&mutated.data, nat_w, nat_h));
+            let mutated_cruise = Arc::new(frame::fit_exact(mutated, 1152, 640));
+            ring.push_back((4, region, mutated_cruise));
+            grids.push_back((4, region, 1152, 640, mutated_grid));
+            assert!(
+                check_roi_ring(&ring, &grids, 1, btn_ix, btn_iy, 32),
+                "real button mutation must veto across inspect->cruise ({nat_w}x{nat_h})"
+            );
+        }
     }
 
     #[test]

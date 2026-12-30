@@ -71,10 +71,10 @@ pub fn aligned_frame_size(src_w: u32, src_h: u32, budget_tokens: u32, tile_size:
     let src_ar = w / h;
     let ideal = ((cols * rows).round_ties_even().max(1.0) as u32).min(budget_tokens);
     let min_tiles = ((f64::from(ideal) * 0.88).floor() as u32).max(1);
-    let c_lo = (cols.floor() as i64 - 3).max(1) as u32;
-    let c_hi = (cols.ceil() as i64 + 2).max(1) as u32;
-    let r_lo = (rows.floor() as i64 - 3).max(1) as u32;
-    let r_hi = (rows.ceil() as i64 + 2).max(1) as u32;
+    let c_lo = (cols.floor() as i64 - 3).clamp(1, i64::from(u32::MAX)) as u32;
+    let c_hi = (cols.ceil() as i64 + 2).clamp(1, i64::from(u32::MAX)) as u32;
+    let r_lo = (rows.floor() as i64 - 3).clamp(1, i64::from(u32::MAX)) as u32;
+    let r_hi = (rows.ceil() as i64 + 2).clamp(1, i64::from(u32::MAX)) as u32;
 
     let mut best: Option<(f64, u32, u32, u32)> = None;
     for c in c_lo..=c_hi {
@@ -111,7 +111,7 @@ pub fn aligned_frame_size(src_w: u32, src_h: u32, budget_tokens: u32, tile_size:
     } else if c == 1 {
         r = r.min(budget_tokens);
     }
-    while c.saturating_mul(r) > budget_tokens {
+    while u64::from(c) * u64::from(r) > u64::from(budget_tokens) {
         if c >= r && c > 1 {
             c -= 1;
         } else if r > 1 {
@@ -1590,25 +1590,27 @@ mod tests {
         assert!(!matches_capture_sizes(1280, 720, 1024, 1024));
         assert!(!matches_capture_sizes(0, 640, 1152, 640));
 
-        // Defensive zero-budget/zero-tile and extreme-aspect bounds do not panic or spin.
+        // Defensive zero-budget/zero-tile and extreme-aspect/u32::MAX bounds do not wrap, panic, or spin.
         assert_eq!(aligned_frame_size(1920, 1080, 0, 32), (1920, 1080));
         assert_eq!(aligned_frame_size(1920, 1080, 768, 0), (1920, 1080));
         assert_eq!(aligned_frame_size(u32::MAX, 1, 768, 1), (768, 1));
+        let (max_w, max_h) = aligned_frame_size(u32::MAX, 1, u32::MAX, 1);
+        assert!(u64::from(max_w) * u64::from(max_h) <= u64::from(u32::MAX));
+        let (sq_w, sq_h) = aligned_frame_size(u32::MAX, u32::MAX, u32::MAX, 1);
+        assert!(u64::from(sq_w) * u64::from(sq_h) <= u64::from(u32::MAX));
         assert_eq!(aligned_cruise_size(3840, 2160), (1152, 640));
         assert_eq!(aligned_cruise_size(3440, 1440), (1312, 544));
         assert_eq!(aligned_cruise_size(2160, 3840), (640, 1152));
         assert_eq!(aligned_cruise_size(320, 240), (512, 384));
         assert_eq!(aligned_cruise_size(31, 29), (128, 128));
 
-        // Realistic dense-text pattern resampled from 384x216 (4K 10x scaled ratio) to
-        // aligned cruise (115x64 -> test 1152x640 vs 2048x1152 on a 384x216-tiled crop):
-        // verify zero false-veto across the 1.25% tile-grid aspect stretch.
+        // Unchanged UI button block rendered in normalized coordinates at inspect (2048x1152)
+        // vs aligned cruise (1152x640) must not false-veto across the 1.25% tile-grid aspect stretch.
         let (cw, ch) = (1152u32, 640u32);
         let (iw, ih) = (2048u32, 1152u32);
         let make_pattern = |w: u32, h: u32| -> Vec<u8> {
             let mut buf = vec![0u8; (w * h * 4) as usize];
             for y in 0..h {
-                // Smooth horizontal UI bands + button block in normalized space.
                 let ny = (y as f64 + 0.5) / h as f64;
                 for x in 0..w {
                     let nx = (x as f64 + 0.5) / w as f64;

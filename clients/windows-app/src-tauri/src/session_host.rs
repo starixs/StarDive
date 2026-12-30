@@ -59,13 +59,23 @@ const RAIXIS_QWEN_LIVE: &str = "raixis-realtime:qwen3.8-omni-flash-realtime";
 const RAIXIS_REALTIME_LIVE: &str = "raixis-realtime:1.3.0.0";
 
 /// True when `live_provider` routes to StarDive Qwen fast-brain (aligned 1:1
-/// with macOS `LiveProviders.isStarDive`), enabling `32x32`-aligned cruise
-/// frames (`CAP-VISION-01`) so Brain hits `passthrough_jpeg` zero-reencode.
+/// with macOS `LiveProviders.isStarDive`).
 pub(crate) fn is_stardive_live_provider(spec: Option<&str>) -> bool {
     let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
     raw == "qwen-direct" || raw == RAIXIS_QWEN_LIVE || raw.starts_with("qwen-direct:")
+}
+
+/// True when the active session should emit `32x32`-aligned StarDive cruise
+/// frames (`CAP-VISION-01`) so Brain hits `passthrough_jpeg` zero-reencode.
+///
+/// Gated to `Mode::Drive` because Windows `Mode::Background` does not advertise
+/// `seed.direct` (`direct_ws_drive_client` requires Drive), so Brain's
+/// `LiveStep.valid` / `stale()` enforces identical cruise & inspect dimensions
+/// in Background mode.
+pub(crate) fn should_align_cruise(mode: Mode, live_provider: Option<&str>) -> bool {
+    mode == Mode::Drive && is_stardive_live_provider(live_provider)
 }
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -2168,6 +2178,9 @@ fn execute_idle_ui_turn(
         return Err("当前没有活动会话。".into());
     };
     session.client.reset_stopped_for_new_run();
+    // Idle UI turns route to the non-StarDive planner when `live` is inactive;
+    // never inherit a stale `cruise_aligned = true` from a finished Qwen run.
+    session.cruise_aligned.store(false, Ordering::Release);
     run.bind(session)?;
     if let Err(err) = session.client.capture_once() {
         *slot = None;
@@ -2610,6 +2623,7 @@ fn run_session_worker(
                         });
                         let res = reservation.run.finish(&mut session, res);
                         if let Some(ref mut s) = session {
+                            s.cruise_aligned.store(false, Ordering::Release);
                             s.client.stop_capture();
                         }
                         overlay.clear();
@@ -2679,6 +2693,7 @@ fn run_session_worker(
                         });
                         let res = reservation.run.finish(&mut session, res);
                         if let Some(ref mut s) = session {
+                            s.cruise_aligned.store(false, Ordering::Release);
                             s.client.stop_capture();
                         }
                         overlay.clear();
@@ -2774,6 +2789,7 @@ fn run_session_worker(
                 });
                 let res = run.finish(&mut session, res);
                 if let Some(ref mut s) = session {
+                    s.cruise_aligned.store(false, Ordering::Release);
                     s.client.stop_capture();
                 }
                 overlay.clear();
@@ -2842,6 +2858,7 @@ fn run_session_worker(
                 });
                 let res = run.finish(&mut session, res);
                 if let Some(ref mut s) = session {
+                    s.cruise_aligned.store(false, Ordering::Release);
                     s.client.stop_capture();
                 }
                 overlay.clear();
@@ -3941,7 +3958,7 @@ fn execute_task(
     let live_text = live_provider.is_some();
     session
         .cruise_aligned
-        .store(is_stardive_live_provider(live_provider), Ordering::Release);
+        .store(should_align_cruise(session.key.mode, live_provider), Ordering::Release);
 
     let first_sent = match session.client.capture_once() {
         Ok(sent) => sent,
@@ -4582,9 +4599,10 @@ fn execute_live(
     });
     let (first_sent, bridge, audio_err_rx, first_captured_at) = {
         let session = slot.as_mut().expect("live session connected");
-        session
-            .cruise_aligned
-            .store(is_stardive_live_provider(Some(live_provider)), Ordering::Release);
+        session.cruise_aligned.store(
+            should_align_cruise(session.key.mode, Some(live_provider)),
+            Ordering::Release,
+        );
         let sent = match session.client.capture_once() {
             Ok(sent) => sent,
             Err(err) => {
@@ -5743,9 +5761,10 @@ fn execute_live(
                     bridge.clear_pending_audio();
                     while audio_err_rx.try_recv().is_ok() {}
 
-                    re_session
-                        .cruise_aligned
-                        .store(is_stardive_live_provider(Some(live_provider)), Ordering::Release);
+                    re_session.cruise_aligned.store(
+                        should_align_cruise(re_session.key.mode, Some(live_provider)),
+                        Ordering::Release,
+                    );
                     let now_re = Instant::now();
                     pacer = FramePacer::default();
                     last_sample = now_re;
@@ -9812,4 +9831,51 @@ fn stardive_live_provider_gating_matches_macos_for_aligned_cruise_capture() {
     assert!(!is_stardive_live_provider(Some(RAIXIS_SEED)));
     assert!(!is_stardive_live_provider(Some("seed-realtime:1.3.0.0")));
     assert!(!is_stardive_live_provider(Some("openai:gpt-5")));
+
+    // Drive + StarDive Qwen enables 32x32-aligned cruise; Background stays proportional
+    // because Windows Background does not advertise `seed.direct`.
+    assert!(should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)));
+    assert!(should_align_cruise(Mode::Drive, Some("qwen-direct")));
+    assert!(should_align_cruise(
+        Mode::Drive,
+        Some("qwen-direct:qwen3.8-omni-flash-realtime")
+    ));
+    assert!(!should_align_cruise(Mode::Background, Some(RAIXIS_QWEN_LIVE)));
+    assert!(!should_align_cruise(Mode::Background, Some("qwen-direct")));
+    assert!(!should_align_cruise(Mode::Drive, None));
+    assert!(!should_align_cruise(Mode::Drive, Some(RAIXIS_REALTIME_LIVE)));
+    assert!(!should_align_cruise(Mode::Drive, Some(RAIXIS_SEED)));
+    assert!(!should_align_cruise(Mode::Drive, Some("openai:gpt-5")));
+
+    // Lifecycle transitions on the shared AtomicBool flag:
+    // StarDive Drive live -> turn exit reset -> idle UI turn -> StarDive Drive text ->
+    // non-StarDive classic text -> reconnect while muted (Drive vs Background).
+    let flag = Arc::new(AtomicBool::new(false));
+    flag.store(
+        should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(flag.load(Ordering::Acquire));
+    // RunLive exit resets flag so subsequent idle UI turns stay proportional.
+    flag.store(false, Ordering::Release);
+    assert!(!flag.load(Ordering::Acquire));
+    // StarDive Drive text re-enables alignment; classic BYOK text clears it cleanly.
+    flag.store(
+        should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(flag.load(Ordering::Acquire));
+    flag.store(should_align_cruise(Mode::Drive, None), Ordering::Release);
+    assert!(!flag.load(Ordering::Acquire));
+    // Reconnect while muted sets Drive=true, Background=false before unmute capture.
+    flag.store(
+        should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(flag.load(Ordering::Acquire));
+    flag.store(
+        should_align_cruise(Mode::Background, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(!flag.load(Ordering::Acquire));
 }

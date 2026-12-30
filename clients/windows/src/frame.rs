@@ -190,11 +190,14 @@ pub fn fit(src: Bgra, max_edge: u32) -> Bgra {
 /// - Uses center-aligned bilinear interpolation when either axis upscales
 ///   (e.g. tiny virtual surfaces lifted by [`aligned_cruise_size`]).
 pub fn fit_exact(src: Bgra, target_w: u32, target_h: u32) -> Bgra {
-    if src.width == 0 || src.height == 0 || (src.width == target_w && src.height == target_h) {
+    if src.width == 0 || src.height == 0 {
         return src;
     }
     let w = target_w.max(1);
     let h = target_h.max(1);
+    if src.width == w && src.height == h {
+        return src;
+    }
     if src.width as u64 == 2 * w as u64 && src.height as u64 == 2 * h as u64 {
         return half_size(&src, w, h);
     }
@@ -1008,6 +1011,9 @@ fn resize_bilinear(src: &Bgra, w: u32, h: u32) -> Bgra {
 pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
     let w = src.width as usize;
     let h = src.height as usize;
+    if w == 0 || h == 0 {
+        return (0, Vec::new());
+    }
     let stride = (w * 3).div_ceil(4) * 4;
     let mut out = vec![0u8; stride * h];
     let src_stride = w * 4;
@@ -1475,6 +1481,22 @@ mod tests {
         assert_eq!(stride, 12);
         assert_eq!(&buf[..9], &[1, 2, 3, 1, 2, 3, 1, 2, 3]);
         assert_eq!(buf.len(), 24);
+        assert_eq!(
+            to_bgr24(&Bgra {
+                width: 0,
+                height: 0,
+                data: Vec::new()
+            }),
+            (0, Vec::new())
+        );
+        assert_eq!(
+            to_bgr24(&Bgra {
+                width: 0,
+                height: 4,
+                data: Vec::new()
+            }),
+            (0, Vec::new())
+        );
     }
 
     #[test]
@@ -2096,8 +2118,10 @@ mod tests {
             assert_eq!(up.px(tw - 1, th - 1), &[17, 99, 213, 255]);
         }
 
-        // 3) Identity size returns input unchanged without reallocation corruption.
+        // 3) Identity size (and zero target clamped to 1x1) returns input unchanged.
         let same = solid(64, 32, [10, 20, 30]);
         assert_eq!(fit_exact(same.clone(), 64, 32), same);
+        let px1 = solid(1, 1, [9, 8, 7]);
+        assert_eq!(fit_exact(px1.clone(), 0, 1), px1);
     }
 }
