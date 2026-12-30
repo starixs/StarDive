@@ -268,13 +268,26 @@ public enum KeychainStore {
         return String(data: d, encoding: .utf8)
     }
 
+    public struct EndpointIntegrityKeyResult: Sendable {
+        public let key: Data
+        /// True only when the integrity key did not previously exist in Keychain and was
+        /// freshly generated on this launch (e.g. first upgrade from a pre-HMAC release).
+        public let createdFresh: Bool
+
+        public init(key: Data, createdFresh: Bool) {
+            self.key = key
+            self.createdFresh = createdFresh
+        }
+    }
+
     /// Returns the 32-byte HMAC key used to sign sensitive endpoint settings
-    /// persisted in `UserDefaults`, generating a fresh CSPRNG key on first use.
-    public static func ensureEndpointIntegrityKey() -> Data? {
+    /// persisted in `UserDefaults`, along with whether the key was freshly created
+    /// on this launch (distinguishing a pre-HMAC upgrade from post-seal tampering).
+    public static func ensureEndpointIntegrityKeyWithOrigin() -> EndpointIntegrityKeyResult? {
         if let existing = readNonInteractive(account: endpointIntegrityKeyAccount),
            let decoded = Data(base64Encoded: existing),
            decoded.count == 32 {
-            return decoded
+            return EndpointIntegrityKeyResult(key: decoded, createdFresh: false)
         }
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
@@ -283,14 +296,20 @@ public enum KeychainStore {
         let keyData = Data(bytes)
         let encoded = keyData.base64EncodedString()
         if save(encoded, account: endpointIntegrityKeyAccount, replaceExisting: false) {
-            return keyData
+            return EndpointIntegrityKeyResult(key: keyData, createdFresh: true)
         }
         if let existing = readNonInteractive(account: endpointIntegrityKeyAccount),
            let decoded = Data(base64Encoded: existing),
            decoded.count == 32 {
-            return decoded
+            return EndpointIntegrityKeyResult(key: decoded, createdFresh: false)
         }
         return nil
+    }
+
+    /// Returns the 32-byte HMAC key used to sign sensitive endpoint settings
+    /// persisted in `UserDefaults`, generating a fresh CSPRNG key on first use.
+    public static func ensureEndpointIntegrityKey() -> Data? {
+        ensureEndpointIntegrityKeyWithOrigin()?.key
     }
 
     /// The account names saved under this app's service (never the values).

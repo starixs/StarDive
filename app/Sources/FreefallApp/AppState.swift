@@ -1711,7 +1711,8 @@ final class AppState: ObservableObject {
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs(),
          mic: any MicrophoneStreaming = MicStreamer(), edition: AppEdition = .current,
-         endpointIntegrityKey: (() -> Data?)? = nil) {
+         endpointIntegrityKey: (() -> Data?)? = nil,
+         endpointIntegrityKeyWithOrigin: (() -> KeychainStore.EndpointIntegrityKeyResult?)? = nil) {
         self.defaults = store
         self.edition = edition
         self.brain = BrainProcess(edition: edition)
@@ -1720,9 +1721,17 @@ final class AppState: ObservableObject {
                 AppState.readAppOwnedKeychainSecrets()
             }
         }
-        self.endpointIntegrityKeyProvider = endpointIntegrityKey
-            ?? (store === UserDefaults.standard && !Self.isRunningUnderTests
-                ? { KeychainStore.ensureEndpointIntegrityKey() } : nil)
+        let resolvedKeyWithOrigin: (() -> KeychainStore.EndpointIntegrityKeyResult?)?
+        if let withOrigin = endpointIntegrityKeyWithOrigin {
+            resolvedKeyWithOrigin = withOrigin
+        } else if let plain = endpointIntegrityKey {
+            resolvedKeyWithOrigin = { plain().map { KeychainStore.EndpointIntegrityKeyResult(key: $0, createdFresh: false) } }
+        } else if store === UserDefaults.standard && !Self.isRunningUnderTests {
+            resolvedKeyWithOrigin = { KeychainStore.ensureEndpointIntegrityKeyWithOrigin() }
+        } else {
+            resolvedKeyWithOrigin = nil
+        }
+        self.endpointIntegrityKeyProvider = resolvedKeyWithOrigin.map { provider in { provider()?.key } }
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
@@ -1749,7 +1758,8 @@ final class AppState: ObservableObject {
             : [:]
         var loadedAutoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
         var endpointTamperReset = false
-        if edition == .openSource, let integrityKey = self.endpointIntegrityKeyProvider?() {
+        if edition == .openSource, let keyResult = resolvedKeyWithOrigin?() {
+            let integrityKey = keyResult.key
             let storedSig = d.string(forKey: EndpointIntegrity.defaultsKey)
             let valid = EndpointIntegrity.verify(
                 signature: storedSig,
@@ -1767,7 +1777,11 @@ final class AppState: ObservableObject {
                     customBaseURLs: loadedCustomBaseURLs,
                     autoStartBrain: loadedAutoStartBrain
                 )
-                if hasSig || hasNonDefault {
+                // First-launch migration from a pre-HMAC release: neither the signature
+                // nor the Keychain integrity key existed before this launch, so silently
+                // trust and seal the user's existing custom endpoints without resetting them.
+                let isLegacyFirstUpgrade = !hasSig && keyResult.createdFresh
+                if !isLegacyFirstUpgrade && (hasSig || hasNonDefault) {
                     loadedBrainURL = StarDive.defaultBrainURL
                     loadedLocalModelBaseURL = ""
                     loadedCustomBaseURLs = [:]

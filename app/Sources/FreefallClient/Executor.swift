@@ -706,6 +706,8 @@ public final class Executor {
                         afterClickMaxAgeMs: Double = 5000,
                         folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil,
                         frameRecipient: ProcessIdentity? = nil,
+                        sensitiveIntent: Bool = false,
+                        hasHighRiskDialog: Bool = false,
                         preDispatchCheck: (() -> String?)? = nil) -> ExecOutcome {
         // Evaluate pre-dispatch fence BEFORE clearing `cancelled`, so a stale command
         // queued before an emergency stop can never overwrite `executor.cancelled = false`.
@@ -840,7 +842,9 @@ public final class Executor {
                 }
             }
             for pt in reviewPoints {
-                switch guardCheck.review(point: pt, verb: cmd.verb) {
+                switch guardCheck.review(point: pt, verb: cmd.verb,
+                                         sensitiveIntent: sensitiveIntent,
+                                         hasHighRiskDialog: hasHighRiskDialog) {
                 case .proceed:
                     continue
                 case .cancelled(let reason):
