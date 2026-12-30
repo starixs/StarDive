@@ -69,7 +69,7 @@ hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
 inspect X Y W H           (zoom into a region; you get it next turn)
-say "short reply"         (spoken/printed to the user, keep it brief)
+say "reply"               (spoken/printed to the user; concise for actions, thorough for questions)
 note "text"               (remember something for later turns)
 task add "..." | task activate ID | task done ID
 done "summary"            (the whole task is complete)

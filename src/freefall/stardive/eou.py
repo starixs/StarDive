@@ -45,12 +45,12 @@ _HANGING = re.compile(
     r"(?:但是|不过|然后|而且|并且|或者|最后|还有|不对|不是|改成|换成|或者说|先别|顺便|如果|因为|所以|那个|就是|帮我把|\b(?:and|but|then|so|because))$"
 )
 _FRAGMENT = re.compile(
-    r"请?(?:帮我)?(?:打开|点一下|点击|关闭|把|点|发给|(?:发送|转发|分享|复制)(?:给|到)?|输入|搜索|删除|选择)?|"
-    r"(?:please )?(?:open|close|click|send(?: to)?|type)"
+    r"请?(?:帮我)?(?:打开|点一下|点击|关闭|把|点|发给|(?:发送|转发|分享|复制)(?:给|到)|输入|搜索|删除|选择)?|"
+    r"(?:please )?(?:open|close|click|send to|type)"
 )
 _COMMAND = re.compile(
-    r"^(?:请)?(?:帮我)?(?:(?:打开|关闭|点|发给|发送|输入|搜索|删除|复制|选择).+|保存|提交|往[上下左右]滑)"
-    r"|^(?:please )?(?:open|close|click|send|scroll|type) .+|^(?:save|submit)$"
+    r"^(?:请)?(?:帮我)?(?:(?:打开|关闭|点|发给|发送|输入|搜索|删除|复制|选择).+|保存|提交|发送|往[上下左右]滑)"
+    r"|^(?:please )?(?:open|close|click|send|scroll|type) .+|^(?:please )?(?:save|submit|send)$"
 )
 _QUERY = re.compile(r"什么|怎么|哪里|哪个|多少|[吗呢]$|^(?:what|where|how|when|why|who)\b")
 

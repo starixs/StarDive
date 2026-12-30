@@ -2,7 +2,7 @@
 
 ## Mac 和 Windows 桌面版
 
-- [中文说明](../README.zh-CN.md) · [English](../README.md) · [官方下载](https://www.starixs.com/downloads/stardive) · [Mac 设置](../DOUBAO.zh-CN.md) · [安全和隐私](../SECURITY.md)
+- [中文说明](../README.zh-CN.md) · [English](../README.md) · [官方下载](https://stardive.cc/download/) · [Mac 设置](../DOUBAO.zh-CN.md) · [安全和隐私](../SECURITY.md)
 - [Windows 桌面版与锐识登录](../clients/windows-app/README.md) · [Windows 旧版 0.0.6](../windows-ui/README.md)
 - [Windows 命令行（MSI）](../clients/windows/README.md) · [Linux 与共用命令行](../clients/README.md) · [MCP 工具](../MCP-CLIENTS.md)
 - [设计规范](design/README.md) · [界面清单](design/inventory.md) · [替换与验证](design/implementation.md)
