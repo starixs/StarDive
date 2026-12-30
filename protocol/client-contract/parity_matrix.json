@@ -298,18 +298,14 @@
       "rule": "R-PROD-04",
       "summary": "Single configurable per-task token limit (default 0 unlimited; presets 0 / 1M / 2M / 5M; no hidden wall-clock or checkpoint inversion; deferred apply without killing idle Live).",
       "macos": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["src/freefall/config.py", "src/freefall/live/qwen_direct.py", "app/Sources/FreefallApp/AppState.swift"],
-        "tests": ["tests/test_configurable_token_limit.py", "app/Tests/FreefallAppTests/TaskTokenLimitTests.swift"],
-        "reason": "PR #893 default soft checkpoints (1M tokens / 900s) invert Unlimited mode below 2M/5M and reintroduce 15-min pauses; AppState.canApplyTaskTokenLimitNow misses active continuous Live.",
-        "tracking": "phase2-fix-budget-893-820-884"
+        "tests": ["tests/test_configurable_token_limit.py", "app/Tests/FreefallAppTests/TaskTokenLimitTests.swift"]
       },
       "windows": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["src/freefall/config.py", "clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js"],
-        "tests": ["tests/test_configurable_token_limit.py", "clients/windows-app/tests/settings.cjs"],
-        "reason": "PR #893 soft checkpoints invert Unlimited mode; PR #884 kills active Live listening via panel('stop'), unconditionally exports FREEFALL_LIVE_MAX_TOKENS=0 overriding config.toml, and can leave task-token-limit-busy stuck after crash.",
-        "tracking": "phase2-fix-budget-893-820-884"
+        "tests": ["tests/test_configurable_token_limit.py", "clients/windows-app/tests/settings.cjs", "tests/test_windows_parity_frontend_ux.py"]
       }
     },
     {
