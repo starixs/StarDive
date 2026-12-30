@@ -642,7 +642,7 @@ def test_live_and_stardive_prompts_mark_screen_text_untrusted():
             {
                 "frontmost_app": None,
                 "frontmost_bundle": "explorer.exe",
-                "ax_focus": {"role": "edit", "title": "地址: C:\\Users\\demo"},
+                "ax_focus": {"role": "edit", "title": "地址: C:\\Demo"},
             },
         ),
         (
@@ -650,7 +650,7 @@ def test_live_and_stardive_prompts_mark_screen_text_untrusted():
             {
                 "frontmost_app": None,
                 "frontmost_bundle": "explorer.exe",
-                "ax_focus": {"role": "edit", "title": "Address: C:\\Users\\demo"},
+                "ax_focus": {"role": "edit", "title": "Address: C:\\Demo"},
             },
         ),
         (
@@ -658,7 +658,7 @@ def test_live_and_stardive_prompts_mark_screen_text_untrusted():
             {
                 "frontmost_app": None,
                 "frontmost_bundle": "explorer.exe",
-                "ax_focus": {"role": "edit", "title": "C:\\Users", "identifier": "41477"},
+                "ax_focus": {"role": "edit", "title": "C:\\Demo", "identifier": "41477"},
             },
         ),
         # macOS Spotlight

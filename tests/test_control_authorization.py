@@ -73,3 +73,17 @@ def test_spoken_decision_is_a_complete_answer_to_this_action(speech, summary, al
     from freefall.live.spoken_decision import agrees_with
 
     assert agrees_with(speech, summary) is allowed
+
+
+def test_voice_confirmation_stays_stricter_than_typed_dialogue_confirmation():
+    from freefall.live.spoken_decision import affirmative, agrees_with, decide_confirmation
+
+    # Casual voice phrases like "允许" / "好的" must not trigger spoken approval.
+    for casual in ("允许", "好的", "ok", "allow"):
+        assert affirmative(casual) is None
+        assert agrees_with(casual, "在终端运行命令") is False
+        # Explicit typed dialogue replies in the confirmation input accept them.
+        assert decide_confirmation(casual, "在终端运行命令") is True
+    assert decide_confirmation("decline", "在终端运行命令") is False
+    assert decide_confirmation("停止", "在终端运行命令") is False
+    assert decide_confirmation("确定，删掉吧", "要付款吗？") is None
