@@ -2169,7 +2169,7 @@ class SessionBrain(Brain):
             # A previous click may have succeeded. Its screen cannot verify the refused step.
             self._refused_turn = True
             self.interrupt("command rejected")
-            if error_code(error) == "approval_stale":
+            if error == "approval_stale":
                 self.killswitch.trigger("approved target changed")
             elif error == "stale_target":
                 if self.executor.live_action or self.executor.live_step or one_shot:

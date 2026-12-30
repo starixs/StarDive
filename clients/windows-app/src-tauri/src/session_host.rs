@@ -873,6 +873,20 @@ fn error_matches_task(error_task_id: Option<&str>, active_task_id: Option<&str>)
     }
 }
 
+fn take_matching_task_error(
+    slot: &mut Option<BrainErrorDecision>,
+    task_id: Option<&str>,
+) -> Option<BrainErrorDecision> {
+    if slot
+        .as_ref()
+        .is_some_and(|d| d.task_id.is_none() || d.task_id.as_deref() == task_id)
+    {
+        slot.take()
+    } else {
+        None
+    }
+}
+
 pub(crate) fn is_non_terminal_warning_code(code: &str) -> bool {
     matches!(
         code.trim(),
@@ -2395,17 +2409,10 @@ fn execute_idle_ui_turn(
                             pending_idle_error = None;
                         }
                         "done" => {
-                            if pending_idle_error
-                                .as_ref()
-                                .is_some_and(|d| d.task_id.is_none() || d.task_id == tid)
-                            {
-                                pending_idle_error = None;
-                            }
+                            let _ = take_matching_task_error(&mut pending_idle_error, tid.as_deref());
                         }
                         "stopped" | "failed" => {
-                            if let Some(dec) = pending_idle_error.take()
-                                && (dec.task_id.is_none() || dec.task_id == tid)
-                            {
+                            if let Some(dec) = take_matching_task_error(&mut pending_idle_error, tid.as_deref()) {
                                 let _ = app.emit("progress", progress_error_event_payload(true, None, &dec, true));
                             }
                         }
@@ -5263,15 +5270,13 @@ fn execute_live(
                                 if active_task_id == tid {
                                     active_task_id = None;
                                 }
-                                pending_turn_error = None;
+                                let _ = take_matching_task_error(&mut pending_turn_error, tid.as_deref());
                                 last_live_emitted_error = None;
                             } else if matches!(t.state.as_str(), "failed" | "stopped") {
                                 if active_task_id == tid {
                                     active_task_id = None;
                                 }
-                                if let Some(dec) = pending_turn_error.take()
-                                    && (dec.task_id.is_none() || dec.task_id == tid)
-                                {
+                                if let Some(dec) = take_matching_task_error(&mut pending_turn_error, tid.as_deref()) {
                                     if should_suppress_followup_live_error(&dec.code, terminal_rejected) {
                                         last_live_emitted_error = Some(dec.clone());
                                     }
@@ -5336,7 +5341,7 @@ fn execute_live(
                                 turn_trace = TaskTrace::default();
                                 turn_answers.clear();
                                 turn_error = None;
-                                pending_turn_error = None;
+                                let _ = take_matching_task_error(&mut pending_turn_error, tid.as_deref());
                             }
                             task_active = t.state == "active";
                             if !task_active {
@@ -8641,6 +8646,15 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             format_brain_error_with_category(Some("unknown_code"), Some("config"), "", "qwen"),
             "模型或密钥配置无效，请在「模型与语音」核对设置。"
         );
+        // Mismatched TaskUpdated(done/stopped) must preserve another active task's buffered error.
+        let mut buffered_for_7 = Some(classify_brain_error_event(&our_task_err, "raixis", true));
+        assert!(take_matching_task_error(&mut buffered_for_7, Some("6")).is_none());
+        assert!(buffered_for_7.is_some());
+        assert_eq!(
+            take_matching_task_error(&mut buffered_for_7, Some("7")).and_then(|d| d.task_id),
+            Some("7".to_string())
+        );
+        assert!(buffered_for_7.is_none());
 
         // Verify ALL shared error_feedback_cases.json contract cases against Windows classification.
         let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

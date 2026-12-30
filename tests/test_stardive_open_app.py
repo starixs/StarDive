@@ -693,4 +693,10 @@ def test_dispatch_handles_suffixed_canonical_rust_errors(monkeypatch):
                 or "paused or in a different mode" in (b2.killswitch.reason or "")
             ), b2.killswitch.reason
 
+        # 3. Brain-internal approval_stale still triggers "approved target changed" (not swallowed by seed_trace.ERRORS).
+        b3 = make_brain("approval_stale")
+        await b3._dispatch(parse_line("click 100 100"), make_timing(), raw_frame)
+        assert b3.killswitch.stopped
+        assert b3.killswitch.reason == "approved target changed", b3.killswitch.reason
+
     asyncio.run(run())

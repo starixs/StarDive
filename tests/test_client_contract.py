@@ -1404,8 +1404,11 @@ def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
     assert classify_live_error("所选千问实时模型不存在或未开通，请检查模型名称。") == ("invalid_model", "config")
     assert classify_error_category("audio", "锐识积分不足，请充值后重试。") == "credits"
     assert classify_error_category("audio", "锐识登录已过期，请重新登录。") == "auth"
+    assert classify_error_category("audio", "锐识账号暂无语音权限，请检查账号状态。") == "auth"
     assert classify_error_category("audio", "语音服务鉴权失败（HTTP 401），请检查密钥。") == "auth"
     assert classify_error_category("audio", "No speech heard") == "voice"
+    assert classify_error_category("task", "Worker pid 44000 crashed") == "task"
+    assert classify_live_error("Worker pid 44000 disconnected") == ("live_error", "network")
     assert classify_error_category("stopped", "Task stopped: command failed or denied") == "task"
 
     # Brain helper classifies real fatal & transient live.state startup/disconnect errors structurally.

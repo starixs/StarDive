@@ -94,6 +94,7 @@ _HTTP_402_RE = re.compile(r"\b(?:http\s+)?402\b|\b4402\b", re.IGNORECASE)
 _HTTP_403_RE = re.compile(r"\b(?:http\s+)?403\b|\b4403\b|\b4510\b", re.IGNORECASE)
 _HTTP_422_RE = re.compile(r"\b(?:http\s+)?422\b|\b4422\b", re.IGNORECASE)
 _HTTP_429_RE = re.compile(r"\b(?:http\s+)?429\b|\b4429\b", re.IGNORECASE)
+_HTTP_4400_RE = re.compile(r"\b4400\b")
 _API_KEY_ENV_RE = re.compile(r"\b[A-Z][A-Z0-9_]*_API_KEY\b")
 
 
@@ -154,7 +155,7 @@ def classify_live_error(reason: str) -> tuple[str, str]:
         or "模型不可用" in text
         or "参数无效" in text
         or "请求无效" in text
-        or "4400" in lower
+        or _HTTP_4400_RE.search(text)
     ):
         return ("invalid_model", "config")
     if (
@@ -245,6 +246,7 @@ def classify_error_category(code: str, message: str = "") -> str:
             or "登录已过期" in msg
             or "鉴权失败" in msg
             or "密钥无效" in msg
+            or "暂无语音权限" in msg
         ):
             return "auth"
     if norm in ("audio", "audio_busy", "audio_empty", "voice_task", "speech_fallback", "voice_fallback", "voice_local"):
@@ -286,7 +288,7 @@ def classify_error_category(code: str, message: str = "") -> str:
             or "参数无效" in msg
             or "请求无效" in msg
             or "密钥未配置" in msg
-            or "4400" in lower
+            or _HTTP_4400_RE.search(msg)
         ):
             return "config"
         if (
@@ -305,6 +307,7 @@ def classify_error_category(code: str, message: str = "") -> str:
             or "无权访问" in msg
             or "未开通" in msg
             or "已开通" in msg
+            or "暂无语音权限" in msg
             or "拒绝了请求" in msg
         ):
             return "auth"
