@@ -27,6 +27,24 @@ IMPERATIVE_PAIRS = (
     ("帮我点击下一步", "幫我點擊下一步"),
     ("点击发送", "點擊發送"),
     ("关闭这个窗口", "關閉這個視窗"),
+    ("请打开输入法设置", "請打開輸入法設定"),
+    ("请在草稿里输入春天", "請在草稿裡輸入春天"),
+    ("请输入显示器型号", "請輸入顯示器型號"),
+    ("请点击搜索框", "請點擊搜尋框"),
+    ("请先在搜索框输入关键词", "請先在搜尋框輸入關鍵詞"),
+    ("新的输入法很顺手，请打开输入法设置", "新的輸入法很順手，請打開輸入法設定"),
+    ("显示器很清楚，请点击关闭", "顯示器很清楚，請點擊關閉"),
+)
+
+# Statements that merely name a thing containing an imperative verb: the noun
+# (输入法, 显示器, 点击率, 搜索引擎, 搜索框) is background speech, not a request.
+NOUN_ONLY_PAIRS = (
+    ("新的输入法很顺手。", "新的輸入法很順手。"),
+    ("会议室的显示器很清楚。", "會議室的顯示器很清楚。"),
+    ("昨天的点击率比上周高。", "昨天的點擊率比上週高。"),
+    ("这个搜索引擎很快。", "這個搜尋引擎很快。"),
+    ("搜索框太小了。", "搜尋框太小了。"),
+    ("这台显示器的颜色偏黄。", "這台顯示器的顏色偏黃。"),
 )
 
 
@@ -42,6 +60,14 @@ def test_traditional_chinese_imperative_requests_are_addressed_to_the_agent(simp
     for text in (simplified, traditional):
         assert imperative(text)
         assert asyncio.run(LocalDecider().decide([q], text=text))[0].probability == 0.85
+
+
+@pytest.mark.parametrize("simplified,traditional", NOUN_ONLY_PAIRS)
+def test_noun_containing_an_imperative_verb_stays_background_speech(simplified, traditional):
+    q = Question("addressed_to_agent", "predicate", "Is this for the agent?")
+    for text in (simplified, traditional):
+        assert not imperative(text)
+        assert asyncio.run(LocalDecider().decide([q], text=text))[0].probability == 0.3
 
 
 @pytest.mark.parametrize("text", ["今天天氣很好", "我說過这件事", "這是一個測試", "請幫我翻譯這段文字"])

@@ -150,6 +150,18 @@ IMPERATIVE_I18N_PLAIN = re.compile(
     "開いて|検索|探して|クリック|入力|表示|閉じて|ください|"  # ja
     "열어|검색|찾아|클릭|입력|보여|닫아|주세요"  # ko
 )
+# A CJK imperative verb also sits inside a noun that does not ask for the
+# action: "新的輸入法很順手" (an input method), "會議室的顯示器很清楚" (a
+# monitor), "昨天的點擊率比上週高" (a click-through rate). Blank those nouns
+# before the plain-substring scan. Only the noun occurrence is removed, so an
+# imperative elsewhere in the same sentence ("請打開輸入法設定") still counts.
+_IMPERATIVE_NOUNS = re.compile(
+    "输入法|輸入法|输入框|輸入框|输入源|輸入源|输入装置|輸入裝置|"
+    "显示器|顯示器|显示卡|顯示卡|显示屏|顯示屏|显示幕|顯示幕|显示屏幕|顯示螢幕|"
+    "点击率|點擊率|点击量|點擊量|点击数|點擊數|点击次数|點擊次數|"
+    "搜索引擎|搜尋引擎|搜索框|搜尋框|搜索栏|搜尋欄|搜索记录|搜尋紀錄|搜尋記錄|"
+    "搜索历史|搜尋歷史"
+)
 
 
 # Invisible characters an app (or a page) can put inside a word: zero-width
@@ -267,7 +279,11 @@ def risky(text: str) -> bool:
 
 def imperative(text: str) -> bool:
     s = text.strip()
-    return bool(IMPERATIVE.match(s) or IMPERATIVE_I18N.match(s) or IMPERATIVE_I18N_PLAIN.search(text))
+    return bool(
+        IMPERATIVE.match(s)
+        or IMPERATIVE_I18N.match(s)
+        or IMPERATIVE_I18N_PLAIN.search(_IMPERATIVE_NOUNS.sub(" ", text))
+    )
 
 
 def risk_level(text: str, levels: int = 5) -> float:

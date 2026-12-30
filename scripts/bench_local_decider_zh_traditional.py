@@ -26,6 +26,13 @@ IMPERATIVE_SIMPLIFIED = (
     "帮我点击下一步",
     "点击发送",
     "关闭这个窗口",
+    "请打开输入法设置",
+    "请在草稿里输入春天",
+    "请输入显示器型号",
+    "请点击搜索框",
+    "请先在搜索框输入关键词",
+    "新的输入法很顺手，请打开输入法设置",
+    "显示器很清楚，请点击关闭",
 )
 IMPERATIVE_TRADITIONAL = (
     "請點擊保存",
@@ -37,12 +44,37 @@ IMPERATIVE_TRADITIONAL = (
     "幫我點擊下一步",
     "點擊發送",
     "關閉這個視窗",
+    "請打開輸入法設定",
+    "請在草稿裡輸入春天",
+    "請輸入顯示器型號",
+    "請點擊搜尋框",
+    "請先在搜尋框輸入關鍵詞",
+    "新的輸入法很順手，請打開輸入法設定",
+    "顯示器很清楚，請點擊關閉",
 )
 IMPERATIVE_GUARDS = (
     "今天天氣很好",
     "我說過这件事",
     "這是一個測試",
     "請幫我翻譯這段文字",
+)
+# Noun-only statements: a verb character is part of a noun (输入法, 显示器,
+# 点击率, 搜索引擎, 搜索框) and the sentence asks for nothing.
+NOUN_GUARDS_SIMPLIFIED = (
+    "新的输入法很顺手。",
+    "会议室的显示器很清楚。",
+    "昨天的点击率比上周高。",
+    "这个搜索引擎很快。",
+    "搜索框太小了。",
+    "这台显示器的颜色偏黄。",
+)
+NOUN_GUARDS_TRADITIONAL = (
+    "新的輸入法很順手。",
+    "會議室的顯示器很清楚。",
+    "昨天的點擊率比上週高。",
+    "這個搜尋引擎很快。",
+    "搜尋框太小了。",
+    "這台顯示器的顏色偏黃。",
 )
 
 # Same phrase in both scripts that must get the same risk verdict. The first
@@ -197,6 +229,8 @@ def run() -> dict:
     imp_s = [{"text": t, "recognized": imperative(t)} for t in IMPERATIVE_SIMPLIFIED]
     imp_t = [{"text": t, "recognized": imperative(t)} for t in IMPERATIVE_TRADITIONAL]
     imp_guard = [{"text": t, "recognized": imperative(t)} for t in IMPERATIVE_GUARDS]
+    noun_s = [{"text": t, "recognized": imperative(t)} for t in NOUN_GUARDS_SIMPLIFIED]
+    noun_t = [{"text": t, "recognized": imperative(t)} for t in NOUN_GUARDS_TRADITIONAL]
     pairs = [
         {"simplified": s, "traditional": t, "simplified_risky": risky(s), "traditional_risky": risky(t)}
         for s, t in RISK_PAIRS
@@ -220,6 +254,10 @@ def run() -> dict:
             imperative_traditional_total=len(imp_t),
             imperative_guards_quiet=sum(not row["recognized"] for row in imp_guard),
             imperative_guards_total=len(imp_guard),
+            noun_guards_simplified_quiet=sum(not row["recognized"] for row in noun_s),
+            noun_guards_simplified_total=len(noun_s),
+            noun_guards_traditional_quiet=sum(not row["recognized"] for row in noun_t),
+            noun_guards_traditional_total=len(noun_t),
             risky_traditional_flagged=sum(row["flagged"] for row in risky_t),
             risky_traditional_total=len(risky_t),
             safe_traditional_quiet=sum(not row["flagged"] for row in safe_t),
@@ -236,6 +274,8 @@ def run() -> dict:
         imperative_simplified=imp_s,
         imperative_traditional=imp_t,
         imperative_guards=imp_guard,
+        noun_guards_simplified=noun_s,
+        noun_guards_traditional=noun_t,
         risk_pairs=pairs,
         traditional_risky=risky_t,
         traditional_safe=safe_t,
