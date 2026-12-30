@@ -84,7 +84,6 @@ from freefall.stardive.context import (
     ContextManager,
     KeychainUnavailableError,
     TurnRecord,
-    _contains_sensitive_intent,
     classify_utterance,
     compact_lines_budget,
     contains_sensitive_secret,
@@ -778,7 +777,7 @@ class _LiveContext(ContextManager):
     def queue_turn(self, turn: TurnRecord, text: str, receipt: str, *, generation: int | None = None) -> None:
         if generation is not None and generation != self._rev:
             return
-        sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
+        sensitive = self._current_turn_sensitive(turn)
         scrub = batch_redactor()
         turn.user_text = sanitize_memory_text(turn.user_text, scrub=scrub)
         turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive, scrub=scrub)
@@ -1039,6 +1038,12 @@ class _LiveContext(ContextManager):
             if target_store.path == ":memory:":
                 persist_one()
                 return
+            if step is not None:
+                # Let ready stop/disable callbacks run before dispatching a disk turn.
+                # Check again under the store lock if revocation races the worker.
+                await asyncio.sleep(0)
+                if rev != self._rev:
+                    return
             result = await asyncio.to_thread(persist_one)
             if step is not None and result is not None and rev == self._rev:
                 self._record_archive_id(step, result)

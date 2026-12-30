@@ -1450,7 +1450,8 @@ def test_callback_pages_security_csp_i18n_and_brand_assets(monkeypatch, tmp_path
                 seen["csp"] = r.headers.get("Content-Security-Policy", "")
                 seen["body"] = r.read().decode("utf-8")
 
-        threading.Thread(target=drive, daemon=True).start()
+        # The server already runs on its own thread. Read the entire response before returning.
+        drive()
         return True
 
     monkeypatch.setattr(raixis_auth, "exchange_code", lambda code, verifier, **kw: _sample_session())

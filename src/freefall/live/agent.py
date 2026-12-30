@@ -615,9 +615,9 @@ class LiveAgent:
             has_displays = isinstance(displays, dict) and bool(displays)
             if has_displays and not f.meta.get("meta_received"):
                 ready = await ring.wait_for(
-                    lambda fr, n=f.seq: fr.seq >= n
-                    and bool(fr.meta.get("meta_received"))
-                    and not fr.meta.get("discarded"),
+                    lambda fr, n=f.seq: (
+                        fr.seq >= n and bool(fr.meta.get("meta_received")) and not fr.meta.get("discarded")
+                    ),
                     timeout=0.1,
                 )
                 newest = ring.newest()
@@ -1180,8 +1180,10 @@ class LiveAgent:
         if self.last_act_t is not None:
             # look at a frame taken after the last action
             await self.s.ring.wait_for(
-                lambda f: not (isinstance(getattr(f, "meta", None), dict) and f.meta.get("discarded"))
-                and f.t > self.last_act_t + 0.15,
+                lambda f: (
+                    not (isinstance(getattr(f, "meta", None), dict) and f.meta.get("discarded"))
+                    and f.t > self.last_act_t + 0.15
+                ),
                 timeout=1.2,
             )
         if hasattr(self.s, "_verified_frame"):

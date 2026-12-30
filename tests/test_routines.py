@@ -100,9 +100,7 @@ async def app(tmp_path, monkeypatch, *, mode="drive", enabled=True):
     client = App(tmp_path)
     client.auto_frame = True
     try:
-        await client.session.create(
-            dict(mode=mode, modes=[mode], capabilities=["routines"] if enabled else [])
-        )
+        await client.session.create(dict(mode=mode, modes=[mode], capabilities=["routines"] if enabled else []))
         client.frame(FIELD, BUTTON, SEND)
         yield client
         for event in client.events:
