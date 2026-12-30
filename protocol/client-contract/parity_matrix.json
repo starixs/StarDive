@@ -152,18 +152,14 @@
       "rule": "R-G4-07",
       "summary": "Terminal command hard confirmation (including Run dialogs) via real wire client.state, and uniform text-input plain Backspace exemption.",
       "macos": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["src/freefall/safety/gate.py", "src/freefall/server/dispatch.py", "app/Sources/FreefallClient/LocalAXGuard.swift"],
-        "tests": ["tests/test_client_contract.py", "tests/test_terminal_and_delete_approval.py"],
-        "reason": "PR #894 WireGate._in_terminal_context passes wire ax_focus.context instead of dialog, breaking Run-dialog detection on both OSes.",
-        "tracking": "phase2-fix-safety-894"
+        "tests": ["tests/test_client_contract.py", "tests/test_terminal_and_delete_approval.py"]
       },
       "windows": {
-        "status": "pending",
+        "status": "implemented",
         "code": ["src/freefall/safety/gate.py", "src/freefall/server/dispatch.py", "clients/core/src/ax_guard.rs", "clients/core/src/privacy.rs"],
-        "tests": ["tests/test_client_contract.py", "clients/core/tests/client_contract.rs"],
-        "reason": "PR #894 terminal hard confirmation misses Windows .exe/UWP AUMID in frontmost_bundle (frontmost_app is None on Windows) and ax_focus.context; Windows ax_guard.rs also keeps match_sensitive_delete_key on plain Backspace contradicting R-G4-07.",
-        "tracking": "phase2-fix-safety-894"
+        "tests": ["tests/test_client_contract.py", "clients/core/tests/client_contract.rs"]
       }
     },
     {

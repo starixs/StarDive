@@ -31,24 +31,6 @@
       "reason": "src/freefall/act/events.py plan_events does not take a background mode parameter and always emits 50 ms settle for polyline drags."
     },
     {
-      "suite": "client_state_cases",
-      "id": "STATE-03/windows-real-wire-powershell-detected",
-      "rule": "R-STATE-02",
-      "reason": "Pre-Phase-2 #894 bug: is_terminal_context only checks Apple bundle IDs in frontmost_bundle and misses Windows powershell.exe when frontmost_app is null."
-    },
-    {
-      "suite": "client_state_cases",
-      "id": "STATE-04/windows-real-wire-wt-uwp-aumid-detected",
-      "rule": "R-STATE-02",
-      "reason": "Pre-Phase-2 #894 bug: is_terminal_context misses Windows Terminal UWP AUMID in frontmost_bundle when frontmost_app is null."
-    },
-    {
-      "suite": "client_state_cases",
-      "id": "STATE-05/windows-real-wire-run-dialog-via-ax-focus-context",
-      "rule": "R-STATE-03",
-      "reason": "Pre-Phase-2 #894 bug: WireGate._in_terminal_context passes wire ax_focus.context directly to element_dialog which reads dialog instead of context."
-    },
-    {
       "suite": "readme_guard",
       "id": "README-01/no-banned-legacy-product-identity",
       "rule": "R-NAMING-01",

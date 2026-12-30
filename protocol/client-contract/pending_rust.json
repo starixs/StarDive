@@ -107,12 +107,6 @@
       "id": "AXG-08/identifier-automation-id-risk-requires-confirm",
       "rule": "R-G4-05",
       "reason": "Pre-Phase-2 #899 gap: Rust AxTargetSnapshot and Windows UIA probe do not inspect AutomationId / identifier."
-    },
-    {
-      "suite": "ax_guard_cases",
-      "id": "AXG-11/plain-backspace-not-a-client-gate4-risk-chord",
-      "rule": "R-G4-07",
-      "reason": "Pre-Phase-2 #894 gap: clients/core/src/ax_guard.rs match_sensitive_delete_key still flags plain Backspace/Delete under sensitive_intent."
     }
   ]
 }
