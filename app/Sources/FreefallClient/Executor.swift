@@ -1790,12 +1790,13 @@ public final class Executor {
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
     /// bring it forward (drive); background opens without taking focus.
     /// Returns an error string or nil. Replaceable in tests.
-    public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
+    public lazy var performOpen: (OpenTarget, Bool) -> String? = { [weak self] target, activate in
         let ws = NSWorkspace.shared
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = activate
         let done = DispatchSemaphore(value: 0)
         var failed = false
+        var launched: NSRunningApplication?
         switch target {
         case .link(let url, let browser):
             if let browser {
@@ -1810,7 +1811,8 @@ public final class Executor {
                 }
             }
         case .app(let path):
-            ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, e in
+            ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { app, e in
+                launched = app
                 failed = e != nil
                 done.signal()
             }
@@ -1823,7 +1825,27 @@ public final class Executor {
             }
         }
         if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
-        return failed ? "open_failed" : nil
+        if failed { return "open_failed" }
+        if activate, case .app(let path) = target {
+            guard let self, let app = launched,
+                  self.confirmActivation(path: path, url: app.bundleURL, pid: app.processIdentifier,
+                                         terminated: app.isTerminated) else { return "effect_unknown" }
+        }
+        return nil
+    }
+
+    /// Follow only the process returned by this launch. A second lookup by display
+    /// name could pick a helper or a different copy. Never issue a second open.
+    func confirmActivation(path: String, url: URL?, pid: pid_t, terminated: @autoclosure () -> Bool) -> Bool {
+        guard pid > 0, let url, url.isFileURL, !terminated() else { return false }
+        // System apps may live behind a redirected path (e.g. a cryptex).
+        if url.path != path {
+            let target = URL(fileURLWithPath: path)
+            guard let expected = try? target.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+                  let actual = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+                  expected.isEqual(actual) else { return false }
+        }
+        return waitFrontmost(pid) && !terminated() && !cancelled
     }
 
     /// Only an active task can remember its last successful app open.
@@ -1843,8 +1865,8 @@ public final class Executor {
     public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
     /// `open "name"`: no input events. Background opens without bringing
-    /// anything forward; drive brings it forward. Drive reports only the opened
-    /// app's display name for verification.
+    /// anything forward; drive brings it forward. Drive checks activation before
+    /// reporting success, even when the app name is unavailable.
     func open(_ name: String, bindLive: Bool = false) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         let target: OpenTarget
@@ -1879,7 +1901,13 @@ public final class Executor {
         }
         if let veto = activePreDispatchCheck?() { return fail(veto) }
         let t = clock.now()
-        if let err = performOpen(target, mode == .drive) { return fail(err) }
+        if let err = performOpen(target, mode == .drive) {
+            if mode == .drive, case .app = target, err == "effect_unknown" || err == "open_timeout" {
+                // Workspace may still activate the app after the callback deadline.
+                return ExecOutcome(ok: false, error: "effect_unknown", via: "workspace", postedAt: t, observed: ["open": kind])
+            }
+            return fail(err)
+        }
         switch target {
         case .app(let path): taskOpens?.lastApp = URL(fileURLWithPath: path)
         case .folder: taskOpens?.lastApp = nil
@@ -1907,6 +1935,7 @@ public final class Executor {
         }
         var observed = ["open": kind]
         if mode == .drive, case .app(let path) = target {
+            observed["front"] = "1"
             if bindLive { observed["opened_bundle"] = Bundle(path: path)?.bundleIdentifier }
             if let pid = runningPID(path), let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
                 observed["opened_app"] = app.localizedName

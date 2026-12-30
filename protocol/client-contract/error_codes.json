@@ -216,7 +216,7 @@
       "in_seed_trace_errors": true,
       "in_protocol_x_client_errors": true,
       "requires_confirm_token": false,
-      "summary": "Close or quit chord was posted, but target exit remained unverified (e.g. unsaved prompt)."
+      "summary": "An action was posted but its effect remained unverified, such as an app activation, close or quit."
     },
     {
       "code": "post_permission_denied",

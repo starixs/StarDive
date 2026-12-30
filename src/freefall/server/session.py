@@ -627,6 +627,7 @@ class Session:
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
         self.state_seq = 0  # monotonic counter of accepted client.state updates
+        self._activation_report: asyncio.Event | None = None
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
@@ -1776,6 +1777,8 @@ class Session:
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 self.state_seq += 1
+                if self._activation_report is not None:
+                    self._activation_report.set()
                 kept_pointer = self._pointer_on_shared_display(self.state.get("pointer"))
                 if kept_pointer is not None:
                     self.state["pointer"] = kept_pointer
@@ -3385,6 +3388,30 @@ class Session:
             return None
         return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays)
 
+    async def _legacy_activation(self, cmd_id: str, name: str | None) -> bool:
+        """Older Workspace clients report focus separately. Never repeat the open."""
+        if not name:
+            return False
+        report = self._activation_report = asyncio.Event()
+        try:
+            # Allow the client's half-second focus publisher to finish a fresh AX read.
+            async with asyncio.timeout(1.5):
+                while not self.stopping and not self._closed:
+                    focus = self.state.get("ax_focus")
+                    if (
+                        isinstance(focus, dict)
+                        and focus.get("after_cmd") == cmd_id
+                        and self.state.get("frontmost_app") == name
+                    ):
+                        return True
+                    await report.wait()
+                    report.clear()
+        except TimeoutError:
+            pass
+        finally:
+            self._activation_report = None
+        return False
+
     async def run_instant(self, t, intent, decider=None, *, pointer=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
@@ -3463,6 +3490,10 @@ class Session:
                     if outcome != "confirmed":
                         ran = False
                         reason = "focus_unverified"
+                if ran and intent.kind == "open" and (pending := getattr(b.executor, "unconfirmed_activation", None)):
+                    if not await self._legacy_activation(*pending):
+                        ran = False
+                        reason = "effect_unknown"
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if ran and moved is not True:
                 self.stopped.add(t.id)
@@ -3470,6 +3501,14 @@ class Session:
                 reason = why = self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
+            elif intent.kind == "open" and (
+                reason == "effect_unknown" or any(m.extra.get("error") == "effect_unknown" for m in failed)
+            ):
+                self.stopped.add(t.id)
+                status = "unchecked"
+                reason = "Open requested, but the app could not be confirmed in front."
+                self.tasks.note(reason, t.id)
+                await self.emit("error", code="unverified", message=reason)
             elif not ran:
                 self.stopped.add(t.id)
                 why = (

@@ -1073,6 +1073,7 @@ class WireSink(Executor):
         self.scripted = scripted
         self.locate_open = False
         self.open_receipt = None
+        self.unconfirmed_activation: tuple[str, str | None] | None = None
         self.trace_receipt = None
         self.screen_directory = None
         self.folder_context = lambda: (None, None)
@@ -1585,6 +1586,9 @@ class WireSink(Executor):
             display = observed.get("opened_app")
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
                 result.opened_app = display
+            if result.opened_kind == "app" and observed.get("via") == "workspace" and observed.get("front") != "1":
+                # Only legacy receipts without any front flag can be completed by client.state.
+                self.unconfirmed_activation = (item["cmd_id"], result.opened_app if "front" not in observed else None)
         if action:
             # SeedAction does not validate the Windows field or its frame chain.
             bound = (
