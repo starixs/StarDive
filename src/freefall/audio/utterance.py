@@ -126,7 +126,9 @@ _STOP_WORDS = {
     "等等",
     "先等等",
     "先别动",
+    "先別動",
     "别动了",
+    "別動了",
     "算了",
     "不用了",
     "取消吧",
@@ -153,28 +155,48 @@ _STOP_WORDS = {
     "取消",
     # Negated continuing actions said on their own ("stop doing that").
     "别继续了",
+    "別繼續了",
     "不要继续了",
+    "不要繼續了",
     "别再继续了",
+    "別再繼續了",
     "别继续",
+    "別繼續",
     "不要继续",
+    "不要繼續",
     "先别继续",
+    "先別繼續",
     "别做了",
+    "別做了",
     "不要做了",
     "不用做了",
     "不做了",
     "先别做了",
+    "先別做了",
     "别弄了",
+    "別弄了",
     "不要弄了",
     "不弄了",
     "先别弄了",
+    "先別弄了",
     "别干了",
+    "別幹了",
     "不要干了",
+    "不要幹了",
     "不干了",
+    "不幹了",
     "别点了",
+    "別點了",
     "不要点了",
+    "不要點了",
     "别再点了",
+    "別再點了",
     "算了别点了",
+    "算了別點了",
     "不要了",
+    "取消任務",
+    "停止任務",
+    "停止當前任務",
     "停一停吧",
     "停一下别弄了",
     "别再操作了算了",
@@ -198,7 +220,9 @@ _POLITE = r"hey|ok|okay|please|star ?dive|seed ?dive|freefall|s'il te plait|por 
 # require the rest to be a complete stop word on its own, so a full task
 # ("请停下音乐", "先停一下音乐") still never matches. A leading 你 is not a
 # lead-in: "你不做了？" is a question, not a request to stop.
-_ZH_LEAD = re.compile(r"^(?:请你?|請你?|麻烦你?|麻煩你?|帮我|幫我|快(?:点|點)?|赶紧|趕緊|马上|馬上|先|再)")
+_ZH_LEAD = re.compile(
+    r"^(?:请(?:你|您)?|請(?:你|您)?|麻烦你?|麻煩你?|帮我|幫我|快(?:点|點)?|赶紧|趕緊|马上|馬上|先|再)"
+)
 _LEAD = re.compile(rf"^(?:(?:{_POLITE})\s+)+")
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 
