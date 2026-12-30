@@ -211,6 +211,7 @@ jobs:
       - name: Upload verified brain hotfix to Starixs OSS
         if: steps.ready.outputs.publish == 'true'
         env:
+          PYTHONPATH: src
           OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
           OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
@@ -650,6 +651,7 @@ jobs:
       - name: Upload verified installers and manifest to Starixs OSS
         if: steps.ready.outputs.publish == 'true'
         env:
+          PYTHONPATH: src
           OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
           OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}

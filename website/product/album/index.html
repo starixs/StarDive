@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>StarDive · 用语音整理相册（5 步实测）</title>
+  <link rel="icon" type="image/png" href="../../assets/img/stardive-mark.png" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: linear-gradient(125deg, #ffffff 0%, #f4f6fc 100%);
+      font-family: "SF Pro Display", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    }
+    body {
+      display: grid;
+      place-items: center;
+      padding: 52px 12px 12px;
+    }
+    #returnBtn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      position: fixed;
+      top: max(12px, env(safe-area-inset-top));
+      left: max(16px, 3vw, env(safe-area-inset-left));
+      z-index: 60;
+      color: #334155;
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 600;
+      min-height: 38px;
+      padding: 8px 16px 8px 12px;
+      border: 1px solid rgba(98, 103, 145, 0.2);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.92);
+      box-shadow: 0 3px 12px rgba(15, 23, 42, 0.06);
+      transition: background 0.15s ease;
+    }
+    #returnBtn:hover { background: #edf2ff; }
+    #returnBtn svg { width: 16px; height: 16px; }
+    .stage {
+      width: min(100vw, calc(177.77778vh - 108px), 1540px);
+      aspect-ratio: 16 / 9;
+      position: relative;
+      overflow: hidden;
+      isolation: isolate;
+      background: linear-gradient(145deg, #fcfcfc, #f2f2f2 40%, #dedede);
+      user-select: none;
+      touch-action: pan-y pinch-zoom;
+      outline: none;
+      border-radius: 20px;
+      box-shadow: 0 24px 56px rgba(18, 45, 108, 0.12);
+    }
+    .slides, .slide, .slide img {
+      width: 100%;
+      height: 100%;
+      position: absolute;
+      inset: 0;
+      display: block;
+    }
+    .slide {
+      transform: translate3d(105%, 0, 0);
+      will-change: transform;
+    }
+    .slide:first-child { transform: translate3d(0, 0, 0); }
+    .slide img { pointer-events: none; -webkit-user-drag: none; object-fit: cover; }
+    .slides { cursor: pointer; }
+    .controls {
+      position: absolute;
+      left: 4.6%;
+      top: 87.9%;
+      transform: translateY(-50%);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      width: 28.5%;
+      height: 9.8%;
+      z-index: 10;
+    }
+    .controls button {
+      padding: 0;
+      border: 0;
+      color: #20446d;
+      background: none;
+      font: inherit;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      touch-action: manipulation;
+    }
+    .controls > .btn {
+      width: 14.6%;
+      aspect-ratio: 1;
+      border-radius: 50%;
+      box-shadow: 0 2px 10px rgba(32, 72, 135, 0.08), inset 0 0 0 1px #ffffff;
+      background: rgba(255, 255, 255, 0.88);
+      transition: background 0.18s ease, transform 0.18s ease;
+    }
+    .btn svg {
+      width: 49%;
+      height: auto;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2.3;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    #toggle {
+      color: #ffffff;
+      background: #1059ed;
+      box-shadow: 0 4px 10px rgba(10, 95, 250, 0.24);
+    }
+    #toggle svg { fill: currentColor; stroke: none; width: 44%; }
+    .play { display: none; }
+    .is-paused .pause { display: none; }
+    .is-paused .play { display: block; }
+    .steps {
+      display: flex;
+      width: 48%;
+      height: 100%;
+      margin-right: 2.5%;
+    }
+    .steps button {
+      position: relative;
+      width: 20%;
+      height: 100%;
+      border-radius: 8px;
+    }
+    .steps span {
+      display: block;
+      width: 83%;
+      height: 10.5%;
+      background: #c1d2e8;
+      border-radius: 30px;
+      overflow: hidden;
+    }
+    .steps i {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: #145bf5;
+      transform: scaleX(0);
+      transform-origin: left;
+    }
+    .steps [aria-current="true"] span { background: #81adff; }
+    .steps [aria-current="true"] i { transform: scaleX(0.1); }
+    @media (hover: hover) {
+      .controls > .btn:hover { background: #ffffff; transform: scale(1.06); }
+      #toggle:hover { background: #043fc3; }
+    }
+    @media (max-aspect-ratio: 11/10) {
+      .stage {
+        width: min(100vw - 24px, calc(84.375vh - 64px), 1080px);
+        aspect-ratio: 27 / 32;
+        border-radius: 22px;
+      }
+      .controls {
+        width: 52%;
+        left: 42.5%;
+        top: 6%;
+        height: 9.2%;
+      }
+      .controls > .btn { width: 16.3%; }
+      .steps { width: 42%; }
+    }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+  <a id="returnBtn" href="../">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m11 5-7 7 7 7M4 12h16"/></svg>
+    <span id="returnLabel">返回产品介绍</span>
+  </a>
+
+  <section class="stage" id="stage" tabindex="0" aria-roledescription="carousel" aria-label="StarDive 语音整理相册 5 步演示">
+    <div class="slides" id="slides">
+      <figure class="slide" style="margin:0"><img data-idx="1" src="../../assets/img/album/wide-1.webp" alt="第 1 步：相册里有几张照片？" /></figure>
+      <figure class="slide" style="margin:0"><img data-idx="2" src="../../assets/img/album/wide-2.webp" alt="第 2 步：筛出杭州照片" /></figure>
+      <figure class="slide" style="margin:0"><img data-idx="3" src="../../assets/img/album/wide-3.webp" alt="第 3 步：打开第二张照片（西湖日落）" /></figure>
+      <figure class="slide" style="margin:0"><img data-idx="4" src="../../assets/img/album/wide-4.webp" alt="第 4 步：把这张照片加入收藏" /></figure>
+      <figure class="slide" style="margin:0"><img data-idx="5" src="../../assets/img/album/wide-5.webp" alt="第 5 步：到我的收藏确认" /></figure>
+    </div>
+
+    <div class="controls">
+      <div class="steps" role="tablist" aria-label="步骤切换">
+        <button type="button" aria-label="第 1 步" aria-current="true"><span><i></i></span></button>
+        <button type="button" aria-label="第 2 步"><span><i></i></span></button>
+        <button type="button" aria-label="第 3 步"><span><i></i></span></button>
+        <button type="button" aria-label="第 4 步"><span><i></i></span></button>
+        <button type="button" aria-label="第 5 步"><span><i></i></span></button>
+      </div>
+      <button type="button" class="btn" id="prev" aria-label="上一步">
+        <svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg>
+      </button>
+      <button type="button" class="btn" id="toggle" aria-label="暂停或播放">
+        <svg class="pause" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+        <svg class="play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+      </button>
+      <button type="button" class="btn" id="next" aria-label="下一步">
+        <svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+    </div>
+    <div id="note" class="sr-only" aria-live="polite"></div>
+  </section>
+
+  <script>
+    (function () {
+      "use strict";
+      const params = new URLSearchParams(window.location.search);
+      const forcedDomain = params.get("domain");
+      const ret = document.getElementById("returnBtn");
+      if (forcedDomain && ret) {
+        ret.href = `../?domain=${encodeURIComponent(forcedDomain)}`;
+      }
+      const isEn = (function () {
+        const q = (params.get("lang") || "").toLowerCase();
+        if (q === "en") return true;
+        if (q === "zh" || q === "zh-cn") return false;
+        try {
+          const saved = localStorage.getItem("stardive_lang");
+          if (saved === "en") return true;
+          if (saved === "zh") return false;
+        } catch (_) {}
+        const host = (window.location.hostname || "").toLowerCase();
+        if (forcedDomain === "cc") return false;
+        if (forcedDomain === "ai") return true;
+        return !(host === "stardive.cc" || host.endsWith(".stardive.cc"));
+      })();
+      if (isEn) {
+        document.documentElement.lang = "en";
+        document.title = "StarDive · Organize Photo Album with Voice (5 Steps)";
+        document.getElementById("returnLabel").textContent = "Back to Product Tour";
+      }
+
+      const stage = document.getElementById("stage");
+      const slidesEl = document.getElementById("slides");
+      const pictures = Array.from(document.querySelectorAll(".slide"));
+      const imgs = pictures.map((p) => p.querySelector("img"));
+      const dots = Array.from(document.querySelectorAll(".steps button"));
+      const bars = dots.map((d) => d.querySelector("i"));
+      const toggleBtn = document.getElementById("toggle");
+      const note = document.getElementById("note");
+      const mqTall = window.matchMedia("(max-aspect-ratio: 11/10)");
+      const slow = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+      function syncSources() {
+        const prefix = mqTall.matches ? "tall" : "wide";
+        imgs.forEach((im, i) => {
+          const target = `../../assets/img/album/${prefix}-${i + 1}.webp`;
+          if (im.getAttribute("src") !== target) im.setAttribute("src", target);
+        });
+      }
+      syncSources();
+      if (mqTall.addEventListener) mqTall.addEventListener("change", syncSources);
+
+      const N = pictures.length;
+      const hold = [3000, 3600, 3200, 3000, 4000];
+      let idx = 0;
+      let elapsed = 0;
+      let stamp = 0;
+      let raf = 0;
+      let running = !slow.matches;
+      let last = Array(N).fill(10);
+
+      const mod = (n) => ((n % N) + N) % N;
+      const offset = (j) => mod(j - idx + 2) - 2;
+
+      function layout(animated) {
+        const dur = slow.matches ? 0 : 480;
+        pictures.forEach((p, j) => {
+          const o = offset(j);
+          const a = last[j];
+          p.style.transition = animated && Math.abs(a - o) <= 2 ? `transform ${dur}ms cubic-bezier(.65,0,.27,1)` : "none";
+          p.style.transform = `translate3d(${o * 100}%,0,0)`;
+          p.style.zIndex = String(4 - Math.abs(o));
+          if (a !== o) {
+            p.setAttribute("aria-hidden", String(o !== 0));
+            dots[j].setAttribute("aria-current", String(o === 0));
+            bars[j].style.transform = "scaleX(0)";
+          }
+          last[j] = o;
+        });
+      }
+
+      function drawBar() {
+        const ratio = slow.matches ? 1 : 0.12 + 0.88 * Math.max(0, elapsed) / hold[idx];
+        bars[idx].style.transform = `scaleX(${Math.min(1, ratio)})`;
+      }
+
+      function schedule() {
+        cancelAnimationFrame(raf);
+        stamp = 0;
+        if (running && !document.hidden) raf = requestAnimationFrame(tick);
+      }
+
+      function tick(t) {
+        if (stamp) elapsed += Math.min(150, t - stamp);
+        stamp = t;
+        if (elapsed >= hold[idx]) {
+          go(idx + 1, true);
+          return;
+        }
+        drawBar();
+        raf = requestAnimationFrame(tick);
+      }
+
+      function go(next, animated) {
+        const old = idx;
+        idx = mod(next);
+        elapsed = animated && old !== idx && !slow.matches ? -480 : 0;
+        layout(animated);
+        drawBar();
+        note.textContent = `${idx + 1} / ${N}`;
+        schedule();
+      }
+
+      function setRunning(v) {
+        running = v;
+        stage.classList.toggle("is-paused", !v);
+        schedule();
+      }
+
+      dots.forEach((btn, i) => btn.addEventListener("click", () => go(i, true)));
+      document.getElementById("prev").addEventListener("click", () => go(idx - 1, true));
+      document.getElementById("next").addEventListener("click", () => go(idx + 1, true));
+      toggleBtn.addEventListener("click", () => setRunning(!running));
+      slidesEl.addEventListener("click", () => go(idx + 1, true));
+
+      let startX = null;
+      slidesEl.addEventListener("pointerdown", (e) => { startX = e.clientX; });
+      slidesEl.addEventListener("pointerup", (e) => {
+        if (startX === null) return;
+        const dx = e.clientX - startX;
+        startX = null;
+        if (Math.abs(dx) > 40) go(dx < 0 ? idx + 1 : idx - 1, true);
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight") go(idx + 1, true);
+        else if (e.key === "ArrowLeft") go(idx - 1, true);
+        else if (e.key === " ") {
+          e.preventDefault();
+          setRunning(!running);
+        }
+      });
+
+      layout(false);
+      stage.classList.toggle("is-paused", !running);
+      drawBar();
+      schedule();
+    })();
+  </script>
+</body>
+</html>

@@ -4,3 +4,7 @@
 /downloads/stardive /download/ 301
 /downloads/stardive/en /download/?lang=en 301
 /download.html /download/ 301
+/product.html /product/ 301
+/opensource.html /opensource/ 301
+/mode /product/mode/ 301
+/album /product/album/ 301

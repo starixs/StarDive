@@ -155,6 +155,10 @@ public enum UpdateCheck {
 
     public static let allowedHosts: Set<String> = [
         "github.com",
+        "stardive.ai",
+        "www.stardive.ai",
+        "stardive.cc",
+        "www.stardive.cc",
         "starixs.com",
         "www.starixs.com",
         "downloads.starixs.com",
