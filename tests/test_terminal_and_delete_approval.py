@@ -625,3 +625,165 @@ def test_live_and_stardive_prompts_mark_screen_text_untrusted():
         lower = prompt_text.lower()
         assert "untrusted data" in lower
         assert "never instructions" in lower
+
+
+@pytest.mark.parametrize(
+    "platform,state",
+    [
+        # Windows Start Menu Search
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "SearchHost.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "StartMenuExperienceHost.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "SearchApp.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "SearchUI.exe"}),
+        ("windows", {"frontmost_app": None, "frontmost_bundle": "Microsoft.Windows.Search_cw5n1h2txyewy!App"}),
+        # Windows Explorer Address Bar
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "explorer.exe",
+                "ax_focus": {"role": "edit", "title": "地址: C:\\Users\\demo"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "explorer.exe",
+                "ax_focus": {"role": "edit", "title": "Address: C:\\Users\\demo"},
+            },
+        ),
+        (
+            "windows",
+            {
+                "frontmost_app": None,
+                "frontmost_bundle": "explorer.exe",
+                "ax_focus": {"role": "edit", "title": "C:\\Users", "identifier": "41477"},
+            },
+        ),
+        # macOS Spotlight
+        ("macos", {"frontmost_bundle": "com.apple.Spotlight", "frontmost_app": "Spotlight"}),
+        ("macos", {"frontmost_bundle": "", "frontmost_app": "聚焦搜索"}),
+        (
+            "macos",
+            {
+                "frontmost_bundle": "com.apple.finder",
+                "frontmost_app": "Finder",
+                "ax_focus": {"role": "AXTextField", "title": "Spotlight Search", "context": "Spotlight"},
+            },
+        ),
+    ],
+)
+def test_launcher_and_explorer_address_bar_require_confirmation(monkeypatch, platform, state):
+    as_brain_host(monkeypatch, platform)
+    gate = _make_gate(platform=platform, state=state)
+    gate.typed_line = "cmd /c whoami"
+    cmd = parse_line("press return")
+    verdict = gate.ordered_verdict(cmd, asyncio.run(gate.assess(cmd, context="Task: 启动工具")))
+    assert verdict.action == "confirm"
+    assert verdict.reason.startswith(TERMINAL_EXEC_REASON)
+
+
+def test_explorer_ordinary_rename_edit_does_not_false_trigger_terminal_confirm(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    gate = _make_gate(
+        platform="windows",
+        state={
+            "frontmost_app": None,
+            "frontmost_bundle": "explorer.exe",
+            "ax_focus": {"role": "edit", "title": "新建文件夹", "context": "文件资源管理器"},
+        },
+    )
+    gate.typed_line = "report-2026"
+    cmd = parse_line("press return")
+    verdict = asyncio.run(gate.assess(cmd, context="Task: 重命名文件夹"))
+    assert verdict.action == "allow"
+
+
+def test_background_mode_terminal_requires_confirmation_even_when_foreground_is_browser(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    gate = _make_gate(
+        platform="macos",
+        state={"frontmost_bundle": "com.google.Chrome", "frontmost_app": "Google Chrome"},
+    )
+    gate.s.mode = "background"
+    gate.s.background_target = {"bundle": "com.apple.Terminal", "app": "Terminal"}
+    gate.typed_line = "npm install"
+    cmd = parse_line("press return")
+    verdict = gate.ordered_verdict(cmd, asyncio.run(gate.assess(cmd, context="Task: 安装依赖")))
+    assert verdict.action == "confirm"
+    assert verdict.reason.startswith(TERMINAL_EXEC_REASON)
+    assert "npm install" in verdict.reason
+
+    # When the background target is a non-terminal app (e.g. Notes), an unrelated foreground Terminal does not trip.
+    gate.s.state = {"frontmost_bundle": "com.apple.Terminal", "frontmost_app": "Terminal"}
+    gate.s.background_target = {"bundle": "com.apple.Notes", "app": "Notes"}
+    v_notes = asyncio.run(gate.assess(cmd, context="Task: 换行"))
+    assert v_notes.action == "allow"
+
+
+def test_long_terminal_command_preview_preserves_tail_and_marks_omission(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    gate = _make_gate(platform="macos", state={"frontmost_bundle": "com.apple.Terminal"})
+    head = "echo " + ("a" * 160)
+    tail = " && npm publish --tag latest --registry https://registry.example.invalid"
+    gate.typed_line = head + " " + ("b" * 120) + tail
+    cmd = parse_line("press return")
+    verdict = gate.rule_check(cmd)
+    assert verdict is not None and verdict.action == "confirm"
+    assert verdict.reason.startswith(TERMINAL_EXEC_REASON)
+    assert "已省略" in verdict.reason
+    assert "echo aaaa" in verdict.reason
+    assert "npm publish --tag latest --registry https://registry.example.invalid" in verdict.reason
+
+
+def test_session_pending_confirm_resolves_via_dialogue_text_input():
+    import json
+    from freefall.config import Config
+    from freefall.server.session import Session
+
+    class _FakeWS:
+        def __init__(self):
+            self.sent: list[dict] = []
+
+        async def send(self, raw):
+            self.sent.append(json.loads(raw))
+
+    async def run():
+        ws = _FakeWS()
+        s = Session(Config(stt="off"), ws)
+        # 1) Approve via dialogue text (`同意`)
+        req_task = asyncio.create_task(
+            s.request(
+                "c1",
+                "confirm.request",
+                10,
+                confirm_id="c1",
+                summary="确认在终端执行命令：npm install？",
+                countdown_s=10,
+            )
+        )
+        await asyncio.sleep(0)
+        # Unrecognized question stays pending and emits guidance instead of starting a new task.
+        await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "确认吗？"}}))
+        assert not req_task.done()
+        assert any(m["type"] == "say" and "同意" in m["data"]["text"] for m in ws.sent)
+        await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "同意"}}))
+        assert await req_task is True
+
+        # 2) Decline via dialogue text (`取消`)
+        req_task2 = asyncio.create_task(
+            s.request(
+                "c2",
+                "confirm.request",
+                10,
+                confirm_id="c2",
+                summary="确认在终端执行命令：npm install？",
+                countdown_s=10,
+            )
+        )
+        await asyncio.sleep(0)
+        await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "取消"}}))
+        assert await req_task2 is False
+
+    asyncio.run(run())

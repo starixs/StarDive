@@ -66,6 +66,8 @@ pub struct WinInput {
     activated: Option<super::launch::Activation>,
     // Full-screen background typing stays bound to the last successful click.
     clicked: Option<(TargetBinding, isize)>,
+    /// Structural executable identity `(exe_name, stem)` of the bound background target.
+    last_bg_target: Option<(String, String)>,
     /// The layout the keys in `held` went down with (public #1561).
     held_layout: keys::HeldLayout<HKL>,
     /// The button mapping for any presses still held in drive mode.
@@ -944,14 +946,16 @@ impl Input for WinInput {
         self.posted_via = None;
         if let (Mode::Background, Some(target)) = (mode, target) {
             let display_spec = self.display_filter.resolve();
-            return background(
+            let res = background(
                 events,
                 target,
                 None,
                 display_spec.as_deref(),
                 &mut self.posted_at,
                 &mut self.posted_via,
-            );
+            )?;
+            self.record_background_target(target.pid);
+            return Ok(res);
         }
         match mode {
             Mode::Background => {
@@ -1016,6 +1020,7 @@ impl Input for WinInput {
                 if !is_wheel {
                     self.clicked = Some((binding, id));
                 }
+                self.record_background_target(binding.pid);
                 Ok(result)
             }
             Mode::Drive => self.drive(events, target),
@@ -1045,11 +1050,29 @@ impl Input for WinInput {
     fn take_drive_type_verified(&mut self) -> bool {
         std::mem::take(&mut self.drive_type_verified)
     }
+
+    fn last_background_target(&self) -> Option<(String, String)> {
+        self.last_bg_target.clone()
+    }
 }
 
 type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;
 
 impl WinInput {
+    fn record_background_target(&mut self, pid: u32) {
+        self.last_bg_target = probe::image_path(pid).and_then(|path| {
+            let file = std::path::Path::new(&path).file_name()?.to_string_lossy().into_owned();
+            if file.is_empty() {
+                return None;
+            }
+            let stem = std::path::Path::new(&file)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Some((file, stem))
+        });
+    }
+
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
         self.posted_at = None;
         if super::interrupt::token_stopped() {
@@ -1058,6 +1081,7 @@ impl WinInput {
             self.held.clear();
             self.held_layout = Default::default();
             self.clicked = None;
+            self.last_bg_target = None;
             return Ok(names);
         }
         if self.held.is_empty() {

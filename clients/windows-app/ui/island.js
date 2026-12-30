@@ -694,8 +694,8 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
     const showStarters=idle&&!card&&eligible(p,state);
     if(showStarters)syncStarterLabels(p.mode);
     if(starters.hidden===showStarters){starters.hidden=!showStarters;size();}
-    keyboard.hidden=!!recording||!!runningTask||connecting||phase==="draft";
-    keyboard.disabled=(busy&&!connected)||Boolean(live?.working||live?.planning);
+    keyboard.hidden=!!recording||(!!runningTask&&!approval)||connecting||phase==="draft";
+    keyboard.disabled=!approval&&((busy&&!connected)||Boolean(live?.working||live?.planning));
     keyboard.title=editing?tr("返回聆听状态（Esc）","Return to listening (Esc)"):tr("打字","Type instead");
     keyboard.setAttribute("aria-label",keyboard.title);
     keyboard.innerHTML=svg("M2 5h20v14H2zM5 9h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M5 12h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M8 15h8");

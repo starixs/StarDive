@@ -3095,7 +3095,13 @@ function island(){
   let view;
   const pill=caption.closest(".pill");
   let journalId="", paint=0, draftId="";
-  let activeConfirmId="";
+  let activeConfirmId="", activeConfirmVoice=false, savedDraftBeforeConfirm="", confirmInputMode=false;
+  const confirmPromptPlaceholder=()=>globalThis.StarDiveI18n?.resolveLang?.(prefs().uiLanguage)==="en"
+    ?'Type "yes" to confirm or "cancel"'
+    :"输入「同意」确认，或「取消」拒绝";
+  const defaultPromptPlaceholder=()=>globalThis.StarDiveI18n?.resolveLang?.(prefs().uiLanguage)==="en"
+    ?"Type a command"
+    :"输入指令";
   function stamp(stage,id=journalId,seq=0){
     if(!id)return;
     invoke("journal_ui",{id,stage,timestamp:Date.now(),seq}).catch(()=>{});
@@ -3371,7 +3377,7 @@ function island(){
     else dismissOutput();
   });
   addEventListener("keydown",e=>{
-    if(e.key==="Escape"&&!e.repeat&&activeConfirmId&&!editing){
+    if(e.key==="Escape"&&!e.repeat&&activeConfirmId){
       e.stopImmediatePropagation?.();
       e.stopPropagation?.();
       declineActiveConfirm(activeConfirmId);
@@ -3503,6 +3509,10 @@ function island(){
     if(matchId&&activeConfirmId&&activeConfirmId!==matchId)return;
     try{
       activeConfirmId="";
+      activeConfirmVoice=false;
+      if(confirmInputMode){
+        edit(false);
+      }
       if(corner?.kind==="approval"){
         present(underApproval?.kind==="surface"?null:underApproval);
         underApproval=null;
@@ -3529,13 +3539,13 @@ function island(){
     clearConfirm();
     if(editing)edit(false);
     // Dialogue Consent (macOS CornerAnswer.swift + BuddyModel.swift 1:1 parity):
-    // no click buttons, no scope prefix, localized question in CornerAnswer.
+    // no click buttons, no scope prefix, localized question in CornerAnswer;
+    // non-voice requests (typing tasks, Qwen mode, MCP, muted mic) open the dialogue text box.
     const en=globalThis.StarDiveI18n?.resolveLang?.(prefs().uiLanguage)==="en";
     const trimmedBase=summary.replace(/[.!。！]+$/,"");
     const question=/[?？]$/.test(summary)?summary:(en?trimmedBase+". Should I continue?":trimmedBase+"。确定要继续吗？");
     activeConfirmId=id;
-    view?.render();
-    syncTaskTokenLimitBusy();
+    activeConfirmVoice=Boolean(m?.voice);
     if(cornerEnabled||!cornerChecked){
       underApproval=corner?.question?null:corner;
       present({kind:"approval",text:question,id:crypto.randomUUID()});
@@ -3543,6 +3553,12 @@ function island(){
       heading.textContent="等待确认";
       caption.lastElementChild.textContent=question;
     }
+    if(!activeConfirmVoice){
+      edit(true,{forConfirm:true});
+    }else{
+      view?.render();
+    }
+    syncTaskTokenLimitBusy();
     if(islandSurfaceStore?.ephemeral)renderIslandSurface();
   }
   const destination=p=>{
@@ -4135,8 +4151,24 @@ function island(){
       try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
     }
   });
-  function edit(open){
+  function edit(open,{forConfirm=false}={}){
     if(open&&!cornerEnabled)clearChoices();
+    if(open&&(forConfirm||activeConfirmId)){
+      if(!confirmInputMode){
+        savedDraftBeforeConfirm=input.value||"";
+        confirmInputMode=true;
+        input.value="";
+      }
+      input.placeholder=confirmPromptPlaceholder();
+    }else if(!open&&confirmInputMode){
+      confirmInputMode=false;
+      input.value=savedDraftBeforeConfirm;
+      savedDraftBeforeConfirm="";
+      input.placeholder=defaultPromptPlaceholder();
+      input.setCustomValidity?.("");
+    }else if(open){
+      input.placeholder=defaultPromptPlaceholder();
+    }
     editing=open?prefs():null;
     $("editor").hidden=input.hidden=!open; caption.hidden=open;
     if(open){const dest=$("destination");if(dest)dest.textContent=destination(editing);}
@@ -4147,9 +4179,9 @@ function island(){
     live?.rescheduleIdlePause?.();
     view?.render();
     Promise.resolve(invoke("island_focus",{focusable:Boolean(open)}))
-      .then(()=>{if(open&&editing)input.focus();})
+      .then(()=>{if(open&&editing)input.focus?.();})
       .catch(()=>{});
-    if(open)input.focus();
+    if(open)input.focus?.();
   }
   function isTaskTokenLimitBusy(){
     return Boolean(
@@ -4190,7 +4222,12 @@ function island(){
     publishActivity();
   }
   function openInput(){
-    if(activeConfirmId||live?.working||live?.planning||busy&&!live?.connected||recording)return;
+    if(activeConfirmId){
+      view?.wake?.();
+      edit(!editing,{forConfirm:true});
+      return;
+    }
+    if(live?.working||live?.planning||busy&&!live?.connected||recording)return;
     view?.wake?.();
     edit(true);
   }
@@ -4281,7 +4318,27 @@ function island(){
   }
   async function send(event){
     const text=input.value.trim(), p=prefs();
-    if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||busy&&!live?.connected||recording||activeConfirmId)return;
+    if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||recording)return;
+    if(activeConfirmId){
+      const cid=activeConfirmId;
+      try{
+        const res=await invoke("confirm_text_reply",{confirmId:cid,text});
+        if(res==="approved"||res==="declined"){
+          input.value="";
+        }else if(res==="unrecognized"&&activeConfirmId===cid){
+          input.value="";
+          input.setCustomValidity?.(confirmPromptPlaceholder());
+          input.reportValidity?.();
+        }
+      }catch(e){
+        if(activeConfirmId===cid){
+          input.setCustomValidity?.(String(e||"确认提交失败"));
+          input.reportValidity?.();
+        }
+      }
+      return;
+    }
+    if(busy&&!live?.connected)return;
     if(["scope","target","provider","ollamaModel","mode","confirmRisky"].some(k=>editing[k]!==p[k])
       || effectiveModel(editing)!==effectiveModel(p) || effectiveBaseUrl(editing)!==effectiveBaseUrl(p)){
       edit(false);

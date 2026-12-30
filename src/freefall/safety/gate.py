@@ -1579,6 +1579,7 @@ TERMINAL_EXEC_REASON = "terminal command execution: "
 _TERMINAL_BUNDLES = frozenset(
     {
         "com.apple.terminal",
+        "com.apple.spotlight",
         "com.googlecode.iterm2",
         "dev.warp.warp-stable",
         "dev.warp.warp",
@@ -1600,7 +1601,35 @@ _TERMINAL_AUMID_PREFIXES = (
     "canonicalgrouplimited.ubuntu",
     "thedebianproject.debiangnulinux",
     "kalilinux.",
+    "microsoft.windows.search",
+    "microsoft.windows.startmenuexperiencehost",
 )
+_LAUNCHER_APPS = frozenset(
+    {
+        "spotlight",
+        "聚焦",
+        "聚焦搜索",
+        "searchhost",
+        "startmenuexperiencehost",
+        "searchapp",
+        "searchui",
+    }
+)
+_EXPLORER_APPS = frozenset(
+    {
+        "explorer",
+        "file explorer",
+        "windows explorer",
+        "文件资源管理器",
+        "檔案總管",
+    }
+)
+_EXPLORER_ADDRESS_BAR_IDS = frozenset({"41477", "addressband", "address", "addressedit"})
+_EXPLORER_ADDRESS_BAR_RE = re.compile(
+    r"(?:^|[\s:：/\\(（])(?:address(?:\s*bar)?|地址(?:栏|欄)?)(?:$|[\s:：)）])",
+    re.I,
+)
+_LAUNCHER_DIALOG_TITLES = frozenset({"spotlight", "spotlight search", "聚焦", "聚焦搜索"})
 _TERMINAL_APPS = frozenset(
     {
         "terminal",
@@ -1735,7 +1764,38 @@ def _is_run_dialog(dialog: str) -> bool:
     d = dialog.strip().lower()
     if not d:
         return False
-    return d in _RUN_DIALOG_TITLES or any(phrase in d for phrase in _RUN_DIALOG_BODY_PHRASES)
+    return (
+        d in _RUN_DIALOG_TITLES
+        or d in _LAUNCHER_DIALOG_TITLES
+        or any(phrase in d for phrase in _RUN_DIALOG_BODY_PHRASES)
+    )
+
+
+def _is_terminal_or_launcher_app(bundle_raw: str | None, app_raw: str | None) -> bool:
+    bundle = (bundle_raw or "").strip().lower()
+    if bundle in _TERMINAL_BUNDLES or _is_terminal_aumid(bundle):
+        return True
+    bundle_token = _norm_app_token(bundle_raw)
+    if bundle_token in _TERMINAL_APPS or bundle_token in _LAUNCHER_APPS:
+        return True
+    app = _norm_app_token(app_raw)
+    return app in _TERMINAL_APPS or app in _LAUNCHER_APPS
+
+
+def _is_explorer_app(bundle_raw: str | None, app_raw: str | None) -> bool:
+    bundle = (bundle_raw or "").strip().lower()
+    if bundle in ("explorer.exe", "windows.explorer"):
+        return True
+    return _norm_app_token(bundle_raw) in _EXPLORER_APPS or _norm_app_token(app_raw) in _EXPLORER_APPS
+
+
+def _is_explorer_address_bar(el: dict) -> bool:
+    for key in ("identifier", "automation_id", "automationId"):
+        val = el.get(key)
+        if isinstance(val, str) and val.strip().lower() in _EXPLORER_ADDRESS_BAR_IDS:
+            return True
+    around = [n.replace("_", " ") for n in element_surroundings(el)]
+    return any(_EXPLORER_ADDRESS_BAR_RE.search(n) for n in around)
 
 
 def is_terminal_context(
@@ -1743,21 +1803,31 @@ def is_terminal_context(
     frontmost_app: str | None = None,
     targets: Sequence[dict] = (),
 ) -> bool:
-    """True when keyboard submission would execute a shell/command line."""
+    """True when keyboard submission would execute a shell/command line or OS command launcher."""
+    if _is_terminal_or_launcher_app(frontmost_bundle, frontmost_app):
+        return True
     bundle = (frontmost_bundle or "").strip().lower()
-    if bundle in _TERMINAL_BUNDLES or _is_terminal_aumid(bundle):
-        return True
     bundle_token = _norm_app_token(frontmost_bundle)
-    if bundle_token in _TERMINAL_APPS:
-        return True
     app = _norm_app_token(frontmost_app)
-    if app in _TERMINAL_APPS:
-        return True
     in_ide = bundle in CODE_EDITOR_APPS or bundle_token in _IDE_APP_NAMES or app in _IDE_APP_NAMES
+    in_explorer = _is_explorer_app(frontmost_bundle, frontmost_app)
     for el in targets:
         if not isinstance(el, dict):
             continue
+        el_bundle = el.get("bundle") or el.get("target_bundle")
+        el_app = el.get("app") or el.get("target_app") or el.get("application")
+        if _is_terminal_or_launcher_app(
+            el_bundle if isinstance(el_bundle, str) else None,
+            el_app if isinstance(el_app, str) else None,
+        ):
+            return True
         if _is_run_dialog(_target_dialog(el)):
+            return True
+        el_in_explorer = in_explorer or _is_explorer_app(
+            el_bundle if isinstance(el_bundle, str) else None,
+            el_app if isinstance(el_app, str) else None,
+        )
+        if el_in_explorer and _is_explorer_address_bar(el):
             return True
         role = str(el.get("role") or "")
         if role.lower() == "terminal":
@@ -1765,7 +1835,13 @@ def is_terminal_context(
         own_names = [n.replace("_", " ") for n in element_names(el)]
         if role in _TERMINAL_ELEMENT_ROLES and any(TERMINAL_LIKE.search(n) for n in own_names):
             return True
-        if in_ide:
+        el_bundle_norm = el_bundle.strip().lower() if isinstance(el_bundle, str) else ""
+        el_bundle_tok = _norm_app_token(el_bundle) if isinstance(el_bundle, str) else ""
+        el_app_tok = _norm_app_token(el_app) if isinstance(el_app, str) else ""
+        el_in_ide = in_ide or (
+            el_bundle_norm in CODE_EDITOR_APPS or el_bundle_tok in _IDE_APP_NAMES or el_app_tok in _IDE_APP_NAMES
+        )
+        if el_in_ide:
             is_editor_buffer = any(CODE_EDITOR_AREA.search(n) or _CJK_EDITOR_BUFFER.search(n) for n in own_names)
             around = [n.replace("_", " ") for n in element_surroundings(el)]
             if any(TERMINAL_LIKE.search(n) for n in around):

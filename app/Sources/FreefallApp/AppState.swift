@@ -1341,14 +1341,38 @@ final class AppState: ObservableObject {
         connect()
     }
     @Published private(set) var pendingDecision: BuddyModel.Confirm? {
-        didSet { flushPendingTaskTokenLimitApply() }
+        didSet {
+            if oldValue?.id != pendingDecision?.id || oldValue?.start != pendingDecision?.start {
+                confirmDraft = ""
+                confirmInputHint = nil
+            }
+            flushPendingTaskTokenLimitApply()
+        }
     }
+    @Published var confirmDraft = ""
+    @Published var confirmInputHint: String? = nil
     private var confirmObservation: AnyCancellable?
 
     func decline(_ displayed: BuddyModel.Confirm) {
         guard let current = overlay.model.confirm, current.id == displayed.id,
               current.start == displayed.start else { return }
         overlay.model.answerConfirm(false)
+    }
+
+    @discardableResult
+    func submitConfirmReply(_ text: String) -> BuddyModel.ConfirmTextOutcome {
+        let outcome = overlay.model.answerConfirmText(text)
+        switch outcome {
+        case .approved, .declined:
+            confirmDraft = ""
+            confirmInputHint = nil
+        case .unrecognized:
+            confirmDraft = ""
+            confirmInputHint = tr("请输入「同意」确认，或「取消」拒绝", "Type \"yes\" to approve or \"cancel\" to decline")
+        case .settling:
+            break
+        }
+        return outcome
     }
 
     var canStop: Bool {
@@ -1362,7 +1386,10 @@ final class AppState: ObservableObject {
 
     // A task label alone never authorizes an action.
     var decisionHint: String {
-        tr("等你回答", "Waiting for your answer")
+        if pendingDecision?.voice == true {
+            return tr("请说「同意」或点键盘输入回复", "Say \"yes\" or type a reply")
+        }
+        return tr("请输入「同意」确认，或「取消」拒绝", "Type \"yes\" to approve or \"cancel\" to decline")
     }
 
     func useReplyAsDraft() {

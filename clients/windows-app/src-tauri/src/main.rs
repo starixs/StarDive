@@ -1260,6 +1260,28 @@ fn confirm_reply(app: AppHandle, window: WebviewWindow, confirm_id: String, appr
 }
 
 #[tauri::command]
+fn confirm_text_reply(
+    app: AppHandle,
+    window: WebviewWindow,
+    confirm_id: String,
+    text: String,
+) -> Result<String, String> {
+    // Dialogue Consent (macOS parity): typed confirmation text is validated in Rust against
+    // the active pending confirmation card and post-visibility settle window (no raw bool approve).
+    let trimmed = text.trim();
+    if window.label() != "island"
+        || confirm_id.is_empty()
+        || confirm_id.len() > 128
+        || trimmed.is_empty()
+        || trimmed.chars().count() > 200
+    {
+        return Err("拒绝请求".into());
+    }
+    app.state::<session_host::SessionHost>()
+        .reply_confirm_text(confirm_id, trimmed.to_owned())
+}
+
+#[tauri::command]
 fn ui_action(
     app: AppHandle,
     window: WebviewWindow,
@@ -2375,6 +2397,7 @@ fn main() {
             journal_enabled,
             panel,
             confirm_reply,
+            confirm_text_reply,
             ui_action,
             answer_insert,
             island_resize,

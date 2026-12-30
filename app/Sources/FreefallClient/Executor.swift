@@ -1291,6 +1291,7 @@ public final class Executor {
         // Direct pixel receipts stay scoped to the process. Only
         // planned input needs the additional dispatch diagnostics.
         var observed = ["pid": String(pid)]
+        observed.merge(backgroundTargetMetadata(for: pid), uniquingKeysWith: { a, _ in a })
         if !directPixels && reviewedProcess == nil { observed["front"] = frontmostPID() == pid ? "1" : "0" }
         let sentBefore = postedCount
         var t = clock.now()
@@ -1439,9 +1440,24 @@ public final class Executor {
         let t = clock.now()
         let result = press()
         if result == .actionUnsupported { return nil }
+        var obs = ["pid": String(target.pid)]
+        obs.merge(backgroundTargetMetadata(for: target.pid), uniquingKeysWith: { a, _ in a })
         return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
-                           via: "ax-press", postedAt: t, observed: ["pid": String(target.pid)],
+                           via: "ax-press", postedAt: t, observed: obs,
                            planned: planned, cursor: point)
+    }
+
+    /// Structural app identity of a background target process (bundle ID + display name, never field contents).
+    private func backgroundTargetMetadata(for pid: pid_t) -> [String: String] {
+        guard let running = NSRunningApplication(processIdentifier: pid) else { return [:] }
+        var meta: [String: String] = [:]
+        if let bundle = running.bundleIdentifier, !bundle.isEmpty {
+            meta["target_bundle"] = bundle
+        }
+        if let name = running.localizedName, !name.isEmpty {
+            meta["target_app"] = name
+        }
+        return meta
     }
 
     /// Passive leaf content inside a button/link/menu item whose hit may safely

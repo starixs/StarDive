@@ -504,9 +504,31 @@ class WireGate(SafetyGate):
         state = getattr(self.s, "state", None)
         if not isinstance(state, dict):
             state = {}
+        all_targets = list(targets) if targets else []
+        mode = getattr(self.s, "mode", None)
+        mode_val = getattr(mode, "value", mode)
+        if mode_val == "background":
+            bg = state.get("background_target")
+            if not isinstance(bg, dict):
+                bg = getattr(self.s, "background_target", None)
+            if isinstance(bg, dict) and any(bg.get(k) for k in ("bundle", "app", "role", "title", "context", "dialog")):
+                bg_bundle = bg.get("bundle")
+                bg_app = bg.get("app")
+                bg_targets = list(all_targets)
+                if any(bg.get(k) for k in ("role", "title", "label", "context", "dialog", "identifier")):
+                    bg_el = dict(bg)
+                    if not element_dialog(bg_el):
+                        ctx = bg_el.get("context")
+                        if isinstance(ctx, str) and ctx.strip():
+                            bg_el["dialog"] = ctx.strip()
+                    bg_targets.append(bg_el)
+                return is_terminal_context(
+                    frontmost_bundle=bg_bundle if isinstance(bg_bundle, str) else None,
+                    frontmost_app=bg_app if isinstance(bg_app, str) else None,
+                    targets=bg_targets,
+                )
         front_bundle = state.get("frontmost_bundle")
         front_app = state.get("frontmost_app")
-        all_targets = list(targets) if targets else []
         ax_focus = state.get("ax_focus")
         if isinstance(ax_focus, dict):
             focus_el = dict(ax_focus)
@@ -545,7 +567,12 @@ class WireGate(SafetyGate):
         combined = f"{self.typed_line}{typed_part}"
         lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
         raw_preview = " ; ".join(lines) if lines else ""
-        preview = redact(raw_preview).replace("\r", " ").replace("\n", " ").strip()[:120]
+        cleaned = redact(raw_preview).replace("\r", " ").replace("\n", " ").strip()
+        if len(cleaned) > 240:
+            omitted = len(cleaned) - 200
+            preview = f"{cleaned[:120]} …（已省略中间 {omitted} 字）… {cleaned[-80:]}"
+        else:
+            preview = cleaned
         return Verdict("confirm", f"{TERMINAL_EXEC_REASON}{preview or '<Enter>'}")
 
     def _local_policy_exempts_confirm(self, cmd, verdict, held=()) -> bool:
@@ -1511,6 +1538,25 @@ class WireSink(Executor):
                 self._type_retry = (frame.seq, typed_table)
             return ExecResult(cmd, error=error, posted_client_t=client_t)
         observed = reply.get("observed")
+        if s.mode == "background" and isinstance(observed, dict):
+            bg_bundle = observed.get("target_bundle") or observed.get("opened_bundle")
+            bg_app = observed.get("target_app") or observed.get("opened_app")
+            bg_role = observed.get("role")
+            bg_title = observed.get("title")
+            bg_context = observed.get("context") or observed.get("dialog")
+            if any(isinstance(v, str) and v.strip() for v in (bg_bundle, bg_app, bg_role, bg_title, bg_context)):
+                bg_info: dict[str, str] = {}
+                if isinstance(bg_bundle, str) and bg_bundle.strip():
+                    bg_info["bundle"] = bg_bundle.strip()[:256]
+                if isinstance(bg_app, str) and bg_app.strip():
+                    bg_info["app"] = bg_app.strip()[:256]
+                if isinstance(bg_role, str) and bg_role.strip():
+                    bg_info["role"] = bg_role.strip()[:128]
+                if isinstance(bg_title, str) and bg_title.strip():
+                    bg_info["title"] = bg_title.strip()[:256]
+                if isinstance(bg_context, str) and bg_context.strip():
+                    bg_info["context"] = bg_context.strip()[:256]
+                s.background_target = bg_info
         if native_open:
             if not (
                 isinstance(observed, dict)
