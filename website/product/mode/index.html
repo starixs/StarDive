@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>StarDive 工作模式示意 — 一句语音，四种工作模式</title>
+  <link rel="icon" type="image/png" href="../../assets/img/stardive-mark.png" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: linear-gradient(125deg, #ffffff 0%, #f4f6fc 100%);
+      font-family: "SF Pro Display", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    }
+    body {
+      display: grid;
+      place-items: center;
+      padding: 52px 12px 14px;
+    }
+    #returnBtn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      position: fixed;
+      top: max(12px, env(safe-area-inset-top));
+      left: max(16px, 3vw, env(safe-area-inset-left));
+      z-index: 60;
+      color: #334155;
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 600;
+      min-height: 38px;
+      padding: 8px 16px 8px 12px;
+      border: 1px solid rgba(98, 103, 145, 0.2);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.92);
+      box-shadow: 0 3px 12px rgba(15, 23, 42, 0.06);
+      transition: background 0.15s ease;
+    }
+    #returnBtn:hover { background: #edf2ff; }
+    #returnBtn svg { width: 16px; height: 16px; }
+    main {
+      position: relative;
+      width: min(100vw, calc(177.77778vh - 110px), 1520px);
+      aspect-ratio: 16 / 9;
+      line-height: 0;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    @supports (height: 1dvh) {
+      main { width: min(100vw, calc(177.77778dvh - 110px), 1520px); }
+    }
+    .bezel {
+      pointer-events: none;
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .panel {
+      background: #080a0d;
+      position: absolute;
+      left: 10%;
+      top: 6.6666667%;
+      width: 80%;
+      height: 80%;
+      isolation: isolate;
+      overflow: hidden;
+      border-radius: 0.85% / 1.5%;
+      container-type: inline-size;
+    }
+    .panel video,
+    .panel .poster {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+      cursor: pointer;
+    }
+    .panel canvas {
+      position: absolute;
+      top: -8.333333%;
+      left: -12.5%;
+      width: 125%;
+      height: 125%;
+      pointer-events: none;
+    }
+    .panel button {
+      position: absolute;
+      appearance: none;
+      cursor: pointer;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      touch-action: manipulation;
+    }
+    .mode-hit {
+      width: 16.15%;
+      height: 11.67%;
+      top: 2.87%;
+      background: transparent;
+      border-radius: 12% / 30%;
+      z-index: 4;
+    }
+    .mode-hit:focus-visible,
+    .volume:focus-visible {
+      outline: 3px solid #48ccea;
+      outline-offset: -3px;
+    }
+    .volume,
+    .badge {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #ffffff;
+      background: rgba(13, 21, 39, 0.9);
+      border-radius: 50%;
+      aspect-ratio: 1;
+      transition: opacity 0.16s ease, background 0.16s ease;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.34), 0 2px 8px rgba(0, 0, 0, 0.25);
+      z-index: 5;
+    }
+    .volume {
+      right: 1.6%;
+      bottom: 2.8%;
+      width: clamp(28px, 4.65%, 56px);
+    }
+    .volume:hover { background: #1657c8; }
+    .volume svg,
+    .badge svg {
+      width: 52%;
+      height: 52%;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      fill: none;
+    }
+    .badge {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      width: 10%;
+      pointer-events: none;
+      opacity: 0;
+    }
+    .badge svg { fill: #ffffff; }
+    .paused .badge { opacity: 1; }
+    .volume span { display: none; }
+    .silent .sound { display: block; }
+    .silent .silentOff { display: none; }
+    main:not(.silent) .sound { display: block; }
+    main:not(.silent) .silentOff { display: none; }
+    .silent .volume {
+      background: #1262e6;
+      aspect-ratio: auto;
+      bottom: 5%;
+      right: 2.45%;
+      height: 10.5%;
+      border-radius: 999px;
+      width: 16%;
+      min-width: 82px;
+      gap: 6%;
+      font-size: clamp(11px, 2.55cqw, 24px);
+      font-weight: 600;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35), 0 4px 12px rgba(0, 29, 93, 0.25);
+    }
+    .silent .volume:hover { background: #0854d7; }
+    .silent .volume svg { width: 20%; height: 60%; }
+    .silent .volume span { display: inline-block; white-space: nowrap; }
+    .mode-footer-hint {
+      position: fixed;
+      bottom: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      font-size: 12.5px;
+      color: #64748b;
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+  <a id="returnBtn" href="../">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m11 5-7 7 7 7M4 12h16"/></svg>
+    <span id="returnLabel">返回产品介绍</span>
+  </a>
+
+  <main id="stage" class="silent">
+    <img class="bezel" src="../../assets/media/mode/bezel.webp" alt="" width="1920" height="1080" draggable="false" />
+    <div class="panel">
+      <video id="audioClock" playsinline webkit-playsinline muted loop autoplay disablepictureinpicture preload="auto" role="button" tabindex="0" aria-label="播放或暂停 StarDive 工作模式演示" src="../../assets/media/mode/speech.m4a"></video>
+      <img id="posterImg" class="poster" src="../../assets/media/mode/poster.webp" alt="StarDive 一句语音，四种工作模式演示" />
+      <canvas id="frameCanvas" width="960" height="540" hidden></canvas>
+      <span class="badge" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M7 4L20 12L7 20Z"/></svg></span>
+      <button class="mode-hit" type="button" aria-label="播放指示模式" data-time="3.1" style="left:23.7%"></button>
+      <button class="mode-hit" type="button" aria-label="播放预演模式" data-time="6.1" style="left:41.46%"></button>
+      <button class="mode-hit" type="button" aria-label="播放后台模式" data-time="9.8" style="left:59.22%"></button>
+      <button class="mode-hit" type="button" aria-label="播放前台模式" data-time="13.5" style="left:76.98%"></button>
+      <button id="volBtn" class="volume" type="button" aria-label="听语音">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 4 5 9H2v6h3l6 5z"/><path class="sound" d="M15 8q4 4 0 8M18 5q7 7 0 14"/></svg>
+        <span id="volLabel">听语音</span>
+      </button>
+    </div>
+  </main>
+
+  <div id="hintText" class="mode-footer-hint">点击顶栏「指示 / 预演 / 后台 / 前台」可随时切换模式，点击画面可暂停</div>
+
+  <script>
+    (function () {
+      "use strict";
+      const params = new URLSearchParams(window.location.search);
+      const forcedDomain = params.get("domain");
+      const ret = document.getElementById("returnBtn");
+      if (forcedDomain && ret) {
+        ret.href = `../?domain=${encodeURIComponent(forcedDomain)}`;
+      }
+
+      const isEn = (function () {
+        const q = (params.get("lang") || "").toLowerCase();
+        if (q === "en") return true;
+        if (q === "zh" || q === "zh-cn") return false;
+        try {
+          const saved = localStorage.getItem("stardive_lang");
+          if (saved === "en") return true;
+          if (saved === "zh") return false;
+        } catch (_) {}
+        const host = (window.location.hostname || "").toLowerCase();
+        if (forcedDomain === "cc") return false;
+        if (forcedDomain === "ai") return true;
+        return !(host === "stardive.cc" || host.endsWith(".stardive.cc"));
+      })();
+
+      if (isEn) {
+        document.documentElement.lang = "en";
+        document.title = "StarDive Work Modes — One Voice Command, Four Execution Modes";
+        document.getElementById("returnLabel").textContent = "Back to Product Tour";
+        document.getElementById("volLabel").textContent = "Play Voice";
+        document.getElementById("hintText").textContent = "Click Point / Preview / Background / Foreground in the bar to jump · Click screen to pause";
+      }
+
+      const v = document.getElementById("audioClock");
+      const stage = document.getElementById("stage");
+      const poster = document.getElementById("posterImg");
+      const canvas = document.getElementById("frameCanvas");
+      const ctx = canvas.getContext("2d", { alpha: false });
+      const volBtn = document.getElementById("volBtn");
+      const tabs = Array.from(document.querySelectorAll(".mode-hit"));
+
+      const hashMap = { "#1": 3.1, "#2": 6.1, "#3": 9.8, "#4": 13.5 };
+      let pending = hashMap[window.location.hash] ?? null;
+      let changes = [];
+      let offsets = [0];
+      let sheets = [];
+      let ready = false;
+      let shown = -1;
+      let raf = 0;
+
+      function syncUI() {
+        stage.classList.toggle("silent", v.muted);
+        stage.classList.toggle("paused", v.paused);
+        volBtn.setAttribute("aria-pressed", String(!v.muted));
+      }
+
+      function paint() {
+        if (!ready || !changes.length) return;
+        const t = pending !== null ? pending : (v.currentTime || 0);
+        const target = Math.min(changes.length - 1, Math.max(0, Math.floor(t * 15)));
+        if (shown === target) return;
+        for (let n = target < shown ? 0 : shown + 1; n <= target; n++) {
+          let offset = offsets[n];
+          const edits = changes[n];
+          for (let i = 0; i < edits.length; i++) {
+            const tile = edits[i];
+            const sheet = sheets[offset >> 12];
+            if (sheet) {
+              ctx.drawImage(sheet, (offset % 64) * 36 + 2, ((offset >> 6) % 64) * 36 + 2, 32, 32, (tile % 30) * 32, Math.floor(tile / 30) * 32, 32, 32);
+            }
+            offset++;
+          }
+        }
+        shown = target;
+        canvas.hidden = false;
+        poster.hidden = true;
+      }
+
+      function tick() {
+        cancelAnimationFrame(raf);
+        paint();
+        if (!v.paused && !v.ended) {
+          raf = requestAnimationFrame(tick);
+        }
+      }
+
+      function playMedia() {
+        const p = v.play();
+        if (p && p.catch) p.catch(syncUI);
+      }
+
+      function jump(timeSec) {
+        if (v.readyState > 0) {
+          pending = null;
+          v.currentTime = timeSec;
+        } else {
+          pending = timeSec;
+        }
+        playMedia();
+        tick();
+      }
+
+      function togglePlay() {
+        if (v.paused) playMedia();
+        else v.pause();
+      }
+
+      v.addEventListener("loadedmetadata", () => {
+        if (pending !== null) {
+          v.currentTime = pending;
+          pending = null;
+        }
+        tick();
+      });
+
+      tabs.forEach((btn) => {
+        btn.addEventListener("click", () => jump(Number(btn.dataset.time)));
+      });
+
+      volBtn.addEventListener("click", () => {
+        v.muted = !v.muted;
+        if (!v.muted) jump(0);
+        syncUI();
+      });
+
+      poster.addEventListener("click", togglePlay);
+      v.addEventListener("click", togglePlay);
+      v.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          if (!e.repeat) togglePlay();
+        }
+      });
+      ["play", "pause", "volumechange", "seeked", "timeupdate", "loadeddata"].forEach((ev) => {
+        v.addEventListener(ev, () => {
+          syncUI();
+          tick();
+        });
+      });
+
+      fetch("../../assets/media/mode/changes.json")
+        .then((r) => r.json())
+        .then((payload) => {
+          changes = payload.changes || [];
+          offsets = [0];
+          for (const edits of changes) offsets.push(offsets[offsets.length - 1] + edits.length);
+          const count = payload.sheetCount || 3;
+          const imgs = [];
+          for (let i = 0; i < count; i++) {
+            const im = new Image();
+            im.src = `../../assets/media/mode/sheet-${i}.webp`;
+            imgs.push(im);
+          }
+          sheets = imgs;
+          return Promise.all(imgs.map((im) => im.decode()));
+        })
+        .then(() => {
+          ready = true;
+          tick();
+        })
+        .catch(() => {
+          poster.hidden = false;
+        });
+
+      v.muted = true;
+      syncUI();
+      playMedia();
+    })();
+  </script>
+</body>
+</html>

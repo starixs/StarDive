@@ -341,6 +341,8 @@ def classify_error_category(code: str, message: str = "") -> str:
         ):
             return "network"
     return "task"
+
+
 _CALL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
     "observe": frozenset(),
     "tasks": frozenset(),
@@ -2101,11 +2103,28 @@ class Session:
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
                 scope = "escape" if d.get("scope") == "escape" else "input"
+                active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                if (
+                    scope == "input"
+                    and active_live is not None
+                    and getattr(active_live, "_in_readonly_slow_brain", False)
+                ):
+                    # Read-only slow-brain only streams text to the answer card (no desktop input in flight).
+                    # Do not abort generation on incidental mouse movement/scrolling; keep Gate 1 epoch aligned
+                    # and mark takeover so post-stream auto-insert respects user control.
+                    if hasattr(active_live, "_interrupt_seq"):
+                        active_live._interrupt_seq = int(getattr(active_live, "_interrupt_seq", 0)) + 1
+                    if hasattr(active_live, "_slow_brain_saw_input_takeover"):
+                        active_live._slow_brain_saw_input_takeover = True
+                    self._stardive_text_epoch = max(
+                        self._stardive_text_epoch, int(getattr(active_live, "_interrupt_seq", 0))
+                    )
+                    _log.debug("input_nack_preserved_readonly_slow_brain session_id=%s", self.id)
+                    return
                 if isinstance(self.live, SeedRealtimeAgent):
                     await self.live.takeover(scope)
                 else:
                     # Session.stop owns cancellation and releasing the acting turn.
-                    active_live = self.live or getattr(self, "_qwen_text_agent", None)
                     record = getattr(active_live, "record_takeover", None)
                     if record:
                         record(scope)
@@ -2777,7 +2796,20 @@ class Session:
             if purge and not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
-            self.voice_session_id = "s_" + uuid.uuid4().hex
+            # Only rotate voice_session_id when previously stored entries were removed or
+            # modified; appending a newly completed task to Recent tasks must keep the
+            # active voice session resumable across 5s standby reconnects.
+            prev_prefs, _, prev_tasks = self.memory.partition("Recent tasks (newest first):")
+            new_prefs, _, new_tasks = updated.partition("Recent tasks (newest first):")
+            prev_task_items = [t.strip() for t in prev_tasks.split("|") if t.strip()]
+            new_task_items = [t.strip() for t in new_tasks.split("|") if t.strip()]
+            additive_recent_only = (
+                prev_prefs.strip() == new_prefs.strip()
+                and bool(new_task_items)
+                and (not prev_task_items or all(item in new_task_items for item in prev_task_items[:-1]))
+            )
+            if not additive_recent_only:
+                self.voice_session_id = "s_" + uuid.uuid4().hex
         self.memory = updated if memory_enabled else ""
         self._client_memory_enabled = memory_enabled
         has_pending_agent_purge = any(
@@ -2936,7 +2968,10 @@ class Session:
         await self.wait_finishing_job()
         self.idle()
         self.validate_mode(self.mode)
-        scope = (spec, self.mode, self.voice_session_id, self.memory)
+        # Key text-agent reuse on memory_on (not the full self.memory string) so additive
+        # "Recent tasks" updates refresh context in place instead of rebuilding the agent;
+        # disabling/clearing memory or editing preferences still rotates voice_session_id.
+        scope = (spec, self.mode, self.voice_session_id, self.memory_on)
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             await self._close_qwen_text_agent()
         if self._qwen_text_agent is None and self._live_writes:
@@ -2945,7 +2980,7 @@ class Session:
             raise ValueError("session closed")
         self.idle()
         self.validate_mode(self.mode)
-        scope = (spec, self.mode, self.voice_session_id, self.memory)
+        scope = (spec, self.mode, self.voice_session_id, self.memory_on)
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             raise ValueError("session changed while starting task")
         if self._qwen_text_agent is None:
@@ -3781,7 +3816,9 @@ class Session:
                 )
                 reason = self.INSTANT_ERRORS.get(why.split(":")[0], reason)
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300], task_id=t.id)
+                await self.emit(
+                    "error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300], task_id=t.id
+                )
             else:
                 status = "done"
         except AgentActing as exc:

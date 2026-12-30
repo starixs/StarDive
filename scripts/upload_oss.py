@@ -52,6 +52,9 @@ CONTENT_TYPES = {
 
 
 def _load_signer():
+    src_dir = str(ROOT / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
     spec = importlib.util.spec_from_file_location("sign_update_manifest", ROOT / "scripts" / "sign_update_manifest.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
