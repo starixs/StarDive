@@ -340,6 +340,122 @@ def test_typed_command_exceptions_and_official_boundary(monkeypatch):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize(
+    "during_close",
+    ["continue", "stop", "stop-alone", "stop-before-wait", "stop-after-timeout", "pause", "scope", "close", "retire"],
+)
+def test_typed_successor_waits_for_only_the_completed_turn(monkeypatch, during_close):
+    async def _run():
+        s, ws = _make_session(monkeypatch)
+        s.cfg.provider = RAIXIS_SEED
+        provider = "raixis-realtime:qwen3.8-omni-flash-realtime"
+        running, finish = asyncio.Event(), asyncio.Event()
+        closing, release, aborted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        turns = []
+
+        class Socket:
+            def __init__(self):
+                self.transport = self
+
+            def abort(self):
+                aborted.set()
+
+            async def close(self):
+                closing.set()
+                await release.wait()
+
+        from freefall.live.qwen_duplex import QwenDuplex
+
+        async def stream(duplex, kwargs, authority):
+            agent = duplex.agent
+            text = kwargs["user_text"] or agent.context.latest_turn_text()
+            turns.append(text)
+            if len(turns) == 1:
+                running.set()
+                await finish.wait()
+                agent.adapter._ws = Socket()
+            reply = "done 已核对\n"
+            agent.adapter.last_telemetry = TurnTelemetry(
+                model=agent.adapter.model, arch=agent.adapter.arch, audio_mode="text", ttft_ms=8.0, raw_text=reply
+            )
+            yield reply
+
+        monkeypatch.setattr(QwenDuplex, "stream", stream)
+
+        async def submit(text):
+            await _send(s, "input.text.append", text=text, live_provider=provider)
+            return s.job
+
+        try:
+            async with asyncio.timeout(3):
+                first = await submit("first")
+                await running.wait()
+                with pytest.raises(ValueError, match="busy"):
+                    await submit("too early")
+                finish.set()
+                await closing.wait()
+                labels = [m["data"]["label"] for m in ws.messages if m.get("type") == "computer.label.updated"]
+                assert labels[-1] == "Listening"
+                assert any(m.get("type") == "say" and "已核对" in m["data"]["text"] for m in ws.messages)
+                if during_close == "stop-alone":
+                    await s.stop()
+                    assert first.cancelled() and first.cancelling() == 1 and aborted.is_set()
+                    fresh = await submit("fresh")
+                    await fresh
+                    assert turns == ["first", "fresh"]
+                    return
+                second = await submit("second")
+                assert second is not first
+                with pytest.raises(ValueError, match="busy"):
+                    await submit("third")
+                if during_close == "stop-after-timeout":
+                    monkeypatch.setattr("freefall.server.session.FINISHING_JOB_WAIT_S", 0)
+                    await second
+                    assert any(m["type"] == "error" for m in ws.messages)
+                elif during_close != "stop-before-wait":
+                    await asyncio.sleep(0)
+                    assert not first.done() and not second.done() and turns == ["first"]
+                if during_close.startswith("stop"):
+                    if during_close == "stop":
+                        await _send(s, "computer.input.nack", scope="input")
+                    else:
+                        await s.stop()
+                    if during_close != "stop-after-timeout":
+                        assert second.cancelled()
+                    # A new instruction must work before the old socket's peer responds.
+                    fresh = await submit("fresh")
+                    await fresh
+                    assert first.done() and aborted.is_set()
+                    assert turns == ["first", "fresh"]
+                    return
+                elif during_close == "pause":
+                    await _send(s, "client.state", frames_held="paused")
+                    await _send(s, "client.state")
+                elif during_close == "scope":
+                    # The selected screen changed while the previous socket was closing.
+                    s.display = 2
+                    s.displays = {2: {"origin": [-1280, 0], "width_pt": 1280, "height_pt": 800}}
+                elif during_close == "close":
+                    await s.close()
+                elif during_close == "retire":
+                    # Switching to live input retires the text agent before starting the new connection.
+                    await s._close_qwen_text_agent()
+                    assert first.done() and aborted.is_set()
+                release.set()
+                results = await asyncio.gather(first, second, return_exceptions=True)
+                assert all(r is None or isinstance(r, asyncio.CancelledError) for r in results)
+                assert turns == (["first", "second"] if during_close == "continue" else ["first"])
+                if during_close == "scope":
+                    assert any(m["type"] == "error" for m in ws.messages)
+        finally:
+            finish.set()
+            release.set()
+            if not s._closed:
+                await s.close()
+
+    asyncio.run(_run())
+
+
 def test_submit_text_advances_interrupt_seq_and_clears_stale_barge_in(monkeypatch):
     async def _run():
         s, ws = _make_session(monkeypatch)

@@ -1408,6 +1408,7 @@ class QwenDirectLiveAgent:
         self._ink_line = 0
         self.job: asyncio.Task[None] | None = None
         self.turn: asyncio.Task[None] | None = None
+        self._text_disconnect: asyncio.Event | None = None
         self.stats: dict[str, Any] = {
             "turns": 0,
             "steps": 0,
@@ -3081,6 +3082,10 @@ class QwenDirectLiveAgent:
         self._cancel_event.set()
         tasks = self._clear_audio_input(speech_reason="cancelled", cancel_tx=True, keep_text_turns=False)
         task = self._active_turn
+        # A queued text turn owns session.job, but stop must also retire its
+        # predecessor's detached socket before accepting fresh input.
+        if task is None and self._text_disconnect is not None and not (self.s.stopping and self.turn is self.s.job):
+            task = self.turn
         if task is not None and not task.done() and task is not asyncio.current_task():
             tasks.append(task)
             task.cancel()
@@ -3505,6 +3510,24 @@ class QwenDirectLiveAgent:
         except TimeoutError:
             return not (self._cancel_event.is_set() or self._closed or self._memory_revoked)
 
+    def text_handoff(self, owner: asyncio.Task | None) -> Callable[[], bool] | None:
+        """Only hand off after the previous turn has retired its socket."""
+        closing = self._text_disconnect
+        if closing is None:
+            return None
+        if owner is None or owner is not self.turn:
+            raise ValueError("busy, stop the active task first")
+        epoch, authority = self._interrupt_seq, self._capture_authority()
+
+        def ready() -> bool:
+            if not closing.is_set() or epoch != self._interrupt_seq or self._memory_revoked:
+                return False
+            if self._turn_block_reason(authority):
+                raise ValueError("session changed while starting task")
+            return True
+
+        return ready
+
     async def run_text_once(
         self,
         text: str,
@@ -3567,6 +3590,9 @@ class QwenDirectLiveAgent:
                 text_input=True,
                 skip_fast_lane=True,
             )
+            # Only a completed text turn can hand off while its socket drains.
+            if self.turn is asyncio.current_task() and getattr(self.s, "job", None) is self.turn:
+                self._text_disconnect = asyncio.Event()
         finally:
             self._busy = False
             self._active_turn = None
@@ -3576,8 +3602,14 @@ class QwenDirectLiveAgent:
                 and not self._memory_revoked
                 and not self._closed
             ):
-                await self.adapter.disconnect_idle()
+                try:
+                    await self.adapter.disconnect_idle()
+                    if self._text_disconnect is not None:
+                        self._text_disconnect.set()
+                finally:
+                    self._text_disconnect = None
             else:
+                self._text_disconnect = None
                 await self.adapter.close()
 
     async def _ask_confirmation(self, summary: str, *, text_input: bool) -> None:

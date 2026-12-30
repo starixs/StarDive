@@ -2638,18 +2638,34 @@ class Session:
         if not cleaned:
             raise ValueError("empty task")
         await self.wait_finishing_job()
-        self.idle()
-        self.validate_mode(self.mode)
-        scope = (spec, self.mode, self.voice_session_id, self.memory)
+        agent = self._qwen_text_agent
+        ready = agent.text_handoff(self.job) if isinstance(agent, QwenDirectLiveAgent) else None
+        prior = self.job if ready is not None else None
+
+        def checked_scope(owner):
+            scope = (spec, self.mode, self.voice_session_id, self.memory)
+            if ready is None:
+                self.idle()
+            elif (
+                self.job is not owner
+                or self.current is not None
+                or self.live is not None
+                or self.turn_busy(excluding=owner)
+                or self._qwen_text_agent is not agent
+                or self._qwen_text_scope != scope
+            ):
+                raise ValueError("busy, stop the active task first")
+            self.validate_mode(self.mode)
+            return scope
+
+        scope = checked_scope(prior)
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             await self._close_qwen_text_agent()
         if self._qwen_text_agent is None and self._live_writes:
             await self._drain_retiring_writes()
         if self._closed:
             raise ValueError("session closed")
-        self.idle()
-        self.validate_mode(self.mode)
-        scope = (spec, self.mode, self.voice_session_id, self.memory)
+        scope = checked_scope(prior)
         if self._qwen_text_agent is not None and self._qwen_text_scope != scope:
             raise ValueError("session changed while starting task")
         if self._qwen_text_agent is None:
@@ -2664,7 +2680,18 @@ class Session:
         agent = self._qwen_text_agent
 
         async def _run():
+            # Waiting in the reader would delay handling stop and scope changes.
             try:
+                if ready is not None:
+                    done, _ = await asyncio.wait({prior}, timeout=FINISHING_JOB_WAIT_S)
+                    if self._closed or self.job is not asyncio.current_task():
+                        return
+                    if not done:
+                        raise ValueError("busy, stop the active task first")
+                    if not ready():
+                        return
+                    if checked_scope(self.job) != scope:
+                        raise ValueError("session changed while starting task")
                 await agent.run_text_once(cleaned, pointer=pointer)
             except asyncio.CancelledError:
                 raise
