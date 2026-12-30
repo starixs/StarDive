@@ -84,8 +84,24 @@ final class IslandSession: ObservableObject {
     @Published private(set) var completion = ""
     private(set) var completionSignal: IslandSignal = .idle
     @Published private(set) var heldToTalk = false
+    @Published private(set) var hasCustomPosition = false
+    @Published private(set) var isPanelDragging = false
+    var dragBegin: (() -> Void)?
+    var dragMove: ((CGPoint) -> Void)?
+    var dragEnd: (() -> Void)?
+    var resetPosition: (() -> Void)?
     var overIsland: (CGPoint) -> Bool = { _ in false }
     var pointer: () -> CGPoint = { Displays.pointer }
+
+    func setPanelDragging(_ active: Bool) {
+        guard isPanelDragging != active else { return }
+        isPanelDragging = active
+        armTimeout()
+    }
+
+    func updateCustomPosition(_ custom: Bool) {
+        if hasCustomPosition != custom { hasCustomPosition = custom }
+    }
 
     private var observations = Set<AnyCancellable>()
     private var timeoutSuppressed = false
@@ -119,18 +135,56 @@ final class IslandSession: ObservableObject {
     private var dismissedCorner: Corner?
     private var lastCornerSize: CGSize = .zero
 
+    // A temporary card continues to tick in its store while a question covers it.
+    // A patch keeps the instance. An upsert, even with the same wire ID, replaces it.
+    private var covered: (instance: UUID, revision: UInt64, owner: UInt64)?
+    private var closedQuestion: UInt64?
+
+    var cornerSurface: SurfaceStore.Entry? {
+        guard let surface = state.surfaceStore.ephemeralSurface,
+              surface.instanceID != covered?.instance,
+              !state.showingAnswerQuestion || state.answerRevision == closedQuestion else { return nil }
+        return surface
+    }
+
+    private var cornerReply: String? {
+        if state.answerRevision == closedQuestion { return nil }
+        // Stop or a different task can retire a question before its text is cleared.
+        if state.answerRevision == covered?.revision && !state.showingAnswerQuestion { return nil }
+        return state.answer
+    }
+
+    func canChooseQuestion(_ revision: UInt64) -> Bool {
+        corner?.phase == .reply && corner?.revision == revision && state.answerRevision == revision
+            && state.pendingDecision == nil && state.showingAnswerQuestion
+            && cornerSurface == nil && !state.questionOptions.isEmpty
+    }
+
     var pillPhase: IslandPhase {
         switch phase {
-        case .approval, .reply, .problem:
+        case .approval:
+            if editing { return .typing }
+            return state.live || state.usesUnifiedIsland ? .listening : .ready
+        case .reply, .problem:
             return state.live || state.usesUnifiedIsland ? .listening : .ready
         default: return phase
         }
     }
 
     func closeCorner() {
-        guard let corner, corner.phase != .approval else { return }
+        guard let corner, corner.phase != .approval, state.pendingDecision == nil else { return }
+        if corner.phase == .reply, covered?.revision == corner.revision,
+           corner.revision != state.answerRevision { return }
         self.corner = nil
-        if corner.phase == .reply { state.surfaceStore.dismissEphemeral() }
+        let closingQuestion = corner.phase == .reply && covered?.revision == corner.revision
+            && state.answerRevision == corner.revision && state.showingAnswerQuestion
+        let reveal = closingQuestion && covered?.owner == state.questionOwnerRevision
+        if closingQuestion {
+            closedQuestion = corner.revision
+            if reveal { covered = nil }
+        } else if corner.phase == .reply && cornerSurface != nil {
+            state.surfaceStore.dismissEphemeral()
+        }
         var dismissedContent = corner.content
         if corner.phase == .problem && state.answerRevision == corner.revision {
             state.dismissProblemNotice()
@@ -145,6 +199,7 @@ final class IslandSession: ObservableObject {
         dismissedCorner = Corner(phase: corner.phase, content: dismissedContent, revision: state.answerRevision)
         hover(false)
         didChange(phase)
+        if reveal { refresh() }
     }
 
     private func updateCorner(_ next: IslandPhase, _ payload: IslandContent?) {
@@ -152,9 +207,9 @@ final class IslandSession: ObservableObject {
         switch next {
         case .approval, .problem, .reply:
             card = Corner(phase: next, content: payload, revision: state.answerRevision)
-        case .typing where state.answer != nil:
+        case .typing where cornerReply != nil:
             // Do not tear down the editor to receive a reply or a capture error.
-            let text = state.answerIsProblem ? state.problemDescription : state.answer
+            let text = state.answerIsProblem ? state.problemDescription : cornerReply
             card = Corner(phase: state.answerIsProblem ? .problem : .reply,
                           content: text.map(IslandContent.text), revision: state.answerRevision)
         default:
@@ -163,7 +218,7 @@ final class IslandSession: ObservableObject {
             return
         }
         // Dismissing a surface removes it from the store. A later card can reuse the same fallback text.
-        let hasSurface = card.phase == .reply && state.surfaceStore.ephemeralSurface != nil
+        let hasSurface = card.phase == .reply && cornerSurface != nil
         guard hasSurface || card != dismissedCorner else { return }
         dismissedCorner = nil
         if corner != card { corner = card }
@@ -194,7 +249,7 @@ final class IslandSession: ObservableObject {
         guard let corner else { return .zero }
         let phase = corner.phase
         var result = phase.size
-        if phase == .reply && state.surfaceStore.ephemeralSurface == nil {
+        if phase == .reply && cornerSurface == nil {
             result.width = 380
         }
         let text: String
@@ -213,7 +268,7 @@ final class IslandSession: ObservableObject {
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: font, .paragraphStyle: style])
         let optionRow: CGFloat = phase == .reply && !state.questionOptions.isEmpty ? 40 : 0
-        if phase == .reply && state.surfaceStore.ephemeralSurface != nil {
+        if phase == .reply && cornerSurface != nil {
             result.height = min(340, max(172, ceil(measured.height) + 124))
             return result
         }
@@ -242,6 +297,8 @@ final class IslandSession: ObservableObject {
     private var refreshQueued = false
     private var hovering = false
     private var editing = false
+    private var confirmEditing = false
+    private var editingBeforeConfirm = false
     private var presented = false
     private var invitation = false
     private var awaitingSpeech = false
@@ -310,6 +367,12 @@ final class IslandSession: ObservableObject {
         }
         guard state.onboarded else { return }
         if state.pendingDecision != nil && input != .stop {
+            if input == .edit {
+                presented = true
+                invitation = false
+                editing = true
+                confirmEditing = true
+            }
             refresh()
             return
         }
@@ -376,6 +439,8 @@ final class IslandSession: ObservableObject {
             state.stop()
             cancelWait()
             editing = false
+            confirmEditing = false
+            editingBeforeConfirm = false
             finishEditing()
             invitation = false
             let keepVisible = state.live || (state.listeningPaused && state.usesUnifiedIsland)
@@ -403,6 +468,7 @@ final class IslandSession: ObservableObject {
     func toggleEditing() {
         if editing {
             editing = false
+            confirmEditing = false
             finishEditing()
             refresh()
         } else {
@@ -436,9 +502,23 @@ final class IslandSession: ObservableObject {
     }
 
     func submit() {
+        if state.pendingDecision != nil {
+            let reply = state.confirmDraft
+            guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let outcome = state.submitConfirmReply(reply)
+            if outcome == .approved || outcome == .declined {
+                editing = false
+                confirmEditing = false
+                finishEditing()
+            } else {
+                editing = true
+                confirmEditing = true
+            }
+            refresh()
+            return
+        }
         let request = state.draft
-        guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              state.pendingDecision == nil else { return }
+        guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         prepareRequest()
         state.ask(request)
         if state.draft.isEmpty { waitForSpeech() }
@@ -496,8 +576,9 @@ final class IslandSession: ObservableObject {
     }
 
     private var shouldSuppressTimeout: Bool {
+        if isPanelDragging { return true }
         if phase == .reply {
-            return state.turnProgress == .question || state.surfaceStore.ephemeralSurface != nil
+            return state.turnProgress == .question || cornerSurface != nil
         }
         return state.canStop
     }
@@ -550,16 +631,20 @@ final class IslandSession: ObservableObject {
         let changed = phase != next
         let replaced = content != payload
         let priorCorner = corner
+        let priorPill = pillPhase
         updateCorner(next, payload)
         if replaced { content = payload }
         if changed {
             phase = next
-            state.setIslandTyping(next == .typing)
             if next == .hidden { hovering = false }
+        }
+        let nextPill = pillPhase
+        if changed || priorPill != nextPill {
+            state.setIslandTyping(nextPill == .typing)
         }
         let outputSize = cornerSize
         let pillSize = size
-        if changed || panelSize != pillSize || lastCornerSize != outputSize || priorCorner?.phase != corner?.phase {
+        if changed || priorPill != nextPill || panelSize != pillSize || lastCornerSize != outputSize || priorCorner?.phase != corner?.phase {
             panelSize = pillSize
             lastCornerSize = outputSize
             didChange(next)
@@ -574,12 +659,29 @@ final class IslandSession: ObservableObject {
     func refresh() {
         guard state.onboarded, !state.firstLook else { set(.hidden); return }
         if let decision = state.pendingDecision {
-            if lastDecision != decision.start { finishEditing(); lastDecision = decision.start }
+            if lastDecision != decision.start {
+                if !confirmEditing { editingBeforeConfirm = editing }
+                lastDecision = decision.start
+                if !decision.voice {
+                    editing = true
+                    confirmEditing = true
+                } else {
+                    editing = false
+                    confirmEditing = false
+                    finishEditing()
+                }
+            }
             presented = true
             invitation = false
             cancelWait()
             set(.approval, .approval(decision))
             return
+        }
+        if confirmEditing {
+            confirmEditing = false
+            editing = editingBeforeConfirm
+            editingBeforeConfirm = false
+            if !editing { finishEditing() }
         }
         let activity = state.menuBarActivity.displayLabel
         let current = state.current
@@ -593,7 +695,13 @@ final class IslandSession: ObservableObject {
         let busy = running || thinking || speech
         // A new turn can repeat the last reply verbatim after the island hides.
         let freshAnswer = state.answer != nil && state.answerRevision != latestAnswerRevision
-        let activeSurface = state.surfaceStore.ephemeralSurface
+        if state.showingAnswerQuestion, state.answerRevision != closedQuestion,
+           let surface = state.surfaceStore.ephemeralSurface {
+            // A later question may cover the same timer but cannot restore an answered card.
+            let original = covered?.instance == surface.instanceID ? covered?.owner : nil
+            covered = (surface.instanceID, state.answerRevision, original ?? state.questionOwnerRevision)
+        }
+        let activeSurface = cornerSurface
         let freshSurface = activeSurface != nil && activeSurface?.id != latestSurfaceID
         let model = state.overlay.model
         let error = model.state == .error ? model.labelText : nil
@@ -654,7 +762,7 @@ final class IslandSession: ObservableObject {
         if running || thinking {
             if state.turnProgress == .thinking && !state.waitingForDecision {
                 set(.processing)
-            } else if let step = current?.steps.last(where: { $0.status != .todo }) {
+            } else if let step = current?.steps.last(where: { $0.status != .todo && $0.status != .failed }) {
                 set(.working, .text(step.displayText))
             } else if !annotations.isEmpty {
                 set(.working, .annotations(annotations))
@@ -663,9 +771,9 @@ final class IslandSession: ObservableObject {
             }
             return
         }
-        if let surface = state.surfaceStore.ephemeralSurface {
+        if let surface = cornerSurface {
             set(.reply, .text(surface.surface.fallbackText))
-        } else if let answer = state.answer, !answer.isEmpty {
+        } else if let answer = cornerReply, !answer.isEmpty {
             set(.reply, .text(answer))
         } else if state.live {
             set(.listening)

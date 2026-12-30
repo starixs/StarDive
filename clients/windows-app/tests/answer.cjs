@@ -27,11 +27,11 @@ const {chromium}=require("playwright");
         if(name==="answer_publish")window.card=args.card;
         if(name==="request"&&args.req.op==="task"){
           window.task=args.req;
-          return new Promise(r=>window.finish=r);
+          return new Promise((r,j)=>{window.finish=r;window.failTask=j;});
         }
         if(name==="request"&&args.req.op==="live"){
           window.stream=args.req.stream;
-          return new Promise(r=>window.finishLive=r);
+          return new Promise((r,j)=>{window.finishLive=r;window.failLive=j;});
         }
       }}};
     });
@@ -64,7 +64,7 @@ const {chromium}=require("playwright");
       if(name)await shoot(answer,name,"#card");
       return card;
     };
-    const progress=(event,text)=>send("progress",{idleUi:true,event,text});
+    const progress=(event,text,extra={})=>send("progress",{idleUi:true,event,text,...extra});
     const shape=async(w,h)=>{
       const r=await island.locator(".pill").boundingBox();
       assert.deepEqual([r.x,r.y,r.width,r.height],[(540-w)/2,5,w,h]);
@@ -127,8 +127,14 @@ const {chromium}=require("playwright");
     await island.click("#keyboard");
     await island.fill("#prompt","把计划整理成三点");
     await shape(412,58);await islandShot("typing");
+    // Mac #419 parity: island drag region and double-click reset are disabled during typing.
+    assert.equal(await island.locator(".pill").getAttribute("data-drag-disabled"),"1");
+    assert.equal(await island.locator("#voiceSignal").getAttribute("data-tauri-drag-region"),null);
+    assert.equal(await island.locator("#caption").getAttribute("data-tauri-drag-region"),null);
     await island.press("#prompt","Enter");
     await island.waitForFunction(()=>window.task);
+    assert.equal(await island.locator(".pill").getAttribute("data-drag-disabled"),"0");
+    assert.notEqual(await island.locator("#caption").getAttribute("data-tauri-drag-region"),null);
     await progress("step","正在整理今天的计划");
     await shape(416,64);await islandShot("working");
     await advance(13000);await shape(416,64);
@@ -229,7 +235,10 @@ const {chromium}=require("playwright");
     assert.equal(await island.evaluate(()=>card?.kind),"reply","status progress must not clear CornerAnswer");
     assert.equal(await answer.locator("#reading a,#reading img").count(),0);
     assert.equal(await answer.locator("#reading").evaluate(e=>e.scrollHeight>e.clientHeight),true);
-    await progress("error","请先在设置中选择共享范围。");
+    // #884: Non-terminal error event stays completely silent and never overwrites active reply card.
+    await progress("error","非致命重试警告",{terminal:false,code:"step_failed"});
+    assert.equal(await island.evaluate(()=>card?.kind),"reply","non-terminal progress error must not replace reply");
+    await progress("error","请先在设置中选择共享范围。",{terminal:true,code:"needs_target",problemKind:"needs_target",settingsPane:"privacy-settings"});
     const problem=await display("problem","problem");
     assert.equal(problem.problemKind,"needs_target");
     assert.match(await answer.locator("#actions button.primary").innerText(),/选择屏幕/);
@@ -241,7 +250,7 @@ const {chromium}=require("playwright");
     assert.equal(await island.evaluate(()=>card.id),problem.id);
     await answer.click("#dismiss");
     await send("answer_action",await action("dismiss"));
-    await progress("error","未登录锐识账号，请先登录后重试。");
+    await progress("error","未登录锐识账号，请先登录后重试。",{terminal:true,code:"auth_expired",problemKind:"raixis_signin",settingsPane:"account-settings"});
     const signInProblem=await display("problem");
     assert.equal(signInProblem.problemKind,"raixis_signin");
     assert.equal(signInProblem.problemState,undefined);
@@ -360,13 +369,8 @@ const {chromium}=require("playwright");
     assert.doesNotMatch(await island.innerText("#caption"),/确认已结束|失效/);
     // An explicit follow-up takes precedence over a temporary card. Keep its timer running.
     {
-      const timer={surface_id:"days",op:"upsert",placement:"island",lifecycle:"ephemeral",
-        fallback_text:"场次",data:{name:"第一组"},components:[
-          {id:"root",type:"Row",children:["name","timer"]},
-          {id:"name",type:"Text",text:{"@path":"/name"}},
-          {id:"timer",type:"Countdown",duration_ms:30000,sound_on_end:false}
-        ]};
-      const question={kind:"transcript",role:"agent",text:"查看哪天？",final:true,question:true,options:["周六","周日"]};
+      const sample=require("../../../protocol/client-contract/surface_question_cases.json").cases[0];
+      const {timer,question}=sample;
       await send("ui_surface",timer);
       await voice({kind:"transcript",role:"agent",final:true,text:"已设置倒计时。"});
       const initial=await display("surface");
@@ -378,7 +382,7 @@ const {chromium}=require("playwright");
       await advance(300);
       assert.equal(await island.evaluate(()=>card.id),first.id);
       await send("answer_action",{id:first.id,action:"dismiss"});
-      const restored=await display("surface");
+      const restored=await display(sample.after_dismiss);
       assert.equal(restored.entry.surface.data.name,"第二组");
       assert.equal(restored.entry.countdowns.timer.deadline,initial.entry.countdowns.timer.deadline);
       await voice({kind:"turn",state:"asked"});
@@ -395,8 +399,60 @@ const {chromium}=require("playwright");
       assert.equal(await count(),before+1);
       assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text),"周日");
       await send("ui_surface",{surface_id:"days",op:"patch_data",data:{name:"迟到更新"}});
+      assert.equal(await island.evaluate(()=>card),sample.after_answer_and_patch);
+      // A later question cannot restore the previous turn's answered card.
+      await voice({...question,text:"哪一组？",options:["甲组","乙组"]});
+      const next=await display("reply");
+      await send("answer_action",{id:next.id,action:"dismiss"});
+      await send("ui_surface",{surface_id:"days",op:"patch_data",data:{name:"旧场次"}});
+      assert.equal(await island.evaluate(()=>card),null);
+      // A surface can arrive after the first task has entered its waiting state.
+      await voice({kind:"task",state:"active",taskId:39});
+      await voice(question);
+      const prior=await display("reply");
+      await voice({kind:"task",state:"done",taskId:39,needs_input:true});
+      await send("ui_surface",timer);
+      assert.equal(await island.evaluate(()=>card.id),prior.id);
+      await voice({kind:"task",state:"active",taskId:40});
+      await send("answer_action",{id:prior.id,action:"choose",data:0});
+      assert.equal(await count(),before+1);
+      assert.equal(await island.evaluate(()=>card),null);
+      // Stop retires the question before a delayed action or task acknowledgement.
+      await send("ui_surface",timer);
+      await voice(question);
+      const stopped=await display("reply");
+      await send("task-stop");
+      await send("answer_action",{id:stopped.id,action:"choose",data:1});
+      await voice({kind:"task",state:"stopped"});
+      await send("ui_surface",{surface_id:"days",op:"patch_data",data:{name:"已停止"}});
+      assert.equal(await count(),before+1);
+      assert.equal(await island.evaluate(()=>card),null);
+      // A matching stop may arrive after done or use the equivalent string ID.
+      await voice({kind:"task",state:"active",taskId:50});
+      await send("ui_surface",timer);
+      await voice(question);
+      const waiting=await display("reply");
+      await voice({kind:"task",state:"done",taskId:50,needs_input:true});
+      await voice({kind:"task",state:"stopped",taskId:"050"});
+      assert.equal(await island.evaluate(()=>card.id),waiting.id);
+      await voice({kind:"task",state:"stopped",taskId:"50"});
+      await send("answer_action",{id:waiting.id,action:"choose",data:0});
+      assert.equal(await count(),before+1);
       assert.equal(await island.evaluate(()=>card),null);
       await send("ui_surface_close",{surface_id:"days"});
+      await voice({kind:"task",state:"active",taskId:41});
+      await send("ui_surface",timer);
+      await voice(question);
+      const old=await display("reply");
+      await voice({kind:"task",state:"active",taskId:"41"});
+      assert.equal(await island.evaluate(()=>card.id),old.id);
+      await voice({kind:"task",state:"active",taskId:42});
+      await send("ui_surface",{surface_id:"days",op:"patch_data",data:{name:"旧任务"}});
+      await send("answer_action",{id:old.id,action:"choose",data:0});
+      assert.equal(await count(),before+1);
+      assert.equal(await island.evaluate(()=>card),null);
+      await send("ui_surface_close",{surface_id:"days"});
+      await voice({kind:"task",state:"done",taskId:42});
     }
     // Ordinary disambiguation options remain clickable in CornerAnswer.
     await voice({kind:"transcript",role:"agent",text:"要继续吗？",final:true,question:true,options:["继续","取消"]});
@@ -514,14 +570,50 @@ const {chromium}=require("playwright");
     await island.evaluate(()=>finish({text:"已按选择继续"}));
     await island.waitForFunction(()=>card?.text==="已按选择继续");
     assert.equal((await display("reply")).text,"已按选择继续");
-    // P1-1: Muting after a turn_error must not overwrite the newer problem card with an earlier reply.
+    // P1-1: Muting after a terminal turn_error must not overwrite the newer problem card with an earlier reply,
+    // while non-terminal turn_error must stay completely silent and leave the reply intact.
     await island.goto("https://island.invalid/island.html");
     await island.click("#mic");
     await island.waitForFunction(()=>window.stream);
     await voice({kind:"state",on:true});
     await voice({kind:"transcript",role:"agent",final:true,text:"第一步已完成"});
     await display("reply");
-    await voice({kind:"turn_error",text:"目标窗口已关闭"});
+    await voice({kind:"turn_error",terminal:false,code:"step_failed",text:"单步重试"});
+    assert.equal(await island.evaluate(()=>card?.kind),"reply","non-terminal turn_error must stay silent");
+    await voice({kind:"task",state:"active",taskId:"t-fail"});
+    assert.equal(await island.isDisabled("#keyboard"),true,"active live task disables keyboard");
+    await voice({kind:"turn_error",terminal:true,code:"auth_expired",problemKind:"raixis_signin",settingsPane:"account-settings",text:"登录已过期，请重新登录锐识账号。"});
+    await voice({kind:"task",state:"failed",taskId:"t-fail"});
+    assert.equal(await island.isDisabled("#keyboard"),false,"failed live task must clear working/planning and re-enable keyboard");
+    const authProblemBeforeReject=await display("problem");
+    assert.equal(authProblemBeforeReject.problemKind,"raixis_signin");
+    await island.evaluate(()=>failLive("gateway closed 4401"));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    const authProblemAfterReject=await island.evaluate(()=>card);
+    assert.equal(authProblemAfterReject?.kind,"problem");
+    assert.equal(authProblemAfterReject?.problemKind,"raixis_signin","liveCall catch(e) must not clobber structured raixis_signin");
+    assert.equal(authProblemAfterReject?.settingsPane,"account-settings");
+    // Late progress error arriving after submitTask rejects (busy=false) upgrades fallback card in place.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#keyboard");
+    await island.fill("#prompt","测试晚到结构化错误");
+    await island.press("#prompt","Enter");
+    await island.waitForFunction(()=>window.task?.text==="测试晚到结构化错误");
+    const raceJournalId=await island.evaluate(()=>task.journalId);
+    await island.evaluate(()=>failTask("无法继续捕获所选范围：display unavailable"));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    await send("progress",{journalId:raceJournalId,event:"error",terminal:true,code:"capture_start",problemKind:"needs_target",settingsPane:"privacy-settings",text:"无法继续捕获所选范围：display unavailable"});
+    const upgradedProblem=await display("problem");
+    assert.equal(upgradedProblem.problemKind,"needs_target","late structured progress error must upgrade fallback card");
+    assert.equal(upgradedProblem.settingsPane,"privacy-settings");
+    // P1-1: Muting after a terminal turn_error must not overwrite the newer problem card with an earlier reply.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"state",on:true});
+    await voice({kind:"transcript",role:"agent",final:true,text:"第一步已完成"});
+    await display("reply");
+    await voice({kind:"turn_error",terminal:true,code:"task",problemKind:"generic",settingsPane:"settings",text:"目标窗口已关闭"});
     const problemBeforeMute=await display("problem");
     await voice({kind:"state",on:false});
     await island.evaluate(()=>finishLive({muted:true,text:"第一步已完成"}));

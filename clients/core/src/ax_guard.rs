@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§4.1 Gate 4) & protocol/client-contract/ax_guard_cases.json,parity_matrix.json — keep Windows/macOS symmetric
 //! Shared OS-neutral Gate 4 local high-risk semantic review rules (`LocalAXGuard`).
 //!
 //! Ported from macOS `app/Sources/FreefallClient/LocalAXGuard.swift` so Windows and
@@ -25,6 +26,8 @@ pub struct AxTargetSnapshot {
     pub title: String,
     pub label: String,
     pub value: String,
+    pub help: String,
+    pub identifier: String,
     pub dialog: String,
     /// Title/label of the enclosing dialog/window default button activated on Enter/Return.
     pub default_button: String,
@@ -35,8 +38,16 @@ impl AxTargetSnapshot {
         join_non_empty(&[&self.title, &self.label])
     }
 
-    pub fn combined_text(&self) -> String {
+    pub fn metadata_text(&self) -> String {
+        join_non_empty(&[&self.help, &self.identifier])
+    }
+
+    pub fn visible_text(&self) -> String {
         join_non_empty(&[&self.title, &self.label, &self.value])
+    }
+
+    pub fn combined_text(&self) -> String {
+        join_non_empty(&[&self.title, &self.label, &self.value, &self.help, &self.identifier])
     }
 
     pub fn is_text_role(&self) -> bool {
@@ -768,10 +779,12 @@ pub fn is_generic_or_empty(snap: Option<&AxTargetSnapshot>, for_return_submit: b
         return false;
     }
     let val = if snap.is_text_role() { "" } else { snap.value.as_str() };
-    [snap.title.as_str(), snap.label.as_str(), val].iter().all(|f| {
-        let n = f.trim().to_lowercase();
-        n.is_empty() || GENERIC_NAMES.iter().any(|g| n == *g)
-    })
+    [snap.title.as_str(), snap.label.as_str(), val, snap.help.as_str()]
+        .iter()
+        .all(|f| {
+            let n = f.trim().to_lowercase();
+            n.is_empty() || GENERIC_NAMES.iter().any(|g| n == *g)
+        })
 }
 
 fn ascii_word_contains(haystack: &str, needle: &str) -> bool {
@@ -869,7 +882,13 @@ pub fn is_chat_or_mail_composer(snap: &AxTargetSnapshot) -> bool {
     })
 }
 
-fn match_keyword_in_text(raw_text: &str, title: &str, label: &str, include_send: bool) -> Option<&'static str> {
+fn match_keyword_in_text(
+    raw_text: &str,
+    title: &str,
+    label: &str,
+    help: &str,
+    include_send: bool,
+) -> Option<&'static str> {
     let lower = raw_text.trim().to_lowercase();
     if lower.is_empty() {
         return None;
@@ -887,7 +906,7 @@ fn match_keyword_in_text(raw_text: &str, title: &str, label: &str, include_send:
             continue;
         }
         if EXACT_NAMES.contains(&k.as_str()) {
-            let exact = [title, label]
+            let exact = [title, label, help]
                 .iter()
                 .any(|name| name.split('&').any(|seg| seg.trim().to_lowercase() == k));
             if exact {
@@ -904,6 +923,23 @@ fn match_keyword_in_text(raw_text: &str, title: &str, label: &str, include_send:
     None
 }
 
+/// Promotes a top-level window title into dialog context only for generic or
+/// untitled non-text controls when the window title itself signals payment or
+/// destructive risk (1:1 with macOS `LocalAXGuard.highRiskWindowContext`).
+pub fn high_risk_window_context(snap: &AxTargetSnapshot, window_title: &str) -> String {
+    let trimmed = window_title.trim();
+    if trimmed.is_empty() || !snap.dialog.is_empty() {
+        return snap.dialog.clone();
+    }
+    if snap.is_text_role() || !is_generic_or_empty(Some(snap), false) {
+        return String::new();
+    }
+    if match_keyword_in_text(trimmed, trimmed, "", "", false).is_none() {
+        return String::new();
+    }
+    trimmed.chars().take(120).collect()
+}
+
 /// Match a high-risk keyword in a local accessibility snapshot (1:1 Mac semantics).
 pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> Option<&'static str> {
     let can_trigger_default = for_return_submit
@@ -916,11 +952,11 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
             ..Default::default()
         };
         if !is_backs_out(&btn) {
-            if let Some(m) = match_keyword_in_text(&snap.default_button, &snap.default_button, "", true) {
+            if let Some(m) = match_keyword_in_text(&snap.default_button, &snap.default_button, "", "", true) {
                 return Some(m);
             }
             if is_generic_or_empty(Some(&btn), false)
-                && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", true)
+                && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", true)
             {
                 return Some(m);
             }
@@ -936,23 +972,32 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
         let lower_name = snap.name_text().trim().to_lowercase();
         let is_doc_file = DOCUMENT_FILE_EXTENSIONS.iter().any(|ext| lower_name.ends_with(ext));
         let include_send = for_return_submit && !is_search_or_address_field(snap) && !is_doc_file;
-        if let Some(m) = match_keyword_in_text(&snap.name_text(), &snap.title, &snap.label, include_send) {
+        if let Some(m) = match_keyword_in_text(&snap.name_text(), &snap.title, &snap.label, &snap.help, include_send) {
+            return Some(m);
+        }
+        let meta = snap.metadata_text();
+        if !meta.is_empty()
+            && let Some(m) = match_keyword_in_text(&meta, &snap.title, &snap.label, &snap.help, include_send)
+        {
             return Some(m);
         }
         if !snap.dialog.is_empty()
-            && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", include_send)
+            && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", include_send)
         {
             return Some(m);
         }
         return None;
     }
+    // Check passive send navigation exclusion on visible text only (matching macOS LocalAXGuard.swift),
+    // while scanning full combined_text (including help & identifier) for risk keywords.
+    let visible = snap.visible_text();
+    let include_send = !is_safe_send_navigation_label(&visible);
     let own_text = snap.combined_text();
-    let include_send = !is_safe_send_navigation_label(&own_text);
-    if let Some(m) = match_keyword_in_text(&own_text, &snap.title, &snap.label, include_send) {
+    if let Some(m) = match_keyword_in_text(&own_text, &snap.title, &snap.label, &snap.help, include_send) {
         return Some(m);
     }
     if !snap.dialog.is_empty()
-        && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", true)
+        && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", true)
     {
         return Some(m);
     }
@@ -962,8 +1007,8 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
 fn normalize_key_name(raw: &str) -> String {
     let lower = raw.trim().to_lowercase();
     match lower.as_str() {
-        "backspace" | "bksp" => return "backspace".into(),
-        "delete" | "del" | "forwarddelete" => return "forwarddelete".into(),
+        "delete" | "backspace" | "bksp" => return "backspace".into(),
+        "del" | "forwarddelete" => return "forwarddelete".into(),
         _ => {}
     }
     match crate::plan::canonical_plan_key(&lower).as_str() {
@@ -976,7 +1021,7 @@ fn normalize_key_name(raw: &str) -> String {
 }
 
 /// Returns a human-readable label when `keys` combined with `held` forms a destructive
-/// delete or force-close chord (covers both Windows and macOS conventions).
+/// delete chord (matching macOS `LocalAXGuard.matchRiskKeyChord` and `R-G4-07`).
 pub fn match_risk_key_chord(keys: &[String], held: &[String]) -> Option<&'static str> {
     let mut norm: Vec<String> = keys.iter().chain(held.iter()).map(|s| normalize_key_name(s)).collect();
     norm.sort();
@@ -997,33 +1042,6 @@ pub fn match_risk_key_chord(keys: &[String], held: &[String]) -> Option<&'static
     }
     if has("shift") && has("forwarddelete") {
         return Some("Shift+Delete");
-    }
-    None
-}
-
-/// Returns a human-readable label when a command presses/holds a delete or
-/// backspace key while `sensitive_intent` is active (e.g. deleting text or
-/// items in a document/list where the control may have a non-generic title).
-/// Non-sensitive typo edits never invoke this gate.
-pub fn match_sensitive_delete_key(line: &Line, held: &[String]) -> Option<&'static str> {
-    let keys: Vec<&str> = match line {
-        Line::Press { keys } => keys.iter().map(String::as_str).collect(),
-        Line::Hold { key } => vec![key.as_str()],
-        _ => return None,
-    };
-    let mut norm: Vec<String> = keys
-        .into_iter()
-        .chain(held.iter().map(String::as_str))
-        .map(normalize_key_name)
-        .collect();
-    norm.sort();
-    norm.dedup();
-    let has = |k: &str| norm.iter().any(|x| x == k);
-    if has("forwarddelete") {
-        return Some(if has("control") { "Ctrl+Delete" } else { "Delete" });
-    }
-    if has("backspace") {
-        return Some(if has("control") { "Ctrl+Backspace" } else { "Backspace" });
     }
     None
 }
@@ -1052,7 +1070,7 @@ pub fn match_send_key_chord(keys: &[String], held: &[String]) -> Option<&'static
 /// matching macOS `LocalAXGuard.shouldFailClosedOnAXFailure`).
 pub fn is_high_risk_dialog_text(dialog: &str) -> bool {
     let trimmed = dialog.trim();
-    !trimmed.is_empty() && match_keyword_in_text(trimmed, trimmed, "", true).is_some()
+    !trimmed.is_empty() && match_keyword_in_text(trimmed, trimmed, "", "", true).is_some()
 }
 
 /// True when a pointer command presses down or drags on a target control
@@ -1250,9 +1268,11 @@ mod tests {
     #[test]
     fn destructive_chords_and_timeout_fail_closed_on_sensitive_intent() {
         assert_eq!(
-            match_risk_key_chord(&["shift".into(), "delete".into()], &[]),
+            match_risk_key_chord(&["shift".into(), "forwarddelete".into()], &[]),
             Some("Shift+Delete")
         );
+        // Per R-CMD-09, canonical "delete" is Backspace; Shift+Backspace is not Shift+ForwardDelete.
+        assert_eq!(match_risk_key_chord(&["shift".into(), "delete".into()], &[]), None);
         // Ordinary close chord Alt+F4 does not trigger destructive Gate 4 review (1:1 with macOS Cmd+Q/Cmd+W).
         assert_eq!(match_risk_key_chord(&["alt".into(), "f4".into()], &[]), None);
         assert_eq!(match_risk_key_chord(&["ctrl".into(), "c".into()], &[]), None);
@@ -1320,56 +1340,33 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_delete_key_triggers_only_for_delete_and_backspace() {
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["backspace".into()]
-                },
-                &[]
-            ),
-            Some("Backspace")
-        );
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["delete".into()]
-                },
-                &[]
-            ),
-            Some("Delete")
-        );
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["ctrl".into(), "backspace".into()]
-                },
-                &[]
-            ),
-            Some("Ctrl+Backspace")
-        );
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["ctrl".into(), "delete".into()]
-                },
-                &[]
-            ),
-            Some("Ctrl+Delete")
-        );
-        assert_eq!(
-            match_sensitive_delete_key(
-                &Line::Press {
-                    keys: vec!["ctrl".into(), "c".into()]
-                },
-                &[]
-            ),
-            None
-        );
-        assert_eq!(
-            match_sensitive_delete_key(&Line::Type { text: "delete".into() }, &[]),
-            None
-        );
+    fn risk_key_chord_matches_macos_and_r_g4_07_semantics() {
+        let chord = |keys: &[&str], held: &[&str]| {
+            let k: Vec<String> = keys.iter().map(|s| (*s).into()).collect();
+            let h: Vec<String> = held.iter().map(|s| (*s).into()).collect();
+            match_risk_key_chord(&k, &h)
+        };
+        // Per R-G4-07 / AXG-11: plain Backspace / Delete / forwarddelete and Ctrl+Backspace / Ctrl+Delete
+        // word-editing chords never trigger client Gate 4; only destructive file-delete chords do.
+        for key in ["backspace", "bksp", "delete", "del", "forwarddelete"] {
+            assert_eq!(chord(&[key], &[]), None, "plain {key}");
+            assert_eq!(chord(&["ctrl", key], &[]), None, "ctrl+{key}");
+            assert_eq!(chord(&[key], &["control"]), None, "held control+{key}");
+        }
+        // Per R-CMD-09: canonical "delete" is Backspace, so Shift+Backspace/Shift+delete is not Shift+Delete.
+        assert_eq!(chord(&["shift", "backspace"], &[]), None);
+        assert_eq!(chord(&["shift", "delete"], &[]), None);
+        // Destructive delete chords (AXG-09, AXG-10) remain guarded.
+        assert_eq!(chord(&["cmd", "delete"], &[]), Some("⌘Delete"));
+        assert_eq!(chord(&["cmd", "backspace"], &[]), Some("⌘Delete"));
+        assert_eq!(chord(&["cmd", "forwarddelete"], &[]), Some("⌘Delete"));
+        assert_eq!(chord(&["cmd", "shift", "delete"], &[]), Some("⌘⇧Delete"));
+        assert_eq!(chord(&["cmd", "option", "delete"], &[]), Some("⌘⌥Delete"));
+        assert_eq!(chord(&["cmd", "option", "shift", "delete"], &[]), Some("⌘⌥⇧Delete"));
+        assert_eq!(chord(&["shift", "forwarddelete"], &[]), Some("Shift+Delete"));
+        assert_eq!(chord(&["shift", "del"], &[]), Some("Shift+Delete"));
+        assert_eq!(chord(&["forwarddelete"], &["shift"]), Some("Shift+Delete"));
+        assert_eq!(chord(&["ctrl", "c"], &[]), None);
     }
 
     #[test]
@@ -1404,5 +1401,98 @@ mod tests {
             },
             &[]
         ));
+    }
+
+    #[test]
+    fn help_identifier_and_high_risk_window_context_match_macos_hardening() {
+        // AXG-07 & AXG-08: dedicated help tooltip and AutomationId/identifier matching.
+        let help_btn = AxTargetSnapshot {
+            role: "Button".into(),
+            help: "删除这条记录".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&help_btn, false), Some("删除"));
+
+        let pay_help = AxTargetSnapshot {
+            role: "Button".into(),
+            help: "Pay".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&pay_help, false), Some("pay"));
+
+        let id_btn = AxTargetSnapshot {
+            role: "Button".into(),
+            identifier: "btn-confirm-delete".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&id_btn, false), Some("delete"));
+
+        // Safe send navigation check applies to visible text only, so a passive-looking
+        // visible label with a destructive identifier still triggers review.
+        let nav_with_delete_id = AxTargetSnapshot {
+            role: "Button".into(),
+            title: "发件箱".into(),
+            identifier: "action_delete_item".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_risk_keyword(&nav_with_delete_id, false), Some("delete"));
+
+        // Opaque identifier on a generic button must NOT make it appear non-generic,
+        // while a non-generic help text does.
+        let generic_with_id = AxTargetSnapshot {
+            role: "Button".into(),
+            title: "确定".into(),
+            identifier: "btn_12345".into(),
+            ..Default::default()
+        };
+        assert!(is_generic_or_empty(Some(&generic_with_id), false));
+
+        let with_help = AxTargetSnapshot {
+            role: "Button".into(),
+            title: "确定".into(),
+            help: "保存本地草稿".into(),
+            ..Default::default()
+        };
+        assert!(!is_generic_or_empty(Some(&with_help), false));
+
+        // High-risk top-level window title promotes into dialog for generic/untitled buttons,
+        // never for non-generic buttons, text inputs, or send-only titles.
+        assert_eq!(
+            high_risk_window_context(&generic_with_id, "确认付款 ¥199"),
+            "确认付款 ¥199"
+        );
+        assert_eq!(
+            high_risk_window_context(
+                &AxTargetSnapshot {
+                    role: "Button".into(),
+                    ..Default::default()
+                },
+                "永久删除账户"
+            ),
+            "永久删除账户"
+        );
+        assert_eq!(
+            high_risk_window_context(
+                &AxTargetSnapshot {
+                    role: "Button".into(),
+                    title: "查看详情".into(),
+                    ..Default::default()
+                },
+                "确认付款"
+            ),
+            ""
+        );
+        assert_eq!(
+            high_risk_window_context(
+                &AxTargetSnapshot {
+                    role: "Edit".into(),
+                    ..Default::default()
+                },
+                "确认删除"
+            ),
+            ""
+        );
+        assert_eq!(high_risk_window_context(&generic_with_id, "发送邮件"), "");
+        assert_eq!(high_risk_window_context(&generic_with_id, "常规设置"), "");
     }
 }

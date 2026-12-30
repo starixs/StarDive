@@ -370,6 +370,19 @@ struct SettingsView: View {
                     .accessibilityLabel(tr("执行速度", "Speed"))
                 Text(tr("快速", "Fast")).font(T.caption).foregroundStyle(P.ink3)
             }
+            if state.showsTaskTokenLimitSetting {
+                PreferenceRow(tr("单次任务上限", "Task token limit")) {
+                    SeedSelect(
+                        tr("单次任务上限", "Task token limit"),
+                        selection: $state.taskTokenLimit,
+                        options: AppState.taskTokenLimitOptions.map { SeedSelectOption($0.tokens, title: $0.title) }
+                    )
+                    .frame(width: 212)
+                    .disabled(!state.canApplyTaskTokenLimitNow)
+                }
+                PreferenceHint(tr("默认无限制（不设固定步数、时长或总 Token 截断，仅在检测到重复死循环时自动暂停）；若需控制单次总消耗，可设累计 Token 上限，达到后保存进度并暂停，说「继续」即可接着执行。",
+                                  "Unlimited by default (no fixed step, time, or total token cap; halts only on stuck loops). Set a total token budget to save progress and pause when reached—say “Continue” to resume."))
+            }
         }
         PreferenceGroup(tr("界面语言", "Interface language"), icon: "globe") {
             let choice = Binding<SeedLanguage.Choice>(
@@ -440,6 +453,16 @@ struct SettingsView: View {
                         .frame(width: 275)
                 }
             }
+            PreferenceGroup(tr("外部工具接入（MCP）", "External tools (MCP)"), icon: "cable.connector") {
+                PreferenceSwitch(
+                    tr("允许本机外部 AI 工具接入", "Allow local external AI tools"),
+                    tr(
+                        "默认关闭。开启后，本机运行的 Claude Code、Cursor、Codex 等工具可通过 MCP 连接当前桌面；外部进程首次调用时仍需在小岛对话确认。",
+                        "Off by default. Lets local tools such as Claude Code, Cursor, or Codex connect via MCP; each external process still asks for dialogue approval on first access."
+                    ),
+                    $state.externalControlEnabled
+                )
+            }
         }
     }
 
@@ -448,7 +471,7 @@ struct SettingsView: View {
             if case .unreachable = state.status { return true }
             return false
         }()
-        if state.edition == .openSource || isUnreachable || state.brainNote != nil {
+        if state.edition == .openSource || isUnreachable || state.brainNote != nil || state.endpointIntegrityNote != nil {
             PreferenceGroup(tr("运行服务", "Desktop service"), icon: "network") {
                 PreferenceRow(tr("连接地址", "Service address")) {
                     if state.edition == .openSource {
@@ -469,6 +492,9 @@ struct SettingsView: View {
                         Button(tr("重试", "Retry")) { state.connect() }
                             .buttonStyle(SeedPrimaryButton())
                     }
+                }
+                if let integrityNote = state.endpointIntegrityNote {
+                    PreferenceHint(integrityNote).textSelection(.enabled)
                 }
                 if let note = state.brainNote { PreferenceHint(note).textSelection(.enabled) }
                 if state.edition == .openSource {

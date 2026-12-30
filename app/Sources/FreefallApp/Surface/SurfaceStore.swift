@@ -10,6 +10,7 @@ import FreefallCore
 final class SurfaceStore: ObservableObject {
     struct Entry: Identifiable, Equatable {
         var id: String { surface.surfaceID }
+        let instanceID = UUID()
         var surface: ParsedSurface
         var countdowns: [String: CountdownState]
         var stopwatches: [String: StopwatchState]

@@ -16,3 +16,7 @@ c93abe06d6926645215fd5aa2c8141fa2bb7dbdb:tests/test_app_notes.py:generic-api-key
 c93abe06d6926645215fd5aa2c8141fa2bb7dbdb:tests/test_raixis_funnel.py:generic-api-key:39
 c93abe06d6926645215fd5aa2c8141fa2bb7dbdb:tests/test_raixis_funnel.py:generic-api-key:101
 1027d2398ee2899425760d37974905fca34007a4:clients/core/src/session/feature_tests.rs:generic-api-key:499
+c54e4b3ab579a677206ea67af67da3c50b796704:docs/design/client-contract.md:generic-api-key:69
+c54e4b3ab579a677206ea67af67da3c50b796704:protocol/client-contract/error_codes.json:generic-api-key:566
+c54e4b3ab579a677206ea67af67da3c50b796704:protocol/client-contract/error_codes.json:generic-api-key:581
+684969804cea49efebc5c2db0b94523013260409:app/Tests/FreefallCoreTests/RaixisAuthTests.swift:generic-api-key:132

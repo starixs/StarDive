@@ -1,22 +1,9 @@
 {
   "schema": 1,
   "about": [
-    "Known divergences between Python freefall.act.keys / freefall.commands.parse_line on baseline 2ad94b32 and protocol/client-contract/keys_cases.json.",
-    "Suite keys_cases_darwin tests act.keys under sys.platform='darwin' (0 divergences); suite keys_cases_win32 tests act.keys under sys.platform='win32'.",
-    "Unlisted divergences fail immediately, and every listed (suite, id) MUST still diverge until resolved."
+    "Known divergences between Python brain/docs on baseline dcec4cbd and protocol/client-contract/ fixtures.",
+    "Suites: keys_cases_darwin, keys_cases_win32, plan_cases, client_state_cases, budget_params, readme_guard.",
+    "Unlisted divergences fail immediately, and every listed (suite, id) MUST still diverge until resolved in Phase 2."
   ],
-  "cases": [
-    {
-      "suite": "keys_cases_win32",
-      "id": "KEY-01/canonical-delete-is-backspace",
-      "rule": "R-CMD-09",
-      "reason": "src/freefall/act/keys.py maps literal 'delete' to 'forwarddelete' when sys.platform == 'win32' for legacy lines_cases parity while qwen_direct normalizes by session.platform."
-    },
-    {
-      "suite": "keys_cases_win32",
-      "id": "KEY-07/combo-spaced-canonical-keys",
-      "rule": "R-CMD-09",
-      "reason": "src/freefall/act/keys.py maps 'delete' inside press combos to 'forwarddelete' when sys.platform == 'win32'."
-    }
-  ]
+  "cases": []
 }

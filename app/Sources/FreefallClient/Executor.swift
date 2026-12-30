@@ -41,6 +41,9 @@ public struct ExecOutcome: Sendable {
     public var observedJSON: JSONValue {
         var o: [String: JSONValue] = ["via": .string(via)]
         for (k, v) in observed { o[k] = .string(v) }
+        if !ok && via != "none" && via != "noop" && via != "overlay" && o["posted"] == nil {
+            o["posted"] = .string("unknown")
+        }
         return .object(o)
     }
 }
@@ -89,6 +92,40 @@ public final class Executor {
     var resolveBoundFolderHit: (ElementEntry<AXNode>, pid_t, CGPoint) -> FileRowHit? = { Executor.boundFolderHit($0, pid: $1, point: $2) }
     var resolveFolderReceiver: (CGPoint, pid_t) -> Int? = { Executor.folderReceiver($0, target: $1) }
     var areFolderModifiersClear: () -> Bool = { FolderMenu.modifiersClear() }
+
+    /// Default check for whether a Quartz global point lands on StarDive's own interactive floating UI
+    /// (such as the Agent Island or Corner Answer).
+    static func defaultHitsOwnFloatingWindow(_ pt: CGPoint) -> Bool {
+        if let island = OwnWindows.islandFrameSnapshot, island.contains(pt) { return true }
+        return OwnWindows.snapshot().takingClicks.contains(where: { $0.contains(pt) })
+    }
+
+    /// Checks whether a Quartz global point lands on StarDive's own interactive floating UI.
+    /// Replaceable in tests for isolation; wired by `ClientSession` to its own-island check.
+    var hitsOwnFloatingWindow: (CGPoint) -> Bool = Executor.defaultHitsOwnFloatingWindow
+
+    private func driveHitsOwnFloatingWindow(_ cmd: Command, cursor: CGPoint?, mapping: Mapping?) -> Bool {
+        switch cmd {
+        case .holdMouse:
+            let current = pointerLocation()
+            return hitsOwnFloatingWindow(CGPoint(x: current.x, y: current.y))
+        case .click, .double, .scroll:
+            return cursor.map(hitsOwnFloatingWindow) == true
+        case .drag(_, _, let x2, let y2, let waypoints):
+            if let cursor, hitsOwnFloatingWindow(cursor) { return true }
+            if let m = mapping {
+                for wp in waypoints {
+                    let g = m.toGlobal(Double(wp.x), Double(wp.y))
+                    if hitsOwnFloatingWindow(CGPoint(x: g.x, y: g.y)) { return true }
+                }
+                let drop = m.toGlobal(Double(x2), Double(y2))
+                if hitsOwnFloatingWindow(CGPoint(x: drop.x, y: drop.y)) { return true }
+            }
+            return false
+        default:
+            return false
+        }
+    }
 
     static func isValidBounds(_ rect: CGRect) -> Bool {
         [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height].allSatisfy(\.isFinite)
@@ -706,6 +743,8 @@ public final class Executor {
                         afterClickMaxAgeMs: Double = 5000,
                         folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil,
                         frameRecipient: ProcessIdentity? = nil,
+                        sensitiveIntent: Bool = false,
+                        hasHighRiskDialog: Bool = false,
                         preDispatchCheck: (() -> String?)? = nil) -> ExecOutcome {
         // Evaluate pre-dispatch fence BEFORE clearing `cancelled`, so a stale command
         // queued before an emergency stop can never overwrite `executor.cancelled = false`.
@@ -731,10 +770,15 @@ public final class Executor {
         // path (AX, pid or HID), including keys held earlier. Where keys go only
         // to the shared app, no system shortcut either. Text typed while cmd or
         // control is held would be shortcuts too.
-        if case .holdMouse = cmd, sharedDisplay != nil || requireSharedDisplay {
+        if case .holdMouse = cmd {
             let current = pointerLocation()
             let p = mode == .drive ? CGPoint(x: current.x, y: current.y) : lastPoint
-            guard acceptsSharedDisplayPoint(p) else {
+            if sharedDisplay != nil || requireSharedDisplay {
+                guard acceptsSharedDisplayPoint(p) else {
+                    return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                }
+            }
+            if mode == .drive, let p, hitsOwnFloatingWindow(p) {
                 return ExecOutcome(ok: false, error: "off_target_window", via: "none")
             }
         }
@@ -800,7 +844,7 @@ public final class Executor {
                 guard acceptsSharedDisplayPoint(cursor) else {
                     return ExecOutcome(ok: false, error: "off_target_window", via: "none")
                 }
-            case .drag(_, _, let x2, let y2):
+            case .drag(_, _, let x2, let y2, let waypoints):
                 let drop = mapping.map { m -> CGPoint in
                     let g = m.toGlobal(Double(x2), Double(y2))
                     return CGPoint(x: g.x, y: g.y)
@@ -808,9 +852,23 @@ public final class Executor {
                 guard acceptsSharedDisplayPoint(cursor), acceptsSharedDisplayPoint(drop) else {
                     return ExecOutcome(ok: false, error: "off_target_window", via: "none")
                 }
+                if let m = mapping {
+                    for wp in waypoints {
+                        let g = m.toGlobal(Double(wp.x), Double(wp.y))
+                        guard acceptsSharedDisplayPoint(CGPoint(x: g.x, y: g.y)) else {
+                            return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                        }
+                    }
+                }
             default:
                 break
             }
+        }
+        // Drive own-floating-window safety (`CAP-UX-04` / #419): refuse Drive pointer actions
+        // landing on StarDive's own floating UI (including a dragged Agent Island) with
+        // zero-delivery `off_target_window` rather than letting `IslandPanel.sendEvent` swallow them.
+        if mode == .drive, driveHitsOwnFloatingWindow(cmd, cursor: cursor, mapping: mapping) {
+            return ExecOutcome(ok: false, error: "off_target_window", via: "none")
         }
         if case .wait(let ms) = cmd {
             guard waitCancelable(ms: ms) else {
@@ -826,13 +884,19 @@ public final class Executor {
                 if let pt { reviewPoints.append(pt) }
             } else {
                 if let pt = cursor { reviewPoints.append(pt) }
-                if case .drag(_, _, let x2, let y2) = cmd, let m = mapping {
+                if case .drag(_, _, let x2, let y2, let waypoints) = cmd, let m = mapping {
+                    for wp in waypoints {
+                        let g = m.toGlobal(Double(wp.x), Double(wp.y))
+                        reviewPoints.append(CGPoint(x: g.x, y: g.y))
+                    }
                     let drop = m.toGlobal(Double(x2), Double(y2))
                     reviewPoints.append(CGPoint(x: drop.x, y: drop.y))
                 }
             }
             for pt in reviewPoints {
-                switch guardCheck.review(point: pt, verb: cmd.verb) {
+                switch guardCheck.review(point: pt, verb: cmd.verb,
+                                         sensitiveIntent: sensitiveIntent,
+                                         hasHighRiskDialog: hasHighRiskDialog) {
                 case .proceed:
                     continue
                 case .cancelled(let reason):
@@ -1283,6 +1347,7 @@ public final class Executor {
         // Direct pixel receipts stay scoped to the process. Only
         // planned input needs the additional dispatch diagnostics.
         var observed = ["pid": String(pid)]
+        observed.merge(backgroundTargetMetadata(for: pid), uniquingKeysWith: { a, _ in a })
         if !directPixels && reviewedProcess == nil { observed["front"] = frontmostPID() == pid ? "1" : "0" }
         let sentBefore = postedCount
         var t = clock.now()
@@ -1431,9 +1496,25 @@ public final class Executor {
         let t = clock.now()
         let result = press()
         if result == .actionUnsupported { return nil }
+        var obs = ["pid": String(target.pid)]
+        obs.merge(backgroundTargetMetadata(for: target.pid), uniquingKeysWith: { a, _ in a })
+        if result != .success { obs["posted"] = "1" }
         return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
-                           via: "ax-press", postedAt: t, observed: ["pid": String(target.pid)],
+                           via: "ax-press", postedAt: t, observed: obs,
                            planned: planned, cursor: point)
+    }
+
+    /// Structural app identity of a background target process (bundle ID + display name, never field contents).
+    private func backgroundTargetMetadata(for pid: pid_t) -> [String: String] {
+        guard let running = NSRunningApplication(processIdentifier: pid) else { return [:] }
+        var meta: [String: String] = [:]
+        if let bundle = running.bundleIdentifier, !bundle.isEmpty {
+            meta["target_bundle"] = bundle
+        }
+        if let name = running.localizedName, !name.isEmpty {
+            meta["target_app"] = name
+        }
+        return meta
     }
 
     /// Passive leaf content inside a button/link/menu item whose hit may safely
@@ -1493,8 +1574,10 @@ public final class Executor {
                 let t = clock.now()
                 let result = n.press()
                 if result == .actionUnsupported { return nil }
+                var obs = n.summary()
+                if result != .success { obs["posted"] = "1" }
                 return ExecOutcome(ok: result == .success, error: result == .success ? nil : "press_unverified",
-                                   via: "ax-press", postedAt: t, observed: n.summary(),
+                                   via: "ax-press", postedAt: t, observed: obs,
                                    planned: planned, cursor: cursor)
             }
             guard Self.passiveLeafRoles.contains(n.role) else { break }
@@ -1569,7 +1652,8 @@ public final class Executor {
         if let veto = activePreDispatchCheck?() { return ExecOutcome(ok: false, error: veto, via: "none") }
         guard !cancelled else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
         guard field.setRange(range), field.readRange() == range, !cancelled else {
-            return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-select-all", postedAt: t)
+            return ExecOutcome(ok: false, error: "selection_unverified", via: "ax-select-all", postedAt: t,
+                               observed: ["posted": "1"])
         }
         let newSelection = SelectedAll(pid: pid, field: field, matchesFocus: matchesFocus, range: range, valueHash: value.hashValue)
         let kept = stateLock.withLock { () -> Bool in
@@ -1577,7 +1661,10 @@ public final class Executor {
             _selectedAll = newSelection
             return true
         }
-        guard kept else { return ExecOutcome(ok: false, error: "stale_target", via: "ax-select-all", postedAt: t) }
+        guard kept else {
+            return ExecOutcome(ok: false, error: "stale_target", via: "ax-select-all", postedAt: t,
+                               observed: ["posted": "1"])
+        }
         return ExecOutcome(ok: true, via: "ax-select-all", postedAt: t, planned: planned)
     }
 
@@ -1602,7 +1689,8 @@ public final class Executor {
         let via = attribute == kAXSelectedTextAttribute ? "ax-insert" : "ax-value"
         guard field.set(attribute, text), waitForAXValue(field, matching: { Self.normalizeAXText($0) == expected }) != nil else {
             // An ambiguous write must never be retried as an append.
-            return ExecOutcome(ok: false, error: "replacement_unverified", via: via, postedAt: t)
+            return ExecOutcome(ok: false, error: "replacement_unverified", via: via, postedAt: t,
+                               observed: ["posted": "1"])
         }
         return ExecOutcome(ok: true, via: via, postedAt: t, observed: field.summary(), planned: planned)
     }
@@ -1711,7 +1799,8 @@ public final class Executor {
         let t = clock.now()
         let append = attribute == kAXValueAttribute
         let via = append ? "ax-value" : "ax-insert"
-        let unverified = ExecOutcome(ok: false, error: "insertion_unverified", via: via, postedAt: t, planned: planned)
+        let unverified = ExecOutcome(ok: false, error: "insertion_unverified", via: via, postedAt: t,
+                                     observed: ["posted": "1"], planned: planned)
         guard field.set(attribute, value) else { return unverified }
         if let original, let expected {
             let before = Self.normalizeAXText(original)
@@ -1754,7 +1843,8 @@ public final class Executor {
         let t = clock.now()
         guard f.pid == app.pid, !cancelled else { return ExecOutcome(ok: false, error: "stale_target", via: "none") }
         guard f.perform(action) else {
-            return ExecOutcome(ok: false, error: "press_unverified", via: "ax-confirm", postedAt: t, planned: planned)
+            return ExecOutcome(ok: false, error: "press_unverified", via: "ax-confirm", postedAt: t,
+                               observed: ["posted": "1"], planned: planned)
         }
         return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: f.summary, planned: planned)
     }
@@ -2090,7 +2180,8 @@ public final class Executor {
             } else if node.actions.contains(kAXPressAction) {
                 guard isCurrent(), !cancelled else { return fail("stale_target") }
                 guard node.perform(kAXPressAction) else {
-                    return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t, cursor: center)
+                    return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t,
+                                       observed: ["posted": "1"], cursor: center)
                 }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
             }

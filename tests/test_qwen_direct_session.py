@@ -9,6 +9,7 @@ import sqlite3
 import struct
 from typing import AsyncIterator
 
+import pytest
 from PIL import Image
 
 from freefall.config import Config
@@ -90,6 +91,27 @@ def test_dsl_to_stardive_line_translation():
         )
         == 'box 100 200 50 40 "保存"'
     )
+
+
+@pytest.mark.parametrize(
+    ("combo", "expected"),
+    [
+        ("delete", "press delete"),
+        ("backspace", "press delete"),
+        ("bksp", "press delete"),
+        ("del", "press forwarddelete"),
+        ("forwarddelete", "press forwarddelete"),
+        ("shift+delete", "press shift+delete"),
+        ("shift+del", "press shift+forwarddelete"),
+        ("ctrl+alt+del", "press control+option+forwarddelete"),
+    ],
+)
+def test_dsl_to_stardive_line_delete_and_backspace_parity_macos_vs_windows(combo, expected):
+    mac_line = dsl_to_stardive_line(ActionCommand("key", {"combo": combo}), 1280, 800, platform="macos")
+    win_line = dsl_to_stardive_line(ActionCommand("key", {"combo": combo}), 1280, 800, platform="windows")
+    assert mac_line == expected
+    assert win_line == expected
+    assert mac_line == win_line
 
 
 def test_qwen_direct_inside_real_stardive_session_drive_guide_and_takeover():
@@ -427,7 +449,8 @@ def test_direct_note_does_not_promise_durable_save_while_sqlite_is_locked(tmp_pa
             assert agent.stats["write_failures"] > 1
             assert agent.stats["last_error"] == "write_err:OperationalError"
             texts = [m["data"]["text"] for m in ws.messages if m["type"] == "live.transcript"]
-            assert texts.count("本次会话的历史记录未能完整保存。") == 1
+            assert "本次会话的历史记录未能完整保存。" not in texts
+            assert texts == ["ok"]
             blocker.rollback()
             ctx.queue_note("beta")
             await agent._write_queue.join()

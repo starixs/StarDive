@@ -159,7 +159,7 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
     match (chars.next(), chars.next()) {
         (Some(c), None) if c.is_ascii_alphanumeric() => Ok(Vk::Code(c.to_ascii_uppercase() as u16)),
         (Some(c), None) => Ok(Vk::NeedsLayout(c)),
-        _ => Err(format!("unsupported Windows key: {key}")),
+        _ => Err(format!("bad_command: unsupported Windows key: {key}")),
     }
 }
 
@@ -311,10 +311,10 @@ impl<'a> TypingWatch<'a> {
     pub fn check(&mut self, held: &Held) -> Result<(), String> {
         let input = (self.user_input)();
         if input == u64::MAX {
-            return Err("interrupted: the input hooks are lost".into());
+            return Err("mode_unavailable: input hooks are lost".into());
         }
         if input != self.input_at_start {
-            return Err("interrupted: user input while typing".into());
+            return Err("stale_context: user input while typing".into());
         }
         (self.modifiers)(held)?;
         let now = (self.front)();
@@ -538,7 +538,10 @@ pub fn drive_checked(
                         .into(),
                 );
             }
-            return Err("input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into());
+            return Err(
+                "post_permission_denied: SendInput was blocked part way (UIPI or a secure desktop); held keys released"
+                    .into(),
+            );
         }
         i = end;
     }
@@ -757,8 +760,20 @@ mod tests {
         assert_eq!(virtual_key("f13").unwrap(), Vk::Code(0x7C));
         assert_eq!(virtual_key("F24").unwrap(), Vk::Code(0x87));
         assert_eq!(virtual_key(";").unwrap(), Vk::NeedsLayout(';'));
-        assert!(virtual_key("f25").is_err());
-        assert!(virtual_key("hyper").is_err());
+        assert!(
+            virtual_key("f25")
+                .unwrap_err()
+                .starts_with("bad_command: unsupported Windows key:")
+        );
+        assert!(
+            virtual_key("hyper")
+                .unwrap_err()
+                .starts_with("bad_command: unsupported Windows key:")
+        );
+        assert_eq!(
+            virtual_key("fn").unwrap_err(),
+            "bad_command: unsupported Windows key: fn"
+        );
         assert!(is_extended("left") && !is_extended("a"));
         assert_eq!(virtual_key("ArrowLeft").unwrap(), Vk::Code(0x25));
         assert_eq!(virtual_key("arrow_up").unwrap(), Vk::Code(0x26));
@@ -1284,13 +1299,13 @@ mod tests {
                 pauses += 1;
                 assert_eq!(h.names(), ["shift"], "the pause sees what the agent holds");
                 if stop.get() {
-                    Err("interrupted: user input while typing".into())
+                    Err("stale_context: user input while typing".into())
                 } else {
                     Ok(())
                 }
             },
         );
-        assert_eq!(r.unwrap_err(), "interrupted: user input while typing");
+        assert_eq!(r.unwrap_err(), "stale_context: user input while typing");
         assert_eq!(pauses, 2, "stopped at the first pause after the stop");
         assert_eq!(
             sent.len(),
@@ -1338,12 +1353,13 @@ mod tests {
         assert!(w.check(&held).is_ok());
         assert!(w.check(&held).is_ok(), "nothing changed");
         input.set(8); // a key or button press, or a scroll, by the user
-        assert!(w.check(&held).unwrap_err().starts_with("interrupted"));
+        assert!(w.check(&held).unwrap_err().starts_with("stale_context"));
 
         reset();
         let mut w = watch();
         input.set(u64::MAX); // the hooks are lost
-        assert!(w.check(&held).unwrap_err().contains("hooks are lost"));
+        let lost_err = w.check(&held).unwrap_err();
+        assert!(lost_err.starts_with("mode_unavailable") && lost_err.contains("hooks are lost"));
 
         reset();
         let mut w = watch();
@@ -1448,14 +1464,14 @@ mod tests {
             &mut |ms, _| {
                 assert_eq!(ms, TYPE_GAP_MS);
                 if sent.get() == 5 {
-                    Err("interrupted: user input while typing".into())
+                    Err("stale_context: user input while typing".into())
                 } else {
                     Ok(())
                 }
             },
         )
         .unwrap_err();
-        assert_eq!(err, "interrupted: user input while typing");
+        assert_eq!(err, "stale_context: user input while typing");
         assert_eq!(sent.get(), 5);
     }
 

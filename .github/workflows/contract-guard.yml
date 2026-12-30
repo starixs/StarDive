@@ -1,0 +1,82 @@
+# Fast, required PR guard enforcing Brain<->Client contract synchronization,
+# bidirectional Mac<->Windows parity (Scheme A), and cross-language contract
+# tests (Python + Rust). Read-only token, pinned action commits, no secrets.
+name: Contract Guard
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contract-guard-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: "1.98.1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  contract-guard:
+    name: contract-guard
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check contract sync and Mac-Windows parity guard
+        env:
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+        run: python3 scripts/ci/check_contract_guard.py --event "$GITHUB_EVENT_NAME"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Cache Python package downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cache/uv
+            ~/.cache/pip
+          key: py-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            py-cache-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Python contract and protocol spec tests
+        run: |
+          make venv
+          .venv/bin/python -m pytest -p no:cacheprovider -q tests/test_client_contract.py tests/test_protocol_spec.py tests/test_contract_guard_ci.py
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            clients/target
+          key: cargo-contract-guard-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('clients/Cargo.lock') }}
+          restore-keys: |
+            cargo-contract-guard-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Rust toolchain (pinned)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Rust contract and protocol spec tests
+        run: |
+          cargo test --locked --manifest-path clients/Cargo.toml -p freefall-client-core --test client_contract --test spec
+          cargo test --locked --manifest-path clients/Cargo.toml -p freefall-protocol --test spec

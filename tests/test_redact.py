@@ -229,3 +229,20 @@ def test_batch_redaction_uses_one_snapshot_per_turn_and_refreshes(monkeypatch):
         assert scrub(f"say {value}") == f"say {MARK}"
         assert scrub(f"result {proxy}") == f"result {MARK}"
     assert len(calls) == 2
+
+
+def test_masking_preserves_prefixes_spacing_and_repeated_matches(monkeypatch):
+    from freefall.redact import batch_redactor
+    from freefall.stardive.context import sanitize_memory_text
+
+    # Exercise the pattern replacements independently of local credentials.
+    monkeypatch.setattr("freefall.redact.configured_secrets", list)
+    monkeypatch.setattr("freefall.redact.proxy_passwords", list)
+    scrub = batch_redactor()
+    assert scrub("Bearer    demo-value Basic second-value") == "Bearer [redacted] Basic [redacted]"
+    assert scrub("Authorization: Token sample-value") == "Authorization: Token [redacted]"
+    assert scrub("?key=demo-value&sig=second-value") == "?key=[redacted]&sig=[redacted]"
+    assert sanitize_memory_text("密码：1234  otp 5678", scrub=scrub) == "密码：[redacted]  otp [redacted]"
+    assert sanitize_memory_text("type hello\n输入 文本", redact_type_lines=True, scrub=scrub) == (
+        "type [redacted]\n输入 [redacted]"
+    )

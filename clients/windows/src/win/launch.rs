@@ -86,13 +86,13 @@ fn is_default_browser_path(path: &str) -> bool {
 fn check(epoch: LaunchEpoch) -> Result<(), String> {
     super::interrupt::check()?;
     let Some((input, motion)) = monitor::motion_epoch() else {
-        return Err("input: stopped".into());
+        return Err("mode_unavailable: stopped".into());
     };
     if input != epoch.input {
-        return Err("input: stopped".into());
+        return Err("stale_context: user input during launch".into());
     }
     if motion != epoch.motion && !launch_motion_allowed(epoch.cursor, current_cursor_pos()) {
-        return Err("input: stopped".into());
+        return Err("stale_context: user pointer motion during launch".into());
     }
     Ok(())
 }
@@ -329,7 +329,7 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
     if !desktop || display_spec.is_none() {
         return Err("off_target_window".into());
     }
-    let (input, motion) = monitor::motion_epoch().ok_or("input: stopped")?;
+    let (input, motion) = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
     let epoch = LaunchEpoch {
         input,
         motion,

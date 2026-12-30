@@ -1237,6 +1237,10 @@ impl WinCapture {
     }
 }
 
+fn dpi_to_scale_factor(dpi: u32) -> f64 {
+    (dpi as f64 / 96.0).max(1.0)
+}
+
 struct RoiEncodeRequest<'a> {
     surface_region: [f64; 4],
     dpi: u32,
@@ -1350,6 +1354,10 @@ impl Capture for WinCapture {
                 origin: [m.rect[0] as f64, m.rect[1] as f64],
             })
             .collect()
+    }
+
+    fn display_scale_factor(&self, display: u32) -> f64 {
+        dpi_to_scale_factor(self.display_dpi(display))
     }
 
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
@@ -1961,5 +1969,15 @@ mod frame_pool_tests {
         let result = drain_frames(|| frames.next().unwrap(), |f| closed.push(f));
         assert_eq!(result.unwrap_err().code(), DXGI_ERROR_DEVICE_REMOVED);
         assert_eq!(closed, [1, 2]);
+    }
+
+    #[test]
+    fn dpi_to_scale_factor_maps_windows_dpi_to_logical_scale() {
+        use super::dpi_to_scale_factor;
+        assert_eq!(dpi_to_scale_factor(96), 1.0);
+        assert_eq!(dpi_to_scale_factor(144), 1.5);
+        assert_eq!(dpi_to_scale_factor(192), 2.0);
+        assert_eq!(dpi_to_scale_factor(0), 1.0);
+        assert_eq!(dpi_to_scale_factor(72), 1.0);
     }
 }

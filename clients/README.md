@@ -1,6 +1,7 @@
 # StarDive command-line clients for Windows and Linux
 
 For voice control on Windows, see the [desktop app on main](windows-app/README.md).
+For cross-platform behavioral rules and bidirectional macOS ↔ Windows parity, see [`docs/design/client-contract.md`](../docs/design/client-contract.md) and [`protocol/client-contract/parity_matrix.json`](../protocol/client-contract/parity_matrix.json) (run the contract suites in [`protocol/client-contract/README.md`](../protocol/client-contract/README.md)).
 
 Rust workspace: `core` (shared, OS-neutral), `windows`, `linux`. The macOS app is the Swift package in `app/`. Cargo package names keep the upstream prefix. Built executables use the StarDive name.
 
@@ -198,5 +199,6 @@ client says another StarDive is running and to close it first, and exits 3.
 
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
-Linux: `x11rb` 0.13.2, `zbus` 5.13.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
-Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).
+The Linux client requires Rust 1.87 or later for `zbus` 5.19.2. It uses
+`x11rb` 0.13.2 and optionally `pipewire` 0.9.2 (requires libpipewire-0.3
+and clang). The pure Rust `jpeg-encoder` 0.6.1 is shared across platforms.

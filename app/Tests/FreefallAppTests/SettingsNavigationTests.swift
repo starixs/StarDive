@@ -33,28 +33,30 @@ import Testing
 
     state.speechModel = "sensevoice:small"
     state.voiceLanguage = ""
-    let zhNotice = try #require(state.voiceErrorNotice(for: ErrorEvent(code: "audio", message: "No speech heard"), chineseUI: true))
-    #expect(zhNotice.short == "未识别到语音")
-    #expect(zhNotice.full.contains("未识别到语音"))
-    #expect(zhNotice.full.contains("设置 → 语音"))
+    let audioDecision = CompanionNotice.classify(
+        ErrorEvent(code: "audio", message: "No speech heard", terminal: true, category: "voice"),
+        taskActive: false
+    )
+    #expect(audioDecision.paneClass == .voice)
+    #expect(audioDecision.notice.short == "No speech heard")
+    #expect(audioDecision.notice.full == "No speech heard")
 
-    let enNotice = try #require(state.voiceErrorNotice(for: ErrorEvent(code: "audio", message: "No speech heard"), chineseUI: false))
-    #expect(enNotice.short == "No speech heard")
-    #expect(enNotice.full.contains("Settings > Voice"))
+    let bareAudio = CompanionNotice.error(code: "audio", message: "", category: "voice")
+    #expect(bareAudio.short == tr("未能识别语音", "I could not hear that"))
 
-    // Receiving the brain's "No speech heard" error routes Settings to Voice and updates overlay + card.
-    let session = ClientSession(config: SessionConfig())
+    // Receiving the brain's audio error routes Settings to Voice and updates overlay + card regardless of prose wording.
+    let session = ClientSession(config: SessionConfig(), overlay: state.overlay)
     state.session = session
     state.wire(session)
     session.handle(try Envelope(type: EventType.error, ts: 0,
-                                data: JSONValue.from(ErrorEvent(code: "audio", message: "No speech heard"))))
+                                data: JSONValue.from(ErrorEvent(code: "audio", message: "No speech heard", terminal: true, category: "voice"))))
     #expect(state.answerIsProblem)
     #expect(state.problemSettingsPane == .voice)
-    #expect(state.overlay.model.labelText == tr("未识别到语音", "No speech heard"))
+    #expect(state.overlay.model.labelText == "No speech heard")
 
     // Non-voice task error routes back to General; privacy/capture issues route to Privacy.
     session.handle(try Envelope(type: EventType.error, ts: 0,
-                                data: JSONValue.from(ErrorEvent(code: "task", message: "HTTP 429 rate limit"))))
+                                data: JSONValue.from(ErrorEvent(code: "task", message: "HTTP 429 rate limit", terminal: true, category: "network"))))
     #expect(state.problemSettingsPane == .general)
     state.arkCaptureIssue = "screen recording denied"
     #expect(state.problemSettingsPane == .privacy)

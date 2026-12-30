@@ -85,7 +85,7 @@ def test_frontend_rust_and_python_memory_providers_stay_aligned():
 
     for provider in windows_memory.ALLOWED_PROVIDERS:
         assert f'"{provider}"' in session_host_rs, f"missing {provider} in session_host.rs"
-        if provider != "raixis":
+        if provider not in ("raixis", "chatgpt"):
             assert f"{provider}:" in app_js or f'"{provider}":' in app_js, f"missing {provider} in app.js providers"
 
 

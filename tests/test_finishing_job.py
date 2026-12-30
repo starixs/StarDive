@@ -10,6 +10,7 @@ stand-in planner answers at once. No network, model or real input."""
 import asyncio
 import contextlib
 import json
+import os
 
 from freefall.config import Config
 from freefall.server import Hub
@@ -39,6 +40,7 @@ def no_model(monkeypatch):
 async def app():
     """The app's connection: it reads every event (into a queue) and acks every command."""
     hub = Hub(Config(provider="openai:gpt-6-luna", decider="fake", stt="fake:search"), owner_token=APP_OWNER_TOKEN)
+    hub._peer_resolver = lambda _writer: (os.getpid(), "test")
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             await send(

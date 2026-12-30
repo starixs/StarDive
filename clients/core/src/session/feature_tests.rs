@@ -10,7 +10,6 @@ use std::{
 
 #[derive(Clone, Default)]
 struct Desktop {
-    evidence: Rc<Cell<u8>>,
     copied: Rc<Cell<Option<[u32; 4]>>>,
     copied_png: Rc<RefCell<Option<String>>>,
     drawn: Rc<RefCell<Vec<String>>>,
@@ -27,7 +26,7 @@ impl Capture for Desktop {
         unreachable!()
     }
     fn review_stamp(&mut self, _: u32, _: Option<(i32, i32)>) -> Option<Vec<u8>> {
-        Some(vec![self.evidence.get()])
+        Some(vec![0])
     }
     fn copy_region(&mut self, seq: u32, r: [u32; 4]) -> Result<(), String> {
         assert_eq!(seq, 1);
@@ -112,117 +111,244 @@ fn cmd(line: &str) -> WireCommand {
 }
 
 #[test]
-fn emergency_revokes_local_card_before_worker_cleanup() {
-    use crate::final_gate::RunInterrupt;
-
-    let (mut c, _peer, _, h) = fixture();
-    let run = RunInterrupt::default();
-    c.final_gate().bind_run(run.clone());
-    let mut action = cmd("click 10 20");
-    action.confirm_handoff = Some(true);
-    action.sensitive_intent = Some(true);
-    let obs = c.execute(&action).observed.unwrap();
-    let id = "local-c1";
-    c.handle(&BrainEvent::ConfirmRequest(ConfirmRequest {
-        confirm_id: id.into(),
-        cmd_id: Some("c1".into()),
-        summary: obs["confirm_summary"].as_str().unwrap().into(),
-        countdown_s: 30.,
-        voice: None,
-    }))
-    .unwrap();
-    assert!(c.review_active(id));
-    run.stop();
-    assert!(!c.review_active(id));
-    assert!(c.send_confirm_reply(id, true).is_err());
-    c.send_user_stop().unwrap();
-    c.reset_stopped_for_new_run();
-    c.final_gate().bind_run(RunInterrupt::default());
-    assert!(!c.review_active(id));
-    assert!(!c.stopped());
-    assert!(h.posted.borrow().is_empty());
+fn retired_legacy_local_review_never_mints_local_card_or_retries_same_cmd_id() {
+    // Non-Live commands (seed_live=false, epoch=None) must NOT enter the retired
+    // legacy `local-` review / same-cmd_id retry path even if `confirm_handoff` is set.
+    for (line, expected_err) in [
+        ("click 10 20", "local_ax_guard_cancelled"),
+        ("click 100 40", "local_ax_guard_timeout"),
+        ("press shift+forwarddelete", "local_ax_guard_cancelled"),
+    ] {
+        let (mut c, _peer, _, h) = fixture();
+        assert!(
+            c.local_review_enabled(),
+            "input.local_confirm capability remains enabled for Dialogue Consent"
+        );
+        let mut a = cmd(line);
+        a.confirm_handoff = Some(true);
+        a.sensitive_intent = Some(true);
+        let refusal = c.execute(&a);
+        assert!(!refusal.ok, "{line}");
+        assert_eq!(refusal.error.as_deref(), Some(expected_err), "{line}");
+        assert_eq!(refusal.observed, json!({"via": "none", "posted": "0"}), "{line}");
+        assert!(c.dialogue_confirm.is_none());
+        assert!(h.posted.borrow().is_empty());
+    }
 }
 
 #[test]
-fn local_gate_only_releases_the_exact_approved_action_once() {
-    for line in ["click 10 20", "click 100 40", "press shift+delete"] {
-        for case in [
-            "accept",
-            "deny",
-            "timeout",
-            "no_decision",
-            "drift",
-            "restored",
-            "mismatch",
-            "token",
-            "missing",
-            "wrong_id",
-            "interrupt",
-            "epoch",
-            "read_only",
-            "stop",
-        ] {
-            let (mut c, _peer, d, h) = fixture();
-            let mut a = cmd(line);
-            a.confirm_handoff = Some(true);
-            a.sensitive_intent = Some(true);
-            let refusal = c.execute(&a);
-            assert_eq!(refusal.error.as_deref(), Some("local_ax_guard_confirm"), "{line}");
-            let obs = refusal.observed.unwrap();
-            assert_eq!(obs["posted"], "0");
-            assert_eq!(obs["via"], "none");
-            assert!(!obs.to_string().contains("secret") && !obs.to_string().contains("draft"));
-            assert!(h.posted.borrow().is_empty());
-            let id = "local-c1";
-            c.handle(&BrainEvent::ConfirmRequest(ConfirmRequest {
-                confirm_id: id.into(),
-                cmd_id: Some("c1".into()),
-                summary: obs["confirm_summary"].as_str().unwrap().into(),
-                countdown_s: 30.,
-                voice: None,
-            }))
-            .unwrap();
-            if case == "timeout" {
-                c.review.as_mut().unwrap().deadline = Instant::now();
+fn seen_commands_unlimited_monotonic_intervals_and_non_canonical_dedup() {
+    let mut seen = SeenCommands::new();
+
+    // 1. 600 monotonic canonical IDs compress into a single interval and never evict #1.
+    for n in 1u64..=600 {
+        assert!(seen.take(&format!("c_{n:012}")));
+    }
+    assert_eq!(seen.intervals, vec![(1, 600)]);
+    assert!(!seen.take("c_000000000001"));
+    assert!(!seen.take("c_000000000300"));
+    assert!(!seen.take("c_000000000600"));
+
+    // 2. Arbitrary string IDs past 512 ("first" + "2".."513") do not evict at 512.
+    assert!(seen.take("first"));
+    for n in 2..=513 {
+        assert!(seen.take(&n.to_string()));
+    }
+    assert!(!seen.take("first"));
+    assert!(!seen.take("2"));
+    assert!(!seen.take("513"));
+
+    // 3. Non-canonical variants never collide with canonical c_000000000001.
+    for variant in ["c_1", "c_0000000000001", "c_000000000000"] {
+        assert!(
+            seen.take(variant),
+            "{variant} must not collide with canonical c_000000000001"
+        );
+        assert!(!seen.take(variant), "replay of {variant} must be rejected");
+    }
+
+    // 4. Out-of-order + gap + u64::MAX boundary.
+    let mut ooo = SeenCommands::new();
+    assert!(ooo.take("c_000000000003"));
+    assert!(ooo.take("c_000000000001"));
+    assert!(ooo.take("c_000000000002"));
+    assert_eq!(ooo.intervals, vec![(1, 3)]);
+    assert!(!ooo.take("c_000000000001"));
+    assert!(!ooo.take("c_000000000002"));
+    assert!(!ooo.take("c_000000000003"));
+
+    let mut gapped = SeenCommands::new();
+    assert!(gapped.take("c_000000000001"));
+    for n in 3u64..=605 {
+        assert!(gapped.take(&format!("c_{n:012}")));
+    }
+    assert_eq!(gapped.intervals, vec![(1, 1), (3, 605)]);
+    assert!(!gapped.take("c_000000000001"));
+    assert!(gapped.take("c_000000000002"));
+    assert_eq!(gapped.intervals, vec![(1, 605)]);
+    assert!(!gapped.take("c_000000000002"));
+
+    let max_id = format!("c_{}", u64::MAX);
+    let prev_max_id = format!("c_{}", u64::MAX - 1);
+    assert!(gapped.take(&max_id));
+    assert!(gapped.take(&prev_max_id));
+    assert!(!gapped.take(&max_id));
+    assert!(!gapped.take(&prev_max_id));
+
+    // 5. Clear starts fresh from c_000000000001; defensive cap applies only to non-canonical IDs.
+    gapped.clear();
+    assert!(gapped.take("c_000000000001"));
+
+    let mut capped = SeenCommands::with_other_capacity(2);
+    for n in 1u64..=10 {
+        assert!(capped.take(&format!("c_{n:012}")));
+    }
+    assert!(!capped.take("c_000000000001"));
+    let taken: Vec<bool> = ["a", "b", "c", "c", "b", "a"]
+        .into_iter()
+        .map(|s| capped.take(s))
+        .collect();
+    assert_eq!(taken, vec![true, true, true, false, false, true]);
+}
+
+#[test]
+fn dialogue_consent_end_to_end_through_real_command_queue_enforces_once_and_drops_replay() {
+    use crate::transport::{Incoming, Transport};
+
+    fn parse_cmds(cmds: Value) -> BrainEvent {
+        BrainEvent::parse(
+            &json!({"type": ev::COMMANDS, "id": "e", "session": "dialogue", "ts": 1.0, "data": {"cmds": cmds}})
+                .to_string(),
+        )
+        .unwrap()
+    }
+
+    fn take_results(rx: &mut MemTransport) -> Option<Vec<Value>> {
+        let mut results = Vec::new();
+        while let Some(Incoming::Text(raw)) = rx.recv(Duration::from_millis(20)).unwrap() {
+            let env: Value = serde_json::from_str(&raw).unwrap();
+            if env["type"] == ev::COMMAND_RESULTS {
+                results.extend(env["data"]["results"].as_array().unwrap().iter().cloned());
             }
-            if case != "no_decision" {
-                c.send_confirm_reply(id, case != "deny").unwrap();
-            }
-            a.confirm_token = Some(obs["confirm_token"].as_str().unwrap().into());
-            a.confirm_handoff = None;
-            match case {
-                "drift" => d.evidence.set(1),
-                "restored" => {
-                    d.evidence.set(1);
-                    c.review.as_mut().unwrap().checked -= Duration::from_secs(1);
-                    c.poll_user().unwrap();
-                    d.evidence.set(0);
-                }
-                "mismatch" => a.line = "click 7 8".into(),
-                "missing" => {
-                    a.confirm_token = None;
-                    a.sensitive_intent = None;
-                }
-                "wrong_id" => a.cmd_id = "another".into(),
-                "interrupt" => {
-                    c.final_gate.record_interrupt(1., true);
-                }
-                "token" => a.confirm_token = Some("wrong".into()),
-                "epoch" => a.epoch = Some(9),
-                "read_only" => a.readonly_mode = Some(true),
-                "stop" => {
-                    c.release_input();
-                }
-                _ => {}
-            }
-            let result = c.execute(&a);
-            assert_eq!(result.ok, case == "accept", "{line} {case} {result:?}");
-            let count = h.posted.borrow().len();
-            assert_eq!(count > 0, case == "accept");
-            a.confirm_token = Some(obs["confirm_token"].as_str().unwrap().into());
-            assert!(!c.execute(&a).ok);
-            assert_eq!(h.posted.borrow().len(), count);
         }
+        (!results.is_empty()).then_some(results)
+    }
+
+    for case in ["approve", "reject", "timeout", "takeover"] {
+        let (tx, mut rx) = mem_pair();
+        let (mut b, h) = fakes::backends();
+        let d = NoStampDesktop {
+            snap: Rc::new(RefCell::new(AxReadOutcome::Resolved(AxTargetSnapshot {
+                role: "Button".into(),
+                title: "删除".into(),
+                ..Default::default()
+            }))),
+        };
+        let probe = DialogueProbe::default();
+        b.capture = Box::new(d.clone());
+        b.ax = Box::new(d.clone());
+        b.probe = Box::new(probe);
+        let mut cfg = ClientConfig::new("windows");
+        cfg.platform = Some("windows".into());
+        cfg.owner_token = Some("owner".into());
+        cfg.confirm = ConfirmPolicy::Defer;
+        let mut c = Client::new(cfg, tx, b);
+        c.session = Some("dialogue".into());
+        c.seed_live = true;
+        c.frames.push_back((
+            1,
+            Mapping {
+                frame: [1000, 1000],
+                region: [0., 0., 1920., 1080.],
+            },
+        ));
+        c.seq = 1;
+
+        let first = json!({
+            "cmd_id": "c_000000000001",
+            "line": "click 500 500",
+            "seq": 1,
+            "frame_seq": 1,
+            "mode": "drive",
+            "epoch": 1,
+            "confirm_handoff": true,
+            "sensitive_intent": true
+        });
+        c.handle(&parse_cmds(json!([&first]))).unwrap();
+        let ask_results = take_results(&mut rx).expect("expected initial confirm handoff receipt");
+        assert_eq!(ask_results.len(), 1);
+        assert_eq!(ask_results[0]["ok"], false);
+        assert_eq!(ask_results[0]["error"], "local_ax_guard_confirm");
+        assert_eq!(ask_results[0]["observed"]["via"], "none");
+        assert_eq!(ask_results[0]["observed"]["posted"], "0");
+        let token = ask_results[0]["observed"]["confirm_token"]
+            .as_str()
+            .expect("cfm_ token")
+            .to_string();
+        assert!(token.starts_with("cfm_"));
+        assert!(h.posted.borrow().is_empty());
+
+        // Replaying the original cmd_id through the real queue must be silently dropped by seen_cmd_ids.
+        c.handle(&parse_cmds(json!([&first]))).unwrap();
+        assert!(
+            take_results(&mut rx).is_none(),
+            "replayed cmd_id must emit no duplicate receipt"
+        );
+        assert!(h.posted.borrow().is_empty());
+
+        let mut retry = json!({
+            "cmd_id": "c_000000000002",
+            "line": "click 500 500",
+            "seq": 1,
+            "frame_seq": 1,
+            "mode": "drive",
+            "epoch": 2,
+            "confirm_token": &token,
+            "sensitive_intent": true
+        });
+        match case {
+            "reject" => {
+                retry["confirm_token"] = json!("cfm_rejected_wrong");
+            }
+            "timeout" => {
+                c.dialogue_confirm.as_mut().unwrap().deadline = Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
+            }
+            "takeover" => {
+                c.final_gate.record_interrupt_with_takeover(c.now() + 0.1, false, true);
+            }
+            _ => {}
+        }
+        c.handle(&parse_cmds(json!([&retry]))).unwrap();
+        let retry_results = take_results(&mut rx).expect("expected retry receipt");
+        assert_eq!(retry_results.len(), 1);
+        assert_eq!(retry_results[0]["ok"], case == "approve", "{case}: {retry_results:?}");
+        let posted_after_retry = h.posted.borrow().len();
+        assert_eq!(posted_after_retry > 0, case == "approve", "{case}");
+
+        // Duplicate approve with a fresh cmd_id and the same single-use token must deliver zero times.
+        let dup_approve = json!({
+            "cmd_id": "c_000000000003",
+            "line": "click 500 500",
+            "seq": 1,
+            "frame_seq": 1,
+            "mode": "drive",
+            "epoch": 3,
+            "confirm_token": &token,
+            "sensitive_intent": true
+        });
+        c.handle(&parse_cmds(json!([dup_approve]))).unwrap();
+        let dup_results = take_results(&mut rx).expect("expected duplicate approve refusal");
+        assert_eq!(dup_results[0]["ok"], false);
+        assert_eq!(dup_results[0]["error"], "stale_target");
+        assert_eq!(dup_results[0]["observed"], json!({"via": "none", "posted": "0"}));
+        assert_eq!(h.posted.borrow().len(), posted_after_retry);
+
+        // Replaying the retry cmd_id itself must be silently dropped by seen_cmd_ids.
+        c.handle(&parse_cmds(json!([&retry]))).unwrap();
+        assert!(take_results(&mut rx).is_none());
+        assert_eq!(h.posted.borrow().len(), posted_after_retry);
     }
 }
 
@@ -273,7 +399,7 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
         assert!(!c.execute(&cmd(bad)).ok, "{bad}");
     }
     assert!(d.copied.get().is_none());
-    let receipt = c.execute(&copy).observed.unwrap();
+    let receipt = c.execute(&copy).observed;
     assert_eq!(receipt["copied"], "picture");
     assert_eq!(receipt["highlighted"], true);
     assert_eq!(d.copied.get(), Some([1, 2, 40, 30]));
@@ -286,7 +412,7 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
         width: Some(40),
         height: Some(30),
     });
-    let img_receipt = c.execute(&copy_with_img).observed.unwrap();
+    let img_receipt = c.execute(&copy_with_img).observed;
     assert_eq!(img_receipt["copied"], "picture");
     assert_eq!(img_receipt["highlighted"], false);
     assert!(d.copied.get().is_none());
@@ -307,7 +433,7 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
     d.secure.set(true);
     assert_eq!(c.execute(&roi_copy).error.as_deref(), Some("secure_input"));
     d.secure.set(false);
-    let roi_receipt = c.execute(&roi_copy).observed.unwrap();
+    let roi_receipt = c.execute(&roi_copy).observed;
     assert_eq!(roi_receipt["copied"], "picture");
     assert_eq!(roi_receipt["highlighted"], false);
     assert_eq!(d.copied_png.borrow().as_deref(), Some("Uk9J"));
@@ -317,7 +443,7 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
         width: Some(20),
         height: Some(20),
     });
-    let edge_receipt = c.execute(&edge_copy).observed.unwrap();
+    let edge_receipt = c.execute(&edge_copy).observed;
     assert_eq!(edge_receipt["copied"], "picture");
     assert_eq!(edge_receipt["highlighted"], true);
     assert_eq!(d.copied_png.borrow().as_deref(), Some("RURHRQ=="));
@@ -814,14 +940,7 @@ fn gate1_epoch_floor_advances_only_when_live_or_epoch_observed_and_nack_sent() {
     let stale_res = c.execute(&cmd);
     assert!(!stale_res.ok);
     assert_eq!(stale_res.error.as_deref(), Some("stale_context"));
-    assert_eq!(
-        stale_res
-            .observed
-            .as_ref()
-            .and_then(|v| v.get("posted"))
-            .and_then(|v| v.as_str()),
-        Some("0")
-    );
+    assert_eq!(stale_res.observed.get("posted").and_then(|v| v.as_str()), Some("0"));
     assert_eq!(h.posted.borrow().len(), posted_after_t1);
 
     cmd.cmd_id = "t3_ok".into();
@@ -948,7 +1067,7 @@ fn gate3_covers_all_pointer_verbs_and_drag_drop_target_with_zero_delivery_receip
         assert_eq!(res.error.as_deref(), Some("stale_target"), "{line}");
         assert_eq!(
             res.observed,
-            Some(json!({"via": "none", "posted": "0"})),
+            json!({"via": "none", "posted": "0"}),
             "{line} must include zero-delivery proof so fastbrain can replan"
         );
         assert_eq!(*checked.borrow(), expected_checks, "{line} ROI check points");
@@ -1234,7 +1353,7 @@ fn dialogue_consent_handoff_survives_missing_review_stamp_new_cmd_id_epoch_and_s
     let refusal = c.execute(&first);
     assert!(!refusal.ok);
     assert_eq!(refusal.error.as_deref(), Some("local_ax_guard_confirm"));
-    let obs = refusal.observed.expect("confirm handoff receipt");
+    let obs = refusal.observed;
     assert_eq!(obs["via"], "none");
     assert_eq!(obs["posted"], "0");
     let token = obs["confirm_token"].as_str().expect("confirm_token");
@@ -1288,41 +1407,58 @@ fn dialogue_consent_sensitive_delete_key_prompts_then_executes_with_token() {
         ..Default::default()
     }));
 
-    // Non-sensitive backspace (e.g. typo fix) executes immediately without nagging.
-    let mut typo = cmd("press backspace");
-    typo.cmd_id = "typo-1".into();
-    typo.epoch = Some(1);
-    typo.confirm_handoff = Some(true);
-    typo.sensitive_intent = Some(false);
-    assert!(c.execute(&typo).ok);
-    let posted_after_typo = h.posted.borrow().len();
-    assert!(posted_after_typo > 0);
+    // Per R-G4-07 / AXG-11: plain Backspace / Delete and Ctrl+Delete inside a Document
+    // execute without client Gate 4 veto even when sensitive_intent is true.
+    let mut epoch = 0u64;
+    for (line, sensitive) in [
+        ("press backspace", false),
+        ("press backspace", true),
+        ("press delete", true),
+        ("press ctrl+delete", true),
+        ("press ctrl+backspace", true),
+    ] {
+        epoch += 1;
+        let before = h.posted.borrow().len();
+        let mut key_cmd = cmd(line);
+        key_cmd.cmd_id = format!("exempt-{epoch}");
+        key_cmd.epoch = Some(epoch);
+        key_cmd.confirm_handoff = Some(true);
+        key_cmd.sensitive_intent = Some(sensitive);
+        let res = c.execute(&key_cmd);
+        assert!(res.ok, "{line} (sensitive={sensitive}) should execute: {res:?}");
+        assert!(h.posted.borrow().len() > before, "{line} should post");
+    }
 
-    // Sensitive backspace ("把文档里这句话删掉") triggers Dialogue Consent handoff.
-    let mut del = cmd("press backspace");
-    del.cmd_id = "del-1".into();
-    del.epoch = Some(2);
-    del.confirm_handoff = Some(true);
-    del.sensitive_intent = Some(true);
-    let ask = c.execute(&del);
+    // Genuine destructive delete chord (Shift+ForwardDelete) triggers Dialogue Consent handoff.
+    let posted_before_chord = h.posted.borrow().len();
+    epoch += 1;
+    let mut chord = cmd("press shift+forwarddelete");
+    chord.cmd_id = "del-chord-1".into();
+    chord.epoch = Some(epoch);
+    chord.confirm_handoff = Some(true);
+    chord.sensitive_intent = Some(true);
+    let ask = c.execute(&chord);
     assert!(!ask.ok);
     assert_eq!(ask.error.as_deref(), Some("local_ax_guard_confirm"));
-    let obs = ask.observed.expect("confirm handoff receipt");
+    let obs = ask.observed;
+    assert_eq!(obs["via"], "none");
+    assert_eq!(obs["posted"], "0");
     let token = obs["confirm_token"].as_str().unwrap().to_string();
     let summary = obs["confirm_summary"].as_str().unwrap();
-    assert!(summary.contains("删除"), "summary should mention deletion: {summary}");
-    assert_eq!(h.posted.borrow().len(), posted_after_typo);
+    assert!(summary.contains("Shift+Delete"), "unexpected summary: {summary}");
+    assert_eq!(h.posted.borrow().len(), posted_before_chord);
 
-    // Retry after spoken "授权" with new cmd_id and epoch=3 executes cleanly.
-    let mut retry = cmd("press backspace");
-    retry.cmd_id = "del-2".into();
-    retry.epoch = Some(3);
+    // Retry after spoken approval with new cmd_id and higher epoch executes cleanly.
+    epoch += 1;
+    let mut retry = cmd("press shift+forwarddelete");
+    retry.cmd_id = "del-chord-2".into();
+    retry.epoch = Some(epoch);
     retry.confirm_token = Some(token);
     retry.confirm_handoff = None;
     retry.sensitive_intent = Some(true);
     let res = c.execute(&retry);
-    assert!(res.ok, "approved sensitive delete should execute: {res:?}");
-    assert!(h.posted.borrow().len() > posted_after_typo);
+    assert!(res.ok, "approved destructive delete chord should execute: {res:?}");
+    assert!(h.posted.borrow().len() > posted_before_chord);
 }
 
 #[test]
@@ -1353,7 +1489,7 @@ fn dialogue_consent_rejects_process_switch_ax_mutation_takeover_and_wrong_token(
         first.sensitive_intent = Some(true);
         let ask = c.execute(&first);
         assert_eq!(ask.error.as_deref(), Some("local_ax_guard_confirm"), "{case}");
-        let token = ask.observed.unwrap()["confirm_token"].as_str().unwrap().to_string();
+        let token = ask.observed["confirm_token"].as_str().unwrap().to_string();
 
         let mut retry = cmd("click 500 500");
         retry.cmd_id = "c-retry".into();
@@ -1488,7 +1624,7 @@ fn dialogue_consent_uses_extended_uia_budget_and_emits_zero_pii_diagnostics() {
     let ask_res = c.execute(&ask);
     assert_eq!(ask_res.error.as_deref(), Some("local_ax_guard_confirm"));
     assert_eq!(d.last_budget_ms.get(), ax_guard::APPROVED_QUERY_BUDGET_MS);
-    let token = ask_res.observed.unwrap()["confirm_token"].as_str().unwrap().to_string();
+    let token = ask_res.observed["confirm_token"].as_str().unwrap().to_string();
     let diag1 = c.drain_dialogue_diagnostics();
     assert_eq!(diag1, vec![("dialogue_confirm_issued", Some("click"), Some(11))]);
 
@@ -1510,10 +1646,7 @@ fn dialogue_consent_uses_extended_uia_budget_and_emits_zero_pii_diagnostics() {
     ask.cmd_id = "ask-2".into();
     ask.epoch = Some(4);
     let ask_res2 = c.execute(&ask);
-    let token2 = ask_res2.observed.unwrap()["confirm_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let token2 = ask_res2.observed["confirm_token"].as_str().unwrap().to_string();
     let _ = c.drain_dialogue_diagnostics();
     d.roi_mutated.set(true);
     retry.cmd_id = "retry-2".into();
@@ -1539,7 +1672,7 @@ fn dialogue_consent_survives_listening_label_and_clears_on_paused_or_confirm_req
         let res = c.execute(&ask);
         assert_eq!(res.error.as_deref(), Some("local_ax_guard_confirm"));
         let _ = c.drain_dialogue_diagnostics();
-        res.observed.unwrap()["confirm_token"].as_str().unwrap().to_string()
+        res.observed["confirm_token"].as_str().unwrap().to_string()
     };
 
     // 1. Live turn returns to "Listening" while waiting for user's spoken "确认",
@@ -1660,6 +1793,8 @@ fn dialogue_consent_survives_listening_label_and_clears_on_paused_or_confirm_req
         audio_rate: None,
         replay_id: None,
         error: None,
+        error_code: None,
+        error_category: None,
     }))
     .unwrap();
     retry.cmd_id = "retry-after-live-off".into();
@@ -1773,7 +1908,7 @@ fn round1_pr1_batch_flush_dedup_and_send_chord_guards() {
     assert!(!preserves_dialogue_confirm("open \"Notepad\""));
 
     // Confirm token minted for `click 500 500` MUST NOT authorize an unrelated `open "App"` or `wait`.
-    let tok = res.observed.unwrap()["confirm_token"].as_str().unwrap().to_string();
+    let tok = res.observed["confirm_token"].as_str().unwrap().to_string();
     let mut hijack = cmd("open \"Notepad\"");
     hijack.cmd_id = "hijack-open".into();
     hijack.epoch = Some(2);

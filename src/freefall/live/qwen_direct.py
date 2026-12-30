@@ -1,8 +1,11 @@
+# @contract: docs/design/client-contract.md (§1.2,§5) & protocol/client-contract/budget_params.json,parity_matrix.json — keep Brain/macOS/Windows symmetric
 """Qwen live conversation. Product input uses the shared StarDive session gate."""
 
 from __future__ import annotations
 
 import asyncio
+import difflib
+import hashlib
 import inspect
 import json
 import logging
@@ -24,7 +27,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .. import raixis_auth
-from ..act.keys import ALIASES as _KEY_ALIASES, KEY_CODES as _KEY_CODES
+from ..act.keys import ALIASES as _KEY_ALIASES, KEY_CODES as _KEY_CODES, MODIFIERS, normalize_key
 from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import is_stop
@@ -32,6 +35,8 @@ from ..capture.ring import shows_after
 from ..commands import Command, MUTATING, parse_line, quote
 from ..platforms import resolve_platform
 from ..config import (
+    LIVE_DEFAULT_CHECKPOINT_SECONDS,
+    LIVE_DEFAULT_CHECKPOINT_TOKENS,
     LIVE_DEFAULT_MAX_SECONDS,
     LIVE_DEFAULT_MAX_STEPS,
     LIVE_DEFAULT_MAX_TOKENS,
@@ -82,7 +87,6 @@ from freefall.stardive.context import (
     ContextManager,
     KeychainUnavailableError,
     TurnRecord,
-    _contains_sensitive_intent,
     classify_utterance,
     compact_lines_budget,
     contains_sensitive_secret,
@@ -116,7 +120,7 @@ from ..stardive.memory_policy import (
 )
 from ..stardive.pointer_trail import HumanPointerTrail
 from ..stardive.private_replay import PrivateReplay
-from ..stardive.progress import TaskProgress
+from freefall.stardive.progress import TaskProgress, action_command_signature
 from freefall.ui_surface import (
     CAP_UI_SURFACE,
     SurfaceValidationError,
@@ -326,7 +330,9 @@ def _is_roi_fullscreen_coord_echo(
 _MAX_STICKY_ROI_STEPS = 24
 _MAX_STICKY_ROI_NO_CHANGE_STREAK = 2
 _STICKY_ROI_LARGE_CHANGE_RATIO = 0.35
-_STICKY_ROI_VERBS = frozenset({"click", "double_click", "right_click", "type", "key", "wait", "scroll", "drag"})
+_STICKY_ROI_VERBS = frozenset(
+    {"click", "double_click", "right_click", "type", "key", "hold_key", "release_key", "wait", "scroll", "drag"}
+)
 _MUTATING_HIRES_VERIFY_VERBS = frozenset({"click", "double_click", "right_click", "type", "key", "drag"})
 _STICKY_ROI_HARD_EXIT_RCPTS = (
     "->stale_context",
@@ -441,6 +447,10 @@ def _replay_norm_key(cmd: ActionCommand) -> str | None:
     if v in ("click", "double_click", "right_click") and "x" in cmd.args and "y" in cmd.args:
         return f"norm:{v}:{int(cmd.args['x'])},{int(cmd.args['y'])}"
     if v == "drag" and all(k in cmd.args for k in ("x1", "y1", "x2", "y2")):
+        pts = cmd.args.get("points")
+        if isinstance(pts, list) and len(pts) > 2:
+            path = ";".join(f"{int(p[0])},{int(p[1])}" for p in pts)
+            return f"norm:drag:{path}"
         return f"norm:drag:{int(cmd.args['x1'])},{int(cmd.args['y1'])}->{int(cmd.args['x2'])},{int(cmd.args['y2'])}"
     if v == "scroll" and all(k in cmd.args for k in ("x", "y", "dx", "dy")):
         return f"norm:scroll:{int(cmd.args['x'])},{int(cmd.args['y'])}:{int(cmd.args['dx'])},{int(cmd.args['dy'])}"
@@ -544,18 +554,13 @@ def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
 
 
 def _normalize_dsl_key(name: str, *, platform: str | None = None) -> str | None:
-    """Normalize a DSL key name by explicit client `platform`, never host `sys.platform`."""
+    """Normalize a DSL key name to the cross-platform canonical key name (R-CMD-09)."""
+    _ = platform
     k = name.strip().lower()
     if not k:
         return None
     if len(k) == 1 and k in _KEY_CODES:
         return k
-    is_windows = (platform or "").strip().lower() in {"windows", "win32", "win"}
-    if is_windows:
-        if k == "delete":
-            return "forwarddelete"
-        if k in ("backspace", "bksp"):
-            return "backspace"
     canon = _KEY_ALIASES.get(k, k)
     return canon if canon in _KEY_CODES else None
 
@@ -615,6 +620,10 @@ def dsl_to_stardive_line(
     if v == "move":
         return f"move {px(int(cmd.args['x']))} {py(int(cmd.args['y']))}"
     if v == "drag":
+        pts = cmd.args.get("points")
+        if isinstance(pts, list) and len(pts) > 2:
+            flat = " ".join(f"{px(int(p[0]))} {py(int(p[1]))}" for p in pts)
+            return f"drag {flat}"
         return (
             f"drag {px(int(cmd.args['x1']))} {py(int(cmd.args['y1']))} "
             f"{px(int(cmd.args['x2']))} {py(int(cmd.args['y2']))}"
@@ -639,6 +648,12 @@ def dsl_to_stardive_line(
         if len(raw) == 1 and raw.isprintable() and not raw.isspace():
             return f"type {quote(raw)}"
         return None
+    if v in ("hold_key", "release_key"):
+        raw = str(cmd.args.get("key", "")).strip()
+        norm = normalize_key(raw)
+        if not norm or norm not in MODIFIERS:
+            return None
+        return ("hold " if v == "hold_key" else "release ") + norm
     if v == "copy":
         if width < 8 or height < 8:
             return None
@@ -680,6 +695,14 @@ class _LiveContext(ContextManager):
         self._pending_vfs_futures: set[asyncio.Future[Any]] = set()
         self._notes_seq = 0
         self._note_log_tail: deque[tuple[int, str]] = deque(maxlen=16)
+        self._scoped_goal: PrimaryGoal | None = None
+        self._scoped_compacted = ""
+        self._scoped_note_lines: list[str] = []
+        self._scoped_notes = ""
+        self._pre_floor_history_steps: set[int] = set()
+        self._pre_floor_failure_ids: set[int] = set()
+        self._pre_floor_steering_ids: set[int] = set()
+        self._pre_floor_action_count = 0
 
     def _fail_pending_vfs_futures(self, error: str = "memory_disabled") -> None:
         for fut in list(self._pending_vfs_futures):
@@ -691,21 +714,148 @@ class _LiveContext(ContextManager):
     voice_floor: int | None = None
     retire_previous_items = False
 
+    def begin_isolated_task(self) -> None:
+        self.voice_floor = self.step_count
+        self._scoped_goal = None
+        self._scoped_compacted = ""
+        self._scoped_note_lines = []
+        self._scoped_notes = ""
+        self._pre_floor_history_steps = set(self.history_frame_steps())
+        self._pre_floor_failure_ids = {id(f) for f in self._failures}
+        self._pre_floor_steering_ids = {id(n) for n in self._steering_notes}
+        self._pre_floor_action_count = len(self._live_actions)
+
     def begin_voice(self, *, continuing: bool) -> None:
         self.retire_previous_items = not continuing
         if not continuing:
-            self.voice_floor = self.step_count
+            self.begin_isolated_task()
 
-    def live_snapshot(self, **kwargs: Any) -> str:
+    def _sync_scoped_notes_diff(self, before_text: str, after_text: str) -> None:
+        """Project only current-task edits from the store's already-redacted full document."""
+        before_lines = before_text.splitlines()
+        after_lines = after_text.splitlines()
+        scoped = list(self._scoped_note_lines)
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before_lines, after_lines).get_opcodes():
+            if tag == "equal":
+                continue
+            if tag in ("delete", "replace"):
+                removed = before_lines[i1:i2]
+                if removed:
+                    for old_line in removed:
+                        try:
+                            scoped.remove(old_line)
+                        except ValueError:
+                            pass
+            if tag in ("insert", "replace"):
+                scoped.extend(after_lines[j1:j2])
+        self._scoped_note_lines = scoped
+        self._scoped_notes = compact_lines_budget("\n".join(scoped), max_chars=1200, leading_newline=True)
+
+    def add_note(self, text: str) -> None:
+        safe = redact_memory_text(text, limit=400)
+        super().add_note(text)
+        if safe:
+            note = f"[step {self._step_counter}] {safe}"
+            self._scoped_note_lines.append(note)
+            self._scoped_notes = compact_lines_budget("\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True)
+
+    def vfs_patch(
+        self,
+        path: str,
+        *,
+        old: str,
+        new: str,
+        expected_revision: int | None = None,
+        create_if_missing: bool = False,
+    ) -> dict[str, Any]:
+        before_text = self.store.read_file(self._prefix + "vfs/notes.md") or ""
+        res = super().vfs_patch(
+            path,
+            old=old,
+            new=new,
+            expected_revision=expected_revision,
+            create_if_missing=create_if_missing,
+        )
+        if res.get("ok") and not res.get("unchanged") and res.get("path") == "vfs/notes.md":
+            after_text = self.store.read_file(self._prefix + "vfs/notes.md") or ""
+            self._sync_scoped_notes_diff(before_text, after_text)
+        return res
+
+    def _visible_live_notes(self) -> str:
         if self.voice_floor is None:
-            return super().live_snapshot(**kwargs)
+            return self._live_notes.lstrip("\n")
+        return self._scoped_notes.lstrip("\n")
+
+    def _visible_compacted_summary(self) -> str:
+        if self.voice_floor is None:
+            return sanitize_compacted_summary(self._compacted_summary, max_chars=1200)
+        return sanitize_compacted_summary(self._scoped_compacted, max_chars=1200) if self._scoped_compacted else ""
+
+    def live_snapshot(
+        self,
+        *,
+        include_compacted: bool = False,
+        include_goal: bool = False,
+        include_history_index: bool = False,
+    ) -> str:
+        if self.voice_floor is None:
+            return super().live_snapshot(
+                include_compacted=include_compacted,
+                include_goal=include_goal,
+                include_history_index=include_history_index,
+            )
         floor = self.voice_floor
+        goal = (
+            self._scoped_goal
+            if (
+                include_goal
+                and self._scoped_goal is not None
+                and self._scoped_goal.status not in ("done", "cancelled", "error")
+                and bool(self._scoped_goal.text.strip())
+            )
+            else None
+        )
+        steering = [n for n in self._steering_notes if n.step_id > floor and id(n) not in self._pre_floor_steering_ids]
+        compacted = self._visible_compacted_summary() if include_compacted else ""
         lines = [line for line in self._live_actions if (m := re.match(r"^\[step (\d+)\]", line)) and int(m[1]) > floor]
-        notes = [n.text for n in self._steering_notes if n.step_id > floor]
-        failures = [f.format_line() for f in self.snapshot_failures().values() if f.step_id > floor]
-        if not (lines or notes or failures):
+        failures = [
+            f.format_line()
+            for f in self.snapshot_failures().values()
+            if f.step_id > floor and id(f) not in self._pre_floor_failure_ids
+        ]
+        frame_steps = (
+            [s for s in self.history_frame_steps() if s > floor and s not in self._pre_floor_history_steps]
+            if include_history_index
+            else []
+        )
+        vfs_notes = self._visible_live_notes()
+        if not (goal or steering or compacted or lines or failures or frame_steps or vfs_notes):
             return ""
-        return "\n".join(["[MEMORY SNAPSHOT]", "Current task (reference only):", *lines, *notes, *failures])
+        parts = ["[MEMORY SNAPSHOT]"]
+        if goal is not None:
+            goal_source = ", voice ASR; spoken names may be homophones" if goal.source == "voice" else ""
+            parts.append(f"Primary goal (step {goal.step_id}{goal_source}): {goal.text[:600]}")
+        if steering:
+            parts.append("Steering notes: " + " | ".join(f"[step {n.step_id}] {n.text}" for n in steering))
+        if compacted:
+            parts.append("Compacted summary:\n" + compacted)
+        if lines:
+            parts.append("Current task (reference only):\n" + "\n".join(lines))
+        if failures:
+            parts.append("Failed actions & avoid zones (do not repeat same failed area):\n" + "\n".join(failures))
+        if frame_steps:
+            parts.append("History frames (load_history STEP_ID): " + ", ".join(str(s) for s in frame_steps))
+        if vfs_notes:
+            parts.append("VFS vfs/notes.md:\n" + wrap_vfs_untrusted_block(vfs_notes, limit=1200))
+        return "\n".join(parts)
+
+    def snapshot_durable_key(self, snapshot: str | None = None) -> str:
+        if self.voice_floor is None:
+            return super().snapshot_durable_key(snapshot)
+        text = self.live_snapshot(include_compacted=True, include_goal=True, include_history_index=True) if snapshot is None else snapshot
+        if not text:
+            return ""
+        return "scoped:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
     previewing = False
     steering = False
@@ -717,7 +867,16 @@ class _LiveContext(ContextManager):
             return "steering"
         if self.steering:
             kwargs["force_steering"] = True
-        return super().record_user_intent(text, **kwargs)
+        prev_goal = self._primary_goal
+        kind = super().record_user_intent(text, **kwargs)
+        if self._primary_goal is not None and self._primary_goal is not prev_goal:
+            self._scoped_goal = self._primary_goal
+        return kind
+
+    def set_primary_goal_status(self, status: str, *, persist: bool = True) -> None:
+        super().set_primary_goal_status(status, persist=persist)
+        if self._scoped_goal is not None and self._primary_goal is not None:
+            self._scoped_goal = self._primary_goal
 
     @property
     def generation(self) -> int:
@@ -760,7 +919,7 @@ class _LiveContext(ContextManager):
     def queue_turn(self, turn: TurnRecord, text: str, receipt: str, *, generation: int | None = None) -> None:
         if generation is not None and generation != self._rev:
             return
-        sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
+        sensitive = self._current_turn_sensitive(turn)
         scrub = batch_redactor()
         turn.user_text = sanitize_memory_text(turn.user_text, scrub=scrub)
         turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive, scrub=scrub)
@@ -786,6 +945,8 @@ class _LiveContext(ContextManager):
         self._notes_seq += 1
         self._note_log_tail.append((self._notes_seq, note))
         self._live_notes = compact_lines_budget(f"{self._live_notes}\n{note}", max_chars=1200, leading_newline=True)
+        self._scoped_note_lines.append(note)
+        self._scoped_notes = compact_lines_budget("\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True)
         self._durable_rev += 1
         self._enqueue_write(
             None,
@@ -836,6 +997,7 @@ class _LiveContext(ContextManager):
         ):
             return
         self._primary_goal = None
+        self._scoped_goal = None
         self._goal = None
         self._header_goal = None
         self._steering_notes.clear()
@@ -899,6 +1061,13 @@ class _LiveContext(ContextManager):
         self._rev += 1
         self._revoke_rev += 1
         self._voice_goal = ""
+        self._scoped_goal = None
+        self._scoped_compacted = ""
+        self._scoped_note_lines.clear()
+        self._scoped_notes = ""
+        self._pre_floor_history_steps.clear()
+        self._pre_floor_failure_ids.clear()
+        self._pre_floor_steering_ids.clear()
         self._pending.clear()
         self._note_log_tail.clear()
         self._fail_pending_vfs_futures("memory_disabled")
@@ -946,12 +1115,23 @@ class _LiveContext(ContextManager):
             self._compacted_summary = sanitize_compacted_summary(
                 f"{self._compacted_summary}\n{safe_summary}".strip(), max_chars=1200
             )
+            if self.voice_floor is not None:
+                floor = self.voice_floor
+                kept_lines = [
+                    line
+                    for line in safe_summary.splitlines()
+                    if not (m := re.match(r"^- step (\d+):", line)) or int(m[1]) > floor
+                ]
+                if kept_lines:
+                    self._scoped_compacted = sanitize_compacted_summary(
+                        f"{self._scoped_compacted}\n" + "\n".join(kept_lines), max_chars=1200
+                    )
             self._enqueue_write(
                 None,
                 partial(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary, scope=self._prefix),
             )
         if self.voice_floor is not None:
-            return self.live_snapshot()
+            return self.live_snapshot(include_compacted=True, include_goal=True, include_history_index=True)
         tasks = list(self._live_tasks.values())
         if self._voice_goal:
             tasks.append(self._voice_goal)
@@ -1021,6 +1201,12 @@ class _LiveContext(ContextManager):
             if target_store.path == ":memory:":
                 persist_one()
                 return
+            if step is not None:
+                # Let ready stop/disable callbacks run before dispatching a disk turn.
+                # Check again under the store lock if revocation races the worker.
+                await asyncio.sleep(0)
+                if rev != self._rev:
+                    return
             result = await asyncio.to_thread(persist_one)
             if step is not None and result is not None and rev == self._rev:
                 self._record_archive_id(step, result)
@@ -1103,6 +1289,8 @@ class QwenDirectLiveAgent:
         stall_limit: float | None = None,
         max_turn_seconds: float | None = None,
         max_turn_tokens: int | None = None,
+        checkpoint_tokens: int | None = None,
+        checkpoint_seconds: float | None = None,
         milestone_interval: int | None = None,
         cruise_budget: int = CRUISE_TOKEN_BUDGET,
         system_prompt: str | None = None,
@@ -1135,9 +1323,12 @@ class QwenDirectLiveAgent:
         cfg = getattr(session, "cfg", None)
         cfg_steps = getattr(cfg, "live_max_steps", LIVE_DEFAULT_MAX_STEPS)
         self._explicit_max_steps = max_steps is not None
-        self.max_steps = max(1, int(max_steps)) if max_steps is not None else max(1, int(cfg_steps))
+        raw_steps = int(max_steps) if max_steps is not None else int(cfg_steps)
+        self.max_steps = max(0, raw_steps)
         if max_observe_steps is not None:
             self.max_observe_steps = max(0, int(max_observe_steps))
+        elif self.max_steps <= 0:
+            self.max_observe_steps = 0
         elif self._explicit_max_steps and self.max_steps <= 4:
             # Tiny explicit step limits (e.g. unit-test harnesses with max_steps=1..4) stay strict.
             self.max_observe_steps = 0
@@ -1149,6 +1340,13 @@ class QwenDirectLiveAgent:
         self.max_turn_seconds = float(cfg_secs) if max_turn_seconds is None else float(max_turn_seconds)
         cfg_toks = getattr(cfg, "live_max_tokens", LIVE_DEFAULT_MAX_TOKENS)
         self.max_turn_tokens = int(cfg_toks) if max_turn_tokens is None else int(max_turn_tokens)
+        cfg_ckpt_toks = getattr(cfg, "live_checkpoint_tokens", LIVE_DEFAULT_CHECKPOINT_TOKENS)
+        self.checkpoint_tokens = max(0, int(cfg_ckpt_toks) if checkpoint_tokens is None else int(checkpoint_tokens))
+        cfg_ckpt_secs = getattr(cfg, "live_checkpoint_seconds", LIVE_DEFAULT_CHECKPOINT_SECONDS)
+        self.checkpoint_seconds = max(
+            0.0, float(cfg_ckpt_secs) if checkpoint_seconds is None else float(checkpoint_seconds)
+        )
+        self._current_consecutive_waits = 0
         cfg_ms = getattr(cfg, "live_milestone_interval", LIVE_DEFAULT_MILESTONE_INTERVAL)
         self.milestone_interval = int(cfg_ms) if milestone_interval is None else int(milestone_interval)
         self.cruise_budget = cruise_budget
@@ -1246,6 +1444,7 @@ class QwenDirectLiveAgent:
             resolved_scope = self._compute_scope_key(resolved_db)
         self._opened: tuple[str, str | None] | None = None
         self._opened_windows_wire: dict[str, Any] | None = None
+        self._held_keys: list[str] = []
         self._custom_system_prompt = system_prompt
         self._memory_revoked = False
         self._closed = False
@@ -1416,7 +1615,35 @@ class QwenDirectLiveAgent:
             return ""
         return live_context() or ""
 
-    def _effective_base_prompt(self) -> str:
+    _UI_SURFACE_HINT_RE = re.compile(
+        r"(?:倒计时|计时器|秒表|待办|清单|便签|卡片|提取.*(?:复制|填入)|多候选|浮窗|悬浮窗|"
+        r"countdown|timer|stopwatch|checklist|todo\s+list|keyvalue|choices\s+card|pin\s+card)",
+        re.I,
+    )
+    _VFS_HINT_RE = re.compile(
+        r"(?:笔记|草稿|备忘|暂存|记忆|会话记录|修订|多行记录|scratchpad|notes?\.md|\bnotes?\b|\bdraft\b|\bvfs\b|memory)",
+        re.I,
+    )
+
+    def _needs_ui_surface_prompt(self, user_hint: str) -> bool:
+        if CAP_UI_SURFACE not in getattr(self.s, "capabilities", ()):
+            return False
+        if getattr(self.s, "active_ui_surfaces", None):
+            return True
+        return bool(user_hint and self._UI_SURFACE_HINT_RE.search(user_hint))
+
+    def _needs_vfs_prompt(self, user_hint: str) -> bool:
+        if not self._can_use_vfs():
+            return False
+        if (
+            (getattr(self, "stats", None) or {}).get("vfs_ops", 0) > 0
+            or bool(self.context._visible_live_notes())
+            or getattr(self.context, "compactions", 0) > 0
+        ):
+            return True
+        return bool(user_hint and self._VFS_HINT_RE.search(user_hint))
+
+    def _effective_base_prompt(self, *, user_hint: str = "") -> str:
         if self._custom_system_prompt is not None:
             return self._custom_system_prompt
         platform = resolve_platform(getattr(self.s, "platform", None))
@@ -1434,16 +1661,9 @@ class QwenDirectLiveAgent:
             )
             find_shortcut = "key ctrl+f"
             bottom_shortcut = "key ctrl+end / key end"
-        prompt = (
-            DEFAULT_SYSTEM_PROMPT.replace(
-                "- draw_label X Y TEXT",
-                '- draw_label X Y TEXT (or callout X Y [tone=info|warn|error|ok|note] "TEXT")',
-            )
-            .replace("- key COMBO", key_hint)
-            .replace(
-                "- clear",
-                "- copy X Y W H (将画面中 (X,Y,W,H) 区域截为图片复制到剪贴板；目标较小时先 inspect 再 copy)\n- clear",
-            )
+        prompt = DEFAULT_SYSTEM_PROMPT.replace("- key COMBO", key_hint).replace(
+            "- clear",
+            "- copy X Y W H (将画面中 (X,Y,W,H) 区域截为图片复制到剪贴板；目标较小时先 inspect 再 copy)\n- clear",
         )
         prompt += (
             "9. 巡航帧（cruise）是经过降采样的低清快速预览图，切勿误以为自己看得清小字或密集按钮而直接盲读、盲点。"
@@ -1468,7 +1688,10 @@ class QwenDirectLiveAgent:
             next_rule += 1
         prompt += (
             f"{next_rule}. 按交互语义选输入方式：离散网格/棋盘/列表项移动或翻页，优先用键盘方向键"
-            "（key left/right/up/down）、翻页键或快捷键，仅拖拽滑块、框选或画布移动时用 drag。"
+            "（key left/right/up/down）、翻页键或快捷键，仅拖拽滑块、框选、画布移动或画布绘图时用 drag。"
+            "在画布/白板应用内画曲线、圆或自由图形时，在同一行用多点 drag X1 Y1 X2 Y2 X3 Y3 ...（6-24个轮廓点）一笔落画，不要只画浮层标注。"
+            "连续多选相邻卡牌、滑块或列表条目时，优先用水平 drag 一次扫选，若误带相邻项再 click 取消。"
+            "需要按住修饰键多选点击或修饰拖拽时，用 hold_key 修饰键 + 点击/拖拽 + release_key 修饰键，结束后必须松开。"
             "若上一步 drag 或 scroll 派发后画面无变化，不要重复同一方式，改用键盘方向键、点击内容区聚焦后翻页或页内搜索。\n"
             f"{next_rule + 1}. 自主匹配浏览策略与速度：非精细化快速定位（找关键词、找特定条目、直接看末尾）"
             f"优先用 {find_shortcut} 页内搜索、{bottom_shortcut} 跳底、key pagedown 或大步长快滑（如 scroll 500 500 0 800）；"
@@ -1477,7 +1700,7 @@ class QwenDirectLiveAgent:
             f"{next_rule + 2}. 用户要求截取屏幕某个区域/卡片放到剪贴板时，直接输出 copy X Y W H"
             "（0-1000 归一化左上角与宽高），不要用系统截图快捷键（如 cmd+shift+4）。\n"
         )
-        if CAP_UI_SURFACE in getattr(self.s, "capabilities", ()):
+        if self._needs_ui_surface_prompt(user_hint):
             prompt += (
                 f"{next_rule + 3}. 当用户要求本地倒计时/秒表、可勾选待办便签、结构化信息复制/填入卡或富多候选列表时，"
                 '可输出一行 ui JSON（例如 ui {"preset":"countdown","duration_s":10,"label":"倒计时"}、'
@@ -1489,7 +1712,7 @@ class QwenDirectLiveAgent:
                 "其他桌面任务请直接用系统应用或键鼠完成；严禁用 ui 替代高危确认。\n"
             )
             next_rule += 1
-        if self._can_use_vfs():
+        if self._needs_vfs_prompt(user_hint):
             prompt += (
                 f"{next_rule + 3}. 会话本地记忆文件（VFS）仅在需要检索或精确局部修订多行笔记/草稿时使用；"
                 "单行短记录优先用 note TEXT。可用命令："
@@ -1795,8 +2018,41 @@ class QwenDirectLiveAgent:
         # A normal mute can retire the worker before Session detaches this agent.
         return self._worker is not None and self._worker.done() and not self._retiring
 
+    async def _release_held_keys(self) -> None:
+        """Release any modifier keys still held by this agent on turn end, cancel, or close."""
+        if not self._held_keys:
+            return
+        keys = list(reversed(self._held_keys))
+        self._held_keys.clear()
+        ring = getattr(self.s, "ring", None)
+        frame = ring.newest() if ring is not None else None
+        if frame is None:
+            return
+        from ..server.dispatch import LiveStep
+
+        if self._pending_confirm is not None:
+            # Release stuck modifiers via `release all` while a Gate 4 confirm_token is
+            # awaiting user verbal approval so client confirmation state is never wiped.
+            parsed = parse_line("release all", width=frame.width, height=frame.height)
+            if isinstance(parsed, Command):
+                with suppress(Exception):
+                    step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
+                    async with asyncio.timeout(1.5):
+                        await self.s.dispatch(parsed, step)
+            return
+
+        for k in keys:
+            parsed = parse_line(f"release {k}", width=frame.width, height=frame.height)
+            if not isinstance(parsed, Command):
+                continue
+            with suppress(Exception):
+                step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
+                async with asyncio.timeout(1.5):
+                    await self.s.dispatch(parsed, step)
+
     async def close(self) -> None:
         try:
+            await self._release_held_keys()
             await self.stop_stream()
         finally:
             if self._write_worker is not None:
@@ -1962,12 +2218,9 @@ class QwenDirectLiveAgent:
 
                         session_log(f"memory.clear live fastbrain store failed: {type(exc).__name__}: {exc}")
                     if self.stats["write_failures"] == 1 and not self._closed and self.context.store.path != ":memory:":
-                        # A disconnected client must not strand the remaining writes.
-                        with suppress(Exception):
-                            async with asyncio.timeout(0.5):
-                                await self.s.emit(
-                                    "live.transcript", role="agent", text="本次会话的历史记录未能完整保存。", final=True
-                                )
+                        from ..server.session import log as session_log
+
+                        session_log(f"fastbrain history store write failed: {type(exc).__name__}")
                 finally:
                     self._write_queue.task_done()
             while self.context._purge_on_exit_prefix is not None:
@@ -4092,7 +4345,8 @@ class QwenDirectLiveAgent:
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
-        base_prompt = self._effective_base_prompt()
+        prompt_hint = user_note or local_transcript or ""
+        base_prompt = self._effective_base_prompt(user_hint=prompt_hint)
         if base_prompt != self.context.system_prompt:
             self.context.system_prompt = base_prompt
             update_prompt = getattr(self.adapter, "update_system_prompt", None)
@@ -4133,7 +4387,7 @@ class QwenDirectLiveAgent:
                     self.context.retire_previous_items = False
                 else:
                     # Brand-new unrelated text task: advance floor to isolate it from earlier tasks.
-                    self.context.voice_floor = self.context.step_count
+                    self.context.begin_isolated_task()
                     self.context.retire_previous_items = True
             else:
                 self.context.retire_previous_items = False
@@ -4143,8 +4397,6 @@ class QwenDirectLiveAgent:
         else:
             readonly_intent = is_readonly_intent(local_transcript) if local_transcript else False
             sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
-        if not sensitive_intent and getattr(self.context, "_live_notes", ""):
-            sensitive_intent = is_sensitive_intent(self.context._live_notes)
 
         if (
             audio_pcm
@@ -4161,6 +4413,9 @@ class QwenDirectLiveAgent:
                     or self._pending_ask_options
                 )
             )
+        visible_notes = self.context._visible_live_notes()
+        if not sensitive_intent and visible_notes:
+            sensitive_intent = is_sensitive_intent(visible_notes)
         voice_text = native_vad_turn.transcript if native_vad_turn is not None else local_transcript
         if native_vad_turn is not None:
             voiced_ms = native_vad_turn.voiced_ms
@@ -4421,6 +4676,7 @@ class QwenDirectLiveAgent:
         if not sensitive_intent and self.context.active_primary_goal_text:
             sensitive_intent = is_sensitive_intent(self.context.active_primary_goal_text)
         progress = TaskProgress(stall_limit=self.stall_limit)
+        self._current_consecutive_waits = 0
         barrier = PostActionBarrier()
         initial_frame = self.s.ring.newest() or self._latest_frame
         if initial_frame is not None:
@@ -4649,15 +4905,32 @@ class QwenDirectLiveAgent:
                         turn_err = "timeout"
                         pause_reason = "time_budget"
                         break
+                    if (
+                        self.max_turn_seconds == 0
+                        and self.checkpoint_seconds > 0
+                        and (time.monotonic() - turn_t0) >= self.checkpoint_seconds
+                    ):
+                        outcome = "timeout"
+                        turn_err = "timeout"
+                        pause_reason = "checkpoint_time"
+                        break
                     if self.max_turn_tokens > 0 and turn_tokens >= self.max_turn_tokens:
                         outcome = "max_steps"
                         pause_reason = "token_budget"
                         break
-                    if action_steps >= self.max_steps:
+                    if (
+                        self.max_turn_tokens == 0
+                        and self.checkpoint_tokens > 0
+                        and turn_tokens >= self.checkpoint_tokens
+                    ):
+                        outcome = "max_steps"
+                        pause_reason = "checkpoint_tokens"
+                        break
+                    if self.max_steps > 0 and action_steps >= self.max_steps:
                         outcome = "max_steps"
                         pause_reason = "max_steps"
                         break
-                    if index >= self.max_steps + self.max_observe_steps:
+                    if self.max_steps > 0 and index >= self.max_steps + self.max_observe_steps:
                         outcome = "max_steps"
                         pause_reason = "observe_budget"
                         break
@@ -4773,6 +5046,7 @@ class QwenDirectLiveAgent:
                 frame_ts = step_t0
                 step_remapped_lines: list[str] = []
                 step_verbs: list[str] = []
+                step_action_sigs: list[str] = []
                 turn_steps += 1
                 scaled: ScaledFrame | None = None
                 if audio_only_confirm_step:
@@ -5324,8 +5598,13 @@ class QwenDirectLiveAgent:
                         _log.debug("stage_timing_emit_failed step=%s", step_id, exc_info=True)
 
                 step_has_verify_budget = (
-                    (index + 1) < (self.max_steps + self.max_observe_steps)
-                    and (observe_steps < self.max_observe_steps or (action_steps + 1) < self.max_steps)
+                    (
+                        self.max_steps <= 0
+                        or (
+                            (index + 1) < (self.max_steps + self.max_observe_steps)
+                            and (observe_steps < self.max_observe_steps or (action_steps + 1) < self.max_steps)
+                        )
+                    )
                     and (self.max_turn_seconds <= 0 or (time.monotonic() - turn_t0) < self.max_turn_seconds)
                     and (self.max_turn_tokens <= 0 or turn_tokens < self.max_turn_tokens)
                     and progress.stall_score < 3.5
@@ -5365,6 +5644,7 @@ class QwenDirectLiveAgent:
                     turn_rec=turn_rec,
                     executed=executed,
                     step_verbs=step_verbs,
+                    step_action_sigs=step_action_sigs,
                     step_click_points=step_click_points,
                     step_crop_box=step_crop_box,
                     step_crop_region=step_crop_region,
@@ -5579,12 +5859,14 @@ class QwenDirectLiveAgent:
                             **({"action_id": ev.action_id} if self.replay else {}),
                         )
                         step_verbs.append(cmd.verb)
+                        if sig := action_command_signature(cmd):
+                            step_action_sigs.append(sig)
                         turn_verbs.append(cmd.verb)
                         if cmd.verb == "inspect":
                             turn_model_inspect += 1
                             self.stats["model_inspect_cmds"] += 1
-                        if not sensitive_intent and cmd.verb in ("note", "say", "ask", "done", "ui"):
-                            cmd_text = str(cmd.args.get("text", "")).strip()
+                        if not sensitive_intent and cmd.verb in ("note", "say", "ask", "done", "ui", "vfs_patch"):
+                            cmd_text = str(cmd.args.get("new" if cmd.verb == "vfs_patch" else "text", "")).strip()
                             if cmd_text and is_sensitive_intent(cmd_text):
                                 sensitive_intent = True
                         live_native_tx = (
@@ -6521,7 +6803,18 @@ class QwenDirectLiveAgent:
                 self.stats["steps"] += 1
                 if tel.input_tokens > 0:
                     self.context.observe_usage(tel.input_tokens)
-                turn_tokens += max(0, int(tel.input_tokens or 0)) + max(0, int(tel.output_tokens or 0))
+                reported_tokens = max(0, int(tel.input_tokens or 0)) + max(0, int(tel.output_tokens or 0))
+                if reported_tokens > 0:
+                    turn_tokens += reported_tokens
+                elif (self.max_turn_tokens > 0 or self.checkpoint_tokens > 0) and not tel.cancelled:
+                    # Conservative fallback when an adapter/endpoint omits usage telemetry
+                    # (e.g. doubao_realtime or OpenAI-compatible servers without stream usage).
+                    est_in = self.context._last_prepared_est
+                    if est_in is None:
+                        est_in = self.context.estimated_tokens()
+                    out_text = "".join(raw_chunks)
+                    est_out = max(1, (len(out_text.encode("utf-8")) + 2) // 3) if out_text else 0
+                    turn_tokens += max(1, int(est_in) + est_out)
                 if tel.ttft_ms > 0:
                     self.stats["ttfts_ms"].append(round(tel.ttft_ms, 1))
 
@@ -6629,10 +6922,12 @@ class QwenDirectLiveAgent:
                             control = "done"
                         terminal = True
                     elif not terminal and (bool(text_input) or bool(voice_goal) or bool(local_transcript) or index > 0):
-                        if (
-                            self._empty_step_retries < 1
-                            and action_steps + 1 < self.max_steps
-                            and index + 1 < self.max_steps + self.max_observe_steps
+                        if self._empty_step_retries < 1 and (
+                            self.max_steps <= 0
+                            or (
+                                action_steps + 1 < self.max_steps
+                                and index + 1 < self.max_steps + self.max_observe_steps
+                            )
                         ):
                             self._empty_step_retries += 1
                             executed.append("no_command_retry")
@@ -6735,6 +7030,7 @@ class QwenDirectLiveAgent:
                 verdict = progress.evaluate_step(
                     verbs=step_verbs,
                     receipts=executed,
+                    action_signatures=step_action_sigs,
                     before_jpeg=raw_frame.jpeg,
                     after_jpeg=after_frame.jpeg if after_frame is not None else None,
                     before_luma=frame_tile_grid_luma(raw_frame),
@@ -6751,7 +7047,8 @@ class QwenDirectLiveAgent:
                     had_failure=False,
                     is_pure_observe=is_pure_observe,
                 )
-                if verdict.is_observe_only and observe_steps < self.max_observe_steps:
+                self._current_consecutive_waits = progress.consecutive_waits
+                if verdict.is_observe_only and (self.max_steps <= 0 or observe_steps < self.max_observe_steps):
                     observe_steps += 1
                     self.stats["observe_steps"] += 1
                 else:
@@ -6917,6 +7214,7 @@ class QwenDirectLiveAgent:
                 await self._emit_reply(msg, text_input=text_input, kind="question", options=["继续"])
 
         finally:
+            await self._release_held_keys()
             self.context.steering = prev_steering
             is_steering_barge = (
                 self._cancel_event.is_set()
@@ -7715,7 +8013,10 @@ class QwenDirectLiveAgent:
                 )
                 return rcpt, "observe"
 
+            patch_before_after: list[tuple[str, str]] = []
+
             def _patch_store() -> tuple[dict[str, Any], str | None]:
+                before_notes = self.context.store.read_file(self.context._prefix + "vfs/notes.md") or ""
                 patch_res = self.context.store.patch_file(
                     str(cmd.args.get("path", "")),
                     old=str(cmd.args.get("old", "")),
@@ -7728,9 +8029,12 @@ class QwenDirectLiveAgent:
                 refreshed: str | None = None
                 if patch_res.get("ok") and not patch_res.get("unchanged") and patch_res.get("path") == "vfs/notes.md":
                     refreshed = self.context.store.read_file(self.context._prefix + "vfs/notes.md") or ""
+                    patch_before_after.append((before_notes, refreshed))
                 return patch_res, refreshed
 
             res = await self._run_vfs_op(_patch_store, is_write=True, generation=generation)
+            if patch_before_after:
+                self.context._sync_scoped_notes_diff(*patch_before_after[-1])
             self._last_vfs_hint = _format_vfs_hint("vfs_patch", res)
             if not res.get("ok"):
                 rcpt = f"vfs_error:{res.get('error', 'failed')}"
@@ -7785,11 +8089,16 @@ class QwenDirectLiveAgent:
             elapsed_ms = max(0.0, (time.monotonic() - frame_ts) * 1000.0)
             rem = max(0.0, requested_ms - elapsed_ms)
             if rem > 0:
+                started = time.monotonic()
+                if self._current_consecutive_waits >= 2:
+                    # Repeated waits on animated/video screens must not cut short immediately
+                    # on every ambient frame diff; honor the requested sleep bounded by cancel.
+                    await self._sleep_cancelable(min(rem, 5000.0) / 1000.0)
+                    return f"waited({(time.monotonic() - started) * 1000:.0f}ms,paced)", "observe"
                 latest = self._latest_frame
                 newer = None
                 if latest is not None and latest.seq > raw_frame.seq and self.s.frame_hold(latest) is None:
                     newer = latest
-                started = time.monotonic()
                 reason = await self.diff_detector.wait_for_change(raw_frame, rem, newer)
                 if reason:
                     return f"waited({(time.monotonic() - started) * 1000:.0f}ms,{reason})", "observe"
@@ -8002,6 +8311,16 @@ class QwenDirectLiveAgent:
                         self._replay_lock.clear_unconfirmed()
                         return step.error, "observe"
                     return step.error, "failed"
+                if parsed.verb == "release":
+                    rel_key = str(parsed.args.get("key", ""))
+                    if rel_key in self._held_keys:
+                        self._held_keys.remove(rel_key)
+                    return "released", "continue"
+                if parsed.verb == "hold":
+                    held_key = str(parsed.args.get("key", ""))
+                    if held_key and held_key not in self._held_keys:
+                        self._held_keys.append(held_key)
+                    return "held", "continue"
                 if parsed.verb not in MUTATING:
                     return "dispatched", "continue"
                 if parsed.verb == "copy" and step.clipboard_verified:

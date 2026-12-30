@@ -71,13 +71,25 @@ class Catalog:
 
 
 # ------------------------------------------------------------------ parsing
+def _capabilities(entry: dict[str, Any], key: str) -> list[str]:
+    # Membership in a string would turn "no-tools" into support for "tools".
+    values = entry.get(key)
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        raise TypeError(f"expected a list for {key}")
+    return values
+
+
 def _openrouter(entry: dict[str, Any]) -> Model | None:
     arch = entry.get("architecture") or {}
-    inputs = arch.get("input_modalities") or []
-    outputs = arch.get("output_modalities") or ["text"]
+    if not isinstance(arch, dict):
+        return None
+    inputs = _capabilities(arch, "input_modalities")
+    outputs = _capabilities(arch, "output_modalities") or ["text"]
     if "text" not in outputs:
         return None
-    params = entry.get("supported_parameters") or []
+    params = _capabilities(entry, "supported_parameters")
     return Model(
         id=str(entry["id"]),
         name=str(entry.get("name") or entry["id"]),
@@ -90,15 +102,17 @@ def _openrouter(entry: dict[str, Any]) -> Model | None:
 def _vercel(entry: dict[str, Any]) -> Model | None:
     if entry.get("type", "language") != "language":
         return None
-    tags = entry.get("tags") or []
     mods = entry.get("modalities") or {}
-    if "text" not in (mods.get("output") or ["text"]):
+    if not isinstance(mods, dict) or "text" not in (_capabilities(mods, "output") or ["text"]):
         return None
+    tags = _capabilities(entry, "tags")
+    inputs = _capabilities(mods, "input")
+    params = _capabilities(entry, "supported_parameters")
     return Model(
         id=str(entry["id"]),
         name=str(entry.get("name") or entry["id"]),
-        vision="vision" in tags or "image" in (mods.get("input") or []),
-        tools="tool-use" in tags or "tools" in (entry.get("supported_parameters") or []),
+        vision="vision" in tags or "image" in inputs,
+        tools="tool-use" in tags or "tools" in params,
         context=int(entry.get("context_window") or 0),
     )
 

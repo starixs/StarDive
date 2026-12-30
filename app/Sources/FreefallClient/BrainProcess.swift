@@ -29,6 +29,7 @@ public final class BrainProcess {
     public private(set) var lastCommand: BrainLaunch.Command?
     private(set) var keysPrint: Int?
     private var stdinPipe: Pipe?
+    private var raixisSyncServer: RaixisSessionSyncServer?
     /// The owner token of the brain this object started, and where it
     /// listens (public #958). Behind a lock: start() runs on `queue` and can
     /// take seconds, while sessions read the token on the main thread.
@@ -132,6 +133,11 @@ public final class BrainProcess {
 
     private let edition: AppEdition
     public init(edition: AppEdition = .current) { self.edition = edition }
+
+    deinit {
+        raixisSyncServer?.stop()
+        raixisSyncServer = nil
+    }
 
     public var running: Bool { tokenLock.withLock { _process?.isRunning == true } }
 
@@ -431,6 +437,395 @@ public final class BrainProcess {
         return lock.withLock { answer }
     }
 
+    /// Optional provider supplying Keychain-owned secrets (Raixis session &
+    /// memory key) to pass over the brain's stdin pipe instead of `/usr/bin/security`.
+    public var readAppSecrets: (() -> (raixisSession: String?, memoryKey: String?))?
+
+    /// Handlers backing the private AF_UNIX Keychain sync server hosted for the
+    /// child brain process (allowing rotated Raixis refresh tokens to persist
+    /// back into the app-owned Keychain item without calling `/usr/bin/security`).
+    public struct RaixisSessionSyncHandlers: Sendable {
+        public let account: String
+        public let load: @Sendable () -> KeychainStore.ReadResult
+        public let save: @Sendable (String) -> Bool
+        public let delete: @Sendable () -> Bool
+
+        public init(
+            account: String,
+            load: @escaping @Sendable () -> KeychainStore.ReadResult,
+            save: @escaping @Sendable (String) -> Bool,
+            delete: @escaping @Sendable () -> Bool
+        ) {
+            self.account = account
+            self.load = load
+            self.save = save
+            self.delete = delete
+        }
+    }
+
+    /// Optional override for tests; in the real app (`readAppSecrets != nil`),
+    /// defaults automatically to app-owned Keychain operations for the active
+    /// Raixis session account (`RAIXIS_SESSION` / `RAIXIS_TEST_SESSION`).
+    public var raixisSessionSync: RaixisSessionSyncHandlers?
+
+    private static func defaultKeychainSyncHandlers() -> RaixisSessionSyncHandlers {
+        let account = RaixisAccount.testGateway ? "RAIXIS_TEST_SESSION" : "RAIXIS_SESSION"
+        return RaixisSessionSyncHandlers(
+            account: account,
+            load: { KeychainStore.readWithStatus(account: account) },
+            save: { KeychainStore.saveAppOwned($0, account: account) },
+            delete: { KeychainStore.deleteIdempotent(account: account) }
+        )
+    }
+
+    /// Collect all secrets passed to a spawned brain process (including raw and
+    /// decoded Raixis session tokens and the memory key) so startup-failure logs
+    /// never leak credentials.
+    static func startupRedactionSecrets(
+        keys: [String: String],
+        ownerToken: String,
+        syncToken: String?,
+        raixisSession: String?,
+        memoryKey: String?
+    ) -> [String] {
+        var out = Array(keys.values)
+        out.append(ownerToken)
+        if let syncToken, !syncToken.isEmpty { out.append(syncToken) }
+        if let memoryKey, !memoryKey.isEmpty {
+            let clean = memoryKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { out.append(clean) }
+        }
+        if let raixisSession, !raixisSession.isEmpty {
+            let clean = raixisSession.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                out.append(clean)
+                let decodedData = Data(base64Encoded: clean) ?? Data(clean.utf8)
+                if let obj = (try? JSONSerialization.jsonObject(with: decodedData)) as? [String: Any] {
+                    for field in ["access_token", "refresh_token"] {
+                        if let tok = obj[field] as? String {
+                            let trimmed = tok.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty { out.append(trimmed) }
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// Private `0700`-dir / `0600`-socket `AF_UNIX` server that lets only the
+    /// spawned brain child (`LOCAL_PEERPID == childPID` AND constant-time token)
+    /// load/save/clear its allowlisted Raixis session in the app-owned Keychain.
+    public final class RaixisSessionSyncServer: @unchecked Sendable {
+        public enum SyncError: Error {
+            case invalidAccount
+            case directorySetupFailed
+            case socketFailed
+        }
+
+        public static let allowedAccounts: Set<String> = ["RAIXIS_SESSION", "RAIXIS_TEST_SESSION"]
+        static let maxConcurrentWorkers = 8
+        private static let solLocal: Int32 = 0
+        private static let localPeerPID: Int32 = 0x002
+        private static let maxRequestBytes = 64 * 1024 + 4096
+        private static let maxSessionBytes = 64 * 1024
+
+        public let socketPath: String
+        public let token: String
+        private let dirPath: String
+        private let handlers: RaixisSessionSyncHandlers
+        private let requestDeadlineSeconds: TimeInterval
+        private let listenFD: Int32
+        private let acceptQueue = DispatchQueue(label: "com.starixs.StarDive.raixis-sync.accept")
+        private let workerQueue = DispatchQueue(label: "com.starixs.StarDive.raixis-sync.worker", attributes: .concurrent)
+        private let stateLock = NSLock()
+        private let handlerLock = NSLock()
+        private var _authorizedPID: pid_t = -1
+        private var _activeWorkers = 0
+        private var _stopped = false
+        private var source: DispatchSourceRead?
+
+        public var authorizedPID: pid_t {
+            get { stateLock.withLock { _authorizedPID } }
+            set { stateLock.withLock { _authorizedPID = newValue } }
+        }
+
+        public init(handlers: RaixisSessionSyncHandlers, requestDeadlineSeconds: TimeInterval = 5.0) throws {
+            guard Self.allowedAccounts.contains(handlers.account) else {
+                throw SyncError.invalidAccount
+            }
+            self.handlers = handlers
+            self.requestDeadlineSeconds = max(0.05, requestDeadlineSeconds)
+            self.token = BrainLaunch.newOwnerToken()
+
+            let suffix = String(BrainLaunch.newOwnerToken().prefix(16))
+            var dirURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("stardive-ksync-\(suffix)", isDirectory: true)
+            if (dirURL.path + "/s.sock").utf8.count > 100 {
+                // Verify /tmp is root-owned sticky before using it as short-path fallback.
+                var tmpStat = stat()
+                guard stat("/tmp", &tmpStat) == 0,
+                      tmpStat.st_uid == 0,
+                      (tmpStat.st_mode & S_ISVTX) != 0
+                else {
+                    throw SyncError.directorySetupFailed
+                }
+                dirURL = URL(fileURLWithPath: "/tmp/stardive-ksync-\(getuid())-\(suffix)", isDirectory: true)
+            }
+            let dirPath = dirURL.path
+            let sockPath = dirPath + "/s.sock"
+            guard sockPath.utf8.count <= 100 else {
+                throw SyncError.directorySetupFailed
+            }
+            do {
+                try FileManager.default.createDirectory(
+                    atPath: dirPath,
+                    withIntermediateDirectories: false,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            } catch {
+                throw SyncError.directorySetupFailed
+            }
+            guard chmod(dirPath, 0o700) == 0 else {
+                try? FileManager.default.removeItem(atPath: dirPath)
+                throw SyncError.directorySetupFailed
+            }
+
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else {
+                try? FileManager.default.removeItem(atPath: dirPath)
+                throw SyncError.socketFailed
+            }
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            let flags = fcntl(fd, F_GETFL, 0)
+            if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let cPath = Array(sockPath.utf8CString)
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: cPath.count) { dst in
+                    for i in 0..<cPath.count { dst[i] = cPath[i] }
+                }
+            }
+            let bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard bound == 0, chmod(sockPath, 0o600) == 0, listen(fd, 8) == 0 else {
+                close(fd)
+                unlink(sockPath)
+                try? FileManager.default.removeItem(atPath: dirPath)
+                throw SyncError.socketFailed
+            }
+
+            self.dirPath = dirPath
+            self.socketPath = sockPath
+            self.listenFD = fd
+
+            let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+            src.setEventHandler { [weak self] in
+                self?.acceptPending()
+            }
+            src.setCancelHandler {
+                close(fd)
+            }
+            self.source = src
+            src.resume()
+        }
+
+        deinit {
+            stop()
+        }
+
+        public func stop() {
+            let srcToCancel: DispatchSourceRead? = stateLock.withLock {
+                if _stopped { return nil }
+                _stopped = true
+                _authorizedPID = -1
+                let s = source
+                source = nil
+                return s
+            }
+            if let srcToCancel {
+                srcToCancel.cancel()
+            }
+            unlink(socketPath)
+            try? FileManager.default.removeItem(atPath: dirPath)
+        }
+
+        private func isAuthorizedPeer(_ fd: Int32) -> Bool {
+            var peerPID: pid_t = 0
+            var pidLen = socklen_t(MemoryLayout<pid_t>.size)
+            let gotPeer = getsockopt(fd, Self.solLocal, Self.localPeerPID, &peerPID, &pidLen) == 0
+                && pidLen == socklen_t(MemoryLayout<pid_t>.size)
+                && peerPID > 0
+            let expectedPID = authorizedPID
+            return gotPeer && expectedPID > 0 && peerPID == expectedPID
+        }
+
+        private func acceptPending() {
+            while true {
+                let clientFD = accept(listenFD, nil, nil)
+                if clientFD < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                _ = fcntl(clientFD, F_SETFD, FD_CLOEXEC)
+                var noSigPipe: Int32 = 1
+                _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                let cflags = fcntl(clientFD, F_GETFL, 0)
+                if cflags >= 0 && (cflags & O_NONBLOCK) != 0 {
+                    _ = fcntl(clientFD, F_SETFL, cflags & ~O_NONBLOCK)
+                }
+                // Check kernel peer PID before occupying any worker slot so unauthorized peers
+                // cannot starve the worker pool.
+                guard isAuthorizedPeer(clientFD) else {
+                    var fastTV = timeval(tv_sec: 0, tv_usec: 100_000)
+                    _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &fastTV, socklen_t(MemoryLayout<timeval>.size))
+                    Self.writeJSON(["ok": false, "error": "unauthorized"], to: clientFD)
+                    close(clientFD)
+                    continue
+                }
+                let admitted = stateLock.withLock { () -> Bool in
+                    guard !_stopped, _activeWorkers < Self.maxConcurrentWorkers else { return false }
+                    _activeWorkers += 1
+                    return true
+                }
+                guard admitted else {
+                    close(clientFD)
+                    continue
+                }
+                var tv = timeval(tv_sec: 2, tv_usec: 0)
+                _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+                workerQueue.async { [weak self] in
+                    defer {
+                        close(clientFD)
+                        if let self {
+                            self.stateLock.withLock { self._activeWorkers -= 1 }
+                        }
+                    }
+                    self?.handleConnection(clientFD)
+                }
+            }
+        }
+
+        private static func writeJSON(_ obj: [String: Any], to fd: Int32) {
+            guard var data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return }
+            data.append(0x0A)
+            data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                var written = 0
+                while written < data.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
+                    if n > 0 {
+                        written += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+
+        private static func isValidEncodedSession(_ encoded: String) -> Bool {
+            let trimmed = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.utf8.count <= maxSessionBytes,
+                  let decoded = Data(base64Encoded: trimmed),
+                  let obj = (try? JSONSerialization.jsonObject(with: decoded)) as? [String: Any],
+                  let access = obj["access_token"] as? String, !access.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let refresh = obj["refresh_token"] as? String, !refresh.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                return false
+            }
+            return true
+        }
+
+        private func handleConnection(_ fd: Int32) {
+            guard isAuthorizedPeer(fd) else {
+                Self.writeJSON(["ok": false, "error": "unauthorized"], to: fd)
+                return
+            }
+
+            // Enforce a monotonic overall request read deadline so slowloris trickling cannot
+            // hold a worker slot past `requestDeadlineSeconds`.
+            let deadlineNanos = DispatchTime.now().uptimeNanoseconds
+                &+ UInt64(requestDeadlineSeconds * 1_000_000_000)
+            var buf = Data()
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            var foundNewline = false
+            while buf.count < Self.maxRequestBytes {
+                let nowNanos = DispatchTime.now().uptimeNanoseconds
+                if nowNanos >= deadlineNanos { break }
+                let remUsec = max(UInt64(1_000), min(UInt64(2_000_000), (deadlineNanos - nowNanos) / 1_000))
+                var rcvTV = timeval(tv_sec: Int(remUsec / 1_000_000), tv_usec: Int32(remUsec % 1_000_000))
+                _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
+
+                let n = Darwin.read(fd, &chunk, min(chunk.count, Self.maxRequestBytes - buf.count))
+                if n > 0 {
+                    if let nl = chunk[0..<n].firstIndex(of: 0x0A) {
+                        buf.append(contentsOf: chunk[0..<nl])
+                        foundNewline = true
+                        break
+                    }
+                    buf.append(contentsOf: chunk[0..<n])
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+            guard foundNewline,
+                  let req = (try? JSONSerialization.jsonObject(with: buf)) as? [String: Any],
+                  let presented = req["token"] as? String,
+                  BrainLaunch.proofsMatch(presented, token),
+                  let op = req["op"] as? String
+            else {
+                Self.writeJSON(["ok": false, "error": "unauthorized"], to: fd)
+                return
+            }
+            guard let reqAccount = req["account"] as? String,
+                  Self.allowedAccounts.contains(reqAccount),
+                  reqAccount == handlers.account
+            else {
+                Self.writeJSON(["ok": false, "error": "invalid_account"], to: fd)
+                return
+            }
+            switch op {
+            case "load":
+                let result = handlerLock.withLock { handlers.load() }
+                switch result {
+                case .found(let current):
+                    Self.writeJSON(["ok": true, "raixis_session": current], to: fd)
+                case .notFound:
+                    Self.writeJSON(["ok": true, "raixis_session": NSNull()], to: fd)
+                case .error:
+                    Self.writeJSON(["ok": false, "error": "keychain_unavailable"], to: fd)
+                }
+            case "save":
+                guard let encoded = req["raixis_session"] as? String,
+                      Self.isValidEncodedSession(encoded)
+                else {
+                    Self.writeJSON(["ok": false, "error": "invalid_session"], to: fd)
+                    return
+                }
+                let clean = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                let ok = handlerLock.withLock { handlers.save(clean) }
+                Self.writeJSON(["ok": ok], to: fd)
+            case "clear":
+                let ok = handlerLock.withLock { handlers.delete() }
+                Self.writeJSON(["ok": ok], to: fd)
+            default:
+                Self.writeJSON(["ok": false, "error": "unsupported_op"], to: fd)
+            }
+        }
+    }
+
     func start(host: String, port: Int, requested: Int? = nil, providerSpec: String, arguments: [String] = [],
                environment: [String: String] = [:], keys: [String: String]) -> Outcome {
         if cancelling {
@@ -453,7 +848,28 @@ public final class BrainProcess {
         p.arguments = cmd.arguments
         let token = BrainLaunch.newOwnerToken()
         p.environment = BrainLaunch.childEnvironment(base: baseEnvironment, keys: keys, ownerToken: token,
-                                                     providerSpec: providerSpec, extraEnv: environment, edition: edition)
+                                                     providerSpec: providerSpec, extraEnv: environment,
+                                                     edition: edition, secretsViaStdin: true)
+        let appSecrets = readAppSecrets?()
+        raixisSyncServer?.stop()
+        raixisSyncServer = nil
+        let effectiveSyncHandlers = raixisSessionSync ?? (readAppSecrets != nil ? Self.defaultKeychainSyncHandlers() : nil)
+        let syncServer: RaixisSessionSyncServer?
+        if let effectiveSyncHandlers {
+            syncServer = try? RaixisSessionSyncServer(handlers: effectiveSyncHandlers)
+        } else {
+            syncServer = nil
+        }
+        let secretsLine = BrainLaunch.secretsPayload(
+            ownerToken: token,
+            keys: keys,
+            providerSpec: providerSpec,
+            edition: edition,
+            raixisSession: appSecrets?.raixisSession,
+            memoryKey: appSecrets?.memoryKey,
+            raixisSyncSocket: syncServer?.socketPath,
+            raixisSyncToken: syncServer?.token
+        )
         let log = logURL
         // Owner-only log (0600): it never holds keys, but it holds what the brain said.
         // The last run's log moves to brain.1.log first, so a restart after the
@@ -469,9 +885,13 @@ public final class BrainProcess {
         do {
             try p.run()
         } catch {
+            syncServer?.stop()
             logger.log(.brain, level: .error, "brain process spawn failed: \(error.localizedDescription)")
             return .failed("Could not start the brain (\(cmd.executable)): \(error.localizedDescription)")
         }
+        syncServer?.authorizedPID = p.processIdentifier
+        raixisSyncServer = syncServer
+        try? pipe.fileHandleForWriting.write(contentsOf: secretsLine)
         process = p
         setOwner((token, host, port, requested ?? port))
         spec = providerSpec
@@ -504,7 +924,14 @@ public final class BrainProcess {
         if p.isRunning {
             logger.log(.brain, level: .error, "local brain startup timed out after \(Int(startTimeout))s pid=\(p.processIdentifier) port=\(port)")
         }
-        let tail = BrainLaunch.redact(logTail(), secrets: Array(keys.values) + [token])
+        let redactSecrets = Self.startupRedactionSecrets(
+            keys: keys,
+            ownerToken: token,
+            syncToken: syncServer?.token,
+            raixisSession: appSecrets?.raixisSession,
+            memoryKey: appSecrets?.memoryKey
+        )
+        let tail = BrainLaunch.redact(logTail(), secrets: redactSecrets)
         stopNow(reason: "start_failed")
         return .failed(BrainLaunch.explain(logTail: tail, port: port, bundled: cmd.bundled))
     }
@@ -512,6 +939,8 @@ public final class BrainProcess {
     /// The app went away without quitting cleanly (tests only): close the
     /// brain's stdin as a crash would, and forget the child.
     func simulateAppExit() {
+        raixisSyncServer?.stop()
+        raixisSyncServer = nil
         try? stdinPipe?.fileHandleForWriting.close()
         stdinPipe = nil
     }
@@ -547,6 +976,8 @@ public final class BrainProcess {
             let term = p.terminationReason == .uncaughtSignal ? "signal" : "exit"
             logger.log(.brain, "brain stopped pid=\(pid) reason=\(reason) termination=\(term) status=\(p.terminationStatus)")
         }
+        raixisSyncServer?.stop()
+        raixisSyncServer = nil
         try? stdinPipe?.fileHandleForWriting.close()
         stdinPipe = nil
         process = nil

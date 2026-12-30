@@ -84,6 +84,263 @@ CLOSE_DRAIN_WRITES_TIMEOUT_S = 3.0
 LOOP_LAG_INTERVAL_S = 0.5
 LOOP_LAG_WARN_THRESHOLD_S = 0.25
 LOOP_LAG_THROTTLE_S = 5.0
+
+ERROR_CATEGORIES = frozenset({"auth", "credits", "config", "permission", "voice", "network", "safety", "task"})
+NON_TERMINAL_ERROR_CODES = frozenset(
+    {"speech_fallback", "voice_fallback", "step_failed", "command_failed", "retry", "warning"}
+)
+_HTTP_401_RE = re.compile(r"\b(?:http\s+)?401\b|\b4401\b", re.IGNORECASE)
+_HTTP_402_RE = re.compile(r"\b(?:http\s+)?402\b|\b4402\b", re.IGNORECASE)
+_HTTP_403_RE = re.compile(r"\b(?:http\s+)?403\b|\b4403\b|\b4510\b", re.IGNORECASE)
+_HTTP_422_RE = re.compile(r"\b(?:http\s+)?422\b|\b4422\b", re.IGNORECASE)
+_HTTP_429_RE = re.compile(r"\b(?:http\s+)?429\b|\b4429\b", re.IGNORECASE)
+_HTTP_4400_RE = re.compile(r"\b4400\b")
+_API_KEY_ENV_RE = re.compile(r"\b[A-Z][A-Z0-9_]*_API_KEY\b")
+
+
+def is_non_terminal_error_code(code: str) -> bool:
+    return (code or "").strip() in NON_TERMINAL_ERROR_CODES
+
+
+def classify_live_error(reason: str) -> tuple[str, str]:
+    """Classify a live.state error string ONCE in the shared brain into (error_code, error_category)."""
+    text = (reason or "").strip()
+    lower = text.lower()
+    if not lower:
+        return ("live_error", "network")
+    if lower == "live session closed":
+        return ("live_closed", "network")
+    if "another_stardive" in lower or "only the app that started it" in lower:
+        return ("another_stardive", "auth")
+    if (
+        _HTTP_402_RE.search(text)
+        or "insufficient_credits" in lower
+        or "arrearage" in lower
+        or "insufficientbalance" in lower
+        or "积分不足" in text
+        or "余额不足" in text
+        or "额度不足" in text
+        or "欠费" in text
+    ):
+        return ("insufficient_credits", "credits")
+    if (
+        _HTTP_401_RE.search(text)
+        or "invalidapikey" in lower
+        or "invalid_api_key" in lower
+        or "unauthorized" in lower
+        or "auth_expired" in lower
+        or "登录已过期" in text
+        or "未登录" in text
+        or "密钥无效" in text
+        or "鉴权失败" in text
+        or "请在本机 stardive 中登录锐识账号" in lower
+    ):
+        return ("auth_expired", "auth")
+    if (
+        "no qwen api key" in lower
+        or "dashscope_api_key" in lower
+        or "qwen_api_key" in lower
+        or "missing_key" in lower
+        or "缺少锐识语音会话" in text
+        or "密钥未配置" in text
+        or (_API_KEY_ENV_RE.search(text) and ("add " in lower or "missing" in lower or "set " in lower))
+    ):
+        return ("missing_key", "config")
+    if (
+        "modelnotfound" in lower
+        or "model_not_found" in lower
+        or "invalid_model" in lower
+        or "invalidparameter" in lower
+        or "模型不存在" in text
+        or "模型不可用" in text
+        or "参数无效" in text
+        or "请求无效" in text
+        or _HTTP_4400_RE.search(text)
+    ):
+        return ("invalid_model", "config")
+    if (
+        _HTTP_403_RE.search(text)
+        or "forbidden" in lower
+        or "accessdenied" in lower
+        or "无权访问" in text
+        or "未开通" in text
+        or "已开通" in text
+        or "暂无语音权限" in text
+        or "拒绝了请求" in text
+    ):
+        return ("forbidden", "auth")
+    if (
+        "data_inspection" in lower
+        or "datainspection" in lower
+        or "content_filter" in lower
+        or _HTTP_422_RE.search(text)
+        or "安全审核" in text
+    ):
+        return ("content_filter", "safety")
+    if (
+        "throttling" in lower
+        or "ratelimit" in lower
+        or "rate_limit" in lower
+        or _HTTP_429_RE.search(text)
+        or "连接过多" in text
+        or "请求过多" in text
+        or "过于频繁" in text
+        or "并发超限" in text
+    ):
+        return ("rate_limited", "network")
+    if lower == "realtime_timeout" or "timed out" in lower or "timeout" in lower or "超时" in text:
+        return ("realtime_timeout", "network")
+    if "voice stays on this mac" in lower or "local speech" in lower or "is in use on this mac" in lower:
+        return ("voice_local", "voice")
+    if (
+        "could not connect" in lower
+        or "refused" in lower
+        or "connection" in lower
+        or "network" in lower
+        or "连接失败" in text
+        or "连接已断开" in text
+        or "服务暂不可用" in text
+    ):
+        return ("live_connect_failed", "network")
+    return ("live_error", "network")
+
+
+def classify_error_category(code: str, message: str = "") -> str:
+    """Classify an error event ONCE in the shared brain into one of the 8 protocol categories."""
+    norm = (code or "").strip()
+    msg = (message or "").strip()
+    lower = msg.lower()
+    if "the app stopped sending the screen:" in lower or "the app held the screen until the deadline" in lower:
+        return "permission"
+    if norm == "insufficient_credits":
+        return "credits"
+    if norm in ("auth_expired", "unauthorized", "forbidden", "owner_mismatch", "raixis_signin", "another_stardive"):
+        return "auth"
+    if norm in ("missing_key", "invalid_model"):
+        return "config"
+    if norm in (
+        "accessibility",
+        "capture_start",
+        "screen_unavailable",
+        "needs_target",
+        "no_target",
+        "permission",
+        "agent_acting",
+        "acting_lock",
+    ):
+        return "permission"
+    if norm == "audio" and msg:
+        if (
+            _HTTP_402_RE.search(msg)
+            or "insufficient_credits" in lower
+            or "积分不足" in msg
+            or "余额不足" in msg
+            or "欠费" in msg
+        ):
+            return "credits"
+        if (
+            _HTTP_401_RE.search(msg)
+            or _HTTP_403_RE.search(msg)
+            or "unauthorized" in lower
+            or "forbidden" in lower
+            or "登录已过期" in msg
+            or "鉴权失败" in msg
+            or "密钥无效" in msg
+            or "暂无语音权限" in msg
+        ):
+            return "auth"
+    if norm in ("audio", "audio_busy", "audio_empty", "voice_task", "speech_fallback", "voice_fallback", "voice_local"):
+        return "voice"
+    if norm in (
+        "timeout",
+        "realtime_timeout",
+        "network",
+        "disconnected",
+        "reconnect",
+        "transport",
+        "live_error",
+        "live_connect_failed",
+        "live_closed",
+        "rate_limited",
+    ):
+        return "network"
+    if norm in ("safety", "content_filter", "data_inspection_failed"):
+        return "safety"
+    if norm in ("task", "error", "live") and msg:
+        if (
+            _HTTP_402_RE.search(msg)
+            or "insufficient_credits" in lower
+            or "arrearage" in lower
+            or "insufficientbalance" in lower
+            or "积分不足" in msg
+            or "余额不足" in msg
+            or "额度不足" in msg
+            or "欠费" in msg
+        ):
+            return "credits"
+        if (
+            "modelnotfound" in lower
+            or "model_not_found" in lower
+            or "invalid_model" in lower
+            or "invalidparameter" in lower
+            or "模型不存在" in msg
+            or "模型不可用" in msg
+            or "参数无效" in msg
+            or "请求无效" in msg
+            or "密钥未配置" in msg
+            or _HTTP_4400_RE.search(msg)
+        ):
+            return "config"
+        if (
+            _HTTP_401_RE.search(msg)
+            or _HTTP_403_RE.search(msg)
+            or "invalidapikey" in lower
+            or "invalid_api_key" in lower
+            or "unauthorized" in lower
+            or "forbidden" in lower
+            or "accessdenied" in lower
+            or "another_stardive" in lower
+            or "only the app that started it" in lower
+            or "登录已过期" in msg
+            or "密钥无效" in msg
+            or "鉴权失败" in msg
+            or "无权访问" in msg
+            or "未开通" in msg
+            or "已开通" in msg
+            or "暂无语音权限" in msg
+            or "拒绝了请求" in msg
+        ):
+            return "auth"
+        if "api key" in lower or "api_key" in lower or _API_KEY_ENV_RE.search(msg):
+            return "config"
+        if (
+            "data_inspection" in lower
+            or "datainspection" in lower
+            or "content_filter" in lower
+            or _HTTP_422_RE.search(msg)
+            or "安全审核" in msg
+        ):
+            return "safety"
+        if (
+            "timed out" in lower
+            or "timeout" in lower
+            or "超时" in msg
+            or "connecterror" in lower
+            or "could not connect" in lower
+            or "connection refused" in lower
+            or "network" in lower
+            or "offline" in lower
+            or _HTTP_429_RE.search(msg)
+            or "连接过多" in msg
+            or "请求过多" in msg
+            or "过于频繁" in msg
+            or "并发超限" in msg
+            or "连接失败" in msg
+            or "连接已断开" in msg
+            or "服务暂不可用" in msg
+        ):
+            return "network"
+    return "task"
 _CALL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
     "observe": frozenset(),
     "tasks": frozenset(),
@@ -601,6 +858,8 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
+        self._pending_confirms: dict[str, str] = {}
+        self.background_target: dict[str, str] | None = None
         self.audio = bytearray()
         self._talk_seq = 0
         self._last_talk_pcm: float | None = None
@@ -764,6 +1023,28 @@ class Session:
             self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
     async def emit(self, kind, /, **data):
+        if kind == "error":
+            code_str = str(data.get("code") or "")
+            msg_str = str(data.get("message") or "")
+            if not isinstance(data.get("terminal"), bool):
+                data["terminal"] = not is_non_terminal_error_code(code_str)
+            if data.get("category") not in ERROR_CATEGORIES:
+                data["category"] = classify_error_category(code_str, msg_str)
+            if "task_id" in data and data["task_id"] is None:
+                del data["task_id"]
+        elif kind == "live.state" and data.get("on") is False:
+            err_str = data.get("error")
+            if isinstance(err_str, str) and err_str.strip():
+                ec, ecat = classify_live_error(err_str)
+                if not isinstance(data.get("error_code"), str) or not data["error_code"].strip():
+                    data["error_code"] = ec
+                if data.get("error_category") not in ERROR_CATEGORIES:
+                    data["error_category"] = ecat
+            else:
+                if data.get("error_code") is None:
+                    data.pop("error_code", None)
+                if data.get("error_category") is None:
+                    data.pop("error_category", None)
         if kind == "say" and isinstance(self.live, ArkConversation):
             self.live.spoken(data["text"])
         if self.ws is not None:
@@ -804,8 +1085,9 @@ class Session:
     async def request(self, key, kind, timeout, **data):
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         live = self.live
-        if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
-            if live.begin_confirmation(key):
+        if kind == "confirm.request":
+            self._pending_confirms[key] = str(data.get("summary") or "")
+            if isinstance(live, (ArkConversation, SeedRealtimeAgent)) and live.begin_confirmation(key):
                 data["voice"] = True
         try:
             await self.emit(kind, **data)
@@ -815,8 +1097,10 @@ class Session:
             return None
         finally:
             self.pending.pop(key, None)
-            if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
-                live.end_confirmation(key)
+            if kind == "confirm.request":
+                self._pending_confirms.pop(key, None)
+                if isinstance(live, (ArkConversation, SeedRealtimeAgent)):
+                    live.end_confirmation(key)
 
     def resolve(self, key, value):
         future = self.pending.get(key)
@@ -1715,6 +1999,18 @@ class Session:
                     # brain could not transcribe (`speech_fallback`): handled
                     # as speech, with the pointer from its input.audio.end.
                     await self.heard(d["text"])
+                elif not replay and not required and self._pending_confirms:
+                    from freefall.live import spoken_decision
+
+                    confirm_id, summary = next(reversed(self._pending_confirms.items()))
+                    decision = spoken_decision.decide_confirmation(d["text"], summary)
+                    if decision is not None:
+                        self.resolve(confirm_id, decision)
+                    else:
+                        await self.emit(
+                            "say",
+                            text="当前有待确认操作，请回复「同意」确认，或「取消」拒绝。",
+                        )
                 else:
                     live_provider = d.get("live_provider")
                     if live_provider is not None and not isinstance(live_provider, str):
@@ -3265,7 +3561,7 @@ class Session:
                 self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
-                await self.emit("error", code=result.status, message=message)
+                await self.emit("error", code=result.status, message=message, task_id=t.id)
             outcome = result.status
         except TimeoutError:
             outcome = "timeout"
@@ -3275,7 +3571,7 @@ class Session:
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             log(f"task {t.id} timeout: {message}")
-            await self.emit("error", code="timeout", message=message)
+            await self.emit("error", code="timeout", message=message, task_id=t.id)
         except asyncio.CancelledError:
             outcome = "cancelled"
             await self._cancelled_job(t)
@@ -3288,7 +3584,7 @@ class Session:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             log(f"task {t.id} refused: {acting_code(exc)}")
-            await self.emit("error", code=acting_code(exc), message=str(exc))
+            await self.emit("error", code=acting_code(exc), message=str(exc), task_id=t.id)
         except Exception as exc:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
@@ -3311,7 +3607,7 @@ class Session:
         self.stopped.add(t.id)
         self.tasks.note(message, t.id)
         log(f"task {t.id} failed: {message}")
-        await self.emit("error", code="task", message=message)
+        await self.emit("error", code="task", message=message, task_id=t.id)
 
     # ------------------------------------------------------- instant commands
     INSTANT_ERRORS = {
@@ -3469,7 +3765,7 @@ class Session:
                 status = "no_change" if moved is False else "unchecked"
                 reason = why = self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300])
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300], task_id=t.id)
             elif not ran:
                 self.stopped.add(t.id)
                 why = (
@@ -3485,23 +3781,23 @@ class Session:
                 )
                 reason = self.INSTANT_ERRORS.get(why.split(":")[0], reason)
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300], task_id=t.id)
             else:
                 status = "done"
         except AgentActing as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
-            await self.emit("error", code=acting_code(exc), message=str(exc))
+            await self.emit("error", code=acting_code(exc), message=str(exc), task_id=t.id)
         except instant.InstantError as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
-            await self.emit("error", code="instant", message=str(exc))
+            await self.emit("error", code="instant", message=str(exc), task_id=t.id)
         except TimeoutError:
             status = "timeout"
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
-            await self.emit("error", code="timeout", message=message)
+            await self.emit("error", code="timeout", message=message, task_id=t.id)
         except asyncio.CancelledError:
             await self._cancelled_job(t)
             raise
@@ -3921,7 +4217,10 @@ class Session:
 
                     if raixis_auth.is_official_build() or os.environ.get("FREEFALL_JEV_GATEWAY") == "raixis":
                         grounder = decider = RaixisJevDecider()
-                    elif key := os.environ.get("TYPESAFE_API_KEY"):
+                    elif key := (
+                        __import__("freefall.secrets_store", fromlist=["get_api_key"]).get_api_key("TYPESAFE_API_KEY")
+                        or os.environ.get("TYPESAFE_API_KEY")
+                    ):
                         grounder = decider = JevDecider(api_key=key)
                     else:
                         raise ValueError("Jev requires a Raixis session or TYPESAFE_API_KEY")
@@ -4404,6 +4703,7 @@ class Session:
 
     async def stop(self, notify=True, *, nack_id=None):
         async with self._stop_lock:
+            self.background_target = None
             _log.info(
                 "session_stop session_id=%s task_id=%s mode=%s notify=%s nack=%s",
                 self.id,

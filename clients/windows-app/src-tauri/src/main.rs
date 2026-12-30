@@ -4,6 +4,7 @@ mod answer;
 mod brain_manager;
 mod confirmation;
 mod desktop_enum;
+mod endpoint_integrity;
 mod funnel;
 mod island;
 mod journal;
@@ -55,7 +56,6 @@ const TRAY_ID: &str = "stardive-tray";
 static PROGRAMMATIC_ISLAND_MOVE: AtomicBool = AtomicBool::new(false);
 static PROGRAMMATIC_PINNED_MOVE: AtomicBool = AtomicBool::new(false);
 static LAST_ISLAND_WAKE_MS: AtomicU64 = AtomicU64::new(0);
-static ISLAND_POS_SAVE_PENDING: AtomicBool = AtomicBool::new(false);
 static MAIN_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static START_MONO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
@@ -96,8 +96,191 @@ impl Default for TrayState {
 #[derive(Default)]
 struct TrayStore(Mutex<TrayState>);
 
+const DEFAULT_ISLAND_TOP_INSET: f64 = 5.0;
+const ISLAND_SNAP_THRESHOLD_PT: f64 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct IslandOffset {
+    center_x: f64,
+    top_inset: f64,
+}
+
 #[derive(Default)]
-struct IslandPositions(Mutex<HashMap<String, [i32; 2]>>);
+struct IslandPositions(Mutex<HashMap<String, IslandOffset>>);
+
+#[allow(dead_code)]
+#[repr(C)]
+struct DisplayDeviceW {
+    cb: u32,
+    device_name: [u16; 32],
+    device_string: [u16; 128],
+    state_flags: u32,
+    device_id: [u16; 128],
+    device_key: [u16; 128],
+}
+
+const DISPLAY_DEVICE_ACTIVE: u32 = 0x0000_0001;
+const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 0x0000_0001;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn EnumDisplayDevicesW(
+        lp_device: *const u16,
+        i_dev_num: u32,
+        lp_display_device: *mut DisplayDeviceW,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+fn utf16z_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+fn select_active_monitor_device_id(candidates: &[(u32, String)]) -> Option<String> {
+    candidates
+        .iter()
+        .find(|(flags, id)| (flags & DISPLAY_DEVICE_ACTIVE) != 0 && !id.trim().is_empty())
+        .or_else(|| candidates.iter().find(|(_, id)| !id.trim().is_empty()))
+        .map(|(_, id)| id.trim().to_string())
+}
+
+fn query_monitor_device_id(device_name: &str) -> Option<String> {
+    let trimmed = device_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    // Try stable PnP/EDID interface name first, then fall back to hardware PnP ID.
+    for flags in [EDD_GET_DEVICE_INTERFACE_NAME, 0u32] {
+        let mut candidates: Vec<(u32, String)> = Vec::new();
+        for i_dev_num in 0u32..16 {
+            let mut dd = DisplayDeviceW {
+                cb: std::mem::size_of::<DisplayDeviceW>() as u32,
+                device_name: [0; 32],
+                device_string: [0; 128],
+                state_flags: 0,
+                device_id: [0; 128],
+                device_key: [0; 128],
+            };
+            // SAFETY: `wide` is NUL-terminated UTF-16 and `dd.cb` equals `sizeof(DISPLAY_DEVICEW)`.
+            if unsafe { EnumDisplayDevicesW(wide.as_ptr(), i_dev_num, &mut dd, flags) } == 0 {
+                break;
+            }
+            let id = utf16z_to_string(&dd.device_id);
+            if !id.is_empty() {
+                candidates.push((dd.state_flags, id));
+            }
+        }
+        if let Some(selected) = select_active_monitor_device_id(&candidates) {
+            return Some(selected);
+        }
+    }
+    None
+}
+
+fn normalize_display_key(device_id: Option<&str>, device_name: Option<&str>, fallback_area: [i32; 4]) -> String {
+    if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("id:{id}");
+    }
+    if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("dev:{name}");
+    }
+    format!(
+        "area:{}:{}:{}:{}",
+        fallback_area[0], fallback_area[1], fallback_area[2], fallback_area[3]
+    )
+}
+
+fn normalized_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+fn clamp_rect_to_work_area(area: [i32; 4], x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+    let [left, top, aw, ah] = area;
+    let min_x = left;
+    let max_x = (left + aw - width).max(min_x);
+    let min_y = top;
+    let max_y = (top + ah - height).max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+fn island_frame_for_offset(
+    area: [i32; 4],
+    scale: f64,
+    width: i32,
+    height: i32,
+    offset: Option<IslandOffset>,
+) -> (i32, i32) {
+    let s = normalized_scale(scale);
+    let off = offset.unwrap_or(IslandOffset {
+        center_x: 0.0,
+        top_inset: DEFAULT_ISLAND_TOP_INSET,
+    });
+    let [left, top, aw, _ah] = area;
+    let raw_x = (f64::from(left) + f64::from(aw) / 2.0 + off.center_x * s - f64::from(width) / 2.0).round() as i32;
+    let raw_y = (f64::from(top) + off.top_inset * s).round() as i32;
+    clamp_rect_to_work_area(area, raw_x, raw_y, width, height)
+}
+
+/// Compute logical `{ centerX, topInset }` offset relative to a monitor's live work area.
+/// Returns `None` when within `ISLAND_SNAP_THRESHOLD_PT` (8pt logical) of default top-center
+/// (matching macOS `IslandPlacement.save`), triggering snap-back and override removal.
+fn compute_island_offset(area: [i32; 4], scale: f64, x: i32, y: i32, width: i32, height: i32) -> Option<IslandOffset> {
+    let s = normalized_scale(scale);
+    let (cx, cy) = clamp_rect_to_work_area(area, x, y, width, height);
+    let [left, top, aw, _ah] = area;
+    let mid_x = f64::from(cx) + f64::from(width) / 2.0;
+    let area_mid_x = f64::from(left) + f64::from(aw) / 2.0;
+    let center_x = ((mid_x - area_mid_x) / s).round();
+    let top_inset = (f64::from(cy - top) / s).round();
+    if center_x.abs() <= ISLAND_SNAP_THRESHOLD_PT
+        && (top_inset - DEFAULT_ISLAND_TOP_INSET).abs() <= ISLAND_SNAP_THRESHOLD_PT
+    {
+        None
+    } else {
+        Some(IslandOffset { center_x, top_inset })
+    }
+}
+
+fn parse_island_positions(raw: &str) -> HashMap<String, IslandOffset> {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (key, val) in map {
+        if key.trim().is_empty() {
+            continue;
+        }
+        let Some(obj) = val.as_object() else {
+            // Gracefully skip legacy `[i32; 2]` pixel arrays or malformed entries without failing startup.
+            continue;
+        };
+        let cx = obj.get("centerX").or_else(|| obj.get("cx")).and_then(Value::as_f64);
+        let top = obj.get("topInset").or_else(|| obj.get("top")).and_then(Value::as_f64);
+        if let (Some(center_x), Some(top_inset)) = (cx, top)
+            && center_x.is_finite()
+            && top_inset.is_finite()
+        {
+            out.insert(key, IslandOffset { center_x, top_inset });
+        }
+    }
+    out
+}
+
+fn serialize_island_positions(map: &HashMap<String, IslandOffset>) -> Result<String, serde_json::Error> {
+    let mut root = serde_json::Map::new();
+    for (key, off) in map {
+        root.insert(
+            key.clone(),
+            json!({
+                "centerX": off.center_x,
+                "topInset": off.top_inset,
+            }),
+        );
+    }
+    serde_json::to_string(&Value::Object(root))
+}
 
 #[derive(Default)]
 struct PinnedDragPos(Mutex<Option<(i32, i32)>>);
@@ -112,22 +295,6 @@ fn set_pinned_bounds_programmatic(pinned: &WebviewWindow, x: i32, y: i32, w: i32
     PROGRAMMATIC_PINNED_MOVE.store(true, Ordering::Release);
     let _ = island::set_bounds_no_activate(pinned, x, y, w, h);
     PROGRAMMATIC_PINNED_MOVE.store(false, Ordering::Release);
-}
-
-fn schedule_save_island_positions(app: &AppHandle) {
-    if ISLAND_POS_SAVE_PENDING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let handle = app.clone();
-    let _ = std::thread::Builder::new()
-        .name("stardive-save-island-pos".into())
-        .spawn(move || {
-            std::thread::sleep(Duration::from_millis(250));
-            ISLAND_POS_SAVE_PENDING.store(false, Ordering::Release);
-            if let Ok(map) = handle.state::<IslandPositions>().0.lock() {
-                save_island_positions(&map);
-            }
-        });
 }
 
 fn monitor_containing_point(window: &tauri::Window, x: i32, y: i32) -> Option<tauri::Monitor> {
@@ -147,50 +314,42 @@ fn island_positions_path() -> Option<PathBuf> {
     service_home_dir().map(|home| home.join(".stardive").join("island-pos.json"))
 }
 
-fn load_island_positions() -> HashMap<String, [i32; 2]> {
+fn load_island_positions() -> HashMap<String, IslandOffset> {
     let Some(path) = island_positions_path() else {
         return HashMap::new();
     };
     let Ok(raw) = std::fs::read_to_string(path) else {
         return HashMap::new();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    parse_island_positions(&raw)
 }
 
-fn save_island_positions(map: &HashMap<String, [i32; 2]>) {
+fn save_island_positions(map: &HashMap<String, IslandOffset>) {
     let Some(path) = island_positions_path() else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(text) = serde_json::to_string(map) {
+    if let Ok(text) = serialize_island_positions(map) {
         let _ = std::fs::write(path, text);
     }
 }
 
+fn monitor_work_area(m: &tauri::Monitor) -> [i32; 4] {
+    let area = m.work_area();
+    [
+        area.position.x,
+        area.position.y,
+        area.size.width as i32,
+        area.size.height as i32,
+    ]
+}
+
 fn monitor_key(m: &tauri::Monitor) -> String {
-    let area = m.work_area();
-    format!(
-        "{}:{}:{}:{}",
-        area.position.x, area.position.y, area.size.width, area.size.height
-    )
-}
-
-fn default_island_pos(m: &tauri::Monitor, width: i32) -> (i32, i32) {
-    let area = m.work_area();
-    let x = area.position.x + (area.size.width as i32 - width) / 2;
-    let y = area.position.y + (5.0 * m.scale_factor()).round() as i32;
-    (x, y)
-}
-
-fn clamp_island_pos(m: &tauri::Monitor, x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
-    let area = m.work_area();
-    let min_x = area.position.x;
-    let max_x = (area.position.x + area.size.width as i32 - width).max(min_x);
-    let min_y = area.position.y;
-    let max_y = (area.position.y + area.size.height as i32 - height).max(min_y);
-    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    let dev_name = m.name().map(String::as_str);
+    let dev_id = dev_name.and_then(query_monitor_device_id);
+    normalize_display_key(dev_id.as_deref(), dev_name, monitor_work_area(m))
 }
 
 fn monitor_at_cursor(island: &WebviewWindow) -> Option<tauri::Monitor> {
@@ -227,14 +386,86 @@ fn place_island_on_monitor(app: &AppHandle, island: &WebviewWindow, monitor: &ta
     } else {
         None
     };
-    let (raw_x, raw_y) = saved
-        .map(|[x, y]| (x, y))
-        .unwrap_or_else(|| default_island_pos(monitor, w));
-    let (x, y) = clamp_island_pos(monitor, raw_x, raw_y, w, h);
+    let (x, y) = island_frame_for_offset(monitor_work_area(monitor), monitor.scale_factor(), w, h, saved);
     PROGRAMMATIC_ISLAND_MOVE.store(true, Ordering::Release);
     let _ = island::set_pos_no_activate(island, x, y);
     PROGRAMMATIC_ISLAND_MOVE.store(false, Ordering::Release);
     let _ = app.emit_to("island", "island-moved", json!({"custom": saved.is_some()}));
+    let _ = answer::position(app);
+}
+
+pub(crate) fn reapply_island_placement(app: &AppHandle) {
+    if island::is_dragging() {
+        return;
+    }
+    let Some(island) = app.get_webview_window("island") else {
+        return;
+    };
+    if !island::is_hwnd_visible(&island) {
+        return;
+    }
+    let Some(m) = island
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| island.primary_monitor().ok().flatten())
+    else {
+        return;
+    };
+    place_island_on_monitor(app, &island, &m, true);
+}
+
+pub(crate) fn finalize_island_drag(app: &AppHandle) {
+    if island::is_typing_active() || island::is_dragging() {
+        return;
+    }
+    let Some(island) = app.get_webview_window("island") else {
+        return;
+    };
+    if !island::is_hwnd_visible(&island) {
+        return;
+    }
+    let (Ok(pos), Ok(size)) = (island.outer_position(), island.outer_size()) else {
+        return;
+    };
+    let (w, h) = (size.width as i32, size.height as i32);
+    let target_m = island
+        .available_monitors()
+        .ok()
+        .and_then(|monitors| {
+            let cx = pos.x + w / 2;
+            let cy = pos.y + h / 2;
+            monitors.into_iter().find(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                cx >= mp.x && cx < mp.x + ms.width as i32 && cy >= mp.y && cy < mp.y + ms.height as i32
+            })
+        })
+        .or_else(|| island.current_monitor().ok().flatten())
+        .or_else(|| island.primary_monitor().ok().flatten());
+    let Some(m) = target_m else { return };
+    let area = monitor_work_area(&m);
+    let scale = m.scale_factor();
+    let key = monitor_key(&m);
+    let offset = compute_island_offset(area, scale, pos.x, pos.y, w, h);
+    if let Ok(mut map) = app.state::<IslandPositions>().0.lock() {
+        match offset {
+            Some(off) => {
+                map.insert(key, off);
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+        save_island_positions(&map);
+    }
+    let (tx, ty) = island_frame_for_offset(area, scale, w, h, offset);
+    if tx != pos.x || ty != pos.y {
+        PROGRAMMATIC_ISLAND_MOVE.store(true, Ordering::Release);
+        let _ = island::set_pos_no_activate(&island, tx, ty);
+        PROGRAMMATIC_ISLAND_MOVE.store(false, Ordering::Release);
+    }
+    let _ = app.emit_to("island", "island-moved", json!({"custom": offset.is_some()}));
     let _ = answer::position(app);
 }
 
@@ -1226,6 +1457,15 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
                 notify(&app, json!({"action":"clear"}));
             }
         }
+        "reset-brain" => {
+            app.state::<session_host::SessionHost>().disconnect();
+            let app_bg = app.clone();
+            std::thread::spawn(move || {
+                app_bg
+                    .state::<brain_manager::BrainManager>()
+                    .stop_resident_if_external_control();
+            });
+        }
         "quit" => {
             begin_quit(&app);
         }
@@ -1257,6 +1497,28 @@ fn confirm_reply(app: AppHandle, window: WebviewWindow, confirm_id: String, appr
     }
     app.state::<session_host::SessionHost>()
         .reply_confirm(confirm_id, false)
+}
+
+#[tauri::command]
+fn confirm_text_reply(
+    app: AppHandle,
+    window: WebviewWindow,
+    confirm_id: String,
+    text: String,
+) -> Result<String, String> {
+    // Dialogue Consent (macOS parity): typed confirmation text is validated in Rust against
+    // the active pending confirmation card and post-visibility settle window (no raw bool approve).
+    let trimmed = text.trim();
+    if window.label() != "island"
+        || confirm_id.is_empty()
+        || confirm_id.len() > 128
+        || trimmed.is_empty()
+        || trimmed.chars().count() > 200
+    {
+        return Err("拒绝请求".into());
+    }
+    app.state::<session_host::SessionHost>()
+        .reply_confirm_text(confirm_id, trimmed.to_owned())
 }
 
 #[tauri::command]
@@ -1308,14 +1570,27 @@ fn island_resize(window: WebviewWindow, height: u32) -> Result<(), String> {
         (540.0 * scale).round() as i32,
         (clamped * scale).round() as i32,
     );
-    if let Ok(Some(m)) = window.current_monitor()
-        && let Ok(pos) = window.outer_position()
+    if !island::is_dragging()
+        && let Some(m) = window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| window.primary_monitor().ok().flatten())
         && let Ok(size) = window.outer_size()
     {
-        let (cx, cy) = clamp_island_pos(&m, pos.x, pos.y, size.width as i32, size.height as i32);
-        if cx != pos.x || cy != pos.y {
+        let (w, h) = (size.width as i32, size.height as i32);
+        let key = monitor_key(&m);
+        let saved = window
+            .app_handle()
+            .state::<IslandPositions>()
+            .0
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).copied());
+        let (tx, ty) = island_frame_for_offset(monitor_work_area(&m), m.scale_factor(), w, h, saved);
+        if window.outer_position().is_ok_and(|p| p.x != tx || p.y != ty) {
             PROGRAMMATIC_ISLAND_MOVE.store(true, Ordering::Release);
-            let _ = island::set_pos_no_activate(&window, cx, cy);
+            let _ = island::set_pos_no_activate(&window, tx, ty);
             PROGRAMMATIC_ISLAND_MOVE.store(false, Ordering::Release);
         }
     }
@@ -1602,6 +1877,14 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     ) && (!key_op || official_build())
     {
         return Err("未知操作".into());
+    }
+    if !official_build()
+        && key_op
+        && let Some((provider, "verify")) = op.split_once('_')
+        && let Some(raw_url) = req["baseUrl"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let home = service_home_dir().ok_or("无法定位本机服务目录")?;
+        endpoint_integrity::verify_runtime_base_url(&home, provider, raw_url)?;
     }
     // Safe runtime operations (memory, notes, speaker, voice/mic profile, whoami, diagnostics,
     // history, feedback, catalog checks) do not restart the resident Brain or touch desktop input,
@@ -2222,7 +2505,18 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
     if let Some(home) = service_home_dir() {
         let _ = update_cleanup::record_pending_installer_update(&home, env!("CARGO_PKG_VERSION"), &version);
     }
+    // Release resident Python Brain and active bridge/audio handles BEFORE spawning
+    // the overwrite installer so `brain\python\python.exe` is unlocked on entry.
+    let pre_stop_app = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        pre_stop_app.state::<session_host::SessionHost>().stop_active();
+        pre_stop_app.state::<native_audio::NativeAudioService>().stop(None);
+        notify_stop(&pre_stop_app);
+        pre_stop_app.state::<brain_manager::BrainManager>().stop_resident();
+    })
+    .await;
     let mut installer_cmd = Command::new(&installer);
+    installer_cmd.arg(format!("/WAITPID={}", std::process::id()));
     installer_cmd.current_dir(installer.parent().ok_or("无法定位更新目录")?);
     spawn_breakaway(&mut installer_cmd, 0).map_err(|err| {
         log_bridge_error("update_installer_spawn", None, err.raw_os_error(), None);
@@ -2233,6 +2527,41 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
     }
     app.exit(0);
     Ok(())
+}
+
+#[tauri::command]
+fn verify_endpoints(
+    window: WebviewWindow,
+    provider_base_urls: Value,
+    signature: Option<String>,
+) -> Result<Value, String> {
+    if window.label() != "main" {
+        return Err("拒绝请求".into());
+    }
+    if official_build() {
+        return Ok(json!({
+            "valid": true,
+            "tampered": false,
+            "migrated": false,
+            "signature": "",
+            "providerBaseUrls": {},
+        }));
+    }
+    let home = service_home_dir().ok_or("无法定位本机服务目录")?;
+    let res = endpoint_integrity::verify_or_migrate_startup(&home, &provider_base_urls, signature.as_deref());
+    if res["tampered"].as_bool() == Some(true) {
+        log_bridge_note("WARNING", "endpoint_integrity_tamper_reset", None, None, None);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn seal_endpoints(window: WebviewWindow, provider_base_urls: Value) -> Result<Value, String> {
+    if window.label() != "main" || official_build() {
+        return Err("拒绝请求".into());
+    }
+    let home = service_home_dir().ok_or("无法定位本机服务目录")?;
+    endpoint_integrity::seal_from_settings(&home, &provider_base_urls)
 }
 
 #[tauri::command]
@@ -2364,6 +2693,7 @@ fn main() {
             journal_enabled,
             panel,
             confirm_reply,
+            confirm_text_reply,
             ui_action,
             answer_insert,
             island_resize,
@@ -2380,6 +2710,8 @@ fn main() {
             island::island_shape,
             island::island_focus,
             official_build,
+            verify_endpoints,
+            seal_endpoints,
             island_activity,
             sync_tray_state,
             copy_clipboard_text,
@@ -2471,34 +2803,50 @@ fn main() {
                 }
             });
             let lock_handle = handle.clone();
-            session_lock::start(move |reason| {
-                log_bridge_note("INFO", "session_lock_stop", Some(reason), None, None);
-                let normalized = if reason == "display_off" { "display_off" } else { "lock" };
-                let active = lock_handle
+            session_lock::start(move |event| {
+                let unavailable = lock_handle
                     .state::<session_host::SessionHost>()
-                    .stop_active_with_reason(Some(normalized));
-                if !active {
-                    let local_active = lock_handle.state::<IslandActivity>().0.load(Ordering::Acquire)
-                        || lock_handle.state::<NativeMicGate>().open.load(Ordering::Acquire)
-                        || lock_handle
-                            .state::<TrayStore>()
-                            .0
-                            .lock()
-                            .is_ok_and(|t| t.live || t.busy)
-                        || lock_handle.state::<Running>().0.lock().is_ok_and(|r| r.is_some());
-                    if !local_active {
-                        return;
+                    .apply_system_availability(event);
+                match event {
+                    session_lock::SystemAvailabilityEvent::Unavailable(reason) => {
+                        log_bridge_note("INFO", "session_lock_stop", Some(reason), None, None);
+                        let normalized = if reason == "display_off" { "display_off" } else { "lock" };
+                        let active = lock_handle
+                            .state::<session_host::SessionHost>()
+                            .stop_active_with_reason(Some(normalized));
+                        if !active {
+                            let local_active = lock_handle.state::<IslandActivity>().0.load(Ordering::Acquire)
+                                || lock_handle.state::<NativeMicGate>().open.load(Ordering::Acquire)
+                                || lock_handle
+                                    .state::<TrayStore>()
+                                    .0
+                                    .lock()
+                                    .is_ok_and(|t| t.live || t.busy)
+                                || lock_handle.state::<Running>().0.lock().is_ok_and(|r| r.is_some());
+                            if !local_active {
+                                return;
+                            }
+                            let notice = if normalized == "display_off" {
+                                "已停止：显示器已关闭，已自动暂停监听。"
+                            } else {
+                                "已停止：系统锁屏或休眠，已自动停止监听。"
+                            };
+                            cancel_local(&lock_handle, Some(notice));
+                            let bg = lock_handle.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("stardive-lock-stop".into())
+                                .spawn(move || notify_stop(&bg));
+                        }
                     }
-                    let notice = if normalized == "display_off" {
-                        "已停止：显示器已关闭，已自动暂停监听。"
-                    } else {
-                        "已停止：系统锁屏或休眠，已自动停止监听。"
-                    };
-                    cancel_local(&lock_handle, Some(notice));
-                    let bg = lock_handle.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("stardive-lock-stop".into())
-                        .spawn(move || notify_stop(&bg));
+                    session_lock::SystemAvailabilityEvent::Available(reason) => {
+                        log_bridge_note(
+                            "INFO",
+                            "session_lock_available",
+                            Some(reason),
+                            None,
+                            Some(i64::from(unavailable)),
+                        );
+                    }
                 }
             });
             sync_overlay_visibility(&handle);
@@ -2521,6 +2869,12 @@ fn main() {
                             );
                         }
                     }
+                    if let Ok(exe) = std::env::current_exe()
+                        && let Some(install_dir) = exe.parent()
+                        && update_cleanup::reclaim_discarded_rollback_dir(install_dir)
+                    {
+                        log_bridge_note("INFO", "rollback_dir_reclaimed", None, None, None);
+                    }
                 });
             island::start(island.clone())?;
             let _ = island::show_no_activate(&island);
@@ -2541,7 +2895,9 @@ fn main() {
             if window.label() == "island" {
                 match event {
                     tauri::WindowEvent::Moved(pos) => {
-                        if !PROGRAMMATIC_ISLAND_MOVE.load(Ordering::Acquire)
+                        if island::is_dragging()
+                            && !PROGRAMMATIC_ISLAND_MOVE.load(Ordering::Acquire)
+                            && !island::is_typing_active()
                             && window
                                 .app_handle()
                                 .get_webview_window("island")
@@ -2549,40 +2905,26 @@ fn main() {
                             && let Ok(size) = window.outer_size()
                         {
                             let (w, h) = (size.width as i32, size.height as i32);
-                            // Allow free cross-monitor dragging without snapping back to the source display:
-                            // pick the display containing the island's center and persist debounced coordinates.
+                            // Allow live custom-position UI feedback during active drag;
+                            // `WM_EXITSIZEMOVE` -> `finalize_island_drag` is the single authoritative
+                            // persistence & 8pt snap-back commit point.
                             let target_m = monitor_containing_point(window, pos.x + w / 2, pos.y + h / 2)
                                 .or_else(|| window.current_monitor().ok().flatten())
                                 .or_else(|| window.primary_monitor().ok().flatten());
                             if let Some(m) = target_m {
-                                let (cx, cy) = clamp_island_pos(&m, pos.x, pos.y, w, h);
-                                let (dx, dy) = default_island_pos(&m, w);
-                                let custom = (cx - dx).abs() > 8 || (cy - dy).abs() > 8;
-                                let key = monitor_key(&m);
-                                let mut changed = false;
-                                if let Ok(mut map) = window.app_handle().state::<IslandPositions>().0.lock() {
-                                    if custom {
-                                        if map.get(&key).copied() != Some([cx, cy]) {
-                                            map.insert(key, [cx, cy]);
-                                            changed = true;
-                                        }
-                                    } else if map.remove(&key).is_some() {
-                                        changed = true;
-                                    }
-                                }
-                                if changed {
-                                    schedule_save_island_positions(window.app_handle());
-                                }
-                                let _ =
-                                    window
-                                        .app_handle()
-                                        .emit_to("island", "island-moved", json!({"custom": custom}));
+                                let area = monitor_work_area(&m);
+                                let offset = compute_island_offset(area, m.scale_factor(), pos.x, pos.y, w, h);
+                                let app = window.app_handle();
+                                let _ = app.emit_to("island", "island-moved", json!({"custom": offset.is_some()}));
                             }
                         }
                         let _ = answer::position(window.app_handle());
                     }
-                    tauri::WindowEvent::ScaleFactorChanged { .. } => {
-                        let _ = answer::position(window.app_handle());
+                    tauri::WindowEvent::ScaleFactorChanged { .. } if !island::is_dragging() => {
+                        let handle = window.app_handle().clone();
+                        let _ = window.app_handle().run_on_main_thread(move || {
+                            reapply_island_placement(&handle);
+                        });
                     }
                     _ => {}
                 }
@@ -2969,5 +3311,104 @@ mod shell_tests {
         assert_eq!(stop_dispatch_plan(false, true), (true, true));
         assert_eq!(stop_dispatch_plan(true, false), (false, false));
         assert_eq!(stop_dispatch_plan(true, true), (false, true));
+    }
+
+    #[test]
+    fn island_placement_anchors_center_top_clamps_on_resize_and_snaps_within_8pt() {
+        let area = [0, 0, 1920, 1040];
+        let scale = 1.0;
+
+        // 1. Default top-center placement.
+        let (dx, dy) = island_frame_for_offset(area, scale, 540, 82, None);
+        assert_eq!((dx, dy), (690, 5));
+
+        // 2. Dragged 240pt right and 120pt lower -> persists logical { centerX: 240, topInset: 125 }.
+        let off = compute_island_offset(area, scale, dx + 240, dy + 120, 540, 82).expect("custom offset");
+        assert_eq!(
+            off,
+            IslandOffset {
+                center_x: 240.0,
+                top_inset: 125.0
+            }
+        );
+
+        // Expanding pill horizontally/vertically keeps horizontal center and top edge anchored.
+        let (ex, ey) = island_frame_for_offset(area, scale, 600, 128, Some(off));
+        assert_eq!(ex + 300, 960 + 240);
+        assert_eq!(ey, 125);
+
+        // Shrinking display / tall menu clamps cleanly inside live work area without losing window.
+        let small = [0, 25, 900, 600];
+        let (sx, sy) = island_frame_for_offset(small, scale, 540, 520, Some(off));
+        assert!(sx >= small[0] && sx + 540 <= small[0] + small[2]);
+        assert!(sy >= small[1] && sy + 520 <= small[1] + small[3]);
+
+        // 3. 8pt logical snap-back (including under 1.5x Windows DPI where 8pt == 12 physical px).
+        let hi_area = [0, 0, 2880, 1560];
+        let hi_scale = 1.5;
+        let (hdx, hdy) = island_frame_for_offset(hi_area, hi_scale, 810, 123, None);
+        // 8pt logical = 12 physical px -> snaps back to default (None).
+        assert_eq!(
+            compute_island_offset(hi_area, hi_scale, hdx + 12, hdy + 12, 810, 123),
+            None
+        );
+        // 9pt logical = 14 physical px -> keeps custom offset.
+        let kept = compute_island_offset(hi_area, hi_scale, hdx + 14, hdy, 810, 123).expect("outside 8pt");
+        assert_eq!(kept.center_x, 9.0);
+        assert_eq!(kept.top_inset, DEFAULT_ISLAND_TOP_INSET);
+
+        // 4. Stable display key prioritizes EDID/PnP device ID, then Win32 device name, then geometry.
+        assert_eq!(
+            normalize_display_key(Some(r"\\?\DISPLAY#DELA0EC#1"), Some(r"\\.\DISPLAY1"), area),
+            r"id:\\?\DISPLAY#DELA0EC#1"
+        );
+        assert_eq!(
+            normalize_display_key(Some("  "), Some(r"\\.\DISPLAY2"), area),
+            r"dev:\\.\DISPLAY2"
+        );
+        assert_eq!(normalize_display_key(None, None, area), "area:0:0:1920:1040");
+
+        // 5. JSON round-trip & graceful migration/skip of legacy `[i32; 2]` entries without crashing.
+        let mixed = r#"{
+            "0:0:1920:1040": [690, 12],
+            "id:MON-1": {"centerX": 180, "topInset": 96},
+            "dev:\\\\.\\DISPLAY2": {"cx": -40, "top": 20},
+            "bad": {"centerX": "nan", "topInset": 10},
+            "": {"centerX": 10, "topInset": 10}
+        }"#;
+        let parsed = parse_island_positions(mixed);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed.get("id:MON-1"),
+            Some(&IslandOffset {
+                center_x: 180.0,
+                top_inset: 96.0
+            })
+        );
+        assert_eq!(
+            parsed.get(r"dev:\\.\DISPLAY2"),
+            Some(&IslandOffset {
+                center_x: -40.0,
+                top_inset: 20.0
+            })
+        );
+        let serialized = serialize_island_positions(&parsed).unwrap();
+        assert_eq!(parse_island_positions(&serialized), parsed);
+        assert!(parse_island_positions("not-json").is_empty());
+        assert!(parse_island_positions("[]").is_empty());
+
+        // 6. Active monitor selection skips inactive ghost entries at iDevNum=0 and picks DISPLAY_DEVICE_ACTIVE.
+        assert_eq!(
+            select_active_monitor_device_id(&[
+                (0, r"\\?\DISPLAY#GHOST#0".into()),
+                (DISPLAY_DEVICE_ACTIVE, r"\\?\DISPLAY#DELA0EC#1".into()),
+            ]),
+            Some(r"\\?\DISPLAY#DELA0EC#1".into())
+        );
+        assert_eq!(
+            select_active_monitor_device_id(&[(0, r"\\?\DISPLAY#FALLBACK#0".into())]),
+            Some(r"\\?\DISPLAY#FALLBACK#0".into())
+        );
+        assert_eq!(select_active_monitor_device_id(&[(0, "   ".into())]), None);
     }
 }

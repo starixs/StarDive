@@ -129,6 +129,7 @@ kbd{border:1px solid var(--strong);border-radius:5px;padding:4px 7px;color:var(-
 #voiceSignal canvas{width:28px;height:28px;pointer-events:none}
 .pill button{padding:0;border:0;color:var(--secondary)}
 .pill #caption{min-width:0;color:white;text-align:left;cursor:grab}
+#island .pill[data-drag-disabled="1"] #voiceSignal,#island .pill[data-drag-disabled="1"] #caption{cursor:default}
 #caption .headline{display:flex;gap:8px;align-items:center}
 #caption strong,#caption small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #caption strong{font-size:16px;font-weight:600;line-height:21px}
@@ -377,7 +378,7 @@ kbd{border:1px solid var(--strong);border-radius:5px;padding:4px 7px;color:var(-
 #settings .prefCard p,#settings #liveDisclosure{font-size:12px;line-height:1.65;margin:2px 0 6px}
 #settings .prefCard p:empty{display:none}
 #settings .prefCard label{min-height:40px}
-#settings .prefCard label+label,#settings .prefCard p:not(:empty):not([hidden])+label{border-top:1px solid var(--line);padding-top:9px}
+#settings .prefCard label+label,#settings .prefCard p:not(:empty):not([hidden])+label,#settings .prefCard p:not(:empty):not([hidden])+#taskTokenLimitSection:not([hidden])>label{border-top:1px solid var(--line);padding-top:9px}
 #settings .prefCard select{border-radius:8px;padding:5px 8px;min-width:120px}
 #settings .prefCard .segments{padding:3px;background:var(--tray);border-radius:10px;gap:2px;margin:2px 0 6px}
 #settings .prefCard .segments button{border:none;color:var(--note);padding:6px}

@@ -143,7 +143,10 @@ class JevDecider:
         return await self._send(path, body, bool(images))
 
     async def _send(self, path, body, images):
-        key = self.api_key or os.environ["OPENROUTER_API_KEY" if self.openrouter else "TYPESAFE_API_KEY"]
+        from freefall import secrets_store
+
+        env_name = "OPENROUTER_API_KEY" if self.openrouter else "TYPESAFE_API_KEY"
+        key = self.api_key or secrets_store.get_api_key(env_name) or os.environ[env_name]
         headers = {"Authorization": f"Bearer {key}"}
         if images and not self.openrouter:
             headers["TypeSafe-Danger-Zone-Images"] = "true"

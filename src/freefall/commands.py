@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§3.1-§3.2 R-CMD) & protocol/client-contract/keys_cases.json,platform_params.json — keep Brain/macOS/Windows symmetric
 """Line-command grammar, incremental parser and validation.
 
 One command per line; a line is executed as soon as its newline arrives.
@@ -540,12 +541,21 @@ def parse_line(
         return Command("click", {"x": xy[0], "y": xy[1], "button": button, "count": count}, raw, index)
 
     if verb == "drag":
-        v = _nums(tokens, 4)
+        lead = 0
+        while lead < len(tokens) and re.fullmatch(_NUM, tokens[lead]):
+            lead += 1
+        if lead < 4 or lead % 2 != 0 or lead > MAX_STROKE_POINTS * 2:
+            return bad("drag needs X1 Y1 X2 Y2")
+        v = _nums(tokens, lead)
         if v is None:
             return bad("drag needs X1 Y1 X2 Y2")
-        if not (in_bounds(v[0], v[1]) and in_bounds(v[2], v[3])):
-            return bad("drag point outside screenshot")
-        return Command("drag", {"x1": v[0], "y1": v[1], "x2": v[2], "y2": v[3]}, raw, index)
+        for i in range(0, len(v), 2):
+            if not in_bounds(v[i], v[i + 1]):
+                return bad("drag point outside screenshot")
+        args: dict[str, Any] = {"x1": v[0], "y1": v[1], "x2": v[-2], "y2": v[-1]}
+        if len(v) > 4:
+            args["points"] = [[v[i], v[i + 1]] for i in range(0, len(v), 2)]
+        return Command("drag", args, raw, index)
 
     if verb == "scroll":
         v = _nums(tokens, 4)
@@ -660,6 +670,9 @@ def format_command(cmd: Command) -> str:
         tail = f" {a['button']}" + (f" x{a['count']}" if a["count"] > 1 else "")
         return f"click {a['x']} {a['y']}{tail}"
     if cmd.verb == "drag":
+        pts = a.get("points")
+        if isinstance(pts, list) and len(pts) > 2:
+            return "drag " + " ".join(f"{p[0]} {p[1]}" for p in pts)
         return f"drag {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
     if cmd.verb == "scroll":
         return f"scroll {a['x']} {a['y']} {a['dx']} {a['dy']}"
@@ -690,6 +703,8 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
     for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
         if kx in a:
             a[kx], a[ky] = grid_to_px(a[kx], width), grid_to_px(a[ky], height)
+    if cmd.verb == "drag" and isinstance(a.get("points"), list):
+        a["points"] = [[grid_to_px(p[0], width), grid_to_px(p[1], height)] for p in a["points"]]
     if cmd.verb in RECT_VERBS:
         a["w"], a["h"] = grid_len_to_px(a["w"], width), grid_len_to_px(a["h"], height)
     if cmd.verb == "circle":

@@ -60,7 +60,9 @@ class OpenAIRealtime:
     async def stream(self, messages, *, images=(), tools=(), max_tokens=800, audio=None):
         """Supply a finite async iterable of PCM chunks via audio to stream an utterance."""
         self.timing = StreamTiming()
-        key = self.api_key or os.environ.get("OPENAI_API_KEY")
+        from freefall import secrets_store
+
+        key = self.api_key or secrets_store.get_api_key("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
         if not isinstance(key, str) or not key.strip():
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
         url = _validated_ws_url(self.base_url, self.model)
