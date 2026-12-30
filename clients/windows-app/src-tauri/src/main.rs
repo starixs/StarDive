@@ -2858,13 +2858,11 @@ fn main() {
                         }
                         let _ = answer::position(window.app_handle());
                     }
-                    tauri::WindowEvent::ScaleFactorChanged { .. } => {
-                        if !island::is_dragging() {
-                            let handle = window.app_handle().clone();
-                            let _ = window.app_handle().run_on_main_thread(move || {
-                                reapply_island_placement(&handle);
-                            });
-                        }
+                    tauri::WindowEvent::ScaleFactorChanged { .. } if !island::is_dragging() => {
+                        let handle = window.app_handle().clone();
+                        let _ = window.app_handle().run_on_main_thread(move || {
+                            reapply_island_placement(&handle);
+                        });
                     }
                     _ => {}
                 }
