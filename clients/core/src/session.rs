@@ -312,6 +312,8 @@ pub struct Client<T: Transport> {
     b: Backends,
     /// Successful button holds when the backend does not identify the button.
     unreported_buttons: plan::Held,
+    // Session clock and wire epoch when the agent began holding input.
+    held_since: Option<(f64, Option<u64>)>,
     started: Instant,
     ids: u64,
     pub session: Option<String>,
@@ -332,6 +334,7 @@ pub struct Client<T: Transport> {
     stopped: bool,
     interrupted: bool,
     seed_live: bool,
+    qwen_live: bool,
     hosted_qwen_text: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
@@ -407,6 +410,7 @@ impl<T: Transport> Client<T> {
             pending: VecDeque::new(),
             b,
             unreported_buttons: plan::Held::default(),
+            held_since: None,
             started,
             ids: 0,
             session: None,
@@ -427,6 +431,7 @@ impl<T: Transport> Client<T> {
             stopped: false,
             interrupted: false,
             seed_live: false,
+            qwen_live: false,
             hosted_qwen_text: false,
             monitor: None,
             log: Vec::new(),
@@ -759,6 +764,7 @@ impl<T: Transport> Client<T> {
         self.last_ax_focus_cmd_id = None;
         self.last_ax_focus = None;
         self.last_high_risk_dialog = None;
+        self.qwen_live = false;
         self.interrupted = false;
         let modes = vec![self.cfg.mode];
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
@@ -1058,9 +1064,12 @@ impl<T: Transport> Client<T> {
         self.hosted_qwen_text = false;
         if let Err(err) = self.send(ev::LIVE_START, &payload) {
             self.seed_live = false;
+            self.qwen_live = false;
             return Err(err);
         }
         self.seed_live = true;
+        self.qwen_live = provider
+            .is_some_and(|p| p == "raixis-realtime:qwen3.8-omni-flash-realtime" || p.starts_with("qwen-direct:"));
         Ok(())
     }
 
@@ -1084,15 +1093,12 @@ impl<T: Transport> Client<T> {
     /// while letting an in-flight task run to completion.
     pub fn stop_live(&mut self, keep_task: bool) -> Result<(), String> {
         self.flush_voice();
-        if !keep_task {
-            self.seed_live = false;
-            self.hosted_qwen_text = false;
-            self.clear_pending_inspect();
-        }
+        let cleanup = if keep_task { Ok(()) } else { self.end_live_run() };
         let payload = brain::LiveStop {
             keep_task: keep_task.then_some(true),
         };
-        self.send(ev::LIVE_STOP, &payload)
+        // Still notify the brain if a local release failed.
+        cleanup.and(self.send(ev::LIVE_STOP, &payload))
     }
 
     /// Reserve a unique envelope for the desktop's independent stop path.
@@ -1201,16 +1207,36 @@ impl<T: Transport> Client<T> {
         self.hosted_qwen_text = false;
         if let Err(err) = self.send(ev::LIVE_START, &payload) {
             self.seed_live = false;
+            self.qwen_live = false;
             return Err(err);
         }
         self.seed_live = true;
+        self.qwen_live = route == "Raixis-Qwen";
         Ok(())
     }
 
     pub fn stop_seed_live(&mut self) -> Result<(), String> {
+        self.end_live_run().and(self.send(ev::LIVE_STOP, &json!({})))
+    }
+
+    fn end_live_run(&mut self) -> Result<(), String> {
+        // A microphone pause that keeps the task must not retire its commands.
+        let cancel = self.cfg.platform.as_deref() == Some("windows")
+            && self.qwen_live
+            && (self.final_gate.has_observed_epoch()
+                || self
+                    .queue
+                    .iter()
+                    .any(|cmd| cmd.frame_ts.is_some() || cmd.epoch.is_some()));
         self.seed_live = false;
         self.hosted_qwen_text = false;
-        self.send(ev::LIVE_STOP, &json!({}))
+        self.qwen_live = false;
+        self.clear_pending_inspect();
+        if cancel {
+            self.final_gate.record_interrupt(self.now(), false);
+            self.cancel_live_input()?;
+        }
+        Ok(())
     }
 
     // A stop can arrive while the socket, capture or accessibility backend is
@@ -1590,11 +1616,11 @@ impl<T: Transport> Client<T> {
                     }
                     return Ok(());
                 }
-                if self.frames_held.is_some() {
+                if self.frames_held.is_some() || self.poll_user()? != Decision::Ignore {
                     return Ok(());
                 }
                 let captured_ts = self.captured_ts_for(ink.frame_seq);
-                let prior_epoch = self.final_gate.min_accepted_epoch();
+                let prior_epoch = self.observed_epoch();
                 if !self
                     .final_gate
                     .evaluate_annotation(ink.frame_ts, captured_ts, ink.epoch)
@@ -1603,7 +1629,7 @@ impl<T: Transport> Client<T> {
                     return Ok(());
                 }
                 if let Some(ep) = ink.epoch {
-                    self.preempt_stale_queue_for_epoch(ep, prior_epoch);
+                    self.preempt_stale_queue_for_epoch(ep, prior_epoch, self.queue.len())?;
                     self.send_results()?;
                 }
                 if self.b.capture.verify_display().is_err() {
@@ -1643,12 +1669,27 @@ impl<T: Transport> Client<T> {
                 if fresh.is_empty() {
                     return Ok(());
                 }
-                if let Some(incoming_epoch) = fresh.iter().filter_map(|cmd| cmd.epoch).max() {
-                    let prior_epoch = self.final_gate.min_accepted_epoch();
-                    self.preempt_stale_queue_for_epoch(incoming_epoch, prior_epoch);
-                }
+                let pending = self.queue.len();
                 self.queue.extend(fresh);
                 self.sync_agent_busy(false);
+                if !self.stopped
+                    && self.queue.iter().skip(pending).any(|cmd| cmd.epoch.is_some())
+                    && (pending != 0 || !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty())
+                {
+                    // A pending takeover must see all command IDs and held input.
+                    if self.poll_user()? != Decision::Ignore {
+                        return Ok(());
+                    }
+                    if let Some(epoch) = self
+                        .queue
+                        .iter()
+                        .skip(pending)
+                        .filter_map(|cmd| self.valid_incoming_epoch(cmd))
+                        .max()
+                    {
+                        self.preempt_stale_queue_for_epoch(epoch, self.observed_epoch(), pending)?;
+                    }
+                }
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
@@ -1827,6 +1868,7 @@ impl<T: Transport> Client<T> {
                 if !st.on && st.task_active != Some(true) {
                     self.flush_voice();
                     self.seed_live = false;
+                    self.qwen_live = false;
                     self.queue.clear();
                     self.wake = None;
                     self.clear_pending_inspect();
@@ -1858,6 +1900,14 @@ impl<T: Transport> Client<T> {
             // command NACKs the rest, which then never run.
             if self.poll_user()? != Decision::Ignore {
                 break;
+            }
+            // A hook can interrupt before its event reaches the monitor.
+            // A batch can also contain a transition between two commands.
+            if let Some((_, Some(owner))) = self.held_since
+                && (owner < self.final_gate.min_accepted_epoch()
+                    || self.valid_incoming_epoch(&c).is_some_and(|next| next > owner))
+            {
+                self.try_release(true)?;
             }
             if c.after_click.is_none()
                 && let Ok(Line::Wait { ms }) = lines::parse(&c.line)
@@ -1893,6 +1943,15 @@ impl<T: Transport> Client<T> {
             let result = self.execute(&c);
             if self.final_gate.stopped() {
                 return self.send_user_stop();
+            }
+            // Timestamp-only commands can be interrupted without an epoch
+            // bump. A veto only unwinds a chord that predates the interruption.
+            if result.error.as_deref() == Some("stale_context")
+                && self
+                    .held_since
+                    .is_some_and(|(at, _)| at < self.final_gate.last_interrupt_ts())
+            {
+                self.try_release(true)?;
             }
             if !c.cmd_id.is_empty() {
                 self.last_finished_cmd_id = Some(c.cmd_id.clone());
@@ -1930,37 +1989,77 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    /// When a newer turn/epoch arrives (either via `computer.commands` or `ink.draw`),
-    /// preempt any queued commands belonging to older epochs, cancel any active `wait`
-    /// belonging to an older epoch, and unconditionally release held keys/buttons so
-    /// a vetoed `release` can never leave a stuck modifier (e.g. `Shift`).
-    fn preempt_stale_queue_for_epoch(&mut self, incoming_epoch: u64, prior_min_epoch: u64) {
-        if incoming_epoch == u64::MAX {
-            return;
+    fn observed_epoch(&self) -> Option<u64> {
+        // Zero is also a real observed epoch.
+        self.final_gate
+            .has_observed_epoch()
+            .then(|| self.final_gate.min_accepted_epoch())
+    }
+
+    fn valid_incoming_epoch(&self, cmd: &WireCommand) -> Option<u64> {
+        let epoch = cmd.epoch?;
+        if cmd.after_click.is_some() || cmd.open_folder.is_some() {
+            return None;
         }
-        let has_stale_queued = self
-            .queue
-            .iter()
-            .any(|cmd| cmd.epoch.is_some_and(|e| e < incoming_epoch));
-        let epoch_advanced = incoming_epoch > prior_min_epoch && prior_min_epoch > 0;
-        if !has_stale_queued && !epoch_advanced {
-            return;
+        let seq = cmd.frame_seq.or(cmd.seq);
+        let captured = self.captured_ts_for(seq);
+        if seq.is_some() && captured.is_none() {
+            return None;
         }
-        if has_stale_queued {
+        self.final_gate
+            .check_temporal_and_epoch(cmd.frame_ts, captured, cmd.epoch, false)
+            .is_allowed()
+            .then_some(epoch)
+    }
+
+    fn cancel_live_input(&mut self) -> Result<(), String> {
+        // The interrupted turn no longer owns a confirmation, even without queued or held input.
+        self.review = None;
+        self.dialogue_confirm = None;
+        if !self.stopped && self.poll_user()? == Decision::Ignore {
+            self.preempt_queued_input(self.queue.len(), true, |_| true)?;
+            self.send_results()?;
+        }
+        Ok(())
+    }
+
+    /// Only the previous queue can be superseded by an arriving batch.
+    fn preempt_stale_queue_for_epoch(
+        &mut self,
+        incoming: u64,
+        prior: Option<u64>,
+        pending: usize,
+    ) -> Result<(), String> {
+        let stale = |cmd: &WireCommand| cmd.epoch.is_some_and(|e| e < incoming);
+        let advanced = prior.map_or_else(|| self.queue.iter().take(pending).any(stale), |e| incoming > e);
+        self.preempt_queued_input(pending, advanced, stale)
+    }
+
+    fn preempt_queued_input(
+        &mut self,
+        pending: usize,
+        advanced: bool,
+        stale: impl Fn(&WireCommand) -> bool,
+    ) -> Result<(), String> {
+        let old_wait = self.wake.is_some() && self.queue.front().is_some_and(&stale);
+        if old_wait {
             self.wake = None;
         }
-        if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
-            // Preserve Dialogue Consent across an epoch bump into the approved retry command;
-            // any non-token command still consumes and clears `dialogue_confirm` in `execute()`.
-            self.release_input_inner(true);
+        if (advanced || old_wait) && (!self.b.input.held().is_empty() || !self.unreported_buttons.is_empty()) {
+            // Never start the next action if the backend could not let go.
+            // Keep Dialogue Consent for the approved retry. Normal command
+            // processing still validates and consumes its single-use token.
+            self.review = None;
+            self.try_release(true)?;
         }
-        if !has_stale_queued {
-            return;
+        if !self.queue.iter().take(pending).any(&stale) {
+            self.sync_agent_busy(false);
+            return Ok(());
         }
         let at = self.now();
         let mut kept = VecDeque::with_capacity(self.queue.len());
-        while let Some(cmd) = self.queue.pop_front() {
-            if cmd.epoch.is_some_and(|e| e < incoming_epoch) {
+        for (i, cmd) in std::mem::take(&mut self.queue).into_iter().enumerate() {
+            if i < pending && stale(&cmd) {
                 self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
                 self.finished.push(CommandResult {
                     cmd_id: cmd.cmd_id,
@@ -1975,6 +2074,7 @@ impl<T: Transport> Client<T> {
         }
         self.queue = kept;
         self.sync_agent_busy(false);
+        Ok(())
     }
 
     fn send_results(&mut self) -> Result<(), String> {
@@ -2286,16 +2386,14 @@ impl<T: Transport> Client<T> {
         let captured_ts = (c.frame_ts.is_some() || c.epoch.is_some() || self.seed_live)
             .then(|| self.captured_ts_for(c.frame_seq.or(c.seq)))
             .flatten();
+        let record_epoch = c.frame_seq.or(c.seq).is_none() || captured_ts.is_some();
         let gate1 = self
             .final_gate
-            .check_temporal_and_epoch(c.frame_ts, captured_ts, c.epoch, true);
+            .check_temporal_and_epoch(c.frame_ts, captured_ts, c.epoch, record_epoch);
         if let Some(err) = gate1.error_code() {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
-            // Never leave a held modifier or mouse button stuck if a stale release
-            // or superseded turn command is vetoed by Gate 1.
-            if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
-                self.release_input();
-            }
+            // A late command cannot own the current turn's held input.
+            // Its own turn was unwound when it was superseded.
             return Err(err.into());
         }
         let line = match lines::parse(&c.line) {
@@ -2753,6 +2851,13 @@ impl<T: Transport> Client<T> {
                 }
             }
         }
+        // An earlier cancellation may already have released this key.
+        // A legacy release can still name the pre-interrupt frame.
+        let captured_ts = if self.held_since.is_none() && matches!(line, Line::Release { .. }) {
+            self.captured_ts_for(c.frame_seq.or(c.seq))
+        } else {
+            captured_ts
+        };
         // Final sub-microsecond Gate 1 re-check right before OS dispatch in case
         // an interrupt fired during the <= 50 ms Gate 4 UIA read.
         if let Some(err) = self
@@ -2789,6 +2894,7 @@ impl<T: Transport> Client<T> {
         }) {
             self.show_pointer(x, y);
         }
+        let holding_at = matches!(line, Line::Hold { .. }).then(|| self.now());
         let no_held_before = self.b.input.held().is_empty() && self.unreported_buttons.is_empty();
         let outcome = self.b.input.post(&events, self.cfg.mode, None);
         let mut receipt = self
@@ -2815,6 +2921,16 @@ impl<T: Transport> Client<T> {
             && let Some(obj) = receipt.as_object_mut()
         {
             obj.insert("ax_result".into(), Value::String("insertion_verified".into()));
+        }
+        if let Some(at) = holding_at {
+            let (first, epoch) = self.held_since.filter(|_| !no_held_before).unwrap_or((at, None));
+            self.held_since = Some((first, c.epoch.or(epoch)));
+        } else if self.held_since.is_some()
+            && matches!(line, Line::Release { .. })
+            && self.b.input.held().is_empty()
+            && self.unreported_buttons.is_empty()
+        {
+            self.held_since = None;
         }
         Ok(receipt)
     }
@@ -2892,14 +3008,19 @@ impl<T: Transport> Client<T> {
         self.b.capture.stop_capture();
     }
 
-    fn release(&mut self, back: bool) -> Vec<String> {
-        self.unreported_buttons.clear();
-        let res = if back {
-            self.b.input.let_go()
+    fn try_release(&mut self, back: bool) -> Result<Vec<String>, String> {
+        let names = if back {
+            self.b.input.let_go()?
         } else {
-            self.b.input.release_all()
+            self.b.input.release_all()?
         };
-        match res {
+        self.held_since = None;
+        self.unreported_buttons.clear();
+        Ok(names)
+    }
+
+    fn release(&mut self, back: bool) -> Vec<String> {
+        match self.try_release(back) {
             Ok(names) => names,
             Err(e) => {
                 push_bounded(&mut self.log, format!("release failed: {e}"));

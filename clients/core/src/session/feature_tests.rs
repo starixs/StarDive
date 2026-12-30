@@ -227,6 +227,40 @@ fn local_gate_only_releases_the_exact_approved_action_once() {
 }
 
 #[test]
+fn a_cancelled_live_turn_retires_its_card_before_the_next_poll() {
+    for (activity, keep) in [
+        (json!({"who":"agent","active":false,"cancel_actions":true}), false),
+        (json!({"who":"agent","active":false,"interrupted":true}), false),
+        (
+            json!({"who":"agent","active":false,"interrupted":true,"cancel_actions":false}),
+            true,
+        ),
+    ] {
+        let (mut c, _peer, _, h) = fixture();
+        let mut offer = cmd("click 10 20");
+        offer.confirm_handoff = Some(true);
+        offer.sensitive_intent = Some(true);
+        assert_eq!(c.execute(&offer).error.as_deref(), Some("local_ax_guard_confirm"));
+        let id = "local-c1";
+        let summary = c.review.as_ref().unwrap().summary.to_owned();
+        c.handle(&BrainEvent::ConfirmRequest(ConfirmRequest {
+            confirm_id: id.into(),
+            cmd_id: Some("c1".into()),
+            summary,
+            countdown_s: 30.,
+            voice: None,
+        }))
+        .unwrap();
+        assert!(c.review_active(id));
+
+        let event = BrainEvent::parse(&json!({"type":"live.activity","data":activity}).to_string()).unwrap();
+        c.handle(&event).unwrap();
+        assert_eq!(c.review_active(id), keep);
+        assert!(h.posted.borrow().is_empty());
+    }
+}
+
+#[test]
 fn command_stream_draws_copies_and_clears_without_injecting_input() {
     let (mut c, mut peer, d, h) = fixture();
     for line in [
@@ -758,6 +792,47 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     }
     assert_eq!(metas.len(), 3);
     assert!(metas[2].get("inspect_id").is_none());
+}
+
+#[test]
+fn ending_a_live_turn_clears_queued_and_taken_inspect_regions() {
+    let roi = [120, 380, 330, 326];
+    let cancel = BrainEvent::parse(r#"{"type":"live.activity","data":{"cancel_actions":true}}"#).unwrap();
+    for (via_stop, id) in [(false, None), (true, None), (false, Some(21)), (true, Some(22))] {
+        let mut data = json!({"max_edge":2048, "region":roi});
+        if let Some(id) = id {
+            data["inspect_id"] = json!(id);
+        }
+        let request = BrainEvent::parse(&json!({"type":"frame.request", "data":data}).to_string()).unwrap();
+        let BrainEvent::FrameRequest(expected) = &request else {
+            panic!("expected a region request");
+        };
+        assert_eq!(expected.region, Some(roi));
+        assert_eq!(expected.inspect_id.map(|tag| tag.get()), id);
+        let (mut c, _peer, _, _) = fixture();
+        c.b.capture = Box::new(InspectRegionCap {
+            regions: Default::default(),
+            last_crop: None,
+        });
+        c.start_live(Some("raixis-realtime:qwen3.8-omni-flash-realtime"), false)
+            .unwrap();
+        c.handle(&request).unwrap();
+        c.stop_live(true).unwrap();
+        assert_eq!(c.pending_inspect.as_ref(), Some(expected));
+        assert_eq!(c.take_pending_inspect(), Some(2048));
+        assert_eq!(c.active_inspect.as_ref(), Some(expected));
+        c.handle(&request).unwrap();
+        assert_eq!(c.pending_inspect.as_ref(), Some(expected));
+
+        if via_stop {
+            c.stop_live(false).unwrap();
+        } else {
+            c.handle(&cancel).unwrap();
+        }
+        assert!(!c.has_pending_inspect());
+        assert!(c.pending_inspect.is_none());
+        assert!(c.active_inspect.is_none());
+    }
 }
 
 #[test]
@@ -1568,7 +1643,7 @@ fn dialogue_consent_survives_listening_label_and_clears_on_paused_or_confirm_req
     c.unreported_buttons.apply(&plan::PlannedEvent::MouseDown {
         button: crate::lines::Button::Left,
     });
-    c.preempt_stale_queue_for_epoch(2, 1);
+    c.preempt_stale_queue_for_epoch(2, Some(1), c.queue.len()).unwrap();
 
     let mut retry = cmd("click 500 500");
     retry.cmd_id = "retry-listen".into();
@@ -1838,5 +1913,45 @@ fn owner_drive_live_sessions_advertise_seed_direct_but_never_implicit_jev() {
         assert_eq!(caps.contains(&json!("seed.direct")), expect_seed_direct);
         // Jev sends data to a third party: never advertised without explicit opt-in.
         assert!(!caps.contains(&json!("seed.jev")));
+    }
+}
+
+#[test]
+fn a_live_hold_without_queued_commands_keeps_inspect_on_pause_and_clears_busy_when_cancelled() {
+    for via_stop in [false, true] {
+        let (tx, _peer) = mem_pair();
+        let (mut b, h) = fakes::backends();
+        b.capture = Box::new(InspectCap {
+            requests: Rc::new(RefCell::new(Vec::new())),
+            display_scale: 1.0,
+        });
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.mode = Mode::Drive;
+        let mut c = Client::new(cfg, tx, b);
+        c.start_live(Some("raixis-realtime:qwen3.8-omni-flash-realtime"), false)
+            .unwrap();
+        assert!(c.capture_once().unwrap());
+        let commands = json!({"type": "computer.commands", "data": {"epoch": 0, "cmds": [
+            {"cmd_id": "held", "line": "hold shift", "mode": "drive", "seq": 1, "frame_seq": 1}
+        ]}});
+        c.handle(&BrainEvent::parse(&commands.to_string()).unwrap()).unwrap();
+        let inspect = r#"{"type":"frame.request","data":{"max_edge":2048}}"#;
+        c.handle(&BrainEvent::parse(inspect).unwrap()).unwrap();
+        assert!(c.queue.is_empty());
+        c.stop_live(true).unwrap();
+        assert!(c.has_pending_inspect());
+        assert!(c.final_gate().is_agent_busy());
+        assert_eq!(h.held.borrow().names(), ["shift"]);
+
+        if via_stop {
+            c.stop_live(false).unwrap();
+        } else {
+            let event = r#"{"type":"live.activity","data":{"cancel_actions":true,"epoch":1}}"#;
+            c.handle(&BrainEvent::parse(event).unwrap()).unwrap();
+        }
+        assert!(h.held.borrow().is_empty());
+        assert!(!c.has_pending_inspect());
+        assert!(!c.final_gate().is_agent_busy());
     }
 }

@@ -5162,7 +5162,7 @@ fn drain_live_stop_ack<T: freefall_client_core::transport::Transport>(
         match client.transport_mut().recv(left.min(Duration::from_millis(50))) {
             Ok(Some(Incoming::Closed)) | Err(_) => return false,
             Ok(Some(Incoming::Text(text))) => match BrainEvent::parse(&text) {
-                Ok(BrainEvent::LiveState(st)) if !st.on => return true,
+                Ok(BrainEvent::LiveState(st)) if !st.on && st.task_active != Some(true) => return true,
                 Err(_) => return false,
                 _ => {}
             },
@@ -6991,9 +6991,13 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             .unwrap();
         peer.send_text(r#"{"type":"live.transcript","data":{"role":"agent","text":"tail"}}"#.into())
             .unwrap();
+        // A late mute response must not leave the terminal off queued for the next run.
+        peer.send_text(r#"{"type":"live.state","data":{"on":false,"audio_on":false,"task_active":true}}"#.into())
+            .unwrap();
         peer.send_text(r#"{"type":"live.state","data":{"on":false}}"#.into())
             .unwrap();
         assert!(drain_live_stop_ack(&mut client, Duration::from_millis(200)));
+        assert!(client.transport_mut().recv(Duration::ZERO).unwrap().is_none());
 
         assert!(client.results.is_empty(), "a stop drain dispatched a late command");
         peer.send_text(r#"{"type":"computer.commands","data":{"cmds":[{"cmd_id":"stale","line":"say 1","mode":"drive","frame_seq":1}]}}"#.into())
