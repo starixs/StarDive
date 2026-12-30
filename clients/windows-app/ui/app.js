@@ -96,7 +96,6 @@ const providers = {
   anthropic:"Anthropic",
   gemini:"Gemini",
   openrouter:"OpenRouter",
-  chatgpt:"ChatGPT 订阅（Codex CLI）",
   fake:"本地演示（Demo）"
 };
 const isMemoryProvider=provider=>official?provider==="raixis":(Boolean(provider)&&Object.hasOwn(providers,provider)&&provider!=="fake");
@@ -1260,12 +1259,10 @@ function settings(){
       $("chooseProvider").hidden=!!p.provider;
       $("ollamaPanel").hidden=p.provider!=="ollama";
       $("directPanel").hidden=!isDirect(p.provider);
-      const keyless=p.provider==="chatgpt"||p.provider==="fake";
+      const keyless=p.provider==="fake";
       if($("keylessProviderPanel"))$("keylessProviderPanel").hidden=!keyless;
       if($("keylessProviderInfo")&&keyless){
-        $("keylessProviderInfo").textContent=p.provider==="chatgpt"
-          ?"复用本机 Codex CLI 登录态（ChatGPT 订阅），无需单独保存 API Key。任务画面通过本机 Codex CLI 发往 OpenAI。"
-          :"完全离线本地脚本演示模式，不联网、不计费。";
+        $("keylessProviderInfo").textContent="完全离线本地脚本演示模式，不联网、不计费。";
       }
       $("directSpeech").hidden=!p.provider;
       if(p.provider==="ollama"){
@@ -2757,7 +2754,7 @@ function settings(){
   function setupModelHint(){
     if(!p.provider)return "请选择模型服务";
     if(p.provider==="raixis")return accountBusy?"正在同步账号…":signedIn?"":"请先登录锐识账号";
-    if(p.provider==="chatgpt"||p.provider==="fake")return "";
+    if(p.provider==="fake")return "";
     if(keyBusy)return "正在检查模型设置…";
     if($("providerKey").value.trim())return "请先保存或清空密钥";
     if(!effectiveModel(p))return "请输入模型 ID";

@@ -1838,7 +1838,8 @@ class QwenDirectLiveAgent:
                 continue
             with suppress(Exception):
                 step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
-                await asyncio.wait_for(self.s.dispatch(parsed, step), timeout=1.5)
+                async with asyncio.timeout(1.5):
+                    await self.s.dispatch(parsed, step)
 
     async def close(self) -> None:
         try:
