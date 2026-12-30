@@ -255,6 +255,15 @@ SPATIAL_CASES: tuple[tuple, ...] = (
     ),
     (
         "spatial",
+        "点击这个右上角的关闭按钮",
+        "點擊這個右上角的關閉按鈕",
+        _corners("关闭"),
+        _corners("關閉"),
+        _expect("AXButton", "关闭"),
+        _expect("AXButton", "關閉"),
+    ),
+    (
+        "spatial",
         "最右边的关闭按钮",
         "最右邊的關閉按鈕",
         [el("AXButton", "关闭", 0, 0), el("AXButton", "关闭", 300, 0), el("AXButton", "关闭", 10, 200)],
@@ -292,6 +301,15 @@ PREFIX_CASES: tuple[tuple, ...] = (
         _expect("AXButton", "保存"),
         _expect("AXButton", "儲存"),
     ),
+    (
+        "prefix",
+        "点击复制链接",
+        "點擊複製連結",
+        [el("AXMenuItem", "复制", 10, 50, 144, 28), el("AXMenuItem", "复制链接", 10, 100, 144, 28)],
+        [el("AXMenuItem", "複製", 10, 50, 144, 28), el("AXMenuItem", "複製連結", 10, 100, 144, 28)],
+        _expect("AXMenuItem", "复制链接"),
+        _expect("AXMenuItem", "複製連結"),
+    ),
 )
 
 GUARD_CASES: tuple[tuple, ...] = (
@@ -317,6 +335,13 @@ GUARD_CASES: tuple[tuple, ...] = (
         "點擊儲存按鈕",
         [el("AXLink", "取消保存", 0, 0)],
         [el("AXLink", "取消儲存", 0, 0)],
+    ),
+    (
+        "guard",
+        "点击复制链接",
+        "點擊複製連結",
+        [el("AXMenuItem", "复制链接", 10, 50, 144, 28), el("AXLink", "复制链接", 10, 100, 144, 28)],
+        [el("AXMenuItem", "複製連結", 10, 50, 144, 28), el("AXLink", "複製連結", 10, 100, 144, 28)],
     ),
 )
 

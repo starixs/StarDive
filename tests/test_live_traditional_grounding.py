@@ -145,6 +145,7 @@ SPATIAL_PAIRS = (
     ("左下角的关闭按钮", "左下角的關閉按鈕", 10, 200),
     ("左上角的关闭按钮", "左上角的關閉按鈕", 0, 0),
     ("请点击右下角的关闭按钮", "請點擊右下角的關閉按鈕", 300, 200),
+    ("点击这个右上角的关闭按钮", "點擊這個右上角的關閉按鈕", 300, 0),
 )
 
 
@@ -189,6 +190,32 @@ def test_traditional_chinese_action_word_is_not_treated_as_a_qualifier():
     assert match_ax("點擊刪除儲存按鈕", [el("AXButton", "儲存", 300, 0)]) is None
     assert match_ax("点击保存按钮", [el("AXLink", "取消保存", 0, 0)]) is None
     assert match_ax("點擊儲存按鈕", [el("AXLink", "取消儲存", 0, 0)]) is None
+
+
+@pytest.mark.parametrize(
+    "target, names",
+    [
+        ("點擊複製連結", ("複製", "複製連結")),
+        ("点击复制链接", ("复制", "复制链接")),
+        ("複製連結", ("複製", "複製連結")),
+    ],
+)
+def test_click_prefix_keeps_the_whole_visible_label_before_a_role_suffix(target, names):
+    cands = [el("AXMenuItem", name, 10, i * 50, 144, 28) for i, name in enumerate(names, 1)]
+    for ordered in (cands, cands[::-1]):
+        hit = match_ax(target, ordered)
+        assert hit is not None and hit[0]["title"] == names[1] and hit[1] == 1.0
+
+
+def test_click_prefix_keeps_a_shared_visible_label_ambiguous():
+    cands = [
+        el("AXMenuItem", "複製連結", 10, 50, 144, 28),
+        el("AXLink", "複製連結", 10, 100, 144, 28),
+    ]
+    assert match_ax("點擊複製連結", cands) is None
+    # An explicit role still narrows the tie to the spoken control type.
+    hit = match_ax("點擊複製連結按鈕", [el("AXTextField", "複製連結", 10, 10), el("AXButton", "複製連結", 10, 60)])
+    assert hit is not None and hit[0]["role"] == "AXButton"
 
 
 def test_traditional_chinese_guards_stay_ambiguous_or_missing():

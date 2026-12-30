@@ -21,30 +21,32 @@ opens a network, screen, microphone, model or desktop action, and always exits
   requests over reversed `結果 1..12` rows: `第三個結果`, `倒數第二個結果`,
   `最後一個結果`, `首個結果`, `點擊第四個結果`, `第2個結果`, `第十二個結果`.
   They must pick the same row as `第三个结果`, `倒数第二个结果`, ... .
-- `spatial_traditional_correct` / `spatial_traditional_total`: seven requests
+- `spatial_traditional_correct` / `spatial_traditional_total`: eight requests
   with a corner or edge qualifier (`右下角的關閉按鈕`, `右上角`, `左下角`, `左上角`,
-  `請點擊右下角的關閉按鈕`, `最右邊的關閉按鈕`, `最下面的關閉按鈕`).
-- `prefix_traditional_correct` / `prefix_traditional_total`: colour and polite
-  qualifiers before a visible name (`點擊藍色的儲存按鈕`, `請幫我點擊儲存按鈕`) must
-  match `儲存`, not `取消儲存`.
-- `guards_quiet` / `guards_total`: ten negative controls that must stay
+  `請點擊右下角的關閉按鈕`, `點擊這個右上角的關閉按鈕`, `最右邊的關閉按鈕`,
+  `最下面的關閉按鈕`).
+- `prefix_traditional_correct` / `prefix_traditional_total`: colour, polite and
+  click qualifiers before a visible name (`點擊藍色的儲存按鈕`, `請幫我點擊儲存按鈕`,
+  `點擊複製連結`) must match `儲存`/`複製連結`, not `取消儲存`/`複製`.
+- `guards_quiet` / `guards_total`: twelve negative controls that must stay
   unresolved (an action word before the name, an out-of-range ordinal, an
-  ambiguous extreme tie, and a missing role word on a same-named pair).
-- `total` / `correct`: all 52 simplified and Traditional cases.
+  ambiguous extreme tie, a missing role word on a same-named pair, and a
+  visible label shared by two controls).
+- `total` / `correct`: all 56 simplified and Traditional cases.
 
 On main before the fix, the same script reports:
 
 | metric | main | branch |
 | --- | --- | --- |
-| simplified cases resolved correctly | 26 / 26 | 26 / 26 |
-| traditional cases resolved correctly | 8 / 26 | 26 / 26 |
-| traditional cases resolved to the wrong control | 1 / 26 | 0 / 26 |
-| traditional cases unresolved | 17 / 26 | 0 / 26 |
+| simplified cases resolved correctly | 27 / 28 | 28 / 28 |
+| traditional cases resolved correctly | 8 / 28 | 28 / 28 |
+| traditional cases resolved to the wrong control | 1 / 28 | 0 / 28 |
+| traditional cases unresolved | 19 / 28 | 0 / 28 |
 | traditional role requests | 2 / 10 | 10 / 10 |
 | traditional ordinal requests | 4 / 7 | 7 / 7 |
-| traditional spatial requests | 0 / 7 | 7 / 7 |
-| traditional prefix requests | 2 / 2 | 2 / 2 |
-| negative controls quiet | 9 / 10 | 10 / 10 |
+| traditional spatial requests | 0 / 8 | 8 / 8 |
+| traditional prefix requests | 2 / 3 | 3 / 3 |
+| negative controls quiet | 10 / 12 | 12 / 12 |
 
 The one wrong Traditional target on main is `倒數第二個結果`: the parser only
 knew `倒数`, so it read the inner `第二` and clicked `結果 2` instead of
@@ -59,3 +61,10 @@ The branch adds the Traditional role words, `倒數`/`最後`/`首個`/`頭一�
 ordinals, classifiers (`個`, `條`, `項`) and numerals (`兩`), Traditional
 imperative/polite phrases, colours and spatial qualifiers. Simplified results
 and every guard are unchanged.
+
+A follow-up revision also checks the whole visible label after an explicit
+click prefix before splitting a role suffix, so `點擊複製連結` (and simplified
+`点击复制链接`) picks the menu item `複製連結` instead of the shorter `複製`; a
+label shared by two controls stays ambiguous. The spatial prefix now accepts
+`这个` again (it had repeated `那个` and dropped `这个`, so
+`点击这个右上角的关闭按钮` missed while the `那个` form matched).

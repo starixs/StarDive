@@ -578,9 +578,9 @@ _ZH_SPATIAL_WORDS = "|".join(re.escape(w) for w in sorted(_ZH_SPATIAL_DIRECTIONS
 _ZH_SPATIAL_RE = re.compile(
     r"^(?:(?:请你帮我|請你幫我|请帮我|請幫我|麻烦你|麻煩你|请你|請你|帮我|幫我|你帮我|你幫我|请|請|麻烦|麻煩))?"
     r"(?:(?:点一下|點一下|点开|點開|单击|單擊|点击|點擊|按一下|按下|打开|打開|选择|選擇|选中|選中|点|點|按))?"
-    r"(?:一下)?(?:那个|這個|那个|那個|这|這|那)?"
+    r"(?:一下)?(?:这个|這個|那个|那個|这|這|那)?"
     r"(" + _ZH_SPATIAL_WORDS + r")"
-    r"(?:那个|那個)?的?(.+)$"
+    r"(?:这个|這個|那个|那個)?的?(.+)$"
 )
 
 INTERACTIVE = (
@@ -1092,6 +1092,14 @@ def _match_ax_once(
             return _one_point(target, exact or suffix, 1.0 if exact else 0.9)
         if contact:
             return None  # Never fuzzy-match a person's name against a field value or an unrelated label.
+    # After an explicit click prefix, check the whole visible label before
+    # splitting off a role suffix: "點擊複製連結" names the menu item 複製連結,
+    # not a link 複製. A label shared by two controls stays a tie.
+    stripped = _ZH_STOP_PREFIX.sub("", target.strip())
+    if stripped != target.strip() and stripped:
+        exact = [c for c in candidates if stripped.casefold() in _visible_names(c)]
+        if exact:
+            return _one_point(target, exact, 1.0)
     toks, ordinal, roles, content, conflicting = _parse_query(target)
     # A quoted name may itself contain an ordinal or a role. Parse the
     # request outside the name before deciding which rows to count.
