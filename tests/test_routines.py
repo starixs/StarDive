@@ -59,7 +59,11 @@ class App:
                 self.blocked.set()
                 return
             reply, self.reply = self.reply, {"ok": True}
-            await self.receive("computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=0.5, **reply)])
+            observed = {"via": "hid-events"} if reply.get("ok", True) else {"via": "none"}
+            await self.receive(
+                "computer.command.results",
+                results=[dict(cmd_id=cmd["cmd_id"], at=0.5, observed=observed, **reply)],
+            )
         elif event["type"] == "confirm.request":
             if self.approve is None:
                 self.blocked.set()

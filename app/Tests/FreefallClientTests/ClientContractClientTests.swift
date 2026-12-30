@@ -54,7 +54,9 @@ struct ClientContractClientTests {
             doneCounts: [String: Int],
             decodeErrors: [String]
         ) {
-            lock.withLock { (_receipts, _nacks, _doneCounts, _decodeErrors) }
+            lock.withLock {
+                (receipts: _receipts, nacks: _nacks, doneCounts: _doneCounts, decodeErrors: _decodeErrors)
+            }
         }
     }
 

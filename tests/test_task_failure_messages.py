@@ -40,7 +40,7 @@ def test_model_error_reaches_the_user_history_and_log(monkeypatch, capsys):
     result = RunResult("error", error=f"HTTPStatusError: 401 Unauthorized for key {fake_key}")
     errors, notes, state = finish(result)
     message = "Task failed: HTTPStatusError: 401 Unauthorized for key [redacted]"
-    assert errors == [{"code": "error", "message": message}]
+    assert errors == [{"code": "error", "message": message, "task_id": 1}]
     assert notes == [message]
     assert state == "stopped"
     err = capsys.readouterr().err
@@ -65,14 +65,14 @@ def test_model_error_reaches_the_user_history_and_log(monkeypatch, capsys):
 )
 def test_each_status_has_its_own_message(result, message):
     errors, notes, _ = finish(result)
-    assert errors == [{"code": result.status, "message": message}]
+    assert errors == [{"code": result.status, "message": message, "task_id": 1}]
     # An unverified run keeps the model's claim in History, marked as unverified.
     assert notes == (["Not verified: opened Mail"] if result.status == "unverified" else [message])
 
 
 def test_unexpected_exception_is_named_not_hidden(capsys):
     errors, notes, state = finish(raises=ValueError("frame ring closed"))
-    assert errors == [{"code": "task", "message": "Task failed: ValueError: frame ring closed"}]
+    assert errors == [{"code": "task", "message": "Task failed: ValueError: frame ring closed", "task_id": 1}]
     assert notes == ["Task failed: ValueError: frame ring closed"]
     assert state == "stopped"
     assert "frame ring closed" in capsys.readouterr().err
@@ -116,7 +116,7 @@ def test_model_failure_names_the_model_not_verification(capsys):
     message = (
         "Model call failed (openai:gpt-6-luna): HTTP 429 from api.openai.com: Rate limit reached (rate_limit_exceeded)"
     )
-    assert errors == [{"code": "error", "message": message}]
+    assert errors == [{"code": "error", "message": message, "task_id": 1}]
     assert notes == [message] and state == "stopped"
     assert f"error: {message}" in capsys.readouterr().err
 
@@ -138,7 +138,7 @@ def test_stuck_never_repeats_typed_text(line, capsys):
 
 def test_timeout_is_logged(capsys):
     errors, notes, _ = finish(raises=TimeoutError())
-    assert errors == [{"code": "timeout", "message": "Task exceeded its time limit"}]
+    assert errors == [{"code": "timeout", "message": "Task exceeded its time limit", "task_id": 1}]
     assert "timeout: Task exceeded its time limit" in capsys.readouterr().err
 
 
@@ -167,7 +167,7 @@ def test_only_the_final_refusal_supplies_a_fixed_stop_hint(code, hint, capsys):
     errors, notes, state = finish(result)
     expected = "Task stopped: " + hint
     assert state == "stopped" and result.summary == generic
-    assert errors == [{"code": "stopped", "message": expected}]
+    assert errors == [{"code": "stopped", "message": expected, "task_id": 1}]
     assert notes == [expected] and len(expected) <= 40
     assert "Private" not in capsys.readouterr().err
 

@@ -341,6 +341,8 @@ def classify_error_category(code: str, message: str = "") -> str:
         ):
             return "network"
     return "task"
+
+
 _CALL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
     "observe": frozenset(),
     "tasks": frozenset(),
@@ -3781,7 +3783,9 @@ class Session:
                 )
                 reason = self.INSTANT_ERRORS.get(why.split(":")[0], reason)
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300], task_id=t.id)
+                await self.emit(
+                    "error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300], task_id=t.id
+                )
             else:
                 status = "done"
         except AgentActing as exc:
