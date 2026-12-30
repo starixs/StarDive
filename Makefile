@@ -169,10 +169,18 @@ test-seed-trace:
 	$(PY) -m pytest -p no:cacheprovider -rx tests/test_seed_scenarios.py tests/test_seed_trace.py tests/test_trace_store.py
 
 test-protocol: venv
-	$(PY) -m pytest -p no:cacheprovider tests/test_protocol_spec.py
+	$(PY) -m pytest -p no:cacheprovider tests/test_protocol_spec.py tests/test_client_contract.py
 	app/scripts/test.sh --filter ProtocolSpecTests
 	cargo test --locked --manifest-path $(CLIENTS) -p freefall-client-core --test spec
 	cargo test --locked --manifest-path $(CLIENTS) -p freefall-protocol --test spec
+
+.PHONY: test-contract
+test-contract: venv
+	$(PY) -m pytest -p no:cacheprovider tests/test_client_contract.py
+	@if [ "$$(uname -s)" = Darwin ]; then \
+		app/scripts/test.sh --filter ClientContract; \
+	else echo "swift contract tests: macOS only, skipped on $$(uname -s)"; fi
+	cargo test --locked --manifest-path $(CLIENTS) -p freefall-client-core --test client_contract
 
 # The Rust brain's safety gate against the Python gate's verdicts
 # (the Rust brain plan, phase 1): the fixture still matches the Python gate,
@@ -288,11 +296,11 @@ ci-types: tools-python venv
 		echo "mypy (report only, not a gate yet): $$n error(s) in src/"
 
 # The protocol schema is valid JSON Schema and every example in it validates,
-# and the brain's frames match it (tests/test_protocol_spec.py).
+# and the brain's frames match it (tests/test_protocol_spec.py, tests/test_client_contract.py).
 ci-schema: venv
 	@mkdir -p .scratch  # --basetemp's parent: a fresh checkout has no .scratch yet
 	$(PY) scripts/ci/gate.py package-data
-	$(PY) -m pytest $(PYTEST_ARGS) tests/test_protocol_spec.py
+	$(PY) -m pytest $(PYTEST_ARGS) tests/test_protocol_spec.py tests/test_client_contract.py
 
 ci-python: venv
 	@mkdir -p .scratch/coverage  # also --basetemp's parent (.scratch)
