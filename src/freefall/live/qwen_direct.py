@@ -724,6 +724,7 @@ class _LiveContext(ContextManager):
         self._pre_floor_failure_ids = {id(f) for f in self._failures}
         self._pre_floor_steering_ids = {id(n) for n in self._steering_notes}
         self._pre_floor_action_count = len(self._live_actions)
+        self.ledger.reset()
 
     def begin_voice(self, *, continuing: bool) -> None:
         self.retire_previous_items = not continuing
@@ -829,7 +830,8 @@ class _LiveContext(ContextManager):
             else []
         )
         vfs_notes = self._visible_live_notes()
-        if not (goal or steering or compacted or lines or failures or frame_steps or vfs_notes):
+        ledger_block = self.ledger.format_facts_block()
+        if not (goal or steering or compacted or lines or failures or frame_steps or vfs_notes or ledger_block):
             return ""
         parts = ["[MEMORY SNAPSHOT]"]
         if goal is not None:
@@ -847,6 +849,8 @@ class _LiveContext(ContextManager):
             parts.append("History frames (load_history STEP_ID): " + ", ".join(str(s) for s in frame_steps))
         if vfs_notes:
             parts.append("VFS vfs/notes.md:\n" + wrap_vfs_untrusted_block(vfs_notes, limit=1200))
+        if ledger_block:
+            parts.append("Working state facts:\n" + ledger_block)
         return "\n".join(parts)
 
     def snapshot_durable_key(self, snapshot: str | None = None) -> str:
@@ -941,6 +945,10 @@ class _LiveContext(ContextManager):
         safe = redact_memory_text(text, limit=400)
         if not safe:
             return
+        if self.ledger.record_note(safe) is not None:
+            self._durable_rev += 1
+            self._queue_checkpoint(generation=generation)
+            return
         note = f"[step {self.step_count}] {safe}"
         self._notes_seq += 1
         self._note_log_tail.append((self._notes_seq, note))
@@ -994,6 +1002,7 @@ class _LiveContext(ContextManager):
             and not self._steering_notes
             and not self._voice_goal
             and "voice_goal" not in self._live_tasks
+            and not self.ledger.facts
         ):
             return
         self._primary_goal = None
@@ -1003,6 +1012,7 @@ class _LiveContext(ContextManager):
         self._steering_notes.clear()
         self._live_tasks.pop("voice_goal", None)
         self._voice_goal = ""
+        self.ledger.reset()
         self._durable_rev += 1
         self._enqueue_write(
             None,
@@ -7061,6 +7071,21 @@ class QwenDirectLiveAgent:
                     pause_reason = f"stall:{verdict.halt_reason}"
                     self.stats["stall_halts"] += 1
                     break
+                if last_action is not None:
+                    after_hash = (
+                        hashlib.sha256(after_frame.jpeg[:4096]).hexdigest()[:16]
+                        if (after_frame is not None and after_frame.jpeg)
+                        else ""
+                    )
+                    ledger_state = self.context.on_visual_progress(
+                        last_action.raw,
+                        "; ".join(executed),
+                        visual_changed=bool(step_pixel_changed),
+                        frame_hash=after_hash,
+                    )
+                    if ledger_state == "reset" and isinstance(self.adapter, QwenRealtimeAdapter):
+                        await self.adapter.retire_socket(preserve_goal=True)
+                        self.stats["ws_rollovers"] += 1
                 # Funnel viewport stack post-action transition (model-controlled L1 stay):
                 # 1) Hard reset (open app, massive full-screen change >= 35%, cycle/watchdog, focus loss)
                 #    returns safely to L0 full-screen overview.
