@@ -497,7 +497,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     liveUiLanguage="zh-Hans";
 
     // R-PROD-16: CornerAnswer raixis_signin problemState lifecycle (signing_in -> signin_failed -> cancel -> signed_in).
-    events.live({payload:{stream:liveStream,kind:"turn_error",text:"锐识账号未登录或登录已过期，请重新登录锐识账号。"}});
+    events.live({payload:{stream:liveStream,kind:"turn_error",terminal:true,code:"auth_expired",problemKind:"raixis_signin",settingsPane:"account-settings",text:"锐识账号未登录或登录已过期，请重新登录锐识账号。"}});
     const signinCard0=publishedCards.at(-1);
     assert.equal(signinCard0?.kind,"problem");
     assert.equal(signinCard0?.problemKind,"raixis_signin");

@@ -2732,7 +2732,14 @@ function settings(){
       const sum=document.createElement("summary");sum.textContent="执行步骤（"+sel.steps.length+"）";
       const ol=document.createElement("ol");ol.dataset.i18nSkip="1";
       for(const step of sel.steps){
-        const li=document.createElement("li");li.textContent=String(step);ol.append(li);
+        const li=document.createElement("li");
+        if(step&&typeof step==="object"){
+          const act=String(step.action||step.text||"执行操作");
+          li.textContent=step.ok===false||step.status==="failed"?"失败 · "+act:act;
+        }else{
+          li.textContent=String(step);
+        }
+        ol.append(li);
       }
       details.append(sum,ol);
       detail.append(details);
@@ -3205,13 +3212,28 @@ function island(){
     if(legacy&&cleaned.endsWith(legacyHint))cleaned=cleaned.slice(0,-legacyHint.length).trim();
     return {text:cleaned,options:legacy?[]:opts};
   }
-  function classifyProblem(text){
-    const s=String(text||"");
-    if(/未登录|登录已过期|重新登录|登录锐识|验证锐识登录|Sign in/i.test(s))return "raixis_signin";
-    if(/共享范围|共享屏幕|选择屏幕|选择显示器/i.test(s))return "needs_target";
-    if(/连接|断开|网络|超时|重连|不可达|服务中断/i.test(s))return "reconnect";
-    if(lastFailedTask)return "retry";
-    return "generic";
+  const PROBLEM_KINDS=new Set(["raixis_signin","needs_target","reconnect","retry","generic"]);
+  const PROBLEM_PANES=new Set(["privacy-settings","account-settings","voice-settings","settings"]);
+  function resolveProblemRouting(meta){
+    const code=typeof meta?.code==="string"?meta.code.trim():"";
+    let problemKind=typeof meta?.problemKind==="string"&&PROBLEM_KINDS.has(meta.problemKind)?meta.problemKind:"";
+    if(!problemKind){
+      if(code==="raixis_signin")problemKind="raixis_signin";
+      else if((code==="auth_expired"||code==="unauthorized"||code==="forbidden")&&(official||prefs().provider==="raixis"))problemKind="raixis_signin";
+      else if(["needs_target","no_target","capture_start","accessibility","screen_unavailable","permission"].includes(code))problemKind="needs_target";
+      else if(["live_error","disconnected","network","timeout","reconnect","transport"].includes(code))problemKind="reconnect";
+      else if(["task","error","stopped","stuck","max_turns","unverified","instant","insert"].includes(code))problemKind=lastFailedTask?"retry":"generic";
+      else problemKind="generic";
+    }
+    if(problemKind==="retry"&&!lastFailedTask)problemKind="generic";
+    let settingsPane=typeof meta?.settingsPane==="string"&&PROBLEM_PANES.has(meta.settingsPane)?meta.settingsPane:"";
+    if(!settingsPane){
+      if(problemKind==="needs_target")settingsPane="privacy-settings";
+      else if(problemKind==="raixis_signin"||["auth_expired","insufficient_credits","missing_key"].includes(code))settingsPane="account-settings";
+      else if(["audio","audio_busy","audio_empty","voice_task"].includes(code))settingsPane="voice-settings";
+      else settingsPane="settings";
+    }
+    return {problemKind,settingsPane,errorCode:code||undefined};
   }
   const CORNER_AVAIL_RETRY_MS=[80,160,320,640,1200];
   function finishCornerProbe(enabled){
@@ -3292,7 +3314,7 @@ function island(){
     if(corner?.kind==="surface")islandSurfaceStore.dismiss(corner.entry.surface.surfaceId);
     if(corner&&corner.kind!=="approval")present(null);
   }
-  function showOutput(kind,text,question=false,note="",revision=answerRevision,explicitOptions=null){
+  function showOutput(kind,text,question=false,note="",revision=answerRevision,explicitOptions=null,problemMeta=null){
     if((!cornerEnabled&&cornerChecked)||!text||activeConfirmId)return false;
     if(kind==="problem")clearChoices();
     if(corner?.kind==="surface"&&kind==="reply"){
@@ -3304,11 +3326,14 @@ function island(){
     if(!stripped.text)return false;
     const options=kind==="reply"?stripped.options:[];
     question=question||options.length>0;
-    const problemKind=kind==="problem"?classifyProblem(stripped.text):undefined;
+    const routing=kind==="problem"?resolveProblemRouting(problemMeta):null;
+    const problemKind=routing?.problemKind;
+    const settingsPane=routing?.settingsPane;
+    const errorCode=routing?.errorCode;
     const problemState=problemKind==="raixis_signin"?raixisProblemState:undefined;
     if(dismissedOutput&&dismissedOutput.revision===revision&&dismissedOutput.kind===kind&&dismissedOutput.text===stripped.text)return true;
     const same=corner&&lastOutput?.revision===revision&&lastOutput.text===stripped.text&&lastOutput.kind===kind;
-    if(same&&corner.question===question&&corner.note===note&&corner.problemState===problemState&&(corner.options||[]).join("\n")===options.join("\n"))return true;
+    if(same&&corner.question===question&&corner.note===note&&corner.problemKind===problemKind&&corner.settingsPane===settingsPane&&corner.problemState===problemState&&(corner.options||[]).join("\n")===options.join("\n"))return true;
     // Streaming reply on the same revision keeps stable card id + monotonic seq so CornerAnswer
     // updates text in-place without destroying scroll position or text selection.
     const sameStream=Boolean(corner&&kind==="reply"&&corner.kind==="reply"&&lastOutput?.revision===revision);
@@ -3316,7 +3341,7 @@ function island(){
     lastOutput={revision,text:stripped.text,kind};
     const cardId=sameStream?corner.id:crypto.randomUUID();
     const seq=sameStream?(corner.seq||0)+1:1;
-    present({kind,text:stripped.text,question,options,note,problemKind,problemState,id:cardId,seq});
+    present({kind,text:stripped.text,question,options,note,problemKind,problemState,settingsPane,errorCode,id:cardId,seq});
     if(!editing){
       if(live?.connected)view?.render();
       else ready();
@@ -3355,7 +3380,7 @@ function island(){
     }
     if(activeConfirmId)return;
     if(m.action==="dismiss")dismissOutput();
-    if(m.action==="settings"&&corner.kind==="problem")panel(/权限|共享范围|录屏/.test(corner.text)?"privacy-settings":"settings");
+    if(m.action==="settings"&&corner.kind==="problem")panel(corner.settingsPane||"settings");
     if(m.action==="privacy-settings"&&corner.kind==="problem"){dismissOutput();panel("privacy-settings");}
     if(m.action==="account-settings"&&corner.kind==="problem"){dismissOutput();panel("account-settings");}
     if(m.action==="login"&&corner.kind==="problem"){
@@ -3411,13 +3436,13 @@ function island(){
     lastTaskTokenLimitBusy="0";
     try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
   });
-  const say=(title,note,stage="",question=false)=>{
+  const say=(title,note,stage="",question=false,problemMeta=null)=>{
     if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
     if(stage==="answer_visible"&&showOutput("reply",note,question))return;
     if(stage==="failure_visible"){
       // The reading window shows only the message, unlike the two-line island.
       const message=title==="已停止"&&note&&!note.startsWith("已停止")?title+"："+note:note;
-      if(showOutput("problem",message))return;
+      if(showOutput("problem",message,false,"",answerRevision,null,problemMeta))return;
     }
     if(stage==="transcript_visible"&&corner?.kind!=="problem")clearOutput();
     ++paint;
@@ -3604,7 +3629,7 @@ function island(){
     let gateway=true;
     if(!p.target){
       bumpAnswerRevision();
-      say("需要你处理","请先在设置中选择共享范围。","failure_visible");
+      say("需要你处理","请先在设置中选择共享范围。","failure_visible",false,{code:"needs_target",problemKind:"needs_target",settingsPane:"privacy-settings"});
       panel("privacy-settings");return;
     }
     clearOutput();
@@ -3635,7 +3660,7 @@ function island(){
         if(age>=12000){
           stopAudioWatchdog();
           bumpAnswerRevision();
-          say("需要你处理","麦克风音频长时间中断，请检查设备后重新连接。","failure_visible");
+          say("需要你处理","麦克风音频长时间中断，请检查设备后重新连接。","failure_visible",false,{code:"audio",problemKind:"reconnect",settingsPane:"voice-settings"});
           panel("stop");
         }else if(age>=2000&&!audioStallWarned&&!call.working&&!call.planning){
           audioStallWarned=true;
@@ -3840,7 +3865,7 @@ function island(){
               call.pendingAudio=null;
               syncMicButton();
               bumpAnswerRevision();
-              say("暂停收音失败",String(e),"failure_visible");
+              say("暂停收音失败",String(e),"failure_visible",false,{code:"audio",settingsPane:"voice-settings"});
               panel("stop");
             }
             return;
@@ -3872,7 +3897,7 @@ function island(){
             call.muted=true;
             stopMicCapture();
             syncMicButton();
-            if(current()){bumpAnswerRevision();say("恢复收音失败",String(e),"failure_visible");}
+            if(current()){bumpAnswerRevision();say("恢复收音失败",String(e),"failure_visible",false,{code:"audio",settingsPane:"voice-settings"});}
             return;
           }
           // Only live.state(on=true) reopens capture after the server resumes.
@@ -3886,7 +3911,7 @@ function island(){
         call.muted=true;
         stopMicCapture();
         syncMicButton();
-        if(current()){bumpAnswerRevision();say("麦克风暂不可用",String(e),"failure_visible");}
+        if(current()){bumpAnswerRevision();say("麦克风暂不可用",String(e),"failure_visible",false,{code:"audio",settingsPane:"voice-settings"});}
       }finally{
         togglingMic=false;
       }
@@ -3983,7 +4008,7 @@ function island(){
           scheduleIdlePause(true);
         }
         syncMicButton();
-        if(m.error){bumpAnswerRevision();say("需要你处理",m.error,"failure_visible");}
+        if(m.error){bumpAnswerRevision();say("需要你处理",m.error,"failure_visible",false,{code:m.code||"audio",problemKind:m.problemKind,settingsPane:m.settingsPane||"voice-settings"});}
         else view?.render();
       }else if(m.kind==="task"&&connected){
         if(!["active","done","stopped"].includes(m.state))return;
@@ -4033,14 +4058,16 @@ function island(){
         }
       }else if(m.kind==="voice_error"){
         if(corner?.kind==="reply")showOutput("reply",corner.text,corner.question,m.text);
-        else{bumpAnswerRevision();say("需要你处理",m.text,"failure_visible");}
+        else{bumpAnswerRevision();say("需要你处理",m.text,"failure_visible",false,{code:m.code||"audio",problemKind:m.problemKind,settingsPane:m.settingsPane||"voice-settings"});}
       }else if(m.kind==="turn_error"){
+        // Terminal-only frontend feedback (#884): non-terminal errors stay silent on Island & Corner Answer.
+        if(m.terminal!==true)return;
         clearChoices();
         stopSpeech();reply="";
         live.hearing=false;live.problem=true;live.lastAnswer="";
         scheduleIdlePause(true);
         bumpAnswerRevision();
-        say("需要你处理",m.text,"failure_visible");
+        say("需要你处理",m.text,"failure_visible",false,{code:m.code,problemKind:m.problemKind,settingsPane:m.settingsPane});
       }else if(m.kind==="turn"&&gateway){
         finishGatewayTurn(m.state);
       }else if(m.kind==="interrupted"){
@@ -4151,9 +4178,9 @@ function island(){
         }else{
           bumpAnswerRevision();
           if(e?.name==="OverconstrainedError"&&p.micDevice&&!mic)
-            say("需要你处理","所选麦克风不可用。请重新连接设备，或在设置 → "+voiceSectionTitle()+" → 语音中选择系统默认。","failure_visible");
-          else if(msg.startsWith("已停止："))say("已停止",msg.slice(4),"failure_visible");
-          else say("需要你处理",msg,"failure_visible");
+            say("需要你处理","所选麦克风不可用。请重新连接设备，或在设置 → "+voiceSectionTitle()+" → 语音中选择系统默认。","failure_visible",false,{code:"audio",settingsPane:"voice-settings"});
+          else if(msg.startsWith("已停止："))say("已停止",msg.slice(4),"failure_visible",false,{code:"stopped",settingsPane:"settings"});
+          else say("需要你处理",msg,"failure_visible",false,{code:"live_error",problemKind:"reconnect",settingsPane:"settings"});
         }
       }
     }
@@ -4262,7 +4289,15 @@ function island(){
       input.value=cleaned;
       edit(false);
       bumpAnswerRevision();
-      say(p.provider?"请选择共享范围":"请选择模型服务",p.provider?"请先在设置中选择共享范围，指令已保留。":"请先在设置中选择模型服务，指令已保留。","failure_visible");
+      say(
+        p.provider?"请选择共享范围":"请选择模型服务",
+        p.provider?"请先在设置中选择共享范围，指令已保留。":"请先在设置中选择模型服务，指令已保留。",
+        "failure_visible",
+        false,
+        p.provider
+          ?{code:"needs_target",problemKind:"needs_target",settingsPane:"privacy-settings"}
+          :{code:"missing_key",problemKind:"generic",settingsPane:"account-settings"}
+      );
       panel(p.provider?"privacy-settings":"settings");
       return false;
     }
@@ -4273,7 +4308,7 @@ function island(){
     stopSpeech();input.blur?.();
     state(true);edit(false);say("正在理解","","thinking");panel("clear");
     let submitted=false;
-    taskProgressAnswer="";taskProgressRevision=0;
+    taskProgressAnswer="";taskProgressRevision=0;taskTerminalError=null;
     try{
       startLog("submitted",originDraftId||draftId);draftId="";
       const model=effectiveModel(p), baseUrl=effectiveBaseUrl(p);
@@ -4328,10 +4363,17 @@ function island(){
       }
       if(gen===generation){
         lastFailedTask=cleaned;
+        if(taskTerminalError&&taskTerminalError.text===note){
+          // Structured terminal error card was already published for this task; refresh retry CTA if applicable.
+          if(taskTerminalError.problemKind==="retry"&&corner?.kind==="problem"&&corner.text===note){
+            showOutput("problem",note,false,"",answerRevision,null,taskTerminalError);
+          }
+          return false;
+        }
         bumpAnswerRevision();
       }
-      if(gen===generation && note.startsWith("已停止："))say("已停止",note.slice(4),"failure_visible");
-      else if(gen===generation)say("需要你处理",note,"failure_visible");
+      if(gen===generation && note.startsWith("已停止："))say("已停止",note.slice(4),"failure_visible",false,{code:"stopped",problemKind:"retry",settingsPane:"settings"});
+      else if(gen===generation)say("需要你处理",note,"failure_visible",false,{code:"task",problemKind:"retry",settingsPane:"settings"});
       return false;
     }
     finally{
@@ -4389,7 +4431,7 @@ function island(){
     }
     await submitTask(text,p,{clearInput:true});
   }
-  let taskProgressAnswer="", taskReplyStreaming=false,taskProgressRevision=0;
+  let taskProgressAnswer="", taskReplyStreaming=false,taskProgressRevision=0,taskTerminalError=null;
   const currentEvent=m=>generation!==cancelledGeneration&&(!m?.journalId||m.journalId===journalId);
   listen("progress",({payload:m})=>{
     if((!busy&&!m?.idleUi)||!currentEvent(m))return;
@@ -4423,9 +4465,15 @@ function island(){
       return;
     }
     if(m.event==="error"){
+      // Terminal-only frontend feedback (#884): non-terminal errors stay silent on Island & Corner Answer.
+      if(m.terminal!==true)return;
       taskReplyStreaming=false;
+      const problemMeta={code:m.code,problemKind:m.problemKind,settingsPane:m.settingsPane};
+      if(!m.idleUi&&m.journalId&&m.journalId===journalId){
+        taskTerminalError={text:m.text||"操作未完成",...problemMeta};
+      }
       bumpAnswerRevision();
-      say("需要你处理",m.text||"操作未完成","failure_visible");
+      say("需要你处理",m.text||"操作未完成","failure_visible",false,problemMeta);
       return;
     }
     if(m.event==="answer"){
@@ -4617,7 +4665,7 @@ function island(){
         stamp("recording_stop");release();
         if(gen!==generation)return;
         const {speech,speechLanguage,asrModel}=recordingPrefs;
-        if(speech!==prefs().speech||asrModel!==prefs().asrModel){bumpAnswerRevision();say("需要你处理","语音设置已变化，请重新录音。","failure_visible");return;}
+        if(speech!==prefs().speech||asrModel!==prefs().asrModel){bumpAnswerRevision();say("需要你处理","语音设置已变化，请重新录音。","failure_visible",false,{code:"audio",settingsPane:"voice-settings"});return;}
         state(true);say("正在理解","","thinking");
         let spokenText="", spokenDraftId="";
         try{
@@ -4635,7 +4683,7 @@ function island(){
             spokenDraftId=journalId;
             if(spokenText)say("正在理解","","thinking");
           }
-        }catch(e){if(gen===generation){bumpAnswerRevision();say("需要你处理",String(e),"failure_visible");}}
+        }catch(e){if(gen===generation){bumpAnswerRevision();say("需要你处理",String(e),"failure_visible",false,{code:"audio",settingsPane:"voice-settings"});}}
         finally{state(false);}
         if(gen!==generation||!spokenText)return;
         const currentPrefs=prefs();
@@ -4655,7 +4703,7 @@ function island(){
       if(recording!==take)return;
       release();
       bumpAnswerRevision();
-      say("需要你处理",e.name==="OverconstrainedError"?"所选麦克风不可用，请重新选择设备。":"无法录音，请检查系统麦克风权限。","failure_visible");
+      say("需要你处理",e.name==="OverconstrainedError"?"所选麦克风不可用，请重新选择设备。":"无法录音，请检查系统麦克风权限。","failure_visible",false,{code:"audio",settingsPane:"voice-settings"});
     }
   }
   $("mic").onclick=async event=>{

@@ -64,7 +64,7 @@ const {chromium}=require("playwright");
       if(name)await shoot(answer,name,"#card");
       return card;
     };
-    const progress=(event,text)=>send("progress",{idleUi:true,event,text});
+    const progress=(event,text,extra={})=>send("progress",{idleUi:true,event,text,...extra});
     const shape=async(w,h)=>{
       const r=await island.locator(".pill").boundingBox();
       assert.deepEqual([r.x,r.y,r.width,r.height],[(540-w)/2,5,w,h]);
@@ -127,8 +127,14 @@ const {chromium}=require("playwright");
     await island.click("#keyboard");
     await island.fill("#prompt","把计划整理成三点");
     await shape(412,58);await islandShot("typing");
+    // Mac #419 parity: island drag region and double-click reset are disabled during typing.
+    assert.equal(await island.locator(".pill").getAttribute("data-drag-disabled"),"1");
+    assert.equal(await island.locator("#voiceSignal").getAttribute("data-tauri-drag-region"),null);
+    assert.equal(await island.locator("#caption").getAttribute("data-tauri-drag-region"),null);
     await island.press("#prompt","Enter");
     await island.waitForFunction(()=>window.task);
+    assert.equal(await island.locator(".pill").getAttribute("data-drag-disabled"),"0");
+    assert.notEqual(await island.locator("#caption").getAttribute("data-tauri-drag-region"),null);
     await progress("step","正在整理今天的计划");
     await shape(416,64);await islandShot("working");
     await advance(13000);await shape(416,64);
@@ -229,7 +235,10 @@ const {chromium}=require("playwright");
     assert.equal(await island.evaluate(()=>card?.kind),"reply","status progress must not clear CornerAnswer");
     assert.equal(await answer.locator("#reading a,#reading img").count(),0);
     assert.equal(await answer.locator("#reading").evaluate(e=>e.scrollHeight>e.clientHeight),true);
-    await progress("error","请先在设置中选择共享范围。");
+    // #884: Non-terminal error event stays completely silent and never overwrites active reply card.
+    await progress("error","非致命重试警告",{terminal:false,code:"speech_fallback"});
+    assert.equal(await island.evaluate(()=>card?.kind),"reply","non-terminal progress error must not replace reply");
+    await progress("error","请先在设置中选择共享范围。",{terminal:true,code:"needs_target",problemKind:"needs_target",settingsPane:"privacy-settings"});
     const problem=await display("problem","problem");
     assert.equal(problem.problemKind,"needs_target");
     assert.match(await answer.locator("#actions button.primary").innerText(),/选择屏幕/);
@@ -241,7 +250,7 @@ const {chromium}=require("playwright");
     assert.equal(await island.evaluate(()=>card.id),problem.id);
     await answer.click("#dismiss");
     await send("answer_action",await action("dismiss"));
-    await progress("error","未登录锐识账号，请先登录后重试。");
+    await progress("error","未登录锐识账号，请先登录后重试。",{terminal:true,code:"auth_expired",problemKind:"raixis_signin",settingsPane:"account-settings"});
     const signInProblem=await display("problem");
     assert.equal(signInProblem.problemKind,"raixis_signin");
     assert.equal(signInProblem.problemState,undefined);
@@ -474,14 +483,17 @@ const {chromium}=require("playwright");
     await island.evaluate(()=>finish({text:"已按选择继续"}));
     await island.waitForFunction(()=>card?.text==="已按选择继续");
     assert.equal((await display("reply")).text,"已按选择继续");
-    // P1-1: Muting after a turn_error must not overwrite the newer problem card with an earlier reply.
+    // P1-1: Muting after a terminal turn_error must not overwrite the newer problem card with an earlier reply,
+    // while non-terminal turn_error must stay completely silent and leave the reply intact.
     await island.goto("https://island.invalid/island.html");
     await island.click("#mic");
     await island.waitForFunction(()=>window.stream);
     await voice({kind:"state",on:true});
     await voice({kind:"transcript",role:"agent",final:true,text:"第一步已完成"});
     await display("reply");
-    await voice({kind:"turn_error",text:"目标窗口已关闭"});
+    await voice({kind:"turn_error",terminal:false,code:"speech_fallback",text:"语音回退"});
+    assert.equal(await island.evaluate(()=>card?.kind),"reply","non-terminal turn_error must stay silent");
+    await voice({kind:"turn_error",terminal:true,code:"task",problemKind:"generic",settingsPane:"settings",text:"目标窗口已关闭"});
     const problemBeforeMute=await display("problem");
     await voice({kind:"state",on:false});
     await island.evaluate(()=>finishLive({muted:true,text:"第一步已完成"}));

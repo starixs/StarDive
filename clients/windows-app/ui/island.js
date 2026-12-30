@@ -559,11 +559,36 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
   document.addEventListener("pointerdown",e=>{
     if(!menu.hidden&&!menu.contains(e.target)&&!more.contains(e.target))hideMenu();
   });
-  // Double-click drag region to snap back to top-center (Mac #419).
+  const dragRegions=[
+    $("voiceSignal"),
+    $("caption"),
+    $("caption")?.querySelector(".headline"),
+    $("caption")?.querySelector("strong"),
+    $("caption")?.querySelector("small"),
+  ].filter(Boolean);
+  let dragDisabled=false;
+  function syncDragEnabled(disabled){
+    dragDisabled=Boolean(disabled);
+    pill.dataset.dragDisabled=dragDisabled?"1":"0";
+    for(const el of dragRegions){
+      if(dragDisabled)el.removeAttribute("data-tauri-drag-region");
+      else el.setAttribute("data-tauri-drag-region","");
+    }
+  }
+  syncDragEnabled(false);
+  // Double-click drag region to snap back to top-center (Mac #419); disabled during typing.
   for(const dragEl of [$("voiceSignal"),$("caption")]){
     dragEl?.addEventListener("dblclick",e=>{
-      if(e.isTrusted)panel("reset-island-position");
+      const st=snapshot();
+      if(!e.isTrusted||dragDisabled||st.editing||pill.dataset.phase==="typing"||pill.dataset.phase==="draft")return;
+      panel("reset-island-position");
     });
+    dragEl?.addEventListener("mousedown",e=>{
+      const st=snapshot();
+      if(dragDisabled||st.editing||pill.dataset.phase==="typing"||pill.dataset.phase==="draft"){
+        e.stopPropagation();
+      }
+    },true);
   }
   // Mac IslandPanel.swift lifecycle: idle fades out and hides native window completely.
   let lastWakeAt=0, wasBusy=false;
@@ -689,6 +714,7 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
     const phase=editing?(unified?"typing":"draft"):approvalOnLive?"listening":task?"task":unified?"listening":recording?"single":"ready";
     if(pill.dataset.phase!==phase)hideMenu();
     pill.dataset.phase=phase;
+    syncDragEnabled(Boolean(editing||phase==="typing"||phase==="draft"));
     pill.style.removeProperty("--ready-width");
     const idle=!busy&&!recording&&!approval;
     const showStarters=idle&&!card&&eligible(p,state);

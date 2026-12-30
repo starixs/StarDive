@@ -4,15 +4,16 @@
 use serde_json::Value;
 use std::{
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
 };
-use tauri::{Emitter, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow},
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
@@ -540,6 +541,121 @@ pub(crate) fn show_main_window(window: &WebviewWindow) {
 }
 
 static ISLAND_HIT_GEN: AtomicU32 = AtomicU32::new(0);
+static ISLAND_TYPING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ISLAND_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+// Distinct from wry's subclass IDs and MAIN_VISIBILITY_GUARD_SUBCLASS_ID (0x5354_4456).
+const ISLAND_DRAG_GUARD_SUBCLASS_ID: usize = 0x5354_4457;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
+const WM_MOVING: u32 = 0x0216;
+const WM_EXITSIZEMOVE: u32 = 0x0232;
+
+pub(crate) fn is_typing_active() -> bool {
+    ISLAND_TYPING_ACTIVE.load(Ordering::Acquire)
+}
+
+fn clamp_rect_bounds(rect: RECT, work: RECT) -> RECT {
+    let w = (rect.right - rect.left).max(0);
+    let h = (rect.bottom - rect.top).max(0);
+    let min_x = work.left;
+    let max_x = (work.right - w).max(min_x);
+    let min_y = work.top;
+    let max_y = (work.bottom - h).max(min_y);
+    let x = rect.left.clamp(min_x, max_x);
+    let y = rect.top.clamp(min_y, max_y);
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+unsafe extern "system" fn island_drag_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        // SAFETY: detaches our own subclass on island window teardown.
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(island_drag_subclass_proc), uid);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+    }
+    if msg == WM_MOVING && lparam.0 != 0 {
+        // SAFETY: `lparam` points to Windows's mutable proposed drag `RECT` during `WM_MOVING`.
+        let proposed = unsafe { &mut *(lparam.0 as *mut RECT) };
+        if ISLAND_TYPING_ACTIVE.load(Ordering::Acquire) {
+            let mut cur = RECT::default();
+            // SAFETY: read-only rect query on our own island HWND.
+            if unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok() {
+                *proposed = cur;
+            }
+        } else {
+            let mut pt = POINT::default();
+            // SAFETY: read-only cursor & monitor queries (mirrors macOS `displayForPoint(mouse)`).
+            let hmon = unsafe {
+                let mut m = if GetCursorPos(&mut pt).is_ok() {
+                    MonitorFromPoint(pt, MONITOR_DEFAULTTONULL)
+                } else {
+                    HMONITOR::default()
+                };
+                if m.0.is_null() {
+                    m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+                }
+                m
+            };
+            if !hmon.0.is_null() {
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: valid monitor handle and properly sized `MONITORINFO` buffer.
+                if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+                    *proposed = clamp_rect_bounds(*proposed, mi.rcWork);
+                }
+            }
+        }
+    } else if msg == WM_EXITSIZEMOVE {
+        // SAFETY: let default processing finish the sizing/moving modal loop first.
+        let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        if let Some(app) = ISLAND_APP_HANDLE.get() {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                crate::finalize_island_drag(&handle);
+            });
+        }
+        return res;
+    } else if msg == WM_DISPLAYCHANGE {
+        let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        if let Some(app) = ISLAND_APP_HANDLE.get() {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                crate::reapply_island_placement(&handle);
+            });
+        }
+        return res;
+    }
+    // SAFETY: chains unhandled messages to the previous window subclass/proc.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+fn install_island_drag_guard(window: &WebviewWindow) {
+    let _ = ISLAND_APP_HANDLE.set(window.app_handle().clone());
+    let Ok(raw) = window.hwnd() else { return };
+    // SAFETY: attaches a ComCtl32 subclass on our own island HWND for live work-area clamp & drag finalize.
+    unsafe {
+        let _ = SetWindowSubclass(
+            HWND(raw.0 as _),
+            Some(island_drag_subclass_proc),
+            ISLAND_DRAG_GUARD_SUBCLASS_ID,
+            0,
+        );
+    }
+}
 
 pub(crate) fn show_no_activate(window: &WebviewWindow) -> Result<(), String> {
     set_no_activate(window, true);
@@ -567,6 +683,7 @@ pub(crate) fn show_no_activate(window: &WebviewWindow) -> Result<(), String> {
 
 pub(crate) fn hide_no_activate(window: &WebviewWindow) {
     if window.label() == "island" {
+        ISLAND_TYPING_ACTIVE.store(false, Ordering::Release);
         ISLAND_HIT_GEN.fetch_add(1, Ordering::AcqRel);
     }
     let _ = window.with_webview(|wv| {
@@ -592,6 +709,7 @@ pub(crate) fn island_focus(
     if window.label() != "island" {
         return Err("Island only");
     }
+    ISLAND_TYPING_ACTIVE.store(focusable, Ordering::Release);
     if focusable {
         tracker.observe_foreground();
         set_no_activate(&window, false);
@@ -674,6 +792,7 @@ pub(crate) fn shutdown() {
 
 pub(crate) fn start(window: WebviewWindow) -> tauri::Result<()> {
     set_no_activate(&window, true);
+    install_island_drag_guard(&window);
     ISLAND_HIT_STOP.store(false, Ordering::Release);
     let handle = window.hwnd()?.0 as usize;
     let worker = std::thread::Builder::new().name("island-hit".into()).spawn(move || {
@@ -812,6 +931,67 @@ mod tests {
         assert!(should_remember_style(WS_EX_TOPMOST.0 as isize));
         assert!(!should_remember_style(WS_EX_NOACTIVATE.0 as isize));
         assert!(!should_remember_style(WS_EX_TOOLWINDOW.0 as isize));
+    }
+
+    #[test]
+    fn clamp_rect_bounds_keeps_dragged_island_inside_live_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // Dragging past top-left or bottom-right clamps strictly inside work area preserving size.
+        let top_left = clamp_rect_bounds(
+            RECT {
+                left: -120,
+                top: -40,
+                right: 420,
+                bottom: 42,
+            },
+            work,
+        );
+        assert_eq!((top_left.left, top_left.top, top_left.right, top_left.bottom), (0, 0, 540, 82));
+
+        let bottom_right = clamp_rect_bounds(
+            RECT {
+                left: 1700,
+                top: 1010,
+                right: 2240,
+                bottom: 1092,
+            },
+            work,
+        );
+        assert_eq!(
+            (
+                bottom_right.left,
+                bottom_right.top,
+                bottom_right.right,
+                bottom_right.bottom
+            ),
+            (1380, 958, 1920, 1040)
+        );
+
+        // Secondary monitor with negative coordinates.
+        let sec = RECT {
+            left: -1280,
+            top: 40,
+            right: 0,
+            bottom: 760,
+        };
+        let sec_clamped = clamp_rect_bounds(
+            RECT {
+                left: -1400,
+                top: 720,
+                right: -860,
+                bottom: 802,
+            },
+            sec,
+        );
+        assert_eq!(
+            (sec_clamped.left, sec_clamped.top, sec_clamped.right, sec_clamped.bottom),
+            (-1280, 678, -740, 760)
+        );
     }
 
     #[test]
