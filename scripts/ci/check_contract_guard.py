@@ -6,14 +6,15 @@ Required Check:
 
   Rule 1 (Contracted-Surface Sync):
     Changes to contracted production surfaces must either update
-    `docs/design/client-contract.md` or `protocol/client-contract/*`, OR carry
-    an explicit non-placeholder `Contract-Impact: none — <reason>` declaration
-    in the PR body.
+    `docs/design/client-contract.md` or a behavioral contract fixture/schema
+    under `protocol/client-contract/` (excluding `parity_matrix.json`), OR
+    carry an explicit non-placeholder `Contract-Impact: none — <reason>`
+    declaration in the PR body.
 
   Rule 2 (Bidirectional Mac <-> Windows Parity, Scheme A):
     Single-platform changes to macOS or Windows product surfaces must either
-    touch the peer platform in the same PR, register the gap in
-    `protocol/client-contract/parity_matrix.json`, OR carry an explicit
+    touch the peer platform in the same PR, update an affected capability entry
+    in `protocol/client-contract/parity_matrix.json`, OR carry an explicit
     non-placeholder `Parity-Impact: none — <reason>` declaration in the PR body.
 
   Rule 3 (`parity_matrix.json` Integrity):
@@ -92,6 +93,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "clients/windows/src/win/monitor.rs",
         "clients/windows/src/keys.rs",
         "clients/windows/src/background.rs",
+        "clients/windows/packaging/stardive.cmd",
         "clients/windows-app/src-tauri/src/session_host.rs",
         "clients/windows-app/src-tauri/src/brain_manager.rs",
         "clients/windows-app/src-tauri/src/session_lock.rs",
@@ -110,6 +112,12 @@ MACOS_PARITY_PATHS: tuple[str, ...] = (
     "app/Sources/FreefallCore/",
     "app/Sources/FreefallClient/",
     "app/Sources/FreefallApp/",
+)
+
+WINDOWS_PARITY_EXACT: frozenset[str] = frozenset(
+    {
+        "clients/windows/packaging/stardive.cmd",
+    }
 )
 
 WINDOWS_PARITY_PATHS: tuple[str, ...] = (
@@ -256,6 +264,8 @@ def is_contracted_path(path: str) -> bool:
 
 def is_contract_spec_path(path: str) -> bool:
     norm = normalize_path(path)
+    if norm == PARITY_MATRIX_REL:
+        return False
     return norm == CONTRACT_DOC_PATH or norm.startswith(CONTRACT_FIXTURE_PREFIX)
 
 
@@ -270,6 +280,8 @@ def is_windows_parity_path(path: str) -> bool:
     norm = normalize_path(path)
     if not norm or _is_non_production_file(norm):
         return False
+    if norm in WINDOWS_PARITY_EXACT:
+        return True
     return any(norm.startswith(prefix) for prefix in WINDOWS_PARITY_PATHS)
 
 
@@ -445,7 +457,118 @@ def validate_parity_matrix(repo_root: Path) -> list[str]:
     return errors
 
 
-def evaluate_guard(files: list[str], pr_body: str, repo_root: Path) -> GuardResult:
+_UNORDERED_PATH_LIST_KEYS: frozenset[str] = frozenset({"code", "tests"})
+
+
+def _canonicalize_json(obj: object, *, key: str | None = None) -> object:
+    if isinstance(obj, dict):
+        return {k: _canonicalize_json(v, key=k) for k, v in obj.items()}
+    if isinstance(obj, list):
+        items = [_canonicalize_json(v) for v in obj]
+        if key in _UNORDERED_PATH_LIST_KEYS and all(isinstance(item, str) for item in items):
+            return sorted(items)
+        return items
+    if isinstance(obj, str):
+        return obj.strip()
+    return obj
+
+
+def _capabilities_by_id(matrix: dict | None) -> dict[str, dict]:
+    if not isinstance(matrix, dict):
+        return {}
+    caps = matrix.get("capabilities")
+    if not isinstance(caps, list):
+        return {}
+    out: dict[str, dict] = {}
+    for cap in caps:
+        if not isinstance(cap, dict):
+            continue
+        cid = cap.get("id")
+        if isinstance(cid, str) and cid.strip():
+            out[cid.strip()] = cap
+    return out
+
+
+def _changed_capability_ids(base_matrix: dict, head_matrix: dict) -> set[str]:
+    base_caps = _capabilities_by_id(base_matrix)
+    head_caps = _capabilities_by_id(head_matrix)
+    changed: set[str] = set()
+    for cid in set(base_caps) | set(head_caps):
+        if cid not in base_caps or cid not in head_caps:
+            changed.add(cid)
+        elif _canonicalize_json(base_caps[cid]) != _canonicalize_json(head_caps[cid]):
+            changed.add(cid)
+    return changed
+
+
+def _affected_capability_ids(matrix: dict | None, side: str, changed_files: list[str]) -> set[str]:
+    target_set = set(changed_files)
+    if not target_set:
+        return set()
+    affected: set[str] = set()
+    for cid, cap in _capabilities_by_id(matrix).items():
+        code_paths: list[str] = []
+        top_code = cap.get("code")
+        if isinstance(top_code, list):
+            code_paths.extend(normalize_path(p) for p in top_code if isinstance(p, str))
+        side_entry = cap.get(side)
+        if isinstance(side_entry, dict):
+            side_code = side_entry.get("code")
+            if isinstance(side_code, list):
+                code_paths.extend(normalize_path(p) for p in side_code if isinstance(p, str))
+        if any(p in target_set for p in code_paths):
+            affected.add(cid)
+    return affected
+
+
+def _load_matrix_from_disk(repo_root: Path) -> dict | None:
+    matrix_path = repo_root / PARITY_MATRIX_REL
+    if not matrix_path.is_file():
+        return None
+    try:
+        data = json.loads(matrix_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _evaluate_parity_matrix_diff(
+    side: str,
+    single_os_hits: list[str],
+    base_matrix: dict,
+    head_matrix: dict | None,
+) -> tuple[bool, str | None]:
+    if not isinstance(head_matrix, dict):
+        return False, f"{PARITY_MATRIX_REL} could not be parsed as a valid JSON object for Rule 2 diffing."
+    changed_ids = _changed_capability_ids(base_matrix, head_matrix)
+    if not changed_ids:
+        return (
+            False,
+            f"{PARITY_MATRIX_REL} was touched, but no capability entry changed semantically "
+            "(whitespace, key-order, or top-level description edits do not satisfy Rule 2).",
+        )
+    affected_ids = _affected_capability_ids(base_matrix, side, single_os_hits) | _affected_capability_ids(
+        head_matrix, side, single_os_hits
+    )
+    if affected_ids and not (affected_ids & changed_ids):
+        affected_list = ", ".join(sorted(affected_ids))
+        changed_list = ", ".join(sorted(changed_ids))
+        return (
+            False,
+            f"{PARITY_MATRIX_REL} only changed unrelated capability ID(s) [{changed_list}]; "
+            f"changed {side} file(s) map to capability ID(s) [{affected_list}].",
+        )
+    return True, None
+
+
+def evaluate_guard(
+    files: list[str],
+    pr_body: str,
+    repo_root: Path,
+    *,
+    base_matrix: dict | None = None,
+    head_matrix: dict | None = None,
+) -> GuardResult:
     norm_files = sorted({normalize_path(p) for p in files if normalize_path(p)})
     result = GuardResult()
 
@@ -459,8 +582,8 @@ def evaluate_guard(files: list[str], pr_body: str, repo_root: Path) -> GuardResu
                 "Rule 1 (Contracted-Surface Sync) failed: PR modifies contracted production file(s) "
                 "without updating the contract or declaring no contract impact.\n"
                 f"Triggering file(s):\n{hit_lines}\n"
-                "Fix: EITHER update `docs/design/client-contract.md` or fixtures under "
-                "`protocol/client-contract/`, OR add this line to your PR description:\n"
+                "Fix: EITHER update `docs/design/client-contract.md` or a behavioral contract fixture under "
+                "`protocol/client-contract/` (excluding `parity_matrix.json`), OR add this line to your PR description:\n"
                 "  Contract-Impact: none — <at least 10 chars explaining why contract behavior is unchanged>"
             )
 
@@ -471,19 +594,31 @@ def evaluate_guard(files: list[str], pr_body: str, repo_root: Path) -> GuardResu
     macos_hits = [p for p in norm_files if is_macos_parity_path(p)]
     windows_hits = [p for p in norm_files if is_windows_parity_path(p)]
     if bool(macos_hits) != bool(windows_hits):
+        if macos_hits:
+            side = "macos"
+            side_desc = "macOS client files without corresponding Windows client changes"
+            hits = macos_hits
+        else:
+            side = "windows"
+            side_desc = "Windows client files without corresponding macOS client changes"
+            hits = windows_hits
+
+        matrix_diff_detail: str | None = None
         has_matrix_update = PARITY_MATRIX_REL in norm_files and matrix_exists
+        if has_matrix_update and base_matrix is not None:
+            effective_head = head_matrix if head_matrix is not None else _load_matrix_from_disk(repo_root)
+            has_matrix_update, matrix_diff_detail = _evaluate_parity_matrix_diff(
+                side, hits, base_matrix, effective_head
+            )
+
         if not has_matrix_update and not has_valid_parity_impact_none(pr_body):
-            if macos_hits:
-                side_desc = "macOS client files without corresponding Windows client changes"
-                hits = macos_hits
-            else:
-                side_desc = "Windows client files without corresponding macOS client changes"
-                hits = windows_hits
             hit_lines = "\n".join(f"  - {p}" for p in hits)
+            detail_line = f"Matrix diff detail: {matrix_diff_detail}\n" if matrix_diff_detail else ""
             result.errors.append(
                 f"Rule 2 (Bidirectional Mac <-> Windows Parity, Scheme A) failed: PR modifies {side_desc}.\n"
                 f"Triggering file(s):\n{hit_lines}\n"
-                "Mac and Windows are bidirectionally bound: align both platforms OR register the gap in "
+                f"{detail_line}"
+                "Mac and Windows are bidirectionally bound: align both platforms OR update an affected capability in "
                 "`protocol/client-contract/parity_matrix.json`, or declare "
                 "`Parity-Impact: none — <reason>` for pure platform-internal refactors:\n"
                 "  Parity-Impact: none — <at least 10 chars explaining why the change is platform-internal>"
@@ -514,30 +649,66 @@ def _rev_exists(repo_root: Path, rev: str) -> bool:
     return res.returncode == 0
 
 
-def changed_paths_from_git(repo_root: Path, base: str | None = None, head: str | None = None) -> list[str]:
-    base_cmd = ["git", "diff", "-z", "--no-renames", "--name-only"]
+def _resolve_git_diff_spec(
+    repo_root: Path, base: str | None = None, head: str | None = None
+) -> tuple[list[str], str, str]:
     if base is not None or head is not None:
         rev_base = base or "HEAD^1"
         rev_head = head or "HEAD"
-        cmd = [*base_cmd, rev_base, rev_head]
-    elif _rev_exists(repo_root, "HEAD^1") and _rev_exists(repo_root, "HEAD^2"):
-        cmd = [*base_cmd, "HEAD^1", "HEAD"]
-    else:
-        base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
-        if base_ref and _rev_exists(repo_root, f"origin/{base_ref}"):
-            cmd = [*base_cmd, f"origin/{base_ref}...HEAD"]
-        else:
-            raise RuntimeError(
-                "Unable to determine PR changed files from git (expected PR merge commit HEAD^1..HEAD "
-                "or origin/$GITHUB_BASE_REF); pass --base/--head or --files."
-            )
+        return [rev_base, rev_head], rev_base, rev_head
+    if _rev_exists(repo_root, "HEAD^1") and _rev_exists(repo_root, "HEAD^2"):
+        return ["HEAD^1", "HEAD"], "HEAD^1", "HEAD"
+    base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
+    if base_ref and _rev_exists(repo_root, f"origin/{base_ref}"):
+        mb = subprocess.run(
+            ["git", "merge-base", f"origin/{base_ref}", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        resolved_base = mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else f"origin/{base_ref}"
+        return [f"origin/{base_ref}...HEAD"], resolved_base, "HEAD"
+    raise RuntimeError(
+        "Unable to determine PR changed files from git (expected PR merge commit HEAD^1..HEAD "
+        "or origin/$GITHUB_BASE_REF); pass --base/--head or --files."
+    )
 
+
+def load_parity_matrix_at_rev(repo_root: Path, rev: str, *, missing_as_empty: bool = False) -> dict | None:
+    if not _rev_exists(repo_root, rev):
+        return None
+    res = subprocess.run(
+        ["git", "show", f"{rev}:{PARITY_MATRIX_REL}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if res.returncode != 0:
+        if missing_as_empty and _rev_exists(repo_root, f"{rev}^{{tree}}"):
+            return {"schema": 1, "capabilities": []}
+        return None
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _changed_paths_from_diff_args(repo_root: Path, diff_args: list[str]) -> list[str]:
+    cmd = ["git", "diff", "-z", "--no-renames", "--name-only", *diff_args]
     diff = subprocess.run(
         cmd, cwd=repo_root, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape"
     )
     if diff.returncode != 0:
         raise RuntimeError(f"git diff failed ({' '.join(cmd)}): {diff.stderr.strip()}")
     return [normalize_path(entry, strip_whitespace=False) for entry in diff.stdout.split("\0") if entry]
+
+
+def changed_paths_from_git(repo_root: Path, base: str | None = None, head: str | None = None) -> list[str]:
+    diff_args, _, _ = _resolve_git_diff_spec(repo_root, base=base, head=head)
+    return _changed_paths_from_diff_args(repo_root, diff_args)
 
 
 def _parse_explicit_files(
@@ -626,19 +797,35 @@ def main(argv: list[str] | None = None) -> int:
         print(f"contract-guard: event={args.event!r} (non-PR); {PARITY_MATRIX_REL} valid — ok")
         return 0
 
+    base_matrix: dict | None = None
+    head_matrix: dict | None = None
     if not has_explicit_files:
         try:
-            files = changed_paths_from_git(repo_root, base=args.base, head=args.head)
+            diff_args, rev_base, rev_head = _resolve_git_diff_spec(repo_root, base=args.base, head=args.head)
+            files = _changed_paths_from_diff_args(repo_root, diff_args)
         except RuntimeError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
+        if PARITY_MATRIX_REL in files:
+            base_matrix = load_parity_matrix_at_rev(repo_root, rev_base, missing_as_empty=True)
+            head_matrix = load_parity_matrix_at_rev(repo_root, rev_head, missing_as_empty=False)
+    elif args.base is not None and PARITY_MATRIX_REL in files:
+        base_matrix = load_parity_matrix_at_rev(repo_root, args.base, missing_as_empty=True)
+        if args.head is not None:
+            head_matrix = load_parity_matrix_at_rev(repo_root, args.head, missing_as_empty=False)
 
     if args.pr_body_file is not None:
         pr_body = args.pr_body_file.read_text(encoding="utf-8")
     else:
         pr_body = os.environ.get("PR_BODY", "")
 
-    result = evaluate_guard(files=files, pr_body=pr_body, repo_root=repo_root)
+    result = evaluate_guard(
+        files=files,
+        pr_body=pr_body,
+        repo_root=repo_root,
+        base_matrix=base_matrix,
+        head_matrix=head_matrix,
+    )
     for note in result.notes:
         print(f"INFO: {note}")
     if result.errors:

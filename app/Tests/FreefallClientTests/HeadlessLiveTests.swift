@@ -385,6 +385,6 @@ extension HeadlessLiveTests {
             ],
         ]))
         let waitResult = try #require(results.first { $0.cmd_id == "credited_wait" })
-        #expect(waitResult.ok && waitResult.observed?["via"]?.string == "noop")
+        #expect(waitResult.ok && waitResult.observed["via"]?.string == "noop")
     }
 }

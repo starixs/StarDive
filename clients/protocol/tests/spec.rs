@@ -227,7 +227,37 @@ fn speech_fallback_correlation_is_optional() {
         matches!(BrainEvent::parse(created), Ok(BrainEvent::SessionCreated(v)) if v.speech_fallback_id == Some(true))
     );
     let old = r#"{"type":"error","data":{"code":"audio","message":"fixture","speech_fallback":true}}"#;
-    assert!(matches!(BrainEvent::parse(old), Ok(BrainEvent::Error(e)) if e.audio_end_id.is_none()));
+    assert!(matches!(
+        BrainEvent::parse(old),
+        Ok(BrainEvent::Error(e))
+            if e.audio_end_id.is_none()
+                && e.terminal.is_none()
+                && e.task_id.is_none()
+                && e.category.is_none()
+    ));
+    let structured_int = r#"{"type":"error","data":{"code":"task","message":"stopped","terminal":true,"task_id":7,"category":"network"}}"#;
+    assert!(matches!(
+        BrainEvent::parse(structured_int),
+        Ok(BrainEvent::Error(e))
+            if e.terminal == Some(true)
+                && e.task_id == Some(TaskId::Int(7))
+                && e.category.as_deref() == Some("network")
+    ));
+    let structured_str = r#"{"type":"error","data":{"code":"step_failed","message":"retrying","terminal":false,"task_id":"7","category":"task"}}"#;
+    assert!(matches!(
+        BrainEvent::parse(structured_str),
+        Ok(BrainEvent::Error(e))
+            if e.terminal == Some(false)
+                && e.task_id == Some(TaskId::Str("7".into()))
+                && e.category.as_deref() == Some("task")
+    ));
+    let live_err = r#"{"type":"live.state","data":{"on":false,"error":"out of credits","error_code":"insufficient_credits","error_category":"credits"}}"#;
+    assert!(matches!(
+        BrainEvent::parse(live_err),
+        Ok(BrainEvent::LiveState(st))
+            if st.error_code.as_deref() == Some("insufficient_credits")
+                && st.error_category.as_deref() == Some("credits")
+    ));
 }
 
 #[test]
@@ -514,5 +544,50 @@ fn client_types_match_mac_protocol_parity() {
     let clock = BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c1","obs":12.0,"net":34.0,"inf":56.0}}"#)
         .unwrap();
     assert!(matches!(clock, BrainEvent::ClockReport(r) if r.cmd_id == "c1" && r.obs == Some(12.0)));
-    let _ = s;
+
+    // OBSERVED_VIA stays aligned 1:1 with protocol/freefall-protocol.v1.json x-observed-via.
+    let spec_vias: Vec<&str> = s["x-observed-via"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(OBSERVED_VIA, spec_vias.as_slice());
+
+    // ClientEvent::decode enforces tightened CommandResult schema constraints.
+    assert!(
+        ClientEvent::decode(
+            "computer.command.results",
+            json!({"results": [{"cmd_id": "c1", "ok": true, "at": 1.0, "observed": {"via": "workspace", "open": "app", "opened_app": "Notepad"}}]})
+        )
+        .is_ok()
+    );
+    assert!(
+        ClientEvent::decode(
+            "computer.command.results",
+            json!({"results": [{"cmd_id": "c2", "ok": false, "at": 1.0, "error": "stale_target", "observed": {"via": "none", "posted": "0"}}]})
+        )
+        .is_ok()
+    );
+    assert!(
+        ClientEvent::decode(
+            "computer.command.results",
+            json!({"results": [{"cmd_id": "c3", "ok": false, "at": 1.0, "error": "stale_target", "observed": {"via": "none"}}]})
+        )
+        .is_ok()
+    );
+    // Reject missing observed, legacy windows-app via, or via=none with non-"0" posted.
+    for bad in [
+        json!({"results": [{"cmd_id": "b1", "ok": true, "at": 1.0}]}),
+        json!({"results": [{"cmd_id": "b2", "ok": true, "at": 1.0, "observed": {"via": "windows-app"}}]}),
+        json!({"results": [{"cmd_id": "b3", "ok": false, "at": 1.0, "observed": {"via": "none", "posted": "1"}}]}),
+        json!({"results": [{"cmd_id": "b4", "ok": false, "at": 1.0, "observed": {"via": "none", "posted": "unknown"}}]}),
+        json!({"results": [{"cmd_id": "b5", "ok": false, "at": 1.0, "observed": {"via": "none", "posted": 0}}]}),
+        json!({"results": [{"cmd_id": "b6", "ok": false, "at": 1.0, "observed": {"via": "none", "posted": null}}]}),
+    ] {
+        assert!(
+            ClientEvent::decode("computer.command.results", bad.clone()).is_err(),
+            "expected decode rejection for {bad}"
+        );
+    }
 }

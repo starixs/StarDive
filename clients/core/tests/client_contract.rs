@@ -9,14 +9,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::ax_guard::{self, AxReadOutcome, AxTargetSnapshot, LocalRiskDecision};
+use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::fakes;
 use freefall_client_core::final_gate::{ActionReviewContext, FinalReviewGate, FinalReviewStats, FinalReviewVerdict};
 use freefall_client_core::lines::{self, Line};
 use freefall_client_core::plan::{self, Mapping, PlannedEvent};
-use freefall_client_core::protocol::{ClientState, Envelope, Mode, ev};
+use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
+use freefall_client_core::protocol::{AxElement, ClientState, Envelope, Mode, Point, brain, ev};
 use freefall_client_core::safety::{
     Decision, EVENT_TAG, InputArbiter, KillSwitch, PointerTolerance, UserEvent, UserEventKind,
 };
@@ -227,6 +229,13 @@ struct PlatformParamsFile {
 #[derive(Deserialize)]
 struct PlatformAdaptations {
     ax_query_budget_ms: AxQueryBudgetByPlatform,
+    dialog_hint_ttl_s: DialogHintTtl,
+}
+
+#[derive(Deserialize)]
+struct DialogHintTtl {
+    macos_focus_hint_s: f64,
+    windows_dialog_ttl_s: f64,
 }
 
 #[derive(Deserialize)]
@@ -598,22 +607,42 @@ fn send_brain_event(peer: &mut MemTransport, kind: &str, data: Value) {
     peer.send_text(serde_json::to_string(&env).unwrap()).unwrap();
 }
 
-fn recv_command_result(peer: &mut MemTransport) -> Value {
-    let timeout = Duration::from_millis(250);
-    for _ in 0..32 {
-        match peer.recv(timeout).unwrap() {
-            Some(Incoming::Text(raw)) => {
-                let env: Envelope = serde_json::from_str(&raw).unwrap();
-                if env.kind == ev::COMMAND_RESULTS {
-                    return env.data["results"][0].clone();
-                }
+fn drain_text_envelopes(peer: &mut MemTransport) -> Vec<Envelope> {
+    let mut out = Vec::new();
+    while let Some(msg) = peer.recv(Duration::ZERO).unwrap() {
+        match msg {
+            Incoming::Text(raw) => {
+                out.push(serde_json::from_str::<Envelope>(&raw).unwrap());
             }
-            Some(Incoming::Binary(_)) => continue,
-            Some(Incoming::Closed) => panic!("transport unexpectedly closed"),
-            None => break,
+            Incoming::Binary(_) => continue,
+            Incoming::Closed => panic!("transport unexpectedly closed"),
         }
     }
-    panic!("did not receive computer.command.results from client");
+    out
+}
+
+fn drain_receipts_and_nacks(peer: &mut MemTransport) -> (Vec<(String, Value)>, Vec<String>) {
+    let mut receipts = Vec::new();
+    let mut nacks = Vec::new();
+    for env in drain_text_envelopes(peer) {
+        if env.kind == ev::COMMAND_RESULTS
+            && let Some(arr) = env.data.get("results").and_then(Value::as_array)
+        {
+            for item in arr {
+                let cmd_id = item.get("cmd_id").and_then(Value::as_str).unwrap_or("").to_string();
+                receipts.push((cmd_id, item.clone()));
+            }
+        } else if env.kind == ev::INPUT_NACK
+            && let Some(arr) = env.data.get("cmd_ids").and_then(Value::as_array)
+        {
+            for id in arr {
+                if let Some(s) = id.as_str() {
+                    nacks.push(s.to_string());
+                }
+            }
+        }
+    }
+    (receipts, nacks)
 }
 
 fn evaluate_rust_client_probe(probe: &RustClientProbe) -> Option<String> {
@@ -633,15 +662,53 @@ fn evaluate_rust_client_probe(probe: &RustClientProbe) -> Option<String> {
     if probe.capture_initial_frame {
         assert!(client.capture_once().unwrap());
     }
+    let _ = drain_text_envelopes(&mut peer);
+
     if let Some(setup) = &probe.setup_cmd {
+        let setup_id = setup.get("cmd_id").and_then(Value::as_str).unwrap_or("");
         send_brain_event(&mut peer, ev::COMMANDS, json!({ "cmds": [setup] }));
         client.pump(Duration::from_millis(200)).unwrap();
-        let _ = recv_command_result(&mut peer);
+        let (setup_receipts, setup_nacks) = drain_receipts_and_nacks(&mut peer);
+        let setup_count = setup_receipts.iter().filter(|(id, _)| id == setup_id).count();
+        if setup_count != 1 || setup_nacks.iter().any(|id| id == setup_id) {
+            return Some(format!(
+                "setup_cmd {setup_id:?} expected 1 receipt and 0 NACKs, got {setup_count} receipts / {setup_nacks:?} NACKs"
+            ));
+        }
     }
 
+    let probe_cmd_id = probe.cmd.get("cmd_id").and_then(Value::as_str).unwrap_or("");
     send_brain_event(&mut peer, ev::COMMANDS, json!({ "cmds": [probe.cmd] }));
     client.pump(Duration::from_millis(200)).unwrap();
-    let res = recv_command_result(&mut peer);
+    let (receipts, nacks) = drain_receipts_and_nacks(&mut peer);
+
+    let receipt_ids: BTreeSet<&str> = receipts.iter().map(|(id, _)| id.as_str()).collect();
+    let nack_ids: BTreeSet<&str> = nacks.iter().map(String::as_str).collect();
+    let overlap: Vec<&str> = receipt_ids.intersection(&nack_ids).copied().collect();
+    if !overlap.is_empty() {
+        return Some(format!(
+            "receipt/NACK mutual exclusion violated for cmd_id(s): {overlap:?}"
+        ));
+    }
+
+    let matching_receipts: Vec<&Value> = receipts
+        .iter()
+        .filter(|(id, _)| id == probe_cmd_id)
+        .map(|(_, v)| v)
+        .collect();
+    let matching_nack_count = nacks.iter().filter(|id| id.as_str() == probe_cmd_id).count();
+    if matching_nack_count > 0 {
+        return Some(format!(
+            "expected 0 NACKs for {probe_cmd_id:?}, got {matching_nack_count}"
+        ));
+    }
+    if matching_receipts.len() != 1 {
+        return Some(format!(
+            "expected exactly 1 CommandResult for {probe_cmd_id:?}, got {}",
+            matching_receipts.len()
+        ));
+    }
+    let res = matching_receipts[0];
 
     let got_ok = res["ok"].as_bool().unwrap_or(false);
     let got_code = res
@@ -769,6 +836,9 @@ struct ClientStateFile {
 #[derive(Deserialize)]
 struct ClientStateCase {
     id: String,
+    #[allow(dead_code)]
+    rule: String,
+    platform: String,
     client_state: ClientState,
 }
 
@@ -957,14 +1027,13 @@ fn evaluate_ax_guard_case(c: &AxGuardCase) -> Option<String> {
             let Some(expected) = c.expect_risk else {
                 return Some("missing expect_risk".into());
             };
-            // Notice: AxTargetSnapshot currently has no `help` or `identifier` fields —
-            // cases relying on them fail until Phase 2 ports #899 to Rust (tracked in pending_rust.json).
-            let _ = (&s.help, &s.identifier);
             let snap = AxTargetSnapshot {
                 role: s.role.clone().unwrap_or_default(),
                 title: s.title.clone().unwrap_or_default(),
                 label: s.label.clone().unwrap_or_default(),
                 value: s.value.clone().unwrap_or_default(),
+                help: s.help.clone().unwrap_or_default(),
+                identifier: s.identifier.clone().unwrap_or_default(),
                 dialog: s.dialog.clone().unwrap_or_default(),
                 default_button: s.default_button.clone().unwrap_or_default(),
             };
@@ -1085,6 +1154,18 @@ fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
     assert_eq!(
         ax_guard::APPROVED_QUERY_BUDGET_MS,
         params.platform_adaptations.ax_query_budget_ms.windows.sensitive
+    );
+    assert_eq!(
+        freefall_client_core::session::DIALOG_HINT_TTL,
+        Duration::from_millis(
+            (params.platform_adaptations.dialog_hint_ttl_s.windows_dialog_ttl_s * 1000.0).round() as u64
+        )
+    );
+    assert!(
+        (params.platform_adaptations.dialog_hint_ttl_s.windows_dialog_ttl_s
+            - params.platform_adaptations.dialog_hint_ttl_s.macos_focus_hint_s)
+            .abs()
+            < 1e-9
     );
     let mut ks = KillSwitch::new();
     assert!(!ks.on_escape(0.0));
@@ -1225,4 +1306,442 @@ fn pending_tracker_enforces_bidirectional_discipline() {
     assert!(tracker.stale_pending[0].contains("now_fixed"));
     assert_eq!(tracker.unlisted_divergences.len(), 1);
     assert!(tracker.unlisted_divergences[0].contains("unlisted_bug"));
+}
+
+#[test]
+fn rust_client_enforces_strict_receipt_vs_nack_mutual_exclusion() {
+    let (client_end, mut peer) = mem_pair();
+    let (backends, _handles) = fakes::backends();
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Drive;
+    let mut client = Client::new(cfg, client_end, backends);
+    send_brain_event(
+        &mut peer,
+        ev::SESSION_CREATED,
+        json!({ "session": "s_contract", "brain": "freefall/0.2" }),
+    );
+    client.start(Duration::from_secs(1)).unwrap();
+    let _ = drain_text_envelopes(&mut peer);
+
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({
+            "cmds": [
+                { "cmd_id": "c_done", "line": "wait 0", "mode": "drive" },
+                { "cmd_id": "c_nack", "line": "wait 5000", "mode": "drive" }
+            ]
+        }),
+    );
+    client.pump(Duration::from_millis(50)).unwrap();
+    let decision = client
+        .on_user_event(UserEvent {
+            kind: UserEventKind::MouseDown,
+            tag: 0,
+            t: 5.0,
+        })
+        .unwrap();
+    assert_eq!(decision, Decision::Interrupt);
+
+    let (receipts, nacks) = drain_receipts_and_nacks(&mut peer);
+    let done_receipts = receipts.iter().filter(|(id, _)| id == "c_done").count();
+    let done_nacks = nacks.iter().filter(|id| id.as_str() == "c_done").count();
+    let nack_receipts = receipts.iter().filter(|(id, _)| id == "c_nack").count();
+    let nack_entries = nacks.iter().filter(|id| id.as_str() == "c_nack").count();
+
+    assert_eq!(done_receipts, 1, "completed c_done must emit exactly 1 receipt");
+    assert_eq!(done_nacks, 0, "completed c_done must emit 0 NACKs");
+    assert_eq!(nack_receipts, 0, "NACK-only c_nack must emit 0 receipts");
+    assert_eq!(nack_entries, 1, "interrupted c_nack must emit exactly 1 NACK");
+
+    let receipt_ids: BTreeSet<&str> = receipts.iter().map(|(id, _)| id.as_str()).collect();
+    let nack_ids: BTreeSet<&str> = nacks.iter().map(String::as_str).collect();
+    assert!(
+        receipt_ids.is_disjoint(&nack_ids),
+        "receipt and NACK cmd_id sets must be strictly disjoint: receipts={receipt_ids:?}, nacks={nack_ids:?}"
+    );
+}
+
+#[test]
+fn rust_client_live_sync_state_produces_all_client_state_contract_cases() {
+    struct ContractStateProbe {
+        binding: TargetBinding,
+        bundle: Option<String>,
+    }
+
+    impl ProcessProbe for ContractStateProbe {
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            (pid == self.binding.pid).then_some(self.binding.start_time)
+        }
+        fn frontmost(&self) -> Option<Option<TargetBinding>> {
+            Some(Some(self.binding))
+        }
+        fn pointer(&self) -> Option<Point> {
+            None
+        }
+        fn frontmost_bundle(&self, binding: TargetBinding) -> Option<String> {
+            if binding == self.binding {
+                self.bundle.clone()
+            } else {
+                None
+            }
+        }
+    }
+
+    struct ContractStateAx {
+        focus: Option<AxTargetSnapshot>,
+    }
+
+    impl Accessibility for ContractStateAx {
+        fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<AxNode>, String> {
+            Ok(Vec::new())
+        }
+        fn act(&mut self, _t: TargetBinding, _e: &AxElement, _a: &AxAction) -> Result<&'static str, String> {
+            Ok("ax-press")
+        }
+        fn review_focused(&mut self, _target: Option<TargetBinding>) -> AxReadOutcome {
+            match &self.focus {
+                Some(snap) => AxReadOutcome::Resolved(snap.clone()),
+                None => AxReadOutcome::Empty,
+            }
+        }
+    }
+
+    let state_file: ClientStateFile = load_contract_json("client_state_cases.json");
+    assert_eq!(state_file.schema, 1);
+    assert_eq!(state_file.cases.len(), 6);
+
+    for (idx, sc) in state_file.cases.iter().enumerate() {
+        let binding = TargetBinding {
+            pid: 100 + idx as u32,
+            start_time: 1000 + idx as u64,
+        };
+        let focus_snap = sc.client_state.ax_focus.as_ref().map(|f| {
+            // Exercise Windows UIA ControlType -> wire role normalization on Windows cases.
+            let raw_role = if sc.platform == "windows" {
+                match f.role.as_str() {
+                    "document" => "Document",
+                    "field" => "Edit",
+                    other => other,
+                }
+            } else {
+                f.role.as_str()
+            };
+            AxTargetSnapshot {
+                role: raw_role.into(),
+                title: f.title.clone(),
+                dialog: f.context.clone().unwrap_or_default(),
+                ..Default::default()
+            }
+        });
+
+        let (mut backends, _handles) = fakes::backends();
+        backends.probe = Box::new(ContractStateProbe {
+            binding,
+            bundle: sc.client_state.frontmost_bundle.clone(),
+        });
+        backends.ax = Box::new(ContractStateAx { focus: focus_snap });
+
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Drive;
+        let (client_end, mut peer) = mem_pair();
+        let mut client = Client::new(cfg, client_end, backends);
+        send_brain_event(
+            &mut peer,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_contract", "brain": "freefall/0.2" }),
+        );
+        client.start(Duration::from_secs(1)).unwrap();
+        let _ = drain_text_envelopes(&mut peer);
+
+        let cmd_id = format!("c_state_{idx}");
+        send_brain_event(
+            &mut peer,
+            ev::COMMANDS,
+            json!({ "cmds": [{ "cmd_id": cmd_id, "line": "wait 0", "mode": "drive" }] }),
+        );
+        client.pump(Duration::from_millis(200)).unwrap();
+
+        let state_envs: Vec<Envelope> = drain_text_envelopes(&mut peer)
+            .into_iter()
+            .filter(|e| e.kind == ev::CLIENT_STATE)
+            .collect();
+        assert_eq!(
+            state_envs.len(),
+            1,
+            "{}: expected exactly 1 outgoing client.state envelope after command",
+            sc.id
+        );
+        let data = &state_envs[0].data;
+
+        assert_eq!(data["held"], json!(sc.client_state.held), "{}: held mismatch", sc.id);
+        assert_eq!(
+            data["frontmost_app"],
+            Value::Null,
+            "{}: Rust single-screen client must never leak frontmost_app",
+            sc.id
+        );
+        assert_eq!(
+            data["frontmost_bundle"],
+            json!(sc.client_state.frontmost_bundle),
+            "{}: frontmost_bundle mismatch",
+            sc.id
+        );
+        assert!(data.get("pointer").is_none(), "{}: unexpected pointer", sc.id);
+        assert!(data.get("frames_held").is_none(), "{}: unexpected frames_held", sc.id);
+
+        if let Some(exp_focus) = &sc.client_state.ax_focus {
+            let got_focus = data
+                .get("ax_focus")
+                .unwrap_or_else(|| panic!("{}: missing ax_focus in wire client.state", sc.id));
+            let exp_role = if sc.platform == "windows" {
+                exp_focus.role.clone()
+            } else {
+                exp_focus.role.to_ascii_lowercase()
+            };
+            assert_eq!(got_focus["role"], json!(exp_role), "{}: ax_focus.role mismatch", sc.id);
+            assert_eq!(
+                got_focus["title"],
+                json!(exp_focus.title),
+                "{}: ax_focus.title mismatch",
+                sc.id
+            );
+            assert_eq!(
+                got_focus.get("context").and_then(Value::as_str),
+                exp_focus.context.as_deref(),
+                "{}: ax_focus.context mismatch",
+                sc.id
+            );
+            assert_eq!(
+                got_focus["after_cmd"],
+                json!(cmd_id),
+                "{}: ax_focus.after_cmd mismatch",
+                sc.id
+            );
+        } else {
+            assert!(data.get("ax_focus").is_none(), "{}: unexpected ax_focus", sc.id);
+        }
+
+        // Strict brain-side wire schema validation (`#[serde(deny_unknown_fields)]`).
+        let brain_state: brain::ClientState = serde_json::from_value(data.clone())
+            .unwrap_or_else(|e| panic!("{}: wire client.state failed brain::ClientState decode: {e}", sc.id));
+        assert_eq!(brain_state.frontmost_bundle, sc.client_state.frontmost_bundle);
+        assert_eq!(brain_state.frontmost_app, None);
+
+        // Deduplication: immediate sync_state() with unchanged state must not re-emit.
+        client.sync_state().unwrap();
+        let dup_states: Vec<Envelope> = drain_text_envelopes(&mut peer)
+            .into_iter()
+            .filter(|e| e.kind == ev::CLIENT_STATE)
+            .collect();
+        assert!(
+            dup_states.is_empty(),
+            "{}: duplicate unchanged client.state must be suppressed",
+            sc.id
+        );
+    }
+}
+
+#[test]
+fn windows_open_app_emits_canonical_workspace_receipt_and_run_interrupt_uses_canonical_code() {
+    // RunInterrupt::check() must return canonical `mode_unavailable` (zero legacy `input: stopped`).
+    let run = freefall_client_core::final_gate::RunInterrupt::default();
+    assert!(run.check().is_ok());
+    run.stop();
+    let err = run.check().unwrap_err();
+    assert!(
+        err.starts_with("mode_unavailable"),
+        "RunInterrupt::check() must emit canonical mode_unavailable, got {err:?}"
+    );
+
+    // Windows owner-authorized Drive `open "Notepad"` must emit canonical `via: "workspace"`
+    // (never legacy `windows-app`) and retain `open_cmd_id` for `ax.query`.
+    let spec: Value =
+        serde_json::from_str(&std::fs::read_to_string(repo_root().join("protocol/freefall-protocol.v1.json")).unwrap())
+            .unwrap();
+    let allowed_vias: std::collections::BTreeSet<&str> = spec["x-observed-via"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    struct OpenAppInput;
+    impl freefall_client_core::backend::Input for OpenAppInput {
+        fn name(&self) -> &'static str {
+            "win32"
+        }
+        fn supports_open_app(&self) -> bool {
+            true
+        }
+        fn open_app(&mut self, name: &str) -> Result<(), String> {
+            if name == "Notepad" {
+                Ok(())
+            } else {
+                Err("open_not_found".into())
+            }
+        }
+        fn open_state(&self) -> &'static str {
+            "foreground"
+        }
+        fn post(
+            &mut self,
+            _events: &[PlannedEvent],
+            _mode: Mode,
+            _target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            Ok("hid-events")
+        }
+        fn held(&self) -> Vec<String> {
+            vec![]
+        }
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+    }
+
+    let (client_tx2, mut peer2) = mem_pair();
+    let (mut backends2, _) = fakes::backends();
+    backends2.input = Box::new(OpenAppInput);
+    let token = "0123456789abcdef0123456789abcdef";
+    let mut cfg2 = ClientConfig::new("stardive-windows/0.1");
+    cfg2.mode = Mode::Drive;
+    cfg2.platform = Some("windows".into());
+    cfg2.owner_token = Some(token.into());
+    let mut client2 = Client::new(cfg2, client_tx2, backends2);
+
+    let peer_handle = std::thread::spawn(move || {
+        // Read session.create from peer2 to get owner_nonce and reply with valid owner_proof.
+        let mut nonce = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while nonce.is_none() && Instant::now() < deadline {
+            for env in drain_text_envelopes(&mut peer2) {
+                if env.kind == ev::SESSION_CREATE {
+                    nonce = env.data["owner_nonce"].as_str().map(String::from);
+                }
+            }
+            if nonce.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let nonce = nonce.expect("expected session.create with owner_nonce");
+        let proof = freefall_client_core::owner::proof(token, freefall_client_core::owner::Role::Brain, &nonce);
+        send_brain_event(
+            &mut peer2,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_open", "brain": "freefall/0.2", "owner_proof": proof }),
+        );
+        peer2
+    });
+    client2.start(Duration::from_secs(2)).unwrap();
+    let mut peer2 = peer_handle.join().unwrap();
+    let _ = drain_text_envelopes(&mut peer2);
+
+    send_brain_event(
+        &mut peer2,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_open_1", "line": "open \"Notepad\"", "mode": "drive" }] }),
+    );
+    client2.pump(Duration::from_millis(200)).unwrap();
+
+    let mut receipts = Vec::new();
+    for env in drain_text_envelopes(&mut peer2) {
+        if env.kind == ev::COMMAND_RESULTS {
+            if let Some(arr) = env.data["results"].as_array() {
+                receipts.extend(arr.iter().cloned());
+            }
+        }
+    }
+    assert_eq!(receipts.len(), 1, "expected 1 open receipt, got {receipts:?}");
+    let r = &receipts[0];
+    assert_eq!(r["cmd_id"], "c_open_1");
+    assert_eq!(r["ok"], true);
+    let via = r["observed"]["via"].as_str().expect("observed.via must be string");
+    assert_eq!(via, "workspace", "Windows open_app must emit canonical via=workspace");
+    assert!(allowed_vias.contains(via), "via={via:?} must be in x-observed-via");
+    assert_eq!(r["observed"]["open"], "app");
+    assert_eq!(r["observed"]["opened_app"], "Notepad");
+
+    // Follow-up ax.query(open_cmd_id) must still match last_open_id after workspace migration.
+    send_brain_event(
+        &mut peer2,
+        ev::AX_QUERY,
+        json!({ "query_id": "ax_open_1", "open_cmd_id": "c_open_1" }),
+    );
+    client2.pump(Duration::from_millis(200)).unwrap();
+    let ax_res = drain_text_envelopes(&mut peer2)
+        .into_iter()
+        .find(|e| e.kind == ev::AX_RESULT)
+        .expect("expected ax.result for open_cmd_id");
+    assert_eq!(ax_res.data["query_id"], "ax_open_1");
+    assert_eq!(ax_res.data["open_state"], "foreground");
+}
+
+#[test]
+fn error_feedback_and_command_result_schema_cases_match_rust_protocol() {
+    use freefall_protocol::{BrainEvent, brain::ClientEvent};
+
+    // 1. Validate all shared error_feedback_cases.json fixtures decode via BrainEvent::parse.
+    let fb: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_root().join("protocol/client-contract/error_feedback_cases.json")).unwrap(),
+    )
+    .unwrap();
+    let allowed_cats: std::collections::BTreeSet<&str> = fb["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let cases = fb["cases"].as_array().unwrap();
+    assert!(cases.len() >= 12);
+    for c in cases {
+        let cid = c["id"].as_str().unwrap();
+        let envelope = json!({ "type": "error", "data": c["event"] }).to_string();
+        let parsed = BrainEvent::parse(&envelope).unwrap_or_else(|e| panic!("{cid}: BrainEvent::parse failed: {e}"));
+        let BrainEvent::Error(ev) = parsed else {
+            panic!("{cid}: expected BrainEvent::Error, got {parsed:?}");
+        };
+        assert_eq!(ev.code, c["event"]["code"].as_str().unwrap(), "{cid}");
+        assert_eq!(ev.message, c["event"]["message"].as_str().unwrap(), "{cid}");
+        assert_eq!(
+            ev.terminal,
+            c["event"].get("terminal").and_then(Value::as_bool),
+            "{cid}"
+        );
+        if let Some(cat) = ev.category.as_deref() {
+            assert!(allowed_cats.contains(cat), "{cid}: invalid category {cat:?}");
+        }
+        match c["event"].get("task_id") {
+            Some(Value::Number(n)) => assert_eq!(
+                ev.task_id,
+                Some(freefall_protocol::brain::TaskId::Int(n.as_i64().unwrap())),
+                "{cid}"
+            ),
+            Some(Value::String(s)) => assert_eq!(
+                ev.task_id,
+                Some(freefall_protocol::brain::TaskId::Str(s.clone())),
+                "{cid}"
+            ),
+            None | Some(Value::Null) => assert_eq!(ev.task_id, None, "{cid}"),
+            other => panic!("{cid}: unexpected task_id {other:?}"),
+        }
+    }
+
+    // 2. Validate all command_result_schema_cases in error_codes.json through Rust ClientEvent::decode.
+    let err_codes: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_root().join("protocol/client-contract/error_codes.json")).unwrap(),
+    )
+    .unwrap();
+    let schema_cases = err_codes["command_result_schema_cases"].as_array().unwrap();
+    assert!(schema_cases.len() >= 10);
+    for sc in schema_cases {
+        let scid = sc["id"].as_str().unwrap();
+        let expect_valid = sc["expect_valid"].as_bool().unwrap();
+        let decoded = ClientEvent::decode("computer.command.results", json!({ "results": [sc["result"]] }));
+        assert_eq!(
+            decoded.is_ok(),
+            expect_valid,
+            "{scid}: Rust ClientEvent::decode mismatch: {decoded:?}"
+        );
+    }
 }

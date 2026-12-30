@@ -68,7 +68,7 @@
     },
     "dialog_hint_ttl_s": {
       "macos_focus_hint_s": 0.75,
-      "windows_dialog_ttl_s": 5.0
+      "windows_dialog_ttl_s": 0.75
     }
   }
 }
