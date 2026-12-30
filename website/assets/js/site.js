@@ -76,13 +76,21 @@
     showToast(successMsg || t("dlCopied"));
   }
 
+  function resolveMetaKeys(pageType) {
+    if (pageType === "download") return ["metaDlTitle", "metaDlDesc"];
+    if (pageType === "product") return ["metaProductTitle", "metaProductDesc"];
+    if (pageType === "opensource") return ["metaOsTitle", "metaOsDesc"];
+    return ["metaHomeTitle", "metaHomeDesc"];
+  }
+
   function applyCommonTranslations() {
     document.documentElement.lang = currentLang === "zh" ? "zh-CN" : "en";
     const pageType = document.body.dataset.page || "home";
-    document.title = pageType === "download" ? t("metaDlTitle") : t("metaHomeTitle");
+    const [titleKey, descKey] = resolveMetaKeys(pageType);
+    document.title = t(titleKey);
     const descEl = document.querySelector('meta[name="description"]');
     if (descEl) {
-      descEl.setAttribute("content", pageType === "download" ? t("metaDlDesc") : t("metaHomeDesc"));
+      descEl.setAttribute("content", t(descKey));
     }
 
     document.querySelectorAll("[data-i18n]").forEach((el) => {
@@ -158,14 +166,16 @@
     });
   }
 
-  function fetchGithubStars() {
-    const els = document.querySelectorAll("[data-gh-stars]");
-    if (!els.length) return;
-    const cacheKey = "stardive_gh_stars";
+  function fetchGithubStats() {
+    const starEls = document.querySelectorAll("[data-gh-stars]");
+    const forkEls = document.querySelectorAll("[data-gh-forks]");
+    if (!starEls.length && !forkEls.length) return;
+    const cacheKey = "stardive_gh_repo_stats";
     try {
       const cached = JSON.parse(sessionStorage.getItem(cacheKey) || "null");
-      if (cached && Date.now() - cached.ts < 600000 && cached.count) {
-        els.forEach((el) => (el.textContent = formatStars(cached.count)));
+      if (cached && Date.now() - cached.ts < 600000 && cached.stars) {
+        starEls.forEach((el) => (el.textContent = formatCount(cached.stars)));
+        if (cached.forks) forkEls.forEach((el) => (el.textContent = formatCount(cached.forks)));
         return;
       }
     } catch (_) {}
@@ -174,17 +184,19 @@
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data && typeof data.stargazers_count === "number") {
-          const formatted = formatStars(data.stargazers_count);
-          els.forEach((el) => (el.textContent = formatted));
+          const stars = data.stargazers_count;
+          const forks = typeof data.forks_count === "number" ? data.forks_count : 0;
+          starEls.forEach((el) => (el.textContent = formatCount(stars)));
+          if (forks) forkEls.forEach((el) => (el.textContent = formatCount(forks)));
           try {
-            sessionStorage.setItem(cacheKey, JSON.stringify({ count: data.stargazers_count, ts: Date.now() }));
+            sessionStorage.setItem(cacheKey, JSON.stringify({ stars, forks, ts: Date.now() }));
           } catch (_) {}
         }
       })
       .catch(() => {});
   }
 
-  function formatStars(n) {
+  function formatCount(n) {
     return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
   }
 
@@ -224,6 +236,6 @@
     initHeaderInteractions();
     applyCommonTranslations();
     initReveal();
-    fetchGithubStars();
+    fetchGithubStats();
   });
 })();
