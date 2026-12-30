@@ -5,7 +5,7 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
-function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,endpointIntegrityHMAC,...options},op) {
+function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,endpointIntegrityHMAC,pointer,...options},op) {
   if(op==="task")options.confirmTimeout=confirmTimeout;
   if(op==="live")options.read=!official&&read===true;
   if(externalControl===true)options.externalControl=true;
@@ -176,7 +176,7 @@ let official=true;
 const voiceSectionTitle=()=>official?"账号与语音":"模型与语音";
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
+  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:false,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
 let endpointTamperNotice=false;
 let endpointSealError="";
 let endpointSealChain=Promise.resolve();
@@ -265,6 +265,7 @@ function prefs(raw) {
     p.target="pointer";
     p.label=defaults.label;
   }
+  p.pointer=false;
   p.read=p.read===true;
   p.externalControl=saved.externalControl===true;
   p.dailyUpdates=p.dailyUpdates===true;
@@ -1096,9 +1097,10 @@ function settings(){
      || (legacyPrefs.speech && legacyPrefs.speech!==p.speech)
      || ("scope" in legacyPrefs && legacyPrefs.scope!==p.scope)
      || (official && (legacyPrefs.read || legacyPrefs.overlayVisible || legacyPrefs.speechLanguage))
+     || Boolean(legacyPrefs.pointer)
      || "gatewaySpeak" in legacyPrefs){
     delete legacyPrefs.gatewaySpeak;
-    save({...legacyPrefs,scope:p.scope,target:p.target,label:p.label,provider:p.provider,speech:p.speech,read:p.read,overlayVisible:p.overlayVisible,speechLanguage:p.speechLanguage});
+    save({...legacyPrefs,scope:p.scope,target:p.target,label:p.label,provider:p.provider,speech:p.speech,read:p.read,overlayVisible:p.overlayVisible,speechLanguage:p.speechLanguage,pointer:p.pointer});
   }
   const symbols={
     mic:"M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8",
@@ -1734,7 +1736,7 @@ function settings(){
       $("launchNote").textContent=String(e||"无法更改登录启动设置。");
     }
   };
-  for (const id of ["pace","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
+  for (const id of ["pace","read","tolerance","speaker","micDevice","speechLanguage"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=async()=>{
       voiceCtrl.stop();

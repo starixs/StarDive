@@ -788,6 +788,12 @@ fn seed_direct_for(provider: &str, qwen_realtime: bool) -> bool {
     provider != "raixis" || qwen_realtime
 }
 
+/// Windows retires the mouse pointer VFX overlay to match macOS (which has no pointer VFX).
+/// Legacy `"pointer": true` request payloads from upgraded profiles are always ignored.
+fn pointer_visual_for_request(_req: &Value) -> bool {
+    false
+}
+
 fn prepare_reused_client<T: freefall_client_core::transport::Transport>(
     client: &mut Client<T>,
     mode: Mode,
@@ -3561,7 +3567,7 @@ fn ensure_connected_session_coded<'a>(
     let mode = Mode::parse(mode_str).ok_or_else(|| ("task", "请检查操作模式。".to_string()))?;
     let confirm_risky = confirmation::enabled(req);
     let tolerance_str = req["tolerance"].as_str().unwrap_or("standard").to_string();
-    let pointer_visual = req["pointer"].as_bool().unwrap_or(true);
+    let pointer_visual = pointer_visual_for_request(req);
 
     let scope = resolve_scope(req).map_err(|e| ("needs_target", e))?;
     run.check().map_err(|e| ("stopped", e))?;
@@ -8885,6 +8891,50 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
     }
 
     #[test]
+    fn pointer_visual_is_retired_even_for_legacy_true_requests() {
+        assert!(!pointer_visual_for_request(&json!({})));
+        assert!(!pointer_visual_for_request(&json!({"pointer": false})));
+        assert!(!pointer_visual_for_request(&json!({"pointer": true})));
+        assert!(!pointer_visual_for_request(&json!({
+            "mode": "drive",
+            "scope": "screen",
+            "target": "pointer",
+            "pointer": true,
+        })));
+
+        let legacy_key = build_session_key(
+            4242,
+            "ws://127.0.0.1:8765/v1/session",
+            Mode::Drive,
+            "screen:65537,0,0,1920,1080",
+            true,
+            "standard",
+            pointer_visual_for_request(&json!({"pointer": true})),
+            true,
+            false,
+            false,
+        );
+        let default_key = build_session_key(
+            4242,
+            "ws://127.0.0.1:8765/v1/session",
+            Mode::Drive,
+            "screen:65537,0,0,1920,1080",
+            true,
+            "standard",
+            pointer_visual_for_request(&json!({})),
+            true,
+            false,
+            false,
+        );
+        assert!(!legacy_key.pointer_visual);
+        assert_eq!(legacy_key, default_key);
+
+        let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
+        cfg.pointer_visual = pointer_visual_for_request(&json!({"pointer": true}));
+        assert!(!cfg.pointer_visual);
+    }
+
+    #[test]
     fn session_key_reuses_persistent_ws_across_text_and_live_runs_cleanly() {
         use freefall_client_core::fakes;
         use freefall_client_core::session::VoiceOutput;
@@ -8897,7 +8947,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             "screen:65537,0,0,1920,1080",
             true,
             "standard",
-            true,
+            false,
             true,
             false,
             false,
@@ -8909,7 +8959,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             "screen:65537,0,0,1920,1080",
             true,
             "standard",
-            true,
+            false,
             true,
             false,
             false,

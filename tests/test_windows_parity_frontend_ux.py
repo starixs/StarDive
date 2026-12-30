@@ -1277,3 +1277,150 @@ def test_readme_canonical_naming_default_drive_mode_and_no_snowflake_freeze():
     # Stale snowflake freeze copy retired in favor of Pause listening / 暂停聆听.
     assert "冻结监听" not in zh
     assert "snowflake" not in en.lower()
+
+
+def test_windows_retires_pointer_vfx_while_preserving_screen_under_pointer_and_annotations(tmp_path: Path):
+    """Windows retires mouse pointer VFX to match macOS while keeping target='pointer' and drawingOn annotations."""
+    index_html = _read(UI_DIR / "index.html")
+    app_js = _read(UI_DIR / "app.js")
+    i18n_js = _read(UI_DIR / "i18n.js")
+    session_host_rs = _read(TAURI_SRC / "session_host.rs")
+
+    # 1) Settings HTML and i18n remove the Windows-only desktop pointer VFX setting
+    #    while keeping single-screen "Screen under pointer" and Screen Annotations intact.
+    assert 'id="pointer"' not in index_html
+    assert "桌面指示器" not in index_html
+    assert "操作时显示落点光标" not in index_html
+    assert 'id="drawingOn"' in index_html
+
+    assert '"桌面指示器"' not in i18n_js
+    assert '"操作时显示落点光标"' not in i18n_js
+    assert '"开始共享时鼠标所在屏幕": "Screen under pointer"' in i18n_js
+    assert '"在所选屏幕内后台操作，鼠标留给你。"' in i18n_js
+
+    # 2) app.js defaults pointer to false, drops #pointer binding, and preserves target="pointer".
+    assert "pointer:true" not in app_js
+    assert "pointer:false" in app_js
+    assert '$("pointer")' not in app_js
+    assert '"read","pointer"' not in app_js
+    assert '"pointer","tolerance"' not in app_js
+    assert 'target:"pointer"' in app_js
+
+    # 3) Rust session_host enforces pointer_visual = false even for legacy req["pointer"] = true payloads,
+    #    while keeping target="pointer" screen selection and drawingOn annotations intact.
+    assert 'req["pointer"]' not in session_host_rs
+    assert "fn pointer_visual_for_request(_req: &Value) -> bool {\n    false\n}" in session_host_rs
+    ensure_block = session_host_rs.split("fn ensure_connected_session_coded<'a>(", 1)[1].split(
+        "fn verify_disclosure(", 1
+    )[0]
+    assert "let pointer_visual = pointer_visual_for_request(req);" in ensure_block
+    assert "cfg.pointer_visual = pointer_visual;" in ensure_block
+    assert 'let target = req["target"].as_str().unwrap_or("pointer");' in session_host_rs
+    assert 'let drawing_on = req["drawingOn"].as_bool().unwrap_or(true);' in ensure_block
+
+    # 4) Execute real JS behavioral assertions against app.js (JSC + Node compatible).
+    js_probe = f"""
+const src = {json.dumps(app_js)};
+const storageMap = new Map();
+const listeners = new Map();
+const els = {{}};
+const mkEl = (id) => ({{
+  id, hidden: false, disabled: false, value: "", textContent: "", innerHTML: "", title: "",
+  dataset: {{}}, style: {{ setProperty(){{}} }},
+  classList: {{ toggle(){{}}, add(){{}}, remove(){{}}, contains(){{ return false; }} }},
+  setAttribute(){{}}, addEventListener(){{}}, focus(){{}}, blur(){{}},
+  setCustomValidity(){{}}, reportValidity(){{}},
+  closest(){{ return els.pill || (els.pill = mkEl("pill")); }},
+  querySelector(){{ return els[id + "_child"] || (els[id + "_child"] = mkEl(id + "_child")); }},
+  querySelectorAll(){{ return []; }},
+  replaceChildren(){{}},
+  getClientRects(){{ return []; }},
+  firstElementChild: {{ textContent: "", append(){{}} }},
+  lastElementChild: {{ textContent: "" }},
+}});
+for (const id of ["caption","prompt","editor","destination","keyboard","mic","more","stop","voiceSignal","surfaceSlot","pill"]) {{
+  els[id] = mkEl(id);
+}}
+const assertEq = (a, b, msg) => {{
+  if (JSON.stringify(a) !== JSON.stringify(b)) {{
+    throw new Error((msg || "assertEq") + ": " + JSON.stringify(a) + " !== " + JSON.stringify(b));
+  }}
+}};
+const localStorage = {{
+  getItem: (k) => storageMap.has(k) ? storageMap.get(k) : null,
+  setItem: (k, v) => storageMap.set(k, String(v)),
+  removeItem: (k) => storageMap.delete(k),
+}};
+const addEventListener = (name, fn) => {{
+  if (!listeners.has(name)) listeners.set(name, []);
+  listeners.get(name).push(fn);
+}};
+const __TAURI__ = {{
+  core: {{
+    invoke: (name) => {{
+      if (name === "official_build") return Promise.resolve(true);
+      return Promise.resolve();
+    }},
+  }},
+  event: {{
+    listen: () => Promise.resolve(() => {{}}),
+  }},
+}};
+const document = {{
+  hidden: false,
+  body: mkEl("body"),
+  getElementById: (id) => (id === "settings" ? null : (els[id] || (els[id] = mkEl(id)))),
+  querySelector: () => null,
+  createElement: (tag) => mkEl(tag),
+}};
+const window = {{
+  __TAURI__, localStorage, addEventListener, document,
+  speechSynthesis: {{ getVoices: () => [], cancel(){{}} }},
+  performance: {{ now: () => 0 }},
+  navigator: {{ mediaDevices: {{}} }},
+  requestAnimationFrame: () => 0,
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  setInterval: () => 1,
+  clearInterval: () => {{}},
+  createIslandView: () => ({{
+    render(){{}}, status(){{}}, wake(){{}}, hideMenu(){{}}, volume(){{}}, markDone(){{}}, completed(){{}}, expand(){{}}, dismiss(){{}},
+  }}),
+}};
+for (const [k, v] of Object.entries(window)) {{
+  Object.defineProperty(globalThis, k, {{ value: v, configurable: true, writable: true }});
+}}
+Object.defineProperty(globalThis, "window", {{ value: window, configurable: true, writable: true }});
+const api = new Function(src + "\\nreturn {{ defaults, prefs, sessionOptions }};")();
+
+assertEq(api.defaults.pointer, false, "defaults.pointer must be false");
+assertEq(api.defaults.target, "pointer", "defaults.target must stay pointer (screen under pointer)");
+assertEq(api.defaults.drawingOn, true, "defaults.drawingOn must stay true");
+
+const legacyRaw = JSON.stringify({{
+  mode: "drive",
+  scope: "screen",
+  target: "pointer",
+  pointer: true,
+  drawingOn: true,
+}});
+const migrated = api.prefs(legacyRaw);
+assertEq(migrated.pointer, false, "prefs() must force legacy pointer:true to false");
+assertEq(migrated.target, "pointer", "prefs() must preserve target='pointer'");
+assertEq(migrated.drawingOn, true, "prefs() must preserve drawingOn");
+
+for (const op of ["task", "live", "voice"]) {{
+  const fromRaw = api.sessionOptions({{ mode: "drive", scope: "screen", target: "pointer", pointer: true, drawingOn: true }}, op);
+  assertEq("pointer" in fromRaw, false, "sessionOptions(" + op + ") must omit legacy pointer field");
+  assertEq(fromRaw.target, "pointer", "sessionOptions(" + op + ") must preserve target='pointer'");
+  assertEq(fromRaw.drawingOn, true, "sessionOptions(" + op + ") must preserve drawingOn");
+
+  const fromPrefs = api.sessionOptions(migrated, op);
+  assertEq("pointer" in fromPrefs, false, "sessionOptions(prefs, " + op + ") must omit pointer field");
+  assertEq(fromPrefs.target, "pointer", "sessionOptions(prefs, " + op + ") must preserve target='pointer'");
+}}
+
+if (typeof print === "function") print("JS_OK");
+else console.log("JS_OK");
+"""
+    _run_js_probe(tmp_path, "retire_pointer_vfx_probe.js", js_probe)
