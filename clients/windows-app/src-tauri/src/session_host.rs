@@ -2889,6 +2889,7 @@ fn ensure_connected_session<'a>(
     let mut fp = BrainFingerprint::new(service.spec.clone(), official);
     fp.base_url = service.base_url.clone();
     fp.extra_args = vec!["--stt".into(), "off".into()];
+    populate_external_control_arg(&mut fp, req);
     // Populate mic env on both `live` and single-shot `voice` turns so per-mic calibration
     // and per-mic DPAPI speaker verification work in OSS/single-shot mode too, while typed
     // turns (`op == "task"`) omit them and `BrainFingerprint::can_serve()` reuses the Brain.
@@ -3090,6 +3091,12 @@ fn normalized_task_token_limit(raw: Option<&Value>) -> Option<u64> {
     }
     let parsed = value.as_u64()?;
     ALLOWED_TASK_TOKEN_LIMITS.contains(&parsed).then_some(parsed)
+}
+
+fn populate_external_control_arg(fp: &mut BrainFingerprint, req: &Value) {
+    if req["externalControl"].as_bool().unwrap_or(false) {
+        fp.extra_args.push("--external-control".into());
+    }
 }
 
 fn populate_task_token_limit_env(fp: &mut BrainFingerprint, req: &Value) {
@@ -6590,6 +6597,27 @@ mod tests {
         );
         assert!(!fp_task_capped.can_serve(&fp_task_explicit_zero));
         assert!(!fp_live_default.can_serve(&fp_task_explicit_zero));
+    }
+
+    #[test]
+    fn external_control_defaults_off_and_restarts_brain_when_toggled() {
+        let mut fp_default = BrainFingerprint::new(RAIXIS_SEED, true);
+        fp_default.extra_args = vec!["--stt".into(), "off".into()];
+        populate_external_control_arg(&mut fp_default, &json!({}));
+        assert!(!fp_default.extra_args.iter().any(|a| a == "--external-control"));
+
+        let mut fp_non_bool = BrainFingerprint::new(RAIXIS_SEED, true);
+        fp_non_bool.extra_args = vec!["--stt".into(), "off".into()];
+        populate_external_control_arg(&mut fp_non_bool, &json!({"externalControl": "true"}));
+        assert!(!fp_non_bool.extra_args.iter().any(|a| a == "--external-control"));
+        assert!(fp_default.can_serve(&fp_non_bool));
+
+        let mut fp_enabled = BrainFingerprint::new(RAIXIS_SEED, true);
+        fp_enabled.extra_args = vec!["--stt".into(), "off".into()];
+        populate_external_control_arg(&mut fp_enabled, &json!({"externalControl": true}));
+        assert!(fp_enabled.extra_args.iter().any(|a| a == "--external-control"));
+        assert!(!fp_default.can_serve(&fp_enabled));
+        assert!(!fp_enabled.can_serve(&fp_default));
     }
 
     #[test]

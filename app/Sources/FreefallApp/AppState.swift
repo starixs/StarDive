@@ -334,6 +334,13 @@ final class AppState: ObservableObject {
     var pickingFirstModel = false
     /// Ask before spending money or deleting in local Mac user tasks.
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
+    /// Opt-in local MCP / CLI external control channel for the app-managed brain (off by default).
+    @Published var externalControlEnabled: Bool {
+        didSet {
+            defaults.set(externalControlEnabled, forKey: "externalControlEnabled")
+            if oldValue != externalControlEnabled { brainSettingsChanged() }
+        }
+    }
     @Published var countdown: Int {
         didSet {
             let clamped = min(10, max(1, countdown))
@@ -1837,6 +1844,7 @@ final class AppState: ObservableObject {
         }
         storedProviderName = initialProvider
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
+        externalControlEnabled = d.bool(forKey: "externalControlEnabled")
         let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
         countdown = min(10, max(1, storedCountdown))
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
@@ -1953,8 +1961,10 @@ final class AppState: ObservableObject {
         let local = edition == .official ? false : voiceLocal
         let model = edition == .official ? "" : speechModel
         let language = edition == .official ? "" : voiceLanguage
-        let args = BrainLaunch.Voice(local: local, language: language, model: model).serveArguments
-        return (selfTestDemo || firstLook) ? args + ["--self-test"] : args
+        var args = BrainLaunch.Voice(local: local, language: language, model: model).serveArguments
+        if externalControlEnabled { args.append("--external-control") }
+        if selfTestDemo || firstLook { args.append("--self-test") }
+        return args
     }
 
     /// What the connected brain says about its speech-to-text

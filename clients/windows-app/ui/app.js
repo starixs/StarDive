@@ -5,9 +5,10 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
-function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,...options},op) {
+function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,...options},op) {
   if(op==="task")options.confirmTimeout=confirmTimeout;
   if(op==="live")options.read=!official&&read===true;
+  if(externalControl===true)options.externalControl=true;
   const limit=normalizeTaskTokenLimit(taskTokenLimit);
   if(limit>0){
     options.taskTokenLimit=limit;
@@ -175,7 +176,7 @@ let official=true;
 const voiceSectionTitle=()=>official?"账号与语音":"模型与语音";
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:true,confirmTimeout:3,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
+  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
 function storedPrefs(raw){
   try{
     const value=JSON.parse((raw===undefined?localStorage.getItem(prefKey()):raw)||"{}");
@@ -197,6 +198,7 @@ function prefs(raw) {
     p.label=defaults.label;
   }
   p.read=p.read===true;
+  p.externalControl=saved.externalControl===true;
   p.dailyUpdates=p.dailyUpdates===true;
   p.overlayVisible=p.overlayVisible===true;
   p.voiceShortcut=normalizeVoiceShortcut(p.voiceShortcut, DEFAULT_VOICE_SHORTCUT);
@@ -1353,6 +1355,7 @@ function settings(){
     }
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
     $("confirmRisky").checked=p.confirmRisky;
+    if($("externalControl"))$("externalControl").checked=!!p.externalControl;
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
     $("countdownMinus").disabled=p.confirmTimeout<=1;
     $("countdownPlus").disabled=p.confirmTimeout>=10;
@@ -1458,6 +1461,26 @@ function settings(){
   $("confirmRisky").onchange=()=>saveConfirmation({
     confirmRisky:$("confirmRisky").checked,confirmReviewed:true,reviewPending:false
   });
+  if($("externalControl")){
+    $("externalControl").onchange=()=>{
+      const prev=p.externalControl;
+      const next=$("externalControl").checked;
+      try{
+        const updated={...p,externalControl:next};
+        save(updated);
+        Object.assign(p,updated);
+        $("externalControl").setCustomValidity("");
+      }catch{
+        p.externalControl=prev;
+        $("externalControl").checked=prev;
+        $("externalControl").setCustomValidity("设置未保存，请检查本机存储后重试。");
+        $("externalControl").reportValidity();
+        return;
+      }
+      if(!next)Promise.resolve(panel("reset-brain")).catch(()=>{});
+      render();
+    };
+  }
   $("countdownMinus").onclick=()=>{if(p.confirmTimeout>1)saveConfirmation({confirmTimeout:p.confirmTimeout-1});};
   $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10)saveConfirmation({confirmTimeout:p.confirmTimeout+1});};
   $("dailyUpdates").onchange=()=>{
@@ -2996,9 +3019,10 @@ function settings(){
   addEventListener("storage",e=>{
     if(e.key===TASK_TOKEN_LIMIT_BUSY_KEY){busyStorageGeneration++;render();return;}
     if(e.key!==prefKey())return;
-    const {mode,taskTokenLimit,taskTokenLimitExplicit}=prefs();
+    const {mode,taskTokenLimit,taskTokenLimitExplicit,externalControl}=prefs();
     let changed=false;
     if(p.mode!==mode){p.mode=mode;changed=true;}
+    if(p.externalControl!==externalControl){p.externalControl=externalControl;changed=true;}
     if(p.taskTokenLimit!==taskTokenLimit||p.taskTokenLimitExplicit!==taskTokenLimitExplicit){
       p.taskTokenLimit=taskTokenLimit;
       p.taskTokenLimitExplicit=taskTokenLimitExplicit;

@@ -296,6 +296,8 @@ Give Claude Code, Cursor, or Codex a local **Skydive**-style computer-use hand v
 FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp
 ```
 
+To attach an external MCP client to the running macOS or Windows desktop app, first enable **Settings → Privacy & Safety → Safety → External tools (MCP) → Allow local external AI tools** (off by default for security; standalone `stardive serve` also accepts `--external-control`). Each external local process still asks for one-time dialogue approval in Agent Island on first access.
+
 Starts with `freefall_status` (no frame capture), then `freefall_observe` after consent; always inspect task status before retrying timeouts. Client configs and benchmarks: [MCP-CLIENTS.md](MCP-CLIENTS.md) · [first-click bench](scripts/bench_click.md) · [tool trajectory bench](scripts/bench_tools.md) · [regression guide](scripts/bench_regressions.md).
 
 </blockquote>

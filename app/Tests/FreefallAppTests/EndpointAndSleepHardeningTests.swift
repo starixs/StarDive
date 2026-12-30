@@ -105,4 +105,32 @@ struct EndpointAndSleepHardeningTests {
             Issue.record("Expected unreachable status when autoStartBrain is enabled with a remote brainURL")
         }
     }
+
+    @Test func externalControlDefaultsOffAndPassesServeFlagWhenEnabled() {
+        for edition in [AppEdition.official, AppEdition.openSource] {
+            let suite = "EndpointAndSleepHardeningTests.extControl.\(edition.rawValue).\(UUID().uuidString)"
+            let store = UserDefaults(suiteName: suite)!
+            defer { store.removePersistentDomain(forName: suite) }
+
+            let state = AppState(store: store, edition: edition, endpointIntegrityKey: { Self.testKey })
+            #expect(!state.externalControlEnabled)
+            #expect(!state.brainArguments.contains("--external-control"))
+
+            var brainStopped = false
+            state.brainIsRunning = { true }
+            state.stopOwnBrain = { brainStopped = true }
+            state.externalControlEnabled = true
+            #expect(state.brainArguments.contains("--external-control"))
+            #expect(store.bool(forKey: "externalControlEnabled"))
+            #expect(brainStopped)
+
+            let reloaded = AppState(store: store, edition: edition, endpointIntegrityKey: { Self.testKey })
+            #expect(reloaded.externalControlEnabled)
+            #expect(reloaded.brainArguments.contains("--external-control"))
+
+            reloaded.externalControlEnabled = false
+            #expect(!reloaded.brainArguments.contains("--external-control"))
+            #expect(!store.bool(forKey: "externalControlEnabled"))
+        }
+    }
 }

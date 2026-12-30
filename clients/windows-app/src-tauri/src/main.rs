@@ -1226,6 +1226,15 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
                 notify(&app, json!({"action":"clear"}));
             }
         }
+        "reset-brain" => {
+            app.state::<session_host::SessionHost>().disconnect();
+            let app_bg = app.clone();
+            std::thread::spawn(move || {
+                app_bg
+                    .state::<brain_manager::BrainManager>()
+                    .stop_resident_if_external_control();
+            });
+        }
         "quit" => {
             begin_quit(&app);
         }
