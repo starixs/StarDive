@@ -785,6 +785,61 @@ def test_slow_handshake_does_not_misclassify_short_speech_as_noise(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("phase", ["queued", "encoding", "changed_again"])
+def test_return_to_sent_image_supersedes_unsent_native_update(monkeypatch, phase):
+    from freefall.server.session import HEADER
+
+    async def run():
+        now = [10.0]
+        peer = _NativeVadPeer(ignore_vad_audio=True)
+        async with _native_live(monkeypatch, [peer], clock=lambda: now[0]) as (agent, client, mic, dial):
+            lane = agent.native_vad
+            await mic.feed(10, VOICE)
+            await _until(lambda: lane.current is not None and lane.current.raw_frame is not None)
+            turn = lane.current
+            first, scaled, sent_at = turn.raw_frame, turn.scaled_frame, turn.last_frame_sent_at
+            encode = lane._encode_frame_for_wire
+            started, release = asyncio.Event(), asyncio.Event()
+            encoded = []
+
+            async def hold(frame):
+                encoded.append(frame.seq)
+                started.set()
+                await release.wait()
+                return await encode(frame)
+
+            monkeypatch.setattr(lane, "_encode_frame_for_wire", hold)
+            now[0] += 1.1
+            before = sum(e["type"] == "input_audio_buffer.append" for e in peer.sent)
+            client.frame(2)
+            second = client.session.ring.newest()
+            if phase != "queued":
+                await asyncio.wait_for(started.wait(), 2)
+            client.session.media(HEADER.pack(1, 3.0, 3) + first.jpeg)
+            if phase == "changed_again":
+                client.session.media(HEADER.pack(1, 4.0, 4) + second.jpeg)
+            release.set()
+            # The next audio append crosses the queued frame; no timing guess.
+            await mic.feed(5, VOICE)
+            await _until(lambda: sum(e["type"] == "input_audio_buffer.append" for e in peer.sent) > before)
+            assert encoded == ([] if phase == "queued" else [2])
+            if phase == "changed_again":
+                # Do not restart the encoder on every oscillation.
+                assert turn.raw_frame is second
+                assert sum(e["type"] == "input_image_buffer.append" for e in peer.sent) == 2
+                return
+            assert sum(e["type"] == "input_image_buffer.append" for e in peer.sent) == 1
+            assert turn.raw_frame is first and turn.scaled_frame is scaled
+            assert turn.last_frame_seq == first.seq and turn.last_frame_sent_at == sent_at
+
+            client.frame(4)
+            await _until(lambda: turn.last_frame_seq == 4)
+            assert sum(e["type"] == "input_image_buffer.append" for e in peer.sent) == 2
+            assert dial.call_count == 1 and not client.commands
+
+    asyncio.run(run())
+
+
 def test_cold_dial_frames_do_not_upload_out_of_order(monkeypatch):
     """S11: Frames arriving during cold dial must not queue behind the initial frame and upload out of order."""
 
