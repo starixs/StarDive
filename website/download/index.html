@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Download StarDive — macOS &amp; Windows Desktop Installers &amp; Open-Source Build</title>
+  <meta name="description" content="Download signed StarDive installers for macOS Apple Silicon and Windows 10/11 x64, verify SHA-256 checksums, or build the login-free open-source edition." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Download StarDive — macOS &amp; Windows" />
+  <meta property="og:description" content="Signed desktop installers with SHA-256 verification and login-free open-source source builds." />
+  <meta property="og:image" content="../assets/img/social-preview-en.png" />
+  <link rel="icon" type="image/png" href="../assets/img/stardive-mark.png" />
+  <link rel="stylesheet" href="../assets/css/site.css" />
+  <script type="application/ld+json">
+  [
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "StarDive for macOS",
+      "softwareVersion": "v0.0.30",
+      "datePublished": "2026-12-28",
+      "operatingSystem": "macOS 14+ (Apple Silicon)",
+      "applicationCategory": "UtilitiesApplication",
+      "downloadUrl": "https://github.com/starixs/StarDive/releases/download/v0.0.30/StarDive-macOS.dmg",
+      "url": "https://stardive.ai/download/",
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+    },
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "StarDive for Windows",
+      "softwareVersion": "vwindows-0.0.29",
+      "datePublished": "2026-12-28",
+      "operatingSystem": "Windows 10/11 (x64)",
+      "applicationCategory": "UtilitiesApplication",
+      "downloadUrl": "https://github.com/starixs/StarDive/releases/download/vwindows-0.0.29/StarDive-windows-x64.exe",
+      "url": "https://stardive.ai/download/",
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+    }
+  ]
+  </script>
+</head>
+<body data-page="download">
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../" aria-label="StarDive Home">
+        <img src="../assets/img/stardive-mark.png" alt="" width="30" height="30" />
+        <span>StarDive</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../" data-i18n="navHome">Overview</a>
+        <a href="../#demos" data-i18n="navDemos">Demos</a>
+        <a href="../#compare" data-i18n="navCompare">Compare</a>
+        <a href="../#faq" data-i18n="navFaq">FAQ</a>
+      </nav>
+
+      <div class="header-actions">
+        <a class="gh-pill hide-mobile" href="https://github.com/starixs/StarDive" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-2.16c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.03 1.76 2.69 1.25 3.35.96.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.03 11.03 0 0 1 5.77 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.13v3.16c0 .31.21.66.79.55A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+          <span data-i18n="ghStarLabel">Star</span>
+          <span class="gh-stars" data-gh-stars>1.4k</span>
+        </a>
+        <button type="button" class="lang-toggle" data-lang-toggle data-i18n="langSwitch" aria-label="Switch language">中文</button>
+        <button type="button" id="menuBtn" class="menu-btn" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobileDrawer">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div id="mobileDrawer" class="mobile-drawer" role="dialog" aria-label="Mobile menu">
+    <a href="../" data-i18n="navHome">Overview</a>
+    <a href="../#demos" data-i18n="navDemos">Demos</a>
+    <a href="../#compare" data-i18n="navCompare">Compare</a>
+    <a href="../#faq" data-i18n="navFaq">FAQ</a>
+    <div class="mobile-drawer-actions">
+      <a class="btn btn-secondary" href="https://github.com/starixs/StarDive" target="_blank" rel="noopener">GitHub · starixs/StarDive</a>
+    </div>
+  </div>
+
+  <main>
+    <!-- Hero matching Designer Blueprint -->
+    <section class="dl-hero">
+      <div class="container">
+        <div id="dlVersionPill" class="dl-version-pill">macOS v0.0.30 · Windows v0.0.29</div>
+        <h1 data-i18n="dlHeroTitle">Download StarDive</h1>
+        <p class="dl-hero-sub" data-i18n="dlHeroDesc">Official signed installers use a Raixis account with credits. Switch to source builds to run purely on your own API key, custom endpoint, or local Ollama with no Raixis sign-in required or included.</p>
+
+        <div class="dl-hero-actions">
+          <a class="btn-dl-dark" href="https://github.com/starixs/StarDive" target="_blank" rel="noopener">
+            <span data-i18n="dlGithubBtn">GitHub Repository</span>
+            <span class="btn-dl-arrow" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            </span>
+          </a>
+          <a class="btn-dl-light" href="../" data-i18n="dlIntroBtn">View Product Intro</a>
+          <button type="button" id="shareDownloadBtn" class="btn-dl-light" data-i18n="dlShareBtn">Share Download Page</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Platform Download Cards -->
+    <section class="dl-main-section">
+      <div class="container">
+        <h2 class="dl-section-heading" data-i18n="dlSectionHeading">Built for macOS and Windows. Ready out of the box.</h2>
+
+        <div class="dl-grid">
+          <!-- macOS Card -->
+          <article id="cardMac" class="dl-card">
+            <span id="badgeRecMac" class="recommend-ribbon" data-i18n="dlRecommended">Recommended for your device</span>
+
+            <div class="os-hero-center">
+              <div class="os-emblem-mac" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.09-.52 2.72-1.3"/></svg>
+              </div>
+              <h2>macOS (StarDive)</h2>
+              <p class="os-req" data-i18n="dlMacReq">macOS 14+ · Apple Silicon (Intel Mac Jan 2027)</p>
+              <div id="macSize" class="dl-size">238.4 MB</div>
+              <div class="dl-shield-line">
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3Zm-1.2 14.3-3.5-3.5 1.41-1.41 2.09 2.08 4.89-4.88 1.41 1.41-6.3 6.3Z"/></svg>
+                <span data-i18n="dlMacBadge">Apple Signed &amp; Notarized · In-App Updates</span>
+              </div>
+            </div>
+
+            <div class="dl-cta-stack">
+              <a id="macDownloadBtn" class="btn-dl-install" href="https://github.com/starixs/StarDive/releases/download/v0.0.30/StarDive-macOS.dmg">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/></svg>
+                <span>Download macOS (.dmg)</span>
+              </a>
+              <div class="dl-meta-sub">
+                <span id="macReleaseMeta">v0.0.30 · Released 2026-12-28</span>
+                <span>·</span>
+                <a id="macAltLink" href="https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg">China High-Speed Mirror</a>
+              </div>
+            </div>
+
+            <div class="install-block">
+              <h3 data-i18n="dlInstallTitle">Installation</h3>
+              <ol id="macSteps" class="install-steps"></ol>
+            </div>
+
+            <div class="sha-box">
+              <div class="sha-top">
+                <span class="sha-file">StarDive-macOS.dmg</span>
+                <button type="button" id="copyMacSha" class="sha-copy-btn" title="Copy SHA-256">
+                  <span>SHA-256</span>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+              </div>
+              <code id="macShaVal" class="sha-hash">052aa7bc1bfcf6d60dc8db38bb26a58002760306d0d6a79860344b2afce68ef1</code>
+            </div>
+          </article>
+
+          <!-- Windows Card -->
+          <article id="cardWin" class="dl-card">
+            <span id="badgeRecWin" class="recommend-ribbon" hidden data-i18n="dlRecommended">Recommended for your device</span>
+
+            <div class="os-hero-center">
+              <div class="os-emblem-win" aria-hidden="true">
+                <img src="../assets/img/icons/windows-color.png" alt="" width="60" height="60" />
+              </div>
+              <h2>Windows x64 (StarDive)</h2>
+              <p class="os-req" data-i18n="dlWinReq">Windows 10 / 11 x64</p>
+              <div id="winSize" class="dl-size">213.9 MB</div>
+              <div class="dl-shield-line">
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3Zm-1.2 14.3-3.5-3.5 1.41-1.41 2.09 2.08 4.89-4.88 1.41 1.41-6.3 6.3Z"/></svg>
+                <span data-i18n="dlWinBadge">Signed Desktop Assistant · Optional Daily Update Checks</span>
+              </div>
+            </div>
+
+            <div class="dl-cta-stack">
+              <a id="winDownloadBtn" class="btn-dl-install" href="https://github.com/starixs/StarDive/releases/download/vwindows-0.0.29/StarDive-windows-x64.exe">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/></svg>
+                <span>Download Windows (.exe)</span>
+              </a>
+              <div class="dl-meta-sub">
+                <span id="winReleaseMeta">v0.0.29 · Released 2026-12-28</span>
+                <span>·</span>
+                <a id="winAltLink" href="https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows/StarDive-windows-x64.exe">China High-Speed Mirror</a>
+                <span>·</span>
+                <a href="https://github.com/starixs/StarDive/blob/main/clients/windows/README.md" target="_blank" rel="noopener" data-i18n="dlWinCliLink">CLI / MSI</a>
+              </div>
+            </div>
+
+            <div class="install-block">
+              <h3 data-i18n="dlInstallTitle">Installation</h3>
+              <ol id="winSteps" class="install-steps"></ol>
+            </div>
+
+            <div class="sha-box">
+              <div class="sha-top">
+                <span class="sha-file">StarDive-windows-x64.exe</span>
+                <button type="button" id="copyWinSha" class="sha-copy-btn" title="Copy SHA-256">
+                  <span>SHA-256</span>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+              </div>
+              <code id="winShaVal" class="sha-hash">55dd64c26494b750e43c47512d4508d7ac2a1a6f1904c2866025e835e0afa63e</code>
+            </div>
+          </article>
+        </div>
+
+        <!-- Bottom 3-Card Trust, Developer & Feedback Row (Faithful to Designer Blueprint) -->
+        <div class="trust-grid">
+          <div class="trust-card">
+            <h3 data-i18n="trustManifestTitle">Latest Checksums &amp; Update Feeds</h3>
+            <p data-i18n="trustManifestDesc">Verify your installer using the SHA-256 on its card. Below are the latest SHA256SUMS, update manifests, and Ed25519 signatures for each platform.</p>
+            <div class="manifest-grid">
+              <a class="manifest-link" href="https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/SHA256SUMS" target="_blank" rel="noopener"><span>macOS · SHA256SUMS</span><span aria-hidden="true">↗</span></a>
+              <a class="manifest-link" href="https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows/SHA256SUMS" target="_blank" rel="noopener"><span>Windows · SHA256SUMS</span><span aria-hidden="true">↗</span></a>
+              <a class="manifest-link" href="https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/stardive-update.json" target="_blank" rel="noopener"><span>macOS · update.json</span><span aria-hidden="true">↗</span></a>
+              <a class="manifest-link" href="https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows/stardive-update.json" target="_blank" rel="noopener"><span>Windows · update.json</span><span aria-hidden="true">↗</span></a>
+              <a class="manifest-link" href="https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/stardive-update.json.sig" target="_blank" rel="noopener"><span>macOS · update.json.sig</span><span aria-hidden="true">↗</span></a>
+              <a class="manifest-link" href="https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows/stardive-update.json.sig" target="_blank" rel="noopener"><span>Windows · update.json.sig</span><span aria-hidden="true">↗</span></a>
+            </div>
+          </div>
+
+          <div class="trust-card">
+            <h3 data-i18n="trustDevTitle">Build from source</h3>
+            <p data-i18n="trustDevDesc">Source builds use your own API key, a custom OpenAI-compatible endpoint, or local Ollama, with no Raixis sign-in required or included.</p>
+            <div class="trust-dev-actions">
+              <a class="btn-dl-dark" href="https://github.com/starixs/StarDive" target="_blank" rel="noopener">
+                <span data-i18n="trustDevBtn">Open starixs/StarDive</span>
+                <span class="btn-dl-arrow" aria-hidden="true">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+                </span>
+              </a>
+              <button type="button" id="toggleOssDrawer" class="oss-toggle-link" aria-expanded="false" aria-controls="ossDrawer" data-i18n="ossDrawerToggle">Show Homebrew, source build &amp; MCP commands ↓</button>
+            </div>
+          </div>
+
+          <div class="trust-card qr-card-center">
+            <h3 id="commCardTitle">Feedback Group</h3>
+            <div id="globalCommunityWrap" class="global-community-list">
+              <p id="commCardDescGlobal" data-i18n="trustCommDescEn">Ask questions, share workflows, or request model adapters in GitHub Discussions and Issues.</p>
+              <a class="btn-dl-light" style="height:42px; font-size:14px;" href="https://github.com/starixs/StarDive/discussions" target="_blank" rel="noopener" data-i18n="footerLinkDiscussions">GitHub Discussions</a>
+              <a class="btn-dl-light" style="height:42px; font-size:14px;" href="https://github.com/starixs/StarDive/issues" target="_blank" rel="noopener" data-i18n="footerLinkIssues">Report an Issue</a>
+              <button type="button" id="toggleQrGlobal" class="oss-toggle-link" data-i18n="trustToggleQr">Show WeChat / QQ QR</button>
+            </div>
+
+            <div id="qrCommunityWrap" class="qr-box" hidden>
+              <div class="qr-tabs">
+                <button type="button" class="qr-tab active" data-qr-tab="wechat" data-i18n="trustQrWechat">WeChat Group</button>
+                <button type="button" class="qr-tab" data-qr-tab="qq" data-i18n="trustQrQq">QQ Group</button>
+              </div>
+              <div class="qr-frame">
+                <img id="qrImage" class="qr-img" src="../assets/img/qr-wechat.png" alt="StarDive WeChat Feedback Group QR Code" width="148" height="148" />
+              </div>
+              <p id="commCardDescZh" data-i18n="trustCommDescZh">微信扫码进群，反馈问题与建议</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Expandable Developer / Login-Free Open-Source Build Commands Drawer -->
+        <div id="ossDrawer" class="oss-drawer" hidden>
+          <div class="oss-drawer-head">
+            <h3 data-i18n="ossTitle">Open-Source &amp; Developer Build (Zero Raixis Login)</h3>
+            <a class="oss-toggle-link" href="https://github.com/starixs/StarDive/blob/main/MCP-CLIENTS.md" target="_blank" rel="noopener">MCP-CLIENTS.md ↗</a>
+          </div>
+          <div class="code-grid">
+            <div class="code-card">
+              <div class="code-card-head">
+                <span data-i18n="ossBrewTitle">macOS Homebrew Cask</span>
+                <button type="button" class="copy-mini" data-copy data-copy-target="#cmdBrew" data-i18n="copyCmd">Copy</button>
+              </div>
+              <pre id="cmdBrew" class="code-block">brew install --cask starixs/tap/stardive</pre>
+            </div>
+
+            <div class="code-card">
+              <div class="code-card-head">
+                <span data-i18n="ossCurlTitle">macOS Quick Install Script</span>
+                <button type="button" class="copy-mini" data-copy data-copy-target="#cmdCurl" data-i18n="copyCmd">Copy</button>
+              </div>
+              <pre id="cmdCurl" class="code-block">curl -fsSL https://raw.githubusercontent.com/starixs/StarDive/main/scripts/install.sh | sh</pre>
+            </div>
+
+            <div class="code-card">
+              <div class="code-card-head">
+                <span data-i18n="ossSourceTitle">Build Login-Free Edition from Source</span>
+                <button type="button" class="copy-mini" data-copy data-copy-target="#cmdSource" data-i18n="copyCmd">Copy</button>
+              </div>
+              <pre id="cmdSource" class="code-block">git clone https://github.com/starixs/StarDive.git
+cd StarDive
+STARDIVE_EDITION=opensource make app</pre>
+            </div>
+
+            <div class="code-card">
+              <div class="code-card-head">
+                <span data-i18n="ossMcpTitle">Connect Claude Code / Cursor via MCP</span>
+                <button type="button" class="copy-mini" data-copy data-copy-target="#cmdMcp" data-i18n="copyCmd">Copy</button>
+              </div>
+              <pre id="cmdMcp" class="code-block">stardive mcp</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-top">
+        <div class="footer-brand">
+          <a class="brand" href="../">
+            <img src="../assets/img/stardive-mark.png" alt="" width="28" height="28" />
+            <span>StarDive</span>
+          </a>
+          <p data-i18n="footerTagline">Open-source voice &amp; screen desktop AI agent for macOS and Windows. Built by Starixs.</p>
+          <div class="footer-contact">contact@starixs.com</div>
+        </div>
+
+        <div class="footer-col">
+          <h4 data-i18n="footerColProduct">Product</h4>
+          <ul>
+            <li><a href="../" data-i18n="navHome">Overview</a></li>
+            <li><a href="../#demos" data-i18n="navDemos">Demos</a></li>
+            <li><a href="../#capabilities" data-i18n="navCapabilities">Capabilities</a></li>
+            <li><a href="../#faq" data-i18n="navFaq">FAQ</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4 data-i18n="footerColOpenSource">Open Source</h4>
+          <ul>
+            <li><a href="https://github.com/starixs/StarDive" target="_blank" rel="noopener">GitHub</a></li>
+            <li><a href="https://github.com/starixs/StarDive/releases" target="_blank" rel="noopener" data-i18n="footerLinkReleases">GitHub Releases</a></li>
+            <li><a href="https://github.com/starixs/StarDive/discussions" target="_blank" rel="noopener" data-i18n="footerLinkDiscussions">GitHub Discussions</a></li>
+            <li><a href="https://github.com/starixs/StarDive/issues" target="_blank" rel="noopener" data-i18n="footerLinkIssues">Report an Issue</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4 data-i18n="footerColResources">Resources</h4>
+          <ul>
+            <li><a href="https://github.com/starixs/StarDive/blob/main/NOTICE.md" target="_blank" rel="noopener" data-i18n="footerLinkLicense">License (NOTICE.md)</a></li>
+            <li><a href="https://github.com/starixs/StarDive/blob/main/SECURITY.md" target="_blank" rel="noopener" data-i18n="footerLinkSecurity">Security Policy</a></li>
+            <li><a href="https://github.com/starixs/StarDive/blob/main/MCP-CLIENTS.md" target="_blank" rel="noopener" data-i18n="footerLinkMcp">MCP Clients</a></li>
+            <li><a href="https://github.com/starixs/StarDive/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener" data-i18n="archDoc4">Contributing Guide</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <div id="footerCopyright">© 2026 Starixs. Source code publicly available under PolyForm NC + MIT (see NOTICE.md).</div>
+        <div id="footerIcp" class="icp-line" hidden>京ICP备2026029548号-1｜京公网安备11010602202664号｜增值电信业务经营许可证 京B2-20263174｜网信算备110106577310101260011号</div>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/js/i18n.js"></script>
+  <script src="../assets/js/site.js"></script>
+  <script src="../assets/js/download.js"></script>
+</body>
+</html>

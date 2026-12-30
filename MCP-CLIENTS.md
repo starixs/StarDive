@@ -18,6 +18,14 @@ The StarDive server exposes 11 tools. The executable is `stardive`. Existing too
 
 Start with `freefall_status`. Source builds can use a local model or a provider key without a Raixis account. For example, start Ollama, load a vision model, and launch `FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp`. For a hosted model, set the provider and its key in the server environment. Keep credentials out of shared configuration files.
 
+## Enabling external MCP access
+
+For security, the desktop service managed by the macOS and Windows StarDive apps keeps the local external control channel **off by default** so unrelated local processes cannot inspect or control your desktop.
+
+- **Desktop apps (macOS & Windows)**: Open **Settings → Privacy & Safety → Safety → External tools (MCP)** (`设置 → 隐私与安全 → 安全 → 外部工具接入（MCP）`) and turn on **Allow local external AI tools** (`允许本机外部 AI 工具接入`). Toggling this setting restarts or resets the managed desktop service with `--external-control` (off again as soon as you turn the switch off).
+- **Standalone CLI (`stardive serve`)**: Starting `stardive serve` manually without an app owner token keeps external control on by default. You can also pass `--external-control` / `--no-external-control` explicitly or set `external_control = true` in `~/.config/stardive/config.toml` (a repository-local `stardive.toml` cannot enable it).
+- **First-access peer approval**: When an external local process connects to the running desktop app for the first time, StarDive pauses and prompts for one-time dialogue approval in Agent Island (reply via text or voice with an explicit approval such as `同意` / `允许` / `approve`, or decline with `取消` / `拒绝` / `cancel`). Unresolved local peer identities always fail closed.
+
 Official builds require a Raixis account. While signed out, only `freefall_status` is available. Sign in with `stardive login` or through the app to use Raixis. Before observing or acting, verify the app, mode and recipient. A stopped desktop service and a second standalone MCP session do not share task history. An empty task list alone cannot identify a session. Never resubmit an action simply because a wait timed out.
 
 If the app connects during a local dry run, `freefall_tasks` lists the busy local session.

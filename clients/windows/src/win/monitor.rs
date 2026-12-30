@@ -180,6 +180,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
 static ISLAND_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static CONFIRM_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ANSWER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static ISLAND_DRAGGING: AtomicBool = AtomicBool::new(false);
 static PINNED_HWNDS: [std::sync::atomic::AtomicIsize; 8] = [
     std::sync::atomic::AtomicIsize::new(0),
     std::sync::atomic::AtomicIsize::new(0),
@@ -192,6 +193,9 @@ static PINNED_HWNDS: [std::sync::atomic::AtomicIsize; 8] = [
 ];
 pub fn set_island_window(hwnd: isize) {
     ISLAND_HWND.store(hwnd, Ordering::Release);
+}
+pub fn set_island_dragging(active: bool) {
+    ISLAND_DRAGGING.store(active, Ordering::Release);
 }
 pub fn set_confirm_window(hwnd: isize) {
     CONFIRM_HWND.store(hwnd, Ordering::Release);
@@ -247,22 +251,29 @@ fn is_own_overlay_point(pt: windows::Win32::Foundation::POINT) -> bool {
             || PINNED_HWNDS.iter().any(|s| s.load(Ordering::Acquire) == root))
 }
 
+fn should_exempt_own_mouse_event(msg: u32, extra_info: usize, island_dragging: bool, over_own_overlay: bool) -> bool {
+    let is_own_ui_msg = matches!(
+        msg,
+        hooks::WM_MOUSEMOVE
+            | hooks::WM_LBUTTONDOWN
+            | hooks::WM_LBUTTONUP
+            | hooks::WM_RBUTTONDOWN
+            | hooks::WM_RBUTTONUP
+            | hooks::WM_MOUSEWHEEL
+            | hooks::WM_MOUSEHWHEEL
+    );
+    is_own_ui_msg && extra_info != crate::keys::EXTRA_INFO && (island_dragging || over_own_overlay)
+}
+
 unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         let msg = wparam.0 as u32;
-        let is_own_ui_msg = matches!(
-            msg,
-            hooks::WM_MOUSEMOVE
-                | hooks::WM_LBUTTONDOWN
-                | hooks::WM_LBUTTONUP
-                | hooks::WM_RBUTTONDOWN
-                | hooks::WM_RBUTTONUP
-                | hooks::WM_MOUSEWHEEL
-                | hooks::WM_MOUSEHWHEEL
-        );
-        if is_own_ui_msg && m.dwExtraInfo != crate::keys::EXTRA_INFO && is_own_overlay_point(m.pt) {
+        let dragging = ISLAND_DRAGGING.load(Ordering::Acquire);
+        if should_exempt_own_mouse_event(msg, m.dwExtraInfo, dragging, false)
+            || (!dragging && should_exempt_own_mouse_event(msg, m.dwExtraInfo, false, is_own_overlay_point(m.pt)))
+        {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
         let mut event = hooks::mouse(msg, m.dwExtraInfo, now());
@@ -777,5 +788,32 @@ mod tests {
 
         assert!(gate.in_takeover_cooldown(first_ts + 0.45));
         assert!(!gate.in_takeover_cooldown(after_second + 0.46));
+    }
+
+    #[test]
+    fn island_drag_exempts_mouse_events_even_outside_overlay_bounds() {
+        struct ResetDragOnDrop;
+        impl Drop for ResetDragOnDrop {
+            fn drop(&mut self) {
+                set_island_dragging(false);
+            }
+        }
+        let _reset = ResetDragOnDrop;
+
+        set_island_dragging(true);
+        assert!(ISLAND_DRAGGING.load(Ordering::Acquire));
+        assert!(should_exempt_own_mouse_event(hooks::WM_MOUSEMOVE, 0, true, false));
+        assert!(should_exempt_own_mouse_event(hooks::WM_LBUTTONUP, 0, true, false));
+        assert!(!should_exempt_own_mouse_event(
+            hooks::WM_MOUSEMOVE,
+            crate::keys::EXTRA_INFO,
+            true,
+            true
+        ));
+
+        set_island_dragging(false);
+        assert!(!ISLAND_DRAGGING.load(Ordering::Acquire));
+        assert!(!should_exempt_own_mouse_event(hooks::WM_MOUSEMOVE, 0, false, false));
+        assert!(should_exempt_own_mouse_event(hooks::WM_MOUSEMOVE, 0, false, true));
     }
 }
