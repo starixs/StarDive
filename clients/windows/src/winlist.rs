@@ -245,12 +245,86 @@ pub fn top_window_pid_on_region(raws: &[RawWindow], self_pid: u32, region: [f64;
         .unwrap_or(0)
 }
 
-/// Resolve which PID's windows on `region` must be scanned for visible password fields
-/// (1:1 with macOS `SecureFieldMask.verdict`):
-/// - When `target` is bound, scan `target.pid` only if it has a window on `region`.
-/// - Otherwise scan `front_pid` if it has a window intersecting `region`, falling back to
-///   `top_window_pid_on_region` so clicking an app on an unshared monitor never unmasks
-///   visible password fields on the shared monitor.
+/// Maximum distinct visible window owners scanned per shared display for
+/// capture-time password masking (1:1 with macOS `SecureFieldMask.maxVisibleScanPIDs`).
+pub const MAX_VISIBLE_SECURE_SCAN_PIDS: usize = 6;
+
+/// Visible window owner PIDs intersecting `region` in front-to-back Z-order
+/// (up to `max_count`), excluding `self_pid`, IME tool overlays, shell/taskbar
+/// chrome, and tiny fragments (`< 64x64`), matching macOS `SecureFieldMask.visibleWindowsOnDisplay`.
+pub fn visible_secure_scan_pids(raws: &[RawWindow], self_pid: u32, region: [f64; 4], max_count: usize) -> Vec<u32> {
+    if max_count == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(max_count.min(MAX_VISIBLE_SECURE_SCAN_PIDS));
+    for w in raws {
+        if !w.on_screen() || is_ime_tool_overlay(w) || is_shell_window(&w.class) {
+            continue;
+        }
+        let (pid, _) = owner(w);
+        if pid == 0 || pid == self_pid || out.contains(&pid) {
+            continue;
+        }
+        let r = w.rect();
+        if r[2] < 64.0 || r[3] < 64.0 || !rect_intersects_region(r, region) {
+            continue;
+        }
+        out.push(pid);
+        if out.len() >= max_count {
+            break;
+        }
+    }
+    out
+}
+
+/// Resolve all visible window owner PIDs on `region` to scan for password fields
+/// (up to `max_count`, default `MAX_VISIBLE_SECURE_SCAN_PIDS = 6`), matching macOS
+/// `SecureFieldMask.verdict`:
+/// - When `target` is bound, returns `[target.pid]` only if it has a window on `region`.
+/// - Otherwise starts with `front_pid` (if it has any `>= 16x16` window on `region`),
+///   then appends unique visible window owner PIDs in front-to-back Z-order up to `max_count`.
+pub fn resolve_secure_scan_pids(
+    raws: &[RawWindow],
+    self_pid: u32,
+    front_pid: u32,
+    target: Option<TargetBinding>,
+    region: [f64; 4],
+    max_count: usize,
+) -> Vec<u32> {
+    if max_count == 0 {
+        return Vec::new();
+    }
+    if let Some(t) = target {
+        return if pid_has_window_on_region(raws, self_pid, t.pid, region) {
+            vec![t.pid]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut out = Vec::with_capacity(max_count.min(MAX_VISIBLE_SECURE_SCAN_PIDS));
+    if pid_has_window_on_region(raws, self_pid, front_pid, region) {
+        out.push(front_pid);
+    }
+    if out.len() < max_count {
+        for pid in visible_secure_scan_pids(raws, self_pid, region, max_count) {
+            if !out.contains(&pid) {
+                out.push(pid);
+                if out.len() >= max_count {
+                    break;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        let top = top_window_pid_on_region(raws, self_pid, region);
+        if top != 0 {
+            out.push(top);
+        }
+    }
+    out
+}
+
+/// Resolve the topmost PID whose windows on `region` must be scanned for visible password fields.
 pub fn resolve_secure_scan_pid(
     raws: &[RawWindow],
     self_pid: u32,
@@ -258,18 +332,10 @@ pub fn resolve_secure_scan_pid(
     target: Option<TargetBinding>,
     region: [f64; 4],
 ) -> u32 {
-    if let Some(t) = target {
-        return if pid_has_window_on_region(raws, self_pid, t.pid, region) {
-            t.pid
-        } else {
-            0
-        };
-    }
-    if pid_has_window_on_region(raws, self_pid, front_pid, region) {
-        front_pid
-    } else {
-        top_window_pid_on_region(raws, self_pid, region)
-    }
+    resolve_secure_scan_pids(raws, self_pid, front_pid, target, region, 1)
+        .into_iter()
+        .next()
+        .unwrap_or(0)
 }
 
 /// Visible window roots of `scan_pid` whose bounds intersect `region` for UIA password
@@ -2323,5 +2389,25 @@ mod placement_tests {
         assert!(pid_has_window_on_region(&raws, 999, 300, shared));
         assert_eq!(resolve_secure_scan_pid(&raws, 999, 300, None, shared), 300);
         assert_eq!(secure_scan_window_roots(&raws, 999, 300, shared), vec![30]);
+    }
+
+    #[test]
+    fn resolve_secure_scan_pids_returns_up_to_six_visible_pids_with_front_first() {
+        let shared = [0.0, 0.0, 1920.0, 1080.0];
+        let mut raws = vec![
+            raw(1, 999, [0, 0, 500, 500]),    // self -> excluded
+            raw(2, 10, [0, 0, 40, 40]),       // tiny < 64x64 -> excluded unless front
+            raw(3, 11, [2000, 0, 2600, 600]), // unshared monitor -> excluded
+        ];
+        // 8 visible background windows on the shared display; front PID is 107 (7th in Z-order).
+        for i in 0..8u32 {
+            raws.push(raw(100 + i as isize, 101 + i, [50 + (i as i32) * 20, 50, 500, 400]));
+        }
+        // Duplicate window for PID 102 should not take an extra slot.
+        raws.insert(4, raw(200, 102, [100, 100, 400, 400]));
+
+        let pids = resolve_secure_scan_pids(&raws, 999, 107, None, shared, MAX_VISIBLE_SECURE_SCAN_PIDS);
+        assert_eq!(pids, vec![107, 101, 102, 103, 104, 105]);
+        assert_eq!(pids.len(), 6);
     }
 }

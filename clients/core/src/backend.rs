@@ -334,7 +334,7 @@ pub trait Input {
         None
     }
     /// Take the actual transport channel (`"hid-events"`, `"pid-events"`,
-    /// `"ax-press"`, `"windows-app"`) used by the last dispatched OS/UIA action,
+    /// `"ax-press"`, `"workspace"`) used by the last dispatched OS/UIA action,
     /// clearing it so it cannot be reused by a later command.
     fn take_posted_via(&mut self) -> Option<&'static str> {
         None

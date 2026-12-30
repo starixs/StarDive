@@ -717,10 +717,6 @@ final class IslandSession: ObservableObject {
         }
         if state.answerIsProblem, let message = state.problemDescription { set(.problem, .text(message)); return }
         if let error, !error.isEmpty { set(.problem, .text(error)); return }
-        if !running, !thinking, activeSurface == nil, let feedback = state.stoppedTaskFeedback {
-            set(.problem, .text(feedback))
-            return
-        }
         if running || thinking {
             if state.turnProgress == .thinking && !state.waitingForDecision {
                 set(.processing)

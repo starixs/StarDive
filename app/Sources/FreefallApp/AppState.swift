@@ -263,10 +263,10 @@ final class AppState: ObservableObject {
     }
     @Published var brainURL: String {
         didSet {
-            if brainURL != oldValue { endDoubaoLive() }
+            guard brainURL != oldValue else { return }
+            endDoubaoLive()
             if edition == .openSource {
-                defaults.set(brainURL, forKey: "brainURL")
-                sealEndpoints()
+                persistEndpointSetting(.brainURL(brainURL))
             }
         }
     }
@@ -309,8 +309,12 @@ final class AppState: ObservableObject {
     /// Empty falls back to FREEFALL_OLLAMA_BASE_URL / ~/.config/stardive/config.toml / http://127.0.0.1:11434/v1.
     @Published var localModelBaseURL: String {
         didSet {
-            defaults.set(localModelBaseURL, forKey: "localModelBaseURL")
-            sealEndpoints()
+            guard localModelBaseURL != oldValue else { return }
+            if edition == .openSource {
+                persistEndpointSetting(.localModelBaseURL(localModelBaseURL))
+            } else {
+                defaults.set(localModelBaseURL, forKey: "localModelBaseURL")
+            }
         }
     }
     /// Per-vendor custom base URL overrides configured in the open-source UI
@@ -318,9 +322,9 @@ final class AppState: ObservableObject {
     /// Official builds always ignore this dictionary.
     @Published var customBaseURLs: [String: String] {
         didSet {
+            guard customBaseURLs != oldValue else { return }
             if edition == .openSource {
-                defaults.set(customBaseURLs, forKey: "customBaseURLs")
-                sealEndpoints()
+                persistEndpointSetting(.customBaseURLs(customBaseURLs))
             }
         }
     }
@@ -525,10 +529,10 @@ final class AppState: ObservableObject {
 
     @Published var autoStartBrain: Bool {
         didSet {
-            if autoStartBrain != oldValue { endDoubaoLive() }
+            guard autoStartBrain != oldValue else { return }
+            endDoubaoLive()
             if edition == .openSource {
-                defaults.set(autoStartBrain, forKey: "autoStartBrain")
-                sealEndpoints()
+                persistEndpointSetting(.autoStartBrain(autoStartBrain))
             }
         }
     }
@@ -1314,7 +1318,11 @@ final class AppState: ObservableObject {
         didSet { flushPendingTaskTokenLimitApply() }
     }
     @Published var micBars: Int?
-    @Published var barDetail = ""
+    // Any later write owns the detail, even when it repeats the same short text.
+    private var terminalDetail: (revision: UInt64, current: Bool)?
+    @Published var barDetail = "" {
+        didSet { terminalDetail?.current = false }
+    }
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
@@ -1727,18 +1735,115 @@ final class AppState: ObservableObject {
             || NSClassFromString("XCTestCase") != nil
     }
 
+    /// True when Keychain could not be accessed at launch (or during an edit) to
+    /// verify or seal custom endpoints in an open-source build. In-memory settings
+    /// fail closed to local defaults while persisted `UserDefaults` values remain untouched.
+    @Published private(set) var endpointIntegrityUnavailable = false
+    /// Persistent endpoint-integrity notice shown in Settings > Desktop service,
+    /// kept separate from transient `brainNote` connection status so startup `connect()`
+    /// never overwrites it.
+    @Published private(set) var endpointIntegrityNote: String?
+    private var hydratingVerifiedEndpoints = false
+
+    private enum EndpointSetting {
+        case brainURL(String)
+        case localModelBaseURL(String)
+        case customBaseURLs([String: String])
+        case autoStartBrain(Bool)
+    }
+
+    static var endpointTamperResetNote: String {
+        tr(
+            "检测到服务端点配置异常，已重置为本机默认地址。如确需使用自定义服务，请在「\(BrainLaunch.serviceSettingsPath)」重新填写。",
+            "Endpoint settings could not be verified and were reset to local defaults. Re-enter any custom address in \(BrainLaunch.serviceSettingsPath)."
+        )
+    }
+
+    static var endpointIntegrityUnavailableNote: String {
+        tr(
+            "暂时无法访问钥匙串以校验自定义服务端点，本次已安全回退至本机默认地址；你保存的配置未被清除，解锁钥匙串后重新打开 StarDive 即可恢复。",
+            "Keychain is unavailable to verify custom endpoint settings. Using local defaults for this session while keeping your saved settings intact; unlock Keychain and reopen StarDive to restore them."
+        )
+    }
+
     private var endpointIntegrityKeyProvider: (() -> Data?)?
 
-    private func sealEndpoints() {
-        guard edition == .openSource, let key = endpointIntegrityKeyProvider?() else { return }
-        let sig = EndpointIntegrity.seal(
-            brainURL: brainURL,
-            localModelBaseURL: localModelBaseURL,
-            customBaseURLs: customBaseURLs,
-            autoStartBrain: autoStartBrain,
-            key: key
-        )
-        defaults.set(sig, forKey: EndpointIntegrity.defaultsKey)
+    private func writeEndpointChange(_ change: EndpointSetting) {
+        switch change {
+        case .brainURL(let value): defaults.set(value, forKey: "brainURL")
+        case .localModelBaseURL(let value): defaults.set(value, forKey: "localModelBaseURL")
+        case .customBaseURLs(let value): defaults.set(value, forKey: "customBaseURLs")
+        case .autoStartBrain(let value): defaults.set(value, forKey: "autoStartBrain")
+        }
+    }
+
+    private func persistEndpointSetting(_ change: EndpointSetting) {
+        guard edition == .openSource, !hydratingVerifiedEndpoints else { return }
+        if let provider = endpointIntegrityKeyProvider {
+            guard let integrityKey = provider() else {
+                // Never write unsealed endpoint values or corrupt an existing seal
+                // while Keychain is unavailable.
+                endpointIntegrityUnavailable = true
+                endpointIntegrityNote = Self.endpointIntegrityUnavailableNote
+                return
+            }
+            if endpointIntegrityUnavailable {
+                let persistedBrainURL = defaults.string(forKey: "brainURL") ?? StarDive.defaultBrainURL
+                let persistedLocalModelBaseURL = defaults.string(forKey: "localModelBaseURL") ?? ""
+                let persistedCustomBaseURLs = (defaults.dictionary(forKey: "customBaseURLs") as? [String: String]) ?? [:]
+                let persistedAutoStartBrain = defaults.object(forKey: "autoStartBrain") as? Bool ?? true
+                let persistedSig = defaults.string(forKey: EndpointIntegrity.defaultsKey)
+
+                if EndpointIntegrity.verify(
+                    signature: persistedSig,
+                    brainURL: persistedBrainURL,
+                    localModelBaseURL: persistedLocalModelBaseURL,
+                    customBaseURLs: persistedCustomBaseURLs,
+                    autoStartBrain: persistedAutoStartBrain,
+                    key: integrityKey
+                ) {
+                    // Persisted 4-tuple is cryptographically valid: merge the newly edited
+                    // field onto the verified persisted settings so untouched fields survive.
+                    var mergedBrainURL = persistedBrainURL
+                    var mergedLocalModelBaseURL = persistedLocalModelBaseURL
+                    var mergedCustomBaseURLs = persistedCustomBaseURLs
+                    var mergedAutoStartBrain = persistedAutoStartBrain
+                    switch change {
+                    case .brainURL(let value): mergedBrainURL = value
+                    case .localModelBaseURL(let value): mergedLocalModelBaseURL = value
+                    case .customBaseURLs(let value): mergedCustomBaseURLs = value
+                    case .autoStartBrain(let value): mergedAutoStartBrain = value
+                    }
+                    hydratingVerifiedEndpoints = true
+                    defer { hydratingVerifiedEndpoints = false }
+                    if brainURL != mergedBrainURL { brainURL = mergedBrainURL }
+                    if localModelBaseURL != mergedLocalModelBaseURL { localModelBaseURL = mergedLocalModelBaseURL }
+                    if customBaseURLs != mergedCustomBaseURLs { customBaseURLs = mergedCustomBaseURLs }
+                    if autoStartBrain != mergedAutoStartBrain { autoStartBrain = mergedAutoStartBrain }
+                }
+                defaults.set(brainURL, forKey: "brainURL")
+                defaults.set(localModelBaseURL, forKey: "localModelBaseURL")
+                defaults.set(customBaseURLs, forKey: "customBaseURLs")
+                defaults.set(autoStartBrain, forKey: "autoStartBrain")
+                endpointIntegrityUnavailable = false
+                endpointIntegrityNote = nil
+            } else {
+                writeEndpointChange(change)
+                if endpointIntegrityNote != nil {
+                    endpointIntegrityNote = nil
+                }
+            }
+            let sig = EndpointIntegrity.seal(
+                brainURL: brainURL,
+                localModelBaseURL: localModelBaseURL,
+                customBaseURLs: customBaseURLs,
+                autoStartBrain: autoStartBrain,
+                key: integrityKey
+            )
+            defaults.set(sig, forKey: EndpointIntegrity.defaultsKey)
+            return
+        }
+        writeEndpointChange(change)
     }
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
@@ -1792,50 +1897,71 @@ final class AppState: ObservableObject {
             : [:]
         var loadedAutoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
         var endpointTamperReset = false
-        if edition == .openSource, let keyResult = resolvedKeyWithOrigin?() {
-            let integrityKey = keyResult.key
-            let storedSig = d.string(forKey: EndpointIntegrity.defaultsKey)
-            let valid = EndpointIntegrity.verify(
-                signature: storedSig,
-                brainURL: loadedBrainURL,
-                localModelBaseURL: loadedLocalModelBaseURL,
-                customBaseURLs: loadedCustomBaseURLs,
-                autoStartBrain: loadedAutoStartBrain,
-                key: integrityKey
-            )
-            if !valid {
-                let hasSig = storedSig != nil
-                let hasNonDefault = EndpointIntegrity.hasNonDefaultEndpoints(
-                    brainURL: loadedBrainURL,
-                    localModelBaseURL: loadedLocalModelBaseURL,
-                    customBaseURLs: loadedCustomBaseURLs,
-                    autoStartBrain: loadedAutoStartBrain
-                )
-                // First-launch migration from a pre-HMAC release: neither the signature
-                // nor the Keychain integrity key existed before this launch, so silently
-                // trust and seal the user's existing custom endpoints without resetting them.
-                let isLegacyFirstUpgrade = !hasSig && keyResult.createdFresh
-                if !isLegacyFirstUpgrade && (hasSig || hasNonDefault) {
-                    loadedBrainURL = StarDive.defaultBrainURL
-                    loadedLocalModelBaseURL = ""
-                    loadedCustomBaseURLs = [:]
-                    loadedAutoStartBrain = true
-                    d.set(loadedBrainURL, forKey: "brainURL")
-                    d.set(loadedLocalModelBaseURL, forKey: "localModelBaseURL")
-                    d.set(loadedCustomBaseURLs, forKey: "customBaseURLs")
-                    d.set(loadedAutoStartBrain, forKey: "autoStartBrain")
-                    endpointTamperReset = true
-                }
-                let sealed = EndpointIntegrity.seal(
+        var endpointIntegrityKeyUnavailable = false
+        if edition == .openSource, let keyProvider = resolvedKeyWithOrigin {
+            if let keyResult = keyProvider() {
+                let integrityKey = keyResult.key
+                let storedSig = d.string(forKey: EndpointIntegrity.defaultsKey)
+                let valid = EndpointIntegrity.verify(
+                    signature: storedSig,
                     brainURL: loadedBrainURL,
                     localModelBaseURL: loadedLocalModelBaseURL,
                     customBaseURLs: loadedCustomBaseURLs,
                     autoStartBrain: loadedAutoStartBrain,
                     key: integrityKey
                 )
-                d.set(sealed, forKey: EndpointIntegrity.defaultsKey)
+                if !valid {
+                    let hasSig = storedSig != nil
+                    let hasNonDefault = EndpointIntegrity.hasNonDefaultEndpoints(
+                        brainURL: loadedBrainURL,
+                        localModelBaseURL: loadedLocalModelBaseURL,
+                        customBaseURLs: loadedCustomBaseURLs,
+                        autoStartBrain: loadedAutoStartBrain
+                    )
+                    // First-launch migration from a pre-HMAC release: neither the signature
+                    // nor the Keychain integrity key existed before this launch, so silently
+                    // trust and seal the user's existing custom endpoints without resetting them.
+                    let isLegacyFirstUpgrade = !hasSig && keyResult.createdFresh
+                    if !isLegacyFirstUpgrade && (hasSig || hasNonDefault) {
+                        loadedBrainURL = StarDive.defaultBrainURL
+                        loadedLocalModelBaseURL = ""
+                        loadedCustomBaseURLs = [:]
+                        loadedAutoStartBrain = true
+                        d.set(loadedBrainURL, forKey: "brainURL")
+                        d.set(loadedLocalModelBaseURL, forKey: "localModelBaseURL")
+                        d.set(loadedCustomBaseURLs, forKey: "customBaseURLs")
+                        d.set(loadedAutoStartBrain, forKey: "autoStartBrain")
+                        endpointTamperReset = true
+                    }
+                    let sealed = EndpointIntegrity.seal(
+                        brainURL: loadedBrainURL,
+                        localModelBaseURL: loadedLocalModelBaseURL,
+                        customBaseURLs: loadedCustomBaseURLs,
+                        autoStartBrain: loadedAutoStartBrain,
+                        key: integrityKey
+                    )
+                    d.set(sealed, forKey: EndpointIntegrity.defaultsKey)
+                }
+            } else {
+                // Fail closed in memory whenever persisted settings diverge from local
+                // defaults and Keychain cannot supply the integrity key, without
+                // overwriting persisted UserDefaults so the user can recover once
+                // Keychain becomes available again.
+                let differsFromDefaults =
+                    loadedBrainURL != StarDive.defaultBrainURL
+                    || !loadedLocalModelBaseURL.isEmpty
+                    || !loadedCustomBaseURLs.isEmpty
+                    || !loadedAutoStartBrain
+                if differsFromDefaults {
+                    loadedBrainURL = StarDive.defaultBrainURL
+                    loadedLocalModelBaseURL = ""
+                    loadedCustomBaseURLs = [:]
+                    loadedAutoStartBrain = true
+                    endpointIntegrityKeyUnavailable = true
+                }
             }
         }
+        endpointIntegrityUnavailable = endpointIntegrityKeyUnavailable
         brainURL = loadedBrainURL
         localModelBaseURL = loadedLocalModelBaseURL
         customBaseURLs = loadedCustomBaseURLs
@@ -1955,10 +2081,9 @@ final class AppState: ObservableObject {
         }
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
         if endpointTamperReset {
-            brainNote = tr(
-                "检测到服务端点配置异常，已重置为本机默认地址。如确需使用自定义服务，请在「\(BrainLaunch.serviceSettingsPath)」重新填写。",
-                "Endpoint settings could not be verified and were reset to local defaults. Re-enter any custom address in \(BrainLaunch.serviceSettingsPath)."
-            )
+            endpointIntegrityNote = Self.endpointTamperResetNote
+        } else if endpointIntegrityKeyUnavailable {
+            endpointIntegrityNote = Self.endpointIntegrityUnavailableNote
         }
         // Follow decisions only, without refreshing every window at pointer frame rate.
         confirmObservation = overlay.model.$confirm.removeDuplicates()
@@ -2437,6 +2562,7 @@ final class AppState: ObservableObject {
     func connect() {
         if usesSeedRealtime && live { endLive(notify: true) }
         cancelLiveStart()
+        pendingTaskError = nil
         arkFrameReady = false
         liveReady = false
         if answerIsProblem && (screenFailureNotice || answer == Self.screenPermissionMessage || answer == Self.screenStoppedMessage ||
@@ -2983,23 +3109,41 @@ final class AppState: ObservableObject {
             } else {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
+            if !l.on,
+               let reason = l.error?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !reason.isEmpty,
+               self.usesRaixis,
+               self.raixisStatus.isSignedIn,
+               self.testRun == nil,
+               Self.isAuthOrCreditError(code: l.error_code ?? "", category: l.error_category) {
+                self.lastTaskCreditRefreshAt = self.creditRefreshClock()
+                self.refreshRaixisAccount(showError: false)
+            }
             if !l.on && self.live {
                 let exhausted = self.voiceRetryCount >= Self.maxVoiceRetries
                 if self.retryLiveStream(l, client: s, wasReady: wasReady) { return }
                 let startup = (!wasReady || exhausted) && !self.usesDoubaoLive && !self.hostedStarDive && l.provider == self.selectedLiveProvider
-                self.endLive(notify: false, startupError: startup ? l.error : nil)
+                self.endLive(
+                    notify: false,
+                    startupError: startup ? l.error : nil,
+                    startupErrorCode: startup ? l.error_code : nil,
+                    startupErrorCategory: startup ? l.error_category : nil
+                )
                 // Account streams and Doubao clips report refusals under Voice.
                 if self.usesDoubaoLive || self.hostedStarDive, let reason = l.error, !reason.isEmpty {
                     let short = self.usesRaixis ? tr("连续语音已关闭", "Hands-free voice is off") : "Doubao Live is off"
-                    let full = self.hostedStarDive ? Self.localizeLiveError(reason) : reason
-                    self.notify(CompanionNotice(short: short, full: full), state: .error, pane: .voice)
+                    let full = Self.liveErrorText(reason: reason, code: l.error_code, category: l.error_category)
+                    let pane = Self.settingsPane(for: CompanionNotice.paneClass(code: l.error_code ?? "voice_task", category: l.error_category ?? "voice")) ?? .voice
+                    self.notify(CompanionNotice(short: short, full: full), state: .error, pane: pane)
                 }
             } else if !l.on && !self.live, let reason = l.error?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
                 // Unexpected disconnect while draining an audio-paused live task:
                 // clear stuck working state and surface the error.
                 if self.label == .working || self.label == .thinking { self.label = .idle }
                 self.progress(.idle)
-                if self.answer == nil { self.showProblem(Self.localizeLiveError(reason), pane: .models) }
+                let full = Self.liveErrorText(reason: reason, code: l.error_code, category: l.error_category)
+                let pane = Self.settingsPane(for: CompanionNotice.paneClass(code: l.error_code ?? "live_error", category: l.error_category)) ?? .models
+                if self.answer == nil { self.showProblem(full, pane: pane) }
             }
             self.flushPendingTaskTokenLimitApply()
         }
@@ -3061,7 +3205,6 @@ final class AppState: ObservableObject {
                 guard listeningReady else { return }
                 if (self.hostedVoice || self.usesStarDive), line.final == true, line.after_reply != true {
                     partialReply = nil
-                    if line.acting != true { self.clearTaskFeedback() }
                     self.answer = nil
                     self.questionOptions = []
                     self.surfaceStore.dismissEphemeral()
@@ -3091,7 +3234,6 @@ final class AppState: ObservableObject {
                     if self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
                     if !self.questionOptions.isEmpty { self.questionOptions = [] }
                     if self.usesStarDive && !self.answerIsProblem {
-                        if !activity.active { self.clearTaskFeedback() }
                         partialReply = nil
                         self.answer = nil
                         if self.turnProgress == .question {
@@ -3116,9 +3258,7 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.label = BuddyState(label: l.label)
             switch self.label {
-            case .paused:
-                self.feedbackSource = nil
-                self.progress(.idle)
+            case .paused: self.progress(.idle)
             case .thinking: self.progress(.thinking)
             case .working: self.progress(.working)
             case .listening, .idle:
@@ -3172,6 +3312,10 @@ final class AppState: ObservableObject {
         }
         s.events.error = { [weak self, weak s] e in
             guard let self, let s, self.session === s else { return }
+            if CompanionNotice.isNonTerminal(e) {
+                NSLog("StarDive: non-terminal error (%@)", e.code)
+                return
+            }
             if e.code == "accessibility", e.message == ScreenCapturer.needsAccessibility {
                 self.showProblem(e.message, pane: .privacy)
                 return
@@ -3189,10 +3333,6 @@ final class AppState: ObservableObject {
                 self.screenFailureNotice = true
                 return
             }
-            if self.usesSeedModel {
-                if e.code == "capture_start" { self.arkCaptureIssue = e.message }
-                self.barDetail = self.voiceErrorNotice(for: e)?.short ?? e.message
-            }
             self.onSessionError(e)
         }
         s.events.clock = { [weak self, weak s] c in
@@ -3202,106 +3342,65 @@ final class AppState: ObservableObject {
         s.events.log = { NSLog("StarDive: %@", $0) }
     }
 
-    private static let voiceErrorCodes: Set<String> = ["audio", "audio_busy", "audio_empty"]
-
-    func voiceErrorNotice(for e: ErrorEvent, chineseUI: Bool = SeedLanguage.chinese) -> CompanionNotice? {
-        guard e.code == "audio" else { return nil }
-        let msg = e.message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard msg.caseInsensitiveCompare("No speech heard") == .orderedSame else { return nil }
-        let short = chineseUI ? "未识别到语音" : "No speech heard"
-        let full = chineseUI
-            ? "未识别到语音。请靠近麦克风重试，或在「设置 → 语音」中检查麦克风与转写模型。"
-            : "No speech heard. Speak closer to the mic, or check your microphone and speech model in Settings > Voice."
-        return CompanionNotice(short: short, full: full)
-    }
-
-    // A task error can be followed immediately by stopped and then Listening.
-    // Keep only the existing short notice and its original expiry, never the wire message.
-    private struct FeedbackSource {
-        weak var client: ClientSession?
-        let record: String
-        let run: String
-        let revision: UInt64
-    }
-    @Published private var feedbackSource: FeedbackSource?
-    var stoppedTaskFeedback: String? {
-        guard let source = feedbackSource, let client = source.client, session === client,
-              status == .connected, let key = brainSession, !key.isEmpty,
-              label == .idle || label == .listening, turnProgress == .idle, !hasActiveTask,
-              overlay.model.state == .idle || overlay.model.state == .listening,
-              !answerIsProblem, source.revision == answerRevision, questionOptions.isEmpty,
-              !userInitiatedStop, taskFeedbackID != nil,
-              let task = tasks.first(where: { $0.id == source.record }),
-              source.run.hasPrefix(key + "/"), task.run == source.run,
-              task.state == "stopped", task.needsInput != true else { return nil }
-        return taskFeedbackText
-    }
-
-    private var taskFeedbackText: String?
-    private func clearTaskFeedback() {
-        guard let text = taskFeedbackText else { return }
-        taskFeedbackID = nil
-        feedbackSource = nil
-        taskFeedbackText = nil
-        if barDetail == text { barDetail = "" }
-        if overlay.model.confirm == nil, overlay.model.state == .error, overlay.model.labelText == text {
-            overlay.model.set(state: live ? .listening : .idle)
+    static func settingsPane(for paneClass: CompanionNotice.ErrorPaneClass) -> SettingsView.Pane? {
+        switch paneClass {
+        case .account: return .models
+        case .privacy: return .privacy
+        case .voice: return .voice
+        case .general: return nil
         }
     }
 
-    static func isAuthOrCreditError(code: String, message: String) -> Bool {
-        if code == "insufficient_credits" || code == "auth_expired" { return true }
-        let lower = message.lowercased()
-        if CompanionNotice.extractHTTPStatus(from: message) == "402"
-            || CompanionNotice.extractHTTPStatus(from: message) == "401" {
+    private var pendingTaskError: CompanionNotice.ErrorDecision?
+
+    static func isAuthOrCreditError(code: String, category: String? = nil) -> Bool {
+        if let cat = category?.trimmingCharacters(in: .whitespacesAndNewlines),
+           cat == "auth" || cat == "credits" {
             return true
         }
-        return lower.contains("4401") || lower.contains("4402")
-            || lower.contains("insufficient_credits")
-            || message.contains("积分") || message.contains("欠费")
-            || message.contains("登录已过期") || message.contains("重新登录")
+        switch code.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "insufficient_credits", "auth_expired", "unauthorized", "forbidden", "raixis_signin":
+            return true
+        default:
+            return false
+        }
     }
 
-    private var taskFeedbackID: UUID?
+    private func presentTerminalError(_ decision: CompanionNotice.ErrorDecision) {
+        let pane = Self.settingsPane(for: decision.paneClass)
+        if overlay.model.confirm == nil {
+            overlay.model.showError(decision.notice.short)
+        }
+        showProblem(decision.notice.full, pane: pane)
+        if usesSeedModel {
+            barDetail = decision.notice.short
+            terminalDetail = (answerRevision, true)
+        }
+    }
+
     private func onSessionError(_ e: ErrorEvent) {
-        taskFeedbackID = nil
-        feedbackSource = nil
-        if usesRaixis && raixisStatus.isSignedIn && testRun == nil && Self.isAuthOrCreditError(code: e.code, message: e.message) {
+        if e.code == "insert" || e.code == "bad_event" { self.insertFinished(ok: false) }
+        if let errTaskID = e.task_id, let activeRun = current?.run,
+           TaskBook.run(session: brainSession, task: errTaskID) != activeRun {
+            return
+        }
+        let decision = CompanionNotice.classify(e, taskActive: current != nil)
+        if !decision.showNow && !decision.shouldBuffer {
+            return
+        }
+        if usesRaixis && raixisStatus.isSignedIn && testRun == nil && Self.isAuthOrCreditError(code: e.code, category: e.category) {
             lastTaskCreditRefreshAt = creditRefreshClock()
             refreshRaixisAccount(showError: false)
         }
-        if let text = CompanionNotice.taskFeedback(code: e.code, message: e.message) {
-            guard overlay.model.confirm == nil, !waitingForDecision, !answerIsProblem else { return }
-            let ticket = UUID()
-            taskFeedbackID = ticket
-            taskFeedbackText = text
-            if (e.code == "unverified" || e.code == "stopped"), !userInitiatedStop,
-               let row = current, let run = row.run {
-                feedbackSource = FeedbackSource(client: session, record: row.id, run: run, revision: answerRevision)
-            }
-            if usesSeedModel { barDetail = text }
-            overlay.model.showError(text)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-                guard let self, self.taskFeedbackID == ticket else { return }
-                self.clearTaskFeedback()
-            }
+        if usesSeedModel && e.code == "capture_start" {
+            arkCaptureIssue = e.message
+        }
+        if decision.shouldBuffer {
+            pendingTaskError = decision
             return
         }
-        if e.code == "insert" || e.code == "bad_event" { self.insertFinished(ok: false) }
-        let pane: SettingsView.Pane? = Self.voiceErrorCodes.contains(e.code) ? .voice : nil
-        if let notice = voiceErrorNotice(for: e) {
-            overlay.model.showError(notice.short)
-            showProblem(notice.full, pane: .voice)
-            return
-        }
-        // A brief notice can temporarily cover a previous answer via the
-        // observed overlay state. Preserve that answer for copying afterwards.
-        let n = CompanionNotice.error(code: e.code, message: e.message)
-        if n.full != n.short || answer == nil {
-            showProblem(n.full, pane: pane)
-        } else {
-            problemPane = pane
-        }
+        pendingTaskError = nil
+        presentTerminalError(decision)
     }
 
     /// `replay`: History replay. The title may have been written by the model
@@ -3465,7 +3564,6 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
-        feedbackSource = nil
         userInitiatedStop = true
         lastFailedRequest = nil
         cancelCaptureInput(keepingLive: true)
@@ -4025,6 +4123,15 @@ final class AppState: ObservableObject {
     /// realtime stream (Qwen Live or Seed-Realtime). A retry reuses the desktop
     /// session and never replays audio captured while disconnected.
     private func retryLiveStream(_ state: LiveState, client: ClientSession, wasReady: Bool) -> Bool {
+        if let cat = state.error_category,
+           ["auth", "credits", "config", "safety", "permission", "voice"].contains(cat) {
+            return false
+        }
+        if let code = state.error_code,
+           ["rate_limited", "another_stardive", "auth_expired", "insufficient_credits",
+            "missing_key", "invalid_model", "forbidden", "unauthorized", "content_filter"].contains(code) {
+            return false
+        }
         guard usesSeedRealtime || usesStarDive, state.provider == selectedLiveProvider,
               let reason = state.error, wasReady || voiceRetryCount > 0,
               Self.isTransientLiveError(reason) else { return false }
@@ -4055,7 +4162,8 @@ final class AppState: ObservableObject {
         return true
     }
 
-    func endLive(notify: Bool, startupError: String? = nil, keepTask: Bool = false, discardAudioFirst: Bool = false) {
+    func endLive(notify: Bool, startupError: String? = nil, startupErrorCode: String? = nil,
+                 startupErrorCategory: String? = nil, keepTask: Bool = false, discardAudioFirst: Bool = false) {
         let draining = !keepTask && session?.hasDrainingLive == true
         guard live || draining else { return }
         if !live && draining {
@@ -4092,68 +4200,18 @@ final class AppState: ObservableObject {
         // ClientSession already showed the short error. Keep it while closing the
         // mic and offer the full reason without replacing a previous answer.
         if let reason = startupError?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
-            if answer == nil { showProblem(Self.localizeLiveError(reason), pane: .models) }
+            let full = Self.liveErrorText(reason: reason, code: startupErrorCode, category: startupErrorCategory)
+            let pane = Self.settingsPane(for: CompanionNotice.paneClass(code: startupErrorCode ?? "live_error", category: startupErrorCategory)) ?? .models
+            if answer == nil { showProblem(full, pane: pane) }
         } else if !preserveTask {
             overlay.model.set(state: .idle)
         }
     }
 
-    static func localizeLiveError(_ reason: String) -> String {
-        guard SeedLanguage.chinese else { return reason }
-        let lower = reason.lowercased()
-        if lower == "live session closed" {
-            return "实时语音会话已断开。"
-        }
-        if !reason.contains("积分") && !reason.contains("欠费")
-            && (CompanionNotice.extractHTTPStatus(from: reason) == "402" || lower.contains("4402")) {
-            return "锐识积分不足，请充值后恢复监听。"
-        }
-        if lower.contains("no qwen api key") || lower.contains("dashscope_api_key") || lower.contains("qwen_api_key") {
-            return "请先在「设置 → 模型与语音 → API 密钥」配置千问 API 密钥（DASHSCOPE_API_KEY），再重新开启实时语音。"
-        }
-        if let range = reason.range(of: #"\b([A-Z][A-Z0-9_]*_API_KEY)\b"#, options: .regularExpression),
-           lower.contains("add ") || lower.contains("missing") {
-            let keyName = String(reason[range])
-            return "请先在「设置 → 模型与语音 → API 密钥」配置 \(keyName)，再重新开启连续语音。"
-        }
-        if lower.contains("seed-realtime") && (lower.contains("timed out") || lower.contains("timeout")) {
-            return "豆包实时语音连接超时，请稍后重试。"
-        }
-        if lower.contains("seed-realtime") && (lower.contains("could not connect") || lower.contains("refused")) {
-            if let code = CompanionNotice.extractHTTPStatus(from: reason) {
-                return "豆包实时语音连接失败（HTTP \(code)），请检查网络或密钥后重试。"
-            }
-            return "无法连接豆包实时语音，请检查网络或密钥后重试。"
-        }
-        if lower.contains("invalidapikey") || lower.contains("invalid_api_key") {
-            return "千问 API 密钥无效或已过期，请检查密钥设置。"
-        }
-        if lower.contains("arrearage") || lower.contains("insufficientbalance") {
-            return "千问账户欠费或额度不足，请充值后再试。"
-        }
-        if lower.contains("throttling") || lower.contains("ratelimit") || lower.contains("rate_limit") {
-            return "千问实时请求过于频繁，请稍后重试。"
-        }
-        if lower.contains("modelnotfound") || lower.contains("model_not_found") || lower.contains("invalid_model") {
-            return "所选千问实时模型不可用，请检查模型配置。"
-        }
-        if lower.contains("data_inspection") || lower.contains("datainspection") || lower.contains("content_filter") || lower.contains("4422") {
-            return "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"
-        }
-        if lower == "realtime_timeout" {
-            return "千问实时响应超时，请稍后重试。"
-        }
-        if (lower.contains("qwen") || lower.contains("dashscope")) && (lower.contains("timed out") || lower.contains("timeout")) {
-            return "千问实时语音连接超时，请稍后重试。"
-        }
-        if (lower.contains("qwen") || lower.contains("dashscope"))
-            && (lower.contains("could not connect") || lower.contains("refused") || lower.contains("connection")) {
-            if let code = CompanionNotice.extractHTTPStatus(from: reason) {
-                return "千问实时语音连接失败（HTTP \(code)），请检查网络或密钥后重试。"
-            }
-            return "无法连接千问实时语音，请检查网络或密钥后重试。"
-        }
-        return CompanionNotice.error(code: "live", message: reason).full
+    /// Pass non-empty brain live errors through verbatim without prose-substring rewriting
+    /// (1:1 with Windows `format_brain_error`); fall back only by structured code/category.
+    static func liveErrorText(reason: String, code: String? = nil, category: String? = nil) -> String {
+        CompanionNotice.error(code: code ?? "live_error", message: reason, category: category).full
     }
 
     /// Push to talk: hold ⌃Space (open-source non-Qwen-Live modes only).
@@ -4306,9 +4364,13 @@ final class AppState: ObservableObject {
 
     // Dismissing a notification must not clear permission, sharing or approval state.
     func dismissProblemNotice() {
-        feedbackSource = nil
         guard answerIsProblem else { return }
-        if barDetail == answer { barDetail = "" }
+        if let detail = terminalDetail, detail.revision == answerRevision {
+            if detail.current { barDetail = "" }
+        } else if barDetail == answer {
+            barDetail = ""
+        }
+        terminalDetail = nil
         answerIsProblem = false
         answer = nil
         problemPane = nil
@@ -4463,20 +4525,28 @@ final class AppState: ObservableObject {
         let key = TaskBook.run(session: brainSession, task: t.task_id)
         let wasCurrent = current?.run == key
         if t.state == "active" && !wasCurrent {
-            clearTaskFeedback()
+            pendingTaskError = nil
             questionOptions = []
             if (hostedVoice || usesStarDive) && t.startedByUser && !answerIsProblem { answer = nil }
             userInitiatedStop = false
             if turnProgress != .working { progress(.thinking) }
         } else if t.state == "done" && wasCurrent {
+            pendingTaskError = nil
             lastFailedRequest = nil
             progress(t.needs_input == true ? .question : .done)
         } else if t.state == "stopped" && wasCurrent {
+            let buffered = pendingTaskError
+            pendingTaskError = nil
             if !userInitiatedStop && t.startedByUser && !t.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 lastFailedRequest = t.title
             }
+            let wasUserStop = userInitiatedStop
             userInitiatedStop = false
             progress(.idle)
+            if !wasUserStop, let buffered,
+               buffered.taskID == nil || buffered.taskID == t.task_id {
+                presentTerminalError(buffered)
+            }
         } else if t.state == "queued" && current == nil {
             progress(.waiting)
         }

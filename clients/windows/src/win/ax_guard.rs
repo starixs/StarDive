@@ -16,11 +16,13 @@ use freefall_client_core::privacy::TargetBinding;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Element,
-    UIA_ButtonControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HelpTextPropertyId, UIA_IsDialogPropertyId,
-    UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId,
-    UIA_TextControlTypeId, UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId,
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTreeWalker,
+    TreeScope_Element, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsDialogPropertyId,
+    UIA_IsPasswordPropertyId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
+    UIA_ProcessIdPropertyId, UIA_SplitButtonControlTypeId, UIA_TextControlTypeId, UIA_WindowControlTypeId,
+    UIA_WindowIsModalPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -180,6 +182,7 @@ fn open() -> windows::core::Result<(IUIAutomation, IUIAutomationCacheRequest)> {
         }
         // Optional properties may fail on older Windows builds; keep the worker alive.
         for prop in [
+            UIA_AutomationIdPropertyId,
             UIA_IsDialogPropertyId,
             UIA_WindowIsModalPropertyId,
             UIA_ClassNamePropertyId,
@@ -197,13 +200,67 @@ fn control_type_role(ct: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) 
         "Document"
     } else if ct == UIA_ComboBoxControlTypeId {
         "ComboBox"
-    } else if ct == UIA_ButtonControlTypeId {
+    } else if ct == UIA_ButtonControlTypeId || ct == UIA_SplitButtonControlTypeId {
         "Button"
+    } else if ct == UIA_HyperlinkControlTypeId {
+        "Link"
+    } else if ct == UIA_MenuItemControlTypeId {
+        "MenuItem"
     } else if ct == UIA_WindowControlTypeId {
         "Window"
     } else {
         "Control"
     }
+}
+
+fn is_actionable_child_text_type(ct: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) -> bool {
+    ct == UIA_ButtonControlTypeId
+        || ct == UIA_HyperlinkControlTypeId
+        || ct == UIA_MenuItemControlTypeId
+        || ct == UIA_SplitButtonControlTypeId
+}
+
+/// Recovers visible text from up to 4 direct `Text` or `Image` child nodes of an
+/// untitled actionable control (1:1 with macOS `LocalAXGuard.childActionLabel`).
+fn child_action_label(
+    walker: &IUIAutomationTreeWalker,
+    cache: &IUIAutomationCacheRequest,
+    elem: &IUIAutomationElement,
+    deadline: Instant,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let Ok(mut child) = (unsafe { walker.GetFirstChildElementBuildCache(elem, cache) }) else {
+        return String::new();
+    };
+    for _ in 0..4 {
+        if Instant::now() >= deadline || parts.len() >= 2 {
+            break;
+        }
+        let c_ct = unsafe { child.CachedControlType() }.unwrap_or_default();
+        let c_pw = unsafe { child.CachedIsPassword() }.is_ok_and(|b| b.as_bool());
+        if !c_pw && (c_ct == UIA_TextControlTypeId || c_ct == UIA_ImageControlTypeId) {
+            let candidate = unsafe { child.CachedName() }
+                .ok()
+                .map(|s| s.to_string().trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    unsafe { child.CachedHelpText() }
+                        .ok()
+                        .map(|s| s.to_string().trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(text) = candidate
+                && !parts.iter().any(|p| p == &text)
+            {
+                parts.push(text);
+            }
+        }
+        match unsafe { walker.GetNextSiblingElementBuildCache(&child, cache) } {
+            Ok(next) => child = next,
+            Err(_) => break,
+        }
+    }
+    parts.join(" ").chars().take(80).collect()
 }
 
 fn read_point(
@@ -342,29 +399,56 @@ fn extract_snapshot(
         .ok()
         .map(|s| s.to_string().trim().to_string())
         .unwrap_or_default();
-    let label = unsafe { elem.CachedHelpText() }
+    let help = unsafe { elem.CachedHelpText() }
         .ok()
         .map(|s| s.to_string().trim().to_string())
         .unwrap_or_default();
+    let identifier = unsafe { elem.CachedAutomationId() }
+        .ok()
+        .map(|s| s.to_string().trim().to_string())
+        .unwrap_or_default();
+    let mut label = String::new();
 
-    if Instant::now() >= deadline && title.is_empty() && label.is_empty() {
+    if Instant::now() >= deadline && title.is_empty() && help.is_empty() && identifier.is_empty() {
         return AxReadOutcome::TimedOut;
     }
 
-    // Walk up at most 6 parents to capture an enclosing dialog title & default button.
+    let walker = (Instant::now() < deadline)
+        .then(|| unsafe { uia.ControlViewWalker() }.ok())
+        .flatten();
+
+    if let Some(ref w) = walker
+        && is_actionable_child_text_type(ct)
+        && title.is_empty()
+        && help.is_empty()
+    {
+        label = child_action_label(w, cache, elem, deadline);
+    }
+
+    // Walk up at most 8 parents to capture an enclosing dialog title/default button
+    // or top-level window title (1:1 with macOS `LocalAXGuard.enclosingDialogContext`).
     let mut dialog = String::new();
     let mut default_button = String::new();
+    let mut window_title = String::new();
     if Instant::now() < deadline
-        && let Ok(walker) = unsafe { uia.ControlViewWalker() }
+        && let Some(ref walker) = walker
     {
         let mut cur = elem.clone();
-        for _ in 0..6 {
+        for _ in 0..8 {
             if Instant::now() >= deadline {
                 break;
             }
             let Ok(parent) = (unsafe { walker.GetParentElementBuildCache(&cur, cache) }) else {
                 break;
             };
+            let p_pid = unsafe { parent.CachedProcessId() }.unwrap_or(0) as u32;
+            let p_class = unsafe { parent.CachedClassName() }
+                .ok()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if p_class == "#32769" || (p_pid != 0 && p_pid != pid) {
+                break;
+            }
             let p_ct = unsafe { parent.CachedControlType() }.unwrap_or_default();
             let is_dialog_prop = unsafe { parent.GetCachedPropertyValue(UIA_IsDialogPropertyId) }
                 .ok()
@@ -374,10 +458,6 @@ fn extract_snapshot(
                 .ok()
                 .and_then(|v| bool::try_from(&v).ok())
                 .unwrap_or(false);
-            let p_class = unsafe { parent.CachedClassName() }
-                .ok()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
             let is_dialog =
                 is_dialog_prop || is_modal || (p_ct == UIA_WindowControlTypeId && p_class == crate::uia::DIALOG_CLASS);
             if is_dialog || p_ct == UIA_WindowControlTypeId {
@@ -418,28 +498,35 @@ fn extract_snapshot(
                     if !parts.is_empty() {
                         dialog = parts.join(" ").chars().take(120).collect();
                     }
+                    if include_default_button
+                        && Instant::now() < deadline
+                        && let Ok(hwnd) = (unsafe { parent.CachedNativeWindowHandle() })
+                    {
+                        default_button = query_dialog_default_button(hwnd);
+                    }
+                    break;
+                } else if !p_name.is_empty() {
+                    window_title = p_name.chars().take(120).collect();
+                    break;
                 }
-                if include_default_button
-                    && is_dialog
-                    && Instant::now() < deadline
-                    && let Ok(hwnd) = (unsafe { parent.CachedNativeWindowHandle() })
-                {
-                    default_button = query_dialog_default_button(hwnd);
-                }
-                break;
             }
             cur = parent;
         }
     }
 
-    let snap = AxTargetSnapshot {
+    let mut snap = AxTargetSnapshot {
         role,
         title,
         label,
         value: String::new(), // Never read user-entered field values.
+        help,
+        identifier,
         dialog,
         default_button,
     };
+    if snap.dialog.is_empty() && !window_title.is_empty() {
+        snap.dialog = freefall_client_core::ax_guard::high_risk_window_context(&snap, &window_title);
+    }
     if Instant::now() >= deadline
         && snap.dialog.is_empty()
         && snap.default_button.is_empty()

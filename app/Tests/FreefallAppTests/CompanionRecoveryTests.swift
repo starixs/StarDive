@@ -29,9 +29,9 @@ struct CompanionRecoveryTests {
         return (state, { starts }, { delays })
     }
 
-    /// A session that is wired like a real one but never started.
+    /// A session that is wired like a real one (including overlay) but never started.
     func session(_ state: AppState) -> ClientSession {
-        let s = ClientSession(config: SessionConfig())
+        let s = ClientSession(config: SessionConfig(), overlay: state.overlay)
         state.session = s
         state.wire(s)
         return s
@@ -100,55 +100,116 @@ struct CompanionRecoveryTests {
         state.showAnswer("The invoice total is 120 EUR.")
         #expect(!state.answerIsProblem)
         let message = "Task failed: ProviderError: HTTP 429 from api.example.com: rate limit reached for requests per minute"
-        s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "task", message: message))))
+        s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "task", message: message, terminal: true, category: "network"))))
         #expect(state.answerIsProblem)
-        #expect(state.answer?.contains("429") == true)
-        #expect(state.answer?.contains(tr("请稍等片刻或切换其他模型。", "Wait a minute or pick another model.")) == true)
-        // A short error is all on the companion: the answer stays.
+        #expect(state.answer == message)
+        // A short terminal error also surfaces in Corner Answer without length-based suppression (CAP-UX-02).
         state.showAnswer("The invoice total is 120 EUR.")
-        s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "audio_empty", message: "No audio: hold the talk keys"))))
-        #expect(state.answer == "The invoice total is 120 EUR." && !state.answerIsProblem)
+        s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "audio_empty", message: "No audio: hold the talk keys", terminal: true, category: "voice"))))
+        #expect(state.answer == "No audio: hold the talk keys" && state.answerIsProblem)
+        #expect(state.problemSettingsPane == .voice)
     }
 }
 
 extension CompanionRecoveryTests {
-    @Test func unverifiedFolderAndVoiceSubmissionDoNotPinTheIsland() throws {
+    @Test func terminalErrorsSurfaceConsistentlyRegardlessOfWordingAndNonTerminalStaysSilent() throws {
         let (state, _, _) = app()
         let s = session(state)
-        let message = "Task ended without verification: Could not verify the folder transition after the gesture."
-        for code in ["unverified", "voice_task"] {
-            let error = ErrorEvent(code: code, message: code == "voice_task" ? "本次请求未提交，请核对当前任务。" : message)
-            try s.handle(Envelope(type: EventType.error, ts: 0, data: JSONValue.from(error)))
-            #expect(!state.answerIsProblem)
-            #expect(state.overlay.model.labelText.contains(code == "voice_task" ? "请求" : "文件夹"))
-        }
-        for message in ["No new screen frame after the input.", "No visible navigation after the input.",
-                        "No new evidence of navigation while waiting."] {
-            s.events.error(ErrorEvent(code: "unverified", message: message))
-            #expect(!state.answerIsProblem && state.overlay.model.labelText.contains("画面"))
-        }
-        s.events.error(ErrorEvent(code: "stopped", message: "Task stopped: command failed or denied"))
-        #expect(!state.answerIsProblem && state.overlay.model.labelText.contains("已停止"))
-        state.showProblem("请检查录屏权限。", pane: .privacy)
-        s.events.error(ErrorEvent(code: "voice_task", message: "本次请求未提交。"))
-        #expect(state.answerIsProblem && state.answer == "请检查录屏权限。")
-    }
-}
 
-extension CompanionRecoveryTests {
-    @Test func localizedDirectoryFeedbackExpiresWithoutUserAction() async throws {
-        let (state, _, _) = app()
-        let s = session(state)
-        let message = "Task ended without verification: Could not verify the folder transition after the gesture."
-        try s.handle(Envelope(type: EventType.error, ts: 0,
-                              data: JSONValue.from(ErrorEvent(code: "unverified", message: message))))
-        #expect(state.overlay.model.labelText == "已发出双击，暂时无法确认文件夹是否打开。")
-        let deadline = ContinuousClock.now + .seconds(6)
-        while state.overlay.model.state == .error && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        #expect(state.overlay.model.state != .error)
+        // 1. Non-terminal step/retry error stays completely silent in Corner Answer and Island.
+        s.handle(try Envelope(
+            type: EventType.error,
+            ts: 1,
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Step 1 failed, retrying folder", terminal: false, task_id: "1", category: "task"))
+        ))
         #expect(!state.answerIsProblem && state.answer == nil)
+        #expect(state.overlay.model.state != .error)
+
+        // 2. Legacy unflagged error during an active task is buffered without flashing Island `.error`
+        //    or poisoning `barDetail`, and clears silently if the task succeeds.
+        state.status = .connected
+        state.brainSession = "s1"
+        state.barDetail = "Working smoothly"
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 1.5,
+            data: JSONValue.from(TaskUpdated(taskID: "2", state: "active", title: "Open app", origin: "user"))
+        ))
+        s.handle(try Envelope(
+            type: EventType.error,
+            ts: 2,
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Transient step hiccup"))
+        ))
+        #expect(!state.answerIsProblem && state.answer == nil)
+        #expect(state.overlay.model.state != .error)
+        #expect(state.barDetail == "Working smoothly")
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 2.5,
+            data: JSONValue.from(TaskUpdated(taskID: "2", state: "done", title: "Open app", origin: "user"))
+        ))
+        #expect(!state.answerIsProblem && state.answer == nil)
+        #expect(state.overlay.model.state == .done)
+        #expect(state.barDetail == "Working smoothly")
+
+        // 3. Legacy unflagged error during an active task flushes to Corner Answer when task stops,
+        //    while mismatched task_id errors from an older task are ignored completely.
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 2.8,
+            data: JSONValue.from(TaskUpdated(taskID: "3", state: "active", title: "Delete file", origin: "user"))
+        ))
+        s.handle(try Envelope(
+            type: EventType.error,
+            ts: 2.9,
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Stale error from task 2", terminal: true, task_id: "2", category: "task"))
+        ))
+        #expect(!state.answerIsProblem && state.answer == nil)
+        #expect(state.overlay.model.state != .error)
+        s.handle(try Envelope(
+            type: EventType.error,
+            ts: 3,
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Target vanished", task_id: "3"))
+        ))
+        #expect(!state.answerIsProblem)
+        #expect(state.overlay.model.state != .error)
+        s.handle(try Envelope(
+            type: EventType.taskUpdated,
+            ts: 3.5,
+            data: JSONValue.from(TaskUpdated(taskID: "3", state: "stopped", title: "Delete file", origin: "user"))
+        ))
+        #expect(state.answerIsProblem && state.answer == "Target vanished")
+        #expect(state.overlay.model.state == .error)
+
+        // 4. Same error code with folder/command/widget wording yields identical Corner Answer display (no prose hijacking).
+        for (code, message) in [
+            ("unverified", "Task ended without verification: Could not verify the folder transition after the gesture."),
+            ("unverified", "Widget transition could not be confirmed."),
+            ("stopped", "Task stopped: command failed or denied"),
+            ("stopped", "当前任务已停止。"),
+            ("voice_task", "本次请求未提交，请核对当前任务。"),
+        ] {
+            state.answer = nil
+            state.answerIsProblem = false
+            try s.handle(Envelope(
+                type: EventType.error,
+                ts: 4,
+                data: JSONValue.from(ErrorEvent(code: code, message: message, terminal: true))
+            ))
+            #expect(state.answerIsProblem, "\(code): terminal error must surface in Corner Answer")
+            #expect(state.answer == message, "\(code): non-empty brain message must pass through verbatim")
+        }
+
+        // 5. Structured category drives Settings pane routing regardless of prose wording or language.
+        state.answer = nil
+        state.answerIsProblem = false
+        try s.handle(Envelope(
+            type: EventType.error,
+            ts: 5,
+            data: JSONValue.from(ErrorEvent(code: "task", message: "Opaque failure XYZ", terminal: true, category: "permission"))
+        ))
+        #expect(state.answerIsProblem && state.answer == "Opaque failure XYZ")
+        #expect(state.problemSettingsPane == .privacy)
     }
 }
 
@@ -192,56 +253,77 @@ extension CompanionRecoveryTests {
 
 extension CompanionRecoveryTests {
     @Test(arguments: ["stopped", "unverified"])
-    func restingLabelKeepsTheCurrentShortTaskNotice(_ code: String) throws {
+    func terminalProblemSurvivesRestAndDismissalClearsItsDetail(_ code: String) throws {
         let (state, _, _) = app()
         state.onboarded = true
+        state.quietSessions = true
         state.tasks = []
         state.brainSession = "fixture"
         state.status = .connected
+        state.provider = Doubao.name
+        state.stardiveForArk = true
         state.overlay.model.announceStatus = { _, _ in }
-        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
-        state.session = client
-        state.wire(client)
-        // Retain the real in-memory task book, without publishing tasks to history or memory.
+        let client = session(state)
+        // Only explicit terminal events in this test. Keep task state in memory.
+        // Legacy error buffering needs the real task callback in the existing recovery suite.
         client.events.task = { [weak state] update in
             guard let state else { return }
             TaskBook.update(update, session: "fixture", mode: "drive", in: &state.tasks)
             state.progress(update.state == "active" ? .thinking : .idle)
         }
         let island = IslandSession(state: state)
-        func task(_ status: String, at time: Double) throws {
-            let update = TaskUpdated(taskID: "1", state: status, title: "Fixture", origin: "user")
+        func task(_ id: String, _ status: String, at time: Double) throws {
+            let update = TaskUpdated(taskID: id, state: status, title: "Fixture", origin: "user")
             client.handle(Envelope(type: EventType.taskUpdated, ts: time, data: try JSONValue.from(update)))
         }
-        try task("active", at: 1)
+        func resting(_ ts: Double) {
+            client.handle(Envelope(type: EventType.labelUpdated, ts: ts, data: ["label": "Listening"]))
+        }
+        try task("1", "active", at: 1)
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Thinking"]))
         island.refresh()
         #expect(island.phase == .processing)
-
         let message = code == "stopped" ? "Task stopped: command failed or denied"
             : "Task ended without verification: No new screen frame after the input."
-        let expected = try #require(CompanionNotice.taskFeedback(code: code, message: message))
-        let error = ErrorEvent(code: code, message: message)
-        client.handle(Envelope(type: EventType.error, ts: 3, data: try JSONValue.from(error)))
-        #expect(state.overlay.model.labelText == expected)
-        try task("stopped", at: 4)
-        client.handle(Envelope(type: EventType.labelUpdated, ts: 5, data: ["label": "Listening"]))
-        // Same main-actor batch. No wall time has passed for the four-second notice.
+        let failure = ErrorEvent(code: code, message: message, terminal: true, task_id: "1", category: "task")
+        client.handle(Envelope(type: EventType.error, ts: 3, data: try JSONValue.from(failure)))
+        let revision = state.answerRevision
+        #expect(!state.barDetail.isEmpty && state.answerIsProblem)
+        try task("1", "stopped", at: 4)
+        resting(5)
         island.refresh()
-        #expect(state.current == nil && state.tasks.first?.state == "stopped")
-        #expect(island.corner?.content == .text(expected))
-        #expect(!state.answerIsProblem && state.answer == nil)
-        #expect(state.pendingText.isEmpty && !state.live && !state.listening)
-        var oldRow = try #require(state.tasks.first)
-        let knownRun = oldRow.run
-        oldRow.run = "fixture/2"
-        state.tasks = [oldRow]
-        #expect(state.stoppedTaskFeedback == nil)
-        oldRow.run = knownRun
-        state.tasks = [oldRow]
-        #expect(state.stoppedTaskFeedback == expected)
+        let card = try #require(island.corner)
+        #expect(card.phase == .problem && card.content == .text(message))
+        #expect(card.revision == revision && state.answer == message)
+        #expect(island.armedTimeout == nil)
+        #expect(!state.live && !state.listening && state.pendingText.isEmpty)
         island.closeCorner()
+        resting(6)
         island.refresh()
-        #expect(island.corner == nil)
+        #expect(island.corner == nil && !state.answerIsProblem && state.answer == nil)
+        try task("2", "active", at: 7)
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 8, data: ["label": "Thinking"]))
+        island.refresh()
+        #expect(island.phase == .processing && island.content == nil)
+        #expect(state.barDetail.isEmpty)
+    }
+
+    @Test(arguments: ["short", "long", "different"])
+    func dismissingATerminalProblemKeepsAnyLaterDetail(_ replacement: String) {
+        let (state, _, _) = app()
+        state.onboarded = true
+        state.quietSessions = true
+        state.provider = Doubao.name
+        state.overlay.model.announceStatus = { _, _ in }
+        let client = session(state)
+        let body = replacement == "short" ? "Request rejected."
+            : "Task ended without verification: No new screen frame after the input."
+        client.events.error(ErrorEvent(code: "unverified", message: body, terminal: true, category: "task"))
+        #expect(state.answerIsProblem && state.answer == body && !state.barDetail.isEmpty)
+        #expect((state.barDetail == body) == (replacement == "short"))
+        let later = replacement == "different" ? "Current task state" : state.barDetail
+        state.barDetail = later
+        state.dismissProblemNotice()
+        #expect(state.barDetail == later && state.answer == nil && !state.answerIsProblem)
     }
 }

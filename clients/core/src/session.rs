@@ -8,9 +8,14 @@
 mod annotations;
 #[cfg(test)]
 mod feature_tests;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// High-risk dialog hint lifetime used to fail closed on Gate 4 AX timeouts
+/// (aligned 1:1 with macOS `ClientSession.focusHintLifetime = 0.75`).
+pub const DIALOG_HINT_TTL: Duration = Duration::from_millis(750);
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -199,23 +204,133 @@ type StateWireKey = (
     Option<(String, String, Option<String>, Option<String>)>,
 );
 
-// One outstanding legacy local confirmation per connection. No UIA text or draft leaves the device.
-struct LocalReview {
-    id: String,
-    token: String,
-    summary: String,
-    line: String,
-    mode: Mode,
-    epoch: Option<u64>,
-    held: Vec<String>,
-    mapping: Mapping,
-    point: Option<(i32, i32)>,
-    stamp: Vec<u8>,
-    last_interrupt: f64,
-    deadline: Instant,
-    checked: Instant,
-    shown: bool,
-    approved: bool,
+struct CapturedPost {
+    at: Option<Instant>,
+    via: Option<&'static str>,
+}
+
+/// Per-session `cmd_id` deduplicator (symmetric with macOS `SeenCommands.swift`).
+///
+/// Canonical brain IDs (`c_{:012}` for `n >= 1`, exact round-trip equality so
+/// `"c_1"` and `"c_000000000001"` never collide) are stored in sorted disjoint
+/// inclusive intervals `[(lo, hi)]` and never evicted during a session.
+/// Non-canonical / arbitrary string IDs are stored in a `HashSet` with a
+/// generous defensive FIFO cap (`65_536`).
+#[derive(Debug)]
+pub(crate) struct SeenCommands {
+    intervals: Vec<(u64, u64)>,
+    other_ids: HashSet<String>,
+    other_order: VecDeque<String>,
+    other_capacity: usize,
+}
+
+impl SeenCommands {
+    pub(crate) const DEFAULT_OTHER_CAPACITY: usize = 65_536;
+
+    pub(crate) fn new() -> Self {
+        Self::with_other_capacity(Self::DEFAULT_OTHER_CAPACITY)
+    }
+
+    pub(crate) fn with_other_capacity(other_capacity: usize) -> Self {
+        Self {
+            intervals: Vec::new(),
+            other_ids: HashSet::new(),
+            other_order: VecDeque::new(),
+            other_capacity: other_capacity.max(1),
+        }
+    }
+
+    pub(crate) fn parse_canonical(id: &str) -> Option<u64> {
+        let rest = id.strip_prefix("c_")?;
+        if rest.len() < 12 {
+            return None;
+        }
+        let bytes = rest.as_bytes();
+        if bytes.len() > 12 && bytes[0] == b'0' {
+            return None;
+        }
+        let mut value: u64 = 0;
+        for &b in bytes {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        }
+        (value >= 1).then_some(value)
+    }
+
+    /// Returns `true` the first time `id` is seen in this session, `false` on replay.
+    pub(crate) fn take(&mut self, id: &str) -> bool {
+        if let Some(n) = Self::parse_canonical(id) {
+            return self.take_canonical(n);
+        }
+        if self.other_ids.contains(id) {
+            return false;
+        }
+        let owned = id.to_string();
+        self.other_ids.insert(owned.clone());
+        self.other_order.push_back(owned);
+        if self.other_order.len() > self.other_capacity
+            && let Some(evicted) = self.other_order.pop_front()
+        {
+            self.other_ids.remove(&evicted);
+        }
+        true
+    }
+
+    fn take_canonical(&mut self, n: u64) -> bool {
+        if let Some(last) = self.intervals.last_mut() {
+            if n >= last.0 && n <= last.1 {
+                return false;
+            }
+            if last.1 < u64::MAX && n == last.1 + 1 {
+                last.1 = n;
+                return true;
+            }
+            if n > last.1 {
+                self.intervals.push((n, n));
+                return true;
+            }
+        }
+        let idx = self.intervals.partition_point(|&(lo, _)| lo <= n);
+        let merge_left = if idx > 0 {
+            let (_, l_hi) = self.intervals[idx - 1];
+            if n <= l_hi {
+                return false;
+            }
+            l_hi < u64::MAX && n == l_hi + 1
+        } else {
+            false
+        };
+        let merge_right = if idx < self.intervals.len() {
+            let (r_lo, _) = self.intervals[idx];
+            n < u64::MAX && n + 1 == r_lo
+        } else {
+            false
+        };
+        match (merge_left, merge_right) {
+            (true, true) => {
+                self.intervals[idx - 1].1 = self.intervals[idx].1;
+                self.intervals.remove(idx);
+            }
+            (true, false) => {
+                self.intervals[idx - 1].1 = n;
+            }
+            (false, true) => {
+                self.intervals[idx].0 = n;
+            }
+            (false, false) => {
+                self.intervals.insert(idx, (n, n));
+            }
+        }
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.intervals.clear();
+        self.other_ids.clear();
+        self.other_order.clear();
+    }
 }
 
 /// One outstanding Qwen Live Dialogue Consent challenge (1:1 with macOS
@@ -243,11 +358,6 @@ struct PendingDialogueConfirm {
     min_epoch: Option<u64>,
     physical_takeover_ts: Option<f64>,
     deadline: Instant,
-}
-
-enum ApprovedReview {
-    Legacy(LocalReview),
-    Dialogue(PendingDialogueConfirm),
 }
 
 fn dialogue_verb_tag(line: &Line) -> &'static str {
@@ -311,7 +421,6 @@ fn waypoints_within_px(a: &[(f64, f64)], b: &[(f64, f64)], max_px: f64) -> bool 
 }
 
 pub struct Client<T: Transport> {
-    review: Option<LocalReview>,
     dialogue_confirm: Option<PendingDialogueConfirm>,
     dialogue_diagnostics: Vec<(&'static str, Option<&'static str>, Option<i64>)>,
     pub cfg: ClientConfig,
@@ -388,9 +497,9 @@ pub struct Client<T: Transport> {
     last_halt_at: Option<f64>,
     /// True when `session.created` confirmed `discard_audio == true`.
     brain_discard_audio: bool,
-    /// Bounded 512-entry per-session deduplication ring for `computer.commands`
-    /// (`cmd_id`), matching macOS `SeenCommands.swift`.
-    seen_cmd_ids: VecDeque<String>,
+    /// Unlimited per-session canonical monotonic `cmd_id` deduplicator with
+    /// compressed interval storage (matching macOS `SeenCommands.swift`).
+    seen_cmd_ids: SeenCommands,
     /// Most recent finished command ID (updated only after a command finishes).
     last_finished_cmd_id: Option<String>,
     /// `last_finished_cmd_id` at the time `last_ax_focus` was refreshed.
@@ -398,9 +507,16 @@ pub struct Client<T: Transport> {
     /// Most recent non-password keyboard focus metadata, the probe frontmost state
     /// observed when it was read, and its timestamp (5 s TTL, never password).
     last_ax_focus: Option<(crate::protocol::AxFocus, Option<Option<TargetBinding>>, Instant)>,
-    /// Most recent `(owner, timestamp)` a high-risk dialog was observed (5 s TTL)
+    /// Most recent `(owner, timestamp)` a high-risk dialog was observed (`DIALOG_HINT_TTL` = 750 ms)
     /// so Gate 4 AX timeouts fail closed on that process even on non-sensitive turns.
     last_high_risk_dialog: Option<(Option<TargetBinding>, Instant)>,
+    /// Displays asleep, screen locked, or user session inactive (`CAP-LIFE-01`, symmetric
+    /// with macOS `ClientSession.displayAsleep`/`screenLocked`/`sessionInactive`).
+    display_asleep: bool,
+    screen_locked: bool,
+    session_inactive: bool,
+    /// Optional cross-thread host signal (e.g. Windows `session_lock.rs`) OR'd into `screens_asleep()`.
+    external_screen_unavailable: Option<Arc<AtomicBool>>,
 }
 
 impl<T: Transport> Client<T> {
@@ -421,7 +537,6 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
-            review: None,
             dialogue_confirm: None,
             dialogue_diagnostics: Vec::new(),
             frame_times: VecDeque::new(),
@@ -458,11 +573,15 @@ impl<T: Transport> Client<T> {
             escape_pressed: false,
             last_halt_at: None,
             brain_discard_audio: false,
-            seen_cmd_ids: VecDeque::with_capacity(512),
+            seen_cmd_ids: SeenCommands::new(),
             last_finished_cmd_id: None,
             last_ax_focus_cmd_id: None,
             last_ax_focus: None,
             last_high_risk_dialog: None,
+            display_asleep: false,
+            screen_locked: false,
+            session_inactive: false,
+            external_screen_unavailable: None,
         }
     }
 
@@ -512,6 +631,109 @@ impl<T: Transport> Client<T> {
         self.interrupted
     }
 
+    /// Attach a shared cross-thread flag driven by OS power/lock listeners so late
+    /// commands are rejected immediately with canonical zero-delivery `screen_unavailable`.
+    pub fn bind_screen_unavailable(&mut self, flag: Arc<AtomicBool>) {
+        self.external_screen_unavailable = Some(flag);
+    }
+
+    /// True when the display is asleep, the screen is locked, or the OS user session is inactive
+    /// (symmetric with macOS `ClientSession.screensAsleep`).
+    pub fn screens_asleep(&self) -> bool {
+        self.display_asleep
+            || self.screen_locked
+            || self.session_inactive
+            || self
+                .external_screen_unavailable
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn on_screen_unavailable_transition(&mut self) {
+        self.wake = None;
+        self.clear_pending_inspect();
+        self.dialogue_confirm = None;
+        self.last_ax_focus = None;
+        self.last_high_risk_dialog = None;
+        if !self.queue.is_empty() {
+            let at = self.now();
+            while let Some(skipped) = self.queue.pop_front() {
+                self.finished.push(CommandResult {
+                    cmd_id: skipped.cmd_id,
+                    ok: false,
+                    at,
+                    error: Some("screen_unavailable".into()),
+                    observed: json!({ "via": "none", "posted": "0" }),
+                });
+            }
+        }
+        if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+            self.release_input();
+        }
+        self.sync_agent_busy(false);
+        if let Some(overlay) = self.b.overlay.as_mut() {
+            overlay.clear();
+        }
+    }
+
+    fn reject_commands_screen_unavailable(&mut self, cmds: &[WireCommand]) -> Result<(), String> {
+        self.on_screen_unavailable_transition();
+        let at = self.now();
+        for cmd in cmds {
+            if !cmd.cmd_id.is_empty() && !self.seen_cmd_ids.take(&cmd.cmd_id) {
+                continue;
+            }
+            self.finished.push(CommandResult {
+                cmd_id: cmd.cmd_id.clone(),
+                ok: false,
+                at,
+                error: Some("screen_unavailable".into()),
+                observed: json!({ "via": "none", "posted": "0" }),
+            });
+        }
+        self.send_results()
+    }
+
+    /// Convenience setter matching macOS `ClientSession.screensAsleep`: setting `true` marks
+    /// the display asleep; setting `false` clears all local screen-availability gates.
+    pub fn set_screens_asleep(&mut self, asleep: bool) {
+        let was_asleep = self.screens_asleep();
+        if asleep {
+            self.display_asleep = true;
+        } else {
+            self.display_asleep = false;
+            self.screen_locked = false;
+            self.session_inactive = false;
+        }
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_display_asleep(&mut self, asleep: bool) {
+        let was_asleep = self.screens_asleep();
+        self.display_asleep = asleep;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_screen_locked(&mut self, locked: bool) {
+        let was_asleep = self.screens_asleep();
+        self.screen_locked = locked;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_session_inactive(&mut self, inactive: bool) {
+        let was_asleep = self.screens_asleep();
+        self.session_inactive = inactive;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
     pub fn brain_discard_audio(&self) -> bool {
         self.brain_discard_audio
     }
@@ -558,6 +780,10 @@ impl<T: Transport> Client<T> {
     /// Publish `client.state` with live cursor position, held keys, and scoped
     /// frontmost app on the single shared display (matching macOS `ClientSession.publishState`).
     pub fn sync_state(&mut self) -> Result<(), String> {
+        if self.screens_asleep() {
+            self.last_ax_focus = None;
+            return Ok(());
+        }
         let held = self.b.input.held();
         let held_reason = self.frames_held.as_ref().map(|(why, _)| why.clone());
         let prev_had_state = self
@@ -595,8 +821,10 @@ impl<T: Transport> Client<T> {
                 }
                 let focus_title = if !snap.title.is_empty() {
                     snap.title.clone()
-                } else {
+                } else if !snap.label.is_empty() {
                     snap.label.clone()
+                } else {
+                    snap.help.clone()
                 };
                 let role = normalize_focus_role(&snap.role);
                 if !role.is_empty() && (!focus_title.is_empty() || !snap.dialog.is_empty() || role != "control") {
@@ -759,7 +987,6 @@ impl<T: Transport> Client<T> {
 
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
-        self.review = None;
         self.dialogue_confirm = None;
         self.frames_held = None;
         self.frames_held_pending_since = None;
@@ -863,7 +1090,7 @@ impl<T: Transport> Client<T> {
         // does not prove it; one that does not answer is no more ours.
         while Instant::now() < deadline {
             if self.final_gate.stopped() {
-                return Err("input: stopped".into());
+                return Err("mode_unavailable: stopped".into());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let wait = if self.final_gate.run().is_some() {
@@ -971,55 +1198,10 @@ impl<T: Transport> Client<T> {
             && self.cfg.mode == Mode::Drive
     }
 
-    fn unchanged(&mut self, r: &LocalReview) -> bool {
-        self.local_review_enabled()
-            && !self.stopped
-            && r.held == self.b.input.held()
-            && self.final_gate.last_interrupt_ts() == r.last_interrupt
-            && self.frames.back().is_some_and(|(_, m)| *m == r.mapping)
-            && Instant::now() < r.deadline
-            && self.b.capture.review_stamp(self.cfg.scope.display(), r.point).as_ref() == Some(&r.stamp)
-            && self.final_gate.last_interrupt_ts() == r.last_interrupt
-            && Instant::now() < r.deadline
-    }
-
-    pub fn review_active(&self, id: &str) -> bool {
-        !self.stopped()
-            && self
-                .review
-                .as_ref()
-                .is_some_and(|r| r.id == id && r.shown && Instant::now() < r.deadline)
-    }
-
-    fn check_waiting_review(&mut self) {
-        if let Some(mut r) = self.review.take() {
-            if r.checked.elapsed() >= Duration::from_millis(80) {
-                if !self.unchanged(&r) {
-                    return;
-                }
-                r.checked = Instant::now();
-            }
-            self.review = Some(r);
-        }
-    }
-
     /// Answer a pending `confirm.request` (used when `ConfirmPolicy::Defer` is active).
     pub fn send_confirm_reply(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
         if approved && self.stopped() {
-            return Err("input: stopped".into());
-        }
-        let mut approved = approved;
-        if confirm_id.starts_with("local-") {
-            approved &= self.review_active(confirm_id);
-            if self.review.as_ref().is_some_and(|r| r.id == confirm_id) {
-                if approved {
-                    if let Some(r) = &mut self.review {
-                        r.approved = true;
-                    }
-                } else {
-                    self.review = None;
-                }
-            }
+            return Err("mode_unavailable: stopped".into());
         }
         self.send(
             ev::CONFIRM_REPLY,
@@ -1149,7 +1331,6 @@ impl<T: Transport> Client<T> {
     }
 
     fn clear_transient_observations(&mut self) {
-        self.review = None;
         self.dialogue_confirm = None;
         self.last_ax_focus = None;
         self.last_ax_focus_cmd_id = None;
@@ -1243,7 +1424,7 @@ impl<T: Transport> Client<T> {
         if !self.b.capture.supports_local_sampling() {
             return Ok(SampleResult::Unsupported);
         }
-        if self.sharing_stopped()? {
+        if self.screens_asleep() || self.sharing_stopped()? {
             return Ok(SampleResult::Idle { captured_at: None });
         }
         // Reuse the last validated plan so 30 FPS local sampling does not
@@ -1300,7 +1481,7 @@ impl<T: Transport> Client<T> {
         let inspect_max_edge = inspect.map(|req| req.max_edge.clamp(1280, 4096));
         let inspect_region = inspect.and_then(|req| req.region);
         self.last_inspect_was_roi = false;
-        if self.sharing_stopped()? {
+        if self.screens_asleep() || self.sharing_stopped()? {
             return Ok(false);
         }
         // Live layout first (#748): bounds and input must agree
@@ -1355,7 +1536,6 @@ impl<T: Transport> Client<T> {
                 let since = *self.frames_held_pending_since.get_or_insert(now);
                 if now - since >= 2.0 {
                     self.dialogue_confirm = None;
-                    self.review = None;
                     self.last_ax_focus = None;
                     if self.frames_held.is_none() {
                         self.frames_held = Some(("password".into(), since));
@@ -1533,6 +1713,22 @@ impl<T: Transport> Client<T> {
             Some(text) => Some(Incoming::Text(text)),
             None => self.t.recv(timeout)?,
         };
+        if self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+            if let Some(Incoming::Text(ref t)) = incoming
+                && let Ok(BrainEvent::Commands(ref c)) = BrainEvent::parse(t)
+            {
+                let event = BrainEvent::Commands(c.clone());
+                self.reject_commands_screen_unavailable(&c.cmds)?;
+                if self.final_gate.stopped() {
+                    self.send_user_stop()?;
+                }
+                return Ok(Some(event));
+            }
+        }
+        if !self.finished.is_empty() {
+            self.send_results()?;
+        }
         if self.final_gate.stopped() {
             self.send_user_stop()?;
             return Ok(None);
@@ -1544,6 +1740,7 @@ impl<T: Transport> Client<T> {
                 if let Ok((MediaKind::VoiceOut, ts, seq, payload)) = media::decode(&bytes)
                     && !payload.is_empty()
                     && !self.stopped()
+                    && !self.screens_asleep()
                 {
                     self.voice_frames_received = self.voice_frames_received.saturating_add(1);
                     if let Some(voice) = self.voice_output.as_mut() {
@@ -1568,9 +1765,6 @@ impl<T: Transport> Client<T> {
                 self.seen_cmd_ids.clear();
             }
             BrainEvent::Label(l) => {
-                if l.label == "Working" && self.review.as_ref().is_some_and(|r| r.shown && !r.approved) {
-                    self.review = None;
-                }
                 if l.label == "Paused" {
                     self.flush_voice();
                 }
@@ -1590,7 +1784,7 @@ impl<T: Transport> Client<T> {
                 push_bounded(&mut self.labels, l.label.clone());
             }
             BrainEvent::InkDraw(ink) => {
-                if self.stopped() {
+                if self.stopped() || self.screens_asleep() {
                     return Ok(());
                 }
                 if ink.shape == "clear" {
@@ -1636,16 +1830,13 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone()),
             BrainEvent::Error(e) => push_bounded(&mut self.log, format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
+                if self.screens_asleep() {
+                    return self.reject_commands_screen_unavailable(&c.cmds);
+                }
                 let mut fresh: Vec<WireCommand> = Vec::with_capacity(c.cmds.len());
                 for cmd in &c.cmds {
-                    if !cmd.cmd_id.is_empty() {
-                        if self.seen_cmd_ids.iter().any(|id| id == &cmd.cmd_id) {
-                            continue;
-                        }
-                        if self.seen_cmd_ids.len() >= 512 {
-                            self.seen_cmd_ids.pop_front();
-                        }
-                        self.seen_cmd_ids.push_back(cmd.cmd_id.clone());
+                    if !cmd.cmd_id.is_empty() && !self.seen_cmd_ids.take(&cmd.cmd_id) {
+                        continue;
                     }
                     fresh.push(cmd.clone());
                 }
@@ -1664,17 +1855,6 @@ impl<T: Transport> Client<T> {
                 // Match macOS ClientSession.confirm(_:): a new explicit confirmation request
                 // supersedes any previously issued Dialogue Consent token.
                 self.dialogue_confirm = None;
-                if let Some(local) = &mut self.review {
-                    if !local.shown
-                        && r.confirm_id == local.id
-                        && r.summary == local.summary
-                        && r.cmd_id.as_deref() == local.id.strip_prefix("local-")
-                    {
-                        local.shown = true;
-                    } else {
-                        self.review = None;
-                    }
-                }
                 if self.cfg.confirm == ConfirmPolicy::Defer {
                     push_bounded(&mut self.log, format!("confirm deferred: {}", r.summary));
                 } else {
@@ -1689,7 +1869,7 @@ impl<T: Transport> Client<T> {
                     )?;
                 }
             }
-            BrainEvent::AxQuery(_) if self.sharing_stopped()? => return Ok(()),
+            BrainEvent::AxQuery(_) if self.screens_asleep() || self.sharing_stopped()? => return Ok(()),
             BrainEvent::AxQuery(q) => {
                 // A directory query cannot be satisfied by a general AX tree.
                 let directory = q.directory_frame.is_some()
@@ -1774,6 +1954,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::FrameRequest(req) => {
                 if !self.stopped
+                    && !self.screens_asleep()
                     && self.frames_held.is_none()
                     && self.b.capture.supports_frame_inspect()
                     && (1280..=4096).contains(&req.max_edge)
@@ -1861,8 +2042,13 @@ impl<T: Transport> Client<T> {
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
-        let mut had_finished = false;
+        let mut had_finished = !self.finished.is_empty();
         while let Some(c) = self.queue.front().cloned() {
+            if self.screens_asleep() {
+                self.on_screen_unavailable_transition();
+                had_finished = !self.finished.is_empty();
+                break;
+            }
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
             if self.poll_user()? != Decision::Ignore {
@@ -1924,7 +2110,7 @@ impl<T: Transport> Client<T> {
                         ok: false,
                         at,
                         error: Some("stale_target".into()),
-                        observed: Some(json!({ "via": "none", "posted": "0" })),
+                        observed: json!({ "via": "none", "posted": "0" }),
                     });
                     had_finished = true;
                 }
@@ -1976,7 +2162,7 @@ impl<T: Transport> Client<T> {
                     ok: false,
                     at,
                     error: Some("stale_context".into()),
-                    observed: Some(json!({ "via": "none", "posted": "0" })),
+                    observed: json!({ "via": "none", "posted": "0" }),
                 });
             } else {
                 kept.push_back(cmd);
@@ -1993,7 +2179,7 @@ impl<T: Transport> Client<T> {
         let results = std::mem::take(&mut self.finished);
         // Keep the single-use proof out of the resident client's result history.
         for mut result in results.iter().cloned() {
-            if let Some(Value::Object(fields)) = &mut result.observed {
+            if let Value::Object(fields) = &mut result.observed {
                 fields.remove("confirm_token");
             }
             push_bounded(&mut self.results, result);
@@ -2009,16 +2195,19 @@ impl<T: Transport> Client<T> {
         let _ = self.b.input.take_drive_type_verified();
         let _ = self.b.ax.take_posted_at();
         let mut pointer_anim: Option<(u64, &'static str)> = None;
+        let mut captured_post: Option<CapturedPost> = None;
         let pre_run = Instant::now();
-        let pending = self.review.take();
         let dialogue_pending = if c.confirm_token.is_some() || !preserves_dialogue_confirm(&c.line) {
             self.dialogue_confirm.take()
         } else {
             None
         };
-        // Take both challenges before validation so failed, mismatched, and tokenless retries
+        // Take any pending challenge before validation so failed, mismatched, and tokenless retries
         // cannot reuse an earlier single-use token.
-        let outcome = if let Some(incoming_token) = c.confirm_token.as_ref() {
+        let outcome = if self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+            Err("screen_unavailable".into())
+        } else if let Some(incoming_token) = c.confirm_token.as_ref() {
             if let Some(d) = dialogue_pending {
                 if d.token != *incoming_token {
                     self.push_dialogue_diag("dialogue_retry_reject", Some("token_mismatch"), None);
@@ -2049,22 +2238,9 @@ impl<T: Transport> Client<T> {
                         self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
                         Err("stale_target".into())
                     } else {
-                        self.run(c, Some(ApprovedReview::Dialogue(d)), &mut pointer_anim)
+                        self.run(c, Some(d), &mut pointer_anim, &mut captured_post)
                     }
                 }
-            } else if let Some(r) = pending.filter(|r| {
-                r.approved
-                    && r.token == *incoming_token
-                    && r.id.strip_prefix("local-") == Some(&c.cmd_id)
-                    && c.line == r.line
-                    && c.epoch == r.epoch
-                    && c.mode.unwrap_or(self.cfg.mode) == r.mode
-                    && c.confirm_handoff.is_none()
-                    && c.after_click.is_none()
-                    && c.element.is_none()
-                    && c.open_folder.is_none()
-            }) {
-                self.run(c, Some(ApprovedReview::Legacy(r)), &mut pointer_anim)
             } else {
                 if incoming_token.starts_with("cfm_") {
                     self.push_dialogue_diag("dialogue_retry_reject", Some("no_pending"), None);
@@ -2072,10 +2248,8 @@ impl<T: Transport> Client<T> {
                 self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
                 Err("stale_target".into())
             }
-        } else if pending.is_some() && c.line != "release all" {
-            Err("stale_target".into())
         } else {
-            self.run(c, None, &mut pointer_anim)
+            self.run(c, None, &mut pointer_anim, &mut captured_post)
         };
         let post_run = Instant::now();
         self.sync_agent_busy(false);
@@ -2084,10 +2258,21 @@ impl<T: Transport> Client<T> {
                 overlay.finish_pointer(serial, outcome.is_ok(), verb);
             }
         }
-        let input_posted = self.b.input.take_posted_at();
-        let input_via = self.b.input.take_posted_via();
+        let (input_posted, input_via) = match captured_post {
+            Some(captured) => {
+                // Drain any residual fields in case let_go() touched them.
+                let _ = self.b.input.take_posted_at();
+                let _ = self.b.input.take_posted_via();
+                (captured.at, captured.via)
+            }
+            None => (self.b.input.take_posted_at(), self.b.input.take_posted_via()),
+        };
         let ax_posted = self.b.ax.take_posted_at();
-        let at = post_run.saturating_duration_since(self.started).as_secs_f64();
+        let at_instant = input_posted
+            .or(ax_posted)
+            .filter(|&t| t >= self.started && t <= post_run)
+            .unwrap_or(post_run);
+        let at = at_instant.saturating_duration_since(self.started).as_secs_f64();
         match outcome {
             Ok(observed) => {
                 let real_action = observed
@@ -2106,7 +2291,7 @@ impl<T: Transport> Client<T> {
                     ok: true,
                     at,
                     error: None,
-                    observed: Some(observed),
+                    observed,
                 }
             }
             Err(error) => {
@@ -2125,19 +2310,18 @@ impl<T: Transport> Client<T> {
                 // a client-side zero-delivery veto for an executed action in the replay lock.
                 let zero_delivery = input_posted.is_none() && ax_posted.is_none();
                 let observed = if zero_delivery {
-                    Some(if error == "local_ax_guard_confirm" {
+                    if error == "local_ax_guard_confirm" {
                         if let Some(d) = &self.dialogue_confirm {
                             json!({"via":"none","posted":"0","confirm_token":d.token,"confirm_summary":d.summary})
-                        } else if let Some(r) = &self.review {
-                            json!({"via":"none","posted":"0","confirm_token":r.token,"confirm_summary":r.summary})
                         } else {
                             json!({"via":"none","posted":"0"})
                         }
                     } else {
                         json!({"via":"none","posted":"0"})
-                    })
+                    }
                 } else if error == "effect_unknown" {
-                    Some(json!({ "via": "hid-events", "quit": "unverified" }))
+                    let via = input_via.unwrap_or("hid-events");
+                    json!({ "via": via, "posted": "unknown", "quit": "unverified" })
                 } else {
                     let mode = c.mode.unwrap_or(self.cfg.mode);
                     let via = input_via.unwrap_or(if ax_posted.is_some() {
@@ -2147,7 +2331,7 @@ impl<T: Transport> Client<T> {
                     } else {
                         "hid-events"
                     });
-                    Some(json!({ "via": via, "posted": "unknown" }))
+                    json!({ "via": via, "posted": "unknown" })
                 };
                 CommandResult {
                     cmd_id: c.cmd_id.clone(),
@@ -2211,7 +2395,14 @@ impl<T: Transport> Client<T> {
         c: &WireCommand,
         events: &[plan::PlannedEvent],
         outcome: Result<&'static str, String>,
+        captured_post: &mut Option<CapturedPost>,
     ) -> Result<Value, String> {
+        // Capture delivery timestamps BEFORE `release_input()` -> `let_go()` runs,
+        // so no backend `let_go()` can wipe or overwrite a failed command's receipt.
+        *captured_post = Some(CapturedPost {
+            at: self.b.input.take_posted_at(),
+            via: self.b.input.take_posted_via(),
+        });
         match outcome {
             Ok(via) => Ok(json!({ "via": via })),
             Err(e) => {
@@ -2295,8 +2486,9 @@ impl<T: Transport> Client<T> {
     fn run(
         &mut self,
         c: &WireCommand,
-        approved: Option<ApprovedReview>,
+        approved: Option<PendingDialogueConfirm>,
         pointer_anim: &mut Option<(u64, &'static str)>,
+        captured_post: &mut Option<CapturedPost>,
     ) -> Result<Value, String> {
         if c.after_click.is_some() || c.open_folder.is_some() {
             return Err("stale_target".into());
@@ -2323,7 +2515,7 @@ impl<T: Transport> Client<T> {
         let line = match lines::parse(&c.line) {
             Ok(line) => line,
             Err(e) => {
-                if matches!(approved, Some(ApprovedReview::Dialogue(_))) {
+                if approved.is_some() {
                     self.push_dialogue_diag("dialogue_retry_reject", Some("cmd_mismatch"), None);
                     self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
                     return Err("stale_target".into());
@@ -2334,7 +2526,7 @@ impl<T: Transport> Client<T> {
         // Validate Dialogue Consent command binding BEFORE any early return
         // (`wait`/`say`/`release all`/`open`) so a token minted for `click` can
         // never execute an unrelated `open "App"` or noop command (Mac parity).
-        if let Some(ApprovedReview::Dialogue(ref d)) = approved {
+        if let Some(ref d) = approved {
             let matches_line = if d.is_click {
                 ax_guard::needs_pointer_review(&line) && dialogue_verb_tag(&line) == d.verb
             } else {
@@ -2387,7 +2579,9 @@ impl<T: Transport> Client<T> {
         if let Line::Open { target } = &line {
             self.last_open_id = None;
             let receipt = self.open(target)?;
-            if receipt.get("via").and_then(Value::as_str) == Some("windows-app") {
+            if receipt.get("via").and_then(Value::as_str) == Some("workspace")
+                && receipt.get("open").and_then(Value::as_str) == Some("app")
+            {
                 self.last_open_id = Some(c.cmd_id.clone());
             }
             return Ok(receipt);
@@ -2534,7 +2728,7 @@ impl<T: Transport> Client<T> {
                         fy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                         FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
                     ) {
-                        if matches!(approved, Some(ApprovedReview::Dialogue(_))) {
+                        if approved.is_some() {
                             self.push_dialogue_diag("dialogue_retry_reject", Some("gate3_roi"), None);
                         }
                         self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
@@ -2590,78 +2784,68 @@ impl<T: Transport> Client<T> {
                     .collect(),
                 _ => Vec::new(),
             };
-            let point = point_f.map(|(x, y)| (x.round() as i32, y.round() as i32));
-            if let Some(approved_review) = approved {
-                match approved_review {
-                    ApprovedReview::Legacy(r) => {
-                        if point != r.point || mapping != r.mapping || !self.unchanged(&r) {
-                            return Err("stale_target".into());
-                        }
+            if let Some(d) = approved {
+                let cmd_matches = if d.is_click {
+                    dialogue_verb_tag(&line) == d.verb
+                        && points_within_px(point_f, d.point, 2.5)
+                        && points_within_px(drop_point_f, d.drop_point, 2.5)
+                        && waypoints_within_px(&drag_waypoints_f, &d.waypoints, 2.5)
+                } else {
+                    c.line == d.line
+                };
+                if !cmd_matches {
+                    self.push_dialogue_diag("dialogue_retry_reject", Some("cmd_mismatch"), None);
+                    self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                    return Err("stale_target".into());
+                }
+                let (rec_supported, current_recipient) = self.resolve_review_recipient(point_f);
+                if d.recipient_supported {
+                    if d.recipient.is_none() || !rec_supported || current_recipient.is_none() {
+                        self.push_dialogue_diag("dialogue_retry_reject", Some("recipient_none"), None);
+                        self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                        return Err("stale_target".into());
                     }
-                    ApprovedReview::Dialogue(d) => {
-                        let cmd_matches = if d.is_click {
-                            dialogue_verb_tag(&line) == d.verb
-                                && points_within_px(point_f, d.point, 2.5)
-                                && points_within_px(drop_point_f, d.drop_point, 2.5)
-                                && waypoints_within_px(&drag_waypoints_f, &d.waypoints, 2.5)
-                        } else {
-                            c.line == d.line
-                        };
-                        if !cmd_matches {
-                            self.push_dialogue_diag("dialogue_retry_reject", Some("cmd_mismatch"), None);
-                            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
-                            return Err("stale_target".into());
-                        }
-                        let (rec_supported, current_recipient) = self.resolve_review_recipient(point_f);
-                        if d.recipient_supported {
-                            if d.recipient.is_none() || !rec_supported || current_recipient.is_none() {
-                                self.push_dialogue_diag("dialogue_retry_reject", Some("recipient_none"), None);
-                                self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
-                                return Err("stale_target".into());
-                            }
-                            if current_recipient != d.recipient {
-                                self.push_dialogue_diag("dialogue_retry_reject", Some("recipient_changed"), None);
-                                self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
-                                return Err("stale_target".into());
-                            }
-                        }
-                        if d.is_click || d.is_focus_key {
-                            let budget = ax_guard::APPROVED_QUERY_BUDGET_MS;
-                            let current_ax = if let Some(pt) = point_f {
-                                self.inspect_pointer_outcome(pt, drop_point_f, &drag_waypoints_f, budget)
-                            } else {
-                                self.b.ax.review_focused_with_budget(None, budget)
-                            };
-                            let ax_reject: Option<&'static str> = if let Some(ref orig) = d.snapshot {
-                                match &current_ax {
-                                    ax_guard::AxReadOutcome::Resolved(snap) if snap == orig => None,
-                                    ax_guard::AxReadOutcome::Resolved(_) => Some("ax_changed"),
-                                    ax_guard::AxReadOutcome::TimedOut => Some("ax_timeout"),
-                                    ax_guard::AxReadOutcome::Empty => Some("ax_empty"),
-                                    ax_guard::AxReadOutcome::Unavailable(_) => Some("ax_unavail"),
-                                }
-                            } else if !d.is_send_chord
-                                && current_ax
-                                    .snapshot()
-                                    .is_some_and(|s| ax_guard::match_risk_keyword(s, d.is_return_submit).is_some())
-                            {
-                                Some("ax_unseen_risk")
-                            } else {
-                                None
-                            };
-                            if let Some(reason) = ax_reject {
-                                self.push_dialogue_diag("dialogue_retry_reject", Some(reason), None);
-                                self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
-                                return Err("stale_target".into());
-                            }
-                        }
-                        self.push_dialogue_diag(
-                            "dialogue_retry_ok",
-                            Some(if d.is_click { "click" } else { "key" }),
-                            None,
-                        );
+                    if current_recipient != d.recipient {
+                        self.push_dialogue_diag("dialogue_retry_reject", Some("recipient_changed"), None);
+                        self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                        return Err("stale_target".into());
                     }
                 }
+                if d.is_click || d.is_focus_key {
+                    let budget = ax_guard::APPROVED_QUERY_BUDGET_MS;
+                    let current_ax = if let Some(pt) = point_f {
+                        self.inspect_pointer_outcome(pt, drop_point_f, &drag_waypoints_f, budget)
+                    } else {
+                        self.b.ax.review_focused_with_budget(None, budget)
+                    };
+                    let ax_reject: Option<&'static str> = if let Some(ref orig) = d.snapshot {
+                        match &current_ax {
+                            ax_guard::AxReadOutcome::Resolved(snap) if snap == orig => None,
+                            ax_guard::AxReadOutcome::Resolved(_) => Some("ax_changed"),
+                            ax_guard::AxReadOutcome::TimedOut => Some("ax_timeout"),
+                            ax_guard::AxReadOutcome::Empty => Some("ax_empty"),
+                            ax_guard::AxReadOutcome::Unavailable(_) => Some("ax_unavail"),
+                        }
+                    } else if !d.is_send_chord
+                        && current_ax
+                            .snapshot()
+                            .is_some_and(|s| ax_guard::match_risk_keyword(s, d.is_return_submit).is_some())
+                    {
+                        Some("ax_unseen_risk")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = ax_reject {
+                        self.push_dialogue_diag("dialogue_retry_reject", Some(reason), None);
+                        self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                        return Err("stale_target".into());
+                    }
+                }
+                self.push_dialogue_diag(
+                    "dialogue_retry_ok",
+                    Some(if d.is_click { "click" } else { "key" }),
+                    None,
+                );
             } else {
                 let sensitive = c.sensitive_intent == Some(true);
                 let is_return_submit = ax_guard::is_return_submit(&line, &held);
@@ -2697,7 +2881,7 @@ impl<T: Transport> Client<T> {
                     }
                 }
                 let has_high_risk_dialog = self.last_high_risk_dialog.as_ref().is_some_and(|(owner, t)| {
-                    t.elapsed() < Duration::from_secs(5) && (*owner == current_recipient || owner.is_none())
+                    t.elapsed() < DIALOG_HINT_TTL && (*owner == current_recipient || owner.is_none())
                 });
                 let veto: Option<(&'static str, String)> = if let Some(label) = chord {
                     Some((
@@ -2765,34 +2949,7 @@ impl<T: Transport> Client<T> {
                         });
                         return Err("local_ax_guard_confirm".into());
                     }
-                    if c.confirm_handoff != Some(true) || !self.local_review_enabled() || self.queue.len() > 1 {
-                        return Err(error.into());
-                    }
-                    let last_interrupt = self.final_gate.last_interrupt_ts();
-                    let stamp = self
-                        .b
-                        .capture
-                        .review_stamp(self.cfg.scope.display(), point)
-                        .ok_or("stale_target")?;
-                    let now = Instant::now();
-                    self.review = Some(LocalReview {
-                        id: format!("local-{}", c.cmd_id),
-                        token: owner::random_hex()?,
-                        line: c.line.clone(),
-                        mode: c.mode.unwrap_or(self.cfg.mode),
-                        epoch: c.epoch,
-                        held,
-                        summary,
-                        mapping,
-                        point,
-                        stamp,
-                        last_interrupt,
-                        deadline: now + Duration::from_secs(30),
-                        checked: now,
-                        shown: false,
-                        approved: false,
-                    });
-                    return Err("local_ax_guard_confirm".into());
+                    return Err(error.into());
                 }
             }
         }
@@ -2858,7 +3015,7 @@ impl<T: Transport> Client<T> {
         let no_held_before = self.b.input.held().is_empty() && self.unreported_buttons.is_empty();
         let outcome = self.b.input.post(&events, self.cfg.mode, None);
         let mut receipt = self
-            .finish_post(c, &events, outcome)
+            .finish_post(c, &events, outcome, captured_post)
             .inspect(|_| self.note_posted_buttons(&events))?;
         if matches!(&line, Line::Click { .. } | Line::Double { .. })
             && let Some((sx, sy)) = events.iter().find_map(|e| match e {
@@ -2949,7 +3106,6 @@ impl<T: Transport> Client<T> {
     }
 
     fn release_input_inner(&mut self, preserve_dialogue_confirm: bool) -> Vec<String> {
-        self.review = None;
         if !preserve_dialogue_confirm {
             self.dialogue_confirm = None;
         }
@@ -2962,7 +3118,6 @@ impl<T: Transport> Client<T> {
     /// Windows WGC yellow border disappear when a run finishes or stops) while
     /// keeping the session connection reusable.
     pub fn stop_capture(&mut self) {
-        self.review = None;
         self.dialogue_confirm = None;
         self.last_frame_captured_at = None;
         self.frames_held = None;
@@ -2999,7 +3154,6 @@ impl<T: Transport> Client<T> {
             self.send_user_stop()?;
             return Ok(Decision::KillAll);
         }
-        self.check_waiting_review();
         let events = match self.monitor.as_mut() {
             Some(m) => m(),
             None => return Ok(Decision::Ignore),
@@ -3025,7 +3179,7 @@ impl<T: Transport> Client<T> {
             && self.b.input.held().is_empty()
         {
             self.b.input.open_app(name)?;
-            return Ok(json!({"via":"windows-app","open":"app","opened_app":name}));
+            return Ok(json!({"via":"workspace","open":"app","opened_app":name}));
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
@@ -3051,7 +3205,6 @@ impl<T: Transport> Client<T> {
                     | safety::UserEventKind::Scroll
             )
         {
-            self.review = None;
             let now = self.now();
             if self.final_gate.in_takeover_cooldown(now) {
                 self.final_gate.record_physical_activity(now);
@@ -3900,6 +4053,7 @@ mod tests {
     fn effect_unknown_and_failed_close_chord_flush_queue_and_arm_post_action_boundary() {
         struct CloseFailingInput {
             posted_at: Option<Instant>,
+            posted_via: Option<&'static str>,
             err: &'static str,
         }
         impl crate::backend::Input for CloseFailingInput {
@@ -3913,16 +4067,28 @@ mod tests {
                 _target: Option<TargetBinding>,
             ) -> Result<&'static str, String> {
                 self.posted_at = Some(Instant::now());
+                self.posted_via = Some("hid-events");
+                std::thread::sleep(Duration::from_millis(35));
                 Err(self.err.into())
+            }
+            fn let_go(&mut self) -> Result<Vec<String>, String> {
+                // Mirror WinInput::release_with wiping state on cleanup; session must preserve pre-let_go facts.
+                self.posted_at = None;
+                self.posted_via = None;
+                Ok(Vec::new())
             }
             fn take_posted_at(&mut self) -> Option<Instant> {
                 self.posted_at.take()
+            }
+            fn take_posted_via(&mut self) -> Option<&'static str> {
+                self.posted_via.take()
             }
         }
 
         let (mut backends, _) = fakes::backends();
         backends.input = Box::new(CloseFailingInput {
             posted_at: None,
+            posted_via: None,
             err: "effect_unknown",
         });
         let mut cfg = ClientConfig::new("stardive-windows/0.1");
@@ -3953,14 +4119,23 @@ mod tests {
         assert_eq!(results[0]["cmd_id"], "close1");
         assert_eq!(results[0]["ok"], false);
         assert_eq!(results[0]["error"], "effect_unknown");
+        assert_eq!(results[0]["observed"]["via"], "hid-events");
+        assert_eq!(results[0]["observed"]["posted"], "unknown");
         assert_eq!(results[0]["observed"]["quit"], "unverified");
+        let close_at = results[0]["at"].as_f64().unwrap();
+        let flushed_at = results[1]["at"].as_f64().unwrap();
+        assert!(
+            flushed_at - close_at >= 0.025,
+            "close receipt `at` ({close_at}) must reflect posted timestamp before delayed flush ({flushed_at})"
+        );
         assert_eq!(results[1]["cmd_id"], "after1");
         assert_eq!(results[1]["ok"], false);
         assert_eq!(results[1]["error"], "stale_target");
-        assert_eq!(results[1]["observed"]["via"], "none");
+        assert_eq!(results[1]["observed"], json!({ "via": "none", "posted": "0" }));
         assert_eq!(results[2]["cmd_id"], "after2");
         assert_eq!(results[2]["ok"], false);
         assert_eq!(results[2]["error"], "stale_target");
+        assert_eq!(results[2]["observed"], json!({ "via": "none", "posted": "0" }));
         // Posted error must still arm post-action verification boundary.
         assert!(c.take_action_posted_at().is_some());
     }

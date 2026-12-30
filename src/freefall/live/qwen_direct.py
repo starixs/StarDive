@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
+import hashlib
 import inspect
 import json
 import logging
@@ -552,18 +554,13 @@ def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
 
 
 def _normalize_dsl_key(name: str, *, platform: str | None = None) -> str | None:
-    """Normalize a DSL key name by explicit client `platform`, never host `sys.platform`."""
+    """Normalize a DSL key name to the cross-platform canonical key name (R-CMD-09)."""
+    _ = platform
     k = name.strip().lower()
     if not k:
         return None
     if len(k) == 1 and k in _KEY_CODES:
         return k
-    is_windows = (platform or "").strip().lower() in {"windows", "win32", "win"}
-    if is_windows:
-        if k == "delete":
-            return "forwarddelete"
-        if k in ("backspace", "bksp"):
-            return "backspace"
     canon = _KEY_ALIASES.get(k, k)
     return canon if canon in _KEY_CODES else None
 
@@ -698,6 +695,14 @@ class _LiveContext(ContextManager):
         self._pending_vfs_futures: set[asyncio.Future[Any]] = set()
         self._notes_seq = 0
         self._note_log_tail: deque[tuple[int, str]] = deque(maxlen=16)
+        self._scoped_goal: PrimaryGoal | None = None
+        self._scoped_compacted = ""
+        self._scoped_note_lines: list[str] = []
+        self._scoped_notes = ""
+        self._pre_floor_history_steps: set[int] = set()
+        self._pre_floor_failure_ids: set[int] = set()
+        self._pre_floor_steering_ids: set[int] = set()
+        self._pre_floor_action_count = 0
 
     def _fail_pending_vfs_futures(self, error: str = "memory_disabled") -> None:
         for fut in list(self._pending_vfs_futures):
@@ -709,21 +714,148 @@ class _LiveContext(ContextManager):
     voice_floor: int | None = None
     retire_previous_items = False
 
+    def begin_isolated_task(self) -> None:
+        self.voice_floor = self.step_count
+        self._scoped_goal = None
+        self._scoped_compacted = ""
+        self._scoped_note_lines = []
+        self._scoped_notes = ""
+        self._pre_floor_history_steps = set(self.history_frame_steps())
+        self._pre_floor_failure_ids = {id(f) for f in self._failures}
+        self._pre_floor_steering_ids = {id(n) for n in self._steering_notes}
+        self._pre_floor_action_count = len(self._live_actions)
+
     def begin_voice(self, *, continuing: bool) -> None:
         self.retire_previous_items = not continuing
         if not continuing:
-            self.voice_floor = self.step_count
+            self.begin_isolated_task()
 
-    def live_snapshot(self, **kwargs: Any) -> str:
+    def _sync_scoped_notes_diff(self, before_text: str, after_text: str) -> None:
+        """Project only current-task edits from the store's already-redacted full document."""
+        before_lines = before_text.splitlines()
+        after_lines = after_text.splitlines()
+        scoped = list(self._scoped_note_lines)
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before_lines, after_lines).get_opcodes():
+            if tag == "equal":
+                continue
+            if tag in ("delete", "replace"):
+                removed = before_lines[i1:i2]
+                if removed:
+                    for old_line in removed:
+                        try:
+                            scoped.remove(old_line)
+                        except ValueError:
+                            pass
+            if tag in ("insert", "replace"):
+                scoped.extend(after_lines[j1:j2])
+        self._scoped_note_lines = scoped
+        self._scoped_notes = compact_lines_budget("\n".join(scoped), max_chars=1200, leading_newline=True)
+
+    def add_note(self, text: str) -> None:
+        safe = redact_memory_text(text, limit=400)
+        super().add_note(text)
+        if safe:
+            note = f"[step {self._step_counter}] {safe}"
+            self._scoped_note_lines.append(note)
+            self._scoped_notes = compact_lines_budget("\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True)
+
+    def vfs_patch(
+        self,
+        path: str,
+        *,
+        old: str,
+        new: str,
+        expected_revision: int | None = None,
+        create_if_missing: bool = False,
+    ) -> dict[str, Any]:
+        before_text = self.store.read_file(self._prefix + "vfs/notes.md") or ""
+        res = super().vfs_patch(
+            path,
+            old=old,
+            new=new,
+            expected_revision=expected_revision,
+            create_if_missing=create_if_missing,
+        )
+        if res.get("ok") and not res.get("unchanged") and res.get("path") == "vfs/notes.md":
+            after_text = self.store.read_file(self._prefix + "vfs/notes.md") or ""
+            self._sync_scoped_notes_diff(before_text, after_text)
+        return res
+
+    def _visible_live_notes(self) -> str:
         if self.voice_floor is None:
-            return super().live_snapshot(**kwargs)
+            return self._live_notes.lstrip("\n")
+        return self._scoped_notes.lstrip("\n")
+
+    def _visible_compacted_summary(self) -> str:
+        if self.voice_floor is None:
+            return sanitize_compacted_summary(self._compacted_summary, max_chars=1200)
+        return sanitize_compacted_summary(self._scoped_compacted, max_chars=1200) if self._scoped_compacted else ""
+
+    def live_snapshot(
+        self,
+        *,
+        include_compacted: bool = False,
+        include_goal: bool = False,
+        include_history_index: bool = False,
+    ) -> str:
+        if self.voice_floor is None:
+            return super().live_snapshot(
+                include_compacted=include_compacted,
+                include_goal=include_goal,
+                include_history_index=include_history_index,
+            )
         floor = self.voice_floor
+        goal = (
+            self._scoped_goal
+            if (
+                include_goal
+                and self._scoped_goal is not None
+                and self._scoped_goal.status not in ("done", "cancelled", "error")
+                and bool(self._scoped_goal.text.strip())
+            )
+            else None
+        )
+        steering = [n for n in self._steering_notes if n.step_id > floor and id(n) not in self._pre_floor_steering_ids]
+        compacted = self._visible_compacted_summary() if include_compacted else ""
         lines = [line for line in self._live_actions if (m := re.match(r"^\[step (\d+)\]", line)) and int(m[1]) > floor]
-        notes = [n.text for n in self._steering_notes if n.step_id > floor]
-        failures = [f.format_line() for f in self.snapshot_failures().values() if f.step_id > floor]
-        if not (lines or notes or failures):
+        failures = [
+            f.format_line()
+            for f in self.snapshot_failures().values()
+            if f.step_id > floor and id(f) not in self._pre_floor_failure_ids
+        ]
+        frame_steps = (
+            [s for s in self.history_frame_steps() if s > floor and s not in self._pre_floor_history_steps]
+            if include_history_index
+            else []
+        )
+        vfs_notes = self._visible_live_notes()
+        if not (goal or steering or compacted or lines or failures or frame_steps or vfs_notes):
             return ""
-        return "\n".join(["[MEMORY SNAPSHOT]", "Current task (reference only):", *lines, *notes, *failures])
+        parts = ["[MEMORY SNAPSHOT]"]
+        if goal is not None:
+            goal_source = ", voice ASR; spoken names may be homophones" if goal.source == "voice" else ""
+            parts.append(f"Primary goal (step {goal.step_id}{goal_source}): {goal.text[:600]}")
+        if steering:
+            parts.append("Steering notes: " + " | ".join(f"[step {n.step_id}] {n.text}" for n in steering))
+        if compacted:
+            parts.append("Compacted summary:\n" + compacted)
+        if lines:
+            parts.append("Current task (reference only):\n" + "\n".join(lines))
+        if failures:
+            parts.append("Failed actions & avoid zones (do not repeat same failed area):\n" + "\n".join(failures))
+        if frame_steps:
+            parts.append("History frames (load_history STEP_ID): " + ", ".join(str(s) for s in frame_steps))
+        if vfs_notes:
+            parts.append("VFS vfs/notes.md:\n" + wrap_vfs_untrusted_block(vfs_notes, limit=1200))
+        return "\n".join(parts)
+
+    def snapshot_durable_key(self, snapshot: str | None = None) -> str:
+        if self.voice_floor is None:
+            return super().snapshot_durable_key(snapshot)
+        text = self.live_snapshot(include_compacted=True, include_goal=True, include_history_index=True) if snapshot is None else snapshot
+        if not text:
+            return ""
+        return "scoped:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
     previewing = False
     steering = False
@@ -735,7 +867,16 @@ class _LiveContext(ContextManager):
             return "steering"
         if self.steering:
             kwargs["force_steering"] = True
-        return super().record_user_intent(text, **kwargs)
+        prev_goal = self._primary_goal
+        kind = super().record_user_intent(text, **kwargs)
+        if self._primary_goal is not None and self._primary_goal is not prev_goal:
+            self._scoped_goal = self._primary_goal
+        return kind
+
+    def set_primary_goal_status(self, status: str, *, persist: bool = True) -> None:
+        super().set_primary_goal_status(status, persist=persist)
+        if self._scoped_goal is not None and self._primary_goal is not None:
+            self._scoped_goal = self._primary_goal
 
     @property
     def generation(self) -> int:
@@ -804,6 +945,8 @@ class _LiveContext(ContextManager):
         self._notes_seq += 1
         self._note_log_tail.append((self._notes_seq, note))
         self._live_notes = compact_lines_budget(f"{self._live_notes}\n{note}", max_chars=1200, leading_newline=True)
+        self._scoped_note_lines.append(note)
+        self._scoped_notes = compact_lines_budget("\n".join(self._scoped_note_lines), max_chars=1200, leading_newline=True)
         self._durable_rev += 1
         self._enqueue_write(
             None,
@@ -854,6 +997,7 @@ class _LiveContext(ContextManager):
         ):
             return
         self._primary_goal = None
+        self._scoped_goal = None
         self._goal = None
         self._header_goal = None
         self._steering_notes.clear()
@@ -917,6 +1061,13 @@ class _LiveContext(ContextManager):
         self._rev += 1
         self._revoke_rev += 1
         self._voice_goal = ""
+        self._scoped_goal = None
+        self._scoped_compacted = ""
+        self._scoped_note_lines.clear()
+        self._scoped_notes = ""
+        self._pre_floor_history_steps.clear()
+        self._pre_floor_failure_ids.clear()
+        self._pre_floor_steering_ids.clear()
         self._pending.clear()
         self._note_log_tail.clear()
         self._fail_pending_vfs_futures("memory_disabled")
@@ -964,12 +1115,23 @@ class _LiveContext(ContextManager):
             self._compacted_summary = sanitize_compacted_summary(
                 f"{self._compacted_summary}\n{safe_summary}".strip(), max_chars=1200
             )
+            if self.voice_floor is not None:
+                floor = self.voice_floor
+                kept_lines = [
+                    line
+                    for line in safe_summary.splitlines()
+                    if not (m := re.match(r"^- step (\d+):", line)) or int(m[1]) > floor
+                ]
+                if kept_lines:
+                    self._scoped_compacted = sanitize_compacted_summary(
+                        f"{self._scoped_compacted}\n" + "\n".join(kept_lines), max_chars=1200
+                    )
             self._enqueue_write(
                 None,
                 partial(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary, scope=self._prefix),
             )
         if self.voice_floor is not None:
-            return self.live_snapshot()
+            return self.live_snapshot(include_compacted=True, include_goal=True, include_history_index=True)
         tasks = list(self._live_tasks.values())
         if self._voice_goal:
             tasks.append(self._voice_goal)
@@ -1475,7 +1637,7 @@ class QwenDirectLiveAgent:
             return False
         if (
             (getattr(self, "stats", None) or {}).get("vfs_ops", 0) > 0
-            or bool(getattr(self.context, "_live_notes", ""))
+            or bool(self.context._visible_live_notes())
             or getattr(self.context, "compactions", 0) > 0
         ):
             return True
@@ -4225,7 +4387,7 @@ class QwenDirectLiveAgent:
                     self.context.retire_previous_items = False
                 else:
                     # Brand-new unrelated text task: advance floor to isolate it from earlier tasks.
-                    self.context.voice_floor = self.context.step_count
+                    self.context.begin_isolated_task()
                     self.context.retire_previous_items = True
             else:
                 self.context.retire_previous_items = False
@@ -4235,8 +4397,6 @@ class QwenDirectLiveAgent:
         else:
             readonly_intent = is_readonly_intent(local_transcript) if local_transcript else False
             sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
-        if not sensitive_intent and getattr(self.context, "_live_notes", ""):
-            sensitive_intent = is_sensitive_intent(self.context._live_notes)
 
         if (
             audio_pcm
@@ -4253,6 +4413,9 @@ class QwenDirectLiveAgent:
                     or self._pending_ask_options
                 )
             )
+        visible_notes = self.context._visible_live_notes()
+        if not sensitive_intent and visible_notes:
+            sensitive_intent = is_sensitive_intent(visible_notes)
         voice_text = native_vad_turn.transcript if native_vad_turn is not None else local_transcript
         if native_vad_turn is not None:
             voiced_ms = native_vad_turn.voiced_ms
@@ -5702,8 +5865,8 @@ class QwenDirectLiveAgent:
                         if cmd.verb == "inspect":
                             turn_model_inspect += 1
                             self.stats["model_inspect_cmds"] += 1
-                        if not sensitive_intent and cmd.verb in ("note", "say", "ask", "done", "ui"):
-                            cmd_text = str(cmd.args.get("text", "")).strip()
+                        if not sensitive_intent and cmd.verb in ("note", "say", "ask", "done", "ui", "vfs_patch"):
+                            cmd_text = str(cmd.args.get("new" if cmd.verb == "vfs_patch" else "text", "")).strip()
                             if cmd_text and is_sensitive_intent(cmd_text):
                                 sensitive_intent = True
                         live_native_tx = (
@@ -7850,7 +8013,10 @@ class QwenDirectLiveAgent:
                 )
                 return rcpt, "observe"
 
+            patch_before_after: list[tuple[str, str]] = []
+
             def _patch_store() -> tuple[dict[str, Any], str | None]:
+                before_notes = self.context.store.read_file(self.context._prefix + "vfs/notes.md") or ""
                 patch_res = self.context.store.patch_file(
                     str(cmd.args.get("path", "")),
                     old=str(cmd.args.get("old", "")),
@@ -7863,9 +8029,12 @@ class QwenDirectLiveAgent:
                 refreshed: str | None = None
                 if patch_res.get("ok") and not patch_res.get("unchanged") and patch_res.get("path") == "vfs/notes.md":
                     refreshed = self.context.store.read_file(self.context._prefix + "vfs/notes.md") or ""
+                    patch_before_after.append((before_notes, refreshed))
                 return patch_res, refreshed
 
             res = await self._run_vfs_op(_patch_store, is_write=True, generation=generation)
+            if patch_before_after:
+                self.context._sync_scoped_notes_diff(*patch_before_after[-1])
             self._last_vfs_hint = _format_vfs_hint("vfs_patch", res)
             if not res.get("ok"):
                 rcpt = f"vfs_error:{res.get('error', 'failed')}"

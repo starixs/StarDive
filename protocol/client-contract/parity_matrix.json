@@ -38,16 +38,16 @@
       "id": "CAP-PROTO-03",
       "area": "protocol",
       "rule": "R-SESS-13",
-      "summary": "Unified persistent WebSocket session across text and Live voice, with seed.direct gated by provider!=raixis || qwen_realtime and explicit opt-in seed.jev.",
+      "summary": "Unified persistent WebSocket session across text and Live voice, with seed.direct gated by provider!=raixis || qwen_realtime and explicit platform-scoped seed.jev opt-in (macOS/experimental test gateway or saved Jev key only; Windows keeps advertise_jev=false by default and never advertises seed.jev unsolicited).",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallAppTests/QwenDirectEntryTests.swift"]
+        "tests": ["app/Tests/FreefallAppTests/QwenDirectEntryTests.swift", "app/Tests/FreefallAppTests/SeedJevOptInTests.swift"]
       },
       "windows": {
         "status": "implemented",
-        "code": ["clients/windows-app/src-tauri/src/session_host.rs"],
-        "tests": ["tests/test_brain_contract_deplatform.py"]
+        "code": ["clients/windows-app/src-tauri/src/session_host.rs", "clients/core/src/session.rs"],
+        "tests": ["tests/test_brain_contract_deplatform.py", "clients/core/tests/jev_opt_in.rs"]
       }
     },
     {
@@ -125,11 +125,9 @@
         "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
       },
       "windows": {
-        "status": "pending",
-        "code": ["clients/core/src/ax_guard.rs", "clients/windows/src/win/ax_guard.rs"],
-        "tests": ["clients/core/tests/client_contract.rs"],
-        "reason": "PR #899 landed macOS-only AX help/identifier matching, child icon-button label recovery, and high-risk top-level window title promotion; Windows AxTargetSnapshot and UIA probe still lack AutomationId, child text recovery, window-title promotion, and dialog hint TTL alignment (5.0 s vs macOS 0.75 s focusHintLifetime).",
-        "tracking": "phase2-align-security-899-windows"
+        "status": "implemented",
+        "code": ["clients/core/src/ax_guard.rs", "clients/core/src/session.rs", "clients/windows/src/win/ax_guard.rs"],
+        "tests": ["clients/core/tests/client_contract.rs", "clients/core/tests/session_fake.rs"]
       }
     },
     {
@@ -165,39 +163,53 @@
       }
     },
     {
-      "id": "CAP-SEC-01",
-      "area": "security",
-      "rule": "R-HOLD-08",
-      "summary": "Capture-time 0 ms password-field frame hold (2.0 s wire debounce) plus multi-window visible background password-field masking (up to 6 visible PIDs).",
+      "id": "CAP-SAFE-05",
+      "area": "safety",
+      "rule": "R-G3-11",
+      "summary": "Post-mouseMove Gate 3 hover highlight tolerance (16 < delta <= 48) gated on matching AX/UIA control identity, while keeping high-risk, closed-curve drag, and delta > 48 checks strict.",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallClient/SecureFieldMask.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
+        "code": ["app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallClientTests/LaneBDispatchTests.swift"]
       },
       "windows": {
         "status": "pending",
-        "code": ["clients/windows/src/win/review.rs"],
-        "tests": ["clients/core/tests/session_fake.rs"],
-        "reason": "PR #899 upgraded macOS SecureFieldMask to scan up to 6 visible PIDs with cached retention; Windows CaptureSecureMask still scans only 1 active PID and drops masks on focus switch.",
-        "tracking": "phase2-align-security-899-windows"
+        "code": ["clients/core/src/session.rs", "clients/core/src/tile_diff.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"],
+        "reason": "Windows clients/core currently executes Gate 3 ROI checks pre-dispatch only without a post-mouseMove re-check; align UIA-verified post-hover tolerance when post-move re-check is implemented.",
+        "tracking": "windows-gate3-post-hover-parity"
+      }
+    },
+    {
+      "id": "CAP-SEC-01",
+      "area": "security",
+      "rule": "R-HOLD-08",
+      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/SecureFieldMask.swift", "app/Sources/FreefallClient/Capture.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallClientTests/SecureFieldMaskTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows/src/win/review.rs", "clients/windows/src/winlist.rs", "clients/windows/src/win/capture.rs", "clients/core/src/session.rs"],
+        "tests": ["clients/windows/src/win/review.rs", "clients/windows/src/winlist.rs"]
       }
     },
     {
       "id": "CAP-SEC-02",
       "area": "security",
       "rule": "R-SEC-02",
-      "summary": "Tamper-evident integrity sealing (Keychain HMAC / DPAPI-HMAC) for persisted custom API/brain endpoints.",
+      "summary": "Tamper-evident integrity sealing (Keychain HMAC / DPAPI-HMAC) for persisted custom API/brain endpoints, failing closed to local defaults on mismatch or unavailable Keychain key.",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallCore/EndpointIntegrity.swift", "app/Sources/FreefallClient/KeychainWrite.swift"],
-        "tests": ["app/Tests/FreefallCoreTests/EndpointIntegrityAndDisclosureTests.swift"]
+        "code": ["app/Sources/FreefallCore/EndpointIntegrity.swift", "app/Sources/FreefallClient/KeychainWrite.swift", "app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallApp/SettingsView.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/EndpointIntegrityAndDisclosureTests.swift", "app/Tests/FreefallAppTests/EndpointAndSleepHardeningTests.swift"]
       },
       "windows": {
-        "status": "pending",
-        "code": ["clients/windows-app/ui/app.js", "clients/windows-app/src-tauri/src/session_host.rs"],
-        "tests": ["clients/windows-app/tests/settings.cjs"],
-        "reason": "PR #899 added Keychain HMAC-SHA256 sealing for macOS persisted endpoints; Windows still persists custom providerBaseUrls in unsealed WebView2 localStorage.",
-        "tracking": "phase2-align-security-899-windows"
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/endpoint_integrity.rs", "clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js"],
+        "tests": ["clients/windows-app/src-tauri/src/endpoint_integrity.rs", "clients/windows-app/tests/settings.cjs"]
       }
     },
     {
@@ -259,11 +271,9 @@
         "tests": ["app/Tests/FreefallAppTests/EndpointAndSleepHardeningTests.swift"]
       },
       "windows": {
-        "status": "pending",
-        "code": ["clients/windows-app/src-tauri/src/session_lock.rs", "clients/core/src/session.rs"],
-        "tests": ["clients/core/tests/session_fake.rs"],
-        "reason": "Windows Tauri session_lock.rs stops tasks on lock/suspend/display-off, but clients/core::Client lacks a symmetric screens_asleep gate emitting canonical screen_unavailable.",
-        "tracking": "phase2-align-security-899-windows"
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/session_lock.rs", "clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/src-tauri/src/main.rs", "clients/core/src/session.rs"],
+        "tests": ["clients/core/tests/session_fake.rs", "clients/windows-app/src-tauri/src/session_lock.rs"]
       }
     },
     {
@@ -302,7 +312,7 @@
       "id": "CAP-UX-02",
       "area": "ux",
       "rule": "R-PROD-02",
-      "summary": "Terminal-only frontend error feedback (no client substring rewriting; non-terminal step errors stay silent on Island/Corner Answer and record in task history). A resting label alone preserves an existing terminal error card.",
+      "summary": "Terminal-only frontend error feedback (no client substring rewriting; non-terminal step errors stay silent on Island/Corner Answer and record in task history). A resting label alone preserves the terminal error. Dismissing its card also retires its own short notice, without clearing a newer status.",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallApp/IslandProgress.swift", "app/Sources/FreefallApp/IslandSession.swift", "app/Sources/FreefallApp/AppState.swift"],
