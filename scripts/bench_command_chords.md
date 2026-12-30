@@ -60,3 +60,24 @@ On `main` the wire line was the raw text: `press shift n` sent keys
 commands as `press key+key` (literal plus stays `press cmd++`; a lone `+` key
 keeps its raw `press plus`), while `press #N`, clicks, typing and other lines
 are unchanged and `cmd.raw` still feeds labels, logs and feedback.
+
+## Single comma key
+
+`press comma` is the only press key whose canonical name contains the
+argument separator: the Swift client splits `press` arguments on spaces and
+commas, so a naive `press ,` wire line is rejected there. The benchmark also
+runs seven comma inputs through mirrors of the Swift and Rust press parsers
+and compares the naive `"press " + "+".join(keys)` serialization with the
+canonical `wire_line` output (which spells a lone comma key as `press comma`;
+comma chords such as `press cmd+,` stay in `+` form):
+
+| checkout | naive Swift | naive Rust | `wire_line` Swift | `wire_line` Rust |
+| --- | --- | --- | --- | --- |
+| `press ,` / branch before fix | 3 / 7 | 7 / 7 | - | - |
+| branch (`press comma`) | - | - | 7 / 7 | 7 / 7 |
+
+The four direct inputs (`press comma`, `press comma (sample)`, `press comma,`,
+`press comma, comma`) all parse to `[","]` in Python; the naive wire line
+`press ,` yields no Swift token. Emitting `press comma` keeps every input
+parseable on both clients, while chords keep their `+` form (`press ,+shift`,
+`press cmd+,`).

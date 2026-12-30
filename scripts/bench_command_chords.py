@@ -75,6 +75,78 @@ def legacy_cases() -> list[tuple[str, list[str]]]:
     ]
 
 
+def swift_press_keys(line: str) -> list[str] | None:
+    """Mirror Swift `Commands.swift` press branch + `Keys.parseCombo`.
+
+    Without "+", arguments split on spaces and commas and only the first
+    token is used; with "+", `parseCombo` strips spaces and splits on "+".
+    """
+    from freefall.act.keys import normalize_key
+
+    if not line.startswith("press "):
+        return None
+    rest = line[len("press ") :]
+    if "+" in rest:
+        text = rest.replace(" ", "").lower()
+        if text == "+":
+            return None
+        parts = text.split("+")
+        if len(parts) >= 2 and parts[-1] == "" and text.endswith("++"):
+            parts = parts[:-2] + ["+"]
+        out = []
+        for part in parts:
+            key = normalize_key(part)
+            if not key:
+                return None
+            out.append(key)
+        return out or None
+    tokens = [t for t in rest.replace(",", " ").split() if t]
+    if not tokens:
+        return None
+    key = normalize_key(tokens[0])
+    return [key] if key else None
+
+
+def rust_press_keys(line: str) -> list[str] | None:
+    """Mirror Rust `lines.rs` `combo` for a `press` line."""
+    from freefall.act.keys import normalize_key
+
+    if not line.startswith("press "):
+        return None
+    rest = line[len("press ") :].strip()
+    if not rest or rest == "+":
+        return None
+    if "+" not in rest:
+        words = rest.split()
+        if len(words) != 1:
+            return None
+        key = normalize_key(words[0])
+        return [key] if key else None
+    compact = "".join(rest.split())
+    parts = compact.split("+")
+    if compact.endswith("++"):
+        parts = parts[:-2] + ["+"]
+    out = []
+    for part in parts:
+        key = normalize_key(part) if part else None
+        if not key:
+            return None
+        out.append(key)
+    return out
+
+
+def comma_cases() -> list[str]:
+    return [
+        "press comma",
+        "press comma (sample)",
+        "press comma,",
+        "press comma, comma",
+        "press comma + shift",
+        "press cmd + ,",
+        "press cmd + shift comma",
+    ]
+
+
 def resolve(line: str) -> tuple[str, list[str] | None]:
     parsed = parse_line(line)
     if isinstance(parsed, Command) and parsed.verb == "press":
@@ -122,6 +194,26 @@ def run() -> dict:
                 wire_ok=desktop_press_keys(wire) == expected,
             )
         )
+    comma = []
+    for line in comma_cases():
+        parsed = parse_line(line)
+        if not (isinstance(parsed, Command) and parsed.verb == "press"):
+            continue
+        expected = list(parsed.args["keys"])
+        naive = "press " + "+".join(expected)
+        wire = wire_line(parsed) if wire_line else parsed.raw
+        comma.append(
+            dict(
+                line=line,
+                expected=expected,
+                naive=naive,
+                wire=wire,
+                naive_swift_ok=swift_press_keys(naive) == expected,
+                naive_rust_ok=rust_press_keys(naive) == expected,
+                wire_swift_ok=swift_press_keys(wire) == expected,
+                wire_rust_ok=rust_press_keys(wire) == expected,
+            )
+        )
     return dict(
         cases=len(results),
         summary=summary,
@@ -136,6 +228,12 @@ def run() -> dict:
         guard_results=guards,
         legacy_results=legacy,
         handoff_results=handoff,
+        comma_cases=len(comma),
+        comma_naive_swift_ok=sum(c["naive_swift_ok"] for c in comma),
+        comma_naive_rust_ok=sum(c["naive_rust_ok"] for c in comma),
+        comma_wire_swift_ok=sum(c["wire_swift_ok"] for c in comma),
+        comma_wire_rust_ok=sum(c["wire_rust_ok"] for c in comma),
+        comma_results=comma,
     )
 
 

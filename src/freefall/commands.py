@@ -223,12 +223,16 @@ def wire_line(cmd: "Command") -> str:
     Desktop parsers (Rust `clients/core/src/lines.rs`, Swift
     `FreefallCore/Commands.swift`) read press chords as `key+key+key`.
     The brain also accepts whitespace-separated chords; serialize them
-    with `+` so the client presses every key the brain planned. `cmd.raw`
-    keeps the model's text for display, logs and feedback.
+    with `+` so the client presses every key the brain planned. A single
+    comma key is spelled `press comma` because the Swift client splits
+    `press` arguments on commas and rejects a bare `,`. `cmd.raw` keeps
+    the model's text for display, logs and feedback.
     """
     keys = cmd.args.get("keys") if cmd.verb == "press" else None
     if not keys or list(keys) == ["+"]:
         return cmd.raw
+    if list(keys) == [","]:
+        return "press comma"
     return "press " + "+".join(keys)
 
 

@@ -140,6 +140,40 @@ def test_wire_line_serializes_chords_for_desktop_parsers(line, wire):
     assert desktop_press_keys(out) == cmd.args["keys"]
 
 
+def swift_tokens(line):
+    """Mirror Swift `Commands.swift` argument splitting and key normalization:
+    `press` splits arguments on spaces and commas before `Keys.normalize`."""
+    rest = line[len("press ") :]
+    tokens = [t for t in rest.replace(",", " ").split() if t]
+    from freefall.act.keys import normalize_key
+
+    return [normalize_key(t) for t in tokens]
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["press comma", "press comma (sample)", "press comma,", "press comma, comma"],
+)
+def test_wire_line_spells_a_single_comma_key(line):
+    # The Swift parser splits `press` arguments on commas, so `press ,`
+    # was rejected on macOS; the canonical `press comma` parses on both
+    # desktop clients. Trailing notes and commas must not leak to the wire.
+    cmd = parse_line(line)
+    assert isinstance(cmd, Command) and cmd.verb == "press"
+    assert cmd.args["keys"] == [","]
+    out = wire_line(cmd)
+    assert out == "press comma"
+    assert swift_tokens(out) == [","]
+
+
+def test_chords_keep_comma_inside_plus_form():
+    for line, expected in (("press cmd + ,", ["cmd", ","]), ("press cmd + shift comma", ["cmd", "shift", ","])):
+        cmd = parse_line(line)
+        assert isinstance(cmd, Command) and cmd.args["keys"] == expected, line
+        out = wire_line(cmd)
+        assert out.endswith("+,") and desktop_press_keys(out) == expected, out
+
+
 def test_wire_line_leaves_other_lines_alone():
     for line in ("click 10 20", 'type "hello"', "waited", "scroll 10 20 0 -3"):
         cmd = parse_line(line)
