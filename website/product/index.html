@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>StarDive Product Tour — Four Work Modes &amp; Interactive Voice Demos</title>
+  <meta name="description" content="Explore how StarDive guides, dry-runs, and executes tasks across macOS and Windows with live voice mode walkthroughs and real photo album demos." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="StarDive Product Tour — Four Work Modes &amp; Voice Demos" />
+  <meta property="og:description" content="Point, Preview, Background, or Foreground — choose how StarDive operates on macOS and Windows." />
+  <meta property="og:image" content="../assets/img/social-preview-en.png" />
+  <link rel="icon" type="image/png" href="../assets/img/stardive-mark.png" />
+  <link rel="stylesheet" href="../assets/css/site.css" />
+</head>
+<body data-page="product">
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../" aria-label="StarDive Home">
+        <img src="../assets/img/stardive-mark.png" alt="" width="30" height="30" />
+        <span>StarDive</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../" data-i18n="navHome">Overview</a>
+        <a href="./" aria-current="page" data-i18n="navProduct">Product</a>
+        <a href="../#demos" data-i18n="navDemos">Workflow</a>
+        <a href="../opensource/" data-i18n="navOpenSource">Open Source</a>
+        <a href="../download/" data-i18n="navDownload">Download</a>
+      </nav>
+
+      <div class="header-actions">
+        <a class="gh-pill hide-mobile" href="https://github.com/starixs/StarDive" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-2.16c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.03 1.76 2.69 1.25 3.35.96.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.03 11.03 0 0 1 5.77 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.13v3.16c0 .31.21.66.79.55A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+          <span data-i18n="ghStarLabel">Star</span>
+          <span class="gh-stars" data-gh-stars>1.5k</span>
+        </a>
+        <button type="button" class="lang-toggle" data-lang-toggle data-i18n="langSwitch" aria-label="Switch language">中文</button>
+        <a class="btn btn-primary btn-sm hide-mobile" href="../download/" data-i18n="navDownload">Download</a>
+        <button type="button" id="menuBtn" class="menu-btn" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobileDrawer">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div id="mobileDrawer" class="mobile-drawer" role="dialog" aria-label="Mobile menu">
+    <a href="../" data-i18n="navHome">Overview</a>
+    <a href="./" data-i18n="navProduct">Product</a>
+    <a href="../#demos" data-i18n="navDemos">Workflow</a>
+    <a href="../opensource/" data-i18n="navOpenSource">Open Source</a>
+    <a href="../download/" data-i18n="navDownload">Download</a>
+    <div class="mobile-drawer-actions">
+      <a class="btn btn-primary" href="../download/" data-i18n="navDownload">Download</a>
+      <a class="btn btn-secondary" href="https://github.com/starixs/StarDive" target="_blank" rel="noopener">GitHub · starixs/StarDive</a>
+    </div>
+  </div>
+
+  <!-- Sub-Navigation Bar matching Designer Blueprint -->
+  <nav class="prod-subnav" aria-label="Product sections">
+    <div class="container prod-subnav-inner">
+      <a href="#modes" data-i18n="prodSubModes">Work Modes</a>
+      <a href="#album-demo" data-i18n="prodSubAlbum">Album Demo</a>
+      <a href="#before-start" data-i18n="prodSubFaq">Before You Start</a>
+      <a href="../download/" data-i18n="prodSubInstall">Install</a>
+      <a href="https://github.com/starixs/StarDive" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </nav>
+
+  <main>
+    <!-- Hero Section -->
+    <section class="prod-hero">
+      <div class="container prod-hero-grid">
+        <div>
+          <div class="prod-eyebrow" data-i18n="prodEyebrow">Doubao Seed · Qwen · BYOK &amp; Ollama</div>
+          <h1 class="prod-hero-title" data-i18n="prodHeroTitle">StarDive</h1>
+          <p class="prod-hero-lead" data-i18n="prodHeroLead">Control Mac and Windows with voice</p>
+          <p class="prod-hero-desc" data-i18n="prodHeroDesc">“Where is the search box?” StarDive points it out inside your shared window. Ask what to do next, or authorize it to click buttons and enter text for you.</p>
+          <div class="prod-hero-actions">
+            <a id="prodMacBtn" class="btn-dl-dark" href="../download/">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/></svg>
+              <span data-i18n="prodBtnMac">Download for Mac</span>
+            </a>
+            <a id="prodWinBtn" class="btn-dl-dark" href="../download/">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/></svg>
+              <span data-i18n="prodBtnWin">Download for Windows</span>
+            </a>
+          </div>
+          <div class="prod-hero-meta">
+            <span data-i18n="prodHeroMeta">macOS 14+ (Apple Silicon) · Windows x64</span>
+            <a href="../download/" data-i18n="prodHeroInstallLink">Installation guide</a>
+          </div>
+        </div>
+
+        <div class="prod-laptop-stage">
+          <div class="laptop-screen">
+            <img src="../assets/img/product-hero-screen.webp" alt="StarDive voice control demo on macOS" />
+          </div>
+          <img class="laptop-frame" src="../assets/img/product-hero-frame.webp" alt="" />
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 1: Four Work Modes -->
+    <section id="modes" class="section">
+      <div class="container">
+        <div class="section-head section-head-center" data-reveal>
+          <div class="step-eyebrow" data-i18n="prodStep1Eyebrow">Step 1 · Work Modes</div>
+          <h2 class="section-title" data-i18n="prodStep1Title">How it executes is up to you</h2>
+          <p class="section-desc" data-i18n="prodStep1Desc">With the exact same voice instruction, switching modes changes who holds mouse and keyboard control.</p>
+        </div>
+
+        <div id="prodModesGrid" class="modes-grid" data-reveal></div>
+
+        <div class="section-cta-center" data-reveal>
+          <a class="btn-dl-dark" href="./mode/">
+            <span data-i18n="prodModeCta">See how one sentence becomes a click</span>
+            <span class="btn-dl-arrow" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            </span>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 2: Multi-Turn Photo Album Observation -->
+    <section id="album-demo" class="section section-tinted">
+      <div class="container">
+        <div class="section-head section-head-center" data-reveal>
+          <div class="step-eyebrow" data-i18n="prodStep2Eyebrow">Step 2 · Multi-Turn Observation</div>
+          <h2 class="section-title" data-i18n="prodStep2Title">Open the second photo</h2>
+          <p class="section-desc" data-i18n="prodStep2Desc">StarDive filters 3 Hangzhou photos out of 5. Say “open the second photo” to open West Lake Sunset, then favorite it and verify in Favorites.</p>
+        </div>
+
+        <div class="album-showcase-card" data-reveal>
+          <p class="album-note" data-i18n="prodAlbumNote">Operates the Mac demo photo album using spoken commands and verifies each step against live UI control state.</p>
+          <div class="album-inline-frame">
+            <img id="prodAlbumImg" class="album-inline-img" src="../assets/img/album/wide-1.webp" alt="StarDive photo album walkthrough" />
+          </div>
+          <div class="album-inline-bar">
+            <span id="prodAlbumCaption" class="album-inline-caption">Step 1/5</span>
+            <div class="album-inline-controls">
+              <button type="button" id="prodAlbumPrev" class="album-nav-btn" aria-label="Previous slide">‹</button>
+              <button type="button" class="album-dot-btn active" data-album-dot="0" aria-label="Slide 1"></button>
+              <button type="button" class="album-dot-btn" data-album-dot="1" aria-label="Slide 2"></button>
+              <button type="button" class="album-dot-btn" data-album-dot="2" aria-label="Slide 3"></button>
+              <button type="button" class="album-dot-btn" data-album-dot="3" aria-label="Slide 4"></button>
+              <button type="button" class="album-dot-btn" data-album-dot="4" aria-label="Slide 5"></button>
+              <button type="button" id="prodAlbumNext" class="album-nav-btn" aria-label="Next slide">›</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-cta-center" data-reveal>
+          <a class="btn-dl-dark" href="./album/">
+            <span data-i18n="prodAlbumCta">Inspect frame by frame &amp; timings</span>
+            <span class="btn-dl-arrow" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            </span>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 3: Before You Start FAQ -->
+    <section id="before-start" class="section">
+      <div class="container">
+        <div class="section-head section-head-center" data-reveal>
+          <div class="step-eyebrow" data-i18n="prodStep3Eyebrow">Step 3 · FAQ</div>
+          <h2 class="section-title" data-i18n="prodStep3Title">Before you start</h2>
+          <p class="section-desc" data-i18n="prodStep3Desc">Try one sentence in a test window, confirm your sharing scope, then decide whether to enable your microphone.</p>
+        </div>
+
+        <div id="prodFaqList" class="faq-list-single" data-reveal></div>
+
+        <div class="section-cta-center" data-reveal>
+          <a class="btn-dl-dark" href="../download/">
+            <span data-i18n="prodInstallCta">View installation &amp; permission setup</span>
+            <span class="btn-dl-arrow" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            </span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-top">
+        <div class="footer-brand">
+          <a class="brand" href="../">
+            <img src="../assets/img/stardive-mark.png" alt="" width="28" height="28" />
+            <span>StarDive</span>
+          </a>
+          <p data-i18n="footerTagline">Open-source voice &amp; screen desktop AI agent for macOS and Windows. Built by Starixs.</p>
+          <div class="footer-contact">contact@starixs.com</div>
+        </div>
+
+        <div class="footer-col">
+          <h4 data-i18n="footerColProduct">Product</h4>
+          <ul>
+            <li><a href="../" data-i18n="navHome">Overview</a></li>
+            <li><a href="../download/" data-i18n="navDownload">Download</a></li>
+            <li><a href="../#demos" data-i18n="navDemos">Workflow</a></li>
+            <li><a href="https://www.raixis.com/" target="_blank" rel="noopener" data-i18n="footerLinkRaixis">Raixis AI</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4 data-i18n="footerColOpenSource">Open Source</h4>
+          <ul>
+            <li><a href="../opensource/" data-i18n="navOpenSource">Open Source</a></li>
+            <li><a href="https://github.com/starixs/StarDive" target="_blank" rel="noopener">GitHub</a></li>
+            <li><a href="https://github.com/starixs/StarDive/releases" target="_blank" rel="noopener" data-i18n="footerLinkReleases">GitHub Releases</a></li>
+            <li><a href="https://github.com/starixs/StarDive/discussions" target="_blank" rel="noopener" data-i18n="footerLinkDiscussions">GitHub Discussions</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h4 data-i18n="footerColResources">Company &amp; Docs</h4>
+          <ul>
+            <li><a href="https://www.starixs.com/about" target="_blank" rel="noopener" data-i18n="footerLinkAbout">About Starixs</a></li>
+            <li><a href="https://www.starixs.com/solutions/ai-research" target="_blank" rel="noopener" data-i18n="footerLinkSolutions">AI Research Solutions</a></li>
+            <li><a href="https://github.com/starixs/StarDive/blob/main/NOTICE.md" target="_blank" rel="noopener" data-i18n="footerLinkLicense">License (NOTICE.md)</a></li>
+            <li><a href="https://github.com/starixs/StarDive/blob/main/SECURITY.md" target="_blank" rel="noopener" data-i18n="footerLinkSecurity">Security Policy</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <div id="footerCopyright">© 2026 Starixs. Source code publicly available under PolyForm NC + MIT (see NOTICE.md).</div>
+        <div id="footerIcp" class="icp-line" hidden>京ICP备2026029548号-1｜京公网安备11010602202664号｜增值电信业务经营许可证 京B2-20263174｜网信算备110106577310101260011号</div>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/js/i18n.js"></script>
+  <script src="../assets/js/site.js"></script>
+  <script src="../assets/js/product.js"></script>
+</body>
+</html>

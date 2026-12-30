@@ -55,13 +55,14 @@ VERBS = frozenset(
         "clear",
         "ui",
         "done",
+        "answer",
         "confirm_allow",
         "confirm_deny",
     }
 )
 
 # Verbs that can stream live text/ink deltas before the newline arrives.
-STREAMABLE_TEXT_VERBS = frozenset({"type", "draw_label", "callout", "draw_ink", "ask", "note", "done"})
+STREAMABLE_TEXT_VERBS = frozenset({"type", "draw_label", "callout", "draw_ink", "ask", "note", "done", "answer"})
 OVERLAY_VERBS = frozenset(
     {"draw_box", "draw_circle", "draw_arrow", "draw_line", "draw_label", "callout", "draw_ink", "clear"}
 )
@@ -365,13 +366,102 @@ def _command_parts(raw: str) -> tuple[str, str, str]:
     return verb, rest, verb_word
 
 
+_MD_HEADING_RE = re.compile(r"^#{1,6}\s+\S")
+_FENCE_LANG_RE = re.compile(r"^```[A-Za-z0-9_.+-]{0,24}$")
+
+
 def plain_reply(text: str) -> str:
-    """Accept a text-only reply, never a fragment of an action or tool call."""
+    """Accept a text-only reply (including structured Markdown), never an action, comment, or tool call fragment."""
+    in_fence = False
+    fence_lang = ""
+    fence_lines: list[str] = []
+    has_prose_line = False
     for line in text.splitlines():
         raw = line.strip()
-        if raw.startswith(("#", "```", "<", "{")) or _command_parts(raw)[0] in VERBS:
+        if raw.startswith("```"):
+            if in_fence:
+                if raw != "```":
+                    return ""
+                if not fence_lang and fence_lines and any(_command_parts(fl)[0] in VERBS for fl in fence_lines):
+                    return ""
+                fence_lines.clear()
+                fence_lang = ""
+                in_fence = False
+            else:
+                if not _FENCE_LANG_RE.fullmatch(raw):
+                    return ""
+                in_fence = True
+                fence_lang = raw[3:].strip()
+                fence_lines.clear()
+            continue
+        if in_fence:
+            if raw:
+                fence_lines.append(raw)
+            continue
+        if not raw:
+            continue
+        if raw.startswith(("<", "{")):
             return ""
+        if raw.startswith("#"):
+            if not _MD_HEADING_RE.match(raw):
+                return ""
+            continue
+        if _command_parts(raw)[0] in VERBS:
+            return ""
+        has_prose_line = True
+    if in_fence or not has_prose_line:
+        return ""
     return text.strip()
+
+
+def extract_multiline_terminal_text(raw_text: str, cmd: ActionCommand) -> str:
+    """Recover multi-line Markdown/explanatory text following a terminal `done` or `answer` line.
+
+    `DSLStreamParser` parses one line at a time, so a model emitting:
+        done 总结如下：
+        1. 第一点
+        2. 第二点
+    previously lost lines 2..N once the first newline arrived. Collect all trailing
+    non-action continuation lines (respecting fenced code blocks) so rich replies reach
+    the answer card intact without ever letting trailing actions slip past parsing.
+    """
+    first = str(cmd.args.get("text", "")).strip()
+    if cmd.verb not in ("done", "answer") or not raw_text:
+        return first
+    lines = raw_text.splitlines()
+    target = cmd.raw.strip()
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.strip() == target:
+            start_idx = idx
+            break
+    if start_idx is None:
+        return first
+
+    tail: list[str] = []
+    in_fence = False
+    for line in lines[start_idx + 1 :]:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            tail.append(line)
+            continue
+        if not in_fence and stripped:
+            first_tok = stripped.split(None, 1)[0].lower()
+            if first_tok in VERBS and first_tok not in ("done", "answer"):
+                parsed = parse_dsl_line(line)
+                if parsed is not None and parsed.verb not in ("done", "answer"):
+                    break
+        tail.append(line)
+
+    while tail and not tail[-1].strip():
+        tail.pop()
+    if not tail:
+        return first
+    body = "\n".join(tail).rstrip()
+    if not first:
+        return body.lstrip("\n")
+    return f"{first}\n{body}"
 
 
 def parse_dsl_line(line: str) -> ActionCommand | None:
@@ -675,7 +765,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
             args["options"] = options
         return ActionCommand("ask", args, raw=raw)
 
-    if verb in ("note", "done"):
+    if verb in ("note", "done", "answer"):
         if rest[:1].translate(_SMART) in "\"'" and _scan_quote_state(rest) is not None:
             return None
         return ActionCommand(verb, {"text": _strip_quotes(rest)}, raw=raw)
