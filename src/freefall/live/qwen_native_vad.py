@@ -1163,6 +1163,10 @@ class QwenNativeVadDuplex:
             a.context.begin_voice(
                 continuing=bool(c.steering or paused_goal or a._pending_ask_options or c.audio_only_confirm)
             )
+            state_dict = getattr(a.s, "state", None)
+            fg_app = str(state_dict.get("frontmost_app") or "") if isinstance(state_dict, dict) else ""
+            if hasattr(a.context, "set_recall_hint"):
+                a.context.set_recall_hint(query=a.context.active_primary_goal_text, frontmost_app=fg_app)
             prep = await adapter.prepare_native_vad_turn(
                 a.context,
                 steering=c.steering,

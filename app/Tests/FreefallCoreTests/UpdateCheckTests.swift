@@ -208,6 +208,8 @@ import Testing
         let allowed = [
             "https://github.com/starixs/StarDive/releases",
             "https://github.com:443/starixs/StarDive/releases/tag/v0.3.0",
+            "https://stardive.ai/download/",
+            "https://stardive.cc/download/",
             "https://starixs.com/news/stardive",
             "https://www.starixs.com/downloads/stardive",
             "https://downloads.starixs.com/stardive",
