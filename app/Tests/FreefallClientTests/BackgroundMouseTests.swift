@@ -182,7 +182,7 @@ import FreefallCore
             if verified {
                 #expect(out.observedJSON == .object(["via": .string("ax-insert"), "ax_result": .string("insertion_verified")]))
             } else {
-                #expect(out.error == "insertion_unverified" && out.observed.isEmpty)
+                #expect(out.error == "insertion_unverified" && out.observed == ["posted": "1"])
             }
         }
     }
