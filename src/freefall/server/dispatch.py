@@ -615,9 +615,15 @@ class WireGate(SafetyGate):
         return self._local_user_task() or self._windows_local_task()
 
     def _owner_controls(self):
-        return self._local_user_task() and getattr(self.s, "current", None) in getattr(self.s, "user_tasks", ())
+        return (
+            self._uses_local_approval_policy()
+            and "ax.controls" in getattr(self.s, "capabilities", ())
+            and getattr(self.s, "current", None) in getattr(self.s, "user_tasks", ())
+        )
 
     def verified_control(self, cmd, held):
+        from .controls import DISCLOSURE_ROLES, TAB_ROLES
+
         table = self.control_table
         el = cmd.args.get("element")
         # A successful press consumes the one-use native reference. Do not
@@ -632,9 +638,10 @@ class WireGate(SafetyGate):
             and table.get(cmd.args.get("el")) is el
             and self.control_command == cmd.raw
             and cmd.verb == "el_press"
-            and el.get("role") in {"AXTab", "AXDisclosureTriangle", "AXMenuButton", "AXPopUpButton"}
+            and el.get("role")
+            in (TAB_ROLES | DISCLOSURE_ROLES | {"AXMenuButton", "AXPopUpButton", "menubutton", "popup"})
             and el.get("enabled") is not False
-            and el.get("title")
+            and bool(el.get("title") or el.get("label") or el.get("placeholder"))
             and not el.get("dialog")
             and not el.get("layer")
             and not sensitive_control(el)
@@ -648,6 +655,29 @@ class WireGate(SafetyGate):
 
     async def assess(self, cmd, *args, **kwargs):
         if not self._uses_local_approval_policy():
+            if self.direct and cmd.verb in ELEMENT_REF_VERBS and getattr(self.s, "confirmations", True):
+                targets = kwargs.get("targets", args[3] if len(args) > 3 else ())
+                held = kwargs.get("held", args[4] if len(args) > 4 else ())
+                els = self._elements(cmd, targets)
+                if verdict := self.rule_check(cmd, held):
+                    if verdict.action in ("deny", "confirm"):
+                        return verdict
+                if terminal_v := self._terminal_exec_verdict(cmd, held, els):
+                    return terminal_v
+                intent_sensitive = (
+                    bool(self.live_step.sensitive_intent)
+                    if self.live_step is not None and self.live_step.sensitive_intent is not None
+                    else None
+                )
+                if needs_approval(
+                    cmd,
+                    kwargs.get("context", args[1] if len(args) > 1 else ""),
+                    kwargs.get("under", args[2] if len(args) > 2 else ""),
+                    els,
+                    self.keys_down(cmd, held),
+                    intent_sensitive=intent_sensitive,
+                ):
+                    return Verdict("confirm", "payment or deletion", backend="local rules")
             verdict = await super().assess(cmd, *args, **kwargs)
             if verdict.action != "deny":
                 targets = kwargs.get("targets", args[3] if len(args) > 3 else ())
@@ -777,7 +807,14 @@ class WireGate(SafetyGate):
         await s.label("Working")
         return approved is True
 
-    def _delegates_confirm_to_client(self) -> bool:
+    def _delegates_confirm_to_client(self, cmd=None) -> bool:
+        if cmd is not None and (
+            cmd.verb in ELEMENT_REF_VERBS
+            or cmd.verb not in {"click", "double", "press", "hold", "type"}
+            or (self.live_step is not None and self.live_step.after_click)
+            or (self.directory is not None and self.directory.token)
+        ):
+            return False
         return bool(
             self.live_step is not None
             and getattr(self.s, "dialogue_confirm_client", False)
@@ -787,7 +824,10 @@ class WireGate(SafetyGate):
     def ordered_verdict(self, cmd, v):
         if v.backend == "local control" and not self.verified_control(cmd, self.held):
             return Verdict("deny", "the verified control changed before dispatch")
-        delegate_confirm = self.direct or self._delegates_confirm_to_client()
+        force_element_confirm = (
+            self.direct and cmd.verb in ELEMENT_REF_VERBS and bool(getattr(self.s, "confirmations", True))
+        )
+        delegate_confirm = self._delegates_confirm_to_client(cmd) or (self.direct and cmd.verb not in ELEMENT_REF_VERBS)
         hard_confirm: str | None = None
         if delegate_confirm:
             if v.action == "confirm" and _is_hard_confirm_reason(v.reason):
@@ -802,7 +842,15 @@ class WireGate(SafetyGate):
                     line = self.line_check(cmd)
                     if line is not None and line.action == "confirm" and _is_hard_confirm_reason(line.reason):
                         hard_confirm = line.reason
-        v = super().ordered_verdict(cmd, v)
+        if force_element_confirm:
+            prev_confirmations = self.confirmations
+            self.confirmations = True
+            try:
+                v = super().ordered_verdict(cmd, v)
+            finally:
+                self.confirmations = prev_confirmations
+        else:
+            v = super().ordered_verdict(cmd, v)
         if delegate_confirm:
             if v.action == "deny":
                 return v
@@ -919,9 +967,11 @@ def _wrong_typed_field(cmd: Command, table: ElementTable | None, observed: objec
         return False
     if not isinstance(observed, dict) or observed.get("via") not in ("ax-insert", "ax-value"):
         return False
+    from .controls import FIELDS
+
     target = cmd.args["element"]
     role = target["role"]
-    if role not in ("AXTextField", "AXSearchField", "AXTextArea") or observed.get("role") != role:
+    if role not in FIELDS or observed.get("role") != role:
         return False
     if observed.get("subrole") or observed.get("truncated"):
         return False
@@ -944,12 +994,14 @@ def _bound_text_verified(observed: object, text: str) -> bool:
 
 def _drive_text_verified(observed: object) -> bool:
     """Foreground drive `type` readback proof: content-free AX insertion confirmation only."""
-    return (
-        isinstance(observed, dict)
-        and observed.get("via") in ("hid-events", "pid-events")
-        and observed.get("ax_result") == "insertion_verified"
-        and observed.keys() <= {"via", "ax_result", "front", "posted"}
-    )
+    if not isinstance(observed, dict) or observed.get("ax_result") != "insertion_verified":
+        return False
+    via = observed.get("via")
+    if via in ("hid-events", "pid-events"):
+        return observed.keys() <= {"via", "ax_result", "front", "posted"}
+    if via in ("ax-insert", "ax-value"):
+        return observed.keys() == {"via", "ax_result"}
+    return False
 
 
 @dataclass
@@ -1549,7 +1601,7 @@ class WireSink(Executor):
                 # Only a bound background type can carry after_click. Keep no field contents.
                 step.text_verified = _bound_text_verified(observed, cmd.args["text"])
             elif (
-                cmd.verb == "type"
+                cmd.verb in ("type", "el_type")
                 and s.mode == "drive"
                 and (s.direct_live_client or getattr(s, "direct_ws_drive_client", False))
             ):
@@ -1805,13 +1857,7 @@ class SessionBrain(Brain):
         if turn != 1 or not isinstance(self.executor, WireSink) or self._directory_lines:
             return self.table, []
         s = self.executor.s
-        if (
-            not s.owner
-            or s.current not in s.user_tasks
-            or s.local
-            or not {"ax.controls", "ax.query"}.issubset(s.capabilities)
-            or resolve_platform(s.platform) != "macos"
-        ):
+        if not self.gate._owner_controls() or s.local or "ax.query" not in s.capabilities:
             return self.table, []
         req = Request.parse(self.task)
         if not req:
@@ -1845,11 +1891,13 @@ class SessionBrain(Brain):
         return table, []
 
     def _offer_press(self, proposal, table):
+        from .controls import BUTTON_ROLES, LINK_ROLES
+
         s = self.executor.s
         if (
             len(proposal.options) != 1
             or proposal.request.text is not None
-            or proposal.options[0].role not in {"AXButton", "AXLink"}
+            or proposal.options[0].role not in (BUTTON_ROLES | LINK_ROLES)
             or "ax.controls.confirm" not in s.capabilities
             or not self.gate.confirmations
             or not self.gate._owner_controls()
@@ -1862,7 +1910,12 @@ class SessionBrain(Brain):
             return None
         if not item.name.isprintable() or len(item.name) > 60:
             return None
-        if sum(e.get("title") == item.name for e in table.elements.values()) != 1:
+        if (
+            sum(
+                (e.get("title") or e.get("label") or e.get("placeholder")) == item.name for e in table.elements.values()
+            )
+            != 1
+        ):
             return None
         cmd = parse_line(f"press #{item.n}", elements=table)
         if not isinstance(cmd, Command):
@@ -2183,20 +2236,24 @@ class SessionBrain(Brain):
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (
-                error_code(error) == AX_FOCUS_FAILED
+                (
+                    error_code(error) in {AX_FOCUS_FAILED, "background_focus", "element_disabled", "off_target_element"}
+                    or error in {"bad_command: element has no press action", "bad_command: element takes no text"}
+                )
                 and cmd.verb in ("el_type", "el_press")
                 and str(cmd.args.get("table") or "").startswith("ui_")
                 and self._recoveries < MAX_RECOVERIES
             ):
                 # Visible control execution runs with ax_only=True and posts no
-                # input when AX focus is refused; clear the one-shot control
-                # gate so the visual planner can act on the next turn.
+                # input when native AX/UIA focus or action is refused; clear the
+                # one-shot control gate so the visual planner can act on the next turn.
                 self._recoveries += 1
                 self.control_step = None
                 self.gate.control_table = None
                 self.gate.control_command = None
+                reason_code = error_code(error) or "ax_refused"
                 self.feedback.append(
-                    f"{cmd.raw} did not run ({AX_FOCUS_FAILED}): the control refused accessibility focus "
+                    f"{cmd.raw} did not run ({reason_code}): the control refused native accessibility dispatch "
                     "and no input was posted. Click the target on screen and continue directly."
                 )
             elif error_code(error) == "mode_unavailable":
@@ -2638,7 +2695,9 @@ class SessionBrain(Brain):
                     "目标清晰时直接用控件或点击打开。标注、方框和移动鼠标不算打开。"
                     "不要启动同名应用。目标不清楚时询问用户。"
                 )
-            self._activation = activation_goal(task)
+            from .controls import Request
+
+            self._activation = None if Request.parse(task) is not None else activation_goal(task)
         self._observe_seq = None
         self._readback_turns = 0
         require_fresh = _windows_readback(s)
@@ -2652,7 +2711,7 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines, *, frame=None):
+    async def raw(self, lines, *, frame=None, elements=None):
         self._bound_field = None
         if frame is None:
             frame = self.ring.newest()
@@ -2664,11 +2723,11 @@ class SessionBrain(Brain):
 
         # A batch of spoken text has no element references or input targets.
         # Keep the initial table and each per-line refresh for mixed batches.
-        table = None
-        commands = parse()
+        table = elements
+        commands = parse(table)
         spoken = all(isinstance(cmd, Command) and cmd.verb == "say" for cmd in commands)
         live_batch = self.executor.live_action is not None or self.executor.live_step is not None
-        if self.elements and not live_batch and not spoken:
+        if table is None and self.elements and not live_batch and not spoken:
             table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
             if table is not None:
                 commands = parse(table)

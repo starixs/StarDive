@@ -1,0 +1,541 @@
+"""Tests for cross-platform visible AX/UIA control lookup and content-free native type verification."""
+
+from __future__ import annotations
+
+from io import BytesIO
+
+import pytest
+from PIL import Image
+
+from freefall.server.controls import match_unique_control, read_controls
+from freefall.server.dispatch import _drive_text_verified
+from freefall.types import Frame
+
+
+def _frame(seq: int = 1, w: int = 1280, h: int = 800) -> Frame:
+    buf = BytesIO()
+    Image.new("RGB", (w, h), "white").save(buf, "JPEG")
+    return Frame(buf.getvalue(), w, h, 1.0, seq=seq, meta={"captured": 1.0, "client_ts": 1.0, "display": 1})
+
+
+@pytest.mark.parametrize(
+    "utterance,elements,expected_line",
+    [
+        # macOS AX roles
+        (
+            "点击设置",
+            [
+                {
+                    "n": 1,
+                    "id": "u1|btn_settings",
+                    "role": "AXButton",
+                    "title": "设置",
+                    "x": 100,
+                    "y": 40,
+                    "w": 60,
+                    "h": 28,
+                }
+            ],
+            "press #1",
+        ),
+        (
+            "勾选自动登录",
+            [
+                {
+                    "n": 2,
+                    "id": "u2|chk_auto",
+                    "role": "AXCheckBox",
+                    "title": "自动登录",
+                    "value": "0",
+                    "x": 80,
+                    "y": 120,
+                    "w": 90,
+                    "h": 24,
+                }
+            ],
+            "press #2",
+        ),
+        (
+            "取消勾选自动登录",
+            [
+                {
+                    "n": 2,
+                    "id": "u2|chk_auto",
+                    "role": "checkbox",
+                    "title": "自动登录",
+                    "value": "1",
+                    "x": 80,
+                    "y": 120,
+                    "w": 90,
+                    "h": 24,
+                }
+            ],
+            "press #2",
+        ),
+        (
+            "点击Wi-Fi开关",
+            [{"n": 3, "id": "u3|sw_wifi", "role": "AXSwitch", "title": "Wi-Fi", "x": 200, "y": 90, "w": 48, "h": 24}],
+            "press #3",
+        ),
+        # Literal title containing a stripped role suffix ("新建标签页", "主菜单")
+        (
+            "点击新建标签页",
+            [
+                {
+                    "n": 6,
+                    "id": "u6|newTabBtn",
+                    "role": "button",
+                    "title": "新建标签页",
+                    "x": 260,
+                    "y": 16,
+                    "w": 28,
+                    "h": 28,
+                }
+            ],
+            "press #6",
+        ),
+        (
+            "点击主菜单",
+            [{"n": 7, "id": "u7|mainMenu", "role": "button", "title": "主菜单", "x": 16, "y": 16, "w": 48, "h": 28}],
+            "press #7",
+        ),
+        # Windows UIA roles
+        (
+            "点击确定按钮",
+            [{"n": 1, "id": "u1|okBtn", "role": "button", "title": "确定", "x": 400, "y": 500, "w": 80, "h": 32}],
+            "press #1",
+        ),
+        (
+            "切换到常规标签",
+            [{"n": 4, "id": "u4|tabGeneral", "role": "tab", "title": "常规", "x": 120, "y": 60, "w": 72, "h": 28}],
+            "press #4",
+        ),
+        (
+            "在搜索框里输入 StarDive",
+            [{"n": 5, "id": "u5|searchEdit", "role": "field", "title": "搜索", "x": 300, "y": 40, "w": 240, "h": 32}],
+            'type #5 "StarDive"',
+        ),
+        # Directional disambiguation across duplicate labels
+        (
+            "点击右边的下载",
+            [
+                {"n": 1, "id": "u1|dl_left", "role": "link", "title": "下载", "x": 100, "y": 200, "w": 60, "h": 24},
+                {"n": 2, "id": "u2|dl_right", "role": "link", "title": "下载", "x": 420, "y": 200, "w": 60, "h": 24},
+            ],
+            "press #2",
+        ),
+    ],
+)
+def test_match_unique_control_supports_macos_ax_and_windows_uia_roles(utterance, elements, expected_line):
+    frame = _frame()
+    table = read_controls({"controls_table": "ui_test123", "frame": [1280, 800], "elements": elements}, frame)
+    assert table is not None
+    matched = match_unique_control(utterance, table)
+    assert matched is not None
+    choice, line = matched
+    assert line == expected_line
+    assert choice.n == int(expected_line.split("#", 1)[1].split()[0])
+
+
+@pytest.mark.parametrize(
+    "utterance,elements",
+    [
+        # Not in AX tree -> None (falls back to vision model + mouse)
+        (
+            "点击画布中央的红色圆圈",
+            [{"n": 1, "id": "u1|save", "role": "button", "title": "保存", "x": 40, "y": 40, "w": 60, "h": 28}],
+        ),
+        # Ambiguous duplicate controls without directional qualifier -> None (no blind guess)
+        (
+            "点击下载",
+            [
+                {"n": 1, "id": "u1|dl1", "role": "button", "title": "下载", "x": 100, "y": 200, "w": 60, "h": 24},
+                {"n": 2, "id": "u2|dl2", "role": "button", "title": "下载", "x": 100, "y": 320, "w": 60, "h": 24},
+            ],
+        ),
+        # Fuzzy-only partial match -> None (let vision model verify rather than blind pressing)
+        (
+            "点击高级安全设置",
+            [{"n": 1, "id": "u1|sec", "role": "button", "title": "安全设置", "x": 100, "y": 200, "w": 80, "h": 28}],
+        ),
+        # Multi-step instruction -> None
+        (
+            "点击设置然后打开通用",
+            [{"n": 1, "id": "u1|set", "role": "button", "title": "设置", "x": 100, "y": 200, "w": 60, "h": 28}],
+        ),
+        # Multi-step typing instruction -> None (must not type trailing action clause)
+        (
+            "在搜索框里输入苹果，点击搜索",
+            [{"n": 1, "id": "u1|searchEdit", "role": "field", "title": "搜索", "x": 100, "y": 40, "w": 200, "h": 30}],
+        ),
+        (
+            "在搜索框里输入苹果后点击确定",
+            [{"n": 1, "id": "u1|searchEdit", "role": "field", "title": "搜索", "x": 100, "y": 40, "w": 200, "h": 30}],
+        ),
+        # Destructive / spending / credential targets -> None (must go through safety/confirmation gate)
+        (
+            "点击删除",
+            [{"n": 1, "id": "u1|btn_delete", "role": "button", "title": "删除", "x": 100, "y": 200, "w": 60, "h": 28}],
+        ),
+        (
+            "点击确认付款",
+            [{"n": 1, "id": "u1|pay", "role": "AXButton", "title": "确认付款", "x": 100, "y": 200, "w": 80, "h": 28}],
+        ),
+        (
+            "在验证码输入框里输入 123456",
+            [{"n": 1, "id": "u1|otp", "role": "field", "title": "验证码", "x": 100, "y": 200, "w": 120, "h": 28}],
+        ),
+        # State-directed toggle when value is unknown or already in desired state -> None
+        (
+            "勾选自动登录",
+            [{"n": 1, "id": "u1|chk", "role": "checkbox", "title": "自动登录", "x": 80, "y": 120, "w": 90, "h": 24}],
+        ),
+        (
+            "勾选自动登录",
+            [
+                {
+                    "n": 1,
+                    "id": "u1|chk",
+                    "role": "checkbox",
+                    "title": "自动登录",
+                    "value": "1",
+                    "x": 80,
+                    "y": 120,
+                    "w": 90,
+                    "h": 24,
+                }
+            ],
+        ),
+        (
+            "取消勾选自动登录",
+            [
+                {
+                    "n": 1,
+                    "id": "u1|chk",
+                    "role": "checkbox",
+                    "title": "自动登录",
+                    "value": "0",
+                    "x": 80,
+                    "y": 120,
+                    "w": 90,
+                    "h": 24,
+                }
+            ],
+        ),
+        # Wildcard chat/dialog typing must NOT hijack search bars or combobox dropdowns
+        (
+            "在聊天框里输入你好",
+            [{"n": 1, "id": "u1|searchEdit", "role": "field", "title": "搜索", "x": 100, "y": 40, "w": 200, "h": 30}],
+        ),
+        (
+            "在输入框里输入你好",
+            [{"n": 1, "id": "u1|fontSize", "role": "combobox", "title": "字号", "x": 100, "y": 40, "w": 80, "h": 30}],
+        ),
+        # Search query must NOT match "Research" substring
+        (
+            "在搜索框里输入 AI",
+            [
+                {
+                    "n": 1,
+                    "id": "u1|research_input",
+                    "role": "field",
+                    "title": "Research Topic",
+                    "x": 100,
+                    "y": 40,
+                    "w": 200,
+                    "h": 30,
+                }
+            ],
+        ),
+        # Ambiguity between open tab "新建" and button "新建标签页" -> None
+        (
+            "点击新建标签页",
+            [
+                {"n": 1, "id": "u1|tab_new", "role": "tab", "title": "新建", "x": 80, "y": 16, "w": 80, "h": 28},
+                {
+                    "n": 2,
+                    "id": "u2|btn_new_tab",
+                    "role": "button",
+                    "title": "新建标签页",
+                    "x": 180,
+                    "y": 16,
+                    "w": 28,
+                    "h": 28,
+                },
+            ],
+        ),
+        # Keyboard command "press delete" must not match UI button "Delete"
+        (
+            "press delete",
+            [{"n": 1, "id": "u1|del", "role": "button", "title": "Delete", "x": 100, "y": 40, "w": 60, "h": 28}],
+        ),
+    ],
+)
+def test_match_unique_control_returns_none_when_missing_ambiguous_or_multistep(utterance, elements):
+    frame = _frame()
+    table = read_controls({"controls_table": "ui_test456", "frame": [1280, 800], "elements": elements}, frame)
+    assert table is not None
+    assert match_unique_control(utterance, table) is None
+
+
+def test_drive_text_verified_accepts_native_ax_insert_and_ax_value_without_leaking_value():
+    # Existing HID / PID readback proofs continue to pass
+    assert _drive_text_verified({"via": "hid-events", "ax_result": "insertion_verified"}) is True
+    assert _drive_text_verified({"via": "pid-events", "ax_result": "insertion_verified", "posted": "4"}) is True
+
+    # Native AX/UIA direct writes in Drive mode pass strictly when schema-valid & content-free (R-RCPT-06)
+    assert _drive_text_verified({"via": "ax-insert", "ax_result": "insertion_verified"}) is True
+    assert _drive_text_verified({"via": "ax-value", "ax_result": "insertion_verified"}) is True
+
+    # R-RCPT-06 & freefall-protocol.v1.json: any extra metadata/field text or missing insertion_verified is rejected
+    assert _drive_text_verified({"via": "ax-insert", "ax_result": "insertion_verified", "value": "secret"}) is False
+    assert _drive_text_verified({"via": "ax-value", "ax_result": "insertion_verified", "role": "field"}) is False
+    assert _drive_text_verified({"via": "ax-value", "ax_result": "insertion_verified", "title": "draft"}) is False
+    assert _drive_text_verified({"via": "ax-value"}) is False
+    assert _drive_text_verified({"via": "none", "ax_result": "insertion_verified"}) is False
+
+
+@pytest.mark.parametrize("platform", [None, "macos", "windows"])
+@pytest.mark.parametrize("via", ["ax-insert", "ax-value"])
+@pytest.mark.parametrize("use_element", [False, True])
+def test_wiresink_drive_type_and_el_type_verify_content_free_native_ax_receipts(platform, via, use_element):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from freefall.capture.ring import FrameRing
+    from freefall.clock import SessionClock
+    from freefall.commands import parse_line
+    from freefall.server.dispatch import LiveStep, WireSink
+
+    async def run():
+        clock = SessionClock()
+        frame = _frame(seq=7)
+        frame.meta["meta_received"] = True
+        ring = FrameRing()
+        ring.push(frame)
+
+        table = read_controls(
+            {
+                "controls_table": "ui_field7",
+                "frame": [1280, 800],
+                "elements": [
+                    {"n": 1, "id": "u1|search", "role": "field", "title": "搜索", "x": 100, "y": 80, "w": 200, "h": 32}
+                ],
+            },
+            frame,
+        )
+        assert table is not None
+
+        session = SimpleNamespace(
+            clock=clock,
+            local=False,
+            mode="drive",
+            platform=platform,
+            validate_mode=lambda _m: None,
+            elements=SimpleNamespace(received=0, for_frame=lambda _w, _h: None),
+            cmd_id="cmd_ax_1",
+            sent_cmd_id=None,
+            serial=1,
+            ring=ring,
+            direct_live_client=True,
+            direct_ws_drive_client=False,
+            stopping=False,
+            frame_hold=lambda _f: None,
+            acted=[],
+            action_times=[],
+            last_scroll=None,
+            state={},
+            label=AsyncMock(),
+            request=AsyncMock(
+                return_value={
+                    "ok": True,
+                    "observed": {"via": via, "ax_result": "insertion_verified"},
+                    "at": 1.25,
+                }
+            ),
+        )
+
+        sink = WireSink(session)
+        step = LiveStep(source=frame, mode="drive")
+        sink.live_step = step
+
+        cmd = parse_line('type #1 "StarDive"', elements=table) if use_element else parse_line('type "StarDive"')
+        res = await sink.execute(cmd, frame)
+        assert res.error is None
+        assert step.text_verified is True
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("direct_mode", [False, True])
+def test_wiregate_never_delegates_or_skips_confirmation_for_destructive_element_press(monkeypatch, direct_mode):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from brain_host import as_brain_host
+
+    from freefall.commands import parse_line
+    from freefall.decide.local import LocalDecider
+    from freefall.server.dispatch import LiveStep, WireGate
+
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        frame = _frame(seq=9)
+        table = read_controls(
+            {
+                "controls_table": "ui_del9",
+                "frame": [1280, 800],
+                "elements": [
+                    {"n": 1, "id": "u1|btn_del", "role": "button", "title": "删除", "x": 100, "y": 80, "w": 80, "h": 30}
+                ],
+            },
+            frame,
+        )
+        assert table is not None
+        cmd = parse_line("press #1", elements=table)
+
+        asked = []
+
+        async def fake_request(_key, kind, _timeout, **data):
+            if kind == "confirm.request":
+                asked.append(data)
+                return False
+            return {"ok": True}
+
+        session = SimpleNamespace(
+            cfg=SimpleNamespace(risk_threshold=0.7, risk_timeout_s=2.0, risk_fast_path=True),
+            held=set(),
+            typed_line="",
+            confirmations=True,
+            platform="windows",
+            mode="drive",
+            owner=True,
+            owner_proof="verified",
+            capabilities={"ax.controls", "ax.query", "input.local_confirm"},
+            dialogue_confirm_client=True,
+            current=1,
+            user_tasks={1},
+            stopping=False,
+            _closed=False,
+            state={},
+            cmd_id="c_del_1",
+            label=AsyncMock(),
+            emit=AsyncMock(),
+            request=fake_request,
+        )
+        step = LiveStep(source=frame, mode="drive", confirm_handoff=True)
+        gate = WireGate(session, LocalDecider(), direct=direct_mode, live_step=step)
+        verdict = await gate.assess(cmd, frame, "点击删除", "", [cmd.args["element"]])
+        final_v = await gate.finalize(cmd, verdict)
+        assert final_v.action == "deny"
+        assert len(asked) == 1
+
+    asyncio.run(run())
+
+
+def test_wrong_typed_field_detects_windows_uia_field_mismatch():
+    from freefall.commands import parse_line
+    from freefall.elements import parse_table
+    from freefall.server.dispatch import _wrong_typed_field
+
+    table = parse_table(
+        {
+            "table": "ax_win_1",
+            "frame_seq": 1,
+            "frame": [1280, 800],
+            "elements": [
+                {"n": 1, "id": "search_box", "role": "field", "title": "搜索", "x": 10, "y": 10, "w": 120, "h": 28},
+                {"n": 2, "id": "chat_box", "role": "field", "title": "消息", "x": 10, "y": 300, "w": 300, "h": 60},
+            ],
+        }
+    )
+    cmd = parse_line('type #1 "hello"', elements=table)
+    assert _wrong_typed_field(cmd, table, {"via": "ax-value", "role": "field", "id": "chat_box"}) is True
+    assert _wrong_typed_field(cmd, table, {"via": "ax-value", "role": "field", "id": "search_box"}) is False
+
+
+def test_toggle_without_opposite_value_yields_no_choices_and_prompts_once_for_direct_el_type_chord(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from brain_host import as_brain_host
+
+    from freefall.commands import parse_line
+    from freefall.decide.local import LocalDecider
+    from freefall.safety.gate import TypedLine
+    from freefall.server.controls import Request, choices, resolve
+    from freefall.server.dispatch import LiveStep, WireGate
+
+    # 1. Omitted or already-checked toggle yields 0 choices/options (clean visual fallback, no dead-end prompt)
+    frame = _frame(seq=11)
+    table = read_controls(
+        {
+            "controls_table": "ui_tog11",
+            "frame": [1280, 800],
+            "elements": [
+                {"n": 1, "id": "u1|chk", "role": "checkbox", "title": "自动登录", "x": 80, "y": 120, "w": 90, "h": 24},
+                {
+                    "n": 2,
+                    "id": "u2|search",
+                    "role": "AXSearchField",
+                    "title": "搜索",
+                    "x": 100,
+                    "y": 40,
+                    "w": 200,
+                    "h": 30,
+                },
+            ],
+        },
+        frame,
+    )
+    assert table is not None
+    req = Request.parse("勾选自动登录")
+    assert req is not None
+    assert list(choices(req, table)) == []
+    assert resolve(req, table).options == ()
+
+    # 2. Direct mode el_type forming a close chord under held Cmd prompts exactly once (never twice)
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        cmd = parse_line('type #2 "q"', elements=table)
+        prompts = 0
+
+        async def approve_once(_key, kind, _timeout, **_data):
+            nonlocal prompts
+            if kind == "confirm.request":
+                prompts += 1
+                return True
+            return {"ok": True}
+
+        session = SimpleNamespace(
+            cfg=SimpleNamespace(risk_threshold=0.7, risk_timeout_s=2.0, risk_fast_path=True),
+            held={"cmd"},
+            typed_line=TypedLine(),
+            confirmations=True,
+            platform="macos",
+            mode="drive",
+            owner=True,
+            capabilities={"ax.controls", "ax.query"},
+            dialogue_confirm_client=True,
+            current=1,
+            user_tasks={1},
+            stopping=False,
+            _closed=False,
+            state={},
+            cmd_id="c_chord_1",
+            label=AsyncMock(),
+            emit=AsyncMock(),
+            request=approve_once,
+        )
+        gate = WireGate(session, LocalDecider(), direct=True, live_step=LiveStep(source=frame, mode="drive"))
+        verdict = await gate.assess(cmd, frame, "", "", [cmd.args["element"]])
+        final_v = await gate.finalize(cmd, verdict)
+        assert final_v.action == "allow"
+        assert prompts == 1
+
+    asyncio.run(run())
