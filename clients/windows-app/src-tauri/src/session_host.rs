@@ -861,6 +861,10 @@ pub(crate) fn should_abort_task_immediately(code: &str, task_state_known: bool, 
         || (!task_state_known && live_text && matches!(code.trim(), "task" | "live_error"))
 }
 
+pub(crate) fn should_suppress_followup_live_error(code: &str, terminal_rejected: bool) -> bool {
+    terminal_rejected || is_always_terminal_error_code(code)
+}
+
 fn is_stop_notice_message(msg: &str) -> bool {
     let trimmed = msg.trim();
     matches!(
@@ -4842,7 +4846,9 @@ fn execute_live(
                                 &mut pending_turn_error,
                                 last_live_emitted_error.is_some(),
                             ) {
-                                last_live_emitted_error = Some(dec.clone());
+                                if should_suppress_followup_live_error(&dec.code, terminal_rejected) {
+                                    last_live_emitted_error = Some(dec.clone());
+                                }
                                 let _ = app.emit_to("island", "live", live_error_event_payload(&stream_id, &dec, true));
                             }
                         }
@@ -4968,7 +4974,9 @@ fn execute_live(
                             } else if matches!(t.state.as_str(), "failed" | "stopped")
                                 && let Some(dec) = pending_turn_error.take()
                             {
-                                last_live_emitted_error = Some(dec.clone());
+                                if should_suppress_followup_live_error(&dec.code, terminal_rejected) {
+                                    last_live_emitted_error = Some(dec.clone());
+                                }
                                 let _ = app.emit_to("island", "live", live_error_event_payload(&stream_id, &dec, true));
                             }
                             let fallback_res = if !turn_answers.is_empty() {
@@ -5164,7 +5172,9 @@ fn execute_live(
                                 }
                                 turn_error = Some(dec.text.clone());
                                 pending_turn_error = None;
-                                last_live_emitted_error = Some(dec.clone());
+                                if should_suppress_followup_live_error(&dec.code, terminal_rejected) {
+                                    last_live_emitted_error = Some(dec.clone());
+                                }
                                 let _ = app.emit_to("island", "live", live_error_event_payload(&stream_id, &dec, true));
                             }
                         }
@@ -5204,9 +5214,7 @@ fn execute_live(
                                 let _ = session.client.release_input();
                                 *slot = None;
                                 let msg = format!("画面捕获中断：{err}");
-                                if last_live_emitted_error.is_none() {
-                                    emit_live_terminal_error(app, &stream_id, "capture_start", &msg, &service.provider);
-                                }
+                                emit_live_terminal_error(app, &stream_id, "capture_start", &msg, &service.provider);
                                 return Err(msg);
                             }
                         }
@@ -5266,6 +5274,7 @@ fn execute_live(
             turn_answers.clear();
             turn_error = None;
             pending_turn_error = None;
+            last_live_emitted_error = None;
             recorded_results_total = 0;
             let mut last_reconnect_err = raw_err;
             let reconnected = loop {
@@ -8092,6 +8101,13 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             .expect("expected live_error when no prior structured error");
         assert_eq!(fallback_live.code, "live_error");
         assert_eq!(fallback_live.problem_kind, "reconnect");
+
+        // Round 2 Finding 1: non-session-ending turn errors (e.g. "task") must never suppress
+        // subsequent fatal Live capture/disconnect errors.
+        assert!(!should_suppress_followup_live_error("task", false));
+        assert!(should_suppress_followup_live_error("task", true));
+        assert!(should_suppress_followup_live_error("auth_expired", false));
+        assert!(should_suppress_followup_live_error("capture_start", false));
     }
 
     #[test]

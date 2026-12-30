@@ -660,7 +660,9 @@ unsafe extern "system" fn island_drag_subclass_proc(
     }
     if msg == WM_DISPLAYCHANGE || (msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA) {
         let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-        if let Some(app) = ISLAND_APP_HANDLE.get() {
+        if !ISLAND_DRAGGING.load(Ordering::Acquire)
+            && let Some(app) = ISLAND_APP_HANDLE.get()
+        {
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
                 crate::reapply_island_placement(&handle);

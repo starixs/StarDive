@@ -786,6 +786,7 @@ def test_windows_terminal_only_error_feedback_no_substring_guessing_and_failed_s
     assert "fn format_brain_error(" in session_host_rs
     assert "fn classify_brain_error(" in session_host_rs
     assert "fn should_abort_task_immediately(" in session_host_rs
+    assert "fn should_suppress_followup_live_error(" in session_host_rs
     assert "fn validate_for_run_code(" in session_host_rs
     assert "fn ensure_connected_session_coded<" in session_host_rs
     assert "fn take_live_state_terminal_error(" in session_host_rs
@@ -1006,6 +1007,22 @@ Promise.resolve().then(async () => {{
   const liveUpgraded = publishedCards[publishedCards.length - 1];
   assertEq(liveUpgraded.problemKind, "raixis_signin", "late live turn_error upgrades fallback card to raixis_signin");
   assertEq(liveUpgraded.settingsPane, "account-settings", "late live turn_error upgrades settingsPane");
+
+  // E2) Stale non-session-ending Turn-1 task error must NEVER suppress a subsequent fatal Live disconnect!
+  const liveRun3 = tauriListeners.get("island-invoke")();
+  await drain(16);
+  liveRecv({{ payload: {{ stream: activeLiveStream, kind: "state", on: true }} }});
+  liveRecv({{ payload: {{
+    stream: activeLiveStream, kind: "turn_error", terminal: true,
+    code: "task", problemKind: "retry", settingsPane: "settings",
+    text: "找不到按钮",
+  }} }});
+  assertEq(publishedCards[publishedCards.length - 1].text, "找不到按钮", "Turn-1 task error shown");
+  rejectLiveReq("实时连接已断开：网络超时");
+  await liveRun3;
+  const fatalCard = publishedCards[publishedCards.length - 1];
+  assertEq(fatalCard.text, "实时连接已断开：网络超时", "fatal disconnect must replace stale Turn-1 task error");
+  assertEq(fatalCard.problemKind, "reconnect", "fatal disconnect must offer reconnect CTA");
 
   // F) submitTask IPC ordering race (both directions):
   // F1: progress error arrives BEFORE request("task") rejects.

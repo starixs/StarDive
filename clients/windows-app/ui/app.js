@@ -4192,8 +4192,7 @@ function island(){
           view?.render();
         }else if(liveTerminalError&&(
           liveTerminalError.text===msg
-          || corner?.kind==="problem"
-          || ["auth_expired","insufficient_credits","missing_key","raixis_signin","unauthorized","forbidden","another_stardive","owner_mismatch"].includes(liveTerminalError.code)
+          || ["auth_expired","insufficient_credits","missing_key","raixis_signin","unauthorized","forbidden","another_stardive","owner_mismatch","capture_start","accessibility","screen_unavailable","needs_target","no_target"].includes(liveTerminalError.code)
         )){
           // Structured terminal `turn_error` (`raixis_signin`, `needs_target`, etc.) was already shown;
           // never clobber it with a generic `live_error`/`reconnect` fallback when `request("live")` rejects.
