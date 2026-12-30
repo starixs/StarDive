@@ -300,9 +300,7 @@ pub fn messages_with(events: &[PlannedEvent], layout: &dyn Fn(char) -> Option<i1
             if let Some(kind) = classify_modifier(key) {
                 if matches!(kind, ModifierKind::System) {
                     if key.trim().eq_ignore_ascii_case("fn") {
-                        if let Err(err) = keys::virtual_key(key) {
-                            return Err(err);
-                        }
+                        keys::virtual_key(key)?;
                     }
                     return Err(
                         "bad_command: system modifier shortcuts (win/cmd/fn) need drive mode on Windows".into(),

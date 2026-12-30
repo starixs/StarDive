@@ -311,11 +311,7 @@ pub fn plan_with(
             } else {
                 Sleep { ms: 50 }
             };
-            let mut evs = vec![
-                MouseMove { x: ax, y: ay },
-                MouseDown { button: Button::Left },
-                settle,
-            ];
+            let mut evs = vec![MouseMove { x: ax, y: ay }, MouseDown { button: Button::Left }, settle];
             if waypoints.is_empty() {
                 let scale = if opts.scale.is_finite() && opts.scale > 0.0 {
                     opts.scale
@@ -724,12 +720,20 @@ mod tests {
             plan_with(&parse("hold shift").unwrap(), &MAP, Some(&mut h), opts).unwrap(),
             vec![PlannedEvent::KeyDown { key: "shift".into() }]
         );
-        assert!(plan_with(&parse("hold shift").unwrap(), &MAP, Some(&mut h), opts).unwrap().is_empty());
+        assert!(
+            plan_with(&parse("hold shift").unwrap(), &MAP, Some(&mut h), opts)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             plan_with(&parse("release shift").unwrap(), &MAP, Some(&mut h), opts).unwrap(),
             vec![PlannedEvent::KeyUp { key: "shift".into() }]
         );
-        assert!(plan_with(&parse("release shift").unwrap(), &MAP, Some(&mut h), opts).unwrap().is_empty());
+        assert!(
+            plan_with(&parse("release shift").unwrap(), &MAP, Some(&mut h), opts)
+                .unwrap()
+                .is_empty()
+        );
 
         assert_eq!(
             plan_with(&parse("hold control").unwrap(), &MAP, Some(&mut h), opts).unwrap(),

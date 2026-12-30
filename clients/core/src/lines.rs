@@ -333,7 +333,10 @@ fn is_known_canonical_key(k: &str) -> bool {
     if let (Some(c), None) = (chars.next(), chars.next()) {
         return c.is_ascii_lowercase()
             || c.is_ascii_digit()
-            || matches!(c, '=' | '+' | '-' | ']' | '[' | '\'' | ';' | '\\' | ',' | '/' | '.' | '`');
+            || matches!(
+                c,
+                '=' | '+' | '-' | ']' | '[' | '\'' | ';' | '\\' | ',' | '/' | '.' | '`'
+            );
     }
     if matches!(
         k,
@@ -680,9 +683,19 @@ mod tests {
                 "{line}"
             );
         }
-        assert_eq!(parse("press backspace").unwrap(), Line::Press { keys: vec!["delete".into()] });
+        assert_eq!(
+            parse("press backspace").unwrap(),
+            Line::Press {
+                keys: vec!["delete".into()]
+            }
+        );
         assert_eq!(parse("hold bksp").unwrap(), Line::Hold { key: "delete".into() });
-        assert_eq!(parse("release del").unwrap(), Line::Release { key: "forwarddelete".into() });
+        assert_eq!(
+            parse("release del").unwrap(),
+            Line::Release {
+                key: "forwarddelete".into()
+            }
+        );
         assert_eq!(parse("hold esc").unwrap(), Line::Hold { key: "escape".into() });
         assert!(parse("press boguskey").is_err());
         assert!(parse("hold boguskey").is_err());

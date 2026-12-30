@@ -862,9 +862,9 @@ impl WinInput {
                             if is_drag
                                 && sent > 0
                                 && first_posted_at.is_some()
-                                && records.iter().any(|r| {
-                                    matches!(r, Record::Mouse { flags, .. } if flags & (0x04 | 0x10 | 0x40) != 0)
-                                })
+                                && records.iter().any(
+                                    |r| matches!(r, Record::Mouse { flags, .. } if flags & (0x04 | 0x10 | 0x40) != 0),
+                                )
                             {
                                 drop_posted_at = Some(Instant::now());
                             }
@@ -883,9 +883,9 @@ impl WinInput {
                         }
                         if is_drag
                             && sent > 0
-                            && records.iter().any(|r| {
-                                matches!(r, Record::Mouse { flags, .. } if flags & (0x04 | 0x10 | 0x40) != 0)
-                            })
+                            && records
+                                .iter()
+                                .any(|r| matches!(r, Record::Mouse { flags, .. } if flags & (0x04 | 0x10 | 0x40) != 0))
                         {
                             drop_posted_at = Some(Instant::now());
                         }

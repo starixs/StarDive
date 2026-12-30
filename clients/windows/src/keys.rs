@@ -757,8 +757,16 @@ mod tests {
         assert_eq!(virtual_key("f13").unwrap(), Vk::Code(0x7C));
         assert_eq!(virtual_key("F24").unwrap(), Vk::Code(0x87));
         assert_eq!(virtual_key(";").unwrap(), Vk::NeedsLayout(';'));
-        assert!(virtual_key("f25").unwrap_err().starts_with("bad_command: unsupported Windows key:"));
-        assert!(virtual_key("hyper").unwrap_err().starts_with("bad_command: unsupported Windows key:"));
+        assert!(
+            virtual_key("f25")
+                .unwrap_err()
+                .starts_with("bad_command: unsupported Windows key:")
+        );
+        assert!(
+            virtual_key("hyper")
+                .unwrap_err()
+                .starts_with("bad_command: unsupported Windows key:")
+        );
         assert_eq!(
             virtual_key("fn").unwrap_err(),
             "bad_command: unsupported Windows key: fn"

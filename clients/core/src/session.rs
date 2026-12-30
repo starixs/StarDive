@@ -2850,9 +2850,7 @@ impl<T: Transport> Client<T> {
                 }
             }
             [plan::PlannedEvent::MouseDown { button }] => {
-                let held_names = self
-                    .button_report()
-                    .unwrap_or_else(|| self.unreported_buttons.names());
+                let held_names = self.button_report().unwrap_or_else(|| self.unreported_buttons.names());
                 if held_names.iter().any(|h| plan::mouse_button(h) == Some(*button)) {
                     return Ok(json!({ "via": "noop" }));
                 }
