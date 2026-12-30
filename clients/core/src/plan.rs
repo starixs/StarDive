@@ -258,7 +258,13 @@ pub fn plan(line: &Line, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
         Line::Move { x, y } => vec![at(*x, *y)?],
         Line::Click { x, y, button, count } => std::iter::once(at(*x, *y)?).chain(click(*button, *count)).collect(),
         Line::Double { x, y } => std::iter::once(at(*x, *y)?).chain(click(Button::Left, 2)).collect(),
-        Line::Drag { x1, y1, x2, y2, waypoints } => {
+        Line::Drag {
+            x1,
+            y1,
+            x2,
+            y2,
+            waypoints,
+        } => {
             let (ax, ay) = map.to_global(*x1, *y1)?;
             let (bx, by) = map.to_global(*x2, *y2)?;
             let mut evs = vec![
@@ -384,13 +390,19 @@ mod tests {
     fn two_point_drag_interpolates_adaptively() {
         // Short drag (global dist ~70.7) -> 8 steps with 12ms sleep
         let short = plan(&parse("drag 10 10 110 110").unwrap(), &MAP).unwrap();
-        let short_moves = short.iter().filter(|e| matches!(e, PlannedEvent::MouseMove { .. })).count();
+        let short_moves = short
+            .iter()
+            .filter(|e| matches!(e, PlannedEvent::MouseMove { .. }))
+            .count();
         assert_eq!(short_moves, 1 + 8); // initial move + 8 drag steps
         assert!(short.contains(&PlannedEvent::Sleep { ms: 12 }));
 
         // Long drag across full MAP width (global dist 600) -> 25 steps with 8ms sleep
         let long = plan(&parse("drag 0 200 1200 200").unwrap(), &MAP).unwrap();
-        let long_moves = long.iter().filter(|e| matches!(e, PlannedEvent::MouseMove { .. })).count();
+        let long_moves = long
+            .iter()
+            .filter(|e| matches!(e, PlannedEvent::MouseMove { .. }))
+            .count();
         assert_eq!(long_moves, 1 + 25);
         assert!(long.contains(&PlannedEvent::Sleep { ms: 8 }));
         assert_eq!(long.last(), Some(&PlannedEvent::MouseUp { button: Button::Left }));

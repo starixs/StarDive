@@ -681,7 +681,9 @@ def test_round5_passthrough_meta_wait_duplex_retire_native_turn_live_agent_and_o
         good_frame = s2.ring.newest()
         good_frame.meta["meta_received"] = True
         good_frame.meta["display"] = 1
-        bad_native_frame = SimpleNamespace(seq=2, meta={"discarded": True, "display": 2}, jpeg=small_jpg, width=640, height=384, t=2.0)
+        bad_native_frame = SimpleNamespace(
+            seq=2, meta={"discarded": True, "display": 2}, jpeg=small_jpg, width=640, height=384, t=2.0
+        )
 
         retire_calls = []
         deltas_iterated = False
@@ -1000,9 +1002,7 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
             }
         )
         s5._accept_frame(1.0, 1, small_jpg, 640, 384, received_at=1.0)
-        dec_task = asyncio.create_task(
-            s5._dispatch_call("decide", questions=[{"id": "q1", "question": "ok?"}])
-        )
+        dec_task = asyncio.create_task(s5._dispatch_call("decide", questions=[{"id": "q1", "question": "ok?"}]))
         await asyncio.sleep(0.005)
         s5._discard_frame_seq(1, None)
         with pytest.raises(ValueError, match="no screen frame"):
@@ -1097,7 +1097,9 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
         allow_permit = SimpleNamespace(can_dispatch_action=lambda *_a: True)
         done_session = asyncio.create_task(asyncio.sleep(0))
         await done_session
-        turn_p1 = NativeVoiceTurn(key=(1, 9), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False)
+        turn_p1 = NativeVoiceTurn(
+            key=(1, 9), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False
+        )
         turn_p1.session_task = done_session
         f_p1 = SimpleNamespace(seq=9, meta={})
         turn_p1.raw_frame = f_p1
@@ -1138,7 +1140,9 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
         # Unauthorized discarded turn retires hot socket silently (no _reject_blocked).
         retired_p1.clear()
         rejected_p1.clear()
-        turn_unauth = NativeVoiceTurn(key=(1, 11), authority=SimpleNamespace(), permit=None, onset_ts=0.0, barge_in=False)
+        turn_unauth = NativeVoiceTurn(
+            key=(1, 11), authority=SimpleNamespace(), permit=None, onset_ts=0.0, barge_in=False
+        )
         turn_unauth.session_task = done_session
         turn_unauth.uploaded_frames.append(SimpleNamespace(seq=11, meta={"discarded": True}))
         turn_unauth.raw_frame = SimpleNamespace(seq=12, meta={})  # second frame overwrote raw_frame
@@ -1202,8 +1206,16 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
         t8 = NativeVoiceTurn(key=(1, 10), authority=SimpleNamespace(), permit=None, onset_ts=0.0, barge_in=False)
         t8.raw_frame = f8
         t8.scaled_frame = SimpleNamespace(
-            jpeg=small_jpg, width=640, height=384, src_width=640, src_height=384,
-            tier="cruise", tiles=1, crop_box=None, crop_region=None, frame_ts=1.0,
+            jpeg=small_jpg,
+            width=640,
+            height=384,
+            src_width=640,
+            src_height=384,
+            tier="cruise",
+            tiles=1,
+            crop_box=None,
+            crop_region=None,
+            frame_ts=1.0,
         )
         t8.transcript = "继续上次那个"
         t8.transcript_partial = ""
@@ -1280,8 +1292,10 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
         q10 = QwenDirectLiveAgent(s10, adapter=P3Adapter(), db_path=":memory:")
         q10._latest_frame = f10
         q10._reject_blocked = AsyncMock()
+
         async def _emit_p3(msg, **_kw):
             replies_p3.append(msg)
+
         q10._emit_reply = _emit_p3
 
         async def _discard_during_speech():
@@ -1326,7 +1340,9 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
         nv11.cleanup = set()
         nv11._uploaded_ws_frames = []
         f11 = SimpleNamespace(seq=21, meta={"discarded": True})
-        t11 = NativeVoiceTurn(key=(1, 21), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False)
+        t11 = NativeVoiceTurn(
+            key=(1, 21), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False
+        )
         t11.uploaded_frames.append(f11)
         nv11.current = None
         nv11.active = t11
@@ -1513,8 +1529,10 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
         q15._latest_frame = f15
         q15._streaming_ink_active = True
         q15._reject_blocked = AsyncMock()
+
         async def _emit_15(msg, **_kw):
             replies_15.append(msg)
+
         q15._emit_reply = _emit_15
 
         await q15._run_utterance(None, "点这里", text_input=True)
@@ -1599,7 +1617,9 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
         nv16.report_dial_failure = lambda *_a, **_kw: None
         nv16.clock = time.monotonic
 
-        c16 = NativeVoiceTurn(key=(1, 16), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False)
+        c16 = NativeVoiceTurn(
+            key=(1, 16), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False
+        )
         c16.uploaded_frames.append(SimpleNamespace(seq=16, meta={"discarded": True}))
         c16.stop_tx()
         await nv16._run_native_vad_session(c16, prev_turn_task=None, prev_session_task=None)
@@ -1634,7 +1654,9 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
         nv16b.agent = nv16b_agent
         nv16b.active = None
         nv16b.arm_idle_disconnect = lambda: None
-        c16b = NativeVoiceTurn(key=(1, 17), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False)
+        c16b = NativeVoiceTurn(
+            key=(1, 17), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False
+        )
         c16b.frame_discarded = True
         await nv16b.run(c16b)
         assert real_adapter._recovery_allowed is False
@@ -1842,7 +1864,9 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
             await release_speech.wait()
 
         q19.wait_for_speech = _hold_speech
-        c19 = NativeVoiceTurn(key=(1, 19), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False)
+        c19 = NativeVoiceTurn(
+            key=(1, 19), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False
+        )
         c19.transcript = "点这里"
         c19.raw_frame = f19
         c19.session_ws = ws1_b
@@ -1977,8 +2001,7 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
         await q20._run_utterance(None, "点这里", text_input=True)
         assert ink_adapter._recovery_allowed is False
         assert any(
-            msg.get("type") == "ink.draw" and msg.get("data", {}).get("shape") == "clear"
-            for msg in ws_sent_20.sent
+            msg.get("type") == "ink.draw" and msg.get("data", {}).get("shape") == "clear" for msg in ws_sent_20.sent
         )
 
         # 21. Post-merge Round-6 P2-1: reference follow-up on index==0 clears step_native_turn &
@@ -2031,7 +2054,9 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
         q21._latest_frame = f21
         q21._reject_blocked = AsyncMock()
         q21._reference_context = lambda *_a, **_kw: "补充上下文"
-        c21 = NativeVoiceTurn(key=(1, 21), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False)
+        c21 = NativeVoiceTurn(
+            key=(1, 21), authority=SimpleNamespace(), permit=allow_permit, onset_ts=0.0, barge_in=False
+        )
         c21.transcript = "点之前那个"
         c21.raw_frame = f21
         c21.session_ws = ws1_ref
@@ -2044,9 +2069,7 @@ def test_round6_brain_empty_ring_duplex_owner_retire_native_active_observe_decid
             retire_if_uploaded=lambda _f: None,
         )
 
-        await q21._run_utterance(
-            None, "", text_input=False, local_transcript="点之前那个", native_vad_turn=c21
-        )
+        await q21._run_utterance(None, "", text_input=False, local_transcript="点之前那个", native_vad_turn=c21)
         assert stream_ran_21
         assert retired_ref == [(ws1b_ref, True, True)]
         assert ref_adapter._ws is None

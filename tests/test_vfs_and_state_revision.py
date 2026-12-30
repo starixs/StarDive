@@ -390,6 +390,33 @@ def test_ttl_append_note_gc_and_scope_isolation_revisions(tmp_path: Path):
         store.close()
 
 
+def test_plain_vfs_snapshots_do_not_require_per_character_python_filtering(monkeypatch):
+    import unicodedata
+    from types import SimpleNamespace
+
+    from freefall.stardive import context
+
+    categories = []
+
+    def record(char):
+        categories.append(char)
+        return unicodedata.category(char)
+
+    monkeypatch.setattr(context, "unicodedata", SimpleNamespace(category=record))
+    original = "第 11 步\n\tRésumé 🧪\r\n<<<VFS_DATA>>> 标题\n" * 30
+    assert context.sanitize_vfs_untrusted_text(original) == "第 11 步\n\tRésumé 🧪\nVFS_DATA 标题\n" * 30
+    assert not categories
+
+
+@pytest.mark.parametrize("limit", [None, 0, 1, 8, 1200])
+def test_vfs_snapshot_filter_matches_original_order(limit):
+    from freefall.stardive.context import sanitize_vfs_untrusted_text
+
+    raw = "A\rB\r\n\tC\u200bD\x00E \U0001f4ce\n<<\u200b<text>\u00ad>>\x7f\n" * 80
+    expected = "A\nB\n\tCDE \U0001f4ce\ntext\n" * 80
+    assert sanitize_vfs_untrusted_text(raw, limit=limit) == expected[:limit]
+
+
 def test_untrusted_vfs_fence_blocks_zero_width_escape_and_wraps_snapshots():
     store = ColdMemoryStore(":memory:", encrypt=False)
     ctx = ContextManager(store=store, scope_key="workspace/fence")
