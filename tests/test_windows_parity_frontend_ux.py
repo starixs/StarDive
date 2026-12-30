@@ -493,7 +493,7 @@ assert.equal(lastSignal, "error");
     assert res.returncode == 0, f"Node parity assertions failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
 
 
-def test_windows_task_token_limit_lifecycle_live_defer_config_preservation_and_busy_recovery():
+def test_windows_task_token_limit_lifecycle_live_defer_config_preservation_and_busy_recovery(tmp_path: Path):
     """#884 parity: defer during active Live without panel('stop'), preserve config.toml on default, never stick busy."""
     app_js = _read(UI_DIR / "app.js")
     session_host_rs = _read(TAURI_SRC / "session_host.rs")
@@ -617,7 +617,10 @@ const window = {{
   clearInterval: () => {{}},
   createIslandView: () => ({{ render(){{}}, status(){{}}, wake(){{}}, hideMenu(){{}}, volume(){{}}, markDone(){{}}, completed(){{}}, expand(){{}}, dismiss(){{}} }}),
 }};
-Object.assign(globalThis, window, {{ window, globalThis }});
+for (const [k, v] of Object.entries(window)) {{
+  Object.defineProperty(globalThis, k, {{ value: v, configurable: true, writable: true }});
+}}
+Object.defineProperty(globalThis, "window", {{ value: window, configurable: true, writable: true }});
 const fn = new Function(src + "\\nreturn {{ prefs, sessionOptions, save }};");
 const api = fn();
 Promise.resolve().then(async () => {{
@@ -692,11 +695,13 @@ Promise.resolve().then(async () => {{
   throw err;
 }});
 """
+    probe_file = tmp_path / "token_limit_lifecycle_probe.js"
+    probe_file.write_text(js_probe, encoding="utf-8")
     if node is not None:
-        res = subprocess.run([node, "-e", js_probe], capture_output=True, text=True, encoding="utf-8", check=False)
+        res = subprocess.run([node, str(probe_file)], capture_output=True, text=True, encoding="utf-8", check=False)
         assert res.returncode == 0, f"Node lifecycle assertions failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
     else:
-        res = subprocess.run([jsc, "-e", js_probe], capture_output=True, text=True, encoding="utf-8", check=False)
+        res = subprocess.run([jsc, str(probe_file)], capture_output=True, text=True, encoding="utf-8", check=False)
         assert res.returncode == 0 and "JS_OK" in res.stdout and "JS_FAIL:" not in res.stdout, (
             f"JSC lifecycle assertions failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
         )
