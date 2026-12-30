@@ -362,10 +362,12 @@ async def drive(s: Session, ws: FakeWS, sent: list, done) -> None:
                 return
 
 
-# A deleting combo the session's own gate confirms: cmd+delete (Move to
-# Trash) under the macOS key names; on a Windows brain `delete` is forward
-# delete, and Shift+Delete (permanent delete) is the one that asks.
-DELETING_COMBOS = ("press cmd+delete", "press shift+del")
+# A deleting combo the session's own gate confirms: under R-CMD-09 both OSes
+# normalize `delete` -> Backspace (`delete`) and `del` -> Forward Delete
+# (`forwarddelete`). Check `shift+del` first so Windows/Linux sessions select
+# Windows permanent delete (`WINDOWS_CONFIRM_COMBOS`), while macOS sessions
+# skip it and select `cmd+delete` (Move to Trash, `CONFIRM_COMBOS`).
+DELETING_COMBOS = ("press shift+del", "press cmd+delete")
 
 
 def confirmed_combo(session) -> str:
@@ -656,3 +658,57 @@ def test_inspect_id_is_a_positive_uint32_for_region_frames_only():
             assert not errors(envelope(kind, {**fields, "inspect_id": valid}))
         for invalid in (0, -1, 2**32, True, "1", None, 1.5):
             assert errors(envelope(kind, {**fields, "inspect_id": invalid}))
+
+
+def test_command_result_schema_requires_canonical_via_and_forbids_zero_delivery_contradiction():
+    # Valid canonical receipts (including Windows workspace open-app and zero-delivery refusals)
+    for valid in (
+        {"cmd_id": "c1", "ok": True, "at": 1.0, "observed": {"via": "workspace", "open": "app", "opened_app": "Notepad"}},
+        {"cmd_id": "c2", "ok": False, "at": 1.0, "error": "stale_target", "observed": {"via": "none", "posted": "0"}},
+        {"cmd_id": "c3", "ok": False, "at": 1.0, "error": "screen_unavailable", "observed": {"via": "none"}},
+        {"cmd_id": "c4", "ok": False, "at": 1.0, "error": "effect_unknown", "observed": {"via": "hid-events", "posted": "unknown"}},
+    ):
+        assert not errors(envelope("computer.command.results", {"results": [valid]})), valid
+
+    # Invalid receipts: missing observed, empty observed, unknown/legacy channel, via=none with non-zero posted.
+    for invalid in (
+        {"cmd_id": "b1", "ok": False, "at": 1.0, "error": "stale_target"},
+        {"cmd_id": "b2", "ok": True, "at": 1.0, "observed": {}},
+        {"cmd_id": "b3", "ok": True, "at": 1.0, "observed": {"via": "windows-app", "open": "app", "opened_app": "Notepad"}},
+        {"cmd_id": "b4", "ok": True, "at": 1.0, "observed": {"via": "unknown-channel"}},
+        {"cmd_id": "b5", "ok": False, "at": 1.0, "error": "stale_target", "observed": {"via": "none", "posted": "1"}},
+        {"cmd_id": "b6", "ok": False, "at": 1.0, "error": "effect_unknown", "observed": {"via": "none", "posted": "unknown"}},
+    ):
+        assert errors(envelope("computer.command.results", {"results": [invalid]})), invalid
+
+
+def test_structured_error_and_live_state_fields_validate_against_spec():
+    for payload in (
+        {"code": "task", "message": "failed", "terminal": True, "task_id": 7, "category": "network"},
+        {"code": "step_failed", "message": "retrying", "terminal": False, "task_id": "7", "category": "task"},
+        {"code": "insufficient_credits", "message": "out of credits", "terminal": True, "category": "credits"},
+    ):
+        assert not errors(envelope("error", payload)), payload
+
+    for bad in (
+        {"code": "task", "message": "x", "terminal": "yes"},
+        {"code": "task", "message": "x", "category": "made_up"},
+        {"code": "task", "message": "x", "task_id": {"nested": 1}},
+    ):
+        assert errors(envelope("error", bad)), bad
+
+    assert not errors(
+        envelope(
+            "live.state",
+            {
+                "on": False,
+                "provider": "raixis-realtime:qwen3.8-omni-flash-realtime",
+                "error": "锐识积分不足，请充值后恢复监听。",
+                "error_code": "insufficient_credits",
+                "error_category": "credits",
+            },
+        )
+    )
+    assert errors(
+        envelope("live.state", {"on": False, "error": "x", "error_category": "unknown_category"})
+    )
