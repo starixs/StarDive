@@ -113,6 +113,7 @@ class RaixisProvider(ArkProvider):
         transcript: bool = False,
         json_object: bool = False,
         strategy: dict | None = None,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[str]:
         raw_env = os.environ.get("RAIXIS_ACCESS_TOKEN", "")
         if raw_env.strip():
@@ -144,13 +145,14 @@ class RaixisProvider(ArkProvider):
             retry_attempt = 0
             turn = self._turn
             self._turn += 1
+        effort = reasoning_effort if reasoning_effort in ("minimal", "low", "medium", "high") else "minimal"
         payload: dict[str, Any] = {
             "model": self.model,
             "input": items,
             "stream": True,
             "store": False,
             "max_output_tokens": max_tokens,
-            "reasoning": {"effort": "minimal"},
+            "reasoning": {"effort": effort},
         }
         if json_object:
             payload["text"] = {"format": {"type": "json_object"}}
