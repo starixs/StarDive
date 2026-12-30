@@ -220,14 +220,7 @@ fn island_frame_for_offset(
 /// Compute logical `{ centerX, topInset }` offset relative to a monitor's live work area.
 /// Returns `None` when within `ISLAND_SNAP_THRESHOLD_PT` (8pt logical) of default top-center
 /// (matching macOS `IslandPlacement.save`), triggering snap-back and override removal.
-fn compute_island_offset(
-    area: [i32; 4],
-    scale: f64,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-) -> Option<IslandOffset> {
+fn compute_island_offset(area: [i32; 4], scale: f64, x: i32, y: i32, width: i32, height: i32) -> Option<IslandOffset> {
     let s = normalized_scale(scale);
     let (cx, cy) = clamp_rect_to_work_area(area, x, y, width, height);
     let [left, top, aw, _ah] = area;

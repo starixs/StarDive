@@ -842,12 +842,7 @@ pub(crate) fn is_always_terminal_error_code(code: &str) -> bool {
     is_terminal_live_rejection_code(code)
         || matches!(
             code.trim(),
-            "live_error"
-                | "capture_start"
-                | "accessibility"
-                | "screen_unavailable"
-                | "needs_target"
-                | "no_target"
+            "live_error" | "capture_start" | "accessibility" | "screen_unavailable" | "needs_target" | "no_target"
         )
 }
 
@@ -876,9 +871,7 @@ pub(crate) fn problem_routing_for_code(code: &str, provider: &str) -> (&'static 
             ("needs_target", "privacy-settings")
         }
         "audio" | "audio_busy" | "audio_empty" | "voice_task" => ("generic", "voice-settings"),
-        "live_error" | "disconnected" | "network" | "timeout" | "reconnect" | "transport" => {
-            ("reconnect", "settings")
-        }
+        "live_error" | "disconnected" | "network" | "timeout" | "reconnect" | "transport" => ("reconnect", "settings"),
         "task" | "error" | "stopped" | "stuck" | "max_turns" | "unverified" | "instant" | "insert" => {
             ("retry", "settings")
         }
@@ -886,12 +879,7 @@ pub(crate) fn problem_routing_for_code(code: &str, provider: &str) -> (&'static 
     }
 }
 
-pub(crate) fn classify_brain_error(
-    code: &str,
-    message: &str,
-    provider: &str,
-    task_active: bool,
-) -> BrainErrorDecision {
+pub(crate) fn classify_brain_error(code: &str, message: &str, provider: &str, task_active: bool) -> BrainErrorDecision {
     let norm_code = code.trim();
     let text = format_brain_error(Some(norm_code), message, provider);
     let (problem_kind, settings_pane) = problem_routing_for_code(norm_code, provider);
@@ -4724,11 +4712,7 @@ fn execute_live(
                             }
                         }
                         BrainEvent::TaskUpdated(t) => {
-                            sync_trace_command_results(
-                                &session.client,
-                                &mut recorded_results_total,
-                                &mut turn_trace,
-                            );
+                            sync_trace_command_results(&session.client, &mut recorded_results_total, &mut turn_trace);
                             if let Some(stage) = crate::funnel::Stage::user_task(&t.state, t.origin.as_deref()) {
                                 report(stage);
                             }
@@ -4845,11 +4829,7 @@ fn execute_live(
                             for cmd in &cmds.cmds {
                                 turn_trace.push_command(&cmd.cmd_id, &cmd.line);
                             }
-                            sync_trace_command_results(
-                                &session.client,
-                                &mut recorded_results_total,
-                                &mut turn_trace,
-                            );
+                            sync_trace_command_results(&session.client, &mut recorded_results_total, &mut turn_trace);
                             if let Some(first) = cmds.cmds.first() {
                                 let verb = first.line.split_whitespace().next().unwrap_or("do");
                                 let _ = app.emit(
@@ -6622,8 +6602,7 @@ fn auth_problem_for_provider(provider: &str) -> String {
 fn format_brain_error(code: Option<&str>, message: &str, provider: &str) -> String {
     let trimmed = message.trim();
     let norm_code = code.map(str::trim).filter(|c| !c.is_empty());
-    let is_empty_or_bare_code = trimmed.is_empty()
-        || norm_code.is_some_and(|c| trimmed.eq_ignore_ascii_case(c));
+    let is_empty_or_bare_code = trimmed.is_empty() || norm_code.is_some_and(|c| trimmed.eq_ignore_ascii_case(c));
     if is_empty_or_bare_code {
         return match norm_code {
             Some("auth_expired") => auth_problem_for_provider(provider),
@@ -7719,7 +7698,14 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
     #[test]
     fn classify_brain_error_enforces_terminal_only_boundary_and_structured_routing() {
         // Non-terminal warning codes NEVER surface on Corner Answer, even when idle.
-        for code in ["speech_fallback", "voice_fallback", "step_failed", "command_failed", "retry", "warning"] {
+        for code in [
+            "speech_fallback",
+            "voice_fallback",
+            "step_failed",
+            "command_failed",
+            "retry",
+            "warning",
+        ] {
             let idle_dec = classify_brain_error(code, "transient warning", "raixis", false);
             assert!(!idle_dec.terminal, "{code} must be non-terminal when idle");
             let active_dec = classify_brain_error(code, "transient warning", "raixis", true);
@@ -7743,11 +7729,11 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert_eq!(payload["settingsPane"], json!("settings"));
 
         // Always-terminal session/permission errors surface immediately even while task_active=true.
-        let auth = classify_brain_error("auth_expired", "opaque token error", "raixis", true);
+        let auth = classify_brain_error("auth_expired", "opaque session expired", "raixis", true);
         assert!(auth.terminal);
         assert_eq!(auth.problem_kind, "raixis_signin");
         assert_eq!(auth.settings_pane, "account-settings");
-        assert_eq!(auth.text, "opaque token error");
+        assert_eq!(auth.text, "opaque session expired");
 
         let capture = classify_brain_error("capture_start", "opaque screen error", "raixis", true);
         assert!(capture.terminal);

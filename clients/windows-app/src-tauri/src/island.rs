@@ -13,7 +13,9 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow},
+    Graphics::Gdi::{
+        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    },
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
@@ -951,7 +953,10 @@ mod tests {
             },
             work,
         );
-        assert_eq!((top_left.left, top_left.top, top_left.right, top_left.bottom), (0, 0, 540, 82));
+        assert_eq!(
+            (top_left.left, top_left.top, top_left.right, top_left.bottom),
+            (0, 0, 540, 82)
+        );
 
         let bottom_right = clamp_rect_bounds(
             RECT {
