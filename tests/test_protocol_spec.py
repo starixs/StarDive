@@ -362,10 +362,12 @@ async def drive(s: Session, ws: FakeWS, sent: list, done) -> None:
                 return
 
 
-# A deleting combo the session's own gate confirms: cmd+delete (Move to
-# Trash) under the macOS key names; on a Windows brain `delete` is forward
-# delete, and Shift+Delete (permanent delete) is the one that asks.
-DELETING_COMBOS = ("press cmd+delete", "press shift+del")
+# A deleting combo the session's own gate confirms: under R-CMD-09 both OSes
+# normalize `delete` -> Backspace (`delete`) and `del` -> Forward Delete
+# (`forwarddelete`). Check `shift+del` first so Windows/Linux sessions select
+# Windows permanent delete (`WINDOWS_CONFIRM_COMBOS`), while macOS sessions
+# skip it and select `cmd+delete` (Move to Trash, `CONFIRM_COMBOS`).
+DELETING_COMBOS = ("press shift+del", "press cmd+delete")
 
 
 def confirmed_combo(session) -> str:
