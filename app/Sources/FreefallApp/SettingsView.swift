@@ -453,6 +453,16 @@ struct SettingsView: View {
                         .frame(width: 275)
                 }
             }
+            PreferenceGroup(tr("外部工具接入（MCP）", "External tools (MCP)"), icon: "cable.connector") {
+                PreferenceSwitch(
+                    tr("允许本机外部 AI 工具接入", "Allow local external AI tools"),
+                    tr(
+                        "默认关闭。开启后，本机运行的 Claude Code、Cursor、Codex 等工具可通过 MCP 连接当前桌面；外部进程首次调用时仍需在小岛对话确认。",
+                        "Off by default. Lets local tools such as Claude Code, Cursor, or Codex connect via MCP; each external process still asks for dialogue approval on first access."
+                    ),
+                    $state.externalControlEnabled
+                )
+            }
         }
     }
 

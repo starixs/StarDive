@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§4.1 Gate 1-5) & protocol/client-contract/gate1_cases.json,platform_params.json — keep Windows/macOS symmetric
 //! Cross-platform 5-gate client final-review fence (`FinalReviewGate`).
 //!
 //! 1:1 Rust port of macOS `app/Sources/FreefallCore/FinalReviewGate.swift` (PR #449 / #490),

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "description": "Shared contract constants and sanctioned OS-adaptation parameters.",
+  "description": "Shared contract constants and sanctioned OS-adaptation parameters. Every key is live-asserted against production Python, Swift, and/or Rust code.",
   "shared_invariants": {
     "max_type_chars": 2000,
     "max_wait_ms": 10000,
@@ -18,13 +18,19 @@
     "min_frame_ring_capacity": 64,
     "confirm_token_ttl_s": 300,
     "confirm_point_tolerance_px": 2.5,
-    "high_risk_dialog_ttl_s": 0.75,
     "ax_query_budget_max_ms": 200,
-    "drag_steps": 8,
+    "drag_min_steps": 8,
+    "drag_max_steps": 32,
+    "drag_px_per_step": 24,
+    "drag_polyline_max_points": 40,
+    "drag_polyline_substeps": 2,
     "drag_drive_settle_ms": 50,
     "drag_drive_step_ms": 12,
+    "drag_drive_long_step_ms": 8,
     "drag_background_settle_ms": 17,
-    "drag_background_step_ms": 8
+    "drag_background_step_ms": 8,
+    "drag_polyline_drive_step_ms": 8,
+    "drag_polyline_background_step_ms": 8
   },
   "platform_adaptations": {
     "typing": {
@@ -32,7 +38,8 @@
         "chunk_unit": "utf16",
         "chunk_size": 20,
         "inter_chunk_gap_ms": 4,
-        "carry_trailing_space_run": true
+        "carry_trailing_space_run": true,
+        "crlf_pair_atomic": true
       },
       "windows": {
         "chunk_unit": "unicode_scalar",
@@ -40,7 +47,8 @@
         "inter_chunk_gap_ms": 15,
         "newline_vk": "VK_RETURN",
         "tab_vk": "VK_TAB",
-        "brain_drive_max_chars": 1000
+        "brain_drive_max_chars": 1000,
+        "crlf_pair_atomic": true
       }
     },
     "double_click_gap_ms": {
@@ -57,6 +65,10 @@
         "normal": 50,
         "sensitive": 200
       }
+    },
+    "dialog_hint_ttl_s": {
+      "macos_focus_hint_s": 0.75,
+      "windows_dialog_ttl_s": 5.0
     }
   }
 }

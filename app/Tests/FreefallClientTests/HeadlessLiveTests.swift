@@ -158,18 +158,28 @@ import Testing
         var unavailable = false
         s.events.confirmationUnavailable = { unavailable = true }
         request("manual", voice: false)
-        #expect(unavailable)
-        #expect(model.confirm == nil)
+        // Non-voice requests (typing tasks, Qwen mode, MCP) stay open for dialogue text confirmation
+        // instead of auto-declining, while still blocking voice/click/key/program approval.
+        #expect(!unavailable)
+        #expect(model.confirm?.id == "manual" && model.confirm?.voice == false)
         now += 1
         s.sendLiveMicrophone(spoken, seq: 4, capturedAt: now)
         hear("manual", 4)
-        model.answerConfirm(false)
+        #expect(decisions == ["one"] && model.confirm?.id == "manual")
+        for source in [BuddyModel.ConfirmSource.click, .key, .accessibility, .program, .voice] {
+            model.answerConfirm(true, source: source)
+        }
+        #expect(decisions == ["one"] && model.confirm?.id == "manual")
+        #expect(model.answerConfirmText("确认吗？") == .unrecognized)
+        #expect(decisions == ["one"] && model.confirm?.id == "manual")
+        #expect(model.answerConfirmText("同意") == .approved)
+        #expect(decisions == ["one", "manual"] && model.confirm == nil)
         request("stopped")
         now += 1
         s.sendLiveMicrophone(spoken, seq: 5, capturedAt: now)
         s.stopLive()
         hear("stopped", 5)
-        #expect(decisions == ["one"])
+        #expect(decisions == ["one", "manual"])
     }
 }
 
@@ -285,7 +295,9 @@ extension HeadlessLiveTests {
         s.handle(Envelope(type: EventType.confirmRequest, ts: 3, data: [
             "confirm_id": "manual", "summary": "Send?", "countdown_s": 60, "voice": true
         ]))
-        #expect(s.overlay?.model.confirm == nil)
+        // Voice confirmation stays disabled (`voice == false`), requiring manual dialogue text reply.
+        #expect(s.overlay?.model.confirm?.id == "manual" && s.overlay?.model.confirm?.voice == false)
+        s.overlay?.model.answerConfirm(false)
         s.stopLive()
         s.receiveMedia(frame)
         #expect(output.queued.isEmpty)
