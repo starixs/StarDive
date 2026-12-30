@@ -117,8 +117,9 @@ class ArkProvider:
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[str]:
-        return self.responses(inputs(messages, images), max_tokens)
+        return self.responses(inputs(messages, images), max_tokens, reasoning_effort=reasoning_effort)
 
     def stream_json(
         self, messages: list[Message], *, images: Sequence[Frame] = (), max_tokens: int = 800
@@ -293,7 +294,13 @@ class ArkProvider:
         raise ProviderError(f"{error_prefix} did not return a complete response", vendor=vendor)
 
     async def responses(
-        self, items: list[dict], max_tokens: int, *, transcript: bool = False, json_object: bool = False
+        self,
+        items: list[dict],
+        max_tokens: int,
+        *,
+        transcript: bool = False,
+        json_object: bool = False,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[str]:
         if self.key_missing:
             raise ProviderError("missing ARK_API_KEY for Doubao")
@@ -302,13 +309,14 @@ class ArkProvider:
         # Only the planner streams early. A missing delta can leave a valid
         # last command, so check any final text before the brain flushes it.
         buffered: list[str] | None = [] if transcript or json_object else None
+        effort = reasoning_effort if reasoning_effort in ("minimal", "low", "medium", "high") else "minimal"
         payload: dict[str, Any] = {
             "model": self.model,
             "input": items,
             "stream": True,
             "store": False,
             "max_output_tokens": max_tokens,
-            "reasoning": {"effort": "minimal"},
+            "reasoning": {"effort": effort},
         }
         if json_object:
             payload["text"] = {"format": {"type": "json_object"}}
