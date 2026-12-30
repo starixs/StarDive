@@ -5373,6 +5373,8 @@ class QwenDirectLiveAgent:
                     marks: dict[str, float | None] = step_clock_marks,
                     dispatch_clk: StepDispatchClock = step_dispatch_clock,
                     prev_speech=preview_speech,
+                    # A request for earlier context discards the first prediction.
+                    native_turn=None if reference else step_native_turn,
                     initial_tel=prev_tel,
                 ) -> None:
                     nonlocal timing_emitted
@@ -5380,13 +5382,13 @@ class QwenDirectLiveAgent:
                         return
                     timing_emitted = True
                     try:
-                        cur_tel = self.adapter.last_telemetry
+                        cur_tel = native_turn.telemetry if native_turn is not None else self.adapter.last_telemetry
                         use_preview = bool(prev_speech is not None and getattr(prev_speech, "preview_consumed", False))
                         fresh_ttft = (
                             cur_tel.ttft_ms
                             if (
                                 cur_tel is not None
-                                and (use_preview or cur_tel is not initial_tel)
+                                and (native_turn is not None or use_preview or cur_tel is not initial_tel)
                                 and cur_tel.ttft_ms > 0
                             )
                             else None
@@ -6152,8 +6154,6 @@ class QwenDirectLiveAgent:
                             prestreamed=step_prestreamed,
                             has_voice=bool(step_pcm),
                         )
-                    started = time.monotonic()
-                    step_clock_marks["submit"] = started
                     turn_ws = (
                         getattr(step_native_turn, "session_ws", None)
                         if step_native_turn is not None and getattr(step_native_turn, "session_ws", None) is not None
@@ -6234,6 +6234,11 @@ class QwenDirectLiveAgent:
                         else []
                     )
                     recorded_ws = getattr(self.adapter, "_ws", None)
+                    started = time.monotonic()
+                    # Native VAD's reader can finish before this step. Its queue provides
+                    # neither a new model submit nor the token's arrival timestamp.
+                    if step_native_turn is None:
+                        step_clock_marks["submit"] = started
                     stream = (
                         step_native_turn.iter_deltas(cancel_event=self._cancel_event)
                         if step_native_turn is not None
@@ -6278,7 +6283,8 @@ class QwenDirectLiveAgent:
                                     break
                                 if not raw_chunks:
                                     first_tok_now = time.monotonic()
-                                    step_clock_marks["tok"] = first_tok_now
+                                    if step_native_turn is None:
+                                        step_clock_marks["tok"] = first_tok_now
                                     self._trace(
                                         "first_output",
                                         step=turn_rec.step_id,
