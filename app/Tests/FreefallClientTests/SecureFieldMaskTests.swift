@@ -597,4 +597,50 @@ import Testing
             return .secure(Self.secureField)
         } == .secure(Self.secureField) && boundaryCalls == 2)
     }
+
+    @Test func alreadyOpenAppOpeningNewPasswordDialogMasksOrHoldsFrameOne() {
+        let display = CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let dialogPassword = CGRect(x: 320, y: 240, width: 200, height: 28)
+        let m = SecureFieldMask()
+        var currentTime = 10.0
+        let scanLock = NSLock()
+        var windowIDs: Set<UInt32> = [100]
+        var scanRects: [CGRect] = []
+        var delayScan: DispatchSemaphore? = nil
+
+        m.trusted = { true }
+        m.now = { currentTime }
+        m.focused = { _ in .none }
+        m.pidOnDisplay = { _, _ in true }
+        m.visibleWindowPIDs = { _ in [42] }
+        m.visibleWindowIDsByPID = { _ in [42: windowIDs] }
+        m.waitForUnseen = true
+        m.initialScanWait = 0.08
+        m.initialScanGrace = 0.35
+        m.scan = { _ in
+            if let sem = scanLock.withLock({ delayScan }) {
+                _ = sem.wait(timeout: .now() + 0.5)
+            }
+            return .init(rects: scanLock.withLock { scanRects }, capped: false)
+        }
+
+        // 1. Frame #1 of already-open app caches clean `[]`.
+        #expect(m.verdict(.screen(front: 42, display: display)) == .mask([]))
+
+        // 2. App opens a new login dialog window (wid 101) within `ttl` (0.1 s < 0.5 s):
+        //    must immediately invalidate the stale `[]` cache and mask the password field on frame #1!
+        currentTime = 10.1
+        windowIDs = [100, 101]
+        scanLock.withLock { scanRects = [dialogPassword] }
+        #expect(m.verdict(.screen(front: 42, display: display)) == .mask([dialogPassword]))
+
+        // 3. Another new dialog (wid 102) whose scan is slow holds `.windowScanPending` on frame #1
+        //    instead of leaking unmasked frames while waiting for the scan.
+        currentTime = 10.2
+        windowIDs = [100, 101, 102]
+        let gate = DispatchSemaphore(value: 0)
+        scanLock.withLock { delayScan = gate }
+        defer { gate.signal() }
+        #expect(m.verdict(.screen(front: 42, display: display)) == .hold(.windowScanPending))
+    }
 }

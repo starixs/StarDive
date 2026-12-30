@@ -1763,6 +1763,20 @@ final class AppState: ObservableObject {
     }
 
     private var endpointIntegrityKeyProvider: (() -> Data?)?
+    private let endpointIntegrityMarkerURL: URL?
+
+    private static func defaultEndpointIntegrityMarkerURL() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("StarDive", isDirectory: true)
+            .appendingPathComponent(".endpoint_integrity_sealed")
+    }
+
+    private func recordEndpointIntegritySealedMarker() {
+        defaults.set(true, forKey: EndpointIntegrity.sealedMarkerKey)
+        if let markerURL = endpointIntegrityMarkerURL {
+            EndpointIntegrity.writeSealedMarker(to: markerURL)
+        }
+    }
 
     private func writeEndpointChange(_ change: EndpointSetting) {
         switch change {
@@ -1837,6 +1851,7 @@ final class AppState: ObservableObject {
                 key: integrityKey
             )
             defaults.set(sig, forKey: EndpointIntegrity.defaultsKey)
+            recordEndpointIntegritySealedMarker()
             return
         }
         writeEndpointChange(change)
@@ -1847,9 +1862,19 @@ final class AppState: ObservableObject {
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs(),
          mic: any MicrophoneStreaming = MicStreamer(), edition: AppEdition = .current,
          endpointIntegrityKey: (() -> Data?)? = nil,
-         endpointIntegrityKeyWithOrigin: (() -> KeychainStore.EndpointIntegrityKeyResult?)? = nil) {
+         endpointIntegrityKeyWithOrigin: (() -> KeychainStore.EndpointIntegrityKeyResult?)? = nil,
+         endpointIntegrityMarkerURL: URL? = nil) {
         self.defaults = store
         self.edition = edition
+        let resolvedMarkerURL: URL?
+        if let explicitMarker = endpointIntegrityMarkerURL {
+            resolvedMarkerURL = explicitMarker
+        } else if store === UserDefaults.standard && !Self.isRunningUnderTests {
+            resolvedMarkerURL = Self.defaultEndpointIntegrityMarkerURL()
+        } else {
+            resolvedMarkerURL = nil
+        }
+        self.endpointIntegrityMarkerURL = resolvedMarkerURL
         self.brain = BrainProcess(edition: edition)
         if store === UserDefaults.standard {
             self.brain.readAppSecrets = {
@@ -1914,10 +1939,14 @@ final class AppState: ObservableObject {
                         customBaseURLs: loadedCustomBaseURLs,
                         autoStartBrain: loadedAutoStartBrain
                     )
-                    // First-launch migration from a pre-HMAC release: neither the signature
-                    // nor the Keychain integrity key existed before this launch, so silently
-                    // trust and seal the user's existing custom endpoints without resetting them.
-                    let isLegacyFirstUpgrade = !hasSig && keyResult.createdFresh
+                    // First-launch migration from a pre-HMAC release: neither the signature,
+                    // nor the Keychain integrity key, nor the independent sealed sentinel existed
+                    // before this launch, so silently trust and seal existing custom endpoints
+                    // without resetting them. Once sealed, deleting the Keychain key and/or
+                    // signature cannot re-enter legacy migration.
+                    let hasSealedMarker = d.bool(forKey: EndpointIntegrity.sealedMarkerKey)
+                        || (resolvedMarkerURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+                    let isLegacyFirstUpgrade = !hasSig && keyResult.createdFresh && !hasSealedMarker
                     if !isLegacyFirstUpgrade && (hasSig || hasNonDefault) {
                         loadedBrainURL = StarDive.defaultBrainURL
                         loadedLocalModelBaseURL = ""
@@ -1937,6 +1966,10 @@ final class AppState: ObservableObject {
                         key: integrityKey
                     )
                     d.set(sealed, forKey: EndpointIntegrity.defaultsKey)
+                }
+                d.set(true, forKey: EndpointIntegrity.sealedMarkerKey)
+                if let resolvedMarkerURL {
+                    EndpointIntegrity.writeSealedMarker(to: resolvedMarkerURL)
                 }
             } else {
                 // Fail closed in memory whenever persisted settings diverge from local

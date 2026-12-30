@@ -28,7 +28,7 @@ use windows::Win32::{
         },
         WindowsAndMessaging::{
             GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
-            GetWindowThreadProcessId, WindowFromPoint,
+            GetWindowThreadProcessId, IsWindow, WindowFromPoint,
         },
     },
 };
@@ -557,25 +557,37 @@ fn probe_focused_password(
 /// intersecting `region` (1:1 with macOS `SecureFieldMask.scan`), using pre-resolved
 /// `winlist::secure_scan_window_roots` so Store/UWP apps are covered and off-display
 /// windows are skipped without re-enumerating `EnumWindows` for every PID.
-fn scan_window_roots_secure_fields(uia: &IUIAutomation, roots: &[isize], region: [f64; 4]) -> Vec<[f64; 4]> {
+/// Returns `None` when UI Automation errors on a still-existing window so callers
+/// never cache an empty mask (`[]`) on a failed scan.
+fn scan_window_roots_secure_fields(uia: &IUIAutomation, roots: &[isize], region: [f64; 4]) -> Option<Vec<[f64; 4]>> {
     let mut rects: Vec<[f64; 4]> = Vec::new();
     if roots.is_empty() {
-        return rects;
+        return Some(rects);
     }
     // SAFETY: read-only UIA queries scoped to one process's shared-display windows on the background MTA worker.
     unsafe {
         let Ok(condition) = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true)) else {
-            return rects;
+            return None;
         };
         for &root_hwnd in roots {
-            let Ok(root) = uia.ElementFromHandle(probe::hwnd(root_hwnd)) else {
-                continue;
+            let hwnd = probe::hwnd(root_hwnd);
+            let Ok(root) = uia.ElementFromHandle(hwnd) else {
+                if !IsWindow(Some(hwnd)).as_bool() {
+                    continue;
+                }
+                return None;
             };
             let Ok(fields) = root.FindAll(TreeScope_Subtree, &condition) else {
-                continue;
+                if !IsWindow(Some(hwnd)).as_bool() {
+                    continue;
+                }
+                return None;
             };
             let Ok(len) = fields.Length() else {
-                continue;
+                if !IsWindow(Some(hwnd)).as_bool() {
+                    continue;
+                }
+                return None;
             };
             for i in 0..len.min(CAPTURE_MASK_MAX_FIELDS) {
                 if let Ok(el) = fields.GetElement(i)
@@ -596,7 +608,7 @@ fn scan_window_roots_secure_fields(uia: &IUIAutomation, roots: &[isize], region:
             }
         }
     }
-    rects
+    Some(rects)
 }
 
 fn combine_secure_mask(focused: FocusedPasswordCheck, cached_rects: &[[f64; 4]]) -> SecureMaskVerdict {
@@ -626,12 +638,14 @@ fn combine_secure_mask(focused: FocusedPasswordCheck, cached_rects: &[[f64; 4]])
 ///   during an actual frame grab (`blocking_budget_ms > 0`), waits up to 80 ms for the scan
 ///   and holds up to 350 ms grace (`CAPTURE_MASK_INITIAL_GRACE`) so password fields in newly
 ///   opened windows are masked before the first frame leaves the host without stalling hung apps.
-type CaptureMaskFlight = (Instant, mpsc::Receiver<Vec<[f64; 4]>>);
+type CaptureMaskFlight = (Instant, mpsc::Receiver<Option<Vec<[f64; 4]>>>);
 
 #[derive(Default)]
 pub(super) struct CaptureSecureMask {
     by_pid: HashMap<u32, (Instant, Vec<[f64; 4]>)>,
+    last_roots_by_pid: HashMap<u32, HashSet<isize>>,
     unseen_first_seen: HashMap<u32, Instant>,
+    scan_failed_since: HashMap<u32, Instant>,
     flights: HashMap<u32, CaptureMaskFlight>,
     active_worker_pids: Arc<Mutex<HashSet<u32>>>,
 }
@@ -639,16 +653,54 @@ pub(super) struct CaptureSecureMask {
 impl CaptureSecureMask {
     pub fn reset(&mut self) {
         self.by_pid.clear();
+        self.last_roots_by_pid.clear();
         self.unseen_first_seen.clear();
+        self.scan_failed_since.clear();
         self.flights.clear();
+    }
+
+    fn invalidate_on_new_windows(
+        &mut self,
+        target_pids: &[u32],
+        self_pid: u32,
+        roots_by_pid: &HashMap<u32, Vec<isize>>,
+    ) {
+        let target_set: HashSet<u32> = target_pids
+            .iter()
+            .copied()
+            .filter(|&pid| pid != 0 && pid != self_pid)
+            .collect();
+        self.last_roots_by_pid
+            .retain(|pid, _| target_set.contains(pid) || self.by_pid.contains_key(pid));
+        for &pid in target_pids {
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let Some(roots) = roots_by_pid.get(&pid) else {
+                continue;
+            };
+            let current: HashSet<isize> = roots.iter().copied().collect();
+            let prev = self.last_roots_by_pid.insert(pid, current.clone());
+            if let Some(prev) = prev
+                && !current.is_subset(&prev)
+            {
+                // An already-open app opened a new window/dialog: drop its stale clean cache
+                // so frame #1 waits/holds for a fresh scan of the new window.
+                self.by_pid.remove(&pid);
+                self.flights.remove(&pid);
+                self.scan_failed_since.remove(&pid);
+            }
+        }
     }
 
     fn harvest_flights(&mut self, now: Instant) {
         let mut completed: Vec<(u32, Vec<[f64; 4]>)> = Vec::new();
+        let mut errored: Vec<u32> = Vec::new();
         let mut dropped: Vec<u32> = Vec::new();
         for (&pid, (deadline, rx)) in &self.flights {
             match rx.try_recv() {
-                Ok(rects) => completed.push((pid, rects)),
+                Ok(Some(rects)) => completed.push((pid, rects)),
+                Ok(None) => errored.push(pid),
                 Err(mpsc::TryRecvError::Empty) if now < *deadline => {}
                 _ => dropped.push(pid),
             }
@@ -656,7 +708,12 @@ impl CaptureSecureMask {
         for (pid, rects) in completed {
             self.flights.remove(&pid);
             self.unseen_first_seen.remove(&pid);
+            self.scan_failed_since.remove(&pid);
             self.by_pid.insert(pid, (now, rects));
+        }
+        for pid in errored {
+            self.flights.remove(&pid);
+            self.scan_failed_since.entry(pid).or_insert(now);
         }
         for pid in dropped {
             self.flights.remove(&pid);
@@ -673,7 +730,7 @@ impl CaptureSecureMask {
         mut dispatch: F,
     ) -> SecureMaskVerdict
     where
-        F: FnMut(u32) -> Option<mpsc::Receiver<Vec<[f64; 4]>>>,
+        F: FnMut(u32) -> Option<mpsc::Receiver<Option<Vec<[f64; 4]>>>>,
     {
         if focused == FocusedPasswordCheck::Hold {
             return SecureMaskVerdict::Hold;
@@ -690,6 +747,7 @@ impl CaptureSecureMask {
         });
         self.unseen_first_seen
             .retain(|pid, _| target_set.contains(pid) && !self.by_pid.contains_key(pid));
+        self.scan_failed_since.retain(|pid, _| target_set.contains(pid));
 
         let actual_grab = !initial_wait.is_zero();
         let mut unseen_within_grace: Vec<u32> = Vec::new();
@@ -698,7 +756,9 @@ impl CaptureSecureMask {
                 continue;
             }
             let due = match self.by_pid.get(&pid) {
-                Some((at, _)) => now.saturating_duration_since(*at) >= CAPTURE_MASK_TTL,
+                Some((at, _)) => {
+                    self.scan_failed_since.contains_key(&pid) || now.saturating_duration_since(*at) >= CAPTURE_MASK_TTL
+                }
                 None => {
                     // Only start the 350 ms first-frame hold clock on an actual frame grab
                     // (`grab_planned`), never during 30 FPS `sample_change` pre-warming, so
@@ -746,10 +806,15 @@ impl CaptureSecureMask {
                     }
                 });
                 match recv_result {
-                    Some(Ok(rects)) => {
+                    Some(Ok(Some(rects))) => {
                         self.flights.remove(&pid);
                         self.unseen_first_seen.remove(&pid);
+                        self.scan_failed_since.remove(&pid);
                         self.by_pid.insert(pid, (Instant::now(), rects));
+                    }
+                    Some(Ok(None)) => {
+                        self.flights.remove(&pid);
+                        self.scan_failed_since.entry(pid).or_insert_with(Instant::now);
                     }
                     Some(Err(mpsc::RecvTimeoutError::Disconnected)) => {
                         self.flights.remove(&pid);
@@ -765,6 +830,23 @@ impl CaptureSecureMask {
                     })
             });
             if hold_for_unseen {
+                return SecureMaskVerdict::Hold;
+            }
+        }
+
+        // Fail closed within the bounded grace window whenever a visible PID's UIA scan
+        // returned an error (`Ok(None)`) and we do not have prior non-empty masks covering it.
+        if actual_grab {
+            let after_check = Instant::now();
+            let hold_for_scan_error = target_pids.iter().any(|pid| {
+                *pid != 0
+                    && *pid != self_pid
+                    && self.by_pid.get(pid).is_none_or(|(_, r)| r.is_empty())
+                    && self.scan_failed_since.get(pid).is_some_and(|started| {
+                        after_check.saturating_duration_since(*started) < CAPTURE_MASK_INITIAL_GRACE
+                    })
+            });
+            if hold_for_scan_error {
                 return SecureMaskVerdict::Hold;
             }
         }
@@ -817,6 +899,16 @@ impl CaptureSecureMask {
             region,
             crate::winlist::MAX_VISIBLE_SECURE_SCAN_PIDS,
         );
+        let mut roots_by_pid: HashMap<u32, Vec<isize>> = HashMap::new();
+        for &scan_pid in &target_pids {
+            if scan_pid != 0 && scan_pid != self_pid {
+                roots_by_pid.insert(
+                    scan_pid,
+                    crate::winlist::secure_scan_window_roots(&raws, self_pid, scan_pid, region),
+                );
+            }
+        }
+        self.invalidate_on_new_windows(&target_pids, self_pid, &roots_by_pid);
         let initial_wait = if blocking_budget_ms > 0 {
             CAPTURE_MASK_INITIAL_WAIT
         } else {
@@ -824,7 +916,7 @@ impl CaptureSecureMask {
         };
         let active_pids = Arc::clone(&self.active_worker_pids);
         self.evaluate_multi_pid(now, focused, &target_pids, self_pid, initial_wait, |scan_pid| {
-            let roots = crate::winlist::secure_scan_window_roots(&raws, self_pid, scan_pid, region);
+            let roots = roots_by_pid.get(&scan_pid).cloned().unwrap_or_default();
             {
                 let Ok(mut set) = active_pids.lock() else {
                     return None;
@@ -1389,7 +1481,7 @@ fn multi_pid_capture_secure_mask_retains_background_masks_and_holds_first_frame(
                 20 => vec![r_vault],
                 _ => vec![],
             };
-            let _ = tx.send(rects);
+            let _ = tx.send(Some(rects));
             Some(rx)
         },
     );
@@ -1406,7 +1498,7 @@ fn multi_pid_capture_secure_mask_retains_background_masks_and_holds_first_frame(
         Duration::from_millis(20),
         |_pid| {
             let (tx, rx) = mpsc::sync_channel(1);
-            let _ = tx.send(vec![]);
+            let _ = tx.send(Some(vec![]));
             Some(rx)
         },
     );
@@ -1421,7 +1513,7 @@ fn multi_pid_capture_secure_mask_retains_background_masks_and_holds_first_frame(
 
     // 4. Non-blocking sample_change (initial_wait == ZERO) warms scans WITHOUT burning the
     //    350 ms first-frame hold grace before the first actual grab_planned frame!
-    let (_hold_tx, hold_rx) = mpsc::sync_channel::<Vec<[f64; 4]>>(1);
+    let (_hold_tx, hold_rx) = mpsc::sync_channel::<Option<Vec<[f64; 4]>>>(1);
     let mut hold_rx_opt = Some(hold_rx);
     let t_sample = Instant::now();
     let _ = mask.evaluate_multi_pid(
@@ -1477,6 +1569,103 @@ fn multi_pid_capture_secure_mask_retains_background_masks_and_holds_first_frame(
 
     mask.reset();
     assert!(mask.by_pid.is_empty() && mask.unseen_first_seen.is_empty() && mask.flights.is_empty());
+}
+
+#[test]
+fn uia_scan_error_fails_closed_and_new_window_invalidates_open_app_cache() {
+    let mut mask = CaptureSecureMask::default();
+    let t0 = Instant::now();
+    let r_pw = [120.0, 140.0, 220.0, 32.0];
+
+    // 1. UIA scan error (`None`) on a visible PID must NOT cache `[]` and must hold within grace.
+    let v_err = mask.evaluate_multi_pid(
+        t0,
+        FocusedPasswordCheck::None,
+        &[50],
+        999,
+        Duration::from_millis(20),
+        |_| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(None);
+            Some(rx)
+        },
+    );
+    assert_eq!(v_err, SecureMaskVerdict::Hold);
+    assert!(!mask.by_pid.contains_key(&50), "scan error must never cache empty []");
+
+    // 2. Previously masked PID whose refresh scan fails keeps its cached password rects.
+    let v_ok = mask.evaluate_multi_pid(
+        t0 + Duration::from_millis(50),
+        FocusedPasswordCheck::None,
+        &[50],
+        999,
+        Duration::from_millis(20),
+        |_| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(Some(vec![r_pw]));
+            Some(rx)
+        },
+    );
+    assert_eq!(v_ok, SecureMaskVerdict::Mask(vec![r_pw]));
+    let v_refresh_err = mask.evaluate_multi_pid(
+        t0 + Duration::from_secs(1),
+        FocusedPasswordCheck::None,
+        &[50],
+        999,
+        Duration::from_millis(20),
+        |_| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(None);
+            Some(rx)
+        },
+    );
+    // Harvested on next tick: must retain `r_pw` instead of overwriting with `[]`.
+    assert_eq!(v_refresh_err, SecureMaskVerdict::Mask(vec![r_pw]));
+    let v_after_harvest = mask.evaluate_multi_pid(
+        t0 + Duration::from_millis(1050),
+        FocusedPasswordCheck::None,
+        &[50],
+        999,
+        Duration::from_millis(20),
+        |_| None,
+    );
+    assert_eq!(v_after_harvest, SecureMaskVerdict::Mask(vec![r_pw]));
+
+    // 3. Already-open app cached clean (`[]`) opens a new window HWND: invalidates cache and
+    //    waits/masks on frame #1 instead of leaking stale `[]`.
+    let mut roots_initial = HashMap::new();
+    roots_initial.insert(60u32, vec![1001isize]);
+    mask.invalidate_on_new_windows(&[60], 999, &roots_initial);
+    let v_clean = mask.evaluate_multi_pid(
+        t0,
+        FocusedPasswordCheck::None,
+        &[60],
+        999,
+        Duration::from_millis(20),
+        |_| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(Some(vec![]));
+            Some(rx)
+        },
+    );
+    assert_eq!(v_clean, SecureMaskVerdict::Mask(vec![]));
+
+    let mut roots_with_dialog = HashMap::new();
+    roots_with_dialog.insert(60u32, vec![1001isize, 2002isize]);
+    mask.invalidate_on_new_windows(&[60], 999, &roots_with_dialog);
+    let v_dialog = mask.evaluate_multi_pid(
+        t0 + Duration::from_millis(50),
+        FocusedPasswordCheck::None,
+        &[60],
+        999,
+        Duration::from_millis(20),
+        |_| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = tx.send(Some(vec![r_pw]));
+            Some(rx)
+        },
+    );
+    assert_eq!(v_dialog, SecureMaskVerdict::Mask(vec![r_pw]));
 }
 
 #[test]

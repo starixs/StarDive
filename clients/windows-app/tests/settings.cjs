@@ -74,6 +74,11 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       if(name==="install_update"){(window.installCalls??=[]).push(args);return null;}
       if(name==="verify_endpoints"){
         (window.endpointVerifyCalls??=[]).push(args);
+        const failMode=sessionStorage.getItem("endpointVerifyFail");
+        if(failMode==="throw")throw new Error("DPAPI temporary failure");
+        if(failMode==="unavailable"){
+          return {valid:false,tampered:false,unavailable:true,migrated:false,signature:"",providerBaseUrls:{}};
+        }
         const clean=m=>{
           const out={};
           for(const [k,v] of Object.entries(m||{})){
@@ -922,6 +927,30 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.inputValue("#ollamaBaseUrl"),"http://127.0.0.1:18080/v1");
   assert.equal(await page.isVisible("#endpointIntegrityNotice"),false,"clean legacy upgrade must not show tamper warning");
   assert.equal(await page.evaluate(()=>Boolean(JSON.parse(localStorage.getItem("prefs-oss")||"{}").endpointIntegrityHMAC)),true);
+  // Transient DPAPI / lock / IPC error must fail closed in memory ONLY without wiping localStorage.
+  for(const mode of ["unavailable","throw"]){
+    const savedBefore=await page.evaluate(()=>localStorage.getItem("prefs-oss"));
+    await page.evaluate(m=>sessionStorage.setItem("endpointVerifyFail",m),mode);
+    await page.reload();
+    await page.waitForSelector('[data-jump="2"]');
+    await page.click('[data-jump="2"]');
+    assert.equal(await page.inputValue("#ollamaBaseUrl"),"");
+    assert.equal(await page.isVisible("#endpointIntegrityNotice"),true,"transient failure must surface non-destructive notice");
+    assert.match(await page.textContent("#endpointIntegrityNotice"),/暂时无法校验自定义接口地址/);
+    assert.equal(await page.evaluate(()=>localStorage.getItem("prefs-oss")),savedBefore,"transient verify error must not overwrite localStorage");
+    // Toggling an unrelated setting while unavailable must preserve persisted providerBaseUrls & HMAC.
+    await page.click('[data-page="2"]');
+    await page.check("#overlayVisible");
+    await page.uncheck("#overlayVisible");
+    assert.deepEqual(await page.evaluate(()=>JSON.parse(localStorage.getItem("prefs-oss")||"{}").providerBaseUrls),{ollama:"http://127.0.0.1:18080/v1"});
+    assert.equal(await page.evaluate(()=>Boolean(JSON.parse(localStorage.getItem("prefs-oss")||"{}").endpointIntegrityHMAC)),true);
+    await page.evaluate(()=>sessionStorage.removeItem("endpointVerifyFail"));
+    await page.reload();
+    await page.waitForSelector('[data-jump="2"]');
+    await page.click('[data-jump="2"]');
+    assert.equal(await page.inputValue("#ollamaBaseUrl"),"http://127.0.0.1:18080/v1");
+    assert.equal(await page.isVisible("#endpointIntegrityNotice"),false,"recovery clears transient notice");
+  }
   await page.press("#ollamaBaseUrl","Tab");
   await snap("source-local");
   await page.click('[data-page="2"]');
