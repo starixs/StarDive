@@ -1203,25 +1203,27 @@ impl WinInput {
     }
 
     fn note_bg_held(&mut self, events: &[PlannedEvent], target: TargetBinding, clicked: Option<isize>) {
-        for e in events {
-            match e {
-                PlannedEvent::KeyDown { key } => {
-                    let canon = freefall_client_core::plan::canonical_plan_key(key);
-                    self.bg_held.apply(e);
-                    if let Some(entry) = self.bg_key_targets.iter_mut().find(|(k, _, _)| k == &canon) {
-                        entry.1 = target;
-                        entry.2 = clicked;
-                    } else {
-                        self.bg_key_targets.push((canon, target, clicked));
-                    }
+        // Only standalone single-event hold/release batches mutate held modifier state
+        // (matching `background::messages_with`); balanced multi-event `press` chords
+        // (e.g. `press shift+a` on another window or `press option+a`) must not overwrite
+        // or wipe an active standalone held modifier.
+        match events {
+            [e @ PlannedEvent::KeyDown { key }] => {
+                let canon = freefall_client_core::plan::canonical_plan_key(key);
+                self.bg_held.apply(e);
+                if let Some(entry) = self.bg_key_targets.iter_mut().find(|(k, _, _)| k == &canon) {
+                    entry.1 = target;
+                    entry.2 = clicked;
+                } else {
+                    self.bg_key_targets.push((canon, target, clicked));
                 }
-                PlannedEvent::KeyUp { key } => {
-                    let canon = freefall_client_core::plan::canonical_plan_key(key);
-                    self.bg_held.apply(e);
-                    self.bg_key_targets.retain(|(k, _, _)| k != &canon);
-                }
-                _ => {}
             }
+            [e @ PlannedEvent::KeyUp { key }] => {
+                let canon = freefall_client_core::plan::canonical_plan_key(key);
+                self.bg_held.apply(e);
+                self.bg_key_targets.retain(|(k, _, _)| k != &canon);
+            }
+            _ => {}
         }
     }
 
@@ -1391,6 +1393,23 @@ mod motion_tests {
         assert_eq!(
             input.bg_target_for_key_up(&[PlannedEvent::KeyUp { key: "control".into() }]),
             Some((win_b, Some(202)))
+        );
+
+        // Balanced multi-event `press shift+a` on Window B must NOT wipe or overwrite
+        // the standalone held `shift` tracked on Window A.
+        input.note_bg_held(
+            &[
+                PlannedEvent::KeyDown { key: "shift".into() },
+                PlannedEvent::KeyDown { key: "a".into() },
+                PlannedEvent::KeyUp { key: "a".into() },
+                PlannedEvent::KeyUp { key: "shift".into() },
+            ],
+            win_b,
+            Some(202),
+        );
+        assert_eq!(
+            input.bg_target_for_key_up(&[PlannedEvent::KeyUp { key: "shift".into() }]),
+            Some((win_a, Some(101)))
         );
 
         // Release-all plan releases in LIFO order to each key's original window.
