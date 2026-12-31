@@ -571,7 +571,7 @@ def test_2048_silent_clip_exits_and_closes(monkeypatch, tmp_path):
     monkeypatch.setattr(
         game.os, "environ", {"QWEN_API_KEY": "mock", "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
     )
-    monkeypatch.setattr(game.tempfile, "mkdtemp", lambda **_: str(tmp_path))
+    monkeypatch.setattr(game.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(game, "_find_browser_bin", lambda: "mock")
     env = AsyncMock()
     env.eval_js.side_effect = [{}, AssertionError("polled again without an utterance")]
@@ -582,6 +582,7 @@ def test_2048_silent_clip_exits_and_closes(monkeypatch, tmp_path):
     adapter.close = AsyncMock()
     monkeypatch.setattr(game, "QwenRealtimeAdapter", lambda *a, **kw: adapter)
     assert cli.main(["play-2048", "--allow-paid"]) == 1
+    assert not list(tmp_path.glob("stardive_2048_*"))
     adapter.close.assert_awaited_once()
     env.close.assert_awaited_once()
 

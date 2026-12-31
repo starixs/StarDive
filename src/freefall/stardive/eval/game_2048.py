@@ -461,6 +461,31 @@ async def run_2048_benchmark(
     record_video: str | Path = "",
     flywheel_dir: str | Path = "",
 ) -> dict[str, Any]:
+    # The encoder reads the captured frames after Chrome has already closed.
+    with tempfile.TemporaryDirectory(prefix="stardive_2048_") as work:
+        return await _run_2048_in(
+            Path(work),
+            provider=provider,
+            max_seconds=max_seconds,
+            max_keys=max_keys,
+            out_path=out_path,
+            screenshot_path=screenshot_path,
+            record_video=record_video,
+            flywheel_dir=flywheel_dir,
+        )
+
+
+async def _run_2048_in(
+    work: Path,
+    *,
+    provider: str,
+    max_seconds: float,
+    max_keys: int,
+    out_path: str | Path,
+    screenshot_path: str | Path,
+    record_video: str | Path,
+    flywheel_dir: str | Path,
+) -> dict[str, Any]:
     qwen_key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or ""
     ds_key = os.environ.get("DEEPSEEK_API_KEY") or ""
     ark_key = os.environ.get("ARK_API_KEY_1") or os.environ.get("ARK_API_KEY") or ""
@@ -469,7 +494,7 @@ async def run_2048_benchmark(
     if not configured or (provider == "deepseek_flash" and not ds_key):
         print("Missing model or ASR configuration.")
         return {}
-    html_file = Path(tempfile.mkdtemp(prefix="stardive_2048_")) / "2048.html"
+    html_file = work / "2048.html"
     model_badges = {
         "qwen_realtime": "qwen3.8-omni-flash-realtime",
         "qwen_realtime_cot": "qwen3.8-omni-flash-realtime (CoT)",
@@ -488,7 +513,7 @@ async def run_2048_benchmark(
         encoding="utf-8",
     )
 
-    rec_dir = Path(tempfile.mkdtemp(prefix="stardive_2048_frames_")) if record_video else None
+    rec_dir = work if record_video else None
 
     # Exact 32x32-aligned 384x448 viewport (168 visual tokens, zero resize, zero Windows scrollbar).
     env = ChromeCDPEnv(html_file, width=384, height=448, chrome_bin=_find_browser_bin())

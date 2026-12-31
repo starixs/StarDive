@@ -383,10 +383,19 @@ async def run_osworld_bench(
     if not adapter_specs:
         print("No selected audio adapters configured.")
         return {}
-    html_file = Path(tempfile.mkdtemp(prefix="stardive_osw_")) / "osworld_bench.html"
-    html_file.write_text(OSWORLD_SUITE_HTML, encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="stardive_osw_") as work:
+        html_file = Path(work) / "osworld_bench.html"
+        html_file.write_text(OSWORLD_SUITE_HTML, encoding="utf-8")
+        env = ChromeCDPEnv(html_file, width=1280, height=800, chrome_bin=_find_browser_bin())
+        return await _run_osworld_tasks(env, adapter_specs, out_path, flywheel_dir)
 
-    env = ChromeCDPEnv(html_file, width=1280, height=800, chrome_bin=_find_browser_bin())
+
+async def _run_osworld_tasks(
+    env: ChromeCDPEnv,
+    adapter_specs: list[tuple[str, Callable[[], ModelSessionAdapter]]],
+    out_path: str | Path,
+    flywheel_dir: str | Path,
+) -> dict[str, Any]:
     await env.start()
 
     report: dict[str, Any] = {
