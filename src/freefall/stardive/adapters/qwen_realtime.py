@@ -17,6 +17,7 @@ import os
 import re
 import ssl
 import time
+import unicodedata
 import weakref
 from contextlib import suppress
 from dataclasses import dataclass
@@ -56,12 +57,17 @@ _MAX_GOAL_PCM = 16000 * 2 * 20  # 20 s of mono PCM16
 
 
 def _sanitize_pinned_voice_transcript(raw: str) -> str:
-    """Defense-in-depth sanitizer preventing secrets/sensitive speech from entering pinned WS context."""
+    """Defense-in-depth sanitizer preventing secrets/sensitive speech or annotation breakout."""
     text = " ".join((raw or "").split()).strip()
     if not text or contains_sensitive_secret(text) or is_sensitive_intent(text):
         return ""
     cleaned = " ".join(sanitize_memory_text(text).split()).strip()
     if not cleaned or REDACT_MARK in cleaned:
+        return ""
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) not in ("Cc", "Cf"))
+    cleaned = cleaned.replace("[", "(").replace("]", ")")
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned or contains_sensitive_secret(cleaned) or is_sensitive_intent(cleaned):
         return ""
     return cleaned[:240]
 
@@ -705,6 +711,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._goal_step: int = 0
         self._ws_pruned_items: int = 0
         self._ws_observed_image_tokens: int = 0
+        self._ws_base_compactions: int | None = None
         self._prestreamed = bytearray()
         self._recovery_allowed: bool = True
         self._hydrated_recovered: bool = False
@@ -749,6 +756,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._acked_transcription = None
         self._ws_turn_items.clear()
         self._ws_observed_image_tokens = 0
+        self._ws_base_compactions = None
         self._goal_item_id = None
         self._pinned_audio_item_id = None
         self._stale_pinned_ids.clear()
@@ -1364,6 +1372,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         if ws is None:
             context.retire_previous_items = False
             self._ws_turn_items.clear()
+            self._ws_base_compactions = None
             self._stale_pinned_ids.clear()
             return
         if self.needs_clean_reset_for_independent_turn():
@@ -1399,6 +1408,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     self._ws_pruned_items += 1
                     deleting.add(iid)
         self._ws_turn_items.clear()
+        self._ws_base_compactions = context.compactions
 
     async def _retire_on_native_vad_error(
         self,
@@ -1539,7 +1549,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         self._ws_pruned_items += 1
                         deleting.add(oid)
                 previous = self._ws_turn_items[-1] if self._ws_turn_items else None
-                compacted = context.compactions != (previous.compactions if previous else 0)
+                if previous is None and self._ws_base_compactions is None:
+                    self._ws_base_compactions = context.compactions
+                compacted = context.compactions != (
+                    previous.compactions if previous else self._ws_base_compactions
+                )
                 snapshot = ""
                 if pruning or reopened or compacted:
                     if reopened and hasattr(context, "build_recovery_packet"):
@@ -1675,6 +1689,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         prep: dict[str, object],
         cancel_event: asyncio.Event | None = None,
         idle_abort_event: asyncio.Event | None = None,
+        preserve_goal_on_cancel: Callable[[], bool] | None = None,
         output_ids: set[str] | None = None,
         on_speech_started: Callable[[], None] | None = None,
         on_speech_stopped: Callable[[], None] | None = None,
@@ -1949,8 +1964,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             raise
         finally:
             if not completed and not idle_aborted and self._ws is ws:
-                self._recovery_allowed = recoverable_drop
-                await self._retire_socket(abort=True, preserve_goal=recoverable_drop)
+                keep_prior_goal = bool(
+                    recoverable_drop
+                    or (preserve_goal_on_cancel is not None and preserve_goal_on_cancel())
+                )
+                self._recovery_allowed = keep_prior_goal
+                await self._retire_socket(abort=True, preserve_goal=keep_prior_goal)
 
         end = time.monotonic()
         tel.total_ms = (end - (t0 or end)) * 1000.0
@@ -2059,6 +2078,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     ) -> AsyncIterator[str]:
         if recalled_frame is None:
             recalled_frame = context.latest_recalled_frame()
+        initial_user_text = (user_text or "").strip()
 
         # VAD owns the complete utterance. A delayed append or a cancelled
         # utterance can leave a partial or unrelated buffer on the socket.
@@ -2263,7 +2283,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 pending_pin_create = True
 
             previous = self._ws_turn_items[-1] if self._ws_turn_items else None
-            compacted = context.compactions != (previous.compactions if previous else 0)
+            if previous is None and self._ws_base_compactions is None:
+                self._ws_base_compactions = context.compactions
+            compacted = context.compactions != (previous.compactions if previous else self._ws_base_compactions)
             snapshot = ""
             if pruning or reopened or compacted:
                 if reopened and hasattr(context, "build_recovery_packet"):
@@ -2317,7 +2339,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     snapshot = _sanitize_snapshot_for_roi(snapshot)
                 user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
 
-        raw_ltm_query = (user_text or "").strip() if not has_audio else ""
+        raw_ltm_query = (
+            initial_user_text
+            if (not has_audio and initial_user_text and not initial_user_text.startswith("["))
+            else ""
+        )
         if self.live_context:
             extra = self.live_context()
             key = hashlib.sha256(extra.encode()).hexdigest() if extra else ""
