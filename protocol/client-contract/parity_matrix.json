@@ -371,6 +371,37 @@
         "code": ["clients/windows-app/src-tauri/src/session_host.rs", "src/freefall/server/windows_memory.py"],
         "tests": ["tests/test_brain_contract_deplatform.py", "tests/test_memory_protocol_convergence.py"]
       }
+    },
+    {
+      "id": "CAP-UX-06",
+      "area": "ux",
+      "rule": "R-PROD-20",
+      "summary": "No unilateral animated custom pointer/cursor action-execution VFX (glass cursor, wake ribbon, click ripple) on either platform; static safety-preview/point indicators on macOS and #drawingOn screen annotations remain preserved.",
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallClient/UI/Overlay.swift",
+          "app/Sources/FreefallClient/UI/BuddyModel.swift",
+          "app/Sources/FreefallApp/SettingsView.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallClientTests/PointerDispatchTests.swift",
+          "app/Tests/FreefallClientTests/DrawClientTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/windows-app/src-tauri/src/session_host.rs",
+          "clients/windows-app/ui/app.js",
+          "clients/windows-app/ui/index.html"
+        ],
+        "tests": [
+          "clients/windows-app/tests/settings.cjs",
+          "tests/test_windows_parity_frontend_ux.py",
+          "tests/test_client_contract.py"
+        ]
+      }
     }
   ]
 }

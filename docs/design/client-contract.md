@@ -162,11 +162,12 @@ Shared cases live in [`arbiter_cases.json`](../../protocol/client-contract/arbit
 - **`client.state` Fields**: `{held, frontmost_app, frontmost_bundle, pointer, ax_focus, frames_held, frames_held_since}`. On the shared single screen, `frontmost_bundle` carries the macOS bundle ID on macOS and executable name / UWP AUMID on Windows; `ax_focus` carries `{role, title, context?, after_cmd?}` (never `dialog` or `value`); `frames_held` is omitted when clear.
 - **Frame Pacing & Backpressure**: `250 ms` cruise / `60 ms` post-action verification (`3.5 s` window) / `150 ms` quiet confirmation; bounded `16`-video / `64`-audio queues never blocking control messages or orphaning `media.frame.meta`.
 
-### 5.3 Product UX Invariants (`R-PROD-01..19`)
+### 5.3 Product UX Invariants (`R-PROD-01..20`)
 
 - **Dialogue Confirmation UX (`R-PROD-12`)**: Read-only Corner Answer + black Agent Island dialogue confirmation across both voice and typed replies (typing tasks, Qwen mode, MCP peer approval, and muted-mic sessions open the Island text box for explicit phrase confirmation); zero clickable Approve/Cancel buttons or countdown timers, and both `approveSettle` (500 ms) and injected-input checks remain enforced.
 - **Unified History & Global Memory (`R-PROD-06..08`)**: Single global per-user companion memory (`~/.stardive/memory.json` on macOS; DPAPI `~/.stardive/memory.bin` on Windows), disabling pauses read/write without erasing, explicit clear button purges; task history records both completed and failed steps while keeping non-terminal step failures silent on the Island/Corner Answer.
 - **Non-Blocking Settings & Draggable Island (`R-PROD-05`, `R-PROD-19`)**: Settings remain editable during Live standby (changing token limit defers restart cleanly without killing active Live listening and never overrides untouched `config.toml`). Floating Island drag reposition (`centerX + topInset` per stable display ID, live clamp, `8 pt` snap-back, double-click/menu reset, disabled during typing) is tracked symmetrically in `parity_matrix.json`.
+- **No Unilateral Animated Custom Pointer/Cursor Action VFX (`R-PROD-20`)**: Neither macOS nor Windows may unilaterally enable animated action-execution custom pointer/cursor VFX (glass cursor, synthetic wake/trail, click ripple); both clients keep animated custom pointer VFX disabled in island mode unless symmetrically designed, contracted, and enabled on both platforms. Existing static safety-preview and `point` annotation indicators (such as macOS `LandingPointer` / `$state.showBuddy`) and screen drawing annotations (`#drawingOn`) remain explicitly preserved.
 
 ---
 

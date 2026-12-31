@@ -1478,3 +1478,19 @@ def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
     app_state_swift = (ROOT / "app/Sources/FreefallApp/AppState.swift").read_text(encoding="utf-8")
     assert "func taskFeedback(" not in companion_swift, "CompanionNotice.taskFeedback must be retired (A8)"
     assert "func localizeLiveError(" not in app_state_swift, "AppState.localizeLiveError must be retired (A8)"
+
+
+def test_cap_ux_06_no_unilateral_pointer_vfx_contract():
+    """CAP-UX-06 / R-PROD-20: neither platform unilaterally enables animated action-execution pointer VFX."""
+    matrix = json.loads((CONTRACT_DIR / "parity_matrix.json").read_text(encoding="utf-8"))
+    by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-UX-06" in by_id, "parity_matrix.json must register CAP-UX-06 (R-PROD-20)"
+    cap = by_id["CAP-UX-06"]
+    assert cap["area"] == "ux"
+    assert cap["rule"] == "R-PROD-20"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+    doc = (ROOT / "docs/design/client-contract.md").read_text(encoding="utf-8")
+    assert "R-PROD-20" in doc
+    session_host = (ROOT / "clients/windows-app/src-tauri/src/session_host.rs").read_text(encoding="utf-8")
+    assert "fn pointer_visual_for_request(_req: &Value) -> bool {\n    false\n}" in session_host
