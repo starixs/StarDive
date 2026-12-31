@@ -1778,7 +1778,9 @@ impl<T: Transport> Client<T> {
                     self.release_input_inner(l.label == "Listening");
                     self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
-                        overlay.clear();
+                        // Match macOS `halt()`: cancel the in-flight pointer/preview, but keep
+                        // committed ink annotations until their TTL, explicit clear, or Esc.
+                        overlay.clear_pointer();
                     }
                 }
                 push_bounded(&mut self.labels, l.label.clone());

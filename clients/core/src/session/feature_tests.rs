@@ -76,7 +76,12 @@ impl Overlay for Desktop {
         self.drawn.borrow_mut().push(shape.into());
         Ok(())
     }
-    fn draw(&mut self, _: &InkDraw, _: [f64; 4], _: Option<[u32; 2]>) {}
+    fn draw(&mut self, ink: &InkDraw, _: [f64; 4], _: Option<[u32; 2]>) {
+        self.drawn.borrow_mut().push(format!("ink:{}", ink.shape));
+    }
+    fn clear_pointer(&mut self) {
+        self.drawn.borrow_mut().push("clear_pointer".into());
+    }
     fn clear(&mut self) {
         self.drawn.borrow_mut().push("clear".into());
     }
@@ -1974,4 +1979,53 @@ fn owner_drive_live_sessions_advertise_seed_direct_but_never_implicit_jev() {
         // Jev sends data to a third party: never advertised without explicit opt-in.
         assert!(!caps.contains(&json!("seed.jev")));
     }
+}
+
+#[test]
+fn label_listening_or_paused_keeps_committed_ink_annotations() {
+    let (mut c, _peer, d, _h) = fixture();
+    c.handle(&BrainEvent::Label(LabelUpdated {
+        label: "Working".into(),
+        detail: None,
+        nack_id: None,
+    }))
+    .unwrap();
+    c.handle(&BrainEvent::InkDraw(InkDraw {
+        shape: "circle".into(),
+        params: json!({"x": 400, "y": 300, "r": 80}),
+        frame_seq: Some(1),
+        coord_space: Some("norm_1000".into()),
+        frame_ts: None,
+        epoch: None,
+        color: None,
+        ttl_ms: None,
+        id: None,
+    }))
+    .unwrap();
+    assert_eq!(*d.drawn.borrow(), vec!["ink:circle".to_string()]);
+
+    for label in ["Listening", "Paused"] {
+        c.handle(&BrainEvent::Label(LabelUpdated {
+            label: label.into(),
+            detail: None,
+            nack_id: None,
+        }))
+        .unwrap();
+    }
+
+    let drawn = d.drawn.borrow().clone();
+    assert!(
+        !drawn.iter().any(|s| s == "clear"),
+        "end-of-turn labels must not clear committed ink: {drawn:?}"
+    );
+    assert_eq!(
+        drawn.iter().filter(|s| *s == "ink:circle").count(),
+        1,
+        "committed annotation must survive: {drawn:?}"
+    );
+    assert_eq!(
+        drawn.iter().filter(|s| *s == "clear_pointer").count(),
+        2,
+        "each end-of-turn label should cancel only the pointer/preview: {drawn:?}"
+    );
 }
