@@ -21,6 +21,7 @@ DESTRUCTIVE = [
     "永久清除搜索记录",
     "清空搜索记录",
     "清空搜尋記錄",
+    "清空搜尋紀錄",
     "清空搜尋歷史",
     "清空全部內容",
     "清空所有資料",
@@ -108,7 +109,7 @@ def test_permanent_clear_of_search_history_still_asks_for_approval():
     assert needs_approval(parse_line("click 20 30"), "Task: 帮我永久清除搜索记录", "", generic, set()) is True
 
 
-@pytest.mark.parametrize("text", ["清空搜索记录", "清空搜尋記錄", "清空搜尋歷史"])
+@pytest.mark.parametrize("text", ["清空搜索记录", "清空搜尋記錄", "清空搜尋紀錄", "清空搜尋歷史"])
 def test_clearing_saved_search_history_still_asks_for_approval(text):
     assert sensitive(text) is True
     assert sensitive_intent(f"请帮我{text}") is True

@@ -815,11 +815,7 @@ fn strip_safe_compounds(text: &str, keyword: &str) -> String {
     }
     // 清空 exceptions clear a search box or filter; a label naming saved
     // history (清空搜尋記錄 / 清空搜尋歷史) still deletes stored data.
-    if keyword == "清空"
-        && ["记录", "記錄", "历史", "歷史"]
-            .iter()
-            .any(|m| text.contains(*m))
-    {
+    if keyword == "清空" && ["记录", "記錄", "紀錄", "纪录", "历史", "歷史"].iter().any(|m| text.contains(*m)) {
         return text.to_string();
     }
     let mut out = text.to_string();
@@ -1287,7 +1283,7 @@ mod tests {
             };
             assert_eq!(match_risk_keyword(&clear_search, false), None, "{title}");
         }
-        for title in ["清空搜索记录", "清空搜尋記錄", "清空搜尋歷史", "清空全部內容"] {
+        for title in ["清空搜索记录", "清空搜尋記錄", "清空搜尋紀錄", "清空搜尋歷史", "清空全部內容"] {
             let clear_history = AxTargetSnapshot {
                 role: "Button".into(),
                 title: title.into(),

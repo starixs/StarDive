@@ -540,7 +540,7 @@ public final class LocalAXGuard {
         guard let exclusions = safeCompoundExclusions[keyword] else { return text }
         // 清空 exceptions clear a search box or filter; a label naming saved
         // history (清空搜尋記錄 / 清空搜尋歷史) still deletes stored data.
-        if keyword == "清空", ["记录", "記錄", "历史", "歷史"].contains(where: { text.contains($0) }) {
+        if keyword == "清空", ["记录", "記錄", "紀錄", "纪录", "历史", "歷史"].contains(where: { text.contains($0) }) {
             return text
         }
         var out = text
