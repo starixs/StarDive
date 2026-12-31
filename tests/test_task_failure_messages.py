@@ -27,6 +27,7 @@ def finish(result=None, raises=None, monkeypatch=None):
         try:
             await session.plan(SimpleNamespace(run=fake_run, cfg=SimpleNamespace(mode="drive"), said=[]), task)
             errors = [c.kwargs for c in session.emit.await_args_list if c.args == ("error",)]
+            assert all(error["task_id"] == task.id for error in errors)
             return errors, session.tasks.notes(task.id), session.describe(session.tasks.get(task.id))["state"], task.id
         finally:
             await session.close()

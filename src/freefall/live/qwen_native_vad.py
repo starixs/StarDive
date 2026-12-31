@@ -523,9 +523,7 @@ class QwenNativeVadDuplex:
                     seq=seq,
                 )
                 pending_confirm = (
-                    a._effective_pending_confirm()
-                    if hasattr(a, "_effective_pending_confirm")
-                    else a._pending_confirm
+                    a._effective_pending_confirm() if hasattr(a, "_effective_pending_confirm") else a._pending_confirm
                 )
                 if pending_confirm is not None:
                     turn.audio_only_confirm = True
@@ -862,11 +860,7 @@ class QwenNativeVadDuplex:
         self.epoch += 1
         self._ws_serial += 1
         if not self._closed:
-            ws_retire = asyncio.create_task(
-                self.agent.adapter.retire_socket(
-                    abort=True, preserve_goal=keep_goal
-                )
-            )
+            ws_retire = asyncio.create_task(self.agent.adapter.retire_socket(abort=True, preserve_goal=keep_goal))
             self._track_cleanup(ws_retire)
 
     async def close(self) -> None:
@@ -1474,9 +1468,7 @@ class QwenNativeVadDuplex:
                 return
 
             pending_after_drain = (
-                a._effective_pending_confirm()
-                if hasattr(a, "_effective_pending_confirm")
-                else a._pending_confirm
+                a._effective_pending_confirm() if hasattr(a, "_effective_pending_confirm") else a._pending_confirm
             )
             if pending_after_drain is not None:
                 c.audio_only_confirm = True
