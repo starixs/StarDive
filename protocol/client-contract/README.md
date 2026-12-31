@@ -16,6 +16,7 @@ Run the three contract test suites directly from the repo root:
 
 | File | Purpose | Runners |
 | --- | --- | --- |
+| `surface_dismiss_cases.json` | Local close callbacks belong to one card instance across ticks and same-ID replacements | Swift `SurfaceAppTests`, Windows `tests/surface.cjs` |
 | `parity_matrix.json` | **Bidirectional macOS ↔ Windows capability & security ledger (Scheme A)** — prevents either platform from silently drifting away from the other | Python (live), Swift (schema), Rust (schema) |
 | `budget_params.json` | Canonical per-task token budget defaults, presets (`0 / 1M / 2M / 5M`), soft-checkpoint defaults (`0`), and untrusted CWD keys | Python (live), Swift (schema), Rust (schema) |
 | `platform_params.json` | Shared invariant constants & sanctioned OS adaptations — 100% live-asserted against production code | Python (live), Swift (live), Rust (live) |

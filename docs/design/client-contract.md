@@ -162,7 +162,9 @@ Shared cases live in [`arbiter_cases.json`](../../protocol/client-contract/arbit
 - **`client.state` Fields**: `{held, frontmost_app, frontmost_bundle, pointer, ax_focus, frames_held, frames_held_since}`. On the shared single screen, `frontmost_bundle` carries the macOS bundle ID on macOS and executable name / UWP AUMID on Windows; `ax_focus` carries `{role, title, context?, after_cmd?}` (never `dialog` or `value`); `frames_held` is omitted when clear.
 - **Frame Pacing & Backpressure**: `250 ms` cruise / `60 ms` post-action verification (`3.5 s` window) / `150 ms` quiet confirmation; bounded `16`-video / `64`-audio queues never blocking control messages or orphaning `media.frame.meta`.
 
-### 5.3 Product UX Invariants (`R-PROD-01..19`)
+### 5.3 Product UX Invariants (`R-PROD-01..20`)
+
+- **Local card controls (`R-PROD-20`)**: Local pause, reset and dismiss buttons act only on the card instance that rendered them. An `upsert` creates a new instance even when the surface ID, optional epoch, and contents are unchanged. Ignore callbacks from the replaced instance. A clock tick alone must not invalidate the current button. Dismissal stays local and emits no `ui.action`. Explicit `ui.surface.close` keeps its existing semantics. Both clients exercise [the same cases](../../protocol/client-contract/surface_dismiss_cases.json).
 
 - **Dialogue Confirmation UX (`R-PROD-12`)**: Read-only Corner Answer + black Agent Island dialogue confirmation across both voice and typed replies (typing tasks, Qwen mode, MCP peer approval, and muted-mic sessions open the Island text box for explicit phrase confirmation); zero clickable Approve/Cancel buttons or countdown timers, and both `approveSettle` (500 ms) and injected-input checks remain enforced.
 - **Unified History & Global Memory (`R-PROD-06..08`)**: Single global per-user companion memory (`~/.stardive/memory.json` on macOS; DPAPI `~/.stardive/memory.bin` on Windows), disabling pauses read/write without erasing, explicit clear button purges; task history records both completed and failed steps while keeping non-terminal step failures silent on the Island/Corner Answer.

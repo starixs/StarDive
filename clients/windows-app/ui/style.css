@@ -449,7 +449,7 @@ kbd{border:1px solid var(--strong);border-radius:5px;padding:4px 7px;color:var(-
   --paper:#ffffff; --sunken:#f5f6f8; --card:#ffffff; --ink:#111318; --note:#525866; --line:#e7e9ee; --strong:#d2d6df;
   --brand:#0066ff; --accent:#0055d4; --wash:#ebf3ff; --success:#0e6b48; --positive:#e8f6ef; --hold:#8f4f00; --warning:#fef4e3;
   --danger:#c22538; --negative:#fdecee;
-  margin:0;padding:0;background:transparent;overflow:hidden;width:304px;
+  margin:0;padding:0;background:transparent;overflow-x:hidden;overflow-y:auto;width:304px;
   font-family:"Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif;color:var(--ink);color-scheme:light;
 }
 @media(prefers-color-scheme:dark){
@@ -461,9 +461,9 @@ kbd{border:1px solid var(--strong);border-radius:5px;padding:4px 7px;color:var(-
   }
 }
 .sf-pinned-stack{display:flex;flex-direction:column;gap:10px;padding:6px;box-sizing:border-box;width:100%}
-#island .pill.has-surface{height:calc(100vh - 10px);width:100%;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto minmax(0,1fr);row-gap:6px;padding:8px 14px 10px 56px;align-items:start}
+#island .pill.has-surface{height:auto;max-height:336px;width:100%;transition:none;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto minmax(0,1fr);row-gap:6px;padding:8px 14px 10px 56px;align-items:start}
 .has-surface #voiceSignal{position:absolute;left:16px;top:16px}
-.surface-slot{grid-column:1 / -1;min-width:0;max-height:260px;overflow-y:auto}
+.surface-slot{grid-column:1 / -1;min-width:0;min-height:0;max-height:260px;overflow-y:auto}
 .sf-card{border-radius:14px;padding:10px 12px;border:1px solid var(--strong,#d2d6df);background:var(--paper,#ffffff);color:var(--ink,#111318);box-shadow:0 8px 24px rgba(17,19,24,.16);box-sizing:border-box}
 .sf-card-island{background:#18202c;color:#f5f6fa;border-color:#3a4659;box-shadow:none}
 .sf-card.is-finished{background:var(--warning,#fef4e3);border-color:var(--hold,#d98200);color:var(--hold,#7a4200)}

@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "about": [
+    "A local dismiss button belongs to its rendered card instance. No ui.action is sent.",
+    "Start with a countdown. Keep its dismiss callback. Tick once or replace the card as specified, then invoke that callback."
+  ],
+  "cases": [
+    {"id":"current-pinned","pinned":true,"epoch":2,"replace":false,"tick":false,"expect_present":false},
+    {"id":"current-ephemeral","pinned":false,"epoch":2,"replace":false,"tick":false,"expect_present":false},
+    {"id":"tick-pinned","pinned":true,"epoch":2,"replace":false,"tick":true,"expect_present":false},
+    {"id":"replace-pinned","pinned":true,"epoch":2,"replace":true,"next_epoch":3,"tick":false,"expect_present":true},
+    {"id":"replace-ephemeral","pinned":false,"epoch":2,"replace":true,"next_epoch":3,"tick":false,"expect_present":true},
+    {"id":"replace-without-epoch","pinned":true,"replace":true,"tick":true,"expect_present":true},
+    {"id":"replace-identical","pinned":true,"epoch":2,"replace":true,"next_epoch":2,"tick":false,"expect_present":true}
+  ]
+}

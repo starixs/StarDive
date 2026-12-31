@@ -43,6 +43,55 @@ for (const file of ["surface.js", "pinned.js"]){
   assert.equal(/\beval\s*\(/.test(src), false, `${file} must not call eval`);
 }
 
+// Retained local button callbacks belong to a specific card, even if its public ID is reused.
+{
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "../../../protocol/client-contract/surface_dismiss_cases.json"), "utf8"));
+  assert.equal(fixture.schema, 1);
+  assert.ok(fixture.cases.length > 0);
+  for (const c of fixture.cases){
+    let now = 1;
+    const doc = makeFakeDoc();
+    const store = Surface.createStore({ now: () => now, onAction: () => assert.fail(c.id) });
+    const entry = () => c.pinned ? store.pinned[0] : store.ephemeral;
+    const button = label => {
+      const dom = Surface.renderEntryDom(doc, entry(), store, { compact: c.pinned });
+      return collect(dom, n => n.tagName === "BUTTON" && n.title === label)[0];
+    };
+    const apply = epoch => assert.equal(store.apply({
+      op: "upsert", surface_id: "timer", epoch, fallback_text: "计时",
+      placement: c.pinned ? "corner_pill" : "island", lifecycle: c.pinned ? "pinned" : "ephemeral",
+      components: [
+        { id: "root", type: "Row", children: ["clock", "pause", "reset", "close"] },
+        { id: "clock", type: "Countdown", duration_ms: 10000, sound_on_end: false },
+        { id: "pause", type: "Button", label: "暂停", local_op: { target: "clock", op: "toggle_pause" } },
+        { id: "reset", type: "Button", label: "重置", local_op: { target: "clock", op: "reset" } },
+        { id: "close", type: "Button", label: "关闭", local_op: { target: "surface", op: "dismiss" } },
+      ],
+    }), true, c.id);
+    try {
+      apply(c.epoch);
+      const oldButton = button("关闭"), oldPause = button("暂停"), oldReset = button("重置");
+      if (c.tick){ now += 0.2; store.tickNow(); }
+      if (c.replace) apply(c.next_epoch);
+      const current = entry();
+      oldPause.click();
+      assert.equal(current.countdowns.clock.isPaused, !c.replace, c.id);
+      if (c.replace) button("暂停").click();
+      oldReset.click();
+      assert.equal(current.countdowns.clock.isPaused, c.replace, c.id);
+      if (c.replace) button("重置").click();
+      assert.equal(current.countdowns.clock.isPaused, false, c.id);
+      oldButton.click();
+      assert.equal(Boolean(entry()), c.expect_present, c.id);
+      if (c.expect_present){
+        assert.equal(entry(), current, c.id);
+        button("关闭").click();
+        assert.ok(!entry(), c.id);
+      }
+    } finally { store.dispose(); }
+  }
+}
+
 // 2. Parser rejects unknown components, cycles, and malformed nodes.
 assert.equal(Surface.parseSurface({
   surface_id: "bad", op: "upsert", placement: "island", lifecycle: "ephemeral", fallback_text: "x",
@@ -208,6 +257,99 @@ assert.equal(Surface.parseSurface({
   assert.equal(({}).polluted, undefined);
   assert.equal(Surface.resolvePointer("/nested/safe", parsed.data), "ok");
   assert.equal(Surface.resolvePointer("/__proto__/polluted", parsed.data), undefined);
+}
+
+// A pause delivered after the deadline but before the timer callback still
+// finishes locally. Escape must continue to suppress only the remote action.
+for (const stopped of [false, true]){
+  let now = 100, chimes = 0;
+  const actions = [];
+  const store = Surface.createStore({
+    now: () => now, playChime: () => { chimes++; }, onAction: a => actions.push(a.action),
+  });
+  try {
+    store.apply({
+      surface_id: "deadline", op: "upsert", lifecycle: "pinned", placement: "corner_pill",
+      fallback_text: "计时",
+      components: [{ id: "cd", type: "Countdown", duration_ms: 1000, on_finish: { name: "done" } }],
+    });
+    if (stopped) store.handleEscapeStop();
+    now += 1.01;
+    store.performLocalOp("deadline", { target: "cd", op: "toggle_pause" });
+    store.tickNow();
+    assert.equal(store.pinned[0].countdowns.cd.isFinished, true);
+    assert.equal(chimes, 1);
+    assert.deepEqual(actions, stopped ? [] : ["done"]);
+  } finally { store.dispose(); }
+}
+
+// A pinned timer updates existing controls. An earlier layout must never
+// show an empty panel after a close, even if its frame was already dequeued.
+{
+  const vm = require("node:vm");
+  const doc = makeFakeDoc(), stack = doc.createElement("div");
+  const handlers = {}, events = {}, layouts = [], frames = new Map(), intervals = new Set(), expiry = new Set();
+  let now = 0, seq = 0;
+  stack.replaceChildren = () => { stack.children.length = 0; };
+  stack.getBoundingClientRect = () => ({ height: 84 });
+  doc.getElementById = () => stack;
+  doc.addEventListener = (name, fn) => { events[name] = fn; };
+  doc.removeEventListener = name => { delete events[name]; };
+  const ctx = vm.createContext({
+    document: doc, Date: { now: () => now },
+    requestAnimationFrame(fn){ frames.set(++seq, fn); return seq; },
+    cancelAnimationFrame(id){ frames.delete(id); },
+    setInterval(fn){ intervals.add(fn); return fn; }, clearInterval(fn){ intervals.delete(fn); },
+    setTimeout(fn){ expiry.add(fn); return fn; }, clearTimeout(fn){ expiry.delete(fn); },
+    addEventListener: doc.addEventListener, removeEventListener: doc.removeEventListener,
+    __TAURI__: {
+      event: { listen(name, fn){ handlers[name] = fn; return () => { delete handlers[name]; }; } },
+      core: { invoke(name, data){
+        if (name === "official_build") return true;
+        assert.equal(name, "pinned_layout");
+        layouts.push(data.visible);
+      } },
+    },
+  });
+  for (const file of ["surface.js", "pinned.js"]){
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../ui", file), "utf8"), ctx);
+  }
+  const show = () => handlers.ui_surface({payload:{
+    surface_id:"demo", op:"upsert", lifecycle:"pinned", placement:"corner_pill", fallback_text:"计时",
+    components:[{id:"root", type:"Countdown", duration_ms:60000, sound_on_end:false}],
+  }});
+  const flush = () => { for (const fn of frames.values()) fn(); frames.clear(); };
+  const tick = () => { now += 100; for (const fn of intervals) fn(); flush(); };
+  show();
+  const stale = frames.values().next().value;
+  handlers.ui_surface_close({payload:{surface_id:"demo"}});
+  stale();
+  assert.deepEqual(layouts, [false]);
+  assert.equal(intervals.size, 0);
+
+  show();
+  flush();
+  const clock = collect(stack, n => n.className === "sf-clock")[0];
+  for (let i = 0; i < 10; i++) tick();
+  assert.equal(collect(stack, n => n.className === "sf-clock")[0], clock);
+  assert.equal(clock.textContent, "00:59");
+  assert.equal(collect(stack, n => n.className === "sf-progress-fill")[0].style.width, "98%");
+  doc.hidden = true;
+  for (let i = 0; i < 10; i++) tick();
+  assert.equal(clock.textContent, "00:59");
+  doc.hidden = false;
+  events.visibilitychange();
+  assert.equal(clock.textContent, "00:58");
+  assert.deepEqual(layouts, [false, true]);
+  handlers.ui_surface({payload:{
+    surface_id:"second", op:"upsert", lifecycle:"pinned", placement:"corner_pill", ttl_ms:5000,
+    fallback_text:"清单", components:[{id:"root",type:"Checklist",items:[{id:"a",text:"第一项",checked:false}]}],
+  }});
+  assert.equal(expiry.size, 1);
+  events.pagehide({persisted:false});
+  assert.equal(expiry.size + intervals.size + frames.size, 0);
+  assert.equal(events.visibilitychange, undefined);
+  setImmediate(() => assert.deepEqual(Object.keys(handlers), []));
 }
 
 console.log("PASS Windows micro-surface engine (10 primitives, CSP/XSS, prototype-pollution, timers, checklist, KV copy/insert, choices, Esc)");

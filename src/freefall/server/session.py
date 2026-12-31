@@ -1012,6 +1012,8 @@ class Session:
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.active_surfaces: dict[str, ActiveSurfaceRecord] = {}
         self._surface_epoch = 0
+        self._surface_epoch_floor = 0
+        self._surface_moves: dict[str, ActiveSurfaceRecord] = {}
         from ..stardive.pointer_trail import HumanPointerTrail
 
         self.pointer_trail = HumanPointerTrail()
@@ -2224,13 +2226,19 @@ class Session:
 
     def _drop_ephemeral_surfaces(self) -> None:
         for sid in [k for k, rec in self.active_surfaces.items() if rec.lifecycle == "ephemeral"]:
-            self.active_surfaces.pop(sid, None)
+            self._retire_surface(sid)
 
     def _prune_expired_surfaces(self, now: float | None = None) -> None:
         ts = time.monotonic() if now is None else now
         expired = [k for k, rec in self.active_surfaces.items() if rec.expires_at is not None and rec.expires_at <= ts]
         for k in expired:
-            self.active_surfaces.pop(k, None)
+            self._retire_surface(k)
+
+    def _retire_surface(self, surface_id: str) -> None:
+        # Keep one high-water mark, not a growing set of closed card IDs.
+        old = self.active_surfaces.pop(surface_id, None)
+        if old is not None and old.epoch is not None:
+            self._surface_epoch_floor = max(self._surface_epoch_floor, old.epoch + 1)
 
     @staticmethod
     def _has_forbidden_ui_key(obj: object) -> bool:
@@ -2268,6 +2276,10 @@ class Session:
                 raise SurfaceValidationError(f"unknown surface_id {validated.surface_id!r} for patch_data")
             if readonly and (not existing.readonly or existing.allowed_actions or existing.finish_actions):
                 raise SurfaceValidationError("cannot patch writable surface in readonly mode")
+            if ("placement" in payload and validated.placement != existing.placement) or (
+                "lifecycle" in payload and validated.lifecycle != existing.lifecycle
+            ):
+                raise SurfaceValidationError("patch_data must match the current surface")
             wire["placement"] = existing.placement
             wire["lifecycle"] = existing.lifecycle
             if existing.epoch is not None:
@@ -2281,6 +2293,25 @@ class Session:
             out_placement = existing.placement
             out_lifecycle = existing.lifecycle
         else:
+            self._surface_moves.pop(validated.surface_id, None)
+            previous = self.active_surfaces.get(validated.surface_id)
+            if previous and (previous.placement, previous.lifecycle) != (validated.placement, validated.lifecycle):
+                # The old and new locations may be separate windows.
+                self._retire_surface(validated.surface_id)
+                # Decide which card to evict only after the old window has drained.
+                self._surface_moves[validated.surface_id] = previous
+                try:
+                    await self.emit(
+                        "ui.surface.close", surface_id=validated.surface_id, include_pinned=True, reason="moved"
+                    )
+                finally:
+                    current = self._surface_moves.get(validated.surface_id) is previous
+                    if current:
+                        del self._surface_moves[validated.surface_id]
+                if not current or self._closed or self._surface_epoch != epoch_snap:
+                    return {"ok": False, "error": "interrupted"}
+                now = time.monotonic()
+                self._prune_expired_surfaces(now)
             if validated.lifecycle == "ephemeral":
                 self._drop_ephemeral_surfaces()
             else:
@@ -2291,16 +2322,22 @@ class Session:
                 ]
                 while len(pinned_ids) >= MAX_PINNED_SURFACES:
                     evicted = pinned_ids.pop(0)
-                    self.active_surfaces.pop(evicted, None)
+                    self._retire_surface(evicted)
                     evicted_ids.append(evicted)
             expires_at = (
                 (now + validated.ttl_ms / 1000.0) if (validated.ttl_ms is not None and validated.ttl_ms > 0) else None
             )
+            # Reusing an ID creates a new widget. Only the server assigns its epoch.
+            epoch = max(epoch_snap, self._surface_epoch_floor)
+            if previous is not None and previous.epoch is not None:
+                epoch = max(epoch, previous.epoch + 1)
+            self._surface_epoch_floor = epoch
+            wire["epoch"] = epoch
             record = ActiveSurfaceRecord(
                 surface_id=validated.surface_id,
                 placement=validated.placement,
                 lifecycle=validated.lifecycle,
-                epoch=validated.epoch,
+                epoch=epoch,
                 allowed_actions=validated.allowed_actions,
                 finish_actions=validated.finish_actions,
                 expires_at=expires_at,
@@ -2313,11 +2350,19 @@ class Session:
 
         for evicted in evicted_ids:
             await self.emit("ui.surface.close", surface_id=evicted, include_pinned=True, reason="limit")
-        if self._surface_epoch != epoch_snap or self.active_surfaces.get(validated.surface_id) is not record:
+        if (
+            self._closed
+            or self._surface_epoch != epoch_snap
+            or self.active_surfaces.get(validated.surface_id) is not record
+        ):
             if self.active_surfaces.get(validated.surface_id) is record and validated.op != "patch_data":
-                self.active_surfaces.pop(validated.surface_id, None)
+                self._retire_surface(validated.surface_id)
             return {"ok": False, "error": "interrupted"}
 
+        if evicted_ids and validated.lifecycle == "pinned":
+            # Another card may have been published while we sent a close. Match client FIFO order.
+            self.active_surfaces.pop(validated.surface_id)
+            self.active_surfaces[validated.surface_id] = record
         await self.emit("ui.surface", **wire)
         return {
             "ok": True,
@@ -2337,11 +2382,13 @@ class Session:
         if not isinstance(surface_id, str) or not (1 <= len(surface_id) <= 64):
             raise SurfaceValidationError("invalid surface_id")
         if surface_id == "*":
+            self._surface_moves.clear()
             to_drop = [k for k, rec in self.active_surfaces.items() if include_pinned or rec.lifecycle == "ephemeral"]
             for k in to_drop:
-                self.active_surfaces.pop(k, None)
+                self._retire_surface(k)
         else:
-            self.active_surfaces.pop(surface_id, None)
+            self._surface_moves.pop(surface_id, None)
+            self._retire_surface(surface_id)
 
         if CAP_UI_SURFACE in self.capabilities:
             wire: dict = {"surface_id": surface_id}
@@ -2368,7 +2415,7 @@ class Session:
 
     async def invalidate_surfaces_on_interrupt(self, *, reason: str = "escape") -> None:
         """Clear ephemeral surfaces and invalidate pre-interrupt callbacks on pinned ones."""
-        self._surface_epoch += 1
+        self._surface_epoch = max(self._surface_epoch, self._surface_epoch_floor) + 1
         self._prune_expired_surfaces()
         had_ephemeral = any(rec.lifecycle == "ephemeral" for rec in self.active_surfaces.values())
         self._drop_ephemeral_surfaces()
@@ -2419,10 +2466,12 @@ class Session:
                     except SurfaceValidationError:
                         label = ""
                 reminder = f"倒计时「{label}」已结束。" if label else "倒计时已结束。"
-                await self.emit("say", text=reminder)
+                # A local timer must not replace the status of an active turn.
+                if not self.turn_busy():
+                    await self.emit("say", text=reminder)
                 record.finish_invalidated = True
                 if record.lifecycle == "ephemeral" and self.active_surfaces.get(surface_id) is record:
-                    self.active_surfaces.pop(surface_id, None)
+                    self._retire_surface(surface_id)
             finally:
                 record.in_flight = False
             return
@@ -2441,7 +2490,7 @@ class Session:
             await self.acknowledge_manual_input()
             self._surface_epoch += 1
             if record.lifecycle == "ephemeral" and self.active_surfaces.get(surface_id) is record:
-                self.active_surfaces.pop(surface_id, None)
+                self._retire_surface(surface_id)
         finally:
             record.in_flight = False
 

@@ -29,8 +29,7 @@
     if (store.pinned.length) render();
   }
 
-  const timerUpdates = [];
-  let layoutFrame = null;
+  const view = globalThis.StarDiveSurface.createView(document);
   const store = globalThis.StarDiveSurface.createStore({
     onAction(payload){
       Promise.resolve(invoke("ui_action", {
@@ -43,28 +42,23 @@
     onInsert(text){
       Promise.resolve(invoke("answer_insert", { text })).catch(() => {});
     },
-    onTick(){
-      for (const update of timerUpdates) update();
-    },
+    onTick: view.tick,
     onChange(){
       render();
     },
   });
 
   function render(){
-    if (layoutFrame !== null) cancelAnimationFrame(layoutFrame);
-    layoutFrame = null;
-    timerUpdates.length = 0;
+    view.reset();
     stack.replaceChildren();
     if (!store.pinned.length){
       Promise.resolve(invoke("pinned_layout", { visible: false, height: 84 })).catch(() => {});
       return;
     }
     for (const entry of store.pinned){
-      stack.appendChild(globalThis.StarDiveSurface.renderEntryDom(document, entry, store, { compact: true, timerUpdates, lang: pinnedLang }));
+      stack.appendChild(globalThis.StarDiveSurface.renderEntryDom(document, entry, store, { compact: true, timerUpdates: view.updates, lang: pinnedLang }));
     }
-    layoutFrame = requestAnimationFrame(() => {
-      layoutFrame = null;
+    view.layout(() => {
       const h = Math.max(72, Math.min(420, Math.ceil(stack.getBoundingClientRect().height) + 16));
       Promise.resolve(invoke("pinned_layout", { visible: true, height: h })).catch(() => {});
     });
@@ -79,7 +73,5 @@
   addEventListener("storage", e => {
     if (e.key === prefKey) applyPinnedLang();
   });
-  listen("ui_surface", ({ payload }) => store.apply(payload));
-  listen("ui_surface_close", ({ payload }) => store.close(payload));
-  listen("ui_surface_escape", () => store.handleEscapeStop());
+  view.connect(store, listen);
 })();

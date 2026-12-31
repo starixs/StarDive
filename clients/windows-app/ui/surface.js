@@ -395,10 +395,12 @@
       onChange();
     }
 
-    function performLocalOp(surfaceId, localOp){
+    function performLocalOp(surfaceId, localOp, renderedEntry){
       if (!localOp) return;
-      if (localOp.op === "dismiss"){ dismiss(surfaceId); return; }
       const entry = findEntry(surfaceId);
+      // A clock tick keeps this entry. An upsert replaces it, even with the same ID.
+      if (renderedEntry && entry !== renderedEntry) return;
+      if (localOp.op === "dismiss"){ dismiss(surfaceId); return; }
       if (!entry) return;
       const now = nowFn();
       const cd = entry.countdowns[localOp.target];
@@ -413,8 +415,12 @@
           } else if (cd.isPaused){
             cd.isPaused = false;
             cd.deadline = now + cd.remaining;
+          } else if (cd.deadline !== null && cd.deadline <= now){
+            // Use the normal finish path if the pause beat the next tick.
+            tickNow();
+            return;
           } else {
-            cd.remaining = Math.max(0, (cd.deadline || now) - now);
+            cd.remaining = Math.max(0, (cd.deadline ?? now) - now);
             cd.isPaused = true;
             cd.deadline = null;
           }
@@ -537,6 +543,52 @@
       copyValue: onCopy,
       insertValue: onInsert,
     };
+  }
+
+  // Each WebView owns one layout request and the clocks in its current DOM.
+  // Normal ticks must not replace buttons or ask the native window to resize.
+  function createView(doc){
+    const updates = [];
+    let frame = null, generation = 0, disposed = false;
+    function reset(){
+      generation++;
+      updates.length = 0;
+      if (frame != null) cancelAnimationFrame(frame);
+      frame = null;
+    }
+    function layout(measure){
+      if (disposed) return;
+      const current = generation;
+      frame = requestAnimationFrame(() => {
+        if (current !== generation) return;
+        frame = null;
+        measure();
+      });
+    }
+    function tick(){
+      if (!doc.hidden) for (const update of updates) update();
+    }
+    function connect(store, listen, beforeEscape){
+      const handlers = [
+        ["ui_surface", store.apply],
+        ["ui_surface_close", store.close],
+        ["ui_surface_escape", () => { beforeEscape?.(); store.handleEscapeStop(); }],
+      ].map(([name, fn]) => listen(name, event => {
+        if (!disposed) fn(event?.payload);
+      }));
+      function shutdown(event){
+        if (event.persisted) return;
+        disposed = true;
+        reset();
+        store.dispose();
+        doc.removeEventListener("visibilitychange", tick);
+        globalThis.removeEventListener("pagehide", shutdown);
+        for (const handler of handlers) Promise.resolve(handler).then(off => off?.()).catch(() => {});
+      }
+      doc.addEventListener("visibilitychange", tick);
+      globalThis.addEventListener("pagehide", shutdown);
+    }
+    return { reset, layout, tick, connect, updates };
   }
 
   function renderEntryDom(doc, entry, store, opts){
@@ -711,7 +763,7 @@
           });
         }
         btn.onclick = () => {
-          if (node.local_op) store.performLocalOp(entry.surface.surfaceId, node.local_op);
+          if (node.local_op) store.performLocalOp(entry.surface.surfaceId, node.local_op, entry);
           else if (node.action) store.triggerAction(entry.surface.surfaceId, node.action);
         };
         return btn;
@@ -739,6 +791,7 @@
     mergeData,
     formatClock,
     createStore,
+    createView,
     renderEntryDom,
   };
 });

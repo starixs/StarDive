@@ -3579,7 +3579,7 @@ function island(){
     return true;
   }
   const surfaceSlot=$("surfaceSlot");
-  const surfaceTimerUpdates=[];
+  const surfaceView=globalThis.StarDiveSurface?.createView(document);
   islandSurfaceStore=globalThis.StarDiveSurface?globalThis.StarDiveSurface.createStore({
     onAction(payload){
       Promise.resolve(invoke("ui_action",{
@@ -3598,12 +3598,7 @@ function island(){
         invoke("answer_copy_value",{id:corner.id,text}).catch(()=>{});
       }else navigator.clipboard?.writeText(text).catch(()=>{});
     },
-    onTick(){
-      // CornerAnswer ticks countdowns/stopwatches locally to avoid 10x/s IPC publish spam.
-      if(!surfaceSlot?.hidden){
-        for(const fn of surfaceTimerUpdates)fn();
-      }
-    },
+    onTick:surfaceView.tick,
     onChange(){renderIslandSurface();},
   }):null;
   function renderIslandSurface(){
@@ -3611,7 +3606,7 @@ function island(){
     // Keep the surface in its store while the confirmation owns the island.
     if(activeConfirmId&&surfaceSlot.hidden)return;
     const entry=activeConfirmId?null:islandSurfaceStore.ephemeral;
-    surfaceTimerUpdates.length=0;
+    surfaceView.reset();
     surfaceSlot.replaceChildren();
     if(!entry){
       if(corner?.kind==="surface")present(null);
@@ -3621,7 +3616,10 @@ function island(){
       return;
     }
     clearChoices();
-    surfaceSlot.appendChild(globalThis.StarDiveSurface.renderEntryDom(document,entry,islandSurfaceStore,{compact:false,timerUpdates:surfaceTimerUpdates}));
+    // CornerAnswer paints its own clocks. Only the inline fallback needs timer updates here.
+    surfaceSlot.appendChild(globalThis.StarDiveSurface.renderEntryDom(document,entry,islandSurfaceStore,{
+      compact:false,timerUpdates:cornerEnabled||!cornerChecked?undefined:surfaceView.updates,
+    }));
     if(cornerEnabled||!cornerChecked){
       surfaceSlot.hidden=true;
       present({kind:"surface",entry,id:crypto.randomUUID()});
@@ -3630,7 +3628,7 @@ function island(){
     surfaceSlot.hidden=false;
     pill.classList?.toggle("has-surface",true);
     view?.expand();
-    requestAnimationFrame?.(()=>{
+    surfaceView.layout(()=>{
       if(surfaceSlot.hidden)return;
       const h=Math.max(150,Math.min(350,Math.ceil(pill.scrollHeight)+14));
       Promise.resolve(invoke("island_resize",{height:h})).catch(()=>{});
@@ -4677,9 +4675,7 @@ function island(){
       view?.render();
     }
   });
-  listen("ui_surface",({payload:m})=>{islandSurfaceStore?.apply(m);});
-  listen("ui_surface_close",({payload:m})=>{islandSurfaceStore?.close(m);});
-  listen("ui_surface_escape",()=>{dismissOutput();islandSurfaceStore?.handleEscapeStop();});
+  surfaceView?.connect(islandSurfaceStore,listen,dismissOutput);
   listen("cancel",event=>{
     try{
       resetEscape();cancelledGeneration=++generation;lastTaskJournalId="";lastLiveStream="";clearOutput();clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();

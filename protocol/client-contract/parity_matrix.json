@@ -357,6 +357,22 @@
       }
     },
     {
+      "id": "CAP-UX-09",
+      "area": "ux",
+      "rule": "R-PROD-20",
+      "summary": "Local dismiss acts only on the rendered card instance. Replacing a card retires its old button while ordinary timer ticks keep it usable.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallApp/Surface/SurfaceRenderer.swift", "app/Sources/FreefallApp/Surface/SurfaceStore.swift"],
+        "tests": ["app/Tests/FreefallAppTests/SurfaceAppTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/ui/surface.js"],
+        "tests": ["clients/windows-app/tests/surface.cjs"]
+      }
+    },
+    {
       "id": "CAP-UX-05",
       "area": "ux",
       "rule": "R-PROD-08",

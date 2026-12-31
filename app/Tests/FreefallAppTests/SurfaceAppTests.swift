@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import FreefallCore
 import SwiftUI
 import Testing
@@ -316,5 +317,205 @@ import Testing
         #expect(actions[0].surface_id == "pick_1")
         #expect(actions[0].action == "pick_contact")
         #expect(actions[0].context == .object(["id": .string("c2"), "index": .number(2), "title": .string("张铭")]))
+    }
+
+    @MainActor
+    @Test func movingAnIDBetweenSurfacesReplacesItsPreviousState() {
+        var now = 0.0
+        var sounds = 0
+        var actions: [UIAction] = []
+        let store = SurfaceStore(monotonicNow: { now }, playChime: { sounds += 1 })
+        store.onAction = { actions.append($0) }
+        let countdown = Self.countdownWire(id: "same", durationMs: 1_000, onFinish: ["name": "finished"])
+        store.apply(countdown)
+        store.apply(Self.ephemeralCardWire(id: "same"))
+        now = 2
+        store.tickNow()
+        #expect(store.pinnedSurfaces.isEmpty)
+        #expect(store.ephemeralSurface?.id == "same")
+        #expect(sounds == 0 && actions.isEmpty)
+        store.apply(Self.countdownWire(id: "other"))
+        store.apply(countdown)
+        #expect(store.ephemeralSurface == nil)
+        #expect(store.pinnedSurfaces.map(\.id) == ["other", "same"])
+        store.performLocalOp(SurfaceLocalOp(target: "timer", op: .togglePause), surfaceID: "same")
+        #expect(store.pinnedSurfaces.last?.countdowns["timer"]?.isPaused == true)
+    }
+
+    @MainActor
+    @Test func pauseJustAfterDeadlinePreservesOneFinishAndRespectsEscape() {
+        for stopped in [false, true] {
+            var now = 0.0
+            var sounds = 0
+            var actions: [UIAction] = []
+            let store = SurfaceStore(monotonicNow: { now }, playChime: { sounds += 1 })
+            store.onAction = { actions.append($0) }
+            store.apply(Self.countdownWire(durationMs: 1_000, onFinish: ["name": "finished"]))
+            if stopped { store.handleEscapeStop() }
+            now = 1.01
+            store.performLocalOp(SurfaceLocalOp(target: "timer", op: .togglePause), surfaceID: "cd_10")
+            store.tickNow()
+            #expect(sounds == 1)
+            #expect(actions.count == (stopped ? 0 : 1))
+            #expect(!store.hasActiveTickingTimer)
+        }
+    }
+
+    @MainActor
+    @Test func clockTickPublishesOneBatchAndSkipsStaticSurfaces() {
+        var now = 0.0
+        let store = SurfaceStore(monotonicNow: { now }, playChime: {})
+        store.apply(Self.ephemeralCardWire())
+        for id in ["a", "b", "c"] { store.apply(Self.countdownWire(id: id)) }
+        store.performLocalOp(SurfaceLocalOp(target: "timer", op: .togglePause), surfaceID: "c")
+        var pinned = 0, island = 0
+        let pins = store.$pinnedSurfaces.dropFirst().sink { _ in pinned += 1 }
+        let card = store.$ephemeralSurface.dropFirst().sink { _ in island += 1 }
+        withExtendedLifetime((pins, card)) {
+            for i in 1...10 {
+                now = Double(i) / 10
+                store.tickNow()
+            }
+            #expect(pinned == 10 && island == 0)
+            #expect(store.pinnedSurfaces.map { $0.countdowns["timer"]?.displaySeconds } == [9, 9, 10])
+        }
+    }
+
+    @MainActor
+    @Test func pinnedLayoutSkipsProgressOnlyTicksButTracksLabelsAndWidth() {
+        var now = 0.0
+        let store = SurfaceStore(monotonicNow: { now }, playChime: {})
+        store.apply(Self.countdownWire(durationMs: 3_600_500))
+        let start = store.pinnedSurfaces
+        now = 0.1
+        store.tickNow()
+        #expect(PinnedSurfaceController.samePanelLayout(start, store.pinnedSurfaces))
+        now = 1.6
+        store.tickNow()
+        let shorter = store.pinnedSurfaces
+        #expect(!PinnedSurfaceController.samePanelLayout(start, shorter))
+        store.performLocalOp(SurfaceLocalOp(target: "timer", op: .togglePause), surfaceID: "cd_10")
+        #expect(!PinnedSurfaceController.samePanelLayout(shorter, store.pinnedSurfaces))
+        store.dismiss(surfaceID: "cd_10")
+        #expect(!PinnedSurfaceController.samePanelLayout(shorter, store.pinnedSurfaces))
+    }
+
+    @MainActor
+    @Test func islandForwardsSurfaceChangesWhenFallbackTextIsUnchanged() {
+        let state = onboardingState()
+        state.onboarded = true
+        state.status = .connected
+        let island = IslandSession(state: state)
+        let card = UISurface(
+            surfaceID: "list", placement: "island", lifecycle: "ephemeral",
+            epoch: 2, fallbackText: "Checklist", components: [
+                ["id": "root", "type": "Checklist", "items": [["id": "a", "text": "Item"]]],
+            ]
+        )
+        state.surfaceStore.apply(card)
+        island.refresh()
+        #expect(island.phase == .reply)
+        var changes = 0
+        let observation = island.objectWillChange.sink { _ in changes += 1 }
+        withExtendedLifetime(observation) {
+            state.surfaceStore.toggleChecklistItem(surfaceID: "list", componentID: "root", itemID: "a")
+            #expect(changes > 0)
+            let afterCheck = changes
+            state.surfaceStore.apply(UISurface(
+                surfaceID: "list", op: "patch_data", placement: "island", lifecycle: "ephemeral",
+                epoch: 2, fallbackText: "Checklist", data: ["message": "Updated"]
+            ))
+            #expect(changes > afterCheck)
+            #expect(state.surfaceStore.ephemeralSurface?.checklistChecked["root"]?["a"] == true)
+        }
+        island.send(.edit)
+        state.draft = "Unsent draft"
+        state.surfaceStore.apply(Self.ephemeralCardWire())
+        island.refresh()
+        #expect(island.phase == .typing && state.draft == "Unsent draft")
+    }
+
+    @MainActor
+    @Test func delayedControlsAreNotReboundToAnotherSurfaceWithTheSameID() throws {
+        var now = 0.0
+        let store = SurfaceStore(monotonicNow: { now }, playChime: {})
+        let card = Self.ephemeralCardWire()
+        store.apply(card)
+        let first = try #require(store.ephemeralSurface)
+        #expect(store.isCurrent(first))
+        store.apply(UISurface(
+            surfaceID: first.id, op: "patch_data", placement: "island", lifecycle: "ephemeral",
+            epoch: 5, fallbackText: "Updated", data: ["msg": "Updated"]
+        ))
+        #expect(!store.isCurrent(first))
+        store.apply(card)
+        let second = try #require(store.ephemeralSurface)
+        #expect(!store.isCurrent(first) && store.isCurrent(second))
+        store.dismiss(surfaceID: second.id)
+        #expect(!store.isCurrent(second))
+        store.apply(Self.countdownWire())
+        let timer = try #require(store.pinnedSurfaces.first)
+        now = 0.2
+        store.tickNow()
+        #expect(store.isCurrent(timer))
+    }
+
+    @MainActor
+    @Test func localDismissOnlyAppliesToTheRenderedInstance() throws {
+        struct Fixture: Decodable {
+            struct Case: Decodable {
+                let id: String
+                let pinned: Bool
+                let epoch: Int?
+                let replace: Bool
+                let next_epoch: Int?
+                let tick: Bool
+                let expect_present: Bool
+            }
+
+            let schema: Int
+            let cases: [Case]
+        }
+
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let path = root.appendingPathComponent("protocol/client-contract/surface_dismiss_cases.json")
+        let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: path))
+        #expect(fixture.schema == 1 && !fixture.cases.isEmpty)
+        for c in fixture.cases {
+            var now = 1.0
+            let store = SurfaceStore(monotonicNow: { now }, playChime: {})
+            var actions = 0
+            store.onAction = { _ in actions += 1 }
+            var card = Self.countdownWire(id: "timer")
+            card.epoch = c.epoch
+            if !c.pinned {
+                card.lifecycle = "ephemeral"
+                card.placement = "island"
+            }
+            store.apply(card)
+            let first = try #require(c.pinned ? store.pinnedSurfaces.first : store.ephemeralSurface)
+            let dismiss = SurfaceLocalOp(target: "surface", op: .dismiss)
+            if c.tick {
+                now += 0.2
+                store.tickNow()
+            }
+            if c.replace {
+                card.epoch = c.next_epoch
+                store.apply(card)
+            }
+            let latest = try #require(c.pinned ? store.pinnedSurfaces.first : store.ephemeralSurface)
+            // The same condition as SurfaceRenderer's local button callback.
+            if store.isCurrent(first) {
+                store.performLocalOp(dismiss, surfaceID: first.id)
+            }
+            #expect(store.isCurrent(latest) == c.expect_present, "Unexpected dismissal in \(c.id)")
+            if c.expect_present {
+                store.performLocalOp(dismiss, surfaceID: latest.id)
+                #expect(!store.isCurrent(latest))
+            }
+            #expect(actions == 0)
+        }
     }
 }
