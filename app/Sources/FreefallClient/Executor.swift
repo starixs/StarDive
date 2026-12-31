@@ -1879,6 +1879,8 @@ public final class Executor {
         }
     }
 
+    private var hasCustomPerformOpen = false
+
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
     /// bring it forward (drive); background opens without taking focus.
     /// Returns an error string or nil. Replaceable in tests.
@@ -1916,6 +1918,310 @@ public final class Executor {
         }
         if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
         return failed ? "open_failed" : nil
+    } {
+        didSet { hasCustomPerformOpen = true }
+    }
+
+    /// Canonical path string for an app bundle URL, resolving symlinks (such as
+    /// `/Applications/Safari.app` -> Cryptex) and normalizing away any trailing
+    /// slash difference between directory and non-directory `URL` values.
+    static func canonicalAppPath(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    static func canonicalAppPath(_ path: String) -> String {
+        canonicalAppPath(URL(fileURLWithPath: path))
+    }
+
+    /// Test hook overriding post-open Drive window restoration.
+    var restoreOpenedApp: ((pid_t) -> Void)?
+
+    struct RestorableWindow {
+        let minimized: Bool
+        let standard: Bool
+        let frame: CGRect?
+        let unminimize: () -> Bool
+        let raise: () -> Void
+    }
+
+    static func classifyRestorableWindow(
+        role: String,
+        subrole: String,
+        minimized: Bool,
+        frame: CGRect?
+    ) -> (minimized: Bool, standard: Bool, frame: CGRect?)? {
+        guard role == kAXWindowRole else { return nil }
+        let validFrame = frame.flatMap { isValidBounds($0) ? $0 : nil }
+        return (minimized: minimized, standard: subrole == kAXStandardWindowSubrole, frame: validFrame)
+    }
+
+    static func sharedAreaForRestore(
+        sharedDisplay: DisplayGeometry?,
+        requireSharedDisplay: Bool,
+        allDisplays: [DisplayGeometry],
+        isSharedDisplayActive: Bool
+    ) -> (allowed: Bool, sharedArea: CGRect?) {
+        if let display = sharedDisplay {
+            guard isSharedDisplayActive else { return (false, nil) }
+            if !allDisplays.isEmpty && !allDisplays.contains(display) {
+                return (false, nil)
+            }
+            if allDisplays.count == 1 && allDisplays.contains(display) {
+                return (true, nil)
+            }
+            return (true, CGRect(x: display.x, y: display.y, width: display.widthPt, height: display.heightPt))
+        }
+        return (!requireSharedDisplay, nil)
+    }
+
+    /// Brings an already-running Drive-opened app visibly onto the shared display:
+    /// unhides hidden apps (`⌘H`), unminimizes a minimized Dock window when no
+    /// on-screen window exists on the shared display, raises the chosen window,
+    /// and reinforces foreground activation. Preserves multi-display isolation
+    /// when `sharedArea` is non-nil (never unhides, unminimizes, or activates
+    /// windows that live exclusively on an unshared display).
+    static func restoreRunningAppWindow(
+        isHidden: Bool,
+        isActive: Bool,
+        onScreenWindows: [CGRect],
+        sharedArea: CGRect?,
+        canProceed: () -> Bool = { true },
+        axWindows: () -> [RestorableWindow],
+        unhide: () -> Void,
+        activate: () -> Void
+    ) {
+        guard canProceed() else { return }
+
+        func inScope(_ rect: CGRect?) -> Bool {
+            guard let area = sharedArea else { return true }
+            guard let rect, isValidBounds(rect) else { return false }
+            return area.contains(CGPoint(x: rect.midX, y: rect.midY))
+        }
+
+        let hasVisibleOnShared = onScreenWindows.contains { isValidBounds($0) && inScope($0) }
+
+        // Fast path: app is not hidden, already has an on-screen window on the
+        // shared display, and is already frontmost. Zero AX IPC needed.
+        if !isHidden && hasVisibleOnShared && isActive {
+            return
+        }
+
+        // Already has an on-screen window on the shared display, just inactive:
+        // reinforce activation and raise a non-minimized window without popping
+        // open unrelated minimized windows.
+        if !isHidden && hasVisibleOnShared {
+            let eligible = axWindows().filter { !$0.minimized && inScope($0.frame) }
+            guard canProceed() else { return }
+            if let target = eligible.first(where: \.standard) ?? eligible.first {
+                target.raise()
+                guard canProceed() else { return }
+            }
+            activate()
+            return
+        }
+
+        // Single-display hidden app: unhide before inspecting windows so apps
+        // that omit AXWindows while hidden can still be raised/unminimized.
+        if isHidden && sharedArea == nil {
+            guard canProceed() else { return }
+            unhide()
+            guard canProceed() else { return }
+        }
+
+        let eligible = axWindows().filter { inScope($0.frame) }
+        guard canProceed() else { return }
+
+        // Multi-display fail-closed guard: when no window is on-screen on the
+        // shared display and no AX window is proven to lie on `sharedArea`,
+        // do not unhide, unminimize, or activate an unshared/unknown window.
+        if sharedArea != nil && !hasVisibleOnShared && eligible.isEmpty {
+            return
+        }
+
+        // Prefer a non-minimized eligible window (e.g., freshly unhidden or on
+        // another Space) over unminimizing a separate Dock-minimized window.
+        let nonMinimized = eligible.filter { !$0.minimized }
+        if let target = nonMinimized.first(where: \.standard) ?? nonMinimized.first {
+            if isHidden && sharedArea != nil {
+                guard canProceed() else { return }
+                unhide()
+                guard canProceed() else { return }
+            }
+            target.raise()
+            guard canProceed() else { return }
+            activate()
+            return
+        }
+
+        // Otherwise unminimize the first eligible minimized window (preferring
+        // standard windows), falling through if AX rejects the first candidate.
+        // On multi-display hidden apps, unminimize before calling `unhide()` so
+        // a rejected unminimize never reveals or focuses an unshared window.
+        let minimizedOrdered = eligible.filter { $0.minimized && $0.standard }
+            + eligible.filter { $0.minimized && !$0.standard }
+        for win in minimizedOrdered {
+            guard canProceed() else { return }
+            if win.unminimize() {
+                guard canProceed() else { return }
+                if isHidden && sharedArea != nil {
+                    unhide()
+                    guard canProceed() else { return }
+                }
+                win.raise()
+                guard canProceed() else { return }
+                activate()
+                return
+            }
+        }
+
+        // Cold launch / empty AX / unminimize rejected: only reinforce activation
+        // when single-display or already visible on `sharedArea` — never focus an
+        // unshared-display window when multi-display unminimize failed.
+        if (sharedArea == nil || hasVisibleOnShared) && (isHidden || !isActive) {
+            guard canProceed() else { return }
+            if isHidden && sharedArea != nil {
+                unhide()
+                guard canProceed() else { return }
+            }
+            activate()
+        }
+    }
+
+    private func defaultRestoreOpenedApp(_ pid: pid_t, expectedPath: String) {
+        guard pid > 0, pid != ownPID else { return }
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
+        guard let bundleURL = app.bundleURL,
+              Self.canonicalAppPath(bundleURL) == Self.canonicalAppPath(expectedPath) else { return }
+        guard let identity = processIdentity(pid), targetAlive(identity) else { return }
+
+        let (initialDisplay, initialRequired) = stateLock.withLock { (_sharedDisplay, _requireSharedDisplay) }
+        let displays = activeDisplays()
+        let active = initialDisplay.map {
+            (poster is CGEventPoster || !displays.isEmpty) ? displays.contains($0) : true
+        } ?? false
+        let policy = Self.sharedAreaForRestore(
+            sharedDisplay: initialDisplay,
+            requireSharedDisplay: initialRequired,
+            allDisplays: displays,
+            isSharedDisplayActive: active
+        )
+        guard policy.allowed else { return }
+
+        let canProceed: () -> Bool = { [self] in
+            guard !cancelled, activePreDispatchCheck?() == nil,
+                  !app.isTerminated, targetAlive(identity) else { return false }
+            let (curDisplay, curRequired) = stateLock.withLock { (_sharedDisplay, _requireSharedDisplay) }
+            if curDisplay != initialDisplay || curRequired != initialRequired { return false }
+            if let curDisplay {
+                return isSharedDisplayActive(curDisplay)
+            }
+            return !curRequired
+        }
+        guard canProceed() else { return }
+
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ 250_000_000
+        let remainingTimeout: () -> Float = {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { return 0 }
+            return Float(min(0.1, Double(deadline - now) / 1_000_000_000))
+        }
+
+        let readAXWindows: () -> [RestorableWindow] = {
+            guard canProceed(), AXPermission.trusted else { return [] }
+            let t0 = remainingTimeout()
+            guard t0 > 0 else { return [] }
+            let axApp = AXNode.application(pid: pid)
+            AXUIElementSetMessagingTimeout(axApp.element, t0)
+            var rawWindows = Array(axApp.windows.prefix(16))
+            if rawWindows.isEmpty {
+                for attrName in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+                    guard canProceed() else { return [] }
+                    let wt = remainingTimeout()
+                    guard wt > 0 else { break }
+                    AXUIElementSetMessagingTimeout(axApp.element, wt)
+                    if let extra = axApp.node(attrName),
+                       !rawWindows.contains(where: { CFEqual($0.element, extra.element) }) {
+                        rawWindows.append(extra)
+                    }
+                }
+            }
+            var out: [RestorableWindow] = []
+            out.reserveCapacity(rawWindows.count)
+            for win in rawWindows {
+                guard canProceed() else { return [] }
+                guard win.pid == pid else { continue }
+                let wt = remainingTimeout()
+                guard wt > 0 else { break }
+                AXUIElementSetMessagingTimeout(win.element, wt)
+                let attrs = win.attributes(
+                    [kAXRoleAttribute, kAXSubroleAttribute, kAXMinimizedAttribute, kAXPositionAttribute, kAXSizeAttribute],
+                    beforeRead: {
+                        guard canProceed() else { return false }
+                        let stepTimeout = remainingTimeout()
+                        guard stepTimeout > 0 else { return false }
+                        AXUIElementSetMessagingTimeout(win.element, stepTimeout)
+                        return true
+                    }
+                )
+                guard let classified = Self.classifyRestorableWindow(
+                    role: attrs.string(kAXRoleAttribute) ?? "",
+                    subrole: attrs.string(kAXSubroleAttribute) ?? "",
+                    minimized: (attrs.values[kAXMinimizedAttribute] as? Bool) == true,
+                    frame: attrs.frame
+                ) else { continue }
+                out.append(RestorableWindow(
+                    minimized: classified.minimized,
+                    standard: classified.standard,
+                    frame: classified.frame,
+                    unminimize: {
+                        guard canProceed() else { return false }
+                        let ut = remainingTimeout()
+                        guard ut > 0 else { return false }
+                        AXUIElementSetMessagingTimeout(win.element, ut)
+                        return win.set(kAXMinimizedAttribute, kCFBooleanFalse)
+                    },
+                    raise: {
+                        guard canProceed() else { return }
+                        let rt1 = remainingTimeout()
+                        guard rt1 > 0 else { return }
+                        AXUIElementSetMessagingTimeout(win.element, rt1)
+                        _ = win.set(kAXMainAttribute, kCFBooleanTrue)
+                        guard canProceed() else { return }
+                        let rt2 = remainingTimeout()
+                        guard rt2 > 0 else { return }
+                        AXUIElementSetMessagingTimeout(win.element, rt2)
+                        _ = win.perform(kAXRaiseAction)
+                    }
+                ))
+            }
+            return out
+        }
+
+        Self.restoreRunningAppWindow(
+            isHidden: app.isHidden,
+            isActive: app.isActive,
+            onScreenWindows: windowBoundsForPID(pid),
+            sharedArea: policy.sharedArea,
+            canProceed: canProceed,
+            axWindows: readAXWindows,
+            unhide: {
+                guard canProceed() else { return }
+                _ = app.unhide()
+            },
+            activate: {
+                guard canProceed() else { return }
+                if AXPermission.trusted {
+                    let at = remainingTimeout()
+                    if at > 0 {
+                        let axApp = AXNode.application(pid: pid)
+                        AXUIElementSetMessagingTimeout(axApp.element, at)
+                        _ = axApp.set(kAXFrontmostAttribute, kCFBooleanTrue)
+                    }
+                }
+                guard canProceed() else { return }
+                _ = app.activate()
+            }
+        )
     }
 
     /// Only an active task can remember its last successful app open.
@@ -2002,8 +2308,19 @@ public final class Executor {
         var observed = ["open": kind]
         if mode == .drive, case .app(let path) = target {
             if bindLive { observed["opened_bundle"] = Bundle(path: path)?.bundleIdentifier }
-            if let pid = runningPID(path), let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
-                observed["opened_app"] = app.localizedName
+            if let pid = runningPID(path) {
+                if pid > 0, pid != ownPID, !cancelled, activePreDispatchCheck?() == nil {
+                    if let customRestore = restoreOpenedApp {
+                        customRestore(pid)
+                    } else if !hasCustomPerformOpen, poster is CGEventPoster {
+                        defaultRestoreOpenedApp(pid, expectedPath: path)
+                    }
+                }
+                let expectedPath = Self.canonicalAppPath(path)
+                if pid > 0, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+                   let bundleURL = app.bundleURL, Self.canonicalAppPath(bundleURL) == expectedPath {
+                    observed["opened_app"] = app.localizedName
+                }
             }
         }
         return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
@@ -2035,8 +2352,11 @@ public final class Executor {
 
     /// The running process for an app bundle path. Replaceable in tests.
     public var runningPID: (String) -> pid_t? = { path in
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }?.processIdentifier
+        let targetPath = Executor.canonicalAppPath(path)
+        let matches = NSWorkspace.shared.runningApplications.filter {
+            !$0.isTerminated && $0.processIdentifier > 0 && $0.bundleURL.map(Executor.canonicalAppPath) == targetPath
+        }
+        return (matches.first { $0.activationPolicy == .regular } ?? matches.first)?.processIdentifier
     }
 
     var processIdentity: (pid_t) -> ProcessIdentity? = ProcessIdentity.of
