@@ -15,6 +15,7 @@ from freefall.live import qianwen
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.stardive.adapters import qwen_realtime as wire
 from freefall.stardive.adapters.base import TurnTelemetry
+from freefall.stardive.vision import ScaledFrame
 from test_qwen_live_control import Client
 
 
@@ -123,7 +124,7 @@ def test_stream_turn_extracts_error_code_without_leaking_vendor_message():
         adapter = wire.QwenRealtimeAdapter("sk-top-secret-12345")
         adapter._ws = FakeWS()
         ctx = SimpleNamespace(format_prompt_state=lambda: "", latest_recalled_frame=lambda: None)
-        frame = SimpleNamespace(b64=lambda: "YWJj")
+        frame = ScaledFrame(b"abc", 1, 1, 1, 1, 0.0, 1, 1, "cruise")
         chunks = [c async for c in adapter.stream_turn(context=ctx, frame=frame, user_text="hi")]
         assert chunks == []
         assert adapter.last_telemetry.error == "InvalidApiKey"

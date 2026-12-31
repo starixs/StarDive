@@ -2289,12 +2289,8 @@ class QwenDirectLiveAgent:
         else:
             self._maybe_upgrade_to_managed_disk()
 
-    def _has_crop_context(self) -> bool:
-        return (
-            isinstance(self.adapter, QwenRealtimeAdapter)
-            and self.adapter._ws is not None
-            and bool(self.adapter._ws_turn_items)
-        )
+    def _crop_anchor(self) -> object | None:
+        return self.adapter.crop_anchor if isinstance(self.adapter, QwenRealtimeAdapter) else None
 
     def _cancel_idle_timer(self) -> None:
         timer, self._idle_timer = self._idle_timer, None
@@ -5593,11 +5589,15 @@ class QwenDirectLiveAgent:
                     step_roi_request: _InspectROIRequest | None = None
                     step_requested_region = None
                     native_roi_frame = None
+                    crop_anchor = None
                     if next_tier == "inspect":
                         if will_reset_ws:
                             viewport_stack.clear()
-                        if next_inspect_roi is not None and not will_reset_ws and self._has_crop_context():
-                            if next_inspect_src in (
+                        if next_inspect_roi is not None and not will_reset_ws:
+                            crop_anchor = self._crop_anchor()
+                            if crop_anchor is None:
+                                viewport_stack.clear()
+                            elif next_inspect_src in (
                                 "model",
                                 "pre_click_roi",
                                 "roi_coord_echo",
@@ -5682,8 +5682,10 @@ class QwenDirectLiveAgent:
                         else next_inspect_src
                     )
                     # The socket may have retired while waiting for the snapshot.
-                    if next_tier == "inspect" and step_roi_request is not None and not self._has_crop_context():
+                    if step_roi_request is not None and self._crop_anchor() is not crop_anchor:
                         step_roi_request = None
+                        step_requested_region = None
+                        viewport_stack.clear()
                         native_roi_frame = None
                     if next_tier == "inspect":
                         if step_roi_request is not None:
@@ -5853,6 +5855,43 @@ class QwenDirectLiveAgent:
                             turn_err = reason
                             await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                         break
+                    if (
+                        scaled.crop_box is not None or scaled.crop_region is not None
+                    ) and self._crop_anchor() is not crop_anchor:
+                        # The socket retired during encoding. Keep the same full frame
+                        # and recheck it after scaling, without asking for another capture.
+                        native_roi_frame = step_roi_request = step_requested_region = None
+                        viewport_stack.clear()
+                        scaled = await self._run_vision(
+                            scale_frame,
+                            raw_frame.jpeg,
+                            cursor_norm=marker,
+                            frame_ts=raw_frame.t,
+                            seq=raw_frame.seq,
+                            tier=next_tier,
+                            budget_tokens=INSPECT_REALTIME_TOKEN_BUDGET,
+                            max_bytes=max_bytes,
+                        )
+                        if reason := self._turn_block_reason(turn_authority):
+                            if reason != "cancelled":
+                                outcome = "error"
+                                turn_err = reason
+                                await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                            break
+                        if (
+                            raw_frame.meta.get("discarded")
+                            or (
+                                has_displays
+                                and raw_frame.meta.get("meta_received")
+                                and raw_frame.meta.get("display") not in displays
+                            )
+                            or self.s.frame_hold(raw_frame) is not None
+                        ):
+                            if _can_notify_frame_held():
+                                outcome = "error"
+                                turn_err = "frame_held"
+                                await self._reject_blocked(turn_err, clear_ink=index > 0, text_input=text_input)
+                            break
                     step_crop_box = scaled.crop_box
                     step_crop_region = scaled.crop_region
                     step_crop_active = step_crop_region is not None or step_crop_box is not None

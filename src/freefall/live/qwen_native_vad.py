@@ -1252,6 +1252,7 @@ class QwenNativeVadDuplex:
                                     c.cancel_event.set()
                                     break
                                 if pushed_init:
+                                    prep["has_full_frame"] = True
                                     c.raw_frame = initial
                                     c.scaled_frame = initial_scaled
                                     c.last_frame_seq = initial.seq
@@ -1304,6 +1305,7 @@ class QwenNativeVadDuplex:
                                 c.cancel_event.set()
                                 break
                             if pushed_cand:
+                                prep["has_full_frame"] = True
                                 c.raw_frame = cand
                                 c.scaled_frame = scaled
                                 c.last_frame_seq = cand.seq

@@ -617,7 +617,175 @@ def test_checkpoint_click_inspect_keeps_full_screen_even_after_reconnect(case, m
             assert frames[1].seq == 2
         assert frames[1].crop_box is None
         assert frames[1].tier == "cruise"
-        assert "上一轮整屏画面仍在会话上下文中" not in texts[1]
+        assert "局部高清聚焦视图" not in texts[1]
+
+
+@pytest.mark.parametrize(
+    "keep, high, prior, can_crop", [(2, None, 0, False), (3, None, 0, True), (2, 10, 6, True), (2, 10, 7, False)]
+)
+def test_explicit_inspect_needs_a_full_screen_after_upcoming_eviction(monkeypatch, keep, high, prior, can_crop):
+    from test_qwen_live_control import Client
+    from test_stardive_ws_window import _step
+
+    async def run():
+        client = Client("frozen")
+        s = client.session
+        adapter = _RecordingRealtimeAdapter(monkeypatch, ["done ok"] * prior + ["inspect 500 500"] * 3 + ["done ok"])
+        adapter.max_hot_ws_turns = keep
+        adapter.prune_high_water = high
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:")
+        await agent.start()
+        try:
+            # At the production high-water mark, the next upload drops all but the two crops.
+            for seq in range(1, prior + 1):
+                turn, reply = await _step(adapter, agent.context, seq, text="查看进度")
+                agent.context.finish_turn(turn, reply, "ok")
+            client.frame(prior + 1)
+            await agent._run_utterance(None, "请检查列表里的细节", text_input=True)
+            assert len(adapter.frames) == prior + 4
+            assert [frame.crop_box is not None for frame in adapter.frames[prior:-1]] == [False, True, True]
+            assert adapter.frames[-1].tier == "inspect"
+            assert (adapter.frames[-1].crop_box is not None) is can_crop
+            assert ("局部高清聚焦视图" in adapter.texts[-1]) is can_crop
+            assert not client.commands
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("uploaded", [False, True])
+def test_native_anchor_requires_a_successful_image_upload(monkeypatch, uploaded):
+    from test_qwen_native_vad import _NativeVadPeer, _native_live, _until
+
+    async def run():
+        peer = _NativeVadPeer(
+            vad_replies=[{"reply": "inspect 500 500\n"}], manual_replies=["done ok\n"], vad_trigger_audio_bytes=3200
+        )
+        async with _native_live(monkeypatch, [peer]) as (agent, client, mic, _dial):
+            frames = []
+            stream = agent.adapter.stream_turn
+
+            async def record(**kwargs):
+                frames.append(kwargs.get("frame"))
+                async for delta in stream(**kwargs):
+                    yield delta
+
+            monkeypatch.setattr(agent.adapter, "stream_turn", record)
+            if not uploaded:
+                monkeypatch.setattr(agent.adapter, "push_native_vad_image", AsyncMock(return_value=False))
+            await mic.feed(12)
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            assert len(frames) == 1 and frames[0] is not None
+            assert (frames[0].crop_box is not None) is uploaded
+            assert not client.commands
+
+    asyncio.run(run())
+
+
+def test_inspect_socket_retired_before_scaling_returns_uses_same_full_frame(monkeypatch):
+    from test_qwen_live_control import Client
+
+    async def run():
+        client = Client("frozen")
+        s = client.session
+        adapter = _RecordingRealtimeAdapter(monkeypatch, ["inspect 500 500", "done ok"], reconnect=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:")
+        await agent.start()
+        try:
+            client.frame(1)
+            run_vision = agent._run_vision
+            retired = []
+
+            async def retire_during_scale(fn, *args, **kwargs):
+                result = await run_vision(fn, *args, **kwargs)
+                if kwargs.get("crop_focus_norm") is not None:
+                    retired.append(result.seq)
+                    await adapter.disconnect_idle()
+                return result
+
+            monkeypatch.setattr(agent, "_run_vision", retire_during_scale)
+            await agent._run_utterance(None, "请检查列表里的细节", text_input=True)
+            assert retired == [1] and adapter.frames[-1].seq == 1
+            assert adapter.frames[-1].crop_box is None
+            assert "局部高清聚焦视图" not in adapter.texts[-1]
+            assert not client.commands
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("retired", [False, True])
+@pytest.mark.parametrize("native", [False, True])
+def test_cropped_upload_rechecks_context_after_transport_open(monkeypatch, retired, native):
+    from dataclasses import replace
+
+    from test_stardive_ws_window import _frame, _Peer, _step, _Turn
+
+    from freefall.stardive.lazy_transport import LazyTransport
+
+    async def run():
+        ctx = ContextManager("sys")
+        old, fresh = _Peer([_Turn(reply="done ok")]), _Peer([_Turn(reply="done ok")])
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[old, fresh]))
+        adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=1)
+        transport = LazyTransport(adapter, ctx)
+        try:
+            turn, reply = await _step(adapter, ctx, 1, text="查看按钮")
+            ctx.finish_turn(turn, reply, "ok")
+            crop = replace(_frame(2), src_width=128, src_height=128, crop_box=(0, 0, 64, 64))
+            if native:
+                crop = replace(crop, crop_box=None, crop_region=(0.0, 0.0, 500.0, 500.0))
+            if retired:
+                # The idle connection can expire between scaling and the queued commit.
+                await adapter.disconnect_idle()
+                with pytest.raises(ConnectionError, match="crop"):
+                    await transport.commit(1, 1, frame=crop, user_text="继续")
+                assert not any(e["type"] in ("input_image_buffer.append", "response.create") for e in fresh.sent)
+            else:
+                await transport.commit(1, 1, frame=crop, user_text="继续")
+                images = [e["image"] for e in old.sent if e["type"] == "input_image_buffer.append"]
+                assert len(images) == 2 and images[-1] == crop.b64()
+                with pytest.raises(ConnectionError, match="crop"):
+                    # The next upload evicts the only full frame. A crop cannot anchor itself.
+                    await transport.commit(1, 2, frame=crop, user_text="继续")
+                assert sum(e["type"] == "input_image_buffer.append" for e in old.sent) == 2
+        finally:
+            await transport.close()
+            ctx.store.close()
+
+    asyncio.run(run())
+
+
+def test_cropped_upload_rechecks_after_deferred_prompt_reconnect(monkeypatch):
+    from dataclasses import replace
+
+    from test_stardive_ws_window import _frame, _Peer, _step, _Turn
+
+    async def run():
+        ctx = ContextManager("sys")
+        old, fresh = _Peer([_Turn(reply="done ok")]), _Peer([_Turn(reply="done ok")])
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(side_effect=[old, fresh]))
+        adapter = QwenRealtimeAdapter("offline", max_hot_ws_turns=2)
+        try:
+            turn, reply = await _step(adapter, ctx, 1, text="查看列表")
+            ctx.finish_turn(turn, reply, "ok")
+            crop = replace(_frame(2), src_width=128, src_height=128, crop_box=(0, 0, 64, 64))
+            assert await adapter.push_live_audio(bytes(640))
+            await adapter.update_system_prompt("revised")
+            await adapter.clear_live_audio()
+            monkeypatch.setattr(old, "recv", AsyncMock(side_effect=ConnectionResetError()))
+            with pytest.raises(ConnectionError, match="crop"):
+                async for _ in adapter.stream_turn(context=ctx, frame=crop, user_text="继续"):
+                    pytest.fail("no reply without a full-frame reference")
+            assert adapter._ws is fresh
+            assert not any(e["type"] in ("input_image_buffer.append", "response.create") for e in fresh.sent)
+        finally:
+            await adapter.close()
+            ctx.store.close()
+
+    asyncio.run(run())
 
 
 def test_oscillation_keeps_full_screen_for_another_route(monkeypatch):
@@ -2805,6 +2973,8 @@ def test_l1_stays_across_consecutive_clicks_and_low_res_cruise_done_triggers_hir
         s.capabilities.update({"frame.inspect", "frame.inspect.region"})
         s.displays = {1: {"id": 1, "width_pt": 1470, "height_pt": 956, "scale": 2, "origin": [0, 0]}}
         adapter = _RecordingRealtimeAdapter(monkeypatch, replies)
+        # Match the production 4/16 window. Strict 4 would evict the only full frame on step 6.
+        adapter.prune_high_water = 16
         agent = QwenDirectLiveAgent(
             s,
             "qwen-direct:qwen3.8-omni-flash-realtime",
@@ -3222,7 +3392,12 @@ def test_p1_3_p1_4_p1_5_p2_3_and_nit1_review_regressions():
 
         async def stream_turn(self, context, frame, user_text="", **kwargs):  # type: ignore[override]
             self.texts.append(user_text)
-            self._ws_turn_items.append(_WsTurn(item_ids=[f"item_{len(self._ws_turn_items)}"]))
+            self._ws_turn_items.append(
+                _WsTurn(
+                    item_ids=[f"item_{len(self._ws_turn_items)}"],
+                    has_full_frame=frame is not None and frame.crop_box is None and frame.crop_region is None,
+                )
+            )
             reply = self._replies.pop(0) if self._replies else "done ok\n"
             for ln in reply.splitlines(keepends=True):
                 yield ln

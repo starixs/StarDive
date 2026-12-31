@@ -13,6 +13,7 @@ from freefall import raixis_auth as auth
 from freefall.config import RAIXIS_SEED, Config
 from freefall.server.session import LiveStartError
 from freefall.stardive.adapters import qwen_realtime as wire
+from freefall.stardive.vision import ScaledFrame
 from test_qwen_live_control import Client
 
 MODEL = "qwen3.8-omni-flash-realtime"
@@ -83,8 +84,9 @@ def test_hosted_matches_direct_and_reauthorizes(gateway, monkeypatch, tmp_path, 
 
     async def turn(agent, socket):
         socket.events.append("response.done")
+        frame = ScaledFrame(b"abc", 1, 1, 1, 1, 0.0, 1, 1, "cruise")
         async for _ in agent.adapter.stream_turn(
-            context=agent.context, frame=SimpleNamespace(b64=lambda: "YWJj"), user_text="test", audio_pcm=bytes(640)
+            context=agent.context, frame=frame, user_text="test", audio_pcm=bytes(640)
         ):
             pytest.fail("unexpected output")
 
