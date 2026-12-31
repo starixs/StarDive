@@ -155,6 +155,94 @@ fn push_bounded<V>(vec: &mut Vec<V>, item: V) {
     vec.push(item);
 }
 
+fn url_scheme_prefix(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    let b = text.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let colon = 1 + b[1..]
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-'))
+        .count();
+    if b.get(colon) != Some(&b':') {
+        return None;
+    }
+    // Single-letter Windows drive paths (`C:\...` / `C:/...`) are folders/paths, not URL schemes.
+    if colon == 1 && b.get(2).is_some_and(|&c| c == b'\\' || c == b'/') {
+        return None;
+    }
+    Some(text[..colon].to_ascii_lowercase())
+}
+
+fn is_folder_open_query(raw: &str) -> bool {
+    let text = raw.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let low = text.to_lowercase();
+    if matches!(
+        low.as_str(),
+        "home"
+            | "home folder"
+            | "主目录"
+            | "用户目录"
+            | "desktop"
+            | "桌面"
+            | "documents"
+            | "文档"
+            | "downloads"
+            | "下载"
+            | "pictures"
+            | "图片"
+            | "music"
+            | "音乐"
+            | "movies"
+            | "videos"
+            | "视频"
+            | "public"
+            | "公共"
+    ) {
+        return true;
+    }
+    let b = text.as_bytes();
+    text == "~"
+        || text.starts_with("~/")
+        || text.starts_with("~\\")
+        || text.starts_with('/')
+        || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+}
+
+fn open_receipt_kind(raw: &str) -> &'static str {
+    if let Some(scheme) = url_scheme_prefix(raw) {
+        return match scheme.as_str() {
+            "mailto" => "draft",
+            "http" | "https" => "url",
+            _ => "app",
+        };
+    }
+    if is_folder_open_query(raw) {
+        return "folder";
+    }
+    "app"
+}
+
+fn open_diag_query_kind(raw: &str) -> &'static str {
+    if url_scheme_prefix(raw).is_some() {
+        return "url";
+    }
+    if is_folder_open_query(raw) {
+        return "folder";
+    }
+    if matches!(
+        raw.trim().to_lowercase().as_str(),
+        "浏览器" | "browser" | "默认浏览器" | "系统默认浏览器" | "default browser"
+    ) {
+        return "default_browser";
+    }
+    "app"
+}
+
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
 const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
@@ -491,6 +579,10 @@ pub struct Client<T: Transport> {
     /// Session-clock timestamp when uninterrupted `CAPTURE_FRAME_HELD` began (0 ms pixel suppression,
     /// 2.0 s wire report debounce matching macOS `Capture.swift:holdReportAfter`).
     frames_held_pending_since: Option<f64>,
+    /// Active task ID tracked from `task.updated` (1:1 with macOS `ClientSession.activeTaskID`)
+    /// so backend task-scoped state (e.g. last opened browser for follow-up URLs) resets strictly
+    /// at task boundaries rather than on recoverable mid-task `let_go()` calls.
+    active_task_id: Option<String>,
     /// Set on single physical Esc keydown so the host can fail-close any active confirmation card.
     escape_pressed: bool,
     /// Session-clock timestamp of the most recent `halt()` boundary.
@@ -570,6 +662,7 @@ impl<T: Transport> Client<T> {
             last_inspect_was_roi: false,
             frames_held: None,
             frames_held_pending_since: None,
+            active_task_id: None,
             escape_pressed: false,
             last_halt_at: None,
             brain_discard_audio: false,
@@ -956,7 +1049,15 @@ impl<T: Transport> Client<T> {
         self.wake = None;
         self.finished.clear();
         self.clear_pending_inspect();
+        self.sync_active_task(None);
         self.sync_agent_busy(false);
+    }
+
+    fn sync_active_task(&mut self, next: Option<String>) {
+        if self.active_task_id != next {
+            self.active_task_id = next;
+            self.b.input.set_task_id(self.active_task_id.as_deref());
+        }
     }
 
     fn clear_pending_inspect(&mut self) {
@@ -1279,6 +1380,7 @@ impl<T: Transport> Client<T> {
             self.seed_live = false;
             self.hosted_qwen_text = false;
             self.clear_pending_inspect();
+            self.sync_active_task(None);
         }
         let payload = brain::LiveStop {
             keep_task: keep_task.then_some(true),
@@ -1327,6 +1429,7 @@ impl<T: Transport> Client<T> {
         }
         self.interrupted = true;
         self.clear_transient_observations();
+        self.sync_active_task(None);
         self.halt(NackScope::UserInput)
     }
 
@@ -2021,14 +2124,26 @@ impl<T: Transport> Client<T> {
                     self.wake = None;
                     self.clear_pending_inspect();
                     self.release_input();
+                    self.sync_active_task(None);
                     self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
                         overlay.clear();
                     }
                 }
             }
+            BrainEvent::TaskUpdated(t) => {
+                let tid = match &t.task_id {
+                    serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                };
+                if t.state == "active" {
+                    self.sync_active_task(tid);
+                } else if tid.is_some() && self.active_task_id == tid {
+                    self.sync_active_task(None);
+                }
+            }
             BrainEvent::LiveTranscript(_)
-            | BrainEvent::TaskUpdated(_)
             | BrainEvent::SafetyStarted(_)
             | BrainEvent::SafetyFinished(_)
             | BrainEvent::ClockReport(_)
@@ -3171,15 +3286,43 @@ impl<T: Transport> Client<T> {
 
     fn show_pointer(&self, _x: f64, _y: f64) {}
 
-    /// `open "name"`: native app launch in owner-authorized Windows Drive mode.
+    /// `open "name"`: native app / URL / folder launch in owner-authorized Windows Drive mode (`CAP-OPEN-01`).
     fn open(&mut self, name: &str) -> Result<Value, String> {
         if self.cfg.mode == Mode::Drive
             && self.cfg.platform.as_deref() == Some("windows")
             && self.cfg.owner_token.is_some()
             && self.b.input.held().is_empty()
         {
-            self.b.input.open_app(name)?;
-            return Ok(json!({"via":"workspace","open":"app","opened_app":name}));
+            if let Err(err) = self.b.input.open_app(name) {
+                let code = err.split(':').next().unwrap_or(&err).trim();
+                if matches!(
+                    code,
+                    "open_not_found"
+                        | "ambiguous_app"
+                        | "open_scheme_refused"
+                        | "open_invalid_url"
+                        | "open_unavailable"
+                ) {
+                    push_bounded(
+                        &mut self.log,
+                        format!("open_diag code={code} query_kind={}", open_diag_query_kind(name)),
+                    );
+                }
+                return Err(err);
+            }
+            let reported_via = self.b.input.take_posted_via();
+            let kind = match reported_via {
+                Some("workspace:app") => "app",
+                Some("workspace:url") => "url",
+                Some("workspace:draft") => "draft",
+                Some("workspace:folder") => "folder",
+                _ => open_receipt_kind(name),
+            };
+            return if kind == "app" {
+                Ok(json!({"via": "workspace", "open": "app", "opened_app": name}))
+            } else {
+                Ok(json!({"via": "workspace", "open": kind}))
+            };
         }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }

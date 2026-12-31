@@ -1277,3 +1277,207 @@ def test_readme_canonical_naming_default_drive_mode_and_no_snowflake_freeze():
     # Stale snowflake freeze copy retired in favor of Pause listening / 暂停聆听.
     assert "冻结监听" not in zh
     assert "snowflake" not in en.lower()
+
+
+def test_windows_retires_pointer_vfx_while_preserving_screen_under_pointer_and_annotations(tmp_path: Path):
+    """Windows retires its animated action-execution pointer VFX while keeping target='pointer' and #drawingOn annotations.
+
+    macOS does not render animated action-execution glass-cursor/wake/ripple VFX (its `showBuddy`
+    toggle only gates static `LandingPointer` previews on non-direct safety checks and `point`
+    annotations). Windows has no `LandingPointer` preview and already gates screen annotations
+    via `#drawingOn`, so Windows removes `#pointer` because it only gated that retired execution VFX.
+    """
+    index_html = _read(UI_DIR / "index.html")
+    app_js = _read(UI_DIR / "app.js")
+    i18n_js = _read(UI_DIR / "i18n.js")
+    session_host_rs = _read(TAURI_SRC / "session_host.rs")
+
+    # 1) Settings HTML and i18n remove the Windows-only execution-VFX pointer setting
+    #    while keeping single-screen "Screen under pointer" and Screen Annotations intact.
+    assert 'id="pointer"' not in index_html
+    assert "桌面指示器" not in index_html
+    assert "操作时显示落点光标" not in index_html
+    assert 'id="drawingOn"' in index_html
+
+    assert '"桌面指示器"' not in i18n_js
+    assert '"操作时显示落点光标"' not in i18n_js
+    assert '"开始共享时鼠标所在屏幕": "Screen under pointer"' in i18n_js
+    assert '"在所选屏幕内后台操作，鼠标留给你。"' in i18n_js
+
+    # 2) app.js defaults pointer to false, drops #pointer binding, strips pointer/pointer_visual,
+    #    and preserves target="pointer".
+    assert "pointer:true" not in app_js
+    assert "pointer:false" in app_js
+    assert '$("pointer")' not in app_js
+    assert '"read","pointer"' not in app_js
+    assert '"pointer","tolerance"' not in app_js
+    assert 'target:"pointer"' in app_js
+    assert "delete p.pointer_visual;" in app_js
+    assert '"pointer_visual" in legacyPrefs' in app_js
+
+    # 3) Rust session_host enforces pointer_visual = false even for legacy req["pointer"] = true /
+    #    "pointer_visual": true payloads, drops dead SessionKey.pointer_visual plumbing, and keeps
+    #    target="pointer" screen selection and drawingOn annotations intact.
+    assert 'req["pointer"]' not in session_host_rs
+    assert "fn pointer_visual_for_request(_req: &Value) -> bool {\n    false\n}" in session_host_rs
+    session_key_block = session_host_rs.split("struct SessionKey {", 1)[1].split("fn seed_direct_for(", 1)[0]
+    assert "pointer_visual" not in session_key_block
+    ensure_block = session_host_rs.split("fn ensure_connected_session_coded<'a>(", 1)[1].split(
+        "fn verify_disclosure(", 1
+    )[0]
+    assert "let pointer_visual = pointer_visual_for_request(req);" in ensure_block
+    assert "cfg.pointer_visual = pointer_visual;" in ensure_block
+    assert 'let target = req["target"].as_str().unwrap_or("pointer");' in session_host_rs
+    assert 'let drawing_on = req["drawingOn"].as_bool().unwrap_or(true);' in ensure_block
+    assert "struct CountingOverlay" in session_host_rs
+    assert "begin_pointer.load(Ordering::Relaxed), 0" in session_host_rs
+    assert "finish_pointer.load(Ordering::Relaxed), 0" in session_host_rs
+    assert "draw.load(Ordering::Relaxed), 1" in session_host_rs
+
+    # 4) Execute real JS behavioral assertions against app.js (JSC + Node compatible)
+    #    covering both Official (`prefs`) and OSS (`prefs-oss`) builds plus `pointer_visual`.
+    js_probe = f"""
+const src = {json.dumps(app_js)};
+const assertEq = (a, b, msg) => {{
+  if (JSON.stringify(a) !== JSON.stringify(b)) {{
+    throw new Error((msg || "assertEq") + ": " + JSON.stringify(a) + " !== " + JSON.stringify(b));
+  }}
+}};
+
+function bootApp(isOfficial) {{
+  const storageMap = new Map();
+  const listeners = new Map();
+  const els = {{}};
+  const mkEl = (id) => ({{
+    id, hidden: false, disabled: false, value: "", textContent: "", innerHTML: "", title: "",
+    dataset: {{}}, style: {{ setProperty(){{}} }},
+    classList: {{ toggle(){{}}, add(){{}}, remove(){{}}, contains(){{ return false; }} }},
+    setAttribute(){{}}, addEventListener(){{}}, focus(){{}}, blur(){{}},
+    setCustomValidity(){{}}, reportValidity(){{}},
+    closest(){{ return els.pill || (els.pill = mkEl("pill")); }},
+    querySelector(){{ return els[id + "_child"] || (els[id + "_child"] = mkEl(id + "_child")); }},
+    querySelectorAll(){{ return []; }},
+    replaceChildren(){{}},
+    getClientRects(){{ return []; }},
+    firstElementChild: {{ textContent: "", append(){{}} }},
+    lastElementChild: {{ textContent: "" }},
+  }});
+  for (const id of ["caption","prompt","editor","destination","keyboard","mic","more","stop","voiceSignal","surfaceSlot","pill"]) {{
+    els[id] = mkEl(id);
+  }}
+  const localStorage = {{
+    getItem: (k) => storageMap.has(k) ? storageMap.get(k) : null,
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k),
+  }};
+  const addEventListener = (name, fn) => {{
+    if (!listeners.has(name)) listeners.set(name, []);
+    listeners.get(name).push(fn);
+  }};
+  const __TAURI__ = {{
+    core: {{
+      invoke: (name) => {{
+        if (name === "official_build") return Promise.resolve(isOfficial);
+        return Promise.resolve();
+      }},
+    }},
+    event: {{
+      listen: () => Promise.resolve(() => {{}}),
+    }},
+  }};
+  const document = {{
+    hidden: false,
+    body: mkEl("body"),
+    getElementById: (id) => (id === "settings" ? null : (els[id] || (els[id] = mkEl(id)))),
+    querySelector: () => null,
+    createElement: (tag) => mkEl(tag),
+  }};
+  const window = {{
+    __TAURI__, localStorage, addEventListener, document,
+    speechSynthesis: {{ getVoices: () => [], cancel(){{}} }},
+    performance: {{ now: () => 0 }},
+    navigator: {{ mediaDevices: {{}} }},
+    requestAnimationFrame: () => 0,
+    setTimeout: () => 1,
+    clearTimeout: () => {{}},
+    setInterval: () => 1,
+    clearInterval: () => {{}},
+    createIslandView: () => ({{
+      render(){{}}, status(){{}}, wake(){{}}, hideMenu(){{}}, volume(){{}}, markDone(){{}}, completed(){{}}, expand(){{}}, dismiss(){{}},
+    }}),
+  }};
+  for (const [k, v] of Object.entries(window)) {{
+    Object.defineProperty(globalThis, k, {{ value: v, configurable: true, writable: true }});
+  }}
+  Object.defineProperty(globalThis, "window", {{ value: window, configurable: true, writable: true }});
+  const api = new Function(src + "\\nreturn {{ defaults, prefs, sessionOptions, prefKey }};")();
+  return {{ api, localStorage }};
+}}
+
+const drain = (n = 8) => new Promise((r) => {{
+  let i = 0;
+  const step = () => (++i < n ? Promise.resolve().then(step) : r());
+  step();
+}});
+
+Promise.resolve().then(async () => {{
+  for (const [label, isOfficial, expectedKey, provider] of [
+    ["official", true, "prefs", "raixis"],
+    ["oss", false, "prefs-oss", "ollama"],
+  ]) {{
+    const {{ api, localStorage }} = bootApp(isOfficial);
+    await drain(8);
+    assertEq(api.prefKey(), expectedKey, label + " prefKey");
+    assertEq(api.defaults.pointer, false, label + " defaults.pointer must be false");
+    assertEq(api.defaults.target, "pointer", label + " defaults.target must stay pointer");
+    assertEq(api.defaults.drawingOn, true, label + " defaults.drawingOn must stay true");
+
+    const legacyRaw = JSON.stringify({{
+      mode: "drive",
+      provider,
+      scope: "screen",
+      target: "pointer",
+      pointer: true,
+      pointer_visual: true,
+      drawingOn: true,
+    }});
+    localStorage.setItem(expectedKey, legacyRaw);
+    const migrated = api.prefs();
+    assertEq(migrated.pointer, false, label + " prefs() must force legacy pointer:true to false");
+    assertEq("pointer_visual" in migrated, false, label + " prefs() must strip legacy pointer_visual");
+    assertEq(migrated.target, "pointer", label + " prefs() must preserve target='pointer'");
+    assertEq(migrated.drawingOn, true, label + " prefs() must preserve drawingOn");
+
+    for (const op of ["task", "live", "voice"]) {{
+      const fromRaw = api.sessionOptions({{
+        mode: "drive",
+        provider,
+        scope: "screen",
+        target: "pointer",
+        pointer: true,
+        pointer_visual: true,
+        drawingOn: true,
+      }}, op);
+      assertEq("pointer" in fromRaw, false, label + " sessionOptions(" + op + ") must omit legacy pointer");
+      assertEq("pointer_visual" in fromRaw, false, label + " sessionOptions(" + op + ") must omit legacy pointer_visual");
+      assertEq(fromRaw.target, "pointer", label + " sessionOptions(" + op + ") must preserve target='pointer'");
+      assertEq(fromRaw.drawingOn, true, label + " sessionOptions(" + op + ") must preserve drawingOn");
+
+      const fromPrefs = api.sessionOptions(migrated, op);
+      assertEq("pointer" in fromPrefs, false, label + " sessionOptions(prefs, " + op + ") must omit pointer");
+      assertEq("pointer_visual" in fromPrefs, false, label + " sessionOptions(prefs, " + op + ") must omit pointer_visual");
+      assertEq(fromPrefs.target, "pointer", label + " sessionOptions(prefs, " + op + ") must preserve target='pointer'");
+    }}
+  }}
+
+  if (typeof print === "function") print("JS_OK");
+  else console.log("JS_OK");
+}}).catch((err) => {{
+  const detail = (err && (err.message || String(err))) + "\\n" + (err && err.stack || "");
+  if (typeof print === "function") print("JS_FAIL: " + detail);
+  else console.error("JS_FAIL:", detail);
+  if (typeof process !== "undefined") process.exit(1);
+  throw err;
+}});
+"""
+    _run_js_probe(tmp_path, "retire_pointer_vfx_probe.js", js_probe)

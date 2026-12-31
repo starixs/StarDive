@@ -474,16 +474,34 @@ pub fn drive_checked(
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    drive_checked_with_scan(events, screen, layout, &|_| 0, held, send, sleep, pause, check)
+}
+
+/// Like [`drive_checked`], populating hardware scan codes (`KEYBDINPUT.wScan`)
+/// via `scan_for_vk` for every non-Unicode key event (`CAP-PRIM-04`), including
+/// `Typed::Key(VK_RETURN | VK_TAB)` and every release path.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_checked_with_scan(
+    events: &[PlannedEvent],
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    scan_for_vk: &dyn Fn(u16) -> u16,
+    held: &mut Held,
+    send: &mut dyn FnMut(&[Record]) -> usize,
+    sleep: &mut dyn FnMut(u64),
+    pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let (paced, gaps) = pace_typing(events);
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
         .iter()
-        .map(|e| records_with(std::slice::from_ref(e), screen, layout))
+        .map(|e| records_with_scan(std::slice::from_ref(e), screen, layout, scan_for_vk))
         .collect::<Result<_, _>>()?;
     let mut i = 0;
     while i < events.len() {
         if let Err(err) = check() {
-            let release = release_records(held, screen, layout);
+            let release = release_records_with_scan(held, screen, layout, scan_for_vk);
             held.clear();
             if !release.is_empty() {
                 send(&release);
@@ -494,7 +512,7 @@ pub fn drive_checked(
             if !gaps[i] {
                 sleep(ms);
             } else if let Err(e) = pause(ms, held) {
-                let release = release_records(held, screen, layout);
+                let release = release_records_with_scan(held, screen, layout, scan_for_vk);
                 held.clear();
                 if !release.is_empty() {
                     send(&release);
@@ -527,7 +545,7 @@ pub fn drive_checked(
         }
         if sent < batch.len() {
             let mut release = dangling;
-            release.extend(release_records(held, screen, layout));
+            release.extend(release_records_with_scan(held, screen, layout, scan_for_vk));
             held.clear();
             if !release.is_empty() {
                 send(&release);
@@ -575,19 +593,44 @@ impl<L: Copy> HeldLayout<L> {
 
 /// Records that let go of everything in `held`.
 pub fn release_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
-    records_each(&held.release_events(), screen, layout)
+    release_records_with_scan(held, screen, layout, &|_| 0)
+}
+
+/// Records that let go of everything in `held`, preserving hardware scan codes (`CAP-PRIM-04`).
+pub fn release_records_with_scan(
+    held: &Held,
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    scan_for_vk: &dyn Fn(u16) -> u16,
+) -> Vec<Record> {
+    records_each_with_scan(&held.release_events(), screen, layout, scan_for_vk)
 }
 
 /// Records a stop lets go with: a held button moves back to where it went
 /// down first (`Held::let_go_events`).
 pub fn let_go_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
-    records_each(&held.let_go_events(), screen, layout)
+    let_go_records_with_scan(held, screen, layout, &|_| 0)
 }
 
-fn records_each(events: &[PlannedEvent], screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
+/// Records a stop lets go with, preserving hardware scan codes (`CAP-PRIM-04`).
+pub fn let_go_records_with_scan(
+    held: &Held,
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    scan_for_vk: &dyn Fn(u16) -> u16,
+) -> Vec<Record> {
+    records_each_with_scan(&held.let_go_events(), screen, layout, scan_for_vk)
+}
+
+fn records_each_with_scan(
+    events: &[PlannedEvent],
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    scan_for_vk: &dyn Fn(u16) -> u16,
+) -> Vec<Record> {
     events
         .iter()
-        .filter_map(|e| records_with(std::slice::from_ref(e), screen, layout).ok())
+        .filter_map(|e| records_with_scan(std::slice::from_ref(e), screen, layout, scan_for_vk).ok())
         .flatten()
         .collect()
 }
@@ -667,6 +710,18 @@ pub fn records_with(
     screen: VirtualScreen,
     layout: &dyn Fn(char) -> Option<i16>,
 ) -> Result<Vec<Record>, String> {
+    records_with_scan(events, screen, layout, &|_| 0)
+}
+
+/// [`records_with`] plus hardware scan-code translation (`CAP-PRIM-04`):
+/// every non-Unicode key event (`KeyDown`, `KeyUp`, and `Typed::Key(VK_RETURN | VK_TAB)`)
+/// carries `scan: scan_for_vk(vk)`, while `KEYEVENTF_UNICODE` preserves `vk: 0` and UTF-16 `scan`.
+pub fn records_with_scan(
+    events: &[PlannedEvent],
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    scan_for_vk: &dyn Fn(u16) -> u16,
+) -> Result<Vec<Record>, String> {
     let mut out = Vec::new();
     for e in events {
         match e {
@@ -721,7 +776,8 @@ pub fn records_with(
                 if matches!(e, PlannedEvent::KeyUp { .. }) {
                     flags |= KEYEVENTF_KEYUP;
                 }
-                out.push(Record::Key { vk, scan: 0, flags });
+                let scan = scan_for_vk(vk);
+                out.push(Record::Key { vk, scan, flags });
             }
             PlannedEvent::Unicode { text } => {
                 // UTF-16 units straight to the window: the clipboard and the
@@ -729,7 +785,7 @@ pub fn records_with(
                 // Line breaks and tabs go as Return and Tab keys (keys::typed).
                 for piece in typed(text) {
                     let (vk, scan, flags) = match piece {
-                        Typed::Key(vk) => (vk, 0, 0),
+                        Typed::Key(vk) => (vk, scan_for_vk(vk), 0),
                         Typed::Unit(unit) => (0, unit, KEYEVENTF_UNICODE),
                     };
                     out.push(Record::Key { vk, scan, flags });
@@ -744,6 +800,92 @@ pub fn records_with(
         }
     }
     Ok(out)
+}
+
+/// Secret/PII-free summary of dispatched Drive keyboard records (`CAP-PRIM-04`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyboardDispatchStats {
+    pub vk_count: usize,
+    pub nonzero_scan_count: usize,
+    pub extended_count: usize,
+    pub unicode_count: usize,
+}
+
+impl KeyboardDispatchStats {
+    pub fn record(&mut self, records: &[Record]) {
+        for r in records {
+            if let Record::Key { vk, scan, flags } = *r {
+                if flags & KEYEVENTF_UNICODE != 0 {
+                    self.unicode_count += 1;
+                } else if vk != 0 {
+                    self.vk_count += 1;
+                    if scan != 0 {
+                        self.nonzero_scan_count += 1;
+                    }
+                    if flags & KEYEVENTF_EXTENDEDKEY != 0 {
+                        self.extended_count += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Summarize a slice of keyboard records without retaining any key names or characters.
+pub fn summarize_keyboard_records(records: &[Record]) -> KeyboardDispatchStats {
+    let mut stats = KeyboardDispatchStats::default();
+    stats.record(records);
+    stats
+}
+
+fn sanitize_diag_class(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(48)
+        .collect();
+    if cleaned.is_empty() { "unknown".into() } else { cleaned }
+}
+
+/// Static IBM PC Set-1 hardware scan-code fallback for standard modifier,
+/// control, and navigation virtual keys (`CAP-PRIM-04`), used when Win32
+/// `MapVirtualKeyExW` / `MapVirtualKeyW` returns `0` under an unusual layout.
+pub fn set1_fallback_scan(vk: u16) -> u16 {
+    match vk {
+        0xA0 => 0x2A, // VK_LSHIFT
+        0xA1 => 0x36, // VK_RSHIFT
+        0xA2 => 0x1D, // VK_LCONTROL
+        0xA3 => 0x1D, // VK_RCONTROL
+        0xA4 => 0x38, // VK_LMENU
+        0xA5 => 0x38, // VK_RMENU
+        0x5B => 0x5B, // VK_LWIN
+        0x5C => 0x5C, // VK_RWIN
+        0x0D => 0x1C, // VK_RETURN
+        0x09 => 0x0F, // VK_TAB
+        0x1B => 0x01, // VK_ESCAPE
+        0x08 => 0x0E, // VK_BACK
+        0x20 => 0x39, // VK_SPACE
+        0x26 => 0x48, // VK_UP
+        0x28 => 0x50, // VK_DOWN
+        0x25 => 0x4B, // VK_LEFT
+        0x27 => 0x4D, // VK_RIGHT
+        0x24 => 0x47, // VK_HOME
+        0x23 => 0x4F, // VK_END
+        0x21 => 0x49, // VK_PRIOR (PageUp)
+        0x22 => 0x51, // VK_NEXT (PageDown)
+        0x2D => 0x52, // VK_INSERT
+        0x2E => 0x53, // VK_DELETE
+        _ => 0,
+    }
+}
+
+/// Format a secret/PII-free Drive keyboard dispatch diagnostic line (`CAP-PRIM-04`).
+pub fn format_keyboard_diag(stats: KeyboardDispatchStats, fg_class: &str) -> String {
+    let fg = sanitize_diag_class(fg_class);
+    format!(
+        "INFO stardive drive_keys vk_count={} nonzero_scan_count={} extended_count={} unicode_count={} fg_class={fg}",
+        stats.vk_count, stats.nonzero_scan_count, stats.extended_count, stats.unicode_count
+    )
 }
 
 #[cfg(test)]
@@ -1671,5 +1813,200 @@ mod tests {
             watch.check(&held).is_err_and(|e| e.starts_with("off_target_window")),
             "own-UI or unshared-monitor focus must still abort typing immediately"
         );
+    }
+
+    #[test]
+    fn records_with_scan_populates_nonzero_hardware_scancodes_and_preserves_unicode() {
+        let scan_for_vk = |vk: u16| -> u16 {
+            match vk {
+                0x41 => 0x1E,      // A
+                0x25 => 0x4B,      // Left arrow (extended)
+                VK_RETURN => 0x1C, // Enter
+                VK_TAB => 0x0F,    // Tab
+                0xA2 => 0x1D,      // LCtrl
+                _ => 0x39,
+            }
+        };
+        let events = [
+            PlannedEvent::KeyDown { key: "control".into() },
+            PlannedEvent::KeyDown { key: "a".into() },
+            PlannedEvent::KeyUp { key: "a".into() },
+            PlannedEvent::KeyUp { key: "control".into() },
+            PlannedEvent::KeyDown { key: "left".into() },
+            PlannedEvent::KeyUp { key: "left".into() },
+            PlannedEvent::Unicode { text: "x\r\n\t".into() },
+        ];
+        let got = records_with_scan(&events, [0, 0, 1920, 1080], &|_| None, &scan_for_vk).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                Record::Key {
+                    vk: 0xA2,
+                    scan: 0x1D,
+                    flags: 0
+                },
+                Record::Key {
+                    vk: 0x41,
+                    scan: 0x1E,
+                    flags: 0
+                },
+                Record::Key {
+                    vk: 0x41,
+                    scan: 0x1E,
+                    flags: KEYEVENTF_KEYUP
+                },
+                Record::Key {
+                    vk: 0xA2,
+                    scan: 0x1D,
+                    flags: KEYEVENTF_KEYUP
+                },
+                Record::Key {
+                    vk: 0x25,
+                    scan: 0x4B,
+                    flags: KEYEVENTF_EXTENDEDKEY
+                },
+                Record::Key {
+                    vk: 0x25,
+                    scan: 0x4B,
+                    flags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+                },
+                Record::Key {
+                    vk: 0,
+                    scan: b'x' as u16,
+                    flags: KEYEVENTF_UNICODE
+                },
+                Record::Key {
+                    vk: 0,
+                    scan: b'x' as u16,
+                    flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                },
+                Record::Key {
+                    vk: VK_RETURN,
+                    scan: 0x1C,
+                    flags: 0
+                },
+                Record::Key {
+                    vk: VK_RETURN,
+                    scan: 0x1C,
+                    flags: KEYEVENTF_KEYUP
+                },
+                Record::Key {
+                    vk: VK_TAB,
+                    scan: 0x0F,
+                    flags: 0
+                },
+                Record::Key {
+                    vk: VK_TAB,
+                    scan: 0x0F,
+                    flags: KEYEVENTF_KEYUP
+                },
+            ]
+        );
+        // Every non-Unicode key record carries a non-zero hardware scan code; Unicode preserves vk=0.
+        for r in &got {
+            if let Record::Key { vk, scan, flags } = *r {
+                if flags & KEYEVENTF_UNICODE != 0 {
+                    assert_eq!(vk, 0);
+                    assert_eq!(scan, b'x' as u16);
+                } else {
+                    assert_ne!(vk, 0);
+                    assert_ne!(scan, 0);
+                }
+            }
+        }
+        let stats = summarize_keyboard_records(&got);
+        assert_eq!(stats.vk_count, 10);
+        assert_eq!(stats.nonzero_scan_count, 10);
+        assert_eq!(stats.extended_count, 2);
+        assert_eq!(stats.unicode_count, 2);
+        let diag = format_keyboard_diag(stats, "Chrome_WidgetWin_1\nsecret");
+        assert!(diag.contains("vk_count=10"));
+        assert!(diag.contains("nonzero_scan_count=10"));
+        assert!(diag.contains("extended_count=2"));
+        assert!(diag.contains("fg_class=Chrome_WidgetWin_1secret"));
+        assert!(!diag.contains('\n'));
+    }
+
+    #[test]
+    fn release_and_drive_checked_with_scan_preserve_nonzero_scancodes() {
+        let scan_for_vk = |vk: u16| if vk == 0xA2 { 0x1D } else { 0x1E };
+        let mut held = Held::default();
+        let mut sent_batches: Vec<Vec<Record>> = Vec::new();
+        let events = [
+            PlannedEvent::KeyDown { key: "control".into() },
+            PlannedEvent::KeyDown { key: "a".into() },
+        ];
+        // Partial send: only 1 of 2 records accepted -> must release control with non-zero scan 0x1D.
+        let err = drive_checked_with_scan(
+            &events,
+            [0, 0, 1920, 1080],
+            &|_| None,
+            &scan_for_vk,
+            &mut held,
+            &mut |batch| {
+                sent_batches.push(batch.to_vec());
+                if sent_batches.len() == 1 { 1 } else { batch.len() }
+            },
+            &mut |_| {},
+            &mut |_, _| Ok(()),
+            &|| Ok(()),
+        );
+        assert!(err.is_err());
+        assert_eq!(sent_batches.len(), 2);
+        assert_eq!(
+            sent_batches[1],
+            vec![Record::Key {
+                vk: 0xA2,
+                scan: 0x1D,
+                flags: KEYEVENTF_KEYUP,
+            }]
+        );
+
+        held.apply(&PlannedEvent::KeyDown { key: "control".into() });
+        let rel = release_records_with_scan(&held, [0, 0, 1920, 1080], &|_| None, &scan_for_vk);
+        assert_eq!(
+            rel,
+            vec![Record::Key {
+                vk: 0xA2,
+                scan: 0x1D,
+                flags: KEYEVENTF_KEYUP,
+            }]
+        );
+        let lg = let_go_records_with_scan(&held, [0, 0, 1920, 1080], &|_| None, &scan_for_vk);
+        assert_eq!(lg, rel);
+    }
+
+    #[test]
+    fn set1_fallback_scan_covers_standard_modifiers_controls_and_navigation() {
+        let cases = [
+            (0xA0, 0x2A),
+            (0xA1, 0x36),
+            (0xA2, 0x1D),
+            (0xA3, 0x1D),
+            (0xA4, 0x38),
+            (0xA5, 0x38),
+            (0x5B, 0x5B),
+            (0x5C, 0x5C),
+            (0x0D, 0x1C),
+            (0x09, 0x0F),
+            (0x1B, 0x01),
+            (0x08, 0x0E),
+            (0x20, 0x39),
+            (0x26, 0x48),
+            (0x28, 0x50),
+            (0x25, 0x4B),
+            (0x27, 0x4D),
+            (0x24, 0x47),
+            (0x23, 0x4F),
+            (0x21, 0x49),
+            (0x22, 0x51),
+            (0x2D, 0x52),
+            (0x2E, 0x53),
+        ];
+        for (vk, expected) in cases {
+            assert_eq!(set1_fallback_scan(vk), expected, "vk={vk:#x}");
+        }
+        assert_eq!(set1_fallback_scan(0x41), 0);
+        assert_eq!(set1_fallback_scan(0x00), 0);
     }
 }

@@ -6,7 +6,9 @@
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::FrameCaptureTime;
-use freefall_client_core::tile_diff::TilePixelRect;
+pub use freefall_client_core::tile_diff::{
+    CRUISE_TOKEN_BUDGET, TILE_SIZE, TilePixelRect, aligned_cruise_size, aligned_frame_size,
+};
 
 /// Packed 8-bit BGRA, `width * 4` bytes per row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,13 +59,16 @@ pub fn adaptive_max_edge(width: u32, height: u32, dpi: u32) -> u32 {
     target.max(1)
 }
 
+fn parse_max_edge_override(env_override: Option<&str>) -> Option<u32> {
+    env_override
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|edge| (320..=4096).contains(edge))
+}
+
 /// Optional explicit cap from `STARDIVE_MAX_EDGE` (clamped to 320..=4096),
 /// falling back to [`adaptive_max_edge`].
 pub fn resolve_max_edge(width: u32, height: u32, dpi: u32, env_override: Option<&str>) -> u32 {
-    if let Some(raw) = env_override
-        && let Ok(edge) = raw.trim().parse::<u32>()
-        && (320..=4096).contains(&edge)
-    {
+    if let Some(edge) = parse_max_edge_override(env_override) {
         return edge;
     }
     adaptive_max_edge(width, height, dpi)
@@ -84,15 +89,123 @@ pub fn resolve_inspect_max_edge(
     cruise.max(requested_max_edge.clamp(1280, 4096))
 }
 
+/// Proportional output size capped at `max_edge` on the longer edge (floor on
+/// the short edge, matching [`fit`]). Never upscales.
+pub fn fitted_size(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let edge = max_edge.max(1);
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    if height <= width.max(edge) {
+        if width <= edge {
+            (width, height)
+        } else {
+            let h = ((height as u64 * edge as u64) / width as u64).max(1) as u32;
+            (edge, h)
+        }
+    } else {
+        let w = ((width as u64 * edge as u64) / height as u64).max(1) as u32;
+        (w, edge)
+    }
+}
+
+/// Proportional output size capped at `max_edge` with nearest-integer rounding,
+/// mirroring macOS `Mapping.frameSize` (`(dim * k).rounded()`). Never upscales.
+pub fn fitted_size_rounded(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let edge = max_edge.max(1);
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    let long = width.max(height);
+    if long <= edge {
+        return (width, height);
+    }
+    let k = f64::from(edge) / f64::from(long);
+    let w = (f64::from(width) * k).round().max(1.0) as u32;
+    let h = (f64::from(height) * k).round().max(1.0) as u32;
+    (w, h)
+}
+
+/// Resolve the output `(width, height)` of a cruise frame:
+/// - Explicit `STARDIVE_MAX_EDGE` (`320..=4096`) always wins with proportional fit.
+/// - When `stardive_aligned` is true (StarDive fast-brain Qwen mode), returns
+///   [`aligned_cruise_size`] (`32x32`-aligned `768`-token grid, e.g. `1152x640`
+///   on 16:9 4K/2K/1080p) matching macOS `Mapping.alignedFrameSize` so Brain's
+///   `passthrough_jpeg` skips JPEG decode, Lanczos resize, and re-encode.
+/// - Otherwise preserves legacy proportional [`adaptive_max_edge`] sizing.
+pub fn resolve_cruise_target_size(
+    width: u32,
+    height: u32,
+    dpi: u32,
+    stardive_aligned: bool,
+    env_override: Option<&str>,
+) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    if let Some(edge) = parse_max_edge_override(env_override) {
+        return fitted_size(width, height, edge);
+    }
+    if stardive_aligned {
+        return aligned_cruise_size(width, height);
+    }
+    fitted_size(width, height, adaptive_max_edge(width, height, dpi))
+}
+
+/// Resolve the output `(width, height)` of an on-demand full-screen `frame.inspect`
+/// capture:
+/// - In StarDive aligned mode (without `STARDIVE_MAX_EDGE` override), mirrors
+///   macOS `Mapping.frameSize(..., maxEdge: clamped)` with nearest-integer
+///   rounding so Brain's `same_tiled_surface` matches every display resolution
+///   with zero rounding drift.
+/// - Otherwise preserves [`resolve_inspect_max_edge`] + proportional [`fitted_size`].
+pub fn resolve_inspect_target_size(
+    width: u32,
+    height: u32,
+    dpi: u32,
+    stardive_aligned: bool,
+    env_override: Option<&str>,
+    requested_max_edge: u32,
+) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    if stardive_aligned && parse_max_edge_override(env_override).is_none() {
+        return fitted_size_rounded(width, height, requested_max_edge.clamp(1280, 4096));
+    }
+    let edge = resolve_inspect_max_edge(width, height, dpi, env_override, requested_max_edge);
+    fitted_size(width, height, edge)
+}
+
 /// Scale down until neither edge is over `max_edge` (box filter, aspect kept).
 pub fn fit(src: Bgra, max_edge: u32) -> Bgra {
-    let edge = max_edge.max(1);
-    if src.height <= src.width.max(edge) || src.width == 0 {
-        return downscale(src, edge);
+    let (w, h) = fitted_size(src.width, src.height, max_edge);
+    fit_exact(src, w, h)
+}
+
+/// Resize `src` to exact `(target_w, target_h)` pixels:
+/// - Returns `src` unchanged when dimensions already match.
+/// - Uses the exact `2x2` fast path when halving both axes.
+/// - Uses precomputed-bounds box averaging when downscaling both axes.
+/// - Uses center-aligned bilinear interpolation when either axis upscales
+///   (e.g. tiny virtual surfaces lifted by [`aligned_cruise_size`]).
+pub fn fit_exact(src: Bgra, target_w: u32, target_h: u32) -> Bgra {
+    if src.width == 0 || src.height == 0 {
+        return src;
     }
-    // Fix the height directly. A narrow crop may already be one pixel wide.
-    let width = ((src.width as u64 * edge as u64) / src.height as u64).max(1) as u32;
-    resize(src, width, edge)
+    let w = target_w.max(1);
+    let h = target_h.max(1);
+    if src.width == w && src.height == h {
+        return src;
+    }
+    if src.width as u64 == 2 * w as u64 && src.height as u64 == 2 * h as u64 {
+        return half_size(&src, w, h);
+    }
+    if w <= src.width && h <= src.height {
+        resize(src, w, h)
+    } else {
+        resize_bilinear(&src, w, h)
+    }
 }
 
 /// Whether a captured frame's content size has pixels to read. Windows
@@ -266,6 +379,7 @@ impl Bgra {
         Ok(Bgra { width, height, data })
     }
 
+    #[cfg(test)]
     fn px(&self, x: u32, y: u32) -> &[u8] {
         let i = (y as usize * self.width as usize + x as usize) * 4;
         &self.data[i..i + 4]
@@ -786,26 +900,102 @@ fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
     if src.width as u64 == 2 * w as u64 && src.height as u64 == 2 * h as u64 {
         return half_size(&src, w, h);
     }
-    let mut data = vec![0u8; w as usize * h as usize * 4];
-    for y in 0..h {
-        let y0 = box_edge(y, src.height, h);
-        let y1 = box_edge(y + 1, src.height, h);
-        for x in 0..w {
-            let x0 = box_edge(x, src.width, w);
-            let x1 = box_edge(x + 1, src.width, w);
-            let mut acc = [0u64; 4];
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let p = src.px(sx as u32, sy as u32);
-                    for c in 0..4 {
-                        acc[c] += p[c] as u64;
+    // Precompute column byte-offset bounds once instead of dividing inside the
+    // inner pixel loop (saves ~1.5M 64-bit divisions per 4K cruise frame).
+    let x_ranges: Vec<(usize, usize, u64)> = (0..w)
+        .map(|x| {
+            let x0 = box_edge(x, src.width, w) as usize;
+            let x1 = box_edge(x + 1, src.width, w) as usize;
+            (x0 * 4, x1 * 4, (x1 - x0) as u64)
+        })
+        .collect();
+    let max_x_span = x_ranges.iter().map(|&(_, _, span)| span).max().unwrap_or(1);
+    let src_stride = src.width as usize * 4;
+    let dst_stride = w as usize * 4;
+    let mut data = vec![0u8; dst_stride * h as usize];
+
+    for (y, dst_row) in data.chunks_exact_mut(dst_stride).enumerate() {
+        let y0 = box_edge(y as u32, src.height, h) as usize;
+        let y1 = box_edge(y as u32 + 1, src.height, h) as usize;
+        let y_span = (y1 - y0) as u64;
+        let fits_u32 = y_span.saturating_mul(max_x_span) <= (u32::MAX / 255) as u64;
+        if fits_u32 {
+            for (&(xb0, xb1, x_span), dst_px) in x_ranges.iter().zip(dst_row.chunks_exact_mut(4)) {
+                let mut acc = [0u32; 4];
+                for sy in y0..y1 {
+                    let row = &src.data[sy * src_stride + xb0..sy * src_stride + xb1];
+                    for p in row.chunks_exact(4) {
+                        acc[0] += p[0] as u32;
+                        acc[1] += p[1] as u32;
+                        acc[2] += p[2] as u32;
+                        acc[3] += p[3] as u32;
                     }
                 }
+                let n = (y_span * x_span) as u32;
+                dst_px[0] = (acc[0] / n) as u8;
+                dst_px[1] = (acc[1] / n) as u8;
+                dst_px[2] = (acc[2] / n) as u8;
+                dst_px[3] = (acc[3] / n) as u8;
             }
-            let n = (y1 - y0) * (x1 - x0);
-            let i = (y as usize * w as usize + x as usize) * 4;
+        } else {
+            for (&(xb0, xb1, x_span), dst_px) in x_ranges.iter().zip(dst_row.chunks_exact_mut(4)) {
+                let mut acc = [0u64; 4];
+                for sy in y0..y1 {
+                    let row = &src.data[sy * src_stride + xb0..sy * src_stride + xb1];
+                    for p in row.chunks_exact(4) {
+                        acc[0] += p[0] as u64;
+                        acc[1] += p[1] as u64;
+                        acc[2] += p[2] as u64;
+                        acc[3] += p[3] as u64;
+                    }
+                }
+                let n = y_span * x_span;
+                dst_px[0] = (acc[0] / n) as u8;
+                dst_px[1] = (acc[1] / n) as u8;
+                dst_px[2] = (acc[2] / n) as u8;
+                dst_px[3] = (acc[3] / n) as u8;
+            }
+        }
+    }
+    Bgra {
+        width: w,
+        height: h,
+        data,
+    }
+}
+
+/// Center-aligned bilinear resize for upscaling (or mixed upscale/downscale)
+/// when [`aligned_cruise_size`] gently lifts tiny surfaces (`< 41%` target area).
+fn resize_bilinear(src: &Bgra, w: u32, h: u32) -> Bgra {
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+    let x_samples: Vec<(usize, usize, f64)> = (0..w)
+        .map(|x| {
+            let sx = (((x as f64 + 0.5) * sw as f64) / w as f64 - 0.5).clamp(0.0, max_x as f64);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(max_x);
+            (x0 * 4, x1 * 4, sx - x0 as f64)
+        })
+        .collect();
+    let src_stride = sw * 4;
+    let dst_stride = w as usize * 4;
+    let mut data = vec![0u8; dst_stride * h as usize];
+    for (y, dst_row) in data.chunks_exact_mut(dst_stride).enumerate() {
+        let sy = (((y as f64 + 0.5) * sh as f64) / h as f64 - 0.5).clamp(0.0, max_y as f64);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let wy = sy - y0 as f64;
+        let wy0 = 1.0 - wy;
+        let row0 = &src.data[y0 * src_stride..(y0 + 1) * src_stride];
+        let row1 = &src.data[y1 * src_stride..(y1 + 1) * src_stride];
+        for (&(x0, x1, wx), dst_px) in x_samples.iter().zip(dst_row.chunks_exact_mut(4)) {
+            let wx0 = 1.0 - wx;
             for c in 0..4 {
-                data[i + c] = (acc[c] / n) as u8;
+                let top = row0[x0 + c] as f64 * wx0 + row0[x1 + c] as f64 * wx;
+                let bot = row1[x0 + c] as f64 * wx0 + row1[x1 + c] as f64 * wx;
+                dst_px[c] = (top * wy0 + bot * wy).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -819,13 +1009,19 @@ fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
 /// 24-bit BGR rows (GUID_WICPixelFormat24bppBGR), each padded to 4 bytes.
 /// Returns the stride and the buffer.
 pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
-    let stride = (src.width as usize * 3).div_ceil(4) * 4;
-    let mut out = vec![0u8; stride * src.height as usize];
-    for y in 0..src.height as usize {
-        for x in 0..src.width as usize {
-            let s = (y * src.width as usize + x) * 4;
-            let d = y * stride + x * 3;
-            out[d..d + 3].copy_from_slice(&src.data[s..s + 3]);
+    let w = src.width as usize;
+    let h = src.height as usize;
+    if w == 0 || h == 0 {
+        return (0, Vec::new());
+    }
+    let stride = (w * 3).div_ceil(4) * 4;
+    let mut out = vec![0u8; stride * h];
+    let src_stride = w * 4;
+    for (src_row, dst_row) in src.data.chunks_exact(src_stride).zip(out.chunks_exact_mut(stride)) {
+        for (px, dst) in src_row.chunks_exact(4).zip(dst_row[..w * 3].chunks_exact_mut(3)) {
+            dst[0] = px[0];
+            dst[1] = px[1];
+            dst[2] = px[2];
         }
     }
     (stride as u32, out)
@@ -1285,6 +1481,22 @@ mod tests {
         assert_eq!(stride, 12);
         assert_eq!(&buf[..9], &[1, 2, 3, 1, 2, 3, 1, 2, 3]);
         assert_eq!(buf.len(), 24);
+        assert_eq!(
+            to_bgr24(&Bgra {
+                width: 0,
+                height: 0,
+                data: Vec::new()
+            }),
+            (0, Vec::new())
+        );
+        assert_eq!(
+            to_bgr24(&Bgra {
+                width: 0,
+                height: 4,
+                data: Vec::new()
+            }),
+            (0, Vec::new())
+        );
     }
 
     #[test]
@@ -1812,5 +2024,104 @@ mod tests {
         // Clipped bottom-right corner -> opaque black.
         assert_eq!(img.px(13, 11), &[0, 0, 0, 255]);
         assert_eq!(img.px(9, 11), &[200, 200, 200, 200]);
+    }
+
+    #[test]
+    fn resolve_cruise_and_inspect_target_sizes_align_stardive_while_preserving_legacy() {
+        // StarDive aligned mode: 16:9 4K/2K/1080p emit 1152x640 (720 tiles, 32x32-aligned)
+        // for zero-reencode Brain passthrough_jpeg; ultrawide and portrait align cleanly.
+        assert_eq!(resolve_cruise_target_size(3840, 2160, 144, true, None), (1152, 640));
+        assert_eq!(resolve_cruise_target_size(3840, 2160, 192, true, None), (1152, 640));
+        assert_eq!(resolve_cruise_target_size(2560, 1440, 96, true, None), (1152, 640));
+        assert_eq!(resolve_cruise_target_size(1920, 1080, 96, true, None), (1152, 640));
+        assert_eq!(resolve_cruise_target_size(3440, 1440, 96, true, None), (1312, 544));
+        assert_eq!(resolve_cruise_target_size(2160, 3840, 144, true, None), (640, 1152));
+        assert_eq!(resolve_cruise_target_size(320, 240, 96, true, None), (512, 384));
+
+        // Explicit STARDIVE_MAX_EDGE always overrides StarDive alignment.
+        assert_eq!(
+            resolve_cruise_target_size(3840, 2160, 144, true, Some("1920")),
+            (1920, 1080)
+        );
+        // Invalid env override falls back to StarDive aligned grid.
+        assert_eq!(
+            resolve_cruise_target_size(3840, 2160, 144, true, Some("99999")),
+            (1152, 640)
+        );
+
+        // Non-StarDive mode preserves legacy proportional adaptive sizing untouched.
+        assert_eq!(resolve_cruise_target_size(3840, 2160, 144, false, None), (2560, 1440));
+        assert_eq!(resolve_cruise_target_size(3840, 2160, 192, false, None), (1920, 1080));
+        assert_eq!(resolve_cruise_target_size(1920, 1080, 96, false, None), (1920, 1080));
+
+        // StarDive full-screen inspect uses macOS nearest-integer Mapping.frameSize rounding
+        // (matching Brain same_tiled_surface across all resolutions) and never upscales.
+        assert_eq!(
+            resolve_inspect_target_size(3840, 2160, 144, true, None, 2048),
+            (2048, 1152)
+        );
+        assert_eq!(
+            resolve_inspect_target_size(3440, 1440, 96, true, None, 2048),
+            (2048, 857)
+        );
+        assert_eq!(
+            resolve_inspect_target_size(2359, 1103, 96, true, None, 2048),
+            (2048, 958) // rounded (957.58 -> 958), not floored 957
+        );
+        assert_eq!(
+            resolve_inspect_target_size(1920, 1080, 96, true, None, 2048),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_inspect_target_size(3840, 2160, 144, true, None, 640),
+            (1280, 720)
+        );
+        // Legacy non-StarDive inspect preserves resolve_inspect_max_edge (2560 on 4K@150%).
+        assert_eq!(
+            resolve_inspect_target_size(3840, 2160, 144, false, None, 2048),
+            (2560, 1440)
+        );
+        // With explicit STARDIVE_MAX_EDGE override, inspect respects the override floor.
+        assert_eq!(
+            resolve_inspect_target_size(3840, 2160, 144, true, Some("2560"), 2048),
+            (2560, 1440)
+        );
+    }
+
+    #[test]
+    fn fit_exact_handles_aligned_4k_downscale_upscale_and_click_mapping() {
+        // 1) Non-proportional aligned cruise downscale (384x216 -> 115x64 scaled 10x smaller 4K ratio):
+        //    every output pixel samples the desktop pixel that Mapping::to_global reaches.
+        let mut src = Bgra::black(384, 216);
+        let region = [0.0, 0.0, 384.0, 216.0];
+        let out_empty = fit_exact(src.clone(), 115, 64);
+        assert_eq!((out_empty.width, out_empty.height), (115, 64));
+        let (gx, gy) = click(region, &out_empty, 57, 31);
+        let sx = (gx.floor() as u32).min(383);
+        let sy = (gy.floor() as u32).min(215);
+        src.data[((sy * 384 + sx) * 4) as usize] = 240;
+        let out = fit_exact(src, 115, 64);
+        assert!(out.px(57, 31)[0] > 0, "aligned cruise pixel must cover click target");
+
+        // 2) Tiny surface upscaling (320x240 -> 512x384, 31x29 -> 128x128, 1x1 -> 32x32)
+        //    must never divide by zero and must preserve solid colors cleanly.
+        for ((sw, sh), (tw, th)) in [
+            ((320, 240), (512, 384)),
+            ((31, 29), (128, 128)),
+            ((1, 1), (32, 32)),
+            ((80, 20), (64, 32)),
+        ] {
+            let s = solid(sw, sh, [17, 99, 213]);
+            let up = fit_exact(s, tw, th);
+            assert_eq!((up.width, up.height), (tw, th));
+            assert_eq!(up.px(0, 0), &[17, 99, 213, 255]);
+            assert_eq!(up.px(tw - 1, th - 1), &[17, 99, 213, 255]);
+        }
+
+        // 3) Identity size (and zero target clamped to 1x1) returns input unchanged.
+        let same = solid(64, 32, [10, 20, 30]);
+        assert_eq!(fit_exact(same.clone(), 64, 32), same);
+        let px1 = solid(1, 1, [9, 8, 7]);
+        assert_eq!(fit_exact(px1.clone(), 0, 1), px1);
     }
 }

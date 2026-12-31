@@ -1942,7 +1942,9 @@ public final class Executor {
                 }
                 target = .link(url: url, browser: browser)
             } else {
-                guard let resolved = resolveOpen(name) else { return fail("open_not_found") }
+                guard let resolved = resolveOpen(name)
+                    ?? OpenTarget.resolveDefaultBrowser(name, defaultHandler: defaultHandler)
+                else { return fail("open_not_found") }
                 target = resolved
             }
         } catch let error as OpenTarget.LinkError {
