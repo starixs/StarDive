@@ -222,17 +222,61 @@ public struct AXNode: CustomStringConvertible {
         "AXSheet", "AXDialog", "AXPopover", "AXWebArea", "AXToolbar",
     ]
 
+    /// True when `axFrame` matches the topmost on-screen WindowServer window of
+    /// the same app at `point` (within `tolerance` pt), ensuring `kAXWindowsAttribute`
+    /// fallback never pierces an open `NSMenu`, `_NSPopoverWindow`, or floating panel
+    /// composited above the main `AXWindow`.
+    static func windowFrameMatchesTopWindow(
+        _ axFrame: CGRect,
+        topWindowBounds: CGRect?,
+        tolerance: CGFloat = 4
+    ) -> Bool {
+        guard let top = topWindowBounds else { return true }
+        return abs(axFrame.minX - top.minX) <= tolerance
+            && abs(axFrame.minY - top.minY) <= tolerance
+            && abs(axFrame.width - top.width) <= tolerance
+            && abs(axFrame.height - top.height) <= tolerance
+    }
+
+    /// Filter `AXWindow` direct children for modal sheets and overlay layers:
+    /// - If any direct child is modal (`AXSheet` or `AXModal == true`), only
+    ///   covering overlay children are returned (empty when `point` lies outside
+    ///   the sheet, preventing `AXPress` from firing on the blocked parent window).
+    /// - Otherwise, if any overlay layer (`ElementContext.layer`) covers `point`,
+    ///   descent is restricted to those overlays.
+    static func filterWindowChildren<Node>(
+        _ children: [(node: Node, role: String, subrole: String, frame: CGRect?, isModal: Bool)],
+        at point: CGPoint
+    ) -> [Node] {
+        var overlays: [Node] = []
+        var hasModal = false
+        for child in children {
+            if child.role == "AXSheet" || child.isModal {
+                hasModal = true
+            }
+            if (ElementContext.layer(role: child.role, subrole: child.subrole) != nil || child.isModal),
+               child.frame?.contains(point) == true {
+                overlays.append(child.node)
+            }
+        }
+        if hasModal || !overlays.isEmpty {
+            return overlays
+        }
+        return children.map(\.node)
+    }
+
     /// Bounded leaf refinement when `AXUIElementCopyElementAtPosition` answers
     /// with a coarse container (`AXApplication`/`AXWindow`/`AXGroup`), returns nil,
     /// or returns an off-point element on an inactive app: delegates to
     /// `LocalAXGuard.refineHit` within `budgetSeconds` (max 160 nodes, max depth 10,
     /// per-node remaining IPC timeout), descends only the topmost non-minimized
-    /// `AXWindow` containing `point`, and restricts `AXWindow` traversal to
-    /// modal/overlay layer children (`ElementContext.layer`) when one covers `point`.
+    /// `AXWindow` matching WindowServer z-order at `point` (never piercing open
+    /// menus/popovers), and enforces attached modal `AXSheet` / overlay blocking.
     func refinedHit(
         at point: CGPoint,
         initial: AXNode?,
-        budgetSeconds: Double = 0.05
+        budgetSeconds: Double = 0.05,
+        topWindowBounds: (pid_t, CGPoint) -> CGRect? = Apps.topWindowBounds(for:at:)
     ) -> AXNode? {
         let budgetNanos = UInt64(max(0.005, budgetSeconds) * 1_000_000_000)
         let deadline = DispatchTime.now().uptimeNanoseconds &+ budgetNanos
@@ -268,6 +312,7 @@ public struct AXNode: CustomStringConvertible {
                     }
                     let kids = elements.map(AXNode.init)
                     if role == "AXApplication" {
+                        let topBounds = topWindowBounds(ownerPID, point)
                         for win in kids {
                             guard LocalAXGuard.prepare(win, until: deadline), win.pid == ownerPID else { return [] }
                             let wAttrs = win.attributes(
@@ -275,30 +320,27 @@ public struct AXNode: CustomStringConvertible {
                                 beforeRead: { LocalAXGuard.prepare(win, until: deadline) }
                             )
                             guard (wAttrs.values[kAXMinimizedAttribute] as? Bool) != true else { continue }
-                            if wAttrs.frame?.contains(point) == true {
-                                return [win]
+                            if let wFrame = wAttrs.frame, wFrame.contains(point) {
+                                return Self.windowFrameMatchesTopWindow(wFrame, topWindowBounds: topBounds) ? [win] : []
                             }
                         }
                         return []
                     }
                     if role == "AXWindow" {
-                        var overlays: [AXNode] = []
+                        var inspected: [(node: AXNode, role: String, subrole: String, frame: CGRect?, isModal: Bool)] = []
+                        inspected.reserveCapacity(kids.count)
                         for child in kids {
                             guard LocalAXGuard.prepare(child, until: deadline) else { return [] }
                             let cAttrs = child.attributes(
-                                [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute],
+                                [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXModalAttribute],
                                 beforeRead: { LocalAXGuard.prepare(child, until: deadline) }
                             )
                             let cRole = cAttrs.string(kAXRoleAttribute) ?? ""
                             let cSubrole = cAttrs.string(kAXSubroleAttribute) ?? ""
-                            if ElementContext.layer(role: cRole, subrole: cSubrole) != nil,
-                               cAttrs.frame?.contains(point) == true {
-                                overlays.append(child)
-                            }
+                            let cModal = (cAttrs.values[kAXModalAttribute] as? Bool) == true
+                            inspected.append((child, cRole, cSubrole, cAttrs.frame, cModal))
                         }
-                        if !overlays.isEmpty {
-                            return overlays
-                        }
+                        return Self.filterWindowChildren(inspected, at: point)
                     }
                     return kids
                 }
@@ -442,6 +484,25 @@ public enum Apps {
             else { continue }
             let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
             if r.width >= 1, r.height >= 1, r.contains(p) { return pid }
+        }
+        return nil
+    }
+
+    /// The bounds of the topmost on-screen WindowServer window owned by `pid`
+    /// covering `p` (up to `popUpMenuWindow` layer, including menus and popovers).
+    public static func topWindowBounds(for targetPID: pid_t, at p: CGPoint) -> CGRect? {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let maxLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        for w in info {
+            guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 0, layer <= maxLayer,
+                ((w[kCGWindowAlpha as String] as? Double) ?? 1.0) > 0,
+                let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid == targetPID,
+                let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+            else { continue }
+            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            if r.width >= 1, r.height >= 1, r.contains(p) { return r }
         }
         return nil
     }

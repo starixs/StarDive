@@ -273,9 +273,9 @@ import FreefallCore
         let pt = CGPoint(x: 30, y: 45)
         let btnRect = CGRect(x: 20, y: 40, width: 60, height: 24)
         var presses = 0
-        func cand(_ role: String, pid p: pid_t = pid, rect: CGRect? = btnRect, enabled: Bool = true, canPress: Bool = false) -> Executor.AXClickCandidate {
+        func cand(_ role: String, pid p: pid_t = pid, rect: CGRect? = btnRect, enabled: Bool = true, canPress: Bool = false, isWebDOM: Bool = false) -> Executor.AXClickCandidate {
             Executor.AXClickCandidate(
-                pid: p, role: role, frame: { rect }, enabled: { enabled },
+                pid: p, role: role, isWebDOM: isWebDOM, frame: { rect }, enabled: { enabled },
                 canPress: { canPress }, summary: { [:] },
                 press: { presses += 1; return .success }
             )
@@ -290,13 +290,26 @@ import FreefallCore
             #expect(hit?.press?() == .success)
         }
         #expect(presses == 2)
-        // Plain text inside a container never climbs past the container to an ancestor button.
-        let containerBlocked = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
+        // Native passive SwiftUI AXGroup wrapper inside a pressable button resolves to the button;
+        // Web DOM groups, interactive groups, off-bounds groups, and scroll/window containers never climb.
+        let nativeWrapper = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
             cand("AXStaticText"),
             cand("AXGroup"),
             cand("AXButton", canPress: true),
         ])
-        #expect(containerBlocked == nil)
+        #expect(nativeWrapper != nil && nativeWrapper?.press?() == .success)
+        let webGroupBlocked = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
+            cand("AXStaticText"),
+            cand("AXGroup", isWebDOM: true),
+            cand("AXButton", canPress: true),
+        ])
+        #expect(webGroupBlocked == nil)
+        let scrollContainerBlocked = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
+            cand("AXStaticText"),
+            cand("AXScrollArea"),
+            cand("AXButton", canPress: true),
+        ])
+        #expect(scrollContainerBlocked == nil)
         // Parent button whose bounds do not contain the click point is ignored.
         let outsideParent = Executor.resolvePixelHitChain(pid: pid, point: pt, chain: [
             cand("AXStaticText"),
@@ -513,12 +526,20 @@ import FreefallCore
         ], planned: [], cursor: p)
         #expect(offBounds == nil && presses == 1)
 
-        // Container hits never walk up to an unrelated enclosing button.
+        // Non-wrapper containers (e.g., AXScrollArea) and Web DOM AXGroups never walk up to an enclosing button.
         let viaContainer = ex.resolveAXClick([
-            candidate(role: "AXGroup"),
+            candidate(role: "AXScrollArea"),
             candidate(role: "AXButton", canPress: true, onPress: { presses += 1 }),
         ], planned: [], cursor: p)
         #expect(viaContainer == nil && presses == 1)
+        let viaWebGroup = ex.resolveAXClick([
+            Executor.AXClickCandidate(
+                pid: targetPID, role: "AXGroup", isWebDOM: true, frame: { CGRect(x: 100, y: 60, width: 80, height: 40) },
+                enabled: { true }, canPress: { false }, summary: { [:] }, press: { .success }
+            ),
+            candidate(role: "AXButton", canPress: true, onPress: { presses += 1 }),
+        ], planned: [], cursor: p)
+        #expect(viaWebGroup == nil && presses == 1)
 
         // Unsupported press falls back; uncertain press stops without replay; disabled stops.
         #expect(ex.resolveAXClick([candidate(role: "AXButton", canPress: true, result: .actionUnsupported)],

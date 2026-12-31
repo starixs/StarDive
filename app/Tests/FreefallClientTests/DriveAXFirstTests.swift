@@ -757,6 +757,51 @@ struct DriveAXFirstTests {
             cursor: pt
         )
         #expect(bgOut?.ok == true && bgOut?.via == "ax-press" && pressed == 3)
+
+        // 7. Web DOM AXGroup (AXDOMClassList != nil) and off-bounds AXGroup never climb to an outer button
+        let webGroupCand = Executor.AXClickCandidate(
+            pid: 42,
+            role: "AXGroup",
+            isSecure: false,
+            isWebDOM: true,
+            frame: { btnFrame },
+            enabled: { true },
+            canPress: { false },
+            summary: { ["role": "AXGroup"] },
+            press: { pressed += 1; return .success }
+        )
+        #expect(Executor.resolvePixelHitChain(pid: 42, point: pt, chain: [webGroupCand, cand("AXButton", canPress: true)]) == nil)
+        #expect(ex.resolveAXClick([webGroupCand, cand("AXButton", canPress: true)], planned: [], cursor: pt) == nil)
+        let offBoundsGroup = cand("AXGroup", frame: CGRect(x: 400, y: 400, width: 40, height: 20))
+        #expect(Executor.resolvePixelHitChain(pid: 42, point: pt, chain: [cand("AXStaticText"), offBoundsGroup, cand("AXButton", canPress: true)]) == nil)
+        #expect(ex.resolveAXClick([cand("AXStaticText"), offBoundsGroup, cand("AXButton", canPress: true)], planned: [], cursor: pt) == nil)
+        #expect(pressed == 3)
+    }
+
+    @Test("AXNode refinedHit helpers block piercing open menus/popovers and attached modal AXSheets")
+    func refinedHitBlocksMenusPopoversAndModalSheets() {
+        let mainWin = CGRect(x: 100, y: 100, width: 800, height: 600)
+        let popoverBounds = CGRect(x: 200, y: 150, width: 240, height: 180)
+        #expect(AXNode.windowFrameMatchesTopWindow(mainWin, topWindowBounds: mainWin))
+        #expect(AXNode.windowFrameMatchesTopWindow(mainWin, topWindowBounds: CGRect(x: 101, y: 100, width: 799, height: 600)))
+        #expect(!AXNode.windowFrameMatchesTopWindow(mainWin, topWindowBounds: popoverBounds))
+        #expect(AXNode.windowFrameMatchesTopWindow(mainWin, topWindowBounds: nil))
+
+        let sheetRect = CGRect(x: 200, y: 150, width: 300, height: 200)
+        let parentBtnRect = CGRect(x: 120, y: 500, width: 80, height: 30)
+        let children: [(node: String, role: String, subrole: String, frame: CGRect?, isModal: Bool)] = [
+            ("sheet", "AXSheet", "", sheetRect, true),
+            ("parentBtn", "AXButton", "", parentBtnRect, false),
+        ]
+        // Point inside modal sheet restricts descent to the sheet
+        #expect(AXNode.filterWindowChildren(children, at: CGPoint(x: 250, y: 200)) == ["sheet"])
+        // Point on blocked parent window OUTSIDE modal sheet returns [] so AXPress never fires behind the sheet
+        #expect(AXNode.filterWindowChildren(children, at: CGPoint(x: 140, y: 510)).isEmpty)
+        // Normal window without modal/overlay children returns all children
+        let normalChildren: [(node: String, role: String, subrole: String, frame: CGRect?, isModal: Bool)] = [
+            ("keypad", "AXGroup", "", mainWin, false),
+        ]
+        #expect(AXNode.filterWindowChildren(normalChildren, at: CGPoint(x: 140, y: 510)) == ["keypad"])
     }
 
     @Test("Expanded refineHit budget handles 64-button Scientific Calculator keypads and 8-level SwiftUI stacks under AXApplication")

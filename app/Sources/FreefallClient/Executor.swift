@@ -1558,7 +1558,15 @@ public final class Executor {
                     elementRef: node.elementRef
                 )
             }
-            guard Self.isPassivePressWrapper(role: node.role, isSecure: node.isSecure, canPress: pressable) else {
+            if node.role == "AXGroup", node.frame()?.contains(point) == false {
+                return nil
+            }
+            guard Self.isPassivePressWrapper(
+                role: node.role,
+                isSecure: node.isSecure,
+                canPress: pressable,
+                isWebDOM: node.isWebDOM
+            ) else {
                 return nil
             }
         }
@@ -1582,7 +1590,13 @@ public final class Executor {
     private static func livePixelHit(pid: pid_t, point: CGPoint) -> PixelHit? {
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.1)
+        let initialStart = DispatchTime.now().uptimeNanoseconds
         let initial = app.element(at: point)
+        let initialElapsed = DispatchTime.now().uptimeNanoseconds &- initialStart
+        if initial == nil, initialElapsed >= 80_000_000 {
+            // Avoid double-stalling a hung process that already exhausted the 100 ms hit-test IPC timeout.
+            return nil
+        }
         if let initial, initial.pid != pid {
             return PixelHit(pid: initial.pid, frame: nil, enabled: false, press: nil)
         }
@@ -1606,11 +1620,13 @@ public final class Executor {
         }
         let hitCanPress = (AXNode.pressRoles.contains(role) || role == "AXGroup")
             && hit.actions.contains(kAXPressAction)
+        let hitIsWebDOM = role == "AXGroup" && hit.attr("AXDOMClassList") != nil
         var chain: [AXClickCandidate] = [
             AXClickCandidate(
                 pid: owner,
                 role: role,
                 isSecure: hitSecure,
+                isWebDOM: hitIsWebDOM,
                 frame: { attrs.frame },
                 enabled: { attrs.enabled },
                 canPress: { hitCanPress },
@@ -1620,7 +1636,7 @@ public final class Executor {
                 raiseWindow: makeRaiseWindow(hit)
             )
         ]
-        if Executor.isPassivePressWrapper(role: role, isSecure: hitSecure, canPress: hitCanPress) {
+        if Executor.isPassivePressWrapper(role: role, isSecure: hitSecure, canPress: hitCanPress, isWebDOM: hitIsWebDOM) {
             var parent = hit.parent
             for _ in 0..<3 {
                 guard let n = parent else { break }
@@ -1632,10 +1648,12 @@ public final class Executor {
                 let pSecure = AXSearch.isSecure(role: pRole, subrole: pAttrs.string(kAXSubroleAttribute) ?? "")
                 let pCanPress = (AXNode.pressRoles.contains(pRole) || pRole == "AXGroup")
                     && n.actions.contains(kAXPressAction)
+                let pIsWebDOM = pRole == "AXGroup" && n.attr("AXDOMClassList") != nil
                 chain.append(AXClickCandidate(
                     pid: n.pid,
                     role: pRole,
                     isSecure: pSecure,
+                    isWebDOM: pIsWebDOM,
                     frame: { pAttrs.frame },
                     enabled: { pAttrs.enabled },
                     canPress: { pCanPress },
@@ -1644,7 +1662,12 @@ public final class Executor {
                     elementRef: n.element,
                     raiseWindow: makeRaiseWindow(n)
                 ))
-                guard Executor.isPassivePressWrapper(role: pRole, isSecure: pSecure, canPress: pCanPress) else { break }
+                guard Executor.isPassivePressWrapper(
+                    role: pRole,
+                    isSecure: pSecure,
+                    canPress: pCanPress,
+                    isWebDOM: pIsWebDOM
+                ) else { break }
                 parent = n.parent
             }
         }
@@ -1814,18 +1837,26 @@ public final class Executor {
     static let passiveLeafRoles: Set<String> = ["AXStaticText", "AXImage"]
 
     /// True when a hit node is passive content (`AXStaticText`/`AXImage`) or a
-    /// non-pressable `AXGroup` layout wrapper (as emitted by SwiftUI button
-    /// templates) that may walk up to an enclosing pressable control.
-    static func isPassivePressWrapper(role: String, isSecure: Bool = false, canPress: Bool = false) -> Bool {
+    /// non-pressable native `AXGroup` layout wrapper (as emitted by SwiftUI
+    /// button templates) that may walk up to an enclosing pressable control.
+    /// Excludes Web DOM `AXGroup`s (`AXDOMClassList != nil`) so nested web
+    /// widgets (`onclick="stopPropagation()"`) never hijack an outer card.
+    static func isPassivePressWrapper(
+        role: String,
+        isSecure: Bool = false,
+        canPress: Bool = false,
+        isWebDOM: Bool = false
+    ) -> Bool {
         guard !isSecure else { return false }
         if passiveLeafRoles.contains(role) { return true }
-        return role == "AXGroup" && !canPress
+        return role == "AXGroup" && !canPress && !isWebDOM
     }
 
     struct AXClickCandidate {
         let pid: pid_t
         let role: String
         var isSecure: Bool = false
+        var isWebDOM: Bool = false
         let frame: () -> CGRect?
         let enabled: () -> Bool
         let canPress: () -> Bool
@@ -1836,31 +1867,40 @@ public final class Executor {
     }
 
     /// Press a button-like element only when the hit itself (or an enclosing
-    /// pressable control up to 3 hops above passive text/image/group wrappers)
-    /// contains `cursor`. Never replace a coordinate click with `AXFocus` on a
-    /// text field or walk past interactive groups, secure nodes, or windows.
+    /// pressable control up to 3 hops above passive native text/image/group
+    /// wrappers) contains `cursor`. Never replace a coordinate click with
+    /// `AXFocus` on a text field or walk past Web DOM groups, interactive
+    /// groups, secure nodes, or windows.
     func axClick(_ hit: AXNode, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
         var chain: [AXClickCandidate] = []
         var node: AXNode? = hit
         for _ in 0..<4 {
             guard let n = node else { break }
+            AXUIElementSetMessagingTimeout(n.element, 0.1)
             let pid = n.pid
             if pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
             let role = n.role
             let secure = n.isSecure
             let pressable = (AXNode.pressRoles.contains(role) || role == "AXGroup")
                 && n.actions.contains(kAXPressAction)
+            let isWebDOM = role == "AXGroup" && n.attr("AXDOMClassList") != nil
             chain.append(AXClickCandidate(
                 pid: pid,
                 role: role,
                 isSecure: secure,
+                isWebDOM: isWebDOM,
                 frame: { n.frame },
                 enabled: { n.enabled },
                 canPress: { pressable },
                 summary: { n.summary },
                 press: { AXUIElementPerformAction(n.element, kAXPressAction as CFString) }
             ))
-            guard Self.isPassivePressWrapper(role: role, isSecure: secure, canPress: pressable) else { break }
+            guard Self.isPassivePressWrapper(
+                role: role,
+                isSecure: secure,
+                canPress: pressable,
+                isWebDOM: isWebDOM
+            ) else { break }
             node = n.parent
         }
         return resolveAXClick(chain, planned: planned, cursor: cursor)
@@ -1889,7 +1929,13 @@ public final class Executor {
                                    via: "ax-press", postedAt: t, observed: obs,
                                    planned: planned, cursor: cursor)
             }
-            guard Self.isPassivePressWrapper(role: n.role, isSecure: n.isSecure, canPress: pressable) else { break }
+            if n.role == "AXGroup", n.frame()?.contains(cursor) == false { break }
+            guard Self.isPassivePressWrapper(
+                role: n.role,
+                isSecure: n.isSecure,
+                canPress: pressable,
+                isWebDOM: n.isWebDOM
+            ) else { break }
         }
         return nil
     }

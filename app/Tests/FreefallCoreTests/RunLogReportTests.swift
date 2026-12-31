@@ -59,7 +59,7 @@ import Testing
         let validSpeaker = "agent.trace ts=2026-12-26T05:00:01Z agent=stardive sid=a1b2c3d4 ev=speaker_rejected in=voice mode=drive voiced_ms=600 speaker_reason=mismatch speaker_similarity=0.250"
         let validVoiceContext = "agent.trace ts=2026-12-28T18:59:23Z agent=stardive sid=a1b2c3d4 turn=1 ev=voice_context context=independent asr=final utterance_id=1"
         let validVoiceIntent = "agent.trace ts=2026-12-28T18:59:24Z agent=stardive sid=a1b2c3d4 turn=1 ev=voice_context intent=target_conflict"
-        let validAXFirstVia = "agent.trace ts=2026-12-31T08:00:00Z agent=stardive sid=a1b2c3d4 turn=1 step=1 idx=0 ev=step in=voice mode=drive verbs=click,el_press,el_type via=ax-press,workspace,hid-events ctrl=observe rcpt=dispatched,press_unverified"
+        let validAXFirstVia = "agent.trace ts=2026-12-31T08:00:00Z agent=stardive sid=a1b2c3d4 turn=1 step=1 idx=0 ev=step in=voice mode=drive verbs=click,el_press,el_type via=ax-press,workspace,hid-events ctrl=observe rcpt=dispatched,press_unverified,insertion_unverified err=insertion_unverified"
         let validEnd = "agent.trace ts=2026-12-25T06:35:14Z agent=stardive sid=a1b2c3d4 turn=1 ev=turn_end in=voice mode=drive steps=2 outcome=done cruise=1 inspect=1 model_inspect=1 auto_inspect=0 hires_ok=1 hires_miss=0 verbs=inspect,click dur_ms=1200"
         let tampered = [
             "agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step note=\"Dana secret\"",
