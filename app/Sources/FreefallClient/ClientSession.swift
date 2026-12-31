@@ -521,7 +521,7 @@ public final class ClientSession {
         if config.captureEnabled { c += ["frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
-        if config.allowsAppQuit && config.ownerToken?.isEmpty == false { c.append("app.quit") }
+        if config.allowsAppQuit && config.ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { c.append("app.quit") }
         if overlay != nil {
             c.append("draw")
             c.append("ink.norm1000")
@@ -2092,7 +2092,8 @@ public final class ClientSession {
         case EventType.appQuit:
             guard config.allowsAppQuit, !closed, !stopped, !screensAsleep, !takeoverPending,
                   !appQuitPending,
-                  brainVerified, expectedBrainProof != nil, config.ownerToken?.isEmpty == false else { return }
+                  brainVerified, expectedBrainProof != nil,
+                  config.ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else { return }
             guard let quit = try? env.payload(AppQuitEvent.self),
                   quit.reason == nil || quit.reason == "user_request" else { return }
             appQuitPending = true

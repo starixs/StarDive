@@ -42,6 +42,9 @@ struct SelfQuitClientTests {
         cfg.allowsAppQuit = true
         #expect(!ClientSession(config: cfg, overlay: nil, poster: RecordingPoster()).capabilities.contains("app.quit"))
 
+        cfg.ownerToken = "   "
+        #expect(!ClientSession(config: cfg, overlay: nil, poster: RecordingPoster()).capabilities.contains("app.quit"))
+
         cfg.ownerToken = "tok"
         #expect(ClientSession(config: cfg, overlay: nil, poster: RecordingPoster()).capabilities.contains("app.quit"))
     }
