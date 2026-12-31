@@ -163,7 +163,7 @@ def test_normal_launch_and_reopen_preserve_keyboard_focus():
     normal = main.rsplit("let delegate = AppDelegate()", 1)[1]
     assert "app.setActivationPolicy(.prohibited)" in normal
     assert "app.setActivationPolicy(.regular)" in launch
-    reopen = main.split("func applicationShouldHandleReopen", 1)[1].split("return false", 1)[0]
+    reopen = main.split("func applicationShouldHandleReopen", 1)[1].split("\n    }\n", 1)[0]
     assert "openCommandBox()" not in reopen
     assert "yieldActivation(to:" in reopen
     assert "frontmostApplication" in reopen
