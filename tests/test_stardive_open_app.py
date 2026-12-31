@@ -734,3 +734,223 @@ def test_dispatch_handles_suffixed_canonical_rust_errors(monkeypatch):
         assert b3.killswitch.reason == "approved target changed", b3.killswitch.reason
 
     asyncio.run(run())
+
+
+def test_windows_open_with_opened_bundle_uses_macos_4s_cold_start_and_case_insensitive_bundle(monkeypatch):
+    """Windows `open` emitting `opened_bundle` aligns 1:1 with macOS 4s observation loop (zero ax.query)
+    and matches `frontmost_bundle` case-insensitively."""
+    import time
+    import brain_host
+    from freefall.config import RAIXIS_STARDIVE, Config
+    from freefall.server.session import Session
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        holder: list[Session] = []
+        ax_queries: list[dict] = []
+        sent_cmds: list[str] = []
+
+        class FakeWS:
+            request = None
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                if msg["type"] == "ax.query":
+                    ax_queries.append(msg["data"])
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "ax.result",
+                                "data": {"query_id": msg["data"]["query_id"], "open_state": "unknown"},
+                            }
+                        )
+                    )
+                    return
+                if msg["type"] == "computer.commands":
+                    (item,) = msg["data"]["cmds"]
+                    sent_cmds.append(item["line"])
+                    at = s.clock.now()
+                    observed = {
+                        "via": "workspace",
+                        "open": "app",
+                        "opened_app": "Chrome",
+                        "opened_bundle": "chrome.exe",
+                    }
+                    # Cold start exceeded client 5s wait: client returns ok=True with opened_bundle
+                    # while explorer.exe is still frontmost.
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {
+                                    "results": [{"cmd_id": item["cmd_id"], "ok": True, "at": at, "observed": observed}]
+                                },
+                            }
+                        )
+                    )
+                    await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "explorer.exe"}}))
+
+                    async def delayed_chrome_appear() -> None:
+                        # Taskbar flash arrives BEFORE Chrome takes foreground.
+                        await asyncio.sleep(0.03)
+                        t2 = s.clock.now()
+                        s.media(HEADER.pack(1, t2, 2) + _jpeg(640, 400, (90, 90, 90)))
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "media.frame.meta",
+                                    "data": {"seq": 2, "display": 1, "scale": 1.0, "captured": t2},
+                                }
+                            )
+                        )
+                        # 80ms later, Chrome finishes cold-starting and client.state reports CHROME.EXE.
+                        await asyncio.sleep(0.08)
+                        t3 = s.clock.now()
+                        await s.receive(
+                            json.dumps({"type": "client.state", "data": {"frontmost_bundle": "CHROME.EXE"}})
+                        )
+                        s.media(HEADER.pack(1, t3, 3) + _jpeg(640, 400, (200, 210, 220)))
+                        await s.receive(
+                            json.dumps(
+                                {
+                                    "type": "media.frame.meta",
+                                    "data": {"seq": 3, "display": 1, "scale": 1.0, "captured": t3},
+                                }
+                            )
+                        )
+
+                    asyncio.create_task(delayed_chrome_appear())
+
+        s = Session(Config(stt="none", provider="fake", decider="local"), FakeWS())
+        holder.append(s)
+        s.local = False
+        s.platform = "windows"
+        s.owner = True
+        s.owner_proof = "a" * 64
+        s.mode = "drive"
+        s.modes = {"drive"}
+        s.capabilities.update({"live", "ax.query", "input.open_app", "input.local_confirm"})
+
+        class IdleAdapter:
+            async def close(self) -> None:
+                return None
+
+        agent = s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE, adapter=IdleAdapter(), heartbeat_s=0.5)
+        try:
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "explorer.exe"}}))
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg(640, 400, (10, 20, 30)))
+            await s.receive(json.dumps({"type": "media.frame.meta", "data": {"seq": 1, "display": 1, "scale": 1.0}}))
+
+            rcpt, status = await agent._dispatch_dsl(
+                parse_dsl_line("open Chrome"),
+                s.ring.newest(),
+                time.monotonic(),
+            )
+            assert (rcpt, status) == ("dispatched_check_new_frame", "observe")
+            assert ax_queries == [], "Windows open with opened_bundle must align with macOS and skip ax.query"
+            assert agent._opened == ("Chrome", "chrome.exe")
+            assert agent._target_valid() is True
+
+            # Switching focus away invalidates _target_valid() immediately via client.state.
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "explorer.exe"}}))
+            assert agent._target_valid() is False
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_windows_fast_lane_open_with_opened_bundle_matches_macos_without_ax_query(monkeypatch):
+    """Vulnerability 1 parity: Windows Instant fast-lane `open` emitting `opened_bundle` aligns 1:1 with macOS
+    (no `_verify_windows_open` / `ax.query` false failure during slow cold start)."""
+    import brain_host
+    from freefall.config import RAIXIS_STARDIVE, Config
+    from freefall.server.session import Session
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        holder: list[Session] = []
+        ax_queries: list[dict] = []
+
+        class FakeWS:
+            request = None
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                if msg["type"] == "ax.query":
+                    ax_queries.append(msg["data"])
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "ax.result",
+                                "data": {"query_id": msg["data"]["query_id"], "open_state": "unknown"},
+                            }
+                        )
+                    )
+                    return
+                if msg["type"] == "computer.commands":
+                    (item,) = msg["data"]["cmds"]
+                    at = s.clock.now()
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {
+                                    "results": [
+                                        {
+                                            "cmd_id": item["cmd_id"],
+                                            "ok": True,
+                                            "at": at,
+                                            "observed": {
+                                                "via": "workspace",
+                                                "open": "app",
+                                                "opened_app": "Chrome",
+                                                "opened_bundle": "chrome.exe",
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        )
+                    )
+
+        s = Session(Config(stt="none", provider="fake", decider="local"), FakeWS())
+        holder.append(s)
+        s.local = False
+        s.platform = "windows"
+        s.owner = True
+        s.owner_proof = "a" * 64
+        s.mode = "drive"
+        s.modes = {"drive"}
+        s.capabilities.update({"live", "ax.query", "input.open_app", "input.local_confirm"})
+
+        class IdleAdapter:
+            async def close(self) -> None:
+                return None
+
+        agent = s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE, adapter=IdleAdapter(), heartbeat_s=0.2)
+        try:
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "explorer.exe"}}))
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg(640, 400, (10, 20, 30)))
+            await s.receive(json.dumps({"type": "media.frame.meta", "data": {"seq": 1, "display": 1, "scale": 1.0}}))
+
+            handled = await agent._try_local_fast_lane("打开 Chrome", text_input=True)
+            assert handled is True
+            assert ax_queries == [], "Instant fast-lane open with opened_bundle must match macOS and skip ax.query"
+            assert agent.stats["last_error"] == ""
+            assert agent._opened == ("Chrome", "chrome.exe")
+
+            # Follow-up foreground check uses client.state frontmost_bundle case-insensitively.
+            assert agent._target_valid() is False
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "Chrome.exe"}}))
+            assert agent._target_valid() is True
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())

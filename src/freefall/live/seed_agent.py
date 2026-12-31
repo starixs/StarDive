@@ -318,7 +318,7 @@ class SeedAction:
             self.agent._forget()
             if self.agent._mode == "drive":
                 self.agent._opening = (opened_app or cmd.args["text"], opened_bundle)
-                if windows_desktop_open(s):
+                if windows_desktop_open(s) and not opened_bundle:
                     self.agent._opening_windows_wire = {
                         "open_cmd_id": resolved_cmd_id
                         if isinstance(resolved_cmd_id, str) and resolved_cmd_id
@@ -1867,7 +1867,8 @@ class SeedRealtimeAgent(LiveAgent):
                 if not action.valid():
                     return None, "stale_view"
             elif bundle:
-                matched = st_open_map.get("frontmost_bundle") == bundle
+                cur_bundle = st_open_map.get("frontmost_bundle")
+                matched = isinstance(cur_bundle, str) and cur_bundle.casefold() == bundle.casefold()
             else:
                 matched = isinstance(front, str) and front.casefold() == app.casefold().removesuffix(".app")
             if not matched:
