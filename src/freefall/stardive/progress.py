@@ -13,6 +13,7 @@ Never synthesizes desktop input. Replaces blind fixed-step truncation with:
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from collections import deque
 from collections.abc import Sequence
@@ -437,6 +438,12 @@ def _watchdog_message(reason: str, *, scrolls: int = 0, waits: int = 0, stall_sc
         )
     if reason == "action_failed":
         return "[Watchdog] 连续操作未生效或被拒。请重新核对当前画面、焦点或权限状态，切勿重复同一失败动作。"
+    if reason == "same_zone_click":
+        return (
+            "[Watchdog] 连续多次点击同一区域且画面未见变化。"
+            "严禁继续在原位置盲点：请优先检查目标或弹窗上是否标注了键盘快捷键（如 Esc、Enter 或界面提示的按键）直接用 key 执行；"
+            "若仍需点击，请改用更小范围的 inspect X Y W H 局部放大精确定位，或换一条操作路径/向用户说明卡点。"
+        )
     return (
         "[Watchdog] 连续多步未见实质进展。"
         "请停下来对照原目标核对当前画面，换一条有依据的路径，或整理已完成内容后询问用户。"
@@ -1152,16 +1159,34 @@ class TaskProgress:
                 self.stall_reason = "scroll_no_progress"
             elif no_progress and zone is not None and zone.hits >= 2:
                 # observe_click already requested a full-screen inspection for this button.
-                # Refund only hit #1's +1.0 from this same zone on hit #2 (preserving any
-                # unrelated prior stall debt), and resume charging once hits exceed a
-                # legitimate multi-click sequence so dead buttons cannot spin forever.
+                # Refund only hit #1's +1.0 on hit #2 (preserving any unrelated prior stall debt)
+                # and allow one post-inspect retry at hit #3. For hits >= 4:
+                # - If Watchdog is active (`0 < watchdog_threshold < stall_limit`) and score is
+                #   still below `watchdog_threshold` (including after a `note`/intervening reset
+                #   or skipped hit #4), jump directly to `watchdog_threshold` so Watchdog fires
+                #   immediately; subsequent hits ramp evenly across 5 hits to `stall_limit`
+                #   (preserving <=8-click steppers and halting deterministically by hit #9).
+                # - Otherwise ramp evenly across 6 hits (`hits 4..9`) to `stall_limit`.
                 self.stall_reason = "same_zone_click"
                 if zone.hits == 2:
                     self.stall_score = max(0.0, self.stall_score - zone.first_hit_charged)
                     zone.first_hit_charged = 0.0
-                elif zone.hits >= 12:
-                    stall_delta = 1.0
-                    self.stall_score += stall_delta
+                elif zone.hits >= 4:
+                    if self.stall_limit > 0:
+                        if 0.0 < self.watchdog_threshold < self.stall_limit:
+                            if self.stall_score < self.watchdog_threshold:
+                                stall_delta = round(self.watchdog_threshold - self.stall_score, 6)
+                                self.stall_score = self.watchdog_threshold
+                            else:
+                                gap = self.stall_limit - self.watchdog_threshold
+                                stall_delta = max(1e-6, math.ceil((gap / 5.0) * 1_000_000) / 1_000_000)
+                                self.stall_score = round(self.stall_score + stall_delta, 6)
+                        else:
+                            stall_delta = max(1e-6, math.ceil((self.stall_limit / 6.0) * 1_000_000) / 1_000_000)
+                            self.stall_score = round(self.stall_score + stall_delta, 6)
+                    else:
+                        stall_delta = 0.5
+                        self.stall_score = round(self.stall_score + stall_delta, 6)
             elif (stalled_same_cap > 0 and self.consecutive_stalled_same_action >= stalled_same_cap) or (
                 progress_same_cap > 0 and self.consecutive_same_action >= progress_same_cap
             ):
@@ -1636,7 +1661,7 @@ class TaskProgress:
                 reason = f"（原因：{zone.last_reason}）" if zone.last_reason else ""
                 hints.append(
                     f"连续 {zone.hits} 次在整屏坐标 ({zone.x_norm}, {zone.y_norm}) 同一区域点击，未见明显变化{reason}。"
-                    "请在全屏高清图上核对目标和状态。若任务需要可继续点击，否则重新定位或换用快捷键。"
+                    "请在全屏高清图上核对目标和状态；若界面标注了快捷键（如 Esc/Enter/提示按键）优先用 key，否则改用更小范围 inspect X Y W H 精确定位或换路径。"
                 )
         if self._pending_watchdog_hint:
             hints.append(self._pending_watchdog_hint)

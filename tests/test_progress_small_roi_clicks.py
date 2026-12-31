@@ -758,3 +758,341 @@ def test_unobservable_jpeg_guard_never_disables_coarse_or_signatureless_loop_hal
             halted = v
             break
     assert halted is not None and halted.halt_reason == "page_revisit"
+
+
+def test_same_zone_no_visual_change_clicks_fire_watchdog_by_hit4_and_halt_by_hit9():
+    """Repeated `dispatched_no_visual_change` empty clicks in the same zone must NOT delay
+    Watchdog until hit #14 / halt until hit #16: allow 1 post-inspect retry at hit #3, fire
+    dedicated `same_zone_click` Watchdog (advising keyboard shortcuts / tighter inspect) at
+    hit #4, allow legitimate <=8-click stepper controls, and hard-halt deterministically at hit #9."""
+    from freefall.stardive.dsl import parse_dsl_line
+
+    luma, rgb = _flat_grid(90)
+    frame = b"static_modal_frame"
+    prog = TaskProgress(stall_limit=5.0)
+    prog.seed_initial_state(frame, frame_luma=luma, frame_rgb=rgb, page_key=("App", "Modal"))
+
+    verdicts = []
+    for _ in range(9):
+        prog.observe_click(
+            parse_dsl_line("click 500 500"),
+            frame_jpeg=frame,
+            frame_w=1088,
+            frame_h=704,
+            receipt="dispatched_no_visual_change",
+            failed=False,
+            after_jpeg=frame,
+            frame_luma=luma,
+            after_luma=luma,
+            verified_pixel_change=False,
+        )
+        verdicts.append(
+            prog.evaluate_step(
+                verbs=["click"],
+                receipts=["click->dispatched_no_visual_change"],
+                before_jpeg=frame,
+                after_jpeg=frame,
+                before_luma=luma,
+                after_luma=luma,
+                before_rgb=rgb,
+                after_rgb=rgb,
+                page_key=("App", "Modal"),
+                verified_pixel_change=False,
+                click_points=[(500, 500)],
+                click_frame_size=(1088, 704),
+            )
+        )
+
+    assert verdicts[0].stall_reason == "no_progress" and verdicts[0].stall_score == 1.0
+    assert verdicts[1].stall_reason == "same_zone_click" and verdicts[1].stall_score == 0.0
+    assert verdicts[2].stall_reason == "same_zone_click" and verdicts[2].stall_score == 0.0
+    assert verdicts[3].stall_reason == "same_zone_click"
+    assert verdicts[3].stall_score == 3.0
+    assert not verdicts[3].should_halt
+    assert "快捷键" in verdicts[3].watchdog_hint and "inspect" in verdicts[3].watchdog_hint
+    assert all(not v.should_halt for v in verdicts[:8])
+    assert verdicts[8].should_halt is True
+    assert verdicts[8].halt_reason == "same_zone_click"
+    assert verdicts[8].stall_score == 5.0
+
+
+def test_same_zone_click_with_prior_stall_debt_halts_cleanly_by_hit8():
+    """When prior stall debt already exists (3.0), empty same-zone clicks must preserve that
+    debt through hit #2/#3 and hard-halt by hit #8 instead of spinning past hit #12."""
+    from freefall.stardive.dsl import parse_dsl_line
+
+    luma, rgb = _flat_grid(95)
+    frame = b"static_modal_debt"
+    prog = TaskProgress(stall_limit=5.0)
+    for _ in range(2):
+        v = prog.evaluate_step(verbs=["click"], had_failure=True)
+    assert v.stall_score == 3.0
+
+    verdicts = []
+    for _ in range(8):
+        prog.observe_click(
+            parse_dsl_line("click 500 500"),
+            frame_jpeg=frame,
+            frame_w=1088,
+            frame_h=704,
+            receipt="dispatched_no_visual_change",
+            failed=False,
+            after_jpeg=frame,
+            frame_luma=luma,
+            after_luma=luma,
+        )
+        verdicts.append(
+            prog.evaluate_step(
+                verbs=["click"],
+                receipts=["click->dispatched_no_visual_change"],
+                before_jpeg=frame,
+                after_jpeg=frame,
+                before_luma=luma,
+                after_luma=luma,
+                before_rgb=rgb,
+                after_rgb=rgb,
+                click_points=[(500, 500)],
+                click_frame_size=(1088, 704),
+            )
+        )
+
+    assert verdicts[1].stall_reason == "same_zone_click" and verdicts[1].stall_score == 3.0
+    assert verdicts[2].stall_reason == "same_zone_click" and verdicts[2].stall_score == 3.0
+    assert verdicts[7].should_halt is True and verdicts[7].halt_reason == "same_zone_click"
+
+
+def test_verified_pixel_change_keypad_sequence_with_observe_click_never_trips_same_zone_watchdog():
+    """Legitimate small-area multi-clicks (`1 -> 5 -> × -> 1 -> 8 -> =`) with `verified_pixel_change=True`
+    clear `click_zones` on every hit and must never falsely trigger `same_zone_click` Watchdog."""
+    from freefall.stardive.dsl import parse_dsl_line
+
+    luma, rgb = _flat_grid(55)
+    prog = TaskProgress(stall_limit=5.0)
+    seq = [
+        ((300, 600), b"k0", b"k1"),
+        ((400, 500), b"k1", b"k15"),
+        ((600, 400), b"k15", b"k15x"),
+        ((300, 600), b"k15x", b"k1"),
+        ((400, 400), b"k1", b"k18"),
+        ((600, 700), b"k18", b"k270"),
+    ]
+    prog.seed_initial_state(b"k0", frame_luma=luma, frame_rgb=rgb, page_key=("Keypad", "Main"))
+    for pt, before_j, after_j in seq:
+        zone = prog.observe_click(
+            parse_dsl_line(f"click {pt[0]} {pt[1]}"),
+            frame_jpeg=before_j,
+            frame_w=1088,
+            frame_h=704,
+            receipt="dispatched_check_new_frame",
+            failed=False,
+            after_jpeg=after_j,
+            frame_luma=luma,
+            after_luma=luma,
+            verified_pixel_change=True,
+        )
+        assert zone is None and not prog.click_zones
+        v = prog.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            before_jpeg=before_j,
+            after_jpeg=after_j,
+            before_luma=luma,
+            after_luma=luma,
+            before_rgb=rgb,
+            after_rgb=rgb,
+            page_key=("Keypad", "Main"),
+            verified_pixel_change=True,
+            click_points=[pt],
+            click_frame_size=(1088, 704),
+        )
+        assert v.progressed is True and not v.watchdog_hint and not v.should_halt
+
+
+def test_same_zone_click_rearms_watchdog_after_intervening_note_and_skipped_hit4():
+    """Review P1-1 regression: a standalone `note` after Hit #4 Watchdog (or `note+click` on Hit #4)
+    resets `stall_score=0.0` while preserving `zone.hits >= 4`. The very next empty click must jump
+    immediately back to `watchdog_threshold` and hard-halt within 5 more empty clicks."""
+    from freefall.stardive.dsl import parse_dsl_line
+
+    luma, rgb = _flat_grid(88)
+    frame = b"static_note_frame"
+
+    def _empty_click(prog: TaskProgress):
+        prog.observe_click(
+            parse_dsl_line("click 500 500"),
+            frame_jpeg=frame,
+            frame_w=1088,
+            frame_h=704,
+            receipt="dispatched_no_visual_change",
+            failed=False,
+            after_jpeg=frame,
+            frame_luma=luma,
+            after_luma=luma,
+        )
+        return prog.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_no_visual_change"],
+            before_jpeg=frame,
+            after_jpeg=frame,
+            before_luma=luma,
+            after_luma=luma,
+            before_rgb=rgb,
+            after_rgb=rgb,
+            click_points=[(500, 500)],
+            click_frame_size=(1088, 704),
+        )
+
+    # Case A: Standalone `note` right after Hit #4 Watchdog.
+    p_a = TaskProgress(stall_limit=5.0, watchdog_threshold=3.0)
+    for _ in range(4):
+        v = _empty_click(p_a)
+    assert v.stall_score == 3.0 and v.watchdog_hint
+    note_v = p_a.evaluate_step(verbs=["note"], novel_note_written=True)
+    assert note_v.progressed and note_v.stall_score == 0.0
+    # Hit #5 immediately re-fires Watchdog at 3.0, and Hit #10 hard-halts!
+    v5 = _empty_click(p_a)
+    assert v5.stall_score == 3.0 and v5.watchdog_hint and not v5.should_halt
+    halted_at = None
+    for hit in range(6, 12):
+        vh = _empty_click(p_a)
+        if vh.should_halt:
+            halted_at = hit
+            assert vh.halt_reason == "same_zone_click"
+            break
+    assert halted_at == 10
+
+    # Case B: `note + click` skips Hit #4 `no_progress` -> Hit #5 must immediately fire Watchdog and halt at #10.
+    p_b = TaskProgress(stall_limit=5.0, watchdog_threshold=3.0)
+    for _ in range(3):
+        _empty_click(p_b)
+    p_b.observe_click(
+        parse_dsl_line("click 500 500"),
+        frame_jpeg=frame,
+        frame_w=1088,
+        frame_h=704,
+        receipt="dispatched_no_visual_change",
+        failed=False,
+        after_jpeg=frame,
+        frame_luma=luma,
+        after_luma=luma,
+    )
+    skip_v = p_b.evaluate_step(
+        verbs=["note", "click"],
+        receipts=["note->ok", "click->dispatched_no_visual_change"],
+        novel_note_written=True,
+        before_jpeg=frame,
+        after_jpeg=frame,
+        before_luma=luma,
+        after_luma=luma,
+        before_rgb=rgb,
+        after_rgb=rgb,
+        click_points=[(500, 500)],
+        click_frame_size=(1088, 704),
+    )
+    assert skip_v.progressed and skip_v.stall_score == 0.0
+    v5_b = _empty_click(p_b)
+    assert v5_b.stall_score == 3.0 and v5_b.watchdog_hint and not v5_b.should_halt
+    halted_at = None
+    for hit in range(6, 12):
+        vh = _empty_click(p_b)
+        if vh.should_halt:
+            halted_at = hit
+            assert vh.halt_reason == "same_zone_click"
+            break
+    assert halted_at == 10
+
+
+def test_same_zone_click_custom_thresholds_precision_and_stepper_allowance():
+    """Review P1-2 & P2-1 regressions: custom `(stall_limit, watchdog_threshold)` pairs must fire
+    Watchdog at Hit #4 (when `0 < wd < limit`), preserve <=8-click stepper allowance, halt
+    deterministically at Hit #9 without float undershoot, and keep rounded `stall_delta`."""
+    from freefall.stardive.dsl import parse_dsl_line
+
+    luma, rgb = _flat_grid(77)
+    frame = b"static_custom_thresholds"
+
+    def _run_sequence(limit: float, wd: float, *, hits: int = 9, bg_anim: bool = False):
+        prog = TaskProgress(stall_limit=limit, watchdog_threshold=wd)
+        alt_luma = bytes([180] * TILE_GRID_LUMA_BYTES)
+        alt_rgb = bytes([180] * TILE_GRID_RGB_BYTES)
+        verdicts = []
+        for i in range(hits):
+            after_j = b"static_custom_alt" if (bg_anim and i == 0) else frame
+            after_l = alt_luma if (bg_anim and i == 0) else luma
+            after_r = alt_rgb if (bg_anim and i == 0) else rgb
+            prog.observe_click(
+                parse_dsl_line("click 500 500"),
+                frame_jpeg=frame,
+                frame_w=1088,
+                frame_h=704,
+                receipt="dispatched_no_visual_change",
+                failed=False,
+                after_jpeg=frame,
+                frame_luma=luma,
+                after_luma=luma,
+            )
+            verdicts.append(
+                prog.evaluate_step(
+                    verbs=["click"],
+                    receipts=["click->dispatched_no_visual_change"],
+                    before_jpeg=frame,
+                    after_jpeg=after_j,
+                    before_luma=luma,
+                    after_luma=after_l,
+                    before_rgb=rgb,
+                    after_rgb=after_r,
+                    click_points=[(500, 500)],
+                    click_frame_size=(1088, 704),
+                )
+            )
+        return verdicts
+
+    # Tight Watchdog/limit gaps & fine decimals: Watchdog fires at Hit #4, <=8 allowed, halts at Hit #9!
+    for limit, wd, bg_anim in [
+        (4.0, 3.0, False),
+        (3.4, 3.0, False),
+        (3.1, 3.05, False),
+        (0.5, 0.2, True),
+        (5.0, 2.33333, False),
+        (5.0002, 3.0, False),
+    ]:
+        vs = _run_sequence(limit, wd, hits=9, bg_anim=bg_anim)
+        assert vs[3].stall_score == wd, f"({limit}, {wd}): hit 4 score={vs[3].stall_score}"
+        assert vs[3].watchdog_hint and not vs[3].should_halt, f"({limit}, {wd}): hit 4 should warn not halt"
+        assert all(not v.should_halt for v in vs[:8]), f"({limit}, {wd}): halted early before hit 9"
+        assert vs[8].should_halt and vs[8].halt_reason == "same_zone_click", f"({limit}, {wd}): missed hit 9 halt"
+
+    # When `watchdog_threshold >= stall_limit`, <=8-click allowance is preserved and Hit #9 halts cleanly.
+    for limit, wd in [(5.0, 5.0), (5.0, 6.0), (3.0, 3.0)]:
+        vs = _run_sequence(limit, wd, hits=9)
+        assert all(not v.should_halt for v in vs[:8]), f"({limit}, {wd}): halted early before hit 9"
+        assert vs[8].should_halt and vs[8].halt_reason == "same_zone_click"
+
+    # Prior debt 1.2 -> Hit #4 jump `stall_delta` is cleanly rounded (no `1.7999999999999998` noise).
+    prog_round = TaskProgress(stall_limit=5.0, watchdog_threshold=3.0)
+    prog_round.stall_score = 1.2
+    for _ in range(4):
+        prog_round.observe_click(
+            parse_dsl_line("click 500 500"),
+            frame_jpeg=frame,
+            frame_w=1088,
+            frame_h=704,
+            receipt="dispatched_no_visual_change",
+            failed=False,
+            after_jpeg=frame,
+            frame_luma=luma,
+            after_luma=luma,
+        )
+        v = prog_round.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_no_visual_change"],
+            before_jpeg=frame,
+            after_jpeg=frame,
+            before_luma=luma,
+            after_luma=luma,
+            before_rgb=rgb,
+            after_rgb=rgb,
+            click_points=[(500, 500)],
+            click_frame_size=(1088, 704),
+        )
+    assert v.stall_delta == 1.8 and v.stall_score == 3.0
