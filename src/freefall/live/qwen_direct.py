@@ -9699,17 +9699,26 @@ class QwenDirectLiveAgent:
                 self.stats["hires_miss"] += 1
                 return None, prev_frame
             pending_meta = getattr(self.s, "_pending_meta_frames", None)
-            if isinstance(pending_meta, dict) and any(
-                isinstance(seq, int) and seq > prev_frame.seq for seq in pending_meta
-            ):
-                staged_wait = asyncio.create_task(
-                    self.s.ring.wait_for(
+
+            def _has_pre_roi_staged() -> bool:
+                return isinstance(pending_meta, dict) and any(
+                    isinstance(seq, int) and prev_frame.seq < seq < roi_frame.seq for seq in pending_meta
+                )
+
+            if _has_pre_roi_staged():
+                if hasattr(self.s.ring, "wait_condition"):
+                    staged_coro = self.s.ring.wait_condition(lambda: not _has_pre_roi_staged(), 0.05)
+                else:
+                    max_pre_roi_seq = max(
+                        seq for seq in pending_meta if isinstance(seq, int) and prev_frame.seq < seq < roi_frame.seq
+                    )
+                    staged_coro = self.s.ring.wait_for(
                         lambda f: (
-                            f.seq > prev_frame.seq and not f.meta.get("discarded") and self.s.frame_hold(f) is None
+                            f.seq >= max_pre_roi_seq and not f.meta.get("discarded") and self.s.frame_hold(f) is None
                         ),
                         0.05,
                     )
-                )
+                staged_wait = asyncio.create_task(staged_coro)
                 staged_cancel = asyncio.create_task(self._cancel_event.wait())
                 try:
                     s_done, s_pending = await asyncio.wait(
@@ -9784,10 +9793,11 @@ class QwenDirectLiveAgent:
                 ),
                 None,
             )
+            anchor_invalid = bool(prev_frame.meta.get("discarded")) or self.s.frame_hold(prev_frame) is not None
             anchor = prev_frame
             if upgraded_anchor is not None:
                 anchor = upgraded_anchor
-            elif not same_surface_geometry(prev_frame, roi_frame):
+            elif anchor_invalid or not same_surface_geometry(prev_frame, roi_frame):
                 fallback_anchor = next(
                     (
                         cand
@@ -9795,13 +9805,14 @@ class QwenDirectLiveAgent:
                         if not cand.meta.get("discarded")
                         and self.s.frame_hold(cand) is None
                         and same_surface_geometry(cand, roi_frame)
+                        and (not require_meta or bool(cand.meta.get("meta_received")))
                     ),
                     None,
                 )
                 if fallback_anchor is not None:
                     anchor = fallback_anchor
                 else:
-                    self._last_hires_status = "other"
+                    self._last_hires_status = "blocked" if anchor_invalid else "other"
                     self.stats["hires_miss"] += 1
                     return None, prev_frame
             self._last_hires_status = "ok"

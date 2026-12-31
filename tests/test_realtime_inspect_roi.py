@@ -2208,6 +2208,180 @@ def test_request_roi_frame_waits_for_anchor_meta_and_skips_discarded_anchor():
         assert roi2 is not None and roi2.seq == 13
         assert anchor2.seq == 11
 
+        # Case 3 (P2-R11-2): when seq=2 is already in ring AND seq=3 is staged in _pending_meta_frames
+        # before ROI seq=4, _request_roi_frame must wait for seq=3 instead of short-circuiting on seq=2.
+        class _TwoStepStagedWS:
+            def __init__(self, holder: list[Session | None]) -> None:
+                self._holder = holder
+
+            async def send(self, raw) -> None:
+                msg = json.loads(raw) if isinstance(raw, str) else {}
+                if msg.get("type") != "frame.request":
+                    return
+                s = self._holder[0]
+                assert s is not None
+                reg = [float(v) for v in msg["data"]["region"]]
+                inspect_id = msg["data"].get("inspect_id")
+
+                async def _deliver() -> None:
+                    # Commit seq=2 completely into s.ring, stage seq=3 in _pending_meta_frames,
+                    # complete ROI seq=4, then deliver seq=3's meta 15ms later.
+                    s.media(
+                        HEADER.pack(1, s.clock.now() + 0.001, 2)
+                        + _jpeg_bytes(_noisy_rgb(1024, 640, seed=91), quality=85)
+                    )
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": "m_2",
+                                "session": s.id,
+                                "ts": s.clock.now() + 0.001,
+                                "data": {"seq": 2, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                            }
+                        )
+                    )
+                    s.media(
+                        HEADER.pack(1, s.clock.now() + 0.002, 3)
+                        + _jpeg_bytes(_noisy_rgb(1024, 640, seed=92), quality=85)
+                    )
+                    s.media(
+                        HEADER.pack(1, s.clock.now() + 0.003, 4)
+                        + _jpeg_bytes(_noisy_rgb(992, 640, seed=93), quality=90, subsampling=0)
+                    )
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": "m_4",
+                                "session": s.id,
+                                "ts": s.clock.now() + 0.003,
+                                "data": {
+                                    "seq": 4,
+                                    "width": 992,
+                                    "height": 640,
+                                    "display": 1,
+                                    "scale": 2,
+                                    "crop_region": reg,
+                                    **({"inspect_id": inspect_id} if inspect_id is not None else {}),
+                                },
+                            }
+                        )
+                    )
+                    await asyncio.sleep(0.015)
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": "m_3",
+                                "session": s.id,
+                                "ts": s.clock.now() + 0.002,
+                                "data": {"seq": 3, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                            }
+                        )
+                    )
+
+                asyncio.get_running_loop().create_task(_deliver())
+
+        holder3: list[Session | None] = [None]
+        s3 = Session(Config(stt="none", live_silence_ms=650), _TwoStepStagedWS(holder3))
+        holder3[0] = s3
+        s3.mode = "drive"
+        s3.capabilities.update({"frame.inspect", "frame.inspect.region", "frame.inspect.id"})
+        s3.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
+        agent3 = QwenDirectLiveAgent(s3, adapter=_NoopAdapter(), enable_roi_guard=False)
+        s3.live = agent3
+        s3.media(HEADER.pack(1, 0.1, 1) + _jpeg_bytes(_noisy_rgb(1024, 640, seed=90), quality=85))
+        await s3.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s3.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                }
+            )
+        )
+        prev3 = s3.ring.newest()
+        assert prev3 is not None
+        roi3, anchor3 = await agent3._request_roi_frame(prev3, (200, 200, 340, 340))
+        assert roi3 is not None and roi3.seq == 4
+        assert anchor3.seq == 3
+
+        # Case 4 (P2-R11-1): if prev_frame becomes discarded mid-RTT with no valid replacement,
+        # _request_roi_frame must fail closed ("blocked") instead of returning (roi_frame, prev_frame).
+        class _DiscardPrevWS:
+            def __init__(self, holder: list[Session | None], prev_ref: list[Frame | None]) -> None:
+                self._holder = holder
+                self._prev_ref = prev_ref
+
+            async def send(self, raw) -> None:
+                msg = json.loads(raw) if isinstance(raw, str) else {}
+                if msg.get("type") != "frame.request":
+                    return
+                s = self._holder[0]
+                assert s is not None
+                reg = [float(v) for v in msg["data"]["region"]]
+                inspect_id = msg["data"].get("inspect_id")
+
+                async def _deliver() -> None:
+                    assert self._prev_ref[0] is not None
+                    self._prev_ref[0].meta["discarded"] = True
+                    s.media(
+                        HEADER.pack(1, s.clock.now() + 0.003, 2)
+                        + _jpeg_bytes(_noisy_rgb(992, 640, seed=95), quality=90, subsampling=0)
+                    )
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": "m_2",
+                                "session": s.id,
+                                "ts": s.clock.now() + 0.003,
+                                "data": {
+                                    "seq": 2,
+                                    "width": 992,
+                                    "height": 640,
+                                    "display": 1,
+                                    "scale": 2,
+                                    "crop_region": reg,
+                                    **({"inspect_id": inspect_id} if inspect_id is not None else {}),
+                                },
+                            }
+                        )
+                    )
+
+                asyncio.get_running_loop().create_task(_deliver())
+
+        holder4: list[Session | None] = [None]
+        prev4_ref: list[Frame | None] = [None]
+        s4 = Session(Config(stt="none", live_silence_ms=650), _DiscardPrevWS(holder4, prev4_ref))
+        holder4[0] = s4
+        s4.mode = "drive"
+        s4.capabilities.update({"frame.inspect", "frame.inspect.region", "frame.inspect.id"})
+        s4.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
+        agent4 = QwenDirectLiveAgent(s4, adapter=_NoopAdapter(), enable_roi_guard=False)
+        s4.live = agent4
+        s4.media(HEADER.pack(1, 0.1, 1) + _jpeg_bytes(_noisy_rgb(1024, 640, seed=94), quality=85))
+        await s4.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s4.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                }
+            )
+        )
+        prev4 = s4.ring.newest()
+        assert prev4 is not None
+        prev4_ref[0] = prev4
+        roi4, _ = await agent4._request_roi_frame(prev4, (200, 200, 340, 340))
+        assert roi4 is None
+        assert agent4._last_hires_status == "blocked"
+
     asyncio.run(run())
 
 
