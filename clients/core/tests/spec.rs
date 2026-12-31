@@ -257,6 +257,7 @@ fn every_brain_example_parses() {
             max_edge: 2048,
             region: None,
             inspect_id: None,
+            focus: None,
         })
     );
     let roi_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 1280, "region": [120, 380, 560, 340]}});
@@ -266,6 +267,17 @@ fn every_brain_example_parses() {
             max_edge: 1280,
             region: Some([120, 380, 560, 340]),
             inspect_id: None,
+            focus: None,
+        })
+    );
+    let focused = json!({"type":"frame.request","data":{"max_edge":2048,"region":[0,0,500,500],"focus":[20,30]}});
+    assert_eq!(
+        BrainEvent::parse(&focused.to_string()).unwrap(),
+        BrainEvent::FrameRequest(FrameRequest {
+            max_edge: 2048,
+            region: Some([0, 0, 500, 500]),
+            inspect_id: None,
+            focus: Some([20, 30]),
         })
     );
     let mut tagged = roi_env.clone();
@@ -288,6 +300,7 @@ fn every_brain_example_parses() {
             max_edge: 2048,
             region: None,
             inspect_id: None,
+            focus: None,
         })
     );
     let bad_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {}});

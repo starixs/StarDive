@@ -339,27 +339,46 @@ public struct LiveActivity: Codable, Equatable, Sendable {
 public struct FrameRequest: Codable, Equatable, Sendable {
     public var max_edge: Int
     /// Optional `[x, y, w, h]` sub-region on the `0..1000` normalized grid of the
-    /// shared display or target app for native physical-pixel ROI capture.
-    public var region: [Int]? = nil
+    /// shared display for native physical-pixel ROI capture.
+    public var region: [Int]?
     public var inspect_id: UInt32?
-    public init(max_edge: Int, region: [Int]? = nil, inspectID: UInt32? = nil) {
+    /// Original point in shared-surface coordinates, before the region was clamped.
+    public var focus: [Int]?
+
+    public init(max_edge: Int, region: [Int]? = nil, inspectID: UInt32? = nil, focus: [Int]? = nil) {
         self.inspect_id = inspectID
         self.max_edge = max_edge
         self.region = region
+        self.focus = focus
     }
 
     public init(from decoder: Decoder) throws {
-        let data = try decoder.container(keyedBy: CodingKeys.self)
-        max_edge = try data.decode(Int.self, forKey: .max_edge)
-        region = try data.decodeIfPresent([Int].self, forKey: .region)
-        if data.contains(.inspect_id) {
-            let id = try data.decode(UInt32.self, forKey: .inspect_id)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        max_edge = try c.decode(Int.self, forKey: .max_edge)
+        region = try c.decodeIfPresent([Int].self, forKey: .region)
+        if c.contains(.inspect_id) {
+            let id = try c.decode(UInt32.self, forKey: .inspect_id)
             guard id > 0, region != nil else {
-                throw DecodingError.dataCorruptedError(forKey: .inspect_id, in: data,
+                throw DecodingError.dataCorruptedError(forKey: .inspect_id, in: c,
                                                       debugDescription: "Expected a positive ID for a region request")
             }
             inspect_id = id
         }
+        focus = c.contains(.focus) ? try c.decode([Int].self, forKey: .focus) : nil
+        if let focus {
+            guard (1280...4096).contains(max_edge), let region, Self.validRegion(region, focus: focus) else {
+                throw DecodingError.dataCorruptedError(forKey: .focus, in: c, debugDescription: "Invalid inspect point or region")
+            }
+        }
+    }
+
+    package static func validRegion(_ region: [Int], focus: [Int]?) -> Bool {
+        guard region.count == 4, (0..<1000).contains(region[0]), (0..<1000).contains(region[1]),
+              (1...1000).contains(region[2]), (1...1000).contains(region[3]) else { return false }
+        guard let focus else { return true }
+        return focus.count == 2
+            && (region[0]...min(1000, region[0] + region[2])).contains(focus[0])
+            && (region[1]...min(1000, region[1] + region[3])).contains(focus[1])
     }
 }
 

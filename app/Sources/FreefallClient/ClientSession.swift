@@ -487,7 +487,9 @@ public final class ClientSession {
         }
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local", "ax.directory.window"] }
-        if config.captureEnabled { c += ["frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid"] }
+        if config.captureEnabled {
+            c += ["frame.inspect", "frame.inspect.region", "frame.inspect.id", "frame.inspect.region.focus", "vision.tile_grid"]
+        }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if overlay != nil {
@@ -2078,7 +2080,7 @@ public final class ClientSession {
         case EventType.frameRequest:
             if !stopped, !closed, framesHeld == nil,
                let req = try? env.payload(FrameRequest.self) {
-                capturer?.requestInspectSnapshot(maxEdge: req.max_edge, region: req.region, inspectID: req.inspect_id)
+                capturer?.requestInspectSnapshot(maxEdge: req.max_edge, region: req.region, inspectID: req.inspect_id, focus: req.focus)
             }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {

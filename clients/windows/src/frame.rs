@@ -351,12 +351,37 @@ pub fn resolve_roi_pixel_bounds(
     visible_windows: &[VisibleWindow],
     preferred_pid: Option<u32>,
 ) -> Result<([u32; 4], [f64; 4]), String> {
+    resolve_roi_with_focus(
+        full_w,
+        full_h,
+        surface_region,
+        dpi,
+        (norm_region, None),
+        visible_windows,
+        preferred_pid,
+    )
+}
+
+pub(crate) fn resolve_roi_with_focus(
+    full_w: u32,
+    full_h: u32,
+    surface_region: [f64; 4],
+    dpi: u32,
+    (norm_region, focus): ([u32; 4], Option<[u32; 2]>),
+    visible_windows: &[VisibleWindow],
+    preferred_pid: Option<u32>,
+) -> Result<([u32; 4], [f64; 4]), String> {
     if full_w == 0 || full_h == 0 || surface_region[2] <= 0.0 || surface_region[3] <= 0.0 {
         return Err("capture: empty source frame for ROI crop".into());
     }
     let [rx, ry, rw, rh] = norm_region;
     if rx >= 1000 || ry >= 1000 || rw == 0 || rh == 0 || rw > 1000 || rh > 1000 {
         return Err("capture: invalid normalized ROI region".into());
+    }
+    if let Some([x, y]) = focus
+        && (!(rx..=(rx + rw).min(1000)).contains(&x) || !(ry..=(ry + rh).min(1000)).contains(&y))
+    {
+        return Err("capture: focus outside ROI".into());
     }
     let sw = full_w as f64;
     let sh = full_h as f64;
@@ -407,8 +432,11 @@ pub fn resolve_roi_pixel_bounds(
     py2 = py2.max(py1 + 1.0).min(sh);
 
     if !visible_windows.is_empty() {
-        let center_x = (px1 + px2) / 2.0;
-        let center_y = (py1 + py2) / 2.0;
+        // A region clamped to the screen edge can have a very different center.
+        let (center_x, center_y) = match focus {
+            Some([x, y]) => (f64::from(x) * sw / 1000.0, f64::from(y) * sh / 1000.0),
+            None => ((px1 + px2) / 2.0, (py1 + py2) / 2.0),
+        };
         let scale_x = sw / surface_region[2];
         let scale_y = sh / surface_region[3];
         let dpi_scale = (dpi.max(96) as f64) / 96.0;
@@ -484,7 +512,8 @@ pub fn resolve_roi_pixel_bounds(
                         .find(|w| distance_dip(center_x, center_y, **w) <= 48.0)
                     {
                         chosen = Some(near);
-                    } else if edge_clamped
+                    } else if focus.is_none()
+                        && edge_clamped
                         && let Some(&inside) = clipped[..idx].iter().filter(fg_compact).find(|w| {
                             let wcx = (w.x1 + w.x2) / 2.0;
                             let wcy = (w.y1 + w.y2) / 2.0;
@@ -1726,6 +1755,56 @@ mod tests {
         assert!(lx as f64 >= win.x - 1.0 && (lx + lw) as f64 <= win.x + win.w + 1.0);
         assert!(ly as f64 >= win.y - 1.0 && (ly + lh) as f64 <= win.y + win.h + 1.0);
         assert!(crop[2] < 300.0 && crop[3] < 300.0);
+    }
+
+    #[test]
+    fn inspect_focus_selects_the_original_point_on_a_shifted_surface() {
+        let surface = [-3840.0, -120.0, 3840.0, 2160.0];
+        let window = VisibleWindow {
+            pid: 7,
+            x: -3200.0,
+            y: 168.0,
+            w: 640.0,
+            h: 504.0,
+        };
+        let background = VisibleWindow {
+            pid: 9,
+            x: -3840.0,
+            y: -120.0,
+            w: 3840.0,
+            h: 2160.0,
+        };
+        let region = [0, 0, 500, 500];
+        let windows = [window, background];
+        let bounds = |area, point| {
+            resolve_roi_with_focus(3840, 2160, surface, 144, (area, Some(point)), &windows, Some(7))
+                .unwrap()
+                .0
+        };
+        let old = resolve_roi_pixel_bounds(3840, 2160, surface, 144, region, &windows, Some(7))
+            .unwrap()
+            .0;
+        assert_eq!(old, [428, 241, 1063, 598]);
+        assert_eq!(bounds(region, [250, 250]), old);
+        assert_eq!(bounds(region, [20, 30]), [0, 0, 1920, 1080]);
+        // At 144 DPI the focus can still be rescued within 48 DIPs of a preferred window.
+        assert_eq!(bounds(region, [155, 200]), old);
+        // A narrow drill keeps its size, but must not slide toward the old center's window.
+        let strip = VisibleWindow {
+            pid: 7,
+            x: -3430.0,
+            y: 80.0,
+            w: 1201.0,
+            h: 181.0,
+        };
+        let narrow = |focus| {
+            resolve_roi_with_focus(3840, 2160, surface, 144, ([0, 0, 282, 282], focus), &[strip], None)
+                .unwrap()
+                .0
+        };
+        assert_eq!(narrow(None), [410, 0, 1083, 610]);
+        assert_eq!(narrow(Some([20, 30])), [0, 0, 1083, 610]);
+        assert!(resolve_roi_with_focus(3840, 2160, surface, 144, (region, Some([501, 300])), &windows, None).is_err());
     }
 
     #[test]

@@ -612,6 +612,17 @@ def test_live_transcript_after_reply_and_acting_flags_validate_against_spec():
         assert errors(env), f"expected schema error for {invalid!r}"
 
 
+def test_frame_focus_requires_a_region_and_two_normalized_coordinates():
+    assert "frame.inspect.region.focus" in SPEC["x-capabilities"]
+    data = {"max_edge": 2048, "region": [0, 0, 500, 500], "focus": [20, 30]}
+    assert not errors(envelope("frame.request", data))
+    assert not errors(envelope("frame.request", dict(data, inspect_id=21)))
+    assert not errors(envelope("frame.request", dict(data, region=[950, 0, 100, 100], focus=[1000, 0])))
+    assert errors(envelope("frame.request", {"max_edge": 2048, "focus": [20, 30]}))
+    for point in ([], [0], [4, 5, 6], [-1, 1], [1001, 1], [1, 2.5], [True, 0], [1, "2"], None):
+        assert errors(envelope("frame.request", dict(data, focus=point))), point
+
+
 def test_frame_inspect_region_request_and_crop_region_meta_validate():
     assert "frame.inspect.region" in SPEC["x-capabilities"]
 

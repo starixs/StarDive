@@ -686,6 +686,8 @@ pub struct FrameRequest {
     pub region: Option<[u32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inspect_id: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<[u32; 2]>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -862,9 +864,19 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::FRAME_REQUEST => {
-                let request: FrameRequest = data(&env)?;
+                let has_focus = env.data.get("focus").is_some();
+                let request: FrameRequest = match data(&env) {
+                    Ok(req) => req,
+                    Err(_) if has_focus && env.data.get("inspect_id").is_none() => {
+                        return Ok(BrainEvent::Other(env.kind.clone()));
+                    }
+                    Err(err) => return Err(err),
+                };
                 if env.data.get("inspect_id").is_some() && (request.inspect_id.is_none() || request.region.is_none()) {
                     return Err("frame.request: inspect_id requires region".into());
+                }
+                if has_focus && (request.focus.is_none() || request.region.is_none()) {
+                    return Ok(BrainEvent::Other(env.kind.clone()));
                 }
                 BrainEvent::FrameRequest(request)
             }

@@ -553,6 +553,8 @@ fn frame_inspect_advertises_capability_coalesces_requests_and_keeps_display_scal
     let caps = created["data"]["capabilities"].as_array().unwrap();
     assert!(caps.iter().any(|v| v == "frame.inspect"));
 
+    assert!(!caps.iter().any(|v| v == "frame.inspect.region.focus"));
+
     // Send cruise frame first.
     assert!(c.capture_once().unwrap());
     let mut metas = Vec::new();
@@ -680,8 +682,10 @@ fn frame_inspect_advertises_capability_coalesces_requests_and_keeps_display_scal
     assert!(!c.has_pending_inspect(), "Esc twice KillAll must clear pending inspect");
 }
 
+type InspectSample = (Option<[u32; 4]>, Option<[u32; 2]>);
+
 struct InspectRegionCap {
-    regions: Rc<RefCell<Vec<Option<[u32; 4]>>>>,
+    regions: Rc<RefCell<Vec<InspectSample>>>,
     last_crop: Option<[f64; 4]>,
 }
 
@@ -708,6 +712,9 @@ impl Capture for InspectRegionCap {
     fn supports_frame_inspect_region(&self) -> bool {
         true
     }
+    fn supports_frame_inspect_region_focus(&self) -> bool {
+        true
+    }
     fn take_last_crop_region(&mut self) -> Option<[f64; 4]> {
         self.last_crop.take()
     }
@@ -717,7 +724,9 @@ impl Capture for InspectRegionCap {
         _: &privacy::CapturePlan,
         opts: crate::backend::GrabOptions,
     ) -> Result<(Frame, crate::backend::FrameCaptureTime), String> {
-        self.regions.borrow_mut().push(opts.inspect_region);
+        self.regions
+            .borrow_mut()
+            .push((opts.inspect_region, opts.inspect_focus));
         let (width, height) = if let Some([rx, ry, rw, rh]) = opts.inspect_region {
             self.last_crop = Some([rx as f64, ry as f64, rw as f64, rh as f64]);
             (992, 640)
@@ -734,6 +743,81 @@ impl Capture for InspectRegionCap {
             crate::backend::FrameCaptureTime::Unsupported,
         ))
     }
+}
+
+#[test]
+fn inspect_focus_follows_its_region_across_queue_replacement_and_stop() {
+    let (mut c, _peer, _, handles) = fixture();
+    let regions = Rc::new(RefCell::new(Vec::new()));
+    c.b.capture = Box::new(InspectRegionCap {
+        regions: regions.clone(),
+        last_crop: None,
+    });
+    let request = |c: &mut Client<MemTransport>, data: Value| {
+        let event = BrainEvent::parse(&json!({"type":"frame.request","data":data}).to_string()).unwrap();
+        c.handle(&event).unwrap();
+    };
+    let first = json!({"max_edge":2048,"region":[0,0,500,500],"focus":[20,30],"inspect_id":17});
+    let second = json!({"max_edge":1280,"region":[950,950,100,100],"focus":[1000,1000],"inspect_id":18});
+    request(&mut c, first.clone());
+    let edge = c.take_pending_inspect().unwrap();
+    request(&mut c, second.clone());
+    assert_eq!(c.active_inspect.and_then(|r| r.inspect_id).unwrap().get(), 17);
+    assert_eq!(c.pending_inspect.and_then(|r| r.inspect_id).unwrap().get(), 18);
+    assert!(c.capture_inspect(edge).unwrap());
+    let edge = c.take_pending_inspect().unwrap();
+    assert!(c.capture_inspect(edge).unwrap());
+    assert_eq!(regions.borrow()[0], (Some([0, 0, 500, 500]), Some([20, 30])));
+    assert_eq!(regions.borrow()[1], (Some([950, 950, 100, 100]), Some([1000, 1000])));
+
+    for focus in [
+        json!(null),
+        json!([1]),
+        json!([0, 1, 2]),
+        json!([1.5, 2]),
+        json!([-1, 3]),
+        json!([501, 2]),
+        json!([0, 1001]),
+    ] {
+        request(&mut c, json!({"max_edge":2048,"region":[0,0,500,500],"focus":focus}));
+        assert!(!c.has_pending_inspect());
+    }
+    request(&mut c, json!({"max_edge":2048,"focus":[20,30]}));
+    assert!(!c.has_pending_inspect());
+
+    request(&mut c, first.clone());
+    request(&mut c, json!({"max_edge":1280,"region":[100,200,300,400]}));
+    let edge = c.take_pending_inspect().unwrap();
+    assert!(c.capture_inspect(edge).unwrap());
+    assert_eq!(regions.borrow()[2], (Some([100, 200, 300, 400]), None));
+
+    request(&mut c, first.clone());
+    request(&mut c, json!({"max_edge":1280}));
+    assert_eq!(c.take_pending_inspect(), Some(1280));
+    assert!(c.capture_inspect(1280).unwrap());
+    assert_eq!(regions.borrow()[3], (None, None));
+
+    for seed in [false, true] {
+        request(&mut c, first.clone());
+        assert_eq!(c.take_pending_inspect(), Some(2048));
+        request(&mut c, second.clone());
+        c.stop_live(true).unwrap();
+        assert_eq!(
+            (
+                c.active_inspect.and_then(|r| r.focus),
+                c.pending_inspect.and_then(|r| r.focus)
+            ),
+            (Some([20, 30]), Some([1000, 1000]))
+        );
+        if seed {
+            c.stop_seed_live().unwrap();
+        } else {
+            c.stop_live(false).unwrap();
+        }
+        assert!(c.pending_inspect.is_none());
+        assert!(c.active_inspect.is_none());
+    }
+    assert!(handles.posted.borrow().is_empty());
 }
 
 #[test]
@@ -770,6 +854,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     assert!(caps.iter().any(|v| v == "frame.inspect"));
     assert!(caps.iter().any(|v| v == "frame.inspect.region"));
     assert!(caps.iter().any(|v| v == "frame.inspect.id"));
+    assert!(caps.iter().any(|v| v == "frame.inspect.region.focus"));
 
     // Baseline full-surface frame (seq 1).
     assert!(c.capture_once().unwrap());
@@ -806,6 +891,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
         max_edge: 1280,
         region: Some([120, 380, 330, 326]),
         inspect_id: std::num::NonZeroU32::new(20),
+        focus: Some([200, 400]),
     }))
     .unwrap();
     // Valid region request flows through take_pending_inspect -> capture_inspect and emits crop_region.
@@ -815,7 +901,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
             "id": "r_roi",
             "session": "s1",
             "ts": 0.3,
-            "data": {"max_edge": 1280, "region": [120, 380, 330, 326], "inspect_id": 21}
+            "data": {"max_edge": 1280, "region": [120, 380, 330, 326], "inspect_id": 21, "focus": [130, 390]}
         })
         .to_string(),
     )
@@ -841,7 +927,10 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     assert_eq!(metas[1]["crop_region"], json!([120.0, 380.0, 330.0, 326.0]));
     assert!(metas[1].get("tile_grid").is_none());
     assert!(metas[1].get("diff_tiles").is_none());
-    assert_eq!(*regions.borrow(), vec![None, Some([120, 380, 330, 326])]);
+    assert_eq!(
+        *regions.borrow(),
+        vec![(None, None), (Some([120, 380, 330, 326]), Some([130, 390]))]
+    );
 
     // A newer full-surface frame.request (region: None) supersedes a queued ROI request instead of
     // keeping the stale ROI region.
@@ -873,7 +962,14 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     assert_eq!(full_edge, 2048);
     assert!(c.capture_inspect(full_edge).unwrap());
     assert!(!c.last_inspect_was_roi());
-    assert_eq!(*regions.borrow(), vec![None, Some([120, 380, 330, 326]), None]);
+    assert_eq!(
+        *regions.borrow(),
+        vec![
+            (None, None),
+            (Some([120, 380, 330, 326]), Some([130, 390])),
+            (None, None)
+        ]
+    );
     while let Some(inc) = peer.recv(Duration::ZERO).unwrap() {
         if let Incoming::Text(t) = inc {
             let v: Value = serde_json::from_str(&t).unwrap();

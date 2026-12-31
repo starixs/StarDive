@@ -109,7 +109,9 @@ import Testing
                              diffTiles: [[34, 142, 210, 14, 36]], diffTileOverflow: false,
                              cropRegion: [121.0, 383.5, 589.5, 325.9], inspectID: 21)
         #expect(try keys(meta).isSubset(of: known("FrameMeta")))
-        let req = FrameRequest(max_edge: 1280, region: [120, 380, 560, 340], inspectID: 21)
+        let req = FrameRequest(max_edge: 1280, region: [120, 380, 560, 340], inspectID: 21, focus: [120, 720])
+        let roundTrip = try JSONDecoder().decode(FrameRequest.self, from: JSONEncoder().encode(req))
+        #expect(roundTrip == req)
         #expect(try keys(req).isSubset(of: known("FrameRequest")))
         let el = AXElementInfo(role: "AXButton", title: "Go", x: 1, y: 2, w: 3, h: 4, n: 1, enabled: false,
                                help: "Go there", ancestor: "Toolbar", dialog: "Delete it?")
@@ -120,5 +122,23 @@ import Testing
         #expect(try keys(LiveStop()).isSubset(of: known("LiveStop")))
         #expect(try keys(LiveStop(keepTask: true)).isSubset(of: known("LiveStop")))
         #expect(try keys(UIAction(surfaceID: "countdown_1", action: "timer_done", epoch: 3, context: ["ok": .bool(true)])).isSubset(of: known("UIAction")))
+    }
+
+    @Test func inspectFocusRequiresAValidClippedRegion() throws {
+        let req = FrameRequest(max_edge: 2048, region: [995, 995, 50, 50], focus: [1000, 1000])
+        let encoded = try JSONEncoder().encode(req)
+        #expect(try JSONDecoder().decode(FrameRequest.self, from: encoded) == req)
+        for fields in [
+            #""focus":[20,30]"#,
+            #""region":[0,0,500,500],"focus":null"#,
+            #""region":[0,0,500,500],"focus":[20]"#,
+            #""region":[0,0,500,500],"focus":[501,30]"#,
+            #""region":[100,100,500,500],"focus":[100,99]"#,
+            #""region":[995,995,50,50],"focus":[1000,1001]"#,
+            #""region":[0,0,0,500],"focus":[0,30]"#,
+        ] {
+            let json = Data("{\"max_edge\":2048,\(fields)}".utf8)
+            #expect(throws: DecodingError.self) { try JSONDecoder().decode(FrameRequest.self, from: json) }
+        }
     }
 }

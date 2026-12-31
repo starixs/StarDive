@@ -161,6 +161,7 @@ Shared cases live in [`arbiter_cases.json`](../../protocol/client-contract/arbit
 
 - **`client.state` Fields**: `{held, frontmost_app, frontmost_bundle, pointer, ax_focus, frames_held, frames_held_since}`. On the shared single screen, `frontmost_bundle` carries the macOS bundle ID on macOS and executable name / UWP AUMID on Windows; `ax_focus` carries `{role, title, context?, after_cmd?}` (never `dialog` or `value`); `frames_held` is omitted when clear.
 - **Frame Pacing & Backpressure**: `250 ms` cruise / `60 ms` post-action verification (`3.5 s` window) / `150 ms` quiet confirmation; bounded `16`-video / `64`-audio queues never blocking control messages or orphaning `media.frame.meta`.
+- **Clipped inspection regions** (`frame.inspect.region.focus`) retain the original point for window selection when both sides support it. The point must be inside the clipped region of the shared display. Ignore an invalid pair without sending a full frame. Peers without the capability keep using the region center. See [frame requests](../../protocol/README.md).
 
 ### 5.3 Product UX Invariants (`R-PROD-01..19`)
 

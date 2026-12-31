@@ -51,6 +51,26 @@
       }
     },
     {
+      "id": "CAP-PROTO-04",
+      "area": "protocol",
+      "rule": "R-STATE-01",
+      "summary": "An optional focus travels with its inspection region. It may select a window on the shared screen without expanding the capture scope.",
+      "brain": {
+        "code": ["src/freefall/live/qwen_direct.py"],
+        "tests": ["tests/test_realtime_inspect_roi.py", "tests/test_protocol_spec.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallClient/Capture.swift", "app/Sources/FreefallCore/Protocol.swift"],
+        "tests": ["app/Tests/FreefallClientTests/StarDiveSamplingTests.swift", "app/Tests/FreefallCoreTests/ProtocolSpecTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/session.rs", "clients/protocol/src/lib.rs", "clients/windows/src/frame.rs", "clients/windows/src/win/capture.rs"],
+        "tests": ["clients/core/src/session/feature_tests.rs", "clients/core/tests/spec.rs"]
+      }
+    },
+    {
       "id": "CAP-PRIM-01",
       "area": "primitives",
       "rule": "R-PLAN-03",

@@ -52,6 +52,8 @@ pub struct GrabOptions {
     /// Optional on-demand native ROI sub-region `[x, y, w, h]` on the `0..1000`
     /// normalized grid of the shared surface (`frame.request.region`).
     pub inspect_region: Option<[u32; 4]>,
+    /// Original point on the same normalized surface, for ROI window selection only.
+    pub inspect_focus: Option<[u32; 2]>,
     /// True when capturing a confirmed-unchanged post-action fallback frame
     /// after the idle confirmation window elapsed with zero new OS frames.
     pub idle_confirm: bool,
@@ -116,6 +118,10 @@ pub trait Capture {
     /// True when this backend supports on-demand native physical-pixel ROI
     /// sub-region capture (`frame.inspect.region` capability / `frame.request.region`).
     fn supports_frame_inspect_region(&self) -> bool {
+        false
+    }
+    /// Whether an ROI capture can select windows using the original focus point.
+    fn supports_frame_inspect_region_focus(&self) -> bool {
         false
     }
     /// Exact `[x, y, w, h]` normalized `0..1000` crop bounds of the last

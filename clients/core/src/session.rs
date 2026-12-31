@@ -1006,6 +1006,9 @@ impl<T: Transport> Client<T> {
             if self.b.capture.supports_frame_inspect_region() {
                 capabilities.push("frame.inspect.region".into());
                 capabilities.push("frame.inspect.id".into());
+                if self.b.capture.supports_frame_inspect_region_focus() {
+                    capabilities.push("frame.inspect.region.focus".into());
+                }
             }
         }
         if self.cfg.platform.as_deref() == Some("windows")
@@ -1400,6 +1403,7 @@ impl<T: Transport> Client<T> {
     pub fn stop_seed_live(&mut self) -> Result<(), String> {
         self.seed_live = false;
         self.hosted_qwen_text = false;
+        self.clear_pending_inspect();
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
@@ -1460,6 +1464,7 @@ impl<T: Transport> Client<T> {
             max_edge,
             region: None,
             inspect_id: None,
+            focus: None,
         });
         self.capture_once_with(Some(request), false)
     }
@@ -1472,6 +1477,7 @@ impl<T: Transport> Client<T> {
                 max_edge,
                 region: Some(region),
                 inspect_id: None,
+                focus: None,
             }),
             false,
         )
@@ -1480,6 +1486,7 @@ impl<T: Transport> Client<T> {
     fn capture_once_with(&mut self, inspect: Option<FrameRequest>, idle_confirm: bool) -> Result<bool, String> {
         let inspect_max_edge = inspect.map(|req| req.max_edge.clamp(1280, 4096));
         let inspect_region = inspect.and_then(|req| req.region);
+        let inspect_focus = inspect.and_then(|req| req.focus);
         self.last_inspect_was_roi = false;
         if self.screens_asleep() || self.sharing_stopped()? {
             return Ok(false);
@@ -1516,6 +1523,7 @@ impl<T: Transport> Client<T> {
                 timed: false,
                 inspect_max_edge,
                 inspect_region,
+                inspect_focus,
                 idle_confirm,
             },
         );
@@ -1960,17 +1968,22 @@ impl<T: Transport> Client<T> {
                     && (1280..=4096).contains(&req.max_edge)
                 {
                     let valid_region = match req.region {
-                        None => Some(None),
+                        None if req.focus.is_none() => Some(None),
                         Some([rx, ry, rw, rh])
                             if self.b.capture.supports_frame_inspect_region()
                                 && rx < 1000
                                 && ry < 1000
                                 && (1..=1000).contains(&rw)
-                                && (1..=1000).contains(&rh) =>
+                                && (1..=1000).contains(&rh)
+                                && req.focus.is_none_or(|[fx, fy]| {
+                                    self.b.capture.supports_frame_inspect_region_focus()
+                                        && (rx..=(rx + rw).min(1000)).contains(&fx)
+                                        && (ry..=(ry + rh).min(1000)).contains(&fy)
+                                }) =>
                         {
                             Some(Some([rx, ry, rw, rh]))
                         }
-                        Some(_) => None,
+                        _ => None,
                     };
                     if let Some(region) = valid_region {
                         // Coalesce only full-surface requests. A newer ROI owns its own ID.

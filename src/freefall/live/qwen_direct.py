@@ -168,6 +168,7 @@ from ..stardive.vision import (
     frame_tile_grid_rgb,
     is_cruise_size,
     logical_to_norm,
+    map_crop_region_norm_to_global_norm,
     passthrough_jpeg,
     physical_region_size,
     remap_dsl_command_from_crop,
@@ -326,6 +327,8 @@ def _is_roi_fullscreen_coord_echo(
     cmd: ActionCommand,
     origin_global: tuple[int, int] | None,
     crop_region: tuple[float, float, float, float] | None,
+    *,
+    sent_focus: tuple[int, int] | None = None,
 ) -> bool:
     """Detect when a model copies its preceding full-screen click coords verbatim into an offset ROI."""
     if origin_global is None or crop_region is None:
@@ -344,7 +347,15 @@ def _is_roi_fullscreen_coord_echo(
     # Project the global origin point into the ROI's local 0-1000 grid; ignore fixed points where both coincide.
     local_x = (gx - cx) / cw * 1000.0
     local_y = (gy - cy) / ch * 1000.0
-    return math.hypot(rx - local_x, ry - local_y) >= 60.0
+    if math.hypot(rx - local_x, ry - local_y) >= 60.0:
+        return True
+    # Near a clamped edge a copied point can move the click even below the
+    # usual threshold. Keep true fixed points and equivalent rounded readings.
+    return (
+        sent_focus == origin_global
+        and map_crop_region_norm_to_global_norm(gx, gy, crop_region) != origin_global
+        and map_crop_region_norm_to_global_norm(rx, ry, crop_region) != origin_global
+    )
 
 
 _MAX_STICKY_ROI_STEPS = 24
@@ -441,6 +452,18 @@ class _InspectROIRequest:
     funnel_level: int = 1
     returning_to_parent: bool = False
     sticky: bool = False
+
+    def shifted_focus(self, region: tuple[int, int, int, int]) -> tuple[int, int] | None:
+        """Keep the original point only when clipping moved the centre of this region."""
+        if self.focus is None:
+            return None
+        fx, fy = self.focus
+        x, y, w, h = region
+        if not (x <= fx <= min(1000, x + w) and y <= fy <= min(1000, y + h)):
+            return None
+        if abs(2 * (fx - x) - w) <= 1 and abs(2 * (fy - y) - h) <= 1:
+            return None
+        return self.focus
 
 
 @dataclass(frozen=True)
@@ -4796,8 +4819,8 @@ class QwenDirectLiveAgent:
         next_tier, next_inspect_src = "cruise", "none"
         next_inspect_roi: _InspectROIRequest | None = None
         # Funnel viewport stack holding parent viewports ABOVE the current step:
-        # None = L0 (full-screen overview), (rx, ry, rw, rh) = saved L1/L2 crop region.
-        viewport_stack: list[tuple[int, int, int, int] | None] = []
+        # None = full-screen overview. Keep each saved crop paired with its own point.
+        viewport_stack: list[_InspectROIRequest | None] = []
         roi_origin_global_point: tuple[int, int] | None = None
         roi_echo_retries = 0
         pre_click_done_retries = 0
@@ -5549,6 +5572,7 @@ class QwenDirectLiveAgent:
                 step_action_sigs: list[str] = []
                 turn_steps += 1
                 scaled: ScaledFrame | None = None
+                step_focus_hint: tuple[int, int] | None = None
                 if audio_only_confirm_step:
                     review = ""
                     step_hires = "none"
@@ -5630,8 +5654,13 @@ class QwenDirectLiveAgent:
                                             phys_w, phys_h, step_roi_request.focus
                                         )
                             step_requested_region = req_region
+                            if (
+                                "frame.inspect" in self.s.capabilities
+                                and "frame.inspect.region.focus" in self.s.capabilities
+                            ):
+                                step_focus_hint = step_roi_request.shifted_focus(req_region)
                             native_roi_frame, raw_frame = await self._request_roi_frame(
-                                raw_frame, req_region, authority=turn_authority
+                                raw_frame, req_region, authority=turn_authority, focus=step_focus_hint
                             )
                             step_hires = self._last_hires_status
                             if native_roi_frame is None:
@@ -5855,6 +5884,8 @@ class QwenDirectLiveAgent:
                         break
                     step_crop_box = scaled.crop_box
                     step_crop_region = scaled.crop_region
+                    if native_roi_frame is None:
+                        step_focus_hint = None
                     step_crop_active = step_crop_region is not None or step_crop_box is not None
                     if step_crop_region is not None:
                         last_roi_region = _freeze_crop_region(step_crop_region)
@@ -6161,6 +6192,7 @@ class QwenDirectLiveAgent:
                     step_crop_region=step_crop_region,
                     step_last_roi_region=last_roi_region,
                     step_requested_region=step_requested_region,
+                    step_focus_hint=step_focus_hint,
                     step_crop_active=step_crop_active,
                     step_tier=step_tier,
                     step_pre_click_roi_failed_seq=pre_click_roi_failed_seq,
@@ -6282,17 +6314,31 @@ class QwenDirectLiveAgent:
                                 crop_src_dim=step_crop_src_dim,
                             )
                             continue
-                        if (
-                            step_crop_region is not None
-                            and _is_roi_fullscreen_coord_echo(ev.command, roi_origin_global_point, step_crop_region)
-                            and roi_echo_retries < _MAX_ROI_COORD_ECHO_RETRIES
+                        if step_crop_region is not None and _is_roi_fullscreen_coord_echo(
+                            ev.command, roi_origin_global_point, step_crop_region, sent_focus=step_focus_hint
                         ):
+                            # Only the existing large-offset correction path requests another frame.
+                            if roi_echo_retries >= _MAX_ROI_COORD_ECHO_RETRIES or (
+                                step_focus_hint is not None
+                                and not _is_roi_fullscreen_coord_echo(
+                                    ev.command, roi_origin_global_point, step_crop_region
+                                )
+                            ):
+                                control = "failed"
+                                executed.append(f"{ev.command.verb}->roi_coord_frame_mismatch")
+                                self.stats["last_error"] = "roi_coord_frame_mismatch"
+                                await self._emit_reply(
+                                    "未能核对局部画面里的点击位置，已停止本次操作。", text_input=text_input
+                                )
+                                replied_this_step = True
+                                return
                             rx, ry = int(ev.command.args["x"]), int(ev.command.args["y"])
                             roi_echo_retries += 1
                             next_tier = "inspect"
                             next_inspect_src = "roi_coord_echo"
                             retry_region = step_requested_region or _freeze_crop_region(step_crop_region)
                             next_inspect_roi = _InspectROIRequest(
+                                focus=step_focus_hint,
                                 exact_region=retry_region,
                                 sticky=True,
                                 funnel_level=max(1, len(viewport_stack)),
@@ -6802,6 +6848,20 @@ class QwenDirectLiveAgent:
                         elif control == "inspect" and cmd.verb == "inspect":
                             next_tier = "inspect"
                             next_inspect_src = "model"
+                            if (
+                                step_crop_region is not None
+                                and "x" in cmd.args
+                                and "y" in cmd.args
+                                and len(viewport_stack) < _MAX_FUNNEL_DEPTH
+                            ):
+                                viewport_stack.append(
+                                    _InspectROIRequest(
+                                        exact_region=_freeze_crop_region(step_crop_region),
+                                        focus=step_focus_hint,
+                                        returning_to_parent=True,
+                                        funnel_level=max(1, len(viewport_stack)),
+                                    )
+                                )
                             if all(k in cmd.args for k in ("x", "y", "w", "h")):
                                 roi_origin_global_point = None
                                 roi_echo_retries = 0
@@ -6812,8 +6872,6 @@ class QwenDirectLiveAgent:
                                     int(cmd.args["h"]),
                                 )
                                 if step_crop_region is not None:
-                                    if len(viewport_stack) < _MAX_FUNNEL_DEPTH:
-                                        viewport_stack.append(_freeze_crop_region(step_crop_region))
                                     next_inspect_roi = _InspectROIRequest(
                                         bbox=bbox_arg,
                                         parent_region=step_crop_region,
@@ -6826,8 +6884,6 @@ class QwenDirectLiveAgent:
                             elif "x" in cmd.args and "y" in cmd.args:
                                 focus_arg = (int(cmd.args["x"]), int(cmd.args["y"]))
                                 if step_crop_region is not None:
-                                    if len(viewport_stack) < _MAX_FUNNEL_DEPTH:
-                                        viewport_stack.append(_freeze_crop_region(step_crop_region))
                                     next_inspect_roi = _InspectROIRequest(
                                         focus=focus_arg,
                                         parent_region=step_crop_region,
@@ -6842,11 +6898,7 @@ class QwenDirectLiveAgent:
                             elif step_crop_active and viewport_stack:
                                 parent = viewport_stack.pop()
                                 if parent is not None and self._can_native_roi():
-                                    next_inspect_roi = _InspectROIRequest(
-                                        exact_region=parent,
-                                        funnel_level=max(1, len(viewport_stack)),
-                                        returning_to_parent=True,
-                                    )
+                                    next_inspect_roi = parent
                                 else:
                                     last_roi_region = None
                                     next_inspect_roi = None
@@ -7759,6 +7811,7 @@ class QwenDirectLiveAgent:
                         next_tier = "inspect"
                         next_inspect_src = "sticky_roi"
                         next_inspect_roi = _InspectROIRequest(
+                            focus=step_focus_hint,
                             exact_region=retry_reg,
                             sticky=True,
                             funnel_level=max(1, len(viewport_stack)),
@@ -7772,11 +7825,7 @@ class QwenDirectLiveAgent:
                         if parent is not None and self._can_native_roi() and native_roi_frame is not None:
                             next_tier = "inspect"
                             next_inspect_src = "model"
-                            next_inspect_roi = _InspectROIRequest(
-                                exact_region=parent,
-                                funnel_level=max(1, len(viewport_stack)),
-                                returning_to_parent=True,
-                            )
+                            next_inspect_roi = parent
                     elif (
                         native_roi_frame is not None
                         and step_crop_region is not None
@@ -7790,6 +7839,7 @@ class QwenDirectLiveAgent:
                         next_tier = "inspect"
                         next_inspect_src = "sticky_roi"
                         next_inspect_roi = _InspectROIRequest(
+                            focus=step_focus_hint,
                             exact_region=_freeze_crop_region(step_crop_region),
                             sticky=True,
                             funnel_level=1,
@@ -8438,6 +8488,7 @@ class QwenDirectLiveAgent:
         prev_frame: Frame,
         region_norm: tuple[int, int, int, int],
         *,
+        focus: tuple[int, int] | None = None,
         authority: _TurnAuthority | None = None,
     ) -> tuple[Frame | None, Frame]:
         """Ask a `frame.inspect.region`-capable client for one native physical-pixel ROI frame."""
@@ -8471,6 +8522,7 @@ class QwenDirectLiveAgent:
                 max_edge=INSPECT_CAPTURE_MAX_EDGE,
                 region=list(region_norm),
                 **({"inspect_id": inspect_id} if inspect_id is not None else {}),
+                **({"focus": list(focus)} if focus is not None else {}),
             )
             wait_task = asyncio.create_task(
                 self.s.roi_ring.wait_for(

@@ -729,6 +729,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         var maxEdge: Int
         var region: [Int]?
         var inspectID: UInt32? = nil
+        var focus: [Int]? = nil
     }
 
     private var pendingInspect: PendingInspect?
@@ -759,13 +760,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         fullHeight: Int,
         area: DisplayGeometry,
         normRegion: [Int],
+        focus: [Int]? = nil,
         windowBounds: [(x: Double, y: Double, w: Double, h: Double)] = [],
         visibleWindows: [VisibleWindow] = [],
         preferredPID: pid_t? = nil
     ) -> (pixelRect: CGRect, subArea: DisplayGeometry, cropRegion: [Double])? {
-        guard normRegion.count == 4, fullWidth > 0, fullHeight > 0, area.widthPt > 0, area.heightPt > 0 else { return nil }
+        guard FrameRequest.validRegion(normRegion, focus: focus), fullWidth > 0, fullHeight > 0,
+              area.widthPt > 0, area.heightPt > 0 else { return nil }
         let rx = normRegion[0], ry = normRegion[1], rw = normRegion[2], rh = normRegion[3]
-        guard rx >= 0, ry >= 0, rx < 1000, ry < 1000, rw > 0, rh > 0, rw <= 1000, rh <= 1000 else { return nil }
 
         let areaWPx = Double(fullWidth)
         let areaHPx = Double(fullHeight)
@@ -806,8 +808,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             : windowBounds.map { VisibleWindow(pid: 0, x: $0.x, y: $0.y, w: $0.w, h: $0.h) }
 
         if !allWindows.isEmpty {
-            let centerX = (px1 + px2) / 2.0
-            let centerY = (py1 + py2) / 2.0
+            // The midpoint of a clamped region may be over a different window.
+            let centerX = focus.map { Double($0[0]) * areaWPx / 1000.0 } ?? (px1 + px2) / 2.0
+            let centerY = focus.map { Double($0[1]) * areaHPx / 1000.0 } ?? (py1 + py2) / 2.0
             let scaleX = areaWPx / area.widthPt
             let scaleY = areaHPx / area.heightPt
             let totalArea = max(1.0, areaWPx * areaHPx)
@@ -893,7 +896,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                         let foregroundCompact = clipped[0..<idx].filter { $0.pid == pref && $0.areaFrac < 0.50 }
                         if let near = foregroundCompact.first(where: { distancePt(centerX, centerY, to: $0) <= 48.0 }) {
                             chosen = near
-                        } else if edgeClamped,
+                        } else if focus == nil, edgeClamped,
                                   let inside = foregroundCompact.first(where: {
                                       let wcx = ($0.x1 + $0.x2) / 2.0
                                       let wcy = ($0.y1 + $0.y2) / 2.0
@@ -997,11 +1000,14 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Capture one fresh frame at up to `maxEdge` pixels on its long edge
     /// (or native physical pixels of `region` when supplied) through the current
     /// content filter, mask and geometry checks.
-    func requestInspectSnapshot(maxEdge: Int, region: [Int]? = nil, inspectID: UInt32? = nil) {
+    func requestInspectSnapshot(maxEdge: Int, region: [Int]? = nil, inspectID: UInt32? = nil, focus: [Int]? = nil) {
+        if let focus {
+            guard let region, FrameRequest.validRegion(region, focus: focus) else { return }
+        }
         let clamped = min(max(maxEdge, options.maxEdge), 4096)
         queue.async { [weak self] in
             guard let self, !self.stopped, self.lastHold == nil else { return }
-            self.requestSnapshot(.inspect(PendingInspect(maxEdge: clamped, region: region, inspectID: inspectID)))
+            self.requestSnapshot(.inspect(PendingInspect(maxEdge: clamped, region: region, inspectID: inspectID, focus: focus)))
         }
     }
 
@@ -1144,7 +1150,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                         }()
                         guard let bounds = Self.resolveROIPixelBounds(
                             fullWidth: fullW, fullHeight: fullH, area: roi.surfaceArea, normRegion: roi.normRegion,
-                            visibleWindows: roiWindows, preferredPID: preferredPID
+                            focus: request.focus, visibleWindows: roiWindows, preferredPID: preferredPID
                         ) else { return }
                         self.emitROISnapshot(pb, fullWidth: fullW, fullHeight: fullH,
                                              pixelRect: bounds.pixelRect, outputMaxEdge: roi.outputMaxEdge,

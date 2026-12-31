@@ -1205,6 +1205,9 @@ def test_qwen_direct_native_roi_closed_loop_4arg_box_auto_focus_and_fallback(cap
 def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monkeypatch):
     """ROI steps must never inject conflicting '切换到全屏高清大图' or global-coord review hints."""
 
+    full_jpg = _jpeg_bytes(_noisy_rgb(1024, 640, seed=13, scale=2), quality=85)
+    crop_jpg = _jpeg_bytes(_noisy_rgb(992, 640, seed=61, scale=2), quality=90, subsampling=0)
+
     class _NoChangeNativeWS:
         def __init__(self, holder: list[Session | None]):
             self._holder = holder
@@ -1219,8 +1222,8 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
                 loop = asyncio.get_running_loop()
                 seq = max(s.ring.seq, s.roi_ring.seq) + 1
                 ts = s.clock.now() + 0.01
-                w, h = 992, 640
-                img = _jpeg_bytes(_noisy_rgb(w, h, seed=61, scale=2), quality=90, subsampling=0)
+                cropped = "region" in msg["data"]
+                w, h, img = (992, 640, crop_jpg) if cropped else (1024, 640, full_jpg)
                 meta_data = {
                     "seq": seq,
                     "width": w,
@@ -1228,8 +1231,9 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
                     "display": 1,
                     "scale": 2,
                     "captured": ts,
-                    "crop_region": [500.0, 400.0, 332.0, 332.0],
                 }
+                if cropped:
+                    meta_data["crop_region"] = [500.0, 400.0, 332.0, 332.0]
                 loop.call_soon(s.media, HEADER.pack(1, ts, seq) + img)
                 meta = json.dumps(
                     {"type": "media.frame.meta", "id": f"m_{seq}", "session": s.id, "ts": ts, "data": meta_data}
@@ -1272,8 +1276,7 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
         )
         s.live = agent
         await agent.start()
-        init_jpg = _jpeg_bytes(_noisy_rgb(1024, 640, seed=13, scale=2), quality=85)
-        s.media(HEADER.pack(1, 0.1, 1) + init_jpg)
+        s.media(HEADER.pack(1, 0.1, 1) + full_jpg)
         await s.receive(
             json.dumps(
                 {
@@ -1296,6 +1299,8 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
     assert "在整屏坐标" not in ad.texts[1]
     assert "全屏高清图" not in ad.texts[1]
     assert "局部高清聚焦" in ad.texts[1]
+    # Step 3 must consume the requested full frame, not fall back to the first one after a timeout.
+    assert ad.frames[2].seq == 3 and ad.frames[2].crop_region is None
     # Step 4 (auto-focus ROI while click_zones has hits==3 & zone.prompted==False) must strip global-coord review lines.
     assert ad.frames[3].crop_region is not None
     assert "在整屏坐标" not in ad.texts[3]
@@ -2262,6 +2267,99 @@ def test_downscaled_cruise_click_triggers_pre_click_native_roi_confirm_before_di
     ws_to, _ad_to = asyncio.run(run_timeout_fallback())
     assert len(ws_to.requests) == 1
     assert len(ws_to.executed_lines) == 1
+
+
+@pytest.mark.parametrize(
+    "point, initial, commands, expected",
+    [
+        (False, "inspect 20 30", ["wait 20"], [None, None]),
+        (True, "inspect 250 250", ["wait 20"], [None, None]),
+        (True, "inspect 20 30", ["wait 20"], [[20, 30], [20, 30]]),
+        (True, "click 20 30", ["wait 20"], [[20, 30], [20, 30]]),
+        (True, "inspect 20 30", ["inspect 40 60", "inspect"], [[20, 30], [20, 30], [20, 30]]),
+        (True, "inspect 20 30", ["inspect"], [[20, 30], None]),
+        (True, "inspect 20 30", ["click 20 30"], [[20, 30]]),
+        (True, "inspect 120 100", ["click 120 100"] * 3, [[120, 100]] * 3),
+    ],
+)
+@pytest.mark.parametrize("tagged", [False, True])
+def test_native_inspect_binds_the_displaced_point_to_its_own_region(
+    monkeypatch, point, initial, commands, expected, tagged
+):
+    async def run():
+        ws = AsyncMock(request=None)
+        session = Session(Config(provider="fake:scripted", stt="none"), ws)
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        if tagged:
+            session.capabilities.add("frame.inspect.id")
+        if point:
+            session.capabilities.add("frame.inspect.region.focus")
+        session.displays = {1: {"id": 1, "width_pt": 3840, "height_pt": 2160, "scale": 1, "origin": [-3840, 0]}}
+        replies = [cmd + "\n" for cmd in [initial, *commands, "done ok"]]
+        adapter = _RecordingRealtimeAdapter(monkeypatch, replies)
+        agent = session.live = QwenDirectLiveAgent(session, adapter=adapter, db_path=":memory:")
+        requests = []
+        image = _jpeg_bytes(Image.new("RGB", (1280, 720), "blue"))
+
+        async def show(seq, region=None):
+            data = {"width": 1280, "height": 720, "display": 1, "seq": seq, "scale": 1}
+            if region is not None:
+                data["crop_region"] = region
+                if tagged:
+                    data["inspect_id"] = requests[-1]["inspect_id"]
+            await session.receive(HEADER.pack(1, float(seq), seq) + image)
+            await session.receive(
+                json.dumps(
+                    {"id": f"m{seq}", "session": session.id, "type": "media.frame.meta", "ts": seq, "data": data}
+                )
+            )
+
+        async def send(raw):
+            msg = json.loads(raw)
+            if msg["type"] == "frame.request":
+                req = msg["data"]
+                requests.append(req)
+                region = req.get("region")
+                # Without the point the same edge request frames the neighbouring window.
+                if region == [0, 0, 500, 500] and "focus" not in req:
+                    region = [111, 112, 277, 277]
+                await show(len(requests) + 1, region)
+
+        ws.send.side_effect = send
+        await agent.start()
+        try:
+            await show(1)
+            await agent._run_utterance(None, "查看左上角图标", text_input=True)
+            assert requests[0]["region"] == [0, 0, 500, 500]
+            assert all(("inspect_id" in r) == (tagged and "region" in r) for r in requests)
+            assert [r.get("focus") for r in requests] == expected
+            assert all("focus" not in r for r, f in zip(requests, expected) if f is None)
+            assert adapter.frames[1].crop_region == ((0, 0, 500, 500) if expected[0] else (111, 112, 277, 277))
+            assert not any(json.loads(c.args[0])["type"] == "computer.commands" for c in ws.send.await_args_list)
+            if commands[-1] == "inspect" and len(commands) == 1:
+                assert "region" not in requests[-1]
+            if commands[-1].startswith("click "):
+                assert agent.stats["last_error"] == "roi_coord_frame_mismatch"
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_edge_echo_preserves_true_fixed_points_and_rounded_local_coordinates():
+    from freefall.live.qwen_direct import _is_roi_fullscreen_coord_echo
+
+    def echo(point, local, rect=(0.0, 0.0, 500.0, 500.0)):
+        cmd = ActionCommand("click", {"x": local[0], "y": local[1]})
+        return _is_roi_fullscreen_coord_echo(cmd, point, rect, sent_focus=point)
+
+    assert echo((20, 30), (20, 30))
+    assert not echo((20, 30), (40, 60))
+    assert not echo((2, 2), (3, 3))
+    assert not echo((0, 0), (0, 0))
+    assert not echo((1000, 1000), (1000, 1000), (500.0, 500.0, 500.0, 500.0))
 
 
 def test_funnel_geometry_helpers_l1_window_discovery_and_l2_strict_narrowing():

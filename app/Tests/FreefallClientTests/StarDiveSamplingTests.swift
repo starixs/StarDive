@@ -1688,6 +1688,68 @@ import Testing
         }
     }
 
+    @Test func clampedInspectUsesTheOriginalPointAtBothZoomLevels() throws {
+        let area = DisplayGeometry(id: 2, x: -1920, y: -60, widthPt: 1920, heightPt: 1080, scale: 2)
+        typealias Window = ScreenCapturer.VisibleWindow
+        func crop(_ region: [Int], _ focus: [Int]?, _ windows: [Window]) throws -> CGRect {
+            try #require(ScreenCapturer.resolveROIPixelBounds(
+                fullWidth: 3840, fullHeight: 2160, area: area, normRegion: region, focus: focus,
+                visibleWindows: windows, preferredPID: 17
+            )).pixelRect
+        }
+        let upperLeft = [0, 0, 500, 500]
+        let compact = Window(pid: 17, x: area.x + 320, y: area.y + 144, w: 320, h: 252)
+        let background = Window(pid: 18, x: area.x, y: area.y, w: area.widthPt, h: area.heightPt)
+        let windows = [compact, background]
+        let legacy = try crop(upperLeft, nil, windows)
+        #expect(!legacy.contains(CGPoint(x: 77, y: 65)))
+        #expect(try crop(upperLeft, [250, 250], windows) == legacy)
+        #expect(try crop(upperLeft, [20, 30], windows) == CGRect(x: 0, y: 0, width: 1920, height: 1080))
+
+        let strip = Window(pid: 17, x: area.x + 205, y: area.y + 100, w: 600.5, h: 90.5)
+        let narrow = [0, 0, 282, 282]
+        #expect(try crop(narrow, nil, [strip]).minX == 410)
+        #expect(try crop(narrow, [20, 30], [strip]) == CGRect(x: 0, y: 0, width: 1083, height: 610))
+
+        // A genuine near miss at 48 points still favors the preferred foreground window.
+        let near = Window(pid: 17, x: area.x + 1008, y: area.y + 335, w: 767.5, h: 410)
+        let rescued = try crop([250, 250, 500, 500], [500, 500], [near, background])
+        #expect(rescued.minX > 1920 && rescued.maxX >= 3551)
+    }
+
+    @Test func queuedInspectReplacesTheRegionAndFocusTogether() throws {
+        var sent: [CapturedFrame] = []
+        var options = CaptureOptions()
+        options.emitTileGrid = false
+        let c = ScreenCapturer(options: options, clock: SessionClock()) { sent.append($0) }
+        defer { c.stop() }
+        c.display = DisplayGeometry(id: 2, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 1)
+        c.fullDisplay = c.display
+        c.secureFields = { _ in .mask([]) }
+        c.frontmostAppPID = { 17 }
+        c.onScreenWindows = { [.init(pid: 17, x: 225, y: 150, w: 190, h: 100)] }
+        var callbacks: [(CVPixelBuffer?) -> Void] = []
+        c.snapshot = { _, done in callbacks.append(done) }
+        let region = [0, 0, 500, 500]
+        c.requestInspectSnapshot(maxEdge: 1280, focus: [20, 30])
+        c.queue.sync {}
+        #expect(callbacks.isEmpty)
+        c.requestInspectSnapshot(maxEdge: 1280)
+        c.requestInspectSnapshot(maxEdge: 1280, region: region, inspectID: 21, focus: [250, 250])
+        c.requestInspectSnapshot(maxEdge: 1280, region: region, inspectID: 22, focus: [20, 30])
+        c.requestInspectSnapshot(maxEdge: 1280, region: region, inspectID: 23, focus: [501, 30])
+        c.queue.sync {}
+        try #require(callbacks.count == 1)
+        callbacks[0](nil)
+        c.queue.sync {}
+        try #require(callbacks.count == 2)
+        callbacks[1](try Self.makeSolidPB(width: 1280, height: 800, gray: 80))
+        c.queue.sync {}
+        #expect(sent.count == 1)
+        #expect(sent.first?.cropRegion == [0, 0, 500, 500])
+        #expect(sent.first?.inspectID == 22)
+    }
+
     @Test func resolveROIPixelBoundsFunnelL2SubRegionNeverReExpandsToFullWindow() throws {
         let retina = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1470, heightPt: 956, scale: 2)
         let mediumWin = ScreenCapturer.VisibleWindow(pid: 8193, x: 350, y: 120, w: 723, h: 625)
@@ -1898,6 +1960,7 @@ import Testing
         #expect(session.capabilities.contains("frame.inspect"))
         #expect(session.capabilities.contains("frame.inspect.region"))
         #expect(session.capabilities.contains("frame.inspect.id"))
+        #expect(session.capabilities.contains("frame.inspect.region.focus"))
 
         let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
         let full = CapturedFrame(jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), seq: 1, ts: 1.0, width: 1088, height: 704,

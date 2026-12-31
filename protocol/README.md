@@ -25,6 +25,21 @@ validates against the schema; binary frames carry media with a 13-byte header
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests.
 
+A client that supports `frame.inspect` and `frame.inspect.region` may also
+advertise `frame.inspect.region.focus`. For a point inspection near the
+edge of the shared surface, clamping the region can shift its center away
+from the point. Only with all three capabilities may the brain send the
+original `focus` with `frame.request.region`. Both use the same 0..1000
+coordinates on the shared surface. For example, `[0, 0, 500, 500]` can be
+the region for either `[20, 30]` or `[250, 250]`.
+
+Use the point for window selection when present, and the region center
+otherwise. A focus requires a region and must fall within its clipped
+bounds, including the edges. Discard an invalid pair without falling back
+to a full capture. Keep the pair together when queuing or replacing the
+request. The returned `crop_region` still describes the pixels actually
+sent. This hint neither authorizes input nor changes the shared surface.
+
 For `task.activate`, `task.dismiss` and `task.finish`, send the `task_id` from
 `task.updated` as a positive integer or a string of ASCII decimal digits.
 The brain treats malformed or out-of-range IDs as unknown tasks and leaves
