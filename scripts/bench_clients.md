@@ -56,6 +56,7 @@ fixture's observed state for the requested intention:
 Each complete triple compares the same intention and layout on all three
 clients. A missing client, missing observation or unknown state is not a
 successful triple. Stale mapping, lost focus and input after stop are
-separate failure reasons. Exit 1 indicates a mismatch or incomplete
-submitted observation. Exit 2 indicates invalid input. Inspect coverage
-even on exit 0. An untested combination stays not_run.
+separate failure reasons. Without observations, exit 0 covers planning only.
+For each supplied layer, all planned rows are required. A missing combination
+is printed as not_run and exits 2. Invalid input exits 2. An observed
+mismatch or unverified action exits 1. An unrequested layer stays not_run.

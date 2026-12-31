@@ -15,6 +15,7 @@ from ..runtime import StarDiveRuntime
 from ..vision import ClickCalibration
 from .chrome_cdp_env import ChromeCDPEnv
 from .runner import build_orthogonal_adapters
+from .verdict import INVALID, result_code
 
 
 class _ChromeCase(TypedDict):
@@ -93,12 +94,12 @@ async def run_chrome_eval_cli(args) -> int:
     html_path = Path(args.html).expanduser().resolve()
     if not html_path.is_file():
         print(f"HTML file not found: {html_path}")
-        return 1
+        return INVALID
 
     adapters = build_orthogonal_adapters(args.models)
     if not adapters:
         print("No adapters configured.")
-        return 1
+        return INVALID
 
     audio_map = {c["case_id"]: synthesize_mandarin_pcm(c["utterance"]) for c in CHROME_CASES}
     env = ChromeCDPEnv(html_path)
@@ -194,4 +195,9 @@ async def run_chrome_eval_cli(args) -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\nSaved Real Chrome CDP E2E report -> {out_p}")
-    return 0
+    return result_code(
+        (label for label, _ in adapters),
+        (case["case_id"] for case in CHROME_CASES),
+        results,
+        report_only=getattr(args, "report_only", False),
+    )

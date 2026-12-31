@@ -57,7 +57,10 @@ class Client:
                 result["error"] = "stale_target"
             await self.session.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
             if self.outcome in {"success", "refused"}:
-                asyncio.get_running_loop().call_soon(self.frame, len(self.commands) + 1)
+                # An idle screen update can advance the frame sequence without a command.
+                asyncio.get_running_loop().call_soon(
+                    lambda: self.frame(max(self.session.ring.seq, self.session.roi_ring.seq) + 1)
+                )
 
 
 @pytest.mark.parametrize("outcome", ["success", "refused", "missing", "takeover", "frozen"])

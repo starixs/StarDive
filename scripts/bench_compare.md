@@ -70,8 +70,10 @@ clock. Endpoint-only replays have no task success flag and are not accepted.
   repeated keys within a JSON object, such as two `ok` fields in one trial.
   A mismatched trial plan, incompatible settings or differing input
   fingerprints suppresses paired estimates and exits 1.
-  Parse or usage errors exit 2. A valid comparison exits 0 even if it
-  identifies a regression.
+  Parse or usage errors exit 2. A paired comparison exits 1 if any task on
+  the right failed, even when both versions failed that task. A valid pair
+  can be examined with `--report-only` regardless of score. That option
+  cannot make an unpaired comparison valid. Timings remain descriptive.
 - For 20 or more case families, the script resamples whole families 2,000
   times using a fixed seed and reports the central 95% interval for the
   difference in success rates in percentage points. Repeated trials of a
