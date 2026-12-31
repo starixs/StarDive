@@ -813,7 +813,8 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     from .audio.stt import LOCAL_VENDOR, language_name, probe_local
 
     vendor, _ = split_spec(cfg.stt)
-    lang = f", language {language_name(cfg.stt_language)}" if cfg.stt_language else ", language auto"
+    spoken = _speech_language_fallback(cfg) or language_name(cfg.stt_language) or "auto"
+    lang = f", language {spoken}"
     if vendor == "fake":
         return f"{cfg.stt} (scripted, no audio is sent anywhere){lang}", None
     if vendor == "off":
@@ -869,6 +870,24 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
         f"Voice is set to stay on this Mac, but no local Whisper server answers at {base}. "
         f"Start one (README: Voice that stays on your Mac): {LOCAL_STT_START}"
     )
+
+
+def _speech_language_fallback(cfg: Config) -> str | None:
+    """Explain a rejected hint using the same language list as the recognizer."""
+    from .audio import local_speech
+    from .audio.stt import language_name, normalize_language
+
+    model = local_speech.MODELS.get(cfg.stt)
+    if model is None:
+        return None
+    hint = normalize_language(cfg.stt_language)
+    if not hint:
+        return None
+    if (model.backend == "sherpa-sensevoice" and hint not in model.languages) or (
+        model.backend == "mlx-qwen3-asr" and hint not in local_speech.QWEN_LANG_NAMES
+    ):
+        return f"auto ({cfg.stt} cannot use the {language_name(hint)} language hint)"
+    return None
 
 
 def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | None]:
@@ -1432,6 +1451,8 @@ def cmd_run(args) -> int:
         if local_speech.is_local(cfg.stt) and (why := local_speech.problem(cfg.stt)):
             print(f"error: {why}", file=sys.stderr)
             return 2
+        if fallback := _speech_language_fallback(cfg):
+            print(f"speech-to-text language: {fallback}", file=sys.stderr)
     if split_spec(cfg.provider)[0] == "fake":
         print(
             f"refusing run: {cfg.provider} is a scripted model that does not look at the screen. "
@@ -2126,7 +2147,9 @@ def serve_notes(cfg: Config) -> list[str]:
         except LocalURLError as exc:
             notes.append(f"speech-to-text {cfg.stt} is refused: {exc}")
     if cfg.stt_language:
-        notes.append(f"spoken language: {language_name(cfg.stt_language)} ({cfg.stt_language})")
+        name = language_name(cfg.stt_language)
+        spoken = _speech_language_fallback(cfg) or (f"{name} ({cfg.stt_language})" if name else "auto")
+        notes.append(f"spoken language: {spoken}")
     return notes
 
 

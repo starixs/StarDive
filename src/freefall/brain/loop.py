@@ -2489,6 +2489,15 @@ class Brain:
         self._watch_turn()
         return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
 
+    def _skipped_whole_turn(self, result: RunResult) -> bool:
+        """Mark the run stuck when the repeat guard skipped every action in this turn."""
+        acts = self._turn_actions
+        if not acts or len(self._repeat_blocked) != len(acts):
+            return False
+        result.status = "stuck"
+        result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
+        return True
+
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
         True when the turn only tried to repeat itself again (every action
@@ -2559,9 +2568,7 @@ class Brain:
         else:
             self._repeat_streak = 0
         self._prev_actions = list(acts)
-        if len(self._repeat_blocked) == len(acts):
-            result.status = "stuck"
-            result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
+        if self._skipped_whole_turn(result):
             return True
         if self._repeat_streak == 1:
             self.feedback.append(
@@ -3878,6 +3885,10 @@ class Brain:
                 # answers with a new request.
                 result.status, result.summary = "asked", self.said[-1]
                 self._log("asked", turn=turn, said=self.said[-1])
+                break
+            if self._done_summary is not None and self._skipped_whole_turn(result):
+                # A high verifier score cannot make a skipped input take effect.
+                self._log("done_check", ok=False, reason="every action was skipped as a repeat")
                 break
             if self._done_summary is not None:
                 summary = self._done_summary
