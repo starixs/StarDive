@@ -293,6 +293,26 @@
       }
     },
     {
+      "id": "CAP-UX-07",
+      "area": "ux",
+      "rule": "R-PROD-14",
+      "summary": "Keep the current silence deadline across unrelated preferences. The shared brain chooses fixed transcription notices by session capabilities and provider.",
+      "brain": {
+        "code": ["src/freefall/live/ark.py", "src/freefall/live/base.py", "src/freefall/live/seed_realtime.py"],
+        "tests": ["tests/test_ark_live.py", "tests/test_seed_realtime.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["app/Tests/FreefallAppTests/IdleSilenceAutoPauseTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/ui/app.js"],
+        "tests": ["clients/windows-app/tests/gateway_live.cjs"]
+      }
+    },
+    {
       "id": "CAP-UX-01",
       "area": "ux",
       "rule": "R-PROD-12",

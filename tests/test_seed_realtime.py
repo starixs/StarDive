@@ -745,6 +745,27 @@ def test_hosted_voice_uses_only_raixis_bearer(peer, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        (404, "锐识实时语音服务拒绝了请求"),
+        (502, "锐识实时服务暂不可用，请稍后重试。"),
+        (None, "锐识实时语音连接超时，请稍后重试。"),
+    ],
+)
+def test_seed_connect_notice_keeps_direct_and_hosted_context_separate(status, expected):
+    notice = seed.SeedRealtimeBackend._connection_notice
+    direct = SimpleNamespace(_hosted_session=False, terminal_error=None)
+    hosted = SimpleNamespace(_hosted_session=True, terminal_error=None)
+    fallback = (
+        "Seed-Realtime connection timed out" if status is None else f"Seed-Realtime connection refused (HTTP {status})"
+    )
+    assert notice(direct, fallback, status=status) == fallback
+    assert direct.terminal_error is None
+    assert notice(hosted, fallback, status=status) == expected
+    assert hosted.terminal_error == expected
+
+
 def test_hosted_reconnect_rejects_replayed_replies():
     b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_reconnect")
     assert [e.kind for e in b._events({"type": "response.created", "response_id": "old"})] == ["unprompted"]

@@ -28,7 +28,7 @@ from freefall.config import SEED_REALTIME, ws_proxy
 from freefall.providers.base import ProviderError
 from freefall.redact import error_text, redact_provider_text
 from freefall.types import Frame, ToolSpec
-from freefall.live.base import LiveEvent, Usage, resample_pcm16
+from freefall.live.base import LiveEvent, Usage, raixis_voice_notice, resample_pcm16
 from freefall.live.local_wake import VoiceContext, VoiceContextChanged
 
 _log = logging.getLogger(__name__)
@@ -494,6 +494,15 @@ class SeedRealtimeBackend:
             raise ValueError("Cannot rebind an active or direct voice connection")
         self._hosted_session = sid
 
+    def _connection_notice(self, direct: str, *, status: int | None = None) -> str:
+        """The lazy wake loop reports terminal_error when a hosted connection ends."""
+        if not self._hosted_session:
+            return direct
+        self.terminal_error = (
+            raixis_voice_notice(status) if status is not None else "锐识实时语音连接超时，请稍后重试。"
+        )
+        return self.terminal_error
+
     async def connect(self, system: str | Callable[[], str], tools: Sequence[ToolSpec]) -> None:
         self.terminal_error = None
         payload = {
@@ -646,10 +655,11 @@ class SeedRealtimeBackend:
                 raise ProviderError(self.terminal_error) from None
             if code in (401, 403):
                 raise ProviderError("Check your Doubao Voice API key and Seed-Realtime access") from None
-            raise ProviderError(f"Seed-Realtime connection refused (HTTP {code})") from None
+            direct = f"Seed-Realtime connection refused (HTTP {code})"
+            raise ProviderError(self._connection_notice(direct, status=code)) from None
         except TimeoutError:
             _log.warning("seed_realtime_connect_timeout hosted=%s", bool(self._hosted_session))
-            raise ProviderError("Seed-Realtime connection timed out") from None
+            raise ProviderError(self._connection_notice("Seed-Realtime connection timed out")) from None
         except Exception as exc:
             _log.warning(
                 "seed_realtime_connect_error hosted=%s exc_type=%s err=%s",

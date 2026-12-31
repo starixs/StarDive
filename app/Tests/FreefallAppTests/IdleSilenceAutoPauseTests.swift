@@ -64,6 +64,36 @@ struct IdleSilenceAutoPauseTests {
         #expect(fallback.idlePauseMinutes == 5)
     }
 
+    @Test func anUnrelatedPreferencePreservesTheExistingIdleDeadline() throws {
+        let suite = "IdleSilenceAutoPauseTests.\(UUID().uuidString)"
+        let store = try #require(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let mic = IdleTestMic()
+        let (state, client, _, sent) = makeOfficialState(store: store, mic: mic)
+        var now: TimeInterval = 100
+        state.audioClock = { now }
+        state.idlePauseMinutes = 1
+        var deadlines: [(TimeInterval, DispatchWorkItem)] = []
+        state.scheduleIdlePause = { delay, work in deadlines.append((now + delay, work)) }
+
+        let island = IslandSession(state: state)
+        island.send(.invoke)
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)
+        ]))
+        let (due, item) = try #require(deadlines.first)
+        #expect(due == 160)
+        now = 159
+        state.updateDaily.toggle()
+        #expect(state.liveReady && !item.isCancelled)
+        #expect(deadlines.count == 1)
+        now = due
+        item.perform()
+        #expect(state.pausedByIdleSilence && !state.live)
+        #expect(mic.stops == 1 && sent().last?.type == EventType.liveStop)
+    }
+
     @Test func silenceTimeoutAutoPausesListeningTriggersAutoDismissAndResumesOnInvoke() {
         let suite = "IdleSilenceAutoPauseTests.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suite)!

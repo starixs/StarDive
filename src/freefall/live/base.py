@@ -15,6 +15,17 @@ from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
 
 
+def raixis_voice_notice(status: int) -> str:
+    """Fixed UI text for a speech failure outside the known terminal status map."""
+    if status == 422:
+        return "本次内容未通过安全审核，请调整后重试"
+    if status == 429:
+        return "锐识实时语音请求过多，请稍后重试"
+    if 400 <= status < 500:
+        return "锐识实时语音服务拒绝了请求"
+    return "锐识实时服务暂不可用，请稍后重试。"
+
+
 class MissingLiveKey(ProviderError):
     """A missing credential shared by all fallback models for this provider."""
 

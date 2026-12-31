@@ -4293,9 +4293,6 @@ function island(){
       if(submitted)localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
     }
   }
-  addEventListener("storage",e=>{
-    if(e.key===prefKey()&&live)live.rescheduleIdlePause?.();
-  });
   addEventListener("pagehide",()=>{
     try{
       if(recording){generation++;recording.cancel();}
@@ -4717,6 +4714,7 @@ function island(){
     if(before.read!==after.read)live?.syncPlayback?.();
     if(before.voiceShortcut!==after.voiceShortcut||before.taskShortcut!==after.taskShortcut)view?.render();
     const beforeOpts=sessionOptions(before), afterOpts=sessionOptions(after);
+    if(e.newValue&&before.idlePauseMinutes!==after.idlePauseMinutes)live?.rescheduleIdlePause?.();
     if(e.newValue&&JSON.stringify(beforeOpts)===JSON.stringify(afterOpts))return;
     const {taskTokenLimit:_bLimit,taskTokenLimitExplicit:_bExplicit,...beforeOther}=beforeOpts;
     const {taskTokenLimit:_aLimit,taskTokenLimitExplicit:_aExplicit,...afterOther}=afterOpts;
