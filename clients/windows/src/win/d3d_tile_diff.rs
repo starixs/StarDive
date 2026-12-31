@@ -388,6 +388,7 @@ pub struct D3dTileDiffer {
     /// True only when `pending_tex` holds an uncommitted changed frame (prevents
     /// re-promoting stale VRAM pixels on a subsequent unchanged heartbeat commit).
     pending_tex_valid: bool,
+    pending_content_dims: Option<(u32, u32)>,
 }
 
 impl D3dTileDiffer {
@@ -482,6 +483,7 @@ impl D3dTileDiffer {
             pending_summary: None,
             pending_tex: None,
             pending_tex_valid: false,
+            pending_content_dims: None,
         })
     }
 
@@ -643,9 +645,11 @@ impl D3dTileDiffer {
             unsafe { self.context.CopyResource(ptex, texture) };
             self.pending_summary = Some(summary.clone());
             self.pending_tex_valid = true;
+            self.pending_content_dims = Some((w, h));
         } else {
             self.pending_summary = None;
             self.pending_tex_valid = false;
+            self.pending_content_dims = None;
         }
         Ok(summary)
     }
@@ -653,10 +657,6 @@ impl D3dTileDiffer {
     /// Promote the latest changed GPU evaluation to the committed baseline (VRAM-to-VRAM).
     pub fn commit(&mut self) -> Result<(), GpuTileError> {
         self.check_device_health()?;
-        if let Some(summary) = self.pending_summary.take() {
-            self.baseline_rgb = Some(summary.rgb);
-            self.baseline_luma = Some(summary.luma);
-        }
         if self.pending_tex_valid
             && let Some((tw, th, ptex)) = self.pending_tex.as_ref()
         {
@@ -667,14 +667,20 @@ impl D3dTileDiffer {
                 .as_ref()
                 .is_none_or(|(pw, ph, _, _)| *pw != *tw || *ph != *th);
             if needs_prev {
+                self.prev_tex = None;
                 let (tex, srv) = create_srv_texture(&self.device, *tw, *th, desc.Format)?;
                 self.prev_tex = Some((*tw, *th, tex, srv));
             }
             let (_, _, dst, _) = self.prev_tex.as_ref().unwrap();
             unsafe { self.context.CopyResource(dst, ptex) };
-            self.baseline_dims = Some((*tw, *th));
+            self.baseline_dims = self.pending_content_dims.take();
+        }
+        if let Some(summary) = self.pending_summary.take() {
+            self.baseline_rgb = Some(summary.rgb);
+            self.baseline_luma = Some(summary.luma);
         }
         self.pending_tex_valid = false;
+        self.pending_content_dims = None;
         Ok(())
     }
 
@@ -684,6 +690,7 @@ impl D3dTileDiffer {
         self.baseline_luma = None;
         self.pending_summary = None;
         self.pending_tex_valid = false;
+        self.pending_content_dims = None;
     }
 
     fn reduce_words(&self, width: u32, height: u32, words: &[u32]) -> TileDiffSummary {
@@ -1147,5 +1154,33 @@ mod tests {
         let s2 = eval_with_fallback(&mut gpu_active, &mut cpu, &f2);
         assert!(s2.changed);
         assert!(s2.luma_change_ratio > 0.0);
+    }
+
+    #[test]
+    fn commit_records_content_dims_not_texture_dims_when_content_is_smaller() {
+        let Some((dev, ctx)) = create_hw_d3d() else {
+            return;
+        };
+        let mut gpu = match D3dTileDiffer::new(&dev, &ctx) {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let (tex_w, tex_h) = (320u32, 240u32);
+        let (content_w, content_h) = (256u32, 192u32);
+        let pixels = gradient_bgra(tex_w, tex_h, 7);
+        let tex = upload_bgra_texture(&dev, tex_w, tex_h, &pixels).unwrap();
+
+        let first = gpu.evaluate_texture(&tex, content_w, content_h, &[], None).unwrap();
+        assert!(first.changed, "first frame must be marked changed");
+        gpu.commit().unwrap();
+        assert_eq!(gpu.baseline_dims, Some((content_w, content_h)));
+
+        let second = gpu.evaluate_texture(&tex, content_w, content_h, &[], None).unwrap();
+        assert!(
+            !second.changed,
+            "identical frame with content_size < desc must stay unchanged after commit"
+        );
+        assert_eq!(second.fine_changed_tiles, 0);
+        assert_eq!(second.max_delta, 0);
     }
 }

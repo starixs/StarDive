@@ -161,10 +161,16 @@ fn create_free_threaded(
     pool.ok_or_else(|| "capture: no frame pool".into())
 }
 
+struct StagingCache {
+    key: (u32, u32, i32, u32, u32, u32, u32),
+    texture: ID3D11Texture2D,
+}
+
 struct D3d {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
+    staging: std::cell::RefCell<Option<StagingCache>>,
 }
 
 impl D3d {
@@ -199,29 +205,60 @@ impl D3d {
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
             .and_then(|i| i.cast())
             .map_err(err("WinRT device"))?;
-        Ok(D3d { device, context, winrt })
+        Ok(D3d {
+            device,
+            context,
+            winrt,
+            staging: std::cell::RefCell::new(None),
+        })
     }
 
     fn read(&self, texture: &ID3D11Texture2D, size: SizeInt32) -> Result<Bgra, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: valid out pointer; the staging texture is created, copied,
+        // SAFETY: valid out pointer; the staging texture is created/reused, copied,
         // mapped and unmapped on this thread, and read only while mapped.
         unsafe {
             texture.GetDesc(&mut desc);
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            desc.MiscFlags = 0;
-            let mut staging: Option<ID3D11Texture2D> = None;
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-                .map_err(err("staging texture"))?;
-            let staging = staging.ok_or("capture: no staging texture")?;
+            let key = (
+                desc.Width,
+                desc.Height,
+                desc.Format.0,
+                desc.MipLevels,
+                desc.ArraySize,
+                desc.SampleDesc.Count,
+                desc.SampleDesc.Quality,
+            );
+            let staging = {
+                let mut slot = self.staging.borrow_mut();
+                if let Some(cached) = slot.as_ref().filter(|c| c.key == key) {
+                    cached.texture.clone()
+                } else {
+                    // Release the previous staging texture before allocating a new one
+                    // to avoid holding two full-frame WDDM allocations simultaneously.
+                    *slot = None;
+                    let mut staging_desc = desc;
+                    staging_desc.Usage = D3D11_USAGE_STAGING;
+                    staging_desc.BindFlags = 0;
+                    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                    staging_desc.MiscFlags = 0;
+                    let mut created: Option<ID3D11Texture2D> = None;
+                    self.device
+                        .CreateTexture2D(&staging_desc, None, Some(&mut created))
+                        .map_err(err("staging texture"))?;
+                    let created = created.ok_or("capture: no staging texture")?;
+                    *slot = Some(StagingCache {
+                        key,
+                        texture: created.clone(),
+                    });
+                    created
+                }
+            };
             self.context.CopyResource(&staging, texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(err("map"))?;
+            if let Err(e) = self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) {
+                *self.staging.borrow_mut() = None;
+                return Err(err("map")(e));
+            }
             let w = (size.Width.max(1) as u32).min(desc.Width);
             let h = (size.Height.max(1) as u32).min(desc.Height);
             let pitch = mapped.RowPitch as usize;
@@ -1979,5 +2016,34 @@ mod frame_pool_tests {
         assert_eq!(dpi_to_scale_factor(192), 2.0);
         assert_eq!(dpi_to_scale_factor(0), 1.0);
         assert_eq!(dpi_to_scale_factor(72), 1.0);
+    }
+
+    #[test]
+    fn d3d_read_reuses_staging_texture_for_matching_desc_and_reallocates_on_resize() {
+        let Ok(d3d) = super::D3d::new() else {
+            return;
+        };
+        let p1 = vec![0x34u8; 64 * 48 * 4];
+        let p2 = vec![0x7Au8; 64 * 48 * 4];
+        let p3 = vec![0xBCu8; 80 * 40 * 4];
+        let t1 = super::super::d3d_tile_diff::upload_bgra_texture(&d3d.device, 64, 48, &p1).unwrap();
+        let t2 = super::super::d3d_tile_diff::upload_bgra_texture(&d3d.device, 64, 48, &p2).unwrap();
+        let t3 = super::super::d3d_tile_diff::upload_bgra_texture(&d3d.device, 80, 40, &p3).unwrap();
+
+        let sz1 = windows::Graphics::SizeInt32 { Width: 64, Height: 48 };
+        let r1 = d3d.read(&t1, sz1).unwrap();
+        assert_eq!(r1.data, p1);
+        let ptr1 = windows::core::Interface::as_raw(&d3d.staging.borrow().as_ref().unwrap().texture);
+
+        let r2 = d3d.read(&t2, sz1).unwrap();
+        assert_eq!(r2.data, p2);
+        let ptr2 = windows::core::Interface::as_raw(&d3d.staging.borrow().as_ref().unwrap().texture);
+        assert_eq!(ptr1, ptr2, "matching texture desc must reuse cached staging texture");
+
+        let sz3 = windows::Graphics::SizeInt32 { Width: 80, Height: 40 };
+        let r3 = d3d.read(&t3, sz3).unwrap();
+        assert_eq!(r3.data, p3);
+        let key3 = d3d.staging.borrow().as_ref().unwrap().key;
+        assert_eq!((key3.0, key3.1), (80, 40));
     }
 }
