@@ -1411,9 +1411,9 @@ def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
         errs = list(err_validator.iter_errors(ev))
         assert not errs, f"{cid}: invalid Error fixture: {errs}"
         if ev.get("terminal") is None:
-            assert is_non_terminal_error_code(ev["code"]) is (
-                not case["expect_show"] and not case["expect_buffer"]
-            ), cid
+            assert is_non_terminal_error_code(ev["code"]) is (not case["expect_show"] and not case["expect_buffer"]), (
+                cid
+            )
 
     # Brain helper categorizes errors structurally across languages/codes.
     assert classify_error_category("insufficient_credits", "") == "credits"
@@ -1529,9 +1529,9 @@ def test_open_resolution_fixture_and_cap_open_and_prim04_contract_coverage():
 
     # Windows drive-letter paths pass through link_error and instant_link without open_scheme_refused,
     # while true unknown single-letter schemes without slash/backslash remain refused.
-    assert link_error(r"C:\Users\alice\Desktop") is None
+    assert link_error(r"C:\Fixtures\Demo\Desktop") is None
     assert link_error("D:/Projects") is None
-    assert instant_link(r"C:\Users\alice\Desktop") is None
+    assert instant_link(r"C:\Fixtures\Demo\Desktop") is None
     assert (link_error("x:foo") or "").startswith("open_scheme_refused")
 
     fixture = _load_json("open_resolution.json")

@@ -137,6 +137,30 @@ def test_fastbrain_locks_audio_in_only_even_when_speak_requested(monkeypatch):
     asyncio.run(run())
 
 
+def _assert_no_pixel_dimensions(text: str) -> None:
+    assert not PIXEL_DIM_RE.search(text), f"physical pixel dimensions leaked to model: {text!r}"
+    # The frame clock can legitimately read 0.982s or 0.704s. Only mask
+    # the timestamp value on a step header. Keep all other numbers visible.
+    checked = re.sub(
+        r"^(\[step=\d+\b[^\]\r\n]*? t=)\d+\.\d{3}(?=s tier=(?:cruise|inspect) grid=0\.\.1000\]$)",
+        r"\g<1><time>",
+        text,
+        flags=re.MULTILINE,
+    )
+    for forbidden in ("1088", "704", "1512", "982", "1920", "1080", "3024", "1964"):
+        assert forbidden not in checked, f"pixel size {forbidden} leaked to model: {text!r}"
+
+
+def test_pixel_check_only_ignores_frame_clock_values():
+    header = "[step=4 seq=4 post_action=pending t=0.982s tier=inspect grid=0..1000]"
+    _assert_no_pixel_dimensions(f"history\n{header}\n[step=5 t=1.704s tier=cruise grid=0..1000]")
+    for leak in ("height=982", "704 px", "t=0.982s", "1280×800"):
+        with pytest.raises(AssertionError, match="pixel"):
+            _assert_no_pixel_dimensions(f"{header}\n{leak}")
+    with pytest.raises(AssertionError, match="pixel"):
+        _assert_no_pixel_dimensions(header.replace("seq=4", "seq=4 width=1512"))
+
+
 def test_fastbrain_zero_pixel_dimensions_sent_to_model(monkeypatch):
     peer = _StubRealtimeSocket(
         [
@@ -178,9 +202,7 @@ def test_fastbrain_zero_pixel_dimensions_sent_to_model(monkeypatch):
                         outbound_texts.append(part.get("text", ""))
         assert outbound_texts, "expected outbound model instructions and step text"
         for text in outbound_texts:
-            assert not PIXEL_DIM_RE.search(text), f"physical pixel dimensions leaked to model: {text!r}"
-            for forbidden in ("1088", "704", "1512", "982", "1920", "1080", "3024", "1964"):
-                assert forbidden not in text, f"pixel size {forbidden} leaked to model: {text!r}"
+            _assert_no_pixel_dimensions(text)
 
     asyncio.run(run())
 

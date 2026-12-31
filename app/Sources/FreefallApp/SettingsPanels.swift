@@ -220,6 +220,23 @@ extension SettingsView {
             let micRequest = preview ? granted.microphone == .notAsked : (perms.grants != nil ? granted.microphone == .notAsked : mic.status == .notDetermined)
             let focus = PermissionFocus.rows([granted.accessibility, screenOK, micOK])
 
+            if !preview, case .replacedSameInstall = runningConflict {
+                SeedCard(padding: 10, fill: P.warning, border: P.hold.opacity(0.32)) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Label(tr("检测到旧版进程仍在后台运行", "An older StarDive process is still running"),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(T.callout.weight(.medium))
+                            .foregroundStyle(P.hold)
+                        Spacer(minLength: 8)
+                        Button(tr("关闭旧版", "Quit old copy")) {
+                            AppInstallLifecycle.terminateOtherCopies()
+                            runningConflict = AppInstallLifecycle.currentRunningConflict()
+                        }
+                        .buttonStyle(SeedSecondaryButton())
+                    }
+                }
+            }
+
             if !preview, case .differentInstall(let peers) = runningConflict {
                 SeedCard(padding: 10, fill: P.warning, border: P.hold.opacity(0.32)) {
                     HStack(alignment: .center, spacing: 10) {

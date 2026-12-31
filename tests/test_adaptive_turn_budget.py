@@ -476,12 +476,14 @@ def test_session_records_sanitized_continuation_context_on_max_turns():
                 SimpleNamespace(run=fake_run, cfg=SimpleNamespace(mode="drive"), said=[]),
                 task,
             )
-            return session.history, [c.kwargs for c in session.emit.await_args_list if c.args == ("error",)]
+            return task.id, session.history, [c.kwargs for c in session.emit.await_args_list if c.args == ("error",)]
         finally:
             await session.close()
 
-    history, errors = asyncio.run(run())
-    assert errors == [{"code": "max_turns", "message": "Stopped after 12 turns (extended 2) without finishing"}]
+    task_id, history, errors = asyncio.run(run())
+    assert errors == [
+        {"task_id": task_id, "code": "max_turns", "message": "Stopped after 12 turns (extended 2) without finishing"}
+    ]
     assert len(history) == 1
     outcome = history[0][1]
     assert "max_turns" in outcome

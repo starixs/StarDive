@@ -2,7 +2,9 @@
 """Run the Python test suite across parallel file shards using stdlib only.
 
 Each shard runs in its own pytest subprocess with an isolated ``--basetemp`` and
-(when ``--coverage`` is set) its own ``COVERAGE_FILE``. Shards are balanced by
+(for instrumented shards) its own ``COVERAGE_FILE``. A mandatory latency test
+runs before the instrumented suite, which covers the same write workload.
+Shards are balanced by
 test file size (LPT greedy bin-packing) so wall-clock time scales down cleanly
 on multi-core CI runners without introducing third-party test-runner plugins.
 """
@@ -138,10 +140,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: no test files found under {args.tests_dir}", file=sys.stderr)
         return NO_TESTS_COLLECTED
 
-    # The 2 ms event-loop assertion measures wall time. Run the complete
-    # suite containing it before other CPU-bound pytest workers compete
-    # for the same runner. It still has full coverage and failure handling.
-    timing = ROOT / "tests" / "test_lane_c_readonly_and_memory.py"
+    # Wall time includes the tracer and competing shards. Run the 2 ms
+    # gate once before both. The ordinary integrity test exercises the
+    # identical 25-frame workload with line coverage enabled.
+    timing = ROOT / "tests" / "test_lane_c_write_latency.py"
     isolated = timing in files
     shards = partition_files([p for p in files if p != timing], args.workers)
     if isolated:
@@ -166,16 +168,19 @@ def main(argv: list[str] | None = None) -> int:
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(shards) - int(isolated))) as pool:
         futures = []
         for idx, shard in enumerate(shards, start=1):
+            is_timing = isolated and idx == 1
+            if is_timing:
+                print("  [latency] isolated, without line tracing, 2 ms maximum", flush=True)
             future = pool.submit(
                 _run_shard,
                 idx,
                 shard,
                 python=sys.executable,
                 basetemp_root=args.basetemp,
-                coverage_dir=cov_dir,
+                coverage_dir=None if is_timing else cov_dir,
             )
             futures.append(future)
-            if isolated and idx == 1:
+            if is_timing:
                 future.result()
         for fut in concurrent.futures.as_completed(futures):
             idx, elapsed, proc = fut.result()
