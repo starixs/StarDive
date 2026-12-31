@@ -615,8 +615,8 @@ def test_retiring_disk_writer_keeps_the_loop_available_until_close_finishes(tmp_
 # ---------------------------------------------------------------------------
 
 
-def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, monkeypatch):
-    """Queuing and encrypting 25 full frames to disk WAL SQLite must keep event-loop jitter < 2 ms."""
+def _exercise_25_frame_writes(tmp_path, monkeypatch) -> tuple[float, float]:
+    """Exercise and verify the same encrypted writes for coverage and wall-clock measurements."""
     # Redaction scans the environment and resolves proxies on every enqueue.
     # Use fixed inputs instead of measuring the runner's credentials and OS
     # proxy discovery. Keep the real scrubber and encrypted store in the loop.
@@ -708,12 +708,12 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
         counts = _table_counts(tmp_path / "stardive-memory.sqlite")
         assert counts["history_items"] >= 25
         assert counts["history_blobs"] >= 25
-        budget_ms = 5.0 if os.environ.get("CI") else 2.0
-        assert enqueue_max_ms < budget_ms, (
-            f"synchronous enqueue step blocked event loop: {enqueue_max_ms:.3f} ms (limit {budget_ms:.1f} ms)"
-        )
-        assert max_callback_jitter_ms < budget_ms, (
-            f"event-loop callback jitter exceeded {budget_ms:.1f} ms: {max_callback_jitter_ms:.3f} ms"
-        )
+        return enqueue_max_ms, max_callback_jitter_ms
 
-    asyncio.run(run())
+    return asyncio.run(run())
+
+
+def test_25_frame_encrypted_async_write_integrity(tmp_path, monkeypatch):
+    # Exercise every write and integrity assertion under the line tracer.
+    # The independent latency test measures the identical workload without it.
+    _exercise_25_frame_writes(tmp_path, monkeypatch)

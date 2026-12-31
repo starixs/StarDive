@@ -118,6 +118,45 @@ import Testing
         ]))
     }
 
+    @Test func runningConflictDetectsHotReplacedSameInstallBundle() {
+        let installedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let peerLaunchedBeforeOverwrite = Date(timeIntervalSince1970: 1_700_000_100)
+        let overwrittenAt = Date(timeIntervalSince1970: 1_700_002_000)
+
+        // Normal duplicate launch of the same untouched install -> .sameInstall.
+        #expect(AppInstallGuard.evaluateRunningConflict(
+            currentPID: 200,
+            currentBundlePath: "/Applications/StarDive.app",
+            peers: [
+                .init(pid: 100, bundlePath: "/Applications/StarDive.app", launchDate: peerLaunchedBeforeOverwrite),
+                .init(pid: 200, bundlePath: "/Applications/StarDive.app", launchDate: overwrittenAt),
+            ],
+            currentExecutableChangedAt: installedAt
+        ) == .sameInstall(pid: 100))
+
+        // Disk executable replaced after the running peer launched -> .replacedSameInstall.
+        let replaced = AppInstallGuard.evaluateRunningConflict(
+            currentPID: 200,
+            currentBundlePath: "/Applications/StarDive.app",
+            peers: [
+                .init(pid: 100, bundlePath: "/Applications/StarDive.app", launchDate: peerLaunchedBeforeOverwrite),
+                .init(pid: 200, bundlePath: "/Applications/StarDive.app", launchDate: overwrittenAt),
+            ],
+            currentExecutableChangedAt: overwrittenAt
+        )
+        #expect(replaced == .replacedSameInstall(peers: [
+            .init(pid: 100, bundlePath: "/Applications/StarDive.app", launchDate: peerLaunchedBeforeOverwrite),
+        ]))
+
+        // Inode replacement check for already-running process receiving reopen.
+        let launchId = AppInstallGuard.ExecutableIdentity(device: 16, inode: 1001, statusChangedAt: installedAt)
+        let sameId = AppInstallGuard.ExecutableIdentity(device: 16, inode: 1001, statusChangedAt: installedAt)
+        let replacedId = AppInstallGuard.ExecutableIdentity(device: 16, inode: 2002, statusChangedAt: overwrittenAt)
+        #expect(!AppInstallGuard.isRunningBinaryReplaced(launchIdentity: launchId, currentDiskIdentity: sameId))
+        #expect(!AppInstallGuard.isRunningBinaryReplaced(launchIdentity: nil, currentDiskIdentity: replacedId))
+        #expect(AppInstallGuard.isRunningBinaryReplaced(launchIdentity: launchId, currentDiskIdentity: replacedId))
+    }
+
     @Test func launchServicesRegistrationTargetsOnlyInstalledAppsOutsideTests() {
         #expect(AppInstallGuard.shouldRegisterRunningBundle(
             bundlePath: "/Applications/StarDive.app",
