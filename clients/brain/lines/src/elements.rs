@@ -402,16 +402,8 @@ mod tests {
         for case in fixture["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let t = parse_table(&obj(case["data"].clone())).unwrap();
-            assert_eq!(
-                t.elements.len() as u64,
-                case["expect_count"].as_u64().unwrap(),
-                "{name}"
-            );
-            assert_eq!(
-                t.truncated,
-                case["expect_truncated"].as_bool().unwrap(),
-                "{name}"
-            );
+            assert_eq!(t.elements.len() as u64, case["expect_count"].as_u64().unwrap(), "{name}");
+            assert_eq!(t.truncated, case["expect_truncated"].as_bool().unwrap(), "{name}");
         }
     }
 
