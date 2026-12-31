@@ -344,7 +344,7 @@ def test_noise_starts_nothing_and_the_session_still_answers(name, offline, whisp
         await c.speak(name)
         await c.wait(lambda e: e["type"] == "error")
         await c.settle()
-        assert c.of("error") == [{"code": "audio", "message": "No speech heard"}]
+        assert c.of("error") == [{"code": "audio", "message": "No speech heard", "terminal": True, "category": "voice"}]
         assert planner.calls == [] and c.lines == [] and c.of("task.updated") == []
         mark = len(c.events)
         whisper.text = RECORDED["en_open_type"]

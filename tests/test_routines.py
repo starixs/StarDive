@@ -6,11 +6,14 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from freefall.commands import Command, parse_line
 from freefall.config import Config
 from freefall.decide.fake import FakeDecider
 from freefall.server.session import HEADER, Session
-from test_protocol_spec import client_says, errors, jpeg
+from test_protocol_spec import client_says, envelope, errors, jpeg
 from test_routine_steps import BUTTON, FIELD, SEND, search, table
+
+_DEFAULT_REPLY = object()
 
 
 class App:
@@ -19,7 +22,7 @@ class App:
         self.sent = []
         self.commands = []
         self.approve = True
-        self.reply = {"ok": True}
+        self.reply = _DEFAULT_REPLY
         self.after = None
         self.auto_frame = False
         self.blocked = asyncio.Event()
@@ -58,7 +61,22 @@ class App:
             if self.reply is None:
                 self.blocked.set()
                 return
-            reply, self.reply = self.reply, {"ok": True}
+            reply, self.reply = self.reply, _DEFAULT_REPLY
+            if reply is _DEFAULT_REPLY:
+                # Explicit replies pass through unchanged, including malformed test inputs.
+                parsed = parse_line(cmd["line"])
+                via = "pid-events" if cmd.get("mode", self.session.mode) == "background" else "hid-events"
+                if isinstance(parsed, Command) and parsed.verb in {
+                    "wait",
+                    "inspect",
+                    "say",
+                    "done",
+                    "note",
+                    "task",
+                    "point",
+                }:
+                    via = "noop"
+                reply = {"ok": True, "observed": {"via": via}}
             await self.receive("computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=0.5, **reply)])
         elif event["type"] == "confirm.request":
             if self.approve is None:
@@ -117,5 +135,18 @@ def test_saved_routines_are_refused_in_single_screen_mode(tmp_path, monkeypatch)
             with pytest.raises(ValueError, match="single-screen"):
                 await client.register()
             assert not client.commands
+
+    asyncio.run(run())
+
+
+def test_synthetic_replay_does_not_claim_input_for_noop_commands(tmp_path, monkeypatch):
+    async def run():
+        async with app(tmp_path, monkeypatch, mode="background") as client:
+            for index, line in enumerate(('SAY "Ready"', 'say\t"Ready"', "sleep 1", 'finish "Ready"')):
+                cmd = dict(cmd_id=f"c_{index}", line=line)
+                await client.send(json.dumps(envelope("computer.commands", {"cmds": [cmd]})))
+                (result,) = client.sent[-1]["data"]["results"]
+                assert result["cmd_id"] == cmd["cmd_id"]
+                assert result["observed"] == {"via": "noop"}, line
 
     asyncio.run(run())

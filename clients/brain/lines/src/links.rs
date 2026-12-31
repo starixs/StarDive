@@ -304,7 +304,7 @@ mod tests {
         for ok in [
             "Safari",
             "/Applications",
-            r"C:\Users\alice\Desktop",
+            r"C:\Fixtures\Demo\Desktop",
             "D:/Projects",
             "https://example.org/a?b=c#d",
             "HTTP://example.org:8080",

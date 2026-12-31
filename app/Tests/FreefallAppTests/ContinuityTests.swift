@@ -145,7 +145,7 @@ struct ContinuityTests {
         #expect(state.answer == nil)
     }
 
-    @Test func qwenLiveAfterReplyUserTranscriptPreservesAgentReplyAndQuestionOptions() {
+    private func liveTranscriptSession() -> (AppState, ClientSession) {
         _ = NSApplication.shared
         let state = onboardingState()
         state.onboarded = true
@@ -159,6 +159,11 @@ struct ContinuityTests {
         let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
         state.session = client
         state.wire(client)
+        return (state, client)
+    }
+
+    @Test func qwenLiveAfterReplyUserTranscriptPreservesAgentReplyAndQuestionOptions() {
+        let (state, client) = liveTranscriptSession()
 
         // 1. Single-step voice `done` reply arrives BEFORE the delayed final user ASR transcript (`after_reply: true`).
         client.handle(Envelope(type: EventType.liveTranscript, ts: 10, data: [
@@ -198,14 +203,27 @@ struct ContinuityTests {
         #expect(state.questionOptions == ["黄金矿工", "双人版"])
         #expect(state.turnProgress == .question)
 
-        // 3. When a new turn has already dispatched actions (`acting: true`) and emitted in-turn
-        // task feedback, the delayed user transcript retires stale previous-turn Q&A cards while
-        // preserving the current turn's task feedback.
+        // 3. A manual-input acknowledgement is not a new voice turn. A retry must
+        // leave the existing question intact and stay silent on both surfaces.
+        client.handle(Envelope(type: EventType.liveActivity, ts: 11.1, data: [
+            "who": "user", "active": false, "manual_input": true,
+        ]))
+        #expect(state.answer == "要打开哪个页面？")
+        #expect(state.questionOptions == ["黄金矿工", "双人版"])
+        #expect(state.barDetail.isEmpty)
         client.handle(Envelope(type: EventType.error, ts: 11.5, data: [
             "code": "voice_task",
             "message": "目标按钮暂不可点，正在核对窗口。",
+            "terminal": false,
+            "category": "voice",
         ]))
-        #expect(state.barDetail == "目标按钮暂不可点，正在核对窗口。")
+        #expect(!state.answerIsProblem && state.answer == "要打开哪个页面？")
+        #expect(state.overlay.model.bubble?.text == "要打开哪个页面？")
+        #expect(state.questionOptions == ["黄金矿工", "双人版"])
+        #expect(state.turnProgress == .question)
+        #expect(state.overlay.model.state != .error && state.barDetail.isEmpty)
+
+        // 4. A delayed transcript during dispatch can retire the previous question.
         client.handle(Envelope(type: EventType.liveTranscript, ts: 11.51, data: [
             "role": "user",
             "text": "点第一个",
@@ -214,9 +232,17 @@ struct ContinuityTests {
         ]))
         #expect(state.answer == nil)
         #expect(state.questionOptions.isEmpty)
-        #expect(state.barDetail == "目标按钮暂不可点，正在核对窗口。")
+        #expect(state.barDetail.isEmpty && !state.answerIsProblem)
+        #expect(state.turnProgress == .thinking)
 
-        // 4. A genuinely new subsequent user utterance (without `after_reply` / `acting`) clears feedback too.
+        // 5. Start from a fresh question so an ordinary final transcript must
+        // actually clear something even if the previous assertion succeeded.
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 11.8, data: [
+            "role": "agent", "text": "选哪个窗口？", "final": true,
+            "kind": "question", "options": ["窗口一", "窗口二"],
+        ]))
+        #expect(state.answer == "选哪个窗口？")
+        #expect(state.questionOptions == ["窗口一", "窗口二"])
         client.handle(Envelope(type: EventType.liveTranscript, ts: 12, data: [
             "role": "user",
             "text": "算了看别的",
@@ -225,6 +251,26 @@ struct ContinuityTests {
         #expect(state.answer == nil)
         #expect(state.questionOptions.isEmpty)
         #expect(state.barDetail.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func voiceSubmissionFailureSurvivesDelayedTranscript(legacy: Bool) throws {
+        let (state, client) = liveTranscriptSession()
+        #expect(state.current == nil)
+        let message = "本次请求未提交，请核对当前任务。"
+        let failure = ErrorEvent(code: "voice_task", message: message, terminal: legacy ? nil : true,
+                                 category: legacy ? nil : "voice")
+        client.handle(try Envelope(type: EventType.error, ts: 1, data: JSONValue.from(failure)))
+        #expect(state.answerIsProblem && state.answer == message)
+        #expect(state.problemSettingsPane == .voice)
+        #expect(state.overlay.model.state == .error && state.barDetail == message)
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 1.1, data: [
+            "role": "user", "text": "点第一个", "final": true, "acting": true,
+        ]))
+        #expect(state.answerIsProblem && state.answer == message)
+        #expect(state.barDetail == message && state.questionOptions.isEmpty)
+        state.dismissProblemNotice()
+        #expect(!state.answerIsProblem && state.answer == nil && state.barDetail.isEmpty)
     }
 
     @Test func allPipelinesSuppressUserTranscriptAndTaskTitleEchoOnIsland() {

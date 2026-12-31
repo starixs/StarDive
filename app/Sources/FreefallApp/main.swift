@@ -276,6 +276,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Reopening from Dock or Spotlight may activate us before the delegate
     /// callback. Show the island passively and leave typing to an explicit edit.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if AppInstallLifecycle.promptRelaunchIfReplacedOnDisk() {
+            return false
+        }
         if !state.onboarded {
             show("onboarding")
         } else {

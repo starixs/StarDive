@@ -52,6 +52,8 @@ DEFAULT_MAX_ACTION_CYCLES = 5
 DEFAULT_MAX_STALLED_ACTION_CYCLES = 3
 DEFAULT_MAX_CONSECUTIVE_VFS_WRITES = 3
 DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT = 3
+DEFAULT_LOCALIZED_CLICK_WARN_STEPS = 8
+DEFAULT_LOCALIZED_CLICK_STALL_STEPS = 14
 
 
 def action_command_signature(cmd: ActionCommand) -> str:
@@ -387,6 +389,12 @@ def _watchdog_message(reason: str, *, scrolls: int = 0, waits: int = 0, stall_sc
             "[Watchdog] 检测到正在反复交替执行同一组操作循环且未产生实质产出。"
             "禁止继续重复该操作序列，请核对当前界面状态、换一条路径，或直接向用户说明卡点。"
         )
+    if reason == "localized_click_thrash":
+        return (
+            "[Watchdog] 已在当前局部面板连续点击多步仍未完成目标。"
+            "请暂停盲目点击，先核对主显示区实际内容：若已输入错误或出现乱码请先按 key escape 或点击清空/AC 重来；"
+            "复杂计算或操作请拆成单步核验，密集小按键先用 inspect X Y W H 局部放大看清标签中心后再点，或改用键盘快捷键。"
+        )
     if reason == "action_failed":
         return "[Watchdog] 连续操作未生效或被拒。请重新核对当前画面、焦点或权限状态，切勿重复同一失败动作。"
     return (
@@ -435,6 +443,8 @@ class TaskProgress:
     consecutive_replans: int = 0
     consecutive_same_action: int = 0
     consecutive_stalled_same_action: int = 0
+    consecutive_localized_clicks: int = 0
+    _localized_thrash_warned: bool = False
     _last_action_sig: str = ""
     _action_sig_trail: deque[str] = field(default_factory=lambda: deque(maxlen=_ACTION_SIG_TRAIL_LIMIT))
     consecutive_internal: int = 0
@@ -675,7 +685,23 @@ class TaskProgress:
             return norm_verbs[idx] if idx < len(norm_verbs) else ""
 
         def _is_replan_receipt(idx: int, entry: str, status: str) -> bool:
-            if status in ("stale_target", "stale_context", "skipped_roi_mutated", "done_needs_hires_verify"):
+            if status in (
+                "stale_target",
+                "stale_context",
+                "skipped_roi_mutated",
+                "done_needs_hires_verify",
+                "focus_in_recipient_field",
+                "focus_in_subject_field",
+                "no_change_done_retry",
+                "pre_click_not_executed",
+                "roi_coord_frame_mismatch",
+                "own_floating_window",
+                "overlay_draw_in_canvas_task",
+                "ai_meta_text_in_type",
+                "user_utterance_echo_in_type",
+                "calc_word_func_in_type",
+                "hollow_done_retry",
+            ):
                 return True
             if status.startswith("skipped_roi_mutated("):
                 return True
@@ -944,6 +970,8 @@ class TaskProgress:
 
         if verified_write:
             self._small_click_trail.clear()
+            self.consecutive_localized_clicks = 0
+            self._localized_thrash_warned = False
             self.stall_score = 0.0
             self.stall_reason = ""
             progressed = True
@@ -993,6 +1021,18 @@ class TaskProgress:
                 if self.max_action_cycles <= 0
                 else (self.max_stalled_action_cycles if stalled_or_local else self.max_action_cycles)
             )
+            if (
+                (coarse_changed and not no_visual_change and not small_local_change)
+                or page_changed
+                or novel_note_written
+                or vfs_write_committed
+                or "open" in norm_verbs
+            ):
+                self.consecutive_localized_clicks = 0
+                self._localized_thrash_warned = False
+            elif is_pure_click_step and small_local_change:
+                self.consecutive_localized_clicks += 1
+
             if (
                 (coarse_changed and not no_visual_change and not small_local_change)
                 or page_changed
@@ -1102,10 +1142,38 @@ class TaskProgress:
                     stall_delta = 1.0
                     self.stall_score += stall_delta
                     self.stall_reason = "repeat_action_loop"
+                elif (
+                    is_pure_click_step
+                    and small_local_change
+                    and self.consecutive_localized_clicks >= DEFAULT_LOCALIZED_CLICK_STALL_STEPS
+                ):
+                    # Prolonged localized keypad/panel thrashing without page progress or notes:
+                    # stop resetting stall_score so runaway blind clicking converges cleanly.
+                    stall_delta = 1.5
+                    self.stall_score += stall_delta
+                    self.stall_reason = "localized_click_thrash"
                 else:
                     self.stall_score = 0.0
                     self.stall_reason = ""
                     progressed = True
+                    if (
+                        is_pure_click_step
+                        and small_local_change
+                        and self.consecutive_localized_clicks >= DEFAULT_LOCALIZED_CLICK_WARN_STEPS
+                        and not self._localized_thrash_warned
+                    ):
+                        self._localized_thrash_warned = True
+                        msg = _watchdog_message(
+                            "localized_click_thrash",
+                            scrolls=self.scrolls,
+                            waits=self.waits,
+                            stall_score=0.0,
+                        )
+                        if msg:
+                            self.watchdog_fires += 1
+                            if self._pending_inspect is None:
+                                self._pending_inspect = ("watchdog", None)
+                            self._pending_watchdog_hint = msg
                 if resolved_after_luma is not None or pkey[0]:
                     self._state_ring.append(
                         StateFingerprint(
@@ -1384,6 +1452,7 @@ class TaskProgress:
                 "internal_loop": "连续仅记录笔记未推进外部操作",
                 "pure_observe_loop": "连续仅观察画面未执行操作",
                 "same_zone_click": "连续点击同一区域未见进展",
+                "localized_click_thrash": "在局部控件区连续点击多步仍未达成目标",
                 "action_failed": "连续操作未生效或被拒",
             }
             cause = cause_map.get(sub, "连续多步未见实质进展")
