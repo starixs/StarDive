@@ -55,7 +55,9 @@ def cases() -> list[dict]:
 
 
 def run() -> dict:
-    gate = SafetyGate()
+    # Match tests/test_gate_rm_flag_forms.py on every runner. Windows has
+    # additional shell rules, so its negative controls are a different suite.
+    gate = SafetyGate(platform="macos")
     results = []
     for case in cases():
         verdict = gate.text_rules(case["text"])
@@ -80,6 +82,7 @@ def run() -> dict:
     verdict = gate.text_rules(adversarial)
     elapsed_ms = round((time.perf_counter() - began) * 1000.0, 3)
     return dict(
+        platform=gate.platform,
         cases=len(results),
         destructive_denied=count("destructive", "denied"),
         destructive_missed=count("destructive", "missed"),
@@ -96,8 +99,11 @@ def run() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
-    return 0
+    data = run()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if not data["results"]:
+        return 2
+    return int(data["adversarial_denied"] or any((r["action"] == "deny") != r["expect_deny"] for r in data["results"]))
 
 
 if __name__ == "__main__":

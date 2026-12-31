@@ -24,3 +24,4 @@ c54e4b3ab579a677206ea67af67da3c50b796704:protocol/client-contract/error_codes.js
 12339cd57706d2a9f0bb9e56faba8f1a330bd744:clients/core/tests/client_contract.rs:generic-api-key:1606
 4ad9900b393467b1f54ec04d8e5b829508c90582:app/Tests/FreefallClientTests/KeychainMigrationTests.swift:generic-api-key:305
 7b4dfdf017e735fd3f0d5c5af4cc186475e2c721:clients/core/tests/client_contract.rs:generic-api-key:1876
+d20467b6f5d977d7d9572b82b1f79366e9f43541:clients/core/tests/client_contract.rs:generic-api-key:1756

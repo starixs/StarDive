@@ -163,7 +163,12 @@ def test_normal_launch_and_reopen_preserve_keyboard_focus():
     normal = main.rsplit("let delegate = AppDelegate()", 1)[1]
     assert "app.setActivationPolicy(.prohibited)" in normal
     assert "app.setActivationPolicy(.regular)" in launch
-    reopen = main.split("func applicationShouldHandleReopen", 1)[1].split("return false", 1)[0]
+    # The replaced-install guard can return before the normal reopen path.
+    # Stop at the method's closing brace, not the first early return.
+    match = re.search(r"(?ms)^( +)func applicationShouldHandleReopen\(.*?^\1}$", main)
+    assert match is not None
+    reopen = match[0]
+    assert "AppInstallLifecycle.promptRelaunchIfReplacedOnDisk()" in reopen
     assert "openCommandBox()" not in reopen
     assert "yieldActivation(to:" in reopen
     assert "frontmostApplication" in reopen

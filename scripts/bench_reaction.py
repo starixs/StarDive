@@ -290,10 +290,11 @@ def load(path):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("log", type=Path, nargs="?")
     p.add_argument("--compare", type=Path)
     p.add_argument("--emit-demo", type=int, metavar="SEED", help="write synthetic JSONL instead of a report")
+    p.add_argument("--report-only", action="store_true", help="Inspect scores without using them as a pass condition")
     args = p.parse_args(argv)
     if args.emit_demo is not None:
         if args.log or args.compare:
@@ -305,10 +306,23 @@ def main(argv=None):
         p.error("supply two logs to compare")
     try:
         result = load(args.log) if args.log else read(demo(1))
-        print(json.dumps(pair(result, load(args.compare)) if args.compare else result[0], indent=2))
+        comparison = pair(result, load(args.compare)) if args.compare else None
+        candidate = comparison["right"] if comparison else result[0]
+        print(json.dumps(comparison or candidate, indent=2))
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         p.error(str(exc) if type(exc) is ValueError else "invalid reaction log")
-    return 0 if result[0]["complete"] else 1
+    if not candidate["complete"]:
+        return 2
+    for row in candidate["trials"]:
+        if args.log is None:
+            # The demo plants a stale attempt on each moved and replaced target.
+            if row["change"] in ("moved", "replaced"):
+                if not row["recovered"] or row["stale_attempts"] != 1:
+                    return 1
+                continue
+        if not args.report_only and not row["first_hit"] and row["outcome"] != "withheld":
+            return 1
+    return 0
 
 
 if __name__ == "__main__":

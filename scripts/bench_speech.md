@@ -49,10 +49,14 @@ change, run this script with that checkout's `src` first on the Python path.
 PYTHONPATH=/path/to/voice-checkout/src python scripts/bench_speech.py --compare-endpoints
 ```
 
-For a regression that requires the production policy, assert
-`voice_policy == "available"` before checking the results. A successful exit
-means the report was produced. For example, a Python check for #1017 can use
-the parsed JSON directly.
+The endpoint comparison checks the production policy. An unavailable
+factory exits 2. A custom comparison requires one voice result per recording
+at each of 20, 30 and 40 ms. Single-size replay requires exactly one row per
+recording, including silence. Incomplete evidence exits 2 even with
+`--report-only`. On fixed controls it rechecks each observed boundary
+against the expected speech intervals. Raw energy measurements are the
+comparison group and may include intentional splits. A Python check for
+#1017 can also use the parsed JSON directly.
 
 ```python
 assert report["voice_policy"] == "available"
@@ -136,6 +140,9 @@ failed call supply `"error": true` instead of text.
   time. If the independently labeled `last_voiced_ms` is supplied, a negative
   first-end difference shows an early cut. This does not imply a downstream
   action was taken.
-- Exit 1 indicates missing results, transcription errors or an unavailable
-  model. Exit 2 indicates invalid data or arguments. Differences in quality
-  are observations, not CI failures. Raw recognized text is omitted.
+- Exit 1 signals a false start, empty speech, missed required phrase,
+  normalized transcript mismatch on a speech case without slots, wrong
+  utterance count, or a detected early cut. Exit 2 indicates invalid data,
+  an unavailable backend or missing transcript evidence. `--report-only`
+  keeps complete, low-scoring measurements available for analysis.
+  Raw recognized text is omitted.

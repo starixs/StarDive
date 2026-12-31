@@ -311,9 +311,9 @@ def test_offline_report_and_machine_readable_diff(tmp_path, capsys):
     )
     path = tmp_path / "a.json"
     path.write_text(json.dumps(d))
-    assert cmp.main([str(path), str(path), "--json"]) == 0
+    assert cmp.main([str(path), str(path), "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["transitions"] == {"both_pass": 1, "both_fail": 1}
-    assert cmp.main([str(path), str(path)]) == 0
+    assert cmp.main([str(path), str(path), "--report-only"]) == 0
     assert "1 / 2" in capsys.readouterr().out
 
 
