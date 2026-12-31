@@ -4442,6 +4442,11 @@ class QwenDirectLiveAgent:
         if not self._closed and not self.s.stopping and not self._has_queued_task():
             await self.s.label("Listening")
         step_vias = list(step.vias) if step.vias else ([step.via] if step.via else ["none"])
+        rcpt_code = (
+            ("verified" if step.text_verified else "dispatched")
+            if (acknowledged and cmd.verb == "el_type")
+            else ("ok" if acknowledged else (step.error or "denied"))
+        )
         self._emit_diag_trace(
             turn=self.stats["turns"],
             step=self.context.step_count,
@@ -4455,11 +4460,8 @@ class QwenDirectLiveAgent:
             verbs=[cmd.verb],
             via=step_vias,
             ctrl="done" if acknowledged else "failed",
-            rcpt=[
-                "verified"
-                if (acknowledged and cmd.verb == "el_type" and step.text_verified)
-                else ("ok" if acknowledged else (step.error or "denied"))
-            ],
+            rcpt=[rcpt_code],
+            **({"err": step.error or "denied"} if not acknowledged else {}),
         )
         self._trace(
             "visible_control_lane",
@@ -5799,6 +5801,22 @@ class QwenDirectLiveAgent:
                         else:
                             action_steps += 1
                             turn_verbs.append(approved_item.cmd.verb)
+                            self._emit_diag_trace(
+                                turn=self.stats["turns"],
+                                step=self.context.step_count + 1,
+                                idx=0,
+                                ev="step",
+                                **{"in": turn_in},
+                                mode=self.s.mode,
+                                tier="cruise",
+                                inspect_src="none",
+                                hires="none",
+                                verbs=[approved_item.cmd.verb],
+                                **({"via": confirm_via} if confirm_via else {}),
+                                ctrl=ctrl,
+                                rcpt=[rcpt],
+                                dur_ms=round((time.monotonic() - step_t0_confirm) * 1000),
+                            )
                             last_receipt = f"{approved_item.cmd.verb}->{rcpt}"
                             self.context.remember_action(approved_item.cmd.raw, rcpt)
                             pending_pcm = None

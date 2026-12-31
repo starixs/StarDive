@@ -551,11 +551,13 @@ def test_agent_trace_formats_and_sanitizes_via_and_el_verbs():
         verbs=["click", "el_press", "el_type"],
         via=["ax-press", "windows-app", "hid-events"],
         ctrl="observe",
-        rcpt=["dispatched", "press_unverified"],
+        rcpt=["dispatched", "press_unverified", "insertion_unverified", "already_open_foreground"],
+        err="insertion_unverified",
     )
     assert "verbs=click,el_press,el_type" in line
     assert "via=ax-press,workspace,hid-events" in line
-    assert "rcpt=dispatched,press_unverified" in line
+    assert "rcpt=dispatched,press_unverified,insertion_unverified,ok" in line
+    assert "err=insertion_unverified" in line
     assert sanitize_agent_trace_line(line) == line
 
     tampered = (

@@ -1025,7 +1025,7 @@ def test_live_step_and_agent_trace_report_execution_via_channel(monkeypatch, cap
 
             async def stream_turn(self, **kw):
                 self.calls += 1
-                if self.calls == 1:
+                if self.calls == 2:
                     yield "click 500 500\n"
                 else:
                     yield "done 已点击\n"
@@ -1042,7 +1042,8 @@ def test_live_step_and_agent_trace_report_execution_via_channel(monkeypatch, cap
             handled = await agent._try_visible_control_lane("点击设置", text_input=True)
             assert handled is True
 
-            # 2. Failed press_unverified still records step.via = "ax-press"
+            # 2. Failed press_unverified still records step.via = "ax-press";
+            #    unallowlisted wire via is normalized to "other" (never leaks arbitrary strings)
             next_reply = {
                 "ok": False,
                 "at": 10.2,
@@ -1054,6 +1055,114 @@ def test_live_step_and_agent_trace_report_execution_via_channel(monkeypatch, cap
             assert step_err.via == "ax-press"
             assert step_err.vias == ["ax-press"]
 
+            next_reply = {
+                "ok": True,
+                "at": 10.25,
+                "observed": {"via": "untrusted-secret-channel"},
+            }
+            step_bad_via = LiveStep(source=frame, mode="drive", frame_ts=frame.t, epoch=0)
+            await session.live_act(["click 121 121"], step=step_bad_via)
+            assert step_bad_via.via == "other"
+            assert step_bad_via.vias == ["other"]
+
+            # 2b. Unverified Layer-1 el_type (hid-events fallback) emits rcpt=dispatched (not rcpt=ok),
+            #     and failed Layer-1 dispatch emits err=
+            async def fake_request_with_search(cmd_id, kind, timeout, **payload):
+                if kind == "ax.query":
+                    return {
+                        "controls_table": "ui_0123456789abcdef0123456789abcdef",
+                        "frame": [1280, 800],
+                        "elements": [
+                            {
+                                "n": 1,
+                                "id": "u1|settings",
+                                "role": "AXButton",
+                                "title": "设置",
+                                "x": 100,
+                                "y": 100,
+                                "w": 60,
+                                "h": 40,
+                            },
+                            {
+                                "n": 2,
+                                "id": "u2|search",
+                                "role": "AXSearchField",
+                                "title": "搜索",
+                                "x": 200,
+                                "y": 100,
+                                "w": 200,
+                                "h": 32,
+                            },
+                        ],
+                    }
+                if kind == "computer.commands":
+                    return dict(next_reply)
+                return {}
+
+            session.request = fake_request_with_search
+            next_reply = {
+                "ok": True,
+                "at": 10.26,
+                "observed": {"via": "hid-events"},
+            }
+            handled_unver = await agent._try_visible_control_lane("在搜索框里输入 hello", text_input=True)
+            assert handled_unver is True
+
+            next_reply = {
+                "ok": False,
+                "at": 10.27,
+                "error": "press_unverified",
+                "observed": {"via": "ax-press", "posted": "1"},
+            }
+            handled_fail = await agent._try_visible_control_lane("点击设置", text_input=True)
+            assert handled_fail is True
+
+            # 2c. Approved Gate 4 confirmation success branch emits ev=step with confirm via=
+            from freefall.live.qwen_direct import _PendingConfirm
+
+            confirm_cmd = parse_dsl_line("click 500 500")
+            assert confirm_cmd is not None
+            agent._reset_replay_state()
+            agent._pending_confirm = _PendingConfirm(
+                token="cfm_test_via_1",
+                summary="发送消息",
+                cmd=confirm_cmd,
+                line="click 500 500",
+                mode="drive",
+                sensitive_intent=True,
+                goal_text="发送消息",
+                created_at=0.0,
+            )
+            next_reply = {
+                "ok": True,
+                "at": 10.28,
+                "observed": {"via": "ax-press", "screen_x": "640.5", "screen_y": "400.5"},
+            }
+            orig_req = session.request
+
+            async def fake_request_confirm(cmd_id, kind, timeout, **payload):
+                res = await orig_req(cmd_id, kind, timeout, **payload)
+                if kind == "computer.commands":
+                    buf_after = BytesIO()
+                    Image.new("RGB", (64, 64), (120, 130, 140)).save(buf_after, format="JPEG")
+                    session.ring.push(
+                        Frame(
+                            buf_after.getvalue(),
+                            1280,
+                            800,
+                            session.clock.now() + 0.05,
+                            seq=session.ring.seq + 1,
+                            meta={"meta_received": True, "display": 1, "region": [0, 0, 1280, 800]},
+                        )
+                    )
+                return res
+
+            session.request = fake_request_confirm
+            await agent.run_text_once("确认")
+            assert agent._pending_confirm is None
+            session.request = orig_req
+            agent._reset_replay_state()
+
             # 3. Layer-2 visual click records via=ax-press via _dispatch_dsl -> _last_action_via
             next_reply = {
                 "ok": True,
@@ -1062,7 +1171,9 @@ def test_live_step_and_agent_trace_report_execution_via_channel(monkeypatch, cap
             }
             click_cmd = parse_dsl_line("click 500 500")
             assert click_cmd is not None
-            rcpt, ctrl = await agent._dispatch_dsl(click_cmd, frame, 10.3)
+            latest_frame = session.ring.newest()
+            assert latest_frame is not None
+            rcpt, ctrl = await agent._dispatch_dsl(click_cmd, latest_frame, latest_frame.t)
             assert ctrl in ("observe", "continue")
             assert agent._last_action_via == "ax-press"
 
@@ -1091,7 +1202,14 @@ def test_live_step_and_agent_trace_report_execution_via_channel(monkeypatch, cap
     asyncio.run(run())
     err = capsys.readouterr().err
     step_lines = [ln for ln in err.splitlines() if ln.startswith("agent.trace ") and "ev=step" in ln]
-    assert any("verbs=el_press" in ln and "via=ax-press" in ln for ln in step_lines), step_lines
-    assert any("verbs=click" in ln and "via=ax-press" in ln for ln in step_lines), step_lines
+    assert any("verbs=el_press" in ln and "via=ax-press" in ln and "rcpt=ok" in ln for ln in step_lines), step_lines
+    assert any("verbs=el_type" in ln and "via=hid-events" in ln and "rcpt=dispatched" in ln for ln in step_lines), (
+        step_lines
+    )
+    assert any(
+        "verbs=el_press" in ln and "via=ax-press" in ln and "ctrl=failed" in ln and "err=press_unverified" in ln
+        for ln in step_lines
+    ), step_lines
+    assert sum(1 for ln in step_lines if "verbs=click" in ln and "via=ax-press" in ln) >= 2, step_lines
     for ln in step_lines:
         assert sanitize_agent_trace_line(ln) == ln, ln

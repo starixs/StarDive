@@ -1499,7 +1499,9 @@ class WireSink(Executor):
             observed_via = reply.get("observed")
             raw_via = observed_via.get("via") if isinstance(observed_via, dict) else None
             if isinstance(raw_via, str) and raw_via.strip():
-                via_clean = raw_via.strip()
+                from ..agent_trace import normalize_via
+
+                via_clean = normalize_via(raw_via)
                 step.via = via_clean
                 step.vias.append(via_clean)
         if step and step.record_command:
