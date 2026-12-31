@@ -1960,8 +1960,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     elif et_late in ("input_audio_buffer.speech_started", "error"):
                         retire_late_ws = True
                         break
-            if retire_late_ws and self._ws is ws:
-                await self._retire_socket(abort=True, preserve_goal=True)
             recoverable_drop = (
                 bool(tel.error) and not tel.cancelled and (cancel_event is None or not cancel_event.is_set())
             )
@@ -1991,6 +1989,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         )
                     )
                 self._prestreamed.clear()
+                if retire_late_ws and self._ws is ws:
+                    await self._retire_socket(abort=True, preserve_goal=True)
             elif idle_aborted:
                 tel.error = "native_vad_idle_filtered"
                 if self._ws is ws:

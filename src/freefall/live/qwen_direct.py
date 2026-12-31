@@ -2331,12 +2331,43 @@ class QwenDirectLiveAgent:
         if value is not None and value.cmd.verb == "quit_self":
             if hasattr(self.s, "_pending_self_quit_at"):
                 self.s._pending_self_quit_at = value.created_at
-        elif prev is not None and prev.cmd.verb == "quit_self" and not self._closed:
+        elif (
+            prev is not None
+            and prev.cmd.verb == "quit_self"
+            and not self._closed
+            and getattr(self, "_in_flight_self_quit_confirm", None) is None
+        ):
             if hasattr(self.s, "_pending_self_quit_at"):
                 self.s._pending_self_quit_at = None
 
-    def _is_self_quit_confirm_pending(self) -> bool:
+    def _clear_in_flight_self_quit(self) -> None:
+        prev = getattr(self, "_in_flight_self_quit_confirm", None)
+        self._in_flight_self_quit_confirm = None
+        if prev is not None and not self._closed:
+            cur = getattr(self, "_pending_confirm_state", None)
+            if cur is None or cur.cmd.verb != "quit_self":
+                if hasattr(self.s, "_pending_self_quit_at"):
+                    self.s._pending_self_quit_at = None
+
+    def _effective_pending_confirm(self) -> _PendingConfirm | None:
         pending = self._pending_confirm
+        if pending is not None:
+            return pending
+        in_flight = getattr(self, "_in_flight_self_quit_confirm", None)
+        if in_flight is None:
+            return None
+        if (
+            self._closed
+            or self._memory_revoked
+            or _is_pending_confirm_expired(in_flight)
+            or (hasattr(self.s, "_pending_self_quit_at") and self.s._pending_self_quit_at is None)
+        ):
+            self._clear_in_flight_self_quit()
+            return None
+        return in_flight
+
+    def _is_self_quit_confirm_pending(self) -> bool:
+        pending = self._effective_pending_confirm()
         return pending is not None and pending.cmd.verb == "quit_self"
 
     def restore_pending_self_quit(self, created_at: float) -> None:
@@ -3600,6 +3631,7 @@ class QwenDirectLiveAgent:
             self._takeover_paused = False
             self._inspect_next_turn = None
             self._pending_ask_options.clear()
+            self._clear_in_flight_self_quit()
             self._pending_confirm = None
             if not self._busy and isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter.retire_active_goal()
@@ -3737,6 +3769,7 @@ class QwenDirectLiveAgent:
         self._last_step_upload_frames = ()
         self._last_reported_goal = None
         self._pending_ask_options.clear()
+        self._clear_in_flight_self_quit()
         self._pending_confirm = None
         self._checkpoint_paused = False
         self._takeover_paused = False
@@ -4027,6 +4060,7 @@ class QwenDirectLiveAgent:
             self._takeover_paused = False
             self._inspect_next_turn = None
             self._pending_ask_options.clear()
+            self._clear_in_flight_self_quit()
             self._pending_confirm = None
             if not self._busy and isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter.retire_active_goal()
@@ -5712,7 +5746,7 @@ class QwenDirectLiveAgent:
                 voice_goal = pending_confirm_for_turn.goal_text
             if pending_confirm_for_turn is not None and pending_confirm_for_turn.cmd.verb == "quit_self":
                 self_quit_explicitly_resolved = True
-                self._in_flight_self_quit_confirm = None
+                self._clear_in_flight_self_quit()
             pending_confirm_for_turn = None
             self._checkpoint_paused = False
             self._takeover_paused = False
@@ -5722,6 +5756,9 @@ class QwenDirectLiveAgent:
         try:
             if pending_confirm_for_turn is not None:
                 if declining:
+                    if pending_confirm_for_turn.cmd.verb == "quit_self":
+                        self_quit_explicitly_resolved = True
+                        self._clear_in_flight_self_quit()
                     if active_native_turn is not None and self.native_vad is not None:
                         await self.native_vad.abort_turn(active_native_turn, "confirm_cancelled")
                         active_native_turn = None
@@ -5747,7 +5784,7 @@ class QwenDirectLiveAgent:
                     self._pending_ask_options.clear()
                     pending_confirm_for_turn = None
                     self_quit_explicitly_resolved = True
-                    self._in_flight_self_quit_confirm = None
+                    self._clear_in_flight_self_quit()
                     rcpt, ctrl = await self._execute_confirmed_self_quit()
                     turn_verbs.append("quit_self")
                     turn_steps += 1
@@ -5762,6 +5799,8 @@ class QwenDirectLiveAgent:
                             )
                             if hasattr(self.native_vad, "_track_cleanup"):
                                 self.native_vad._track_cleanup(abort_task)
+                            else:
+                                abort_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
                     elif ctrl == "cancelled":
                         if self.native_vad is not None:
                             await self.native_vad.abort_turn(turn_to_abort, "cancelled")
@@ -5796,7 +5835,7 @@ class QwenDirectLiveAgent:
                                 active_native_turn = None
                             pending_confirm_for_turn = None
                             self_quit_explicitly_resolved = True
-                            self._in_flight_self_quit_confirm = None
+                            self._clear_in_flight_self_quit()
                             outcome = "error" if auth_err != "cancelled" else "cancelled"
                             turn_err = auth_err
                             if auth_err != "cancelled" and _can_notify_frame_held():
@@ -5824,7 +5863,7 @@ class QwenDirectLiveAgent:
                         pending_confirm_for_turn = None
                         if approved_item.cmd.verb == "quit_self":
                             self_quit_explicitly_resolved = True
-                            self._in_flight_self_quit_confirm = None
+                            self._clear_in_flight_self_quit()
                             rcpt, ctrl = await self._execute_confirmed_self_quit()
                             turn_verbs.append("quit_self")
                             turn_steps += 1
@@ -7171,7 +7210,7 @@ class QwenDirectLiveAgent:
                                 pending_confirm_for_turn = None
                                 if approved_item.cmd.verb == "quit_self":
                                     self_quit_explicitly_resolved = True
-                                    self._in_flight_self_quit_confirm = None
+                                    self._clear_in_flight_self_quit()
                                     rcpt, control = await self._execute_confirmed_self_quit()
                                 else:
                                     rcpt, control = await self._dispatch_dsl(
@@ -7223,7 +7262,7 @@ class QwenDirectLiveAgent:
                                 return
                             if index == 0 and pending_confirm_for_turn is not None:
                                 pending_confirm_for_turn = None
-                                self._in_flight_self_quit_confirm = None
+                                self._clear_in_flight_self_quit()
                                 self._active_self_quit_confirm_authority = None
                                 # Only the first model command disambiguates a new audio request from approval.
                                 self._reset_replay_state()
@@ -9286,12 +9325,16 @@ class QwenDirectLiveAgent:
                     or self._interrupt_reason in ("memory_revoked", "cancel_tools", "user_takeover")
                 )
             )
+            session_cleared_self_quit = bool(
+                hasattr(self.s, "_pending_self_quit_at") and self.s._pending_self_quit_at is None
+            )
             should_restore_self_quit = False
             if (
                 initial_self_quit_confirm is not None
                 and not self_quit_emitted
                 and not self_quit_explicitly_resolved
                 and not explicit_cancel_interrupt
+                and not session_cleared_self_quit
                 and not self._closed
                 and not self.s.stopping
                 and not revoked_mid_turn
@@ -9307,7 +9350,7 @@ class QwenDirectLiveAgent:
             if should_restore_self_quit:
                 self._pending_confirm = initial_self_quit_confirm
                 self._checkpoint_paused = True
-            self._in_flight_self_quit_confirm = None
+            self._clear_in_flight_self_quit()
             self._trace("turn_end", status=status)
             turn_end_fields: dict[str, Any] = {
                 "turn": self.stats["turns"],

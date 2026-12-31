@@ -462,7 +462,11 @@ class QwenNativeVadDuplex:
                     barge_in=busy,
                     seq=seq,
                 )
-                pending_confirm = a._pending_confirm or getattr(a, "_in_flight_self_quit_confirm", None)
+                pending_confirm = (
+                    a._effective_pending_confirm()
+                    if hasattr(a, "_effective_pending_confirm")
+                    else a._pending_confirm
+                )
                 if pending_confirm is not None:
                     turn.audio_only_confirm = True
                     turn.pending_confirm_summary = pending_confirm.summary
@@ -711,8 +715,10 @@ class QwenNativeVadDuplex:
             except TimeoutError:
                 c.session_task.cancel()
                 await asyncio.gather(c.session_task, return_exceptions=True)
-        with suppress(Exception):
-            await self.agent.adapter.retire_socket(abort=True, preserve_goal=True)
+        cur_ws = getattr(self.agent.adapter, "_ws", None)
+        if cur_ws is not None and (c.session_ws is None or cur_ws is c.session_ws):
+            with suppress(Exception):
+                await self.agent.adapter.retire_socket(abort=True, preserve_goal=True)
         self._evaluate(c, "discarded", reason)
 
     def _cancel_turn(self, c: NativeVoiceTurn, reason: str, *, preserve_goal: bool = True) -> None:
@@ -1153,12 +1159,23 @@ class QwenNativeVadDuplex:
             if c.cancel_event.is_set() or self._closed:
                 return
 
-            if not c.audio_only_confirm:
-                pending_after_drain = a._pending_confirm or getattr(a, "_in_flight_self_quit_confirm", None)
-                if pending_after_drain is not None:
-                    c.audio_only_confirm = True
-                    c.pending_confirm_summary = pending_after_drain.summary
-                    c.pending_confirm_verb = pending_after_drain.cmd.verb
+            pending_after_drain = (
+                a._effective_pending_confirm()
+                if hasattr(a, "_effective_pending_confirm")
+                else a._pending_confirm
+            )
+            if pending_after_drain is not None:
+                c.audio_only_confirm = True
+                c.pending_confirm_summary = pending_after_drain.summary
+                c.pending_confirm_verb = pending_after_drain.cmd.verb
+            elif c.audio_only_confirm:
+                c.audio_only_confirm = False
+                c.pending_confirm_summary = ""
+                c.pending_confirm_verb = ""
+                if a._authority_block_reason(c.authority) or a.s.frame_hold() is not None:
+                    c.cancel_event.set()
+                    c.stop_tx()
+                    return
 
             base_prompt = a._effective_base_prompt()
             if base_prompt != a.context.system_prompt:

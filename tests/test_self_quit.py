@@ -1720,4 +1720,80 @@ def test_round7_review_regressions_p1_and_p2():
             ag4.native_vad = None
             await ag4.close()
 
+        # Round 8 P1-1 + P2-1:
+        # 1) _effective_pending_confirm honors expiry, Session._pending_self_quit_at=None, and explicit cancel_tools;
+        #    _run_native_vad_session bidirectionally downgrades stale audio_only_confirm=True back to False once
+        #    quit_self is resolved (and fails closed if frames_held is active).
+        s5 = _FakeSession(frame=frame, frames_held="password")
+        s5._pending_self_quit_at = None
+        ag5, _ = _make_agent(s5)
+        nvad5 = QwenNativeVadDuplex(ag5, SimpleNamespace(), None, enable_transcription=True)
+        ag5.native_vad = nvad5
+        try:
+            await ag5._request_self_quit_confirmation(text_input=False)
+            assert ag5._is_self_quit_confirm_pending() is True
+            pending5 = ag5._pending_confirm
+            ag5._in_flight_self_quit_confirm = pending5
+            ag5._pending_confirm = None
+            # Still pending via _in_flight_self_quit_confirm (and s5._pending_self_quit_at stayed anchored!).
+            assert s5._pending_self_quit_at == pending5.created_at
+            assert ag5._is_self_quit_confirm_pending() is True
+
+            # Session._clear_pending_self_quit() sets _pending_self_quit_at = None -> immediately invalidates in-flight!
+            s5._pending_self_quit_at = None
+            assert ag5._effective_pending_confirm() is None
+            assert ag5._is_self_quit_confirm_pending() is False
+
+            # Bidirectional downgrade in _run_native_vad_session: a turn opened with audio_only_confirm=True while
+            # Turn #1 was declining downgrades to False once Turn #1 finishes, and aborts fail-closed under frame_hold!
+            ag5.adapter = QwenRealtimeAdapter("offline")
+            turn_down = NativeVoiceTurn(
+                authority=ag5._capture_authority(),
+                key=(1, "19"),
+                onset_ts=time.monotonic(),
+                barge_in=True,
+                seq=3,
+                audio_only_confirm=True,
+                pending_confirm_summary="退出 StarDive",
+                pending_confirm_verb="quit_self",
+            )
+            turn_down.permit = SimpleNamespace(can_dispatch_action=lambda *_a, **_k: True)
+            await nvad5._run_native_vad_session(turn_down)
+            assert turn_down.audio_only_confirm is False
+            assert turn_down.pending_confirm_verb == ""
+            assert turn_down.cancel_event.is_set() is True
+        finally:
+            ag5.native_vad = None
+            await ag5.close()
+
+        # 2) Round 8 P2-1: retire_late_ws with max_hot_ws_turns=4 leaves _ws=None, _ws_turn_items=[],
+        #    _active_voice_source_in_window=False, and has_pinned_voice_goal=False (zero dead-socket residue).
+        adapter_win = QwenRealtimeAdapter("offline")
+        adapter_win.max_hot_ws_turns = 4
+        ws_win = _ClosingLateWS()
+        adapter_win._ws = ws_win
+        store5 = ColdMemoryStore(":memory:")
+        ctx5 = ContextManager("sys", store=store5)
+        try:
+            await adapter_win.read_native_vad_turn(
+                context=ctx5,
+                prep={
+                    "ws": ws_win,
+                    "deleting": set(),
+                    "sent_snapshot_key": "snap1",
+                    "sent_live_key": None,
+                    "urgent_keys": frozenset(),
+                    "hydrated_recover": False,
+                    "steering": False,
+                },
+                wait_for_transcript_s=0.45,
+            )
+            assert adapter_win._ws is None
+            assert adapter_win._ws_turn_items == []
+            assert adapter_win._ws_seen_item_ids == set()
+            assert adapter_win._active_voice_source_in_window is False
+            assert adapter_win.has_pinned_voice_goal is False
+        finally:
+            store5.close()
+
     asyncio.run(run())
