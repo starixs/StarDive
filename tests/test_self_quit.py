@@ -868,4 +868,17 @@ def test_round2_review_regressions_p0_p1_p2(monkeypatch):
         finally:
             await ag_mem.close()
 
+        # Round 5 P2-1: synthetic_confirm_frame allows the #1013 `answer` terminal verb without no_frame failure.
+        s_ans = _FakeSession(frame=None)
+        ag_ans, _ = _make_agent(s_ans, responses=["answer 今天北京晴"])
+        try:
+            await ag_ans._request_self_quit_confirmation(text_input=False)
+            s_ans.events.clear()
+            await ag_ans._run_utterance(b"\x00" * 320, "今天北京天气怎么样", text_input=False)
+            assert not any(t == "app.quit" for t, _ in s_ans.events)
+            assert any(t in ("say", "live.transcript") and "今天北京晴" in d.get("text", "") for t, d in s_ans.events)
+            assert not any(t == "error" for t, _ in s_ans.events)
+        finally:
+            await ag_ans.close()
+
     asyncio.run(run())

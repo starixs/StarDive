@@ -6984,6 +6984,7 @@ class QwenDirectLiveAgent:
                                 self._reset_replay_state()
                             if synthetic_confirm_frame and cmd.verb not in (
                                 "done",
+                                "answer",
                                 "ask",
                                 "note",
                                 "inspect",
@@ -8863,7 +8864,7 @@ class QwenDirectLiveAgent:
                 if (is_steering_barge or preserve_takeover_goal)
                 else ("done" if zero_action_plain_reply and status == "incomplete" else status)
             )
-            if preserve_takeover_goal:
+            if preserve_takeover_goal and not self_quit_emitted:
                 self._takeover_paused = True
                 if not text_input and isinstance(self.adapter, QwenRealtimeAdapter):
                     paused_voice_tx = (

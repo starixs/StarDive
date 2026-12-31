@@ -2821,7 +2821,9 @@ final class AppState: ObservableObject {
         configureShare(&cfg)
         cfg.confirmations = confirmRisky
         configureLiveCapabilities(&cfg)
-        cfg.allowsAppQuit = (cfg.ownerToken?.isEmpty == false) && !quietSessions && !firstLook && demo != .running
+        cfg.allowsAppQuit =
+            (cfg.ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            && !quietSessions && !firstLook && demo != .running
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
         cfg.takeoverCooldownSeconds = 0.45
