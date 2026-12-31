@@ -404,7 +404,6 @@ fn visible_control_element_commands_enforce_single_use_safety_gates_and_fallback
     let mut composer_tbl = sample_visible_table(token);
     composer_tbl.elements[1].title = Some("发送消息".into());
     *h.visible_table.borrow_mut() = Some(composer_tbl.clone());
-    *h.act_visible.borrow_mut() = Some(Ok(Some("ax-value")));
     brain.say("ax.query", json!({"query_id": "q_6a", "controls_frame": seq1}));
     c.pump(T).unwrap();
     assert_eq!(brain.expect("ax.result")["controls_table"], json!(token));
@@ -494,7 +493,7 @@ fn visible_control_element_commands_enforce_single_use_safety_gates_and_fallback
     //    so subsequent owner `seed_live` pre-task visible-control queries are not poisoned.
     brain.say(
         "task.updated",
-        json!({"task_id": "mcp_task_1", "state": "running", "origin": "mcp"}),
+        json!({"task_id": "mcp_task_1", "state": "active", "origin": "mcp"}),
     );
     c.pump(T).unwrap();
     brain.say("ax.query", json!({"query_id": "q_8_blocked", "controls_frame": seq1}));
