@@ -330,3 +330,20 @@ def test_legacy_grid_clicks_across_frame_sizes(tmp_path, mode, timed):
     assert card["measured"]["timed_successes"] == timed
     assert (card["measured"]["median_ms"] is None) == (timed == 0)
     assert ("legacy_fixed_point" in card["flags"]) == (timed == 0)
+
+
+def test_cli_rejects_damaged_or_failed_evidence(tmp_path, capsys):
+    def execute(data, *options):
+        path = tmp_path / "manifest.json"
+        path.write_text(json.dumps(manifest(tmp_path, data)))
+        code = cards.main([str(path), "--as-of", TODAY.isoformat(), *options])
+        assert json.loads(capsys.readouterr().out)["decision"] == "manual_review_required"
+        return code
+
+    data = click()
+    assert execute(data) == 0
+    data["trials"][-1].update(status="miss", first_hit_ms=None)
+    assert execute(data) == 1
+    assert execute(data, "--report-only") == 0
+    data["trials"].pop()
+    assert execute(data, "--report-only") == 2

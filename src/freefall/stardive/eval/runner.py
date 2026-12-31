@@ -24,6 +24,7 @@ from ..context import CompactionPolicy, ContextManager
 from ..runtime import StarDiveRuntime
 from ..vision import ClickCalibration
 from .audio_e2e import E2ECase, InteractiveMockDesktop, build_eval_cases
+from .verdict import INVALID, result_code, select_adapters
 
 
 def build_orthogonal_adapters(selection: str = "all") -> list[tuple[str, ModelSessionAdapter]]:
@@ -32,7 +33,6 @@ def build_orthogonal_adapters(selection: str = "all") -> list[tuple[str, ModelSe
     qwen_key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or ""
     ds_key = os.environ.get("DEEPSEEK_API_KEY") or ""
 
-    wanted = {x.strip() for x in selection.split(",") if x.strip()} if selection != "all" else None
     asr = QwenRealtimeASR(qwen_key) if qwen_key else None
 
     specs: list[tuple[str, ModelSessionAdapter]] = []
@@ -87,9 +87,7 @@ def build_orthogonal_adapters(selection: str = "all") -> list[tuple[str, ModelSe
             )
         )
 
-    if wanted is None:
-        return specs
-    return [(k, a) for k, a in specs if k in wanted or a.model in wanted or a.name in wanted]
+    return select_adapters(specs, selection)
 
 
 async def run_case_for_adapter(
@@ -198,12 +196,13 @@ def load_case_wavs(cases: list[E2ECase], directory: Path, *, cached: bool = Fals
 async def run_eval_cli(args) -> int:
     if args.suite == "navigation" and args.wav_dir is None:
         print("Navigation requires --wav-dir with one 16 kHz mono PCM16 recording per case.", file=sys.stderr)
-        return 1
+        return INVALID
     cases = build_eval_cases(args.suite)
+    case_ids = [c.case_id for c in cases]
     adapters = build_orthogonal_adapters(args.models)
     if not adapters:
         print("No adapters configured. Check --env-file.")
-        return 1
+        return INVALID
 
     cache = os.environ.get("STARDIVE_AUDIO_CACHE")
     source = "synthetic"
@@ -218,7 +217,7 @@ async def run_eval_cli(args) -> int:
             audio_map = {c.case_id: synthesize_mandarin_pcm(c.utterance) for c in cases}
     except ValueError as exc:
         print(f"Audio input error: {exc}", file=sys.stderr)
-        return 1
+        return INVALID
     print(f"Mock desktop, {source} audio, {len(audio_map)} clips.")
 
     # Calibration profiles (only enabled when --calibrate is passed, derived from grounding_bench measurements)
@@ -271,6 +270,7 @@ async def run_eval_cli(args) -> int:
         totals = [r["total_ms"] for r in rows if r["total_ms"] > 0]
         summary = {
             "adapter": label,
+            "adapter_name": adapter.name,
             "arch": adapter.arch,
             "model": adapter.model,
             "calibrated": bool(args.calibrate),
@@ -297,4 +297,6 @@ async def run_eval_cli(args) -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\nSaved E2E report -> {out_p}")
-    return 0
+    return result_code(
+        (label for label, _ in adapters), case_ids, all_rows, report_only=getattr(args, "report_only", False)
+    )
