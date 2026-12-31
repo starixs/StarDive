@@ -239,9 +239,15 @@ public enum DiagnosticReport {
 
     private static let agentTraceVerbs: Set<String> = [
         "click", "double", "double_click", "right_click", "move", "drag", "scroll",
-        "type", "key", "press", "open", "wait", "inspect", "ask", "note", "task",
+        "type", "key", "press", "el_press", "el_type", "open", "wait", "inspect", "ask", "note", "task",
         "say", "load_history", "draw_box", "draw_circle", "draw_arrow", "draw_line",
         "draw_label", "draw_ink", "highlight", "copy", "clear", "done", "none", "other",
+    ]
+
+    private static let agentTraceVias: Set<String> = [
+        "ax-confirm", "ax-focus", "ax-insert", "ax-press", "ax-read", "ax-select-all",
+        "ax-value", "clipboard", "hid-events", "none", "noop", "workspace",
+        "windows-app", "pid-events", "overlay", "other",
     ]
 
     private static let agentTraceReceipts: Set<String> = [
@@ -252,7 +258,7 @@ public enum DiagnosticReport {
         "own_floating_window", "overlay_draw_in_canvas_task", "ai_meta_text_in_type", "calc_word_func_in_type", "skipped_roi_mutated",
         "skipped_stale_context", "stale_target", "stale_view", "not_dispatched", "no_ack", "effect_unknown",
         "local_ax_guard_confirm", "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed",
-        "rejected", "blocked_readonly", "open_not_found",
+        "press_unverified", "rejected", "blocked_readonly", "open_not_found",
         "open_unavailable", "open_needs_location", "draw_failed", "frame_held",
         "no_frame", "cancelled", "authority_blocked", "post_permission_denied", "denied", "error", "none", "other",
     ]
@@ -265,7 +271,7 @@ public enum DiagnosticReport {
         "realtime_timeout", "response_cancelled", "response_incomplete", "response_failed",
         "provider_error", "frame_held", "no_frame", "cancelled", "stale_target", "stale_view",
         "not_dispatched", "no_ack", "effect_unknown", "local_ax_guard_confirm",
-        "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed", "loop_blocked_same_zone", "skipped_roi_mutated",
+        "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed", "press_unverified", "loop_blocked_same_zone", "skipped_roi_mutated",
         "open_not_found", "open_unavailable", "open_needs_location", "draw_failed",
         "authority_blocked", "start_failed", "scope_changed", "sharing_disabled",
         "window_lost", "app_not_in_front", "off_target_app", "off_target_window",
@@ -274,7 +280,7 @@ public enum DiagnosticReport {
 
     private static let agentTraceAllKeys: Set<String> = Set(agentTraceEnumValues.keys)
         .union(agentTraceIntKeys)
-        .union(["ts", "sid", "task", "model", "src", "sent", "verbs", "rcpt", "caps", "err", "speaker_similarity"])
+        .union(["ts", "sid", "task", "model", "src", "sent", "verbs", "via", "rcpt", "caps", "err", "speaker_similarity"])
 
     /// Strictly validates a content-free `agent.trace key=value ...` line so tampered
     /// or malformed log lines can never smuggle user text, paths, URLs, or secrets.
@@ -313,6 +319,8 @@ public enum DiagnosticReport {
                 guard val.firstMatch(of: #/^[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,63}$/#) != nil else { return nil }
             } else if key == "verbs" {
                 guard val.split(separator: ",", omittingEmptySubsequences: false).allSatisfy({ agentTraceVerbs.contains(String($0)) }) else { return nil }
+            } else if key == "via" {
+                guard val.split(separator: ",", omittingEmptySubsequences: false).allSatisfy({ agentTraceVias.contains(String($0)) }) else { return nil }
             } else if key == "rcpt" {
                 guard val.split(separator: ",", omittingEmptySubsequences: false).allSatisfy({ agentTraceReceipts.contains(String($0)) }) else { return nil }
             } else if key == "caps" {

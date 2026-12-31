@@ -1619,12 +1619,12 @@ public final class ClientSession {
     }
 
     private var allowsVisibleControls: Bool {
-        guard supportsScreenDirectory, !stopped, !screensAsleep, !seedActions,
+        guard supportsScreenDirectory, !stopped, !screensAsleep,
               !takeoverPending, framesHeld == nil else {
             return false
         }
         if activeTaskID != nil {
-            return userDirectoryTask
+            return !seedActions && userDirectoryTask
         }
         return isVerifiedOwnerSession
     }
@@ -3902,6 +3902,16 @@ public final class ClientSession {
         }
         busy = !queue.isEmpty
         reports.finished(cmd.cmd_id, at: clock.now())
+        let parsedVerb = CommandParser.parse(cmd.line)?.command?.verb ?? "unknown"
+        let safeErr: String = {
+            guard let raw = out.error else { return "" }
+            let head = String(raw.split(separator: ":", maxSplits: 1).first ?? "")
+            let valid = !head.isEmpty && head.count <= 48 && head.allSatisfy {
+                $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == ".")
+            }
+            return " err=\(valid ? head : "error")"
+        }()
+        logger.log(.input, "cmd \(cmd.cmd_id) verb=\(parsedVerb) ok=\(out.ok) via=\(out.via)\(safeErr)")
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
         if out.ok, out.observed["open"] == "app" {
             publishState(force: true)

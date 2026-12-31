@@ -223,82 +223,115 @@ public struct AXNode: CustomStringConvertible {
     ]
 
     /// Bounded leaf refinement when `AXUIElementCopyElementAtPosition` answers
-    /// with a coarse container (`AXGroup`/`AXWindow`): delegates to `LocalAXGuard.refineHit`
-    /// within `budgetSeconds` (max 48 nodes, max depth 6, per-node remaining IPC timeout),
-    /// never invokes untimed `allWindows`, stops descending once a non-container control
-    /// (`AXButton`, `AXLink`, `AXTextField`) is reached, and restricts `AXWindow` traversal
-    /// to modal/overlay layer children (`ElementContext.layer`) when one covers `point`.
+    /// with a coarse container (`AXApplication`/`AXWindow`/`AXGroup`), returns nil,
+    /// or returns an off-point element on an inactive app: delegates to
+    /// `LocalAXGuard.refineHit` within `budgetSeconds` (max 160 nodes, max depth 10,
+    /// per-node remaining IPC timeout), descends only the topmost non-minimized
+    /// `AXWindow` containing `point`, and restricts `AXWindow` traversal to
+    /// modal/overlay layer children (`ElementContext.layer`) when one covers `point`.
     func refinedHit(
         at point: CGPoint,
         initial: AXNode?,
         budgetSeconds: Double = 0.05
     ) -> AXNode? {
-        guard let initial else { return nil }
         let budgetNanos = UInt64(max(0.005, budgetSeconds) * 1_000_000_000)
         let deadline = DispatchTime.now().uptimeNanoseconds &+ budgetNanos
         let ownerPID = self.pid
-        guard LocalAXGuard.prepare(initial, until: deadline), initial.pid == ownerPID else { return nil }
-        let initialAttrs = initial.attributes(
-            [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute],
-            beforeRead: { LocalAXGuard.prepare(initial, until: deadline) }
-        )
-        let initialRole = initialAttrs.string(kAXRoleAttribute) ?? ""
-        if initialRole.isEmpty || initialRole == "AXApplication" {
-            return nil
-        }
-        if !Self.coarseContainerRoles.contains(initialRole) {
-            guard initialAttrs.frame?.contains(point) != false else { return nil }
-            AXUIElementSetMessagingTimeout(initial.element, Float(max(0.05, budgetSeconds)))
-            return initial
-        }
-        let resolved = LocalAXGuard.refineHit(
-            initial,
-            at: point,
-            timeLeft: { DispatchTime.now().uptimeNanoseconds < deadline },
-            inspect: { node in
-                guard node.pid == ownerPID else { return nil }
-                let attrs = node.attributes(
-                    [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute],
-                    beforeRead: { LocalAXGuard.prepare(node, until: deadline) }
-                )
-                return (attrs.string(kAXRoleAttribute) ?? "", attrs.frame)
-            },
-            children: { node, role, count in
-                guard LocalAXGuard.prepare(node, until: deadline) else { return [] }
-                var raw: CFArray?
-                guard AXUIElementCopyAttributeValues(
-                    node.element,
-                    kAXChildrenAttribute as CFString,
-                    0,
-                    count,
-                    &raw
-                ) == .success,
-                let elements = raw as? [AXUIElement] else {
-                    return []
-                }
-                let kids = elements.map(AXNode.init)
-                if role == "AXWindow" {
-                    var overlays: [AXNode] = []
-                    for child in kids {
-                        guard LocalAXGuard.prepare(child, until: deadline) else { return [] }
-                        let cAttrs = child.attributes(
-                            [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute],
-                            beforeRead: { LocalAXGuard.prepare(child, until: deadline) }
-                        )
-                        let cRole = cAttrs.string(kAXRoleAttribute) ?? ""
-                        let cSubrole = cAttrs.string(kAXSubroleAttribute) ?? ""
-                        if ElementContext.layer(role: cRole, subrole: cSubrole) != nil,
-                           cAttrs.frame?.contains(point) == true {
-                            overlays.append(child)
+        func refineFrom(_ start: AXNode) -> AXNode? {
+            LocalAXGuard.refineHit(
+                start,
+                at: point,
+                timeLeft: { DispatchTime.now().uptimeNanoseconds < deadline },
+                limit: 160,
+                maxDepth: 10,
+                inspect: { node in
+                    guard node.pid == ownerPID else { return nil }
+                    let attrs = node.attributes(
+                        [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute],
+                        beforeRead: { LocalAXGuard.prepare(node, until: deadline) }
+                    )
+                    return (attrs.string(kAXRoleAttribute) ?? "", attrs.frame)
+                },
+                children: { node, role, count in
+                    guard LocalAXGuard.prepare(node, until: deadline) else { return [] }
+                    var raw: CFArray?
+                    let key = role == "AXApplication" ? kAXWindowsAttribute : kAXChildrenAttribute
+                    guard AXUIElementCopyAttributeValues(
+                        node.element,
+                        key as CFString,
+                        0,
+                        count,
+                        &raw
+                    ) == .success,
+                    let elements = raw as? [AXUIElement] else {
+                        return []
+                    }
+                    let kids = elements.map(AXNode.init)
+                    if role == "AXApplication" {
+                        for win in kids {
+                            guard LocalAXGuard.prepare(win, until: deadline), win.pid == ownerPID else { return [] }
+                            let wAttrs = win.attributes(
+                                [kAXPositionAttribute, kAXSizeAttribute, kAXMinimizedAttribute],
+                                beforeRead: { LocalAXGuard.prepare(win, until: deadline) }
+                            )
+                            guard (wAttrs.values[kAXMinimizedAttribute] as? Bool) != true else { continue }
+                            if wAttrs.frame?.contains(point) == true {
+                                return [win]
+                            }
+                        }
+                        return []
+                    }
+                    if role == "AXWindow" {
+                        var overlays: [AXNode] = []
+                        for child in kids {
+                            guard LocalAXGuard.prepare(child, until: deadline) else { return [] }
+                            let cAttrs = child.attributes(
+                                [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute],
+                                beforeRead: { LocalAXGuard.prepare(child, until: deadline) }
+                            )
+                            let cRole = cAttrs.string(kAXRoleAttribute) ?? ""
+                            let cSubrole = cAttrs.string(kAXSubroleAttribute) ?? ""
+                            if ElementContext.layer(role: cRole, subrole: cSubrole) != nil,
+                               cAttrs.frame?.contains(point) == true {
+                                overlays.append(child)
+                            }
+                        }
+                        if !overlays.isEmpty {
+                            return overlays
                         }
                     }
-                    if !overlays.isEmpty {
-                        return overlays
-                    }
+                    return kids
                 }
-                return kids
+            )
+        }
+        let resolved: AXNode?
+        if let initial {
+            guard LocalAXGuard.prepare(initial, until: deadline), initial.pid == ownerPID else { return nil }
+            let initialAttrs = initial.attributes(
+                [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute],
+                beforeRead: { LocalAXGuard.prepare(initial, until: deadline) }
+            )
+            let initialRole = initialAttrs.string(kAXRoleAttribute) ?? ""
+            if initialRole.isEmpty {
+                return nil
             }
-        )
+            if !Self.coarseContainerRoles.contains(initialRole) {
+                if initialAttrs.frame?.contains(point) != false {
+                    AXUIElementSetMessagingTimeout(initial.element, Float(max(0.05, budgetSeconds)))
+                    return initial
+                }
+                guard LocalAXGuard.prepare(self, until: deadline) else { return nil }
+                resolved = refineFrom(self)
+            } else if initialRole != "AXApplication", initialAttrs.frame?.contains(point) == false {
+                guard LocalAXGuard.prepare(self, until: deadline) else { return nil }
+                resolved = refineFrom(self)
+            } else {
+                resolved = refineFrom(initial)
+            }
+        } else {
+            guard LocalAXGuard.prepare(self, until: deadline) else { return nil }
+            resolved = refineFrom(self)
+        }
         if let resolved {
             AXUIElementSetMessagingTimeout(resolved.element, Float(max(0.05, budgetSeconds)))
         }

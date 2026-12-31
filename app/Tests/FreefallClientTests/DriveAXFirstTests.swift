@@ -686,4 +686,184 @@ struct DriveAXFirstTests {
         )
         #expect(zeroChange == nil)
     }
+
+    @Test("SwiftUI nested AXGroup wrappers inside AXButton resolve up to 3 hops without hijacking interactive groups, secure nodes, or empty windows")
+    func swiftUINestedAXGroupWrappersResolveToEnclosingButton() {
+        let pt = CGPoint(x: 120, y: 120)
+        let btnFrame = CGRect(x: 100, y: 100, width: 60, height: 40)
+        var pressed = 0
+        func cand(_ role: String, canPress: Bool = false, frame: CGRect = btnFrame, isSecure: Bool = false) -> Executor.AXClickCandidate {
+            Executor.AXClickCandidate(
+                pid: 42,
+                role: role,
+                isSecure: isSecure,
+                frame: { frame },
+                enabled: { true },
+                canPress: { canPress },
+                summary: { ["role": role] },
+                press: {
+                    pressed += 1
+                    return .success
+                }
+            )
+        }
+
+        // 1. AXButton -> AXGroup -> AXGroup -> AXStaticText (3 hops) resolves to AXButton
+        let deepHit = Executor.resolvePixelHitChain(
+            pid: 42,
+            point: pt,
+            chain: [cand("AXStaticText"), cand("AXGroup"), cand("AXGroup"), cand("AXButton", canPress: true)]
+        )
+        #expect(deepHit?.press?() == .success && pressed == 1)
+
+        // 2. Direct hit on inner passive AXGroup inside AXButton resolves to AXButton
+        let groupHit = Executor.resolvePixelHitChain(
+            pid: 42,
+            point: pt,
+            chain: [cand("AXGroup"), cand("AXButton", canPress: true)]
+        )
+        #expect(groupHit?.press?() == .success && pressed == 2)
+
+        // 3. Interactive AXGroup (canPress == true) inside an outer AXButton does NOT hijack the outer button
+        let interactiveGroup = Executor.resolvePixelHitChain(
+            pid: 42,
+            point: pt,
+            chain: [cand("AXGroup", canPress: true), cand("AXButton", canPress: true)]
+        )
+        #expect(interactiveGroup == nil && pressed == 2)
+
+        // 4. Secure node never walks up to an enclosing button
+        let secureNode = Executor.resolvePixelHitChain(
+            pid: 42,
+            point: pt,
+            chain: [cand("AXGroup", isSecure: true), cand("AXButton", canPress: true)]
+        )
+        #expect(secureNode == nil && pressed == 2)
+
+        // 5. Empty window container AXGroup -> AXWindow returns nil (falls back to physical mouse)
+        let emptyPanel = Executor.resolvePixelHitChain(
+            pid: 42,
+            point: pt,
+            chain: [cand("AXGroup"), cand("AXWindow")]
+        )
+        #expect(emptyPanel == nil)
+
+        // 6. Background resolveAXClick also traverses AXButton -> AXGroup -> AXStaticText
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.lastPID = 42
+        let bgOut = ex.resolveAXClick(
+            [cand("AXStaticText"), cand("AXGroup"), cand("AXButton", canPress: true)],
+            planned: [],
+            cursor: pt
+        )
+        #expect(bgOut?.ok == true && bgOut?.via == "ax-press" && pressed == 3)
+    }
+
+    @Test("Expanded refineHit budget handles 64-button Scientific Calculator keypads and 8-level SwiftUI stacks under AXApplication")
+    func refineHitHandlesWideKeypadsAndDeepSwiftUIStacks() {
+        let winFrame = CGRect(x: 0, y: 0, width: 600, height: 500)
+        let targetBtnFrame = CGRect(x: 300, y: 200, width: 40, height: 30)
+        let point = CGPoint(x: 315, y: 215)
+
+        // 1. 64-button keypad inside AXWindow -> AXGroup (0=AXApplication, 1=AXWindow, 2=AXGroup, 100..163=AXButton)
+        let hitWide = LocalAXGuard.refineHit(
+            0,
+            at: point,
+            timeLeft: { true },
+            limit: 160,
+            maxDepth: 10,
+            inspect: { idx in
+                switch idx {
+                case 0: return ("AXApplication", nil)
+                case 1: return ("AXWindow", winFrame)
+                case 2: return ("AXGroup", winFrame)
+                case 155: return ("AXButton", targetBtnFrame)
+                default: return ("AXButton", CGRect(x: 10, y: 10, width: 20, height: 20))
+                }
+            },
+            children: { idx, _, _ in
+                if idx == 0 { return [1] }
+                if idx == 1 { return [2] }
+                if idx == 2 { return Array(100..<164) }
+                return []
+            }
+        )
+        #expect(hitWide == 155)
+
+        // 2. 8-level deep SwiftUI AXGroup stack ending at AXButton (depth 8)
+        let hitDeep = LocalAXGuard.refineHit(
+            0,
+            at: point,
+            timeLeft: { true },
+            limit: 160,
+            maxDepth: 10,
+            inspect: { idx in
+                if idx == 0 { return ("AXApplication", nil) }
+                if idx == 1 { return ("AXWindow", winFrame) }
+                if idx == 8 { return ("AXButton", targetBtnFrame) }
+                return ("AXGroup", winFrame)
+            },
+            children: { idx, _, _ in idx < 8 ? [idx + 1] : [] }
+        )
+        #expect(hitDeep == 8)
+    }
+
+    @MainActor
+    @Test("Verified owner session allows ax.controls during active seedLive stream and logs content-free cmd via= in client.log")
+    func verifiedOwnerAllowsVisibleControlsUnderSeedLiveAndLogsVia() async throws {
+        let display = Self.display
+        let endpoint = ScreenEndpoint(
+            id: display.id,
+            rect: CGRect(x: 0, y: 0, width: display.widthPt, height: display.heightPt),
+            scale: 1
+        )
+        var cfg = SessionConfig()
+        cfg.captureEnabled = true
+        cfg.inputTap = false
+        cfg.ownerToken = "owner-secret-token"
+        let tmpLog = FileManager.default.temporaryDirectory.appendingPathComponent("stardive-via-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: tmpLog) }
+        let s = ClientSession(config: cfg, overlay: nil, poster: RecordingPoster())
+        s.logger = ClientLogStore(logURL: tmpLog, mirrorToOSLog: false)
+        s.inventory = { DisplayTopology([endpoint], main: endpoint.id) }
+        s.executor.stubReviewRecipient()
+        s.opened()
+        s.brainVerified = true
+        s.startLive(provider: LiveProviders.seedRealtime)
+        s.handle(Envelope(type: EventType.liveState, ts: 0, data: [
+            "on": true, "provider": .string(LiveProviders.seedRealtime)
+        ]))
+        let info = AXElementInfo(role: "AXButton", title: "7", id: "u1|btn7", x: 100, y: 100, w: 40, h: 40, n: 1)
+        let snap = ElementSnapshot(role: "AXButton", name: "7", frame: [100, 100, 40, 40], enabled: true, pid: 42)
+        s.readVisibleControls = { _, _ in VisibleControls(entries: [ElementEntry(info: info, actionable: true, snapshot: snap, ref: AXNode.application(pid: 42))]) }
+        s.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: s.clock.now(), width: 1280, height: 800,
+                                    display: display, changedRect: nil))
+        var replies: [AXResult] = []
+        s.onSendEnvelope = { env in
+            if env.type == EventType.axResult, let r = try? env.payload(AXResult.self) { replies.append(r) }
+        }
+        s.handle(Envelope(type: EventType.axQuery, ts: 0, data: ["query_id": "q_seed_live", "controls_frame": 1]))
+        let deadline = ContinuousClock.now + .seconds(1)
+        while replies.isEmpty && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(replies.last?.controls_table?.hasPrefix("ui_") == true)
+
+        // Dispatch a typed command containing secret text and verify client.log records via= WITHOUT leaking typed text
+        s.handle(Envelope(type: EventType.commands, ts: 0, data: [
+            "cmds": [[
+                "cmd_id": "c_000000000099",
+                "line": "type \"top-secret-phrase\"",
+                "mode": "drive",
+                "frame_seq": 1,
+                "epoch": 1,
+            ]]
+        ]))
+        let d2 = ContinuousClock.now + .seconds(1)
+        while s.busy && ContinuousClock.now < d2 { await Task.yield() }
+        // Flush log queue by reading after brief yield
+        try await Task.sleep(for: .milliseconds(50))
+        let logContent = (try? String(contentsOf: tmpLog, encoding: .utf8)) ?? ""
+        #expect(logContent.contains("cmd c_000000000099 verb=type"))
+        #expect(logContent.contains("via="))
+        #expect(!logContent.contains("top-secret-phrase"))
+    }
 }

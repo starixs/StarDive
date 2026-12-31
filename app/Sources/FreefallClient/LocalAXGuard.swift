@@ -709,9 +709,10 @@ public final class LocalAXGuard {
     /// Refine only a coarse hit. Each metadata read counts, including
     /// siblings outside the point and cycles in an application's AX tree.
     static func refineHit<Node>(_ raw: Node, at point: CGPoint, timeLeft: () -> Bool,
+                                limit: Int = 48, maxDepth: Int = 6,
                                 inspect: (Node) -> (role: String, frame: CGRect?)?,
                                 children: (Node, String, Int) -> [Node]) -> Node? {
-        let limit = 48
+        guard limit > 0, maxDepth >= 0 else { return nil }
         var stack = [(raw, 0)]
         var inspected = 0
         var best: (node: Node, area: CGFloat)?
@@ -728,7 +729,7 @@ public final class LocalAXGuard {
                 if best == nil || area <= best!.area { best = (node, area) }
             }
             guard hitContainers.contains(info.role) else { continue }
-            guard depth < 6, inspected < limit, timeLeft() else { return nil }
+            guard depth < maxDepth, inspected < limit, timeLeft() else { return nil }
             let remaining = limit - inspected
             let next = children(node, info.role, remaining + 1)
             guard next.count <= remaining else { return nil }

@@ -1523,19 +1523,24 @@ public final class Executor {
     }
 
     /// Pure resolution for `pixelHit`: presses a pressable control at the exact
-    /// hit or up to 2 levels above a passive `AXStaticText`/`AXImage` leaf whose
-    /// enclosing bounds contain `point`. Returns `nil` for plain text, containers,
-    /// or canvas so those fall through to exact coordinate events.
+    /// hit or up to 3 levels above passive `AXStaticText`/`AXImage` or non-pressable
+    /// `AXGroup` wrappers (e.g., SwiftUI button templates) whose enclosing bounds
+    /// contain `point`. Returns `nil` for plain text, interactive groups, secure
+    /// subtrees, windows, or canvas so those fall through to exact coordinate events.
     static func resolvePixelHitChain(
         pid: pid_t,
         point: CGPoint,
         chain: [AXClickCandidate]
     ) -> PixelHit? {
-        for (depth, node) in chain.prefix(3).enumerated() {
+        for (depth, node) in chain.prefix(4).enumerated() {
             if node.pid != pid {
                 return depth == 0 ? PixelHit(pid: node.pid, frame: nil, enabled: false, press: nil) : nil
             }
-            if AXNode.pressRoles.contains(node.role), node.canPress() {
+            if node.isSecure {
+                return nil
+            }
+            let pressable = (AXNode.pressRoles.contains(node.role) || node.role == "AXGroup") && node.canPress()
+            if AXNode.pressRoles.contains(node.role), pressable {
                 let frame = node.frame()
                 if depth > 0, frame?.contains(point) != true { return nil }
                 return PixelHit(
@@ -1553,7 +1558,9 @@ public final class Executor {
                     elementRef: node.elementRef
                 )
             }
-            guard Self.passiveLeafRoles.contains(node.role) else { return nil }
+            guard Self.isPassivePressWrapper(role: node.role, isSecure: node.isSecure, canPress: pressable) else {
+                return nil
+            }
         }
         return nil
     }
@@ -1576,13 +1583,19 @@ public final class Executor {
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.1)
         let initial = app.element(at: point)
+        if let initial, initial.pid != pid {
+            return PixelHit(pid: initial.pid, frame: nil, enabled: false, press: nil)
+        }
         guard let hit = app.refinedHit(at: point, initial: initial) else { return nil }
         let owner = hit.pid
         guard owner == pid else { return PixelHit(pid: owner, frame: nil, enabled: false, press: nil) }
         AXUIElementSetMessagingTimeout(hit.element, 0.1)
-        let attrs = hit.attributes([kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute])
+        let attrs = hit.attributes([
+            kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute,
+        ])
         guard let role = attrs.string(kAXRoleAttribute) else { return nil }
-        if AXNode.textRoles.contains(role), !hit.isSecure, let window = hit.node(kAXWindowAttribute) {
+        let hitSecure = AXSearch.isSecure(role: role, subrole: attrs.string(kAXSubroleAttribute) ?? "")
+        if AXNode.textRoles.contains(role), !hitSecure, let window = hit.node(kAXWindowAttribute) {
             return PixelHit(pid: owner, frame: attrs.frame, enabled: attrs.enabled, insert: { executor, text in
                 guard !executor.cancelled, hit.pid == owner, !hit.isSecure, hit.enabled,
                       hit.frame?.contains(point) == true, let current = hit.node(kAXWindowAttribute),
@@ -1591,38 +1604,47 @@ public final class Executor {
                 return executor.axType(text, app: app, planned: [], expected: hit, bound: true)
             }, press: nil, elementRef: hit.element)
         }
+        let hitCanPress = (AXNode.pressRoles.contains(role) || role == "AXGroup")
+            && hit.actions.contains(kAXPressAction)
         var chain: [AXClickCandidate] = [
             AXClickCandidate(
                 pid: owner,
                 role: role,
+                isSecure: hitSecure,
                 frame: { attrs.frame },
                 enabled: { attrs.enabled },
-                canPress: { hit.actions.contains(kAXPressAction) },
+                canPress: { hitCanPress },
                 summary: { [:] },
                 press: { AXUIElementPerformAction(hit.element, kAXPressAction as CFString) },
                 elementRef: hit.element,
                 raiseWindow: makeRaiseWindow(hit)
             )
         ]
-        if Executor.passiveLeafRoles.contains(role) {
+        if Executor.isPassivePressWrapper(role: role, isSecure: hitSecure, canPress: hitCanPress) {
             var parent = hit.parent
-            for _ in 0..<2 {
+            for _ in 0..<3 {
                 guard let n = parent else { break }
                 AXUIElementSetMessagingTimeout(n.element, 0.1)
-                let pAttrs = n.attributes([kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute])
+                let pAttrs = n.attributes([
+                    kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute,
+                ])
                 guard let pRole = pAttrs.string(kAXRoleAttribute) else { break }
+                let pSecure = AXSearch.isSecure(role: pRole, subrole: pAttrs.string(kAXSubroleAttribute) ?? "")
+                let pCanPress = (AXNode.pressRoles.contains(pRole) || pRole == "AXGroup")
+                    && n.actions.contains(kAXPressAction)
                 chain.append(AXClickCandidate(
                     pid: n.pid,
                     role: pRole,
+                    isSecure: pSecure,
                     frame: { pAttrs.frame },
                     enabled: { pAttrs.enabled },
-                    canPress: { n.actions.contains(kAXPressAction) },
+                    canPress: { pCanPress },
                     summary: { [:] },
                     press: { AXUIElementPerformAction(n.element, kAXPressAction as CFString) },
                     elementRef: n.element,
                     raiseWindow: makeRaiseWindow(n)
                 ))
-                guard Executor.passiveLeafRoles.contains(pRole) else { break }
+                guard Executor.isPassivePressWrapper(role: pRole, isSecure: pSecure, canPress: pCanPress) else { break }
                 parent = n.parent
             }
         }
@@ -1791,9 +1813,19 @@ public final class Executor {
     /// resolve to its enclosing pressable control when its bounds match `cursor`.
     static let passiveLeafRoles: Set<String> = ["AXStaticText", "AXImage"]
 
+    /// True when a hit node is passive content (`AXStaticText`/`AXImage`) or a
+    /// non-pressable `AXGroup` layout wrapper (as emitted by SwiftUI button
+    /// templates) that may walk up to an enclosing pressable control.
+    static func isPassivePressWrapper(role: String, isSecure: Bool = false, canPress: Bool = false) -> Bool {
+        guard !isSecure else { return false }
+        if passiveLeafRoles.contains(role) { return true }
+        return role == "AXGroup" && !canPress
+    }
+
     struct AXClickCandidate {
         let pid: pid_t
         let role: String
+        var isSecure: Bool = false
         let frame: () -> CGRect?
         let enabled: () -> Bool
         let canPress: () -> Bool
@@ -1803,41 +1835,46 @@ public final class Executor {
         var raiseWindow: (() -> Void)? = nil
     }
 
-    /// Press a button-like element only when the hit itself (or the immediate
-    /// pressable parent of a passive text/image leaf) contains `cursor`. Never
-    /// replace a coordinate click with `AXFocus` on a text field or walk past
-    /// containers to an unrelated ancestor: caret placement, click-triggered
-    /// search popovers, and canvas clicks fall through to exact coordinate events.
+    /// Press a button-like element only when the hit itself (or an enclosing
+    /// pressable control up to 3 hops above passive text/image/group wrappers)
+    /// contains `cursor`. Never replace a coordinate click with `AXFocus` on a
+    /// text field or walk past interactive groups, secure nodes, or windows.
     func axClick(_ hit: AXNode, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
         var chain: [AXClickCandidate] = []
         var node: AXNode? = hit
-        for _ in 0..<3 {
+        for _ in 0..<4 {
             guard let n = node else { break }
             let pid = n.pid
             if pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
             let role = n.role
+            let secure = n.isSecure
+            let pressable = (AXNode.pressRoles.contains(role) || role == "AXGroup")
+                && n.actions.contains(kAXPressAction)
             chain.append(AXClickCandidate(
                 pid: pid,
                 role: role,
+                isSecure: secure,
                 frame: { n.frame },
                 enabled: { n.enabled },
-                canPress: { n.actions.contains(kAXPressAction) },
+                canPress: { pressable },
                 summary: { n.summary },
                 press: { AXUIElementPerformAction(n.element, kAXPressAction as CFString) }
             ))
-            guard Self.passiveLeafRoles.contains(role) else { break }
+            guard Self.isPassivePressWrapper(role: role, isSecure: secure, canPress: pressable) else { break }
             node = n.parent
         }
         return resolveAXClick(chain, planned: planned, cursor: cursor)
     }
 
     func resolveAXClick(_ chain: [AXClickCandidate], planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
-        for n in chain {
+        for n in chain.prefix(4) {
             if n.pid == ownPID { return refuseOwnInput(planned, cursor: cursor) }
             guard n.pid == lastPID, !cancelled else {
                 return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
             }
-            if AXNode.pressRoles.contains(n.role), n.canPress() {
+            if n.isSecure { return nil }
+            let pressable = (AXNode.pressRoles.contains(n.role) || n.role == "AXGroup") && n.canPress()
+            if AXNode.pressRoles.contains(n.role), pressable {
                 guard n.frame()?.contains(cursor) == true else { return nil }
                 guard n.enabled() else { return ExecOutcome(ok: false, error: "element_disabled", via: "none") }
                 if let veto = activePreDispatchCheck?() {
@@ -1852,7 +1889,7 @@ public final class Executor {
                                    via: "ax-press", postedAt: t, observed: obs,
                                    planned: planned, cursor: cursor)
             }
-            guard Self.passiveLeafRoles.contains(n.role) else { break }
+            guard Self.isPassivePressWrapper(role: n.role, isSecure: n.isSecure, canPress: pressable) else { break }
         }
         return nil
     }
