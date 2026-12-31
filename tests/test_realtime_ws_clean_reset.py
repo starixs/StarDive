@@ -987,3 +987,194 @@ def test_reset_preserve_goal_and_close_unstarted_session_task_regressions(monkey
             assert orphan.cancelled()
 
     asyncio.run(run())
+
+
+def test_pr1026_post_review_compat_telemetry_pending_turn_and_confirm_guard(monkeypatch):
+    """Regression suite for PR #1026 review fixes:
+    1. `object.__new__(QwenRealtimeAdapter)` stubs and non-dict `prep` (`SimpleNamespace`) work cleanly.
+    2. Independent-turn clean WS resets increment `_ws_clean_resets` exactly once (no double-count)
+       and are surfaced in `session_end` `ws_roll`.
+    3. `start_run_task(c)` exposes the pending native turn explicitly without frame introspection and
+       never misidentifies a different `_active_turn` task.
+    4. Short `audio_only_confirm=True` replies are never discarded as `barge_in_too_short`.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from freefall.live.qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+
+    async def run():
+        # 1. Uninitialized adapter subclass + SimpleNamespace prep must not raise AttributeError.
+        ws1 = object()
+
+        class _MinimalAdapter(QwenRealtimeAdapter):
+            async def open_native_vad(self, *_a, **_kw):
+                self._ws = ws1
+
+            async def prepare_native_vad_turn(self, *_a, **_kw):
+                return SimpleNamespace()
+
+            async def read_native_vad_turn(self, **_kw):
+                return SimpleNamespace(raw_text="", error="cancelled", cancelled=True)
+
+            async def retire_socket(self, *, abort=False, preserve_goal=True):
+                self._ws = None
+
+        stub_adapter = object.__new__(_MinimalAdapter)
+        stub_adapter._ws = ws1
+        assert stub_adapter.needs_clean_reset_for_independent_turn() is False
+
+        nv_agent = SimpleNamespace(
+            s=SimpleNamespace(state={}, ring=SimpleNamespace(newest=lambda: None), frame_hold=lambda *_a: None),
+            adapter=stub_adapter,
+            _memory_revoked=False,
+            _closed=False,
+            _takeover_paused=False,
+            _checkpoint_paused=False,
+            _pending_confirm=None,
+            _pending_ask_options=(),
+            _voice_question="",
+            _hosted=False,
+            _effective_base_prompt=lambda: "sys",
+            _has_resumable_goal=lambda: False,
+            _cursor_from_pointer=lambda: None,
+            _should_retire_paused=lambda: None,
+            _authority_block_reason=lambda _auth: None,
+            _record_uploaded_frame=lambda _ws, _f: None,
+            _emit_reply=AsyncMock(),
+            _queue=asyncio.Queue(),
+            stats={"live_audio_chunks_sent": 0, "last_error": None},
+            context=SimpleNamespace(system_prompt="sys", begin_voice=lambda **_kw: None),
+        )
+        nv = object.__new__(QwenNativeVadDuplex)
+        nv.agent = nv_agent
+        nv.vad_type = "semantic_vad_ec"
+        nv.enable_transcription = True
+        nv.unstarted_silence_ms = 3500
+        nv.frame_sync_interval_s = 1.0
+        nv.max_speech_sync_frames = 3
+        nv.connected = False
+        nv._closed = False
+        nv.current = None
+        nv.active = None
+        nv.cleanup = set()
+        nv._uploaded_ws_frames = []
+        nv.audio_eval = None
+        nv._close_local_gate_for = lambda _c: None
+        nv.arm_idle_disconnect = lambda: None
+        nv.has_pending_speech = lambda: False
+        nv._evaluate = lambda *_a, **_kw: None
+        nv.report_dial_failure = lambda *_a, **_kw: None
+        nv.clock = time.monotonic
+
+        c = NativeVoiceTurn(
+            key=(1, 99),
+            authority=SimpleNamespace(),
+            permit=SimpleNamespace(can_upload=lambda *_a: True, can_execute=lambda *_a: True),
+            onset_ts=0.0,
+            barge_in=False,
+        )
+        c.stop_tx()
+        await nv._run_native_vad_session(c, prev_turn_task=None, prev_session_task=None)
+        assert c.session_ws is ws1
+
+        # 2. Clean WS resets increment `_ws_clean_resets` once per independent turn and surface in `ws_roll`.
+        client = _client(monkeypatch)
+        peer1 = _DashScopeImageUsagePeer(
+            vad_replies=[{"transcript": "第一轮", "reply": "done 一\n"}],
+            video_tokens_on_vad=620,
+            vad_trigger_audio_bytes=3200,
+        )
+        peer2 = _DashScopeImageUsagePeer(
+            vad_replies=[{"transcript": "第二轮", "reply": "done 二\n"}],
+            video_tokens_on_vad=620,
+            vad_trigger_audio_bytes=3200,
+        )
+        traced_session_end: list[dict[str, object]] = []
+        async with _native_live(monkeypatch, [peer1, peer2], client=client) as (agent, _, mic, dials):
+            orig_trace = agent._emit_diag_trace
+
+            def _capture_trace(**fields):
+                if fields.get("ev") == "session_end":
+                    traced_session_end.append(dict(fields))
+                return orig_trace(**fields)
+
+            monkeypatch.setattr(agent, "_emit_diag_trace", _capture_trace)
+
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.turn is not None and agent.turn.done() and agent.stats["steps"] >= 1)
+            assert agent.adapter._ws_clean_resets == 0
+
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] >= 2 and agent.turn is not None and agent.turn.done())
+            assert dials.call_count == 2
+            assert agent.adapter._ws_clean_resets == 1
+
+        assert traced_session_end and traced_session_end[-1]["ws_roll"] == 1
+
+        # 3. `start_run_task` tracks pending native turn explicitly without inspecting coroutine frames.
+        client_p = _client(monkeypatch)
+        peer_p = _DashScopeImageUsagePeer(vad_replies=[], vad_trigger_audio_bytes=3200)
+        async with _native_live(monkeypatch, [peer_p], client=client_p) as (agent, _, _mic, _dials):
+            turn_pending = NativeVoiceTurn(key=(1, 101), authority=agent._capture_authority(), onset_ts=0.0, barge_in=False)
+            task = agent.native_vad.start_run_task(turn_pending)
+            agent._active_turn = task
+            # Even if `get_coro` yields a dummy object without `cr_frame`, candidate is still resolved.
+            assert agent.native_vad._active_turn_native_candidate() is turn_pending
+            # Switching `_active_turn` to a different (non-native) task must NOT return `turn_pending`.
+            other_task = asyncio.create_task(asyncio.sleep(0.05))
+            agent._active_turn = other_task
+            assert agent.native_vad._active_turn_native_candidate() is None
+            task.cancel()
+            other_task.cancel()
+            await asyncio.gather(task, other_task, return_exceptions=True)
+            assert agent.native_vad._pending_run_turn is None
+
+        # 4. Short `audio_only_confirm=True` reply is never discarded as `barge_in_too_short`.
+        client_c = _client(monkeypatch)
+        peer_c = _DashScopeImageUsagePeer(
+            vad_replies=[{"transcript": "好", "reply": "confirm_allow\n"}],
+            vad_trigger_audio_bytes=1600,
+        )
+        async with _native_live(monkeypatch, [peer_c], client=client_c) as (agent, _, _mic, _dials):
+            agent._busy = True
+            agent._pending_confirm = _PendingConfirm(
+                token="tok-confirm",
+                summary="发送消息",
+                cmd=SimpleNamespace(verb="click"),
+                line="click 10 10",
+                mode="drive",
+                sensitive_intent=True,
+                goal_text="发给张三",
+                created_at=time.monotonic() - 1.0,
+            )
+            discarded: list[str] = []
+            orig_discard = agent.native_vad._discard
+
+            async def _watch_discard(turn, reason):
+                discarded.append(reason)
+                return await orig_discard(turn, reason)
+
+            monkeypatch.setattr(agent.native_vad, "_discard", _watch_discard)
+            confirm_turn = NativeVoiceTurn(
+                key=(agent.native_vad.epoch, "77"),
+                authority=agent._capture_authority(),
+                onset_ts=0.0,
+                barge_in=False,
+                audio_only_confirm=True,
+                pending_confirm_summary="发送消息",
+            )
+            confirm_turn.voiced_ms = 100  # < 160ms barge-in threshold
+            confirm_turn.pcm_buf.extend(VOICE * 5)
+            agent.native_vad.current = confirm_turn
+            # Local close with is_flush=False must NOT discard an audio_only_confirm reply as barge_in_too_short.
+            await agent.native_vad._handle_local_close(confirm_turn, "silence", is_flush=False)
+            assert "barge_in_too_short" not in discarded
+            if confirm_turn.session_task is not None:
+                confirm_turn.cancel_event.set()
+                confirm_turn.stop_tx()
+                confirm_turn.session_task.cancel()
+                await asyncio.gather(confirm_turn.session_task, return_exceptions=True)
+
+    asyncio.run(run())

@@ -652,6 +652,9 @@ def _ws_is_closed(ws: object | None) -> bool:
 
 class QwenRealtimeAdapter(ModelSessionAdapter):
     arch = "realtime_ws"
+    _ws_observed_image_tokens: int = 0
+    _ws_base_compactions: int | None = None
+    _ws_clean_resets: int = 0
 
     def __init__(
         self,
@@ -712,6 +715,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._ws_pruned_items: int = 0
         self._ws_observed_image_tokens: int = 0
         self._ws_base_compactions: int | None = None
+        self._ws_clean_resets: int = 0
         self._prestreamed = bytearray()
         self._recovery_allowed: bool = True
         self._hydrated_recovered: bool = False
@@ -747,7 +751,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
     def needs_clean_reset_for_independent_turn(self) -> bool:
         """True when the open WS has server-retained image tokens that `item.delete` cannot clear."""
-        return self._ws is not None and self._ws_observed_image_tokens > 0
+        return self._ws is not None and getattr(self, "_ws_observed_image_tokens", 0) > 0
 
     def _reset_socket_state(self, *, preserve_goal: bool = False) -> None:
         self._sent_any_audio = False
@@ -1377,6 +1381,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             return
         if self.needs_clean_reset_for_independent_turn():
             context.retire_previous_items = False
+            self._ws_clean_resets = int(getattr(self, "_ws_clean_resets", 0) or 0) + 1
             await self.retire_socket(abort=False, preserve_goal=False)
             return
         deleting: set[str] = set()
@@ -1461,6 +1466,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 vad_type = self.active_vad_type or "semantic_vad_ec"
                 enable_transcription = bool(self._acked_transcription)
             prompt = self._system_prompt or context.system_prompt
+            self._ws_clean_resets = int(getattr(self, "_ws_clean_resets", 0) or 0) + 1
             await self.retire_socket(abort=False, preserve_goal=False)
             await self.open_native_vad(
                 prompt,
@@ -2003,6 +2009,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             and self.needs_clean_reset_for_independent_turn()
         ):
             next_text_goal = "" if audio_pcm else self._active_voice_goal
+            self._ws_clean_resets = int(getattr(self, "_ws_clean_resets", 0) or 0) + 1
             await self.retire_socket(abort=False, preserve_goal=False)
             if next_text_goal:
                 self._active_voice_goal = next_text_goal

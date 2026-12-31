@@ -2759,7 +2759,7 @@ class QwenDirectLiveAgent:
                         cmds=self.stats["commands_dispatched"],
                         roi_blk=self.stats["roi_blocks"],
                         barge=self.stats["barge_ins"],
-                        ws_roll=self.stats["ws_rollovers"],
+                        ws_roll=self.stats["ws_rollovers"] + int(getattr(self.adapter, "_ws_clean_resets", 0) or 0),
                     )
                 if self.flywheel is not None:
                     await self.flywheel.close()
@@ -4454,7 +4454,7 @@ class QwenDirectLiveAgent:
             if self.native_vad and kind == "native_vad":
                 self._cancel_event.clear()
                 self._busy = True
-                self.turn = self._active_turn = asyncio.create_task(self.native_vad.run(payload))
+                self.turn = self._active_turn = self.native_vad.start_run_task(payload)
                 try:
                     await self.turn
                 except asyncio.CancelledError:
